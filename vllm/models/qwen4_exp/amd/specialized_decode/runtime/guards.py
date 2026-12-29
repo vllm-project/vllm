@@ -119,17 +119,17 @@ def _layer_reasons(layer, sh) -> list[str]:
             out.append("routed experts not shuffled")
         elif rip % 128 or rip < sh.RI:
             out.append(f"expert intermediate padded to {rip}")
-        elif tuple(ex.w13_weight.shape) != (L.E_ALL, 2 * rip, L.HIDDEN // 2):
+        elif tuple(ex.w13_weight.shape) != (sh.E_ALL, 2 * rip, sh.HIDDEN // 2):
             out.append(f"w13 {tuple(ex.w13_weight.shape)}")
-        elif tuple(ex.w2_weight.shape) != (L.E_ALL, L.HIDDEN, rip // 2):
+        elif tuple(ex.w2_weight.shape) != (sh.E_ALL, sh.HIDDEN, rip // 2):
             out.append(f"w2 {tuple(ex.w2_weight.shape)}")
         elif tuple(ex.w13_weight_scale.shape[1:]) != (
             2 * rip,
-            (L.HIDDEN // 32 + 7) // 8 * 8,
+            (sh.HIDDEN // 32 + 7) // 8 * 8,
         ):
             out.append(f"w13 scales {tuple(ex.w13_weight_scale.shape)}")
         elif tuple(ex.w2_weight_scale.shape[1:]) != (
-            L.HIDDEN,
+            sh.HIDDEN,
             (rip // 32 + 7) // 8 * 8,
         ):
             out.append(f"w2 scales {tuple(ex.w2_weight_scale.shape)}")
@@ -139,7 +139,7 @@ def _layer_reasons(layer, sh) -> list[str]:
         }
     for name in ("attn_hyper_connection", "mlp_hyper_connection"):
         hc = getattr(layer, name)
-        if not hc.use_combine or hc.pad_size != L.DOWN_ROWS - L.LOWRANK - L.HC:
+        if not hc.use_combine or hc.pad_size != sh.DOWN_ROWS - sh.LOWRANK - L.HC:
             out.append(f"{name} variant")
             continue
         dense[f"{name}.hc_norm"] = hc.hc_norm.weight
@@ -159,8 +159,8 @@ def _layer_reasons(layer, sh) -> list[str]:
         ):
             out.append("GDN layer variant")
         else:
-            out += _fp4_reasons("in_proj_qkvz", a.in_proj_qkvz, sh.QKVZ, L.HIDDEN)
-            out += _fp4_reasons("out_proj", a.out_proj, L.HIDDEN, sh.VALUE_DIM)
+            out += _fp4_reasons("in_proj_qkvz", a.in_proj_qkvz, sh.QKVZ, sh.HIDDEN)
+            out += _fp4_reasons("out_proj", a.out_proj, sh.HIDDEN, sh.VALUE_DIM)
             dense |= {
                 "in_proj_ba": a.in_proj_ba.weight,
                 "conv1d": a.conv1d.weight,
@@ -185,7 +185,7 @@ def _layer_reasons(layer, sh) -> list[str]:
         ):
             w = linear.weight
             bias = getattr(linear, "bias", None) is not None
-            if tuple(w.shape) != (rows, L.HIDDEN) or bias:
+            if tuple(w.shape) != (rows, sh.HIDDEN) or bias:
                 out.append(f"{name} {tuple(w.shape)}{' with bias' if bias else ''}")
             dense[name] = w
     out += [f"{name} {w.dtype}, not bf16" for name, w in dense.items() if w.dtype != bf]

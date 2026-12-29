@@ -1511,7 +1511,8 @@ def build_specialized_decode(model, vllm_config: VllmConfig) -> MonoDecode | Non
     from ..wide import layout as L
 
     tp = vllm_config.parallel_config.tensor_parallel_size
-    if tp != 1 or vllm_config.model_config.hf_text_config.hidden_size == L.HIDDEN:
+    hidden = vllm_config.model_config.hf_text_config.hidden_size
+    if tp != 1 or hidden == L.MODELS[L.FLASH_NEXT].HIDDEN:
         return None
     reasons = unsupported(vllm_config)
     if reasons:

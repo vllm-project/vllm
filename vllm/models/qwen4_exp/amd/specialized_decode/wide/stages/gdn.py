@@ -12,16 +12,16 @@ decode on one rank) as grid phases over every row of the step.
   whose partials the recurrence sums, run by the first arrivers of the
   first groups, so no last arriver's conv waits behind one; at one split, which
   has no first arriver, by the first groups' units after their fold.
-- `recur`: a unit is (row, key head), a CTA: the key head's three value
+- `recur`: a unit is (row, key head), a CTA: the key head's `HEADS_PER_K` value
   heads in turn, each the gated delta rule on its 128 x 128 fp32 state in
   place, then the gated RMSNorm of the output (`RMSNormGated` with the
   model's sigmoid output gate: `norm(o) w sigmoid(z)`). A row whose state slot is
   the null block (<= 0, CUDA graph padding) skips its state and outputs zeros,
   as stock does.
 - `out`: `core @ W_out.T` (MXFP4; bf16 for a QSA layer's `o_proj`, the
-  output gate applied as its activations are staged) in six K slices a
-  64-column group, folded by the group's last arriver, which pushes the group
-  to the TP exchange.
+  output gate applied as its activations are staged) in K slices a 64-column
+  group (`out_plan`), folded by the group's last arriver, which pushes the
+  group to the TP exchange.
 
 Up to `tiled.RESIDENT_MAX` rows the three are one phase: a recurrence unit
 is (row, value head), and the projection's outputs and the recurrence's
@@ -69,17 +69,11 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
     BLOCKS,
     GDN_DK,
     GDN_DV,
-    GDN_NK,
-    GDN_NV,
-    HIDDEN,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex_
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import tagged, tiled
 
 PROJ_SPLITS = {1: 1, 2: 2}  # by TP: 256 row groups x 1, 128 x 2 = 256 units
-BA_SPLITS = HIDDEN // tiled.CHUNK  # one chunk a unit, summed by the recurrence
-OUT_SPLITS = 6  # 40 column groups x 6 = 240 units
-HEADS_PER_K = GDN_NV // GDN_NK  # value heads a key head serves
 HALF = GDN_DK // 2  # key elements a thread holds
 L2_EPS = 1e-6  # the in-kernel q / k L2 norm's
 # widths past tiled.RESIDENT_MAX up to which a projection group's conv loads
@@ -89,15 +83,21 @@ CONV_LATE_ROWS = 48
 
 
 def proj_plan(sh):
-    return tiled.SplitK(sh.QKVZ, HIDDEN, PROJ_SPLITS[sh.TP])
+    return tiled.SplitK(sh.QKVZ, sh.HIDDEN, PROJ_SPLITS[sh.TP])
+
+
+def ba_splits(sh) -> int:
+    """One chunk a unit, summed by the recurrence."""
+    return sh.HIDDEN // tiled.CHUNK
 
 
 def ba_plan(sh):
-    return tiled.SplitK(sh.BA, HIDDEN, BA_SPLITS)
+    return tiled.SplitK(sh.BA, sh.HIDDEN, ba_splits(sh))
 
 
-def out_plan(k: int):
-    return tiled.SplitK(HIDDEN, k, OUT_SPLITS)
+def out_plan(sh, k: int):
+    """As many K slices a column group as 256 units allow."""
+    return tiled.SplitK(sh.HIDDEN, k, 256 // (sh.HIDDEN // tiled.ROWS))
 
 
 def i32(v):
@@ -143,11 +143,11 @@ def handoff_words(sh, rows: int) -> tuple[int, int, int]:
 
 
 def proj_weights(w):
-    return tiled.Fp4Weights(w.qkvz, w.qkvz_s, w.QKVZ, HIDDEN, w.shuffled)
+    return tiled.Fp4Weights(w.qkvz, w.qkvz_s, w.QKVZ, w.HIDDEN, w.shuffled)
 
 
 def ba_weights(w):
-    return tiled.Bf16Weights(w.ba, w.BA, HIDDEN)
+    return tiled.Bf16Weights(w.ba, w.BA, w.HIDDEN)
 
 
 def proj(g, gemm, w, b, rows: int, fold0: int, pending=None, tag=None):
@@ -168,8 +168,9 @@ def proj(g, gemm, w, b, rows: int, fold0: int, pending=None, tag=None):
     recurrence polls, with no grid barrier between: `qkv` holds `[rows,
     QKVZ / 2]` (bf16 pair, tag) pairs, z included, `ba` the partials'
     (value, tag) pairs."""
+    sh = g.sh
     plan = proj_plan(b)
-    source = tiled.Source(b.x, HIDDEN)
+    source = tiled.Source(b.x, sh.HIDDEN)
     if not gemm.resident:
         _proj_streamed(g, gemm, w, b, rows, fold0, pending, plan, source)
         return
@@ -179,7 +180,7 @@ def proj(g, gemm, w, b, rows: int, fold0: int, pending=None, tag=None):
 
     epilogue, after = tiled.fold(g, gemm, plan, b.part, fold0, finish)
     bplan = ba_plan(b)
-    if plan.per * plan.splits != BA_SPLITS:
+    if plan.per * plan.splits != ba_splits(sh):
         raise ValueError("the [b | a] chunks ride on the projection units")
     if plan.per * bplan.groups > plan.groups:
         raise ValueError("a [b | a] row block's chunks need a projection group each")
@@ -316,12 +317,13 @@ def proj_issue(g, w):
     its input projection chunks and its [b | a] chunk, by `proj`'s group
     mapping (`_ba_block`; a unit without one loads the last chunk's and drops
     them)."""
+    sh = g.sh
     plan, bplan = proj_plan(w), ba_plan(w)
     unit = (g.bid < i32(plan.units)).select(g.bid, i32(plan.units - 1))
     first = unit // plan.groups * plan.per
     row0, chunk = _ba_block(unit % plan.groups, plan, bplan)
     c = first + chunk
-    c = (c < BA_SPLITS).select(c, i32(BA_SPLITS - 1))
+    c = (c < ba_splits(sh)).select(c, i32(ba_splits(sh) - 1))
     return (
         tiled.issue_unit(g.bid, g.tid, proj_weights(w), plan),
         _ba_issue(g, ba_weights(w), c, row0),
@@ -483,9 +485,9 @@ def recur(g, w, b, lds, rows: int, eps: float, first=None, tag=None):
     """`w`: `a_log` (f32), `dt_bias` (bf16), `norm` ([GDN_DV] bf16);
     `b`: `qkv`, `z`, `ba` (partials), `st_idx`, `ssm` (a slot [NV,
     DV, DK] f32, slots `ssm_stride` apart), `core` [rows, VALUE_DIM] bf16; `lds`:
-    `recur_lds_words()` f32 words. A unit is a CTA: (row, key head), its
-    three value heads in turn, or at the resident widths (row, value head),
-    three times the units; the next head's state loads are in flight while a
+    `recur_lds_words(sh)` f32 words. A unit is a CTA: (row, key head), its
+    value heads in turn, or at the resident widths (row, value head), more
+    units; the next head's state loads are in flight while a
     head computes. At the resident widths (`tag` required) the projection's
     outputs are tagged pairs (`proj`), `core` is published as (bf16 pair,
     tag) pairs, and `first` may be the first unit's state loads
@@ -511,14 +513,15 @@ def load_head(b, unit, at):
     NV`."""
     row, vh = unit // b.NV, unit % b.NV
     slot = uniform(ld(b.st_idx, row, fx.Int32, cm=CM_DEV))
-    hb = state_base(b, slot, vh // HEADS_PER_K) + fx.Int64(vh % HEADS_PER_K) * fx.Int64(
-        HEAD_BYTES
-    )
+    hb = state_base(b, slot, vh // b.HEADS_PER_K) + fx.Int64(
+        vh % b.HEADS_PER_K
+    ) * fx.Int64(HEAD_BYTES)
     return [ld(hb, a, fx.Float32, 4, cm=CM_NT) for a in at]
 
 
 @traced
 def _recur_heads(g, w, b, lds, rows: int, eps: float, h, tag):
+    sh = g.sh
     kq = g.lane % 32
     k0 = kq * 4
     rp = g.lane // 32
@@ -530,7 +533,7 @@ def _recur_heads(g, w, b, lds, rows: int, eps: float, h, tag):
         h = recur_first(g, b, rows)
     for unit in range(g.bid, units, BLOCKS):
         row, vh = unit // b.NV, unit % b.NV
-        kh, i = vh // HEADS_PER_K, vh % HEADS_PER_K
+        kh, i = vh // sh.HEADS_PER_K, vh % sh.HEADS_PER_K
         slot = uniform(ld(b.st_idx, row, fx.Int32, cm=CM_DEV))
         stage_tagged(g, w, b, lds, rows, row, kh, tag)
         q = lds_ld(lds + Q_AT + k0, 4, fx.Float32)
@@ -549,6 +552,7 @@ def _recur_heads(g, w, b, lds, rows: int, eps: float, h, tag):
 
 @traced
 def _recur(g, w, b, lds, rows: int, eps: float):
+    sh = g.sh
     kq = g.lane % 32
     k0 = kq * 4
     rp = g.lane // 32
@@ -565,8 +569,8 @@ def _recur(g, w, b, lds, rows: int, eps: float):
         q = lds_ld(lds + Q_AT + k0, 4, fx.Float32)
         k = lds_ld(lds + K_AT + k0, 4, fx.Float32)
         hb = state_base(b, slot, kh)
-        for i in range_constexpr(HEADS_PER_K):
-            if const_expr(i + 1 < HEADS_PER_K):
+        for i in range_constexpr(sh.HEADS_PER_K):
+            if const_expr(i + 1 < sh.HEADS_PER_K):
                 nxt = load_heads(g, b, unit, at, i + 1)
             else:
                 nxt = load_heads(
@@ -589,7 +593,7 @@ def _recur(g, w, b, lds, rows: int, eps: float):
                     lds,
                     i,
                     row,
-                    kh * HEADS_PER_K + i,
+                    kh * sh.HEADS_PER_K + i,
                     rp,
                     kq,
                     eps,
@@ -598,7 +602,7 @@ def _recur(g, w, b, lds, rows: int, eps: float):
                 if g.tid < GDN_DV // 2:
                     st(
                         b.core,
-                        (row * b.VALUE_DIM + (kh * HEADS_PER_K + i) * GDN_DV) // 2
+                        (row * b.VALUE_DIM + (kh * sh.HEADS_PER_K + i) * GDN_DV) // 2
                         + g.tid,
                         fx.Int32(0),
                         CM_DEV,
@@ -608,30 +612,36 @@ def _recur(g, w, b, lds, rows: int, eps: float):
 
 
 HEAD_BYTES = GDN_DV * GDN_DK * 4
-V_AT, Z_AT = 0, 3 * GDN_DV  # LDS f32 offsets: v, z of the unit's 3 heads
+V_AT, Z_AT = 0, 3 * GDN_DV  # LDS f32 offsets: v, z of the unit's heads (<= 3)
 Q_AT, K_AT = 6 * GDN_DV, 6 * GDN_DV + GDN_DK
-G_AT = 6 * GDN_DV + 2 * GDN_DK  # [beta x 3, decay x 3]
+G_AT = 6 * GDN_DV + 2 * GDN_DK  # [beta x heads, decay x heads]
 N_AT = G_AT + 8  # the norm's wave partials
-P_AT = N_AT + 8  # the gates' split partials [6][splits]
-B_AT = P_AT + 6 * BA_SPLITS  # k . h of each wave's rows, [wave][half][16]
+P_AT = N_AT + 8  # the gates' split partials [2 heads][splits]
 
 
-Y_AT = B_AT + 4 * 32  # a head's gated-norm outputs (``head`` with a tag)
+def b_at(sh) -> int:
+    """`k . h` of each wave's rows, `[wave][half][16]`."""
+    return P_AT + 6 * ba_splits(sh)
 
 
-def recur_lds_words() -> int:
-    return Y_AT + GDN_DV
+def y_at(sh) -> int:
+    """A head's gated-norm outputs (`head` with a tag)."""
+    return b_at(sh) + 4 * 32
+
+
+def recur_lds_words(sh) -> int:
+    return y_at(sh) + GDN_DV
 
 
 def state_base(b, slot, kh):
-    """Byte address of value head `3 kh`'s state in slot `slot` (clamped to
-    the null block 0 for a padding row, whose state is never written); slots
-    are `ssm_stride` f32 apart, a slot's heads dense."""
+    """Byte address of the state of key head `kh`'s first value head in slot
+    `slot` (clamped to the null block 0 for a padding row, whose state is never
+    written); slots are `ssm_stride` f32 apart, a slot's heads dense."""
     s = (slot > 0).select(slot, i32(0))
     return (
         b.ssm
         + fx.Int64(s) * b.ssm_stride * fx.Int64(4)
-        + fx.Int64(kh * HEADS_PER_K) * fx.Int64(HEAD_BYTES)
+        + fx.Int64(kh * b.HEADS_PER_K) * fx.Int64(HEAD_BYTES)
     )
 
 
@@ -645,9 +655,10 @@ def load_heads(g, b, unit, at, i: int):
 
 @traced
 def stage_unit(g, w, b, lds, rows: int, row, kh):
-    """q, k (L2-normalized, q scaled), v and z of the unit's 3 heads, and their
+    """q, k (L2-normalized, q scaled), v and z of the unit's heads, and their
     gates (beta, decay: the [b | a] split partials summed in order, rounded to
     bf16) into LDS."""
+    heads = g.sh.HEADS_PER_K
     bplan = ba_plan(b)
     base = row * b.CONV_DIM
     scale = fx.Float32(1.0 / math.sqrt(GDN_DK))
@@ -665,11 +676,11 @@ def stage_unit(g, w, b, lds, rows: int, row, kh):
             fx.Vector.from_elements([x[e] * r for e in range(4)], fx.Float32),
         )
     else:
-        if g.tid < 64 + 96:  # v of 3 heads, four a thread
+        if g.tid < 64 + 32 * heads:  # v, four a thread
             t = g.tid - 64
             wv = ld(
                 b.qkv,
-                (base + 2 * b.KEY_DIM + kh * 3 * GDN_DV + t * 4) // 2,
+                (base + 2 * b.KEY_DIM + kh * heads * GDN_DV + t * 4) // 2,
                 fx.Int32,
                 2,
                 cm=CM_DEV,
@@ -680,11 +691,11 @@ def stage_unit(g, w, b, lds, rows: int, row, kh):
                     [bf_lo(wv[0]), bf_hi(wv[0]), bf_lo(wv[1]), bf_hi(wv[1])], fx.Float32
                 ),
             )
-        else:  # z of 3 heads
-            t = g.tid - 160
+        elif g.tid < 64 + 64 * heads:  # z
+            t = g.tid - (64 + 32 * heads)
             wv = ld(
                 b.z,
-                (row * b.VALUE_DIM + kh * 3 * GDN_DV + t * 4) // 2,
+                (row * b.VALUE_DIM + kh * heads * GDN_DV + t * 4) // 2,
                 fx.Int32,
                 2,
                 cm=CM_DEV,
@@ -695,8 +706,8 @@ def stage_unit(g, w, b, lds, rows: int, row, kh):
                     [bf_lo(wv[0]), bf_hi(wv[0]), bf_lo(wv[1]), bf_hi(wv[1])], fx.Float32
                 ),
             )
-    # the gates' partials, one a thread: gate j (beta 0..2, decay 3..5), split s
-    if g.tid < 6 * bplan.splits:
+    # the gates' partials, one a thread: gate j (the betas, the decays), split s
+    if g.tid < 2 * heads * bplan.splits:
         lds_st(
             lds + P_AT + g.tid,
             ld(b.ba, _gate_partial(g, b, rows, row, kh), fx.Float32, cm=CM_DEV),
@@ -705,12 +716,13 @@ def stage_unit(g, w, b, lds, rows: int, row, kh):
 
 
 def _gate_partial(g, sh, rows: int, row, kh):
-    """The [b | a] partial thread `tid < 6 splits` stages: gate `j = tid /
-    splits` (beta 0..2, decay 3..5) of the key head's value heads, split
-    `tid % splits`."""
+    """The [b | a] partial thread `tid < 2 HEADS_PER_K splits` stages: gate
+    `j = tid / splits` (the betas, then the decays) of the key head's value
+    heads, split `tid % splits`."""
     bplan = ba_plan(sh)
     j, s = g.tid // bplan.splits, g.tid % bplan.splits
-    r = (j < 3).select(kh * HEADS_PER_K + j, sh.NV + kh * HEADS_PER_K + j - 3)
+    heads = sh.HEADS_PER_K
+    r = (j < heads).select(kh * heads + j, sh.NV + kh * heads + j - heads)
     return (s * rows + row) * bplan.padded + r
 
 
@@ -718,17 +730,20 @@ def _gate_partial(g, sh, rows: int, row, kh):
 def _gates(g, w, lds, kh):
     """The gates from their staged partials (summed in split order, rounded to
     bf16) into LDS, between barriers."""
+    heads = g.sh.HEADS_PER_K
     bplan = ba_plan(w)
     fx.barrier()
-    if g.tid < 6:
+    if g.tid < 2 * heads:
         tot = lds_ld(lds + P_AT + g.tid * bplan.splits)
         for s in range_constexpr(1, bplan.splits):
             tot = tot + lds_ld(lds + P_AT + g.tid * bplan.splits + s)
         tot = bf16_round(tot)
-        vh = kh * HEADS_PER_K + g.tid % 3
+        vh = kh * heads + g.tid % heads
         a_log = ld(w.a_log, vh, fx.Float32)
         dt = bf_lo(ld(w.dt_bias, vh // 2, fx.Int32) >> ((vh % 2) * 16))
-        gate = (g.tid < 3).select(sigmoid(tot), exp(-exp(a_log) * softplus(tot + dt)))
+        gate = (g.tid < heads).select(
+            sigmoid(tot), exp(-exp(a_log) * softplus(tot + dt))
+        )
         lds_st(lds + G_AT + g.tid, gate)
     fx.barrier()
 
@@ -737,6 +752,8 @@ def _gates(g, w, lds, kh):
 def stage_tagged(g, w, b, lds, rows: int, row, kh, tag):
     """`stage_unit` from the projection's tagged pairs (`proj`): every
     thread polls its four q | k, v or z values and its gate partial together."""
+    heads = g.sh.HEADS_PER_K
+    z0 = 64 + 32 * heads  # the first thread of z
     bplan = ba_plan(b)
     t = g.tid
     scale = fx.Float32(1.0 / math.sqrt(GDN_DK))
@@ -744,13 +761,13 @@ def stage_tagged(g, w, b, lds, rows: int, row, kh, tag):
         kh * GDN_DK + t * 4,
         (t < 64).select(
             b.KEY_DIM + kh * GDN_DK + (t - 32) * 4,
-            (t < 160).select(
-                2 * b.KEY_DIM + kh * 3 * GDN_DV + (t - 64) * 4,
-                b.CONV_DIM + kh * 3 * GDN_DV + (t - 160) * 4,
+            (t < z0).select(
+                2 * b.KEY_DIM + kh * heads * GDN_DV + (t - 64) * 4,
+                b.CONV_DIM + kh * heads * GDN_DV + (t - z0) * 4,
             ),
         ),
     )
-    live = t < 6 * bplan.splits
+    live = t < 2 * heads * bplan.splits
     gate_at = live.select(_gate_partial(g, b, rows, row, kh), i32(0))
     got = tagged.poll(
         g, [(b.qkv, (row * b.QKVZ + qrow) // 2, 2), (b.ba, gate_at, 1)], tag
@@ -765,7 +782,7 @@ def stage_tagged(g, w, b, lds, rows: int, row, kh, tag):
             fx.Vector.from_elements([x[e] * r for e in range(4)], fx.Float32),
         )
     else:
-        at = (t < 160).select(V_AT + (t - 64) * 4, Z_AT + (t - 160) * 4)
+        at = (t < z0).select(V_AT + (t - 64) * 4, Z_AT + (t - z0) * 4)
         lds_st(lds + at, fx.Vector.from_elements(x, fx.Float32))
     if live:
         lds_st(lds + P_AT + t, got[1][0].bitcast(fx.Float32))
@@ -807,11 +824,12 @@ def head(g, b, nw, h, hb, at, q, k, lds, i_head, row, vh, rp, kq, eps, tag=None)
     thread's 16 rows of 4 keys, loaded), stored back in place; then the gated
     RMSNorm of the head's output into `core`. `k . h` of each row is
     reduced by halving (`_halve`) and broadcast to the row's lanes through
-    the wave's LDS words (`B_AT`); `q . h` stays in the lanes that hold it."""
+    the wave's LDS words (`b_at`); `q . h` stays in the lanes that hold it."""
+    sh = g.sh
     beta = lds_ld(lds + G_AT + i_head)
-    decay = lds_ld(lds + G_AT + 3 + i_head)
+    decay = lds_ld(lds + G_AT + sh.HEADS_PER_K + i_head)
     vl, zl, nl = lds + V_AT + i_head * GDN_DV, lds + Z_AT + i_head * GDN_DV, lds + N_AT
-    bl = lds + B_AT + g.wave * 32 + rp * 16  # this half-wave's 16 rows
+    bl = lds + b_at(sh) + g.wave * 32 + rp * 16  # this half-wave's 16 rows
     x = [[h[i][e] * decay for e in range(4)] for i in range(ROWS_PER_THREAD)]
     kv = _halve(
         [
@@ -856,10 +874,10 @@ def head(g, b, nw, h, hb, at, q, k, lds, i_head, row, vh, rp, kq, eps, tag=None)
     else:
         # the head's outputs gathered, then published as tagged bf16 pairs
         if kq % 2 == 0:
-            lds_st(lds + Y_AT + v, o * rr * nw * sigmoid(lds_ld(zl + v)))
+            lds_st(lds + y_at(sh) + v, o * rr * nw * sigmoid(lds_ld(zl + v)))
         fx.barrier()
         if g.tid < GDN_DV // 4:
-            ys = lds_ld(lds + Y_AT + g.tid * 4, 4, fx.Float32)
+            ys = lds_ld(lds + y_at(sh) + g.tid * 4, 4, fx.Float32)
             tagged.put(
                 b.core,
                 (row * b.VALUE_DIM + vh * GDN_DV) // 2 + g.tid * 2,
@@ -891,11 +909,11 @@ class GatedCore(tiled.Source):
 
 def out(g, gemm, weights, source, part, tile, xch, k: int, fold0: int, pending=None):
     """`source @ weights.T` (K = `k`) to the exchange `xch`: each
-    64-column group's last arriving unit sums its six slices into the LDS
+    64-column group's last arriving unit sums its slices into the LDS
     `tile` and pushes the group's lines. `pending`: the first unit's
     weights, at the resident widths `tiled.issue_unit`'s of `weights` and
-    `out_plan(k)`, else the CTA's `tiled.unit_preload` of them."""
-    plan = out_plan(k)
+    `out_plan(sh, k)`, else the CTA's `tiled.unit_preload` of them."""
+    plan = out_plan(g.sh, k)
 
     def finish(group, first, lane, acc):
         tile.put_acc(first - group * ex_.COLS, lane, acc, gemm.tiles)

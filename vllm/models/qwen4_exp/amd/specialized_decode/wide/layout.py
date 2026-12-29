@@ -1,21 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The shapes the wide kernels are compiled for: Qwen3.8-Flash-Next, one rank's
-share at TP1 or TP2 (`shard`). `SHAPES` is what the runtime checks the
-checkpoint's text config against; every other constant follows from it."""
+"""The shapes the wide kernels are compiled for: a model's sizes (`Model`) and
+one rank's share of them (`shard`). `Model.SHAPES` is what the runtime checks
+the checkpoint's text config against; every other size follows from it."""
 
 import functools
 from typing import NamedTuple
 
 TPS = (1, 2)  # the tensor parallel sizes the kernels are built for
 
-# the checkpoint's text config (``SHAPE_NAMES``), TP-independent
-HIDDEN = 2560
+# the text config's sizes that every model shares
 HC = 4  # hyper-connection streams
-LOWRANK = 320  # the gated residual's low-rank width
-GDN_NK, GDN_NV, GDN_DK, GDN_DV, CONV_TAPS = 16, 48, 128, 128, 4
-QSA_HEADS, QSA_KV_HEADS, QSA_DIM = 24, 2, 256
-EXPERTS, TOPK, MOE_INTER, SHARED_INTER = 512, 10, 640, 640
+GDN_NK, GDN_DK, GDN_DV, CONV_TAPS = 16, 128, 128, 4
+QSA_KV_HEADS, QSA_DIM = 2, 256
 MAX_LAYERS = 48
 
 SHAPE_NAMES = (
@@ -35,32 +32,6 @@ SHAPE_NAMES = (
     "moe_intermediate_size",
     "shared_expert_intermediate_size",
 )
-SHAPES = (
-    HIDDEN,
-    HC,
-    LOWRANK,
-    GDN_NK,
-    GDN_NV,
-    GDN_DK,
-    GDN_DV,
-    CONV_TAPS,
-    QSA_HEADS,
-    QSA_KV_HEADS,
-    QSA_DIM,
-    EXPERTS,
-    TOPK,
-    MOE_INTER,
-    SHARED_INTER,
-)
-
-# derived, one rank's
-HC_HIDDEN = HC * HIDDEN  # the multi-stream state's width
-INJECT = LOWRANK  # first injection row of the merged down + inject weight
-DOWN_ROWS = 336  # [down 320 | inject 4 | pad 12]: vLLM pads the merged rows to 16
-
-SLOTS = TOPK + 1  # a row's routed experts, then the shared one (expert 512)
-E_ALL = EXPERTS + 1  # routed experts + the fused shared expert
-assert SHARED_INTER == MOE_INTER  # the shared expert runs as routed expert 512
 
 # the execution model: one CTA per CU, all co-resident; the grids the kernels
 # are planned for: 256 CUs (MI355X, TP1 or TP2), 128 (MI350P, TP1)
@@ -95,8 +66,58 @@ MIN_TOKENS = 1
 _MAX_TOKENS = {1: 128 if BLOCKS == 128 else 64, 2: 192}
 
 
+class Model(NamedTuple):
+    """The sizes in which the models differ, TP-independent, and by TP the
+    widest step the kernels run."""
+
+    HIDDEN: int
+    LOWRANK: int  # the gated residual's low-rank width
+    GDN_NV: int  # value heads
+    QSA_HEADS: int
+    EXPERTS: int
+    TOPK: int
+    MOE_INTER: int  # the shared expert's too: it runs as routed expert EXPERTS
+    MAX_TOKENS: dict[int, int]
+
+    @property
+    def SHAPES(self) -> tuple[int, ...]:
+        """The text config's `SHAPE_NAMES`."""
+        return (
+            self.HIDDEN,
+            HC,
+            self.LOWRANK,
+            GDN_NK,
+            self.GDN_NV,
+            GDN_DK,
+            GDN_DV,
+            CONV_TAPS,
+            self.QSA_HEADS,
+            QSA_KV_HEADS,
+            QSA_DIM,
+            self.EXPERTS,
+            self.TOPK,
+            self.MOE_INTER,
+            self.MOE_INTER,
+        )
+
+
+FLASH_NEXT = "Qwen3.8-Flash-Next"
+MODELS = {
+    FLASH_NEXT: Model(
+        HIDDEN=2560,
+        LOWRANK=320,
+        GDN_NV=48,
+        QSA_HEADS=24,
+        EXPERTS=512,
+        TOPK=10,
+        MOE_INTER=640,
+        MAX_TOKENS=_MAX_TOKENS,
+    ),
+}
+
+
 class Shard(NamedTuple):
-    """A rank's share of the model at tensor parallel size `TP` (`shard`), and
+    """A rank's share of a model at tensor parallel size `TP` (`shard`), and
     the widest step the kernels run at it."""
 
     TP: int
@@ -111,15 +132,27 @@ class Shard(NamedTuple):
     QSA_CORE: int  # o_proj's input width
     RI: int  # an expert's intermediate rows
     MAX_TOKENS: int  # rows a step: capture sizes up to it get a build
+    # the same on every rank
+    HIDDEN: int
+    HC_HIDDEN: int  # the multi-stream state's width
+    LOWRANK: int
+    DOWN_ROWS: int  # [down | inject | pad]: vLLM pads the merged rows to 16
+    HEADS_PER_K: int  # value heads a key head serves
+    EXPERTS: int
+    E_ALL: int  # routed experts + the fused shared expert
+    TOPK: int
+    SLOTS: int  # a row's routed experts, then the shared one
 
 
 @functools.cache
-def shard(tp: int) -> Shard:
-    """The rank's share at `tp`; ValueError for a TP the kernels are not built
-    for (`TPS`)."""
-    if tp not in TPS:
-        raise ValueError(f"TP {tp}: the kernels are built for TP in {TPS}")
-    nk, nv = GDN_NK // tp, GDN_NV // tp
+def shard(tp: int, model: str = FLASH_NEXT) -> Shard:
+    """The rank's share of `MODELS[model]` at `tp`; ValueError for a TP the
+    kernels are not built for."""
+    m = MODELS[model]
+    if tp not in m.MAX_TOKENS:
+        tps = tuple(m.MAX_TOKENS)
+        raise ValueError(f"TP {tp}: the kernels are built for TP in {tps}")
+    nk, nv = GDN_NK // tp, m.GDN_NV // tp
     key_dim, value_dim = nk * GDN_DK, nv * GDN_DV
     return Shard(
         TP=tp,
@@ -130,13 +163,22 @@ def shard(tp: int) -> Shard:
         QKVZ=2 * key_dim + 2 * value_dim,
         CONV_DIM=2 * key_dim + value_dim,
         BA=2 * nv,
-        QKV=(2 * QSA_HEADS + 2 * QSA_KV_HEADS) // tp * QSA_DIM,
-        QSA_CORE=QSA_HEADS // tp * QSA_DIM,
-        RI=MOE_INTER // tp,
-        MAX_TOKENS=_MAX_TOKENS[tp],
+        QKV=(2 * m.QSA_HEADS + 2 * QSA_KV_HEADS) // tp * QSA_DIM,
+        QSA_CORE=m.QSA_HEADS // tp * QSA_DIM,
+        RI=m.MOE_INTER // tp,
+        MAX_TOKENS=m.MAX_TOKENS[tp],
+        HIDDEN=m.HIDDEN,
+        HC_HIDDEN=HC * m.HIDDEN,
+        LOWRANK=m.LOWRANK,
+        DOWN_ROWS=(m.LOWRANK + HC + 15) // 16 * 16,
+        HEADS_PER_K=m.GDN_NV // GDN_NK,
+        EXPERTS=m.EXPERTS,
+        E_ALL=m.EXPERTS + 1,
+        TOPK=m.TOPK,
+        SLOTS=m.TOPK + 1,
     )
 
 
-# the widest step of any TP: it sizes the exchange mailbox and the MoE's split
-# marks, which every build shares
-MAX_TOKENS = max(shard(tp).MAX_TOKENS for tp in TPS)
+# the widest step of any model and TP: it sizes the exchange mailbox and the
+# MoE's split marks, which every build shares
+MAX_TOKENS = max(n for m in MODELS.values() for n in m.MAX_TOKENS.values())

@@ -56,11 +56,11 @@ def allreduce_codec(tp: int, rows: int = L.MAX_TOKENS) -> str:
     a round trip through the rank's own mailbox and vLLM runs no all-reduce,
     so INT4 lines would only lose accuracy: bf16. Above TP1, QuickReduce's
     INT4 codec only when `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "INT4"` and
-    the bf16 payload (`rows * L.HIDDEN * 2`) satisfies QuickReduce's TP2
+    the bf16 payload (`rows * HIDDEN * 2`) satisfies QuickReduce's TP2
     byte-size thresholds, else exact bf16 lines."""
     if tp == 1 or envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION != "INT4":
         return "bf16"
-    payload_bytes = rows * L.HIDDEN * 2
+    payload_bytes = rows * L.shard(tp).HIDDEN * 2
     max_mb = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
     if max_mb is not None and payload_bytes > max_mb * 1024 * 1024:
         return "bf16"
@@ -102,7 +102,9 @@ class Launcher:
         self.scratch = torch.zeros(
             K.scratch_bytes(self.shard, widths), dtype=torch.uint8, device=dev
         )
-        self.x = torch.empty(max(widths), L.HIDDEN, dtype=torch.bfloat16, device=dev)
+        self.x = torch.empty(
+            max(widths), self.shard.HIDDEN, dtype=torch.bfloat16, device=dev
+        )
         # qsa_front's projections of x: qkv_proj's and index_qk_proj's outputs
         self.qkv = torch.empty(
             max(widths), self.shard.QKV, dtype=torch.bfloat16, device=dev
@@ -117,7 +119,7 @@ class Launcher:
         self.epoch = torch.zeros(4, dtype=torch.int32, device=dev)
         # collective: every TP rank builds its executor at the same point
         self.peers = PeerBuffer(
-            PEER_HEAD + exchange.mailbox_bytes(tp), group, rank, tp, dev
+            PEER_HEAD + exchange.mailbox_bytes(self.shard), group, rank, tp, dev
         )
         peer_bytes = self.peers.bytes
         assert peer_bytes is not None

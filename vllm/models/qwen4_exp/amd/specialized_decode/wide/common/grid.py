@@ -82,7 +82,7 @@ class Grid(TraceInvariant):
     health words; `alarm`: this rank's flag word on the output rank (0:
     none); `scratch`: an LDS word the CTA's threads share verdicts in;
     `layer` and `launch` (`abi.launch_id`, a trace-time int) go into a
-    record."""
+    record; `sh`: the build's sizes (`layout.Shard`)."""
 
     def __init__(
         self,
@@ -96,7 +96,9 @@ class Grid(TraceInvariant):
         scratch,
         layer=0,
         launch=0,
+        sh=None,
     ):
+        self.sh = sh
         self.tid = fx.Int32(tid)
         self.bid = fx.Int32(bid)
         self.lane = self.tid % fx.Int32(64)

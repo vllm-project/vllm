@@ -52,11 +52,9 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.plan import (
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
     BLOCKS,
+    FLASH_NEXT,
     HC,
-    HIDDEN,
-    LOWRANK,
     MAX_TOKENS,
-    SLOTS,
     THREADS,
     shard,
 )
@@ -89,13 +87,14 @@ class LayerBuild:
     gdn_eps: float = 1e-6
     trace: bool = False  # CTA 0 stamps the clock at every phase end (``phase_names``)
     allreduce: str = "bf16"  # the TP exchange's line codec (``exchange.CODECS``)
+    model: str = FLASH_NEXT  # the sizes (``layout.MODELS``)
 
     def __post_init__(self):
         if self.kind not in KINDS:
             raise ValueError(f"layer kind {self.kind!r}")
         if self.allreduce not in ex_.CODECS:
             raise ValueError(f"all-reduce codec {self.allreduce!r}")
-        cap = shard(self.tp).MAX_TOKENS
+        cap = shard(self.tp, self.model).MAX_TOKENS
         if not 1 <= self.tokens <= cap:
             raise ValueError(f"{self.tokens} rows at TP{self.tp}: 1 to {cap}")
 
@@ -182,11 +181,11 @@ def phase_names(key) -> list[str]:
 
 def _part_words(sh, rows: int) -> int:
     plans = [
-        hc.down_plan(rows),
+        hc.down_plan(sh, rows),
         gdn.proj_plan(sh),
-        gdn.out_plan(sh.VALUE_DIM),
-        gdn.out_plan(sh.QSA_CORE),
-        moe.router_plan(),
+        gdn.out_plan(sh, sh.VALUE_DIM),
+        gdn.out_plan(sh, sh.QSA_CORE),
+        moe.router_plan(sh),
     ]
     return max(p.partial_words(rows) for p in plans)
 
@@ -194,16 +193,16 @@ def _part_words(sh, rows: int) -> int:
 def _resident_chunks(sh) -> int:
     """K chunks of the longest GEMM unit, which a resident stage holds."""
     plans = [
-        hc.down_plan(1),
+        hc.down_plan(sh, 1),
         gdn.proj_plan(sh),
         gdn.ba_plan(sh),
-        gdn.out_plan(sh.VALUE_DIM),
-        gdn.out_plan(sh.QSA_CORE),
-        moe.router_plan(),
+        gdn.out_plan(sh, sh.VALUE_DIM),
+        gdn.out_plan(sh, sh.QSA_CORE),
+        moe.router_plan(sh),
         qsa_.qkv_plan(sh),
-        qsa_.ix_plan(),
+        qsa_.ix_plan(sh),
     ]
-    return max([p.per for p in plans] + [hc.UP_CHUNKS])
+    return max([p.per for p in plans] + [hc.up_chunks(sh)])
 
 
 def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
@@ -212,27 +211,27 @@ def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
     widest step, so every width's marks share one zeroed region that nothing
     else writes."""
     sizes = {
-        "split": MAX_TOKENS * SLOTS * 4,
+        "split": MAX_TOKENS * sh.SLOTS * 4,
         "rrms": rows * HC * 4,
         "inj_a": rows * HC * 4,
         "inj_m": rows * HC * 4,
-        "down": rows * LOWRANK * 2,
+        "down": rows * sh.LOWRANK * 2,
         "qkv": gdn.handoff_words(sh, rows)[0] * 4,
         "z": rows * sh.VALUE_DIM * 2,
         "ba": gdn.handoff_words(sh, rows)[1] * 4,
         "core": gdn.handoff_words(sh, rows)[2] * 4,
         "part": _part_words(sh, rows) * 4,
         # out_proj's partials where it shares a phase with the projection
-        "opart": gdn.out_plan(sh.VALUE_DIM).partial_words(rows) * 4
+        "opart": gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows) * 4
         if tiled.resident(rows)
         else 0,
-        "route": 2 * rows * SLOTS * 4,
-        "x4": rows * HIDDEN // 8 * 4,
-        "x4s": rows * HIDDEN // 32 * 4,
-        "mpart": rows * SLOTS * HIDDEN * 4,
-        "mpart2": rows * SLOTS * HIDDEN * 4,
-        "mixp": hc.mix_words(rows)[0] * 4,
-        "mixd": hc.mix_words(rows)[1] * 4,
+        "route": 2 * rows * sh.SLOTS * 4,
+        "x4": rows * sh.HIDDEN // 8 * 4,
+        "x4s": rows * sh.HIDDEN // 32 * 4,
+        "mpart": rows * sh.SLOTS * sh.HIDDEN * 4,
+        "mpart2": rows * sh.SLOTS * sh.HIDDEN * 4,
+        "mixp": hc.mix_words(sh, rows)[0] * 4,
+        "mixd": hc.mix_words(sh, rows)[1] * 4,
     }
     out, off = {}, 0
     for name, n in sizes.items():
@@ -286,10 +285,10 @@ def build(key: LayerBuild):
     if key in _BUILDS:
         return _BUILDS[key]
     S, tp = key.tokens, key.tp
-    sh = shard(tp)
-    shape = moe.Shape(S, key.rip, sh.RI)
+    sh = shard(tp, key.model)
+    shape = moe.Shape(S, key.rip, sh)
     MoeLds = moe.lds_struct(shape)
-    aux_words = max(hc.up_lds_words(S), ex_.GroupTile.words(S), gdn.recur_lds_words())
+    aux_words = max(hc.up_lds_words(S), ex_.GroupTile.words(S), gdn.recur_lds_words(sh))
     chunks = _resident_chunks(sh)
 
     @fx.struct
@@ -378,12 +377,13 @@ def build(key: LayerBuild):
             sm.word.ptr,
             layer,
             launch_id(key.kind, S),
+            sh,
         )
         prologue(g)
         scr = Scratch(scratch, sh, S)
         aux_f32 = fx.recast_iter(fx.Float32, gl.aux.ptr)
         gemm = tiled.Gemm(gl.stage.ptr, S, tid, chunks=chunks)
-        up_gemm = tiled.Gemm(gl.stage.ptr, S, tid, k_total=LOWRANK, chunks=chunks)
+        up_gemm = tiled.Gemm(gl.stage.ptr, S, tid, k_total=sh.LOWRANK, chunks=chunks)
         bases = [ld_ptr64(peers, r) for r in range(tp)]
         own = bases[0]
         for r in fx.range_constexpr(1, tp):
@@ -411,7 +411,7 @@ def build(key: LayerBuild):
         def exchange(kind: int):
             slot = (layer % 2) * 2 + kind
             tag = ep * 128 + layer * 2 + kind + 1
-            return ex_.Exchange(bases, own, rank, tp, slot, tag, S, key.allreduce)
+            return ex_.Exchange(bases, own, rank, sh, slot, tag, S, key.allreduce)
 
         # Past ``tiled.RESIDENT_MAX`` and up to ``tiled.PRELOAD_ROWS``, a GEMM
         # phase's static weights are issued in an earlier phase, where the grid
@@ -476,7 +476,7 @@ def build(key: LayerBuild):
             xch = exchange(ATTN)
             tile = ex_.GroupTile(gl.aux.ptr, S)
             gdn.out(g, gemm, weights, source, part, tile, xch, k, fold0, pending)
-            pre_down = ahead(hc.down_weights(m_di), hc.down_plan(S))
+            pre_down = ahead(hc.down_weights(sh, m_di), hc.down_plan(sh, S))
             hc.combine(g, xch, state, scr.inj_a, scr.rrms, S, key.hc_eps)
             issued = end_phase(name, lambda: hc.mix_issue(g, m_di, m_up, S))
             return issued if tiled.resident(S) else pre_down
@@ -484,7 +484,7 @@ def build(key: LayerBuild):
         def mlp_half(pending):
             mw = moe.Weights(w_gate, w13, w13s, w2, w2s)
             pre = moe.prefetch(g, shape, mw)  # in flight through the mix
-            router_w = (moe.router_weights(w_gate), moe.router_plan())
+            router_w = (moe.router_weights(sh, w_gate), moe.router_plan(sh))
             routed = mix(
                 "mlp", MLP, m_norm, m_di, m_up, scr.inj_m, pending, nxt=router_w
             )
@@ -515,7 +515,7 @@ def build(key: LayerBuild):
 
         down_w = None
         if const_expr(key.stats):
-            pre_attn = ahead(hc.down_weights(a_di), hc.down_plan(S))
+            pre_attn = ahead(hc.down_weights(sh, a_di), hc.down_plan(sh, S))
             hc.stats(g, state, scr.rrms, S, key.hc_eps)
             issued = end_phase("stats", lambda: hc.mix_issue(g, a_di, a_up, S))
             down_w = issued if tiled.resident(S) else pre_attn
@@ -562,7 +562,7 @@ def build(key: LayerBuild):
                 (gdn.proj_weights(w), gdn.proj_plan(sh)),
             )
             out_w = tiled.Fp4Weights(
-                w_out, w_out_s, HIDDEN, sh.VALUE_DIM, key.out_shuffled
+                w_out, w_out_s, sh.HIDDEN, sh.VALUE_DIM, key.out_shuffled
             )
             if const_expr(tiled.resident(S)):
                 # one phase: the recurrence polls the projection's tagged
@@ -570,7 +570,9 @@ def build(key: LayerBuild):
                 # before the recurrence, to land under it)
                 gtag = ep * 128 + layer * 2 + 1
                 gdn.proj(g, gemm, w, b, S, 0, proj_w, gtag)
-                pending = tiled.issue_unit(bid, tid, out_w, gdn.out_plan(sh.VALUE_DIM))
+                pending = tiled.issue_unit(
+                    bid, tid, out_w, gdn.out_plan(sh, sh.VALUE_DIM)
+                )
                 gdn.recur(g, w, b, aux_f32, S, key.gdn_eps, None, gtag)
                 source = tagged.Pairs(g, scr.core, sh.VALUE_DIM, gtag)
                 name = "gdn+out+allreduce+combine"
@@ -581,7 +583,7 @@ def build(key: LayerBuild):
                 gdn.proj(g, gemm, w, b, S, 0, proj_w)
                 end_phase("gdn_proj+conv")
                 # lands under the recurrence
-                pending = ahead(out_w, gdn.out_plan(sh.VALUE_DIM))
+                pending = ahead(out_w, gdn.out_plan(sh, sh.VALUE_DIM))
                 gdn.recur(g, w, b, aux_f32, S, key.gdn_eps)
                 end_phase("gdn_recur")
                 source = tiled.Source(scr.core, sh.VALUE_DIM)  # type: ignore[assignment]
@@ -590,7 +592,7 @@ def build(key: LayerBuild):
             mlp_half(back(out_w, source, sh.VALUE_DIM, pending, name, part, fold0))
         if const_expr(key.kind == "qsa_back"):
             pending = back(
-                tiled.Bf16Weights(w_out, HIDDEN, sh.QSA_CORE),
+                tiled.Bf16Weights(w_out, sh.HIDDEN, sh.QSA_CORE),
                 gdn.GatedCore(attn, gate, sh.QSA_CORE),
                 sh.QSA_CORE,
             )

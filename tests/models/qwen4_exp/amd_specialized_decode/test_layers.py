@@ -52,6 +52,7 @@ pytest.importorskip("aiter")
 from tests.models.qwen4_exp.amd_specialized_decode import reference as ref  # noqa: E402
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L  # noqa: E402
 
+SIZES = L.shard(1)  # the sizes that no TP changes
 CAPTURE_WIDTHS = [1, 5, 8, 16, 48]
 # 3-layer worst-row rel L2 vs exact f64; measured at widths 1-48: <=5.6e-2 on
 # MI355X at TP1 and TP2, <=5.7e-2 on MI350X at TP1
@@ -97,24 +98,10 @@ def _make_vllm_config(capture_sizes: list[int], tp: int):
     text_cfg = Qwen4ExpTextConfig(  # type: ignore[call-arg]
         vocab_size=256,
         eos_token_id=0,
-        hidden_size=L.HIDDEN,
-        intermediate_size=L.MOE_INTER,
-        hc_count=L.HC,
-        hc_lowrank=L.LOWRANK,
+        **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES)),
+        intermediate_size=L.MODELS[L.FLASH_NEXT].MOE_INTER,
         num_hidden_layers=3,
         layer_types=["linear_attention", "linear_attention", "indexed_attention"],
-        linear_num_key_heads=L.GDN_NK,
-        linear_num_value_heads=L.GDN_NV,
-        linear_key_head_dim=L.GDN_DK,
-        linear_value_head_dim=L.GDN_DV,
-        linear_conv_kernel_dim=L.CONV_TAPS,
-        num_attention_heads=L.QSA_HEADS,
-        num_key_value_heads=L.QSA_KV_HEADS,
-        head_dim=L.QSA_DIM,
-        num_experts=L.EXPERTS,
-        num_experts_per_tok=L.TOPK,
-        moe_intermediate_size=L.MOE_INTER,
-        shared_expert_intermediate_size=L.SHARED_INTER,
         norm_topk_prob=True,
         output_gate_type="sigmoid",
         indexer_n_heads=4,
@@ -590,9 +577,9 @@ def _ref_model_f64(
             ahc.hc_norm.weight.cpu(),
             ahc.input_mix_weight_down_block_inject.weight.cpu(),
             ahc.input_mix_weight_up.weight.cpu(),
-            torch.zeros(rows, L.HIDDEN, dtype=torch.float64),
+            torch.zeros(rows, SIZES.HIDDEN, dtype=torch.float64),
             L.HC,
-            L.LOWRANK,
+            SIZES.LOWRANK,
             eps,
         )
         if layer.layer_type == "linear_attention":
@@ -713,8 +700,10 @@ def _ref_model_f64(
         y_d = y_loc.to(dev)
         dist.all_reduce(y_d, group=tp_group)
         y_attn = y_d.cpu()
-        state = state.view(rows, L.HC, L.HIDDEN) + y_attn[:, None, :] * inj_a[..., None]
-        state = state.view(rows, L.HC_HIDDEN)
+        state = (
+            state.view(rows, L.HC, SIZES.HIDDEN) + y_attn[:, None, :] * inj_a[..., None]
+        )
+        state = state.view(rows, SIZES.HC_HIDDEN)
 
         mhc = layer.mlp_hyper_connection
         mixed_m, inj_m, _, _, _ = ref.gated_residual(
@@ -722,9 +711,9 @@ def _ref_model_f64(
             mhc.hc_norm.weight.cpu(),
             mhc.input_mix_weight_down_block_inject.weight.cpu(),
             mhc.input_mix_weight_up.weight.cpu(),
-            torch.zeros(rows, L.HIDDEN, dtype=torch.float64),
+            torch.zeros(rows, SIZES.HIDDEN, dtype=torch.float64),
             L.HC,
-            L.LOWRANK,
+            SIZES.LOWRANK,
             eps,
         )
         rip = experts_rip(layer.mlp)
@@ -732,24 +721,28 @@ def _ref_model_f64(
         w13d, w2d = _dequant_moe_weights(layer.mlp.experts.routed_experts)
         moe_fn = ref.exact_moe if exact_activations else ref.moe
         y_mlp_loc, _, _ = moe_fn(
-            mixed_m, w_gate, w13d, w2d, L.EXPERTS, L.TOPK, sh.RI, rip
+            mixed_m, w_gate, w13d, w2d, SIZES.EXPERTS, SIZES.TOPK, sh.RI, rip
         )
         ym_d = y_mlp_loc.to(dev)
         dist.all_reduce(ym_d, group=tp_group)
         y_mlp = ym_d.cpu()
-        state = state.view(rows, L.HC, L.HIDDEN) + y_mlp[:, None, :] * inj_m[..., None]
-        state = state.view(rows, L.HC_HIDDEN)
+        state = (
+            state.view(rows, L.HC, SIZES.HIDDEN) + y_mlp[:, None, :] * inj_m[..., None]
+        )
+        state = state.view(rows, SIZES.HC_HIDDEN)
 
     mixer = model.model.hyper_connection_mixer
-    x_f = state.double().view(rows, L.HC, L.HIDDEN)
+    x_f = state.double().view(rows, L.HC, SIZES.HIDDEN)
     rrms = torch.rsqrt(x_f.pow(2).mean(-1) + mixer.config.rms_norm_eps)
     yn = x_f * rrms[..., None]
-    hc_w = mixer.hc_norm.weight.cpu().double().view(L.HC, L.HIDDEN)
-    xn = ref.bf(yn + yn * hc_w).view(rows, L.HC_HIDDEN)
+    hc_w = mixer.hc_norm.weight.cpu().double().view(L.HC, SIZES.HIDDEN)
+    xn = ref.bf(yn + yn * hc_w).view(rows, SIZES.HC_HIDDEN)
     dn = ref.bf(xn @ mixer.input_mix_weight_down.weight.cpu().double().T)
     low = ref.bf(torch.nn.functional.silu(dn / L.HC))
     gate = ref.bf(low @ mixer.input_mix_weight_up.weight.cpu().double().T)
-    return ref.bf((torch.sigmoid(gate) * xn).view(rows, L.HC, L.HIDDEN).sum(1) / L.HC)
+    return ref.bf(
+        (torch.sigmoid(gate) * xn).view(rows, L.HC, SIZES.HIDDEN).sum(1) / L.HC
+    )
 
 
 def _builds(decode) -> set:
@@ -1009,7 +1002,7 @@ def _worker(rank: int, port: int, tp: int, late: bool = False) -> None:
                 assert model.plan_specialized_decode(ids, pos, None) is None
                 fb_out = model(ids, pos)
             torch.accelerator.synchronize()
-            assert fb_out.shape == (fb_rows, L.HIDDEN)
+            assert fb_out.shape == (fb_rows, SIZES.HIDDEN)
             assert decode.launch.epoch[0].item() == prev_epoch
             assert run_calls == prev_calls
 

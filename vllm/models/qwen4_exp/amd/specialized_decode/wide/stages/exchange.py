@@ -27,7 +27,7 @@ payload on the link (bf16 lines), where tagged pairs would carry half.
 
 A rank's mailbox (uncached, peer-mapped): `SLOTS` slots, a slot a row per
 source rank of the widest step's payload, then one flag a line at a fixed
-offset (`FLAGS_AT`): a flag word is never a narrower or wider step's
+offset (`flags_at`): a flag word is never a narrower or wider step's
 payload, so it only ever holds a tag. A layer's two
 exchanges (attention, MLP) and the layer's parity pick the slot: a rank can be
 at most one layer ahead of its peer, so a slot is never rewritten before every
@@ -62,7 +62,6 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import (
     unpack_bf16x8,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-    HIDDEN,
     MAX_TOKENS,
     WAVES,
 )
@@ -72,8 +71,11 @@ TOKENS = 8  # tokens of a line
 LINE_DWORDS = 256  # a bf16 line
 INT4_LINE_DWORDS = 80  # an int4 line: 64 code dwords, then 2 scale dwords a token
 CODECS = ("bf16", "int4")
-GROUPS = HIDDEN // COLS
 SLOTS = 4
+
+
+def groups(sh) -> int:
+    return sh.HIDDEN // COLS
 
 
 def line_words(codec: str) -> int:
@@ -84,53 +86,48 @@ def lines_per_group(rows: int) -> int:
     return -(-rows // TOKENS)
 
 
-def payload_words(rows: int = MAX_TOKENS, codec: str = "bf16") -> int:
-    return GROUPS * lines_per_group(rows) * line_words(codec)
+def payload_words(sh, rows: int = MAX_TOKENS, codec: str = "bf16") -> int:
+    return groups(sh) * lines_per_group(rows) * line_words(codec)
 
 
-def flag_words(rows: int = MAX_TOKENS) -> int:
-    return GROUPS * lines_per_group(rows)
+def flag_words(sh, rows: int = MAX_TOKENS) -> int:
+    return groups(sh) * lines_per_group(rows)
 
 
-# a source rank's flags: past the widest payload (the bf16 lines, the larger)
-FLAGS_AT = payload_words()
+def flags_at(sh) -> int:
+    """A source rank's flags: past the widest payload (the bf16 lines, the larger)."""
+    return payload_words(sh)
 
 
-def row_words() -> int:
+def row_words(sh) -> int:
     """A source rank's row of a slot: payload, flags, padded to 64 dwords."""
-    return (FLAGS_AT + flag_words() + 63) // 64 * 64
+    return (flags_at(sh) + flag_words(sh) + 63) // 64 * 64
 
 
-def mailbox_bytes(tp: int) -> int:
-    return SLOTS * tp * row_words() * 4
+def mailbox_bytes(sh) -> int:
+    return SLOTS * sh.TP * row_words(sh) * 4
 
 
 class Exchange(TraceInvariant):
     """One use of the exchange: slot `slot` of every rank's mailbox, this
-    rank `rank` of `tp`, tagged `tag`. `bases`: every rank's mailbox
+    rank `rank` of `sh.TP`, tagged `tag`. `bases`: every rank's mailbox
     base (wave-uniform Int64, rank order), `own`: this rank's."""
 
-    def __init__(
-        self, bases, own, rank, tp: int, slot, tag, rows: int, codec: str = "bf16"
-    ):
+    def __init__(self, bases, own, rank, sh, slot, tag, rows: int, codec: str = "bf16"):
         if codec not in CODECS:
             raise ValueError(f"exchange codec {codec!r}: one of {CODECS}")
-        self.bases, self.own, self.rank, self.tp = (
-            bases,
-            fx.Int64(own),
-            fx.Int32(rank),
-            tp,
-        )
+        self.bases, self.own, self.rank = bases, fx.Int64(own), fx.Int32(rank)
+        self.sh, self.tp = sh, sh.TP
         self.slot, self.tag, self.rows = fx.Int32(slot), fx.Int32(tag), rows
         self.codec, self.words = codec, line_words(codec)
         self.lpg = lines_per_group(rows)
         self.partial = rows % TOKENS != 0  # each group's last line is partial
 
     def _row(self, src):
-        return (self.slot * fx.Int32(self.tp) + src) * fx.Int32(row_words())
+        return (self.slot * fx.Int32(self.tp) + src) * fx.Int32(row_words(self.sh))
 
     def flag_index(self, src, line):
-        return self._row(src) + fx.Int32(FLAGS_AT) + line
+        return self._row(src) + fx.Int32(flags_at(self.sh)) + line
 
     def _line_at(self, group, token):
         line = group * fx.Int32(self.lpg) + token // fx.Int32(TOKENS)
@@ -306,7 +303,7 @@ def push_tile(g, xch, tile, group):
             for base in xch.bases:
                 st(
                     base,
-                    row + fx.Int32(FLAGS_AT) + group * lpg + line,
+                    row + fx.Int32(flags_at(xch.sh)) + group * lpg + line,
                     xch.tag,
                     cm=CM_SYS,
                 )

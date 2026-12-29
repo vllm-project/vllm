@@ -69,7 +69,7 @@ def serves_wide(vllm_config) -> bool:
     if vllm_config.parallel_config.tensor_parallel_size != 1:
         return True
     text = vllm_config.model_config.hf_text_config
-    return getattr(text, "hidden_size", None) == L.HIDDEN
+    return getattr(text, "hidden_size", None) == L.MODELS[L.FLASH_NEXT].HIDDEN
 
 
 def specialized_decode_config(vllm_config) -> DecodeConfig | None:
@@ -199,10 +199,11 @@ def unsupported(vllm_config) -> list[str]:
     reasons = [why for bad, why in checks if bad]
     text = mc.hf_text_config
     shapes = text_shapes(text)
-    if shapes != L.SHAPES:
+    served = L.MODELS[L.FLASH_NEXT].SHAPES
+    if shapes != served:
         reasons.append(
             f"model shapes {shapes} ({', '.join(L.SHAPE_NAMES)}; "
-            f"Qwen3.8-Flash-Next is {L.SHAPES})"
+            f"{L.FLASH_NEXT} is {served})"
         )
     if not getattr(text, "norm_topk_prob", True):
         reasons.append("router weights without top-k renormalization")

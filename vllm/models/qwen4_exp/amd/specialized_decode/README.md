@@ -78,7 +78,7 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
   their GDN state slot is the null block);
 - HC sequence parallelism (`--enable-hc-sp`): stock steps keep their sharded
   layout; specialized steps run every row, including the PLE, on every rank;
-- the checkpoint's shapes (`wide/layout.py`, `SHAPES`) and formats: online
+- the checkpoint's shapes (`wide/layout.py`, `MODELS`) and formats: online
   MXFP4 GDN projections (`--quantization-config.targets` for
   `linear_attn.in_proj_qkv`, `in_proj_z`, `out_proj`) on either AITER FP4
   GEMM layout (ASM: shuffled; Triton: row-major, transposed scales),

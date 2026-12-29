@@ -58,30 +58,37 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import (
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
     BLOCKS,
-    E_ALL,
-    EXPERTS,
-    HIDDEN,
-    SLOTS,
     THREADS,
-    TOPK,
     WAVES,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex_
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import mx, tiled
 
-ROUTER_SPLITS = 20  # 9 row groups x 20 = 180 units
 TILE = 16
 NEG_INF = float("-inf")
-DOWN_TILES = HIDDEN // (WAVES * TILE)  # a wave's 16-row output tiles
 DOWN_BLOCK = 4  # output tiles a down block shares its activation operands over
 STAGE_STRIDE = 4 * TILE + 4  # f32 words a staged output row: 64 columns, 4 pad
 DEPTH = 3  # K steps of loads in flight at the MFMAs (3 beat 6 at 128 rows)
-XGROUPS = HIDDEN // mx.GROUP  # 80 scale groups an input row
-PER = EXPERTS // 64  # a lane's experts in ``route``
 
 
-def router_plan():
-    return tiled.SplitK(E_ALL, HIDDEN, ROUTER_SPLITS)
+def down_tiles(sh) -> int:
+    """A wave's 16-row output tiles."""
+    return sh.HIDDEN // (WAVES * TILE)
+
+
+def xgroups(sh) -> int:
+    """Scale groups an input row."""
+    return sh.HIDDEN // mx.GROUP
+
+
+def route_per(sh) -> int:
+    """A lane's experts in `route`."""
+    return sh.EXPERTS // 64
+
+
+def router_plan(sh):
+    """A unit is one K chunk of a 64-row group."""
+    return tiled.SplitK(sh.E_ALL, sh.HIDDEN, sh.HIDDEN // tiled.CHUNK)
 
 
 def i32(v):
@@ -92,8 +99,9 @@ class Shape:
     """A step's MoE sizes: `rows` tokens, `ri` the experts' intermediate rows a
     rank, `rip` their padded rows (the weights' layout)."""
 
-    def __init__(self, rows: int, rip: int, ri: int):
-        self.rows, self.rip, self.ri = rows, rip, ri
+    def __init__(self, rows: int, rip: int, sh):
+        ri = sh.RI
+        self.sh, self.rows, self.rip, self.ri = sh, rows, rip, ri
         self.up_tiles = ri // TILE // WAVES  # a wave's 16-row tiles of gate and of up
         self.agroups = ri // mx.GROUP  # scale groups an intermediate row
         self.half_tiles = self.up_tiles * WAVES // 2
@@ -101,21 +109,21 @@ class Shape:
         # a K step loads 2 * `up_tiles` 16-byte pieces a lane: three steps in
         # flight spill registers at 10 tiles
         self.up_depth = DEPTH if self.up_tiles <= 5 else 2
-        self.assignments = rows * SLOTS
+        self.assignments = rows * sh.SLOTS
         self.mask_words = -(-rows // 32)
-        self.max_units = min(E_ALL, self.assignments) + self.assignments // TILE
+        self.max_units = min(sh.E_ALL, self.assignments) + self.assignments // TILE
         # LDS words: counts, starts, unit count + pad, token masks, sorted ids
-        self.mask_base = 2 * E_ALL + 8
-        self.token_base = self.mask_base + self.mask_words * E_ALL
+        self.mask_base = 2 * sh.E_ALL + 8
+        self.token_base = self.mask_base + self.mask_words * sh.E_ALL
         self.index_words = self.token_base + self.assignments
-        self.w13_row_bytes = HIDDEN // 2
+        self.w13_row_bytes = sh.HIDDEN // 2
         self.w13_bytes = 2 * rip * self.w13_row_bytes  # an expert's gate+up codes
-        self.w13_scale_cols = (HIDDEN // 32 + 7) // 8 * 8
+        self.w13_scale_cols = (sh.HIDDEN // 32 + 7) // 8 * 8
         self.w13_scale_bytes = 2 * rip * self.w13_scale_cols
         self.w2_row_bytes = rip // 2
-        self.w2_bytes = HIDDEN * self.w2_row_bytes
+        self.w2_bytes = sh.HIDDEN * self.w2_row_bytes
         self.w2_scale_cols = (rip // 32 + 7) // 8 * 8
-        self.w2_scale_bytes = HIDDEN * self.w2_scale_cols
+        self.w2_scale_bytes = sh.HIDDEN * self.w2_scale_cols
         self.down_steps = -(
             -ri // 128
         )  # K steps of the down projection (the rest is padding)
@@ -141,8 +149,8 @@ def lds_words(shape: Shape) -> LdsWords:
         units=3 * shape.max_units,
         scan=8,
         # the gathered rows, or the f32 bridge panel over them if it is larger
-        x=max(TILE * HIDDEN // 8, TILE * shape.ri),
-        xs=TILE * XGROUPS,
+        x=max(TILE * shape.sh.HIDDEN // 8, TILE * shape.ri),
+        xs=TILE * xgroups(shape.sh),
         act=TILE * shape.ri // 8,
         acts=TILE * shape.agroups,
         stage=WAVES * TILE * STAGE_STRIDE,
@@ -154,21 +162,22 @@ def lds_words(shape: Shape) -> LdsWords:
 # --------------------------------------------------------------------------
 
 
-def router_weights(w_gate):
-    return tiled.Bf16Weights(w_gate, E_ALL, HIDDEN)
+def router_weights(sh, w_gate):
+    return tiled.Bf16Weights(w_gate, sh.E_ALL, sh.HIDDEN)
 
 
 def router(g, gemm, w_gate, x, part, pending=None):
-    """The router logits' K-slice partials to `part`. `w_gate`: the 513 x
+    """The router logits' K-slice partials to `part`. `w_gate`: the E_ALL x
     HIDDEN bf16 gate with the shared expert's gate as its last row.
     `pending`: the CTA's `tiled.unit_preload` of `router_weights`."""
-    plan = router_plan()
+    sh = g.sh
+    plan = router_plan(sh)
     tiled.gemm_units(
         g.bid,
         BLOCKS,
         gemm,
-        tiled.Source(x, HIDDEN),
-        router_weights(w_gate),
+        tiled.Source(x, sh.HIDDEN),
+        router_weights(sh, w_gate),
         plan,
         tiled.partial_epilogue(gemm, plan, part),
         pending=pending,
@@ -179,7 +188,7 @@ def router(g, gemm, w_gate, x, part, pending=None):
 def quantize_rows(g, x, x4, x4s, rows: int):
     """`x` [rows, HIDDEN] bf16 as MXFP4: a thread a 32-value group, four code
     words to `x4` and the scale code to `x4s` (a word each)."""
-    groups = rows * XGROUPS
+    groups = rows * xgroups(g.sh)
     # runs of 64 groups a wave, spread (``Grid.spread``)
     for run in range(g.spread, -(-groups // 64), BLOCKS * WAVES):
         unit = run * 64 + g.lane
@@ -209,9 +218,10 @@ def route(g, part, route_buf, rows: int):
     and their renormalized softmax weights; slot TOPK is the shared expert
     with its sigmoid weight. `route_buf`: [rows * SLOTS] ids, then [rows *
     SLOTS] f32 weights."""
-    plan = router_plan()
-    first = g.lane * PER
-    index = [first + i32(p) for p in range(PER)]
+    sh = g.sh
+    plan = router_plan(sh)
+    first = g.lane * route_per(sh)
+    index = [first + i32(p) for p in range(route_per(sh))]
     # mirrored (``Grid.mirror``): off quantize_rows' waves in the same phase
     for row in range(g.mirror, rows, BLOCKS * WAVES):
         vec = [
@@ -223,21 +233,21 @@ def route(g, part, route_buf, rows: int):
                     4,
                     cm=CM_DEV,
                 )
-                for v in range(PER // 4)
+                for v in range(route_per(sh) // 4)
             ]
             for s in range(plan.splits)
         ]
         shared = [
             ld(
                 part,
-                (i32(s * rows) + row) * i32(plan.padded) + EXPERTS,
+                (i32(s * rows) + row) * i32(plan.padded) + sh.EXPERTS,
                 fx.Float32,
                 cm=CM_DEV,
             )
             for s in range(plan.splits)
         ]
         values = []
-        for p in range_constexpr(PER):
+        for p in range_constexpr(route_per(sh)):
             tot = vec[0][p // 4][p % 4]
             for s in range_constexpr(1, plan.splits):
                 tot = tot + vec[s][p // 4][p % 4]
@@ -246,9 +256,9 @@ def route(g, part, route_buf, rows: int):
         for s in range_constexpr(1, plan.splits):
             sg = sg + shared[s]
         picks = []
-        for _j in range_constexpr(TOPK):
+        for _j in range_constexpr(sh.TOPK):
             best_v, best_i = values[0], index[0]
-            for p in range_constexpr(1, PER):
+            for p in range_constexpr(1, route_per(sh)):
                 take = values[p] > best_v
                 best_v = take.select(values[p], best_v)
                 best_i = take.select(index[p], best_i)
@@ -258,27 +268,27 @@ def route(g, part, route_buf, rows: int):
             picks.append((win_v, win_i))
             values = [
                 (index[p] == win_i).select(fx.Float32(NEG_INF), values[p])
-                for p in range(PER)
+                for p in range(route_per(sh))
             ]
         ex = [exp(v - picks[0][0]) for v, _ in picks]
         norm = ex[0]
-        for j in range_constexpr(1, TOPK):
+        for j in range_constexpr(1, sh.TOPK):
             norm = norm + ex[j]
         scale = fx.Float32(1.0) / norm
         if g.lane == 0:
-            base = row * SLOTS
-            for j in range_constexpr(TOPK):
+            base = row * sh.SLOTS
+            for j in range_constexpr(sh.TOPK):
                 st(route_buf, base + j, picks[j][1], CM_DEV)
                 st(
                     route_buf,
-                    rows * SLOTS + base + j,
+                    rows * sh.SLOTS + base + j,
                     (ex[j] * scale).bitcast(fx.Int32),
                     CM_DEV,
                 )
-            st(route_buf, base + TOPK, i32(EXPERTS), CM_DEV)
+            st(route_buf, base + sh.TOPK, i32(sh.EXPERTS), CM_DEV)
             st(
                 route_buf,
-                rows * SLOTS + base + TOPK,
+                rows * sh.SLOTS + base + sh.TOPK,
                 sigmoid(bf16_round(sg)).bitcast(fx.Int32),
                 CM_DEV,
             )
@@ -316,7 +326,8 @@ def build_schedule(tid, s: Shape, idx, units, scan, route_buf):
     per-expert token bitmasks, counts, starts, a flat unit list `units`
     (`[n][3]`: expert, start, count) and the sorted assignments; bitmask ranks
     give every CTA the same order. The unit count is `idx[2 E_ALL]`."""
-    E, A = E_ALL, s.assignments
+    sh = s.sh
+    E, A = sh.E_ALL, s.assignments
     rounds = -(-E // THREADS)
     for r in range_constexpr(-(-(E * s.mask_words) // THREADS)):
         at = tid + i32(r * THREADS)
@@ -330,7 +341,7 @@ def build_schedule(tid, s: Shape, idx, units, scan, route_buf):
     for r in range_constexpr(-(-A // THREADS)):
         a = tid + i32(r * THREADS)
         if a < A:
-            token = a // SLOTS
+            token = a // sh.SLOTS
             word = ids[r] * s.mask_words + token // 32
             fx.llvm.atomic_or(
                 idx + s.mask_base + word, i32(1) << (token % 32), syncscope="workgroup"
@@ -372,7 +383,7 @@ def build_schedule(tid, s: Shape, idx, units, scan, route_buf):
         a = tid + i32(r * THREADS)
         if a < A:
             e = ids[r]
-            token = a // SLOTS
+            token = a // sh.SLOTS
             position = i32(0)
             for word in range_constexpr(s.mask_words):
                 mask = lds_ld(idx + s.mask_base + e * s.mask_words + word)
@@ -440,7 +451,7 @@ def experts(
     units' halves. A second half writes `part2` and marks its (row, slot)
     with `tag` in `flags`."""
     build_schedule(g.tid, s, lds.index, lds.units, lds.scan, route_buf)
-    n = lds_ld(lds.index + 2 * E_ALL)
+    n = lds_ld(lds.index + 2 * g.sh.E_ALL)
     whole, split = pieces(n)
     for p in range(unit_slot(g.bid), whole + 2 * split, BLOCKS):
         late = p >= whole
@@ -475,29 +486,30 @@ def experts(
 
 @traced
 def gather_rows(g, s, lds, x4, x4s, start, count):
-    """The unit's 16 token rows of `x4` (1280 bytes each) and their scale
+    """The unit's 16 token rows of `x4` (HIDDEN / 2 bytes each) and their scale
     codes into LDS, every load issued before the first store; a padding token
     repeats the unit's last."""
-    row_words = HIDDEN // 8
-    rounds = TILE * row_words // 4 // THREADS  # 16-byte pieces: 5 rounds
-    srounds = -(-(TILE * XGROUPS) // THREADS)
+    sh = g.sh
+    row_words = sh.HIDDEN // 8
+    rounds = TILE * row_words // 4 // THREADS  # 16-byte pieces
+    srounds = -(-(TILE * xgroups(sh)) // THREADS)
     pieces, codes = [], []
     for r in range_constexpr(rounds):
         piece = g.tid + i32(r * THREADS)
         token, p = piece // (row_words // 4), piece % (row_words // 4)
-        src = _assignment(lds.index, s, start, count, token) // SLOTS
+        src = _assignment(lds.index, s, start, count, token) // sh.SLOTS
         pieces.append(ld_i32x4(x4, src * row_words + p * 4, CM_DEV))
     for r in range_constexpr(srounds):
         at = g.tid + i32(r * THREADS)
-        tk = fx.min(at // XGROUPS, i32(TILE - 1))
-        src = _assignment(lds.index, s, start, count, tk) // SLOTS
-        codes.append(ld(x4s, src * XGROUPS + at % XGROUPS, fx.Int32, cm=CM_DEV))
+        tk = fx.min(at // xgroups(sh), i32(TILE - 1))
+        src = _assignment(lds.index, s, start, count, tk) // sh.SLOTS
+        codes.append(ld(x4s, src * xgroups(sh) + at % xgroups(sh), fx.Int32, cm=CM_DEV))
     for r in range_constexpr(rounds):
         piece = g.tid + i32(r * THREADS)
         lds_st(lds.x + piece * 4, pieces[r])
     for r in range_constexpr(srounds):
         at = g.tid + i32(r * THREADS)
-        if at < TILE * XGROUPS:
+        if at < TILE * xgroups(sh):
             lds_st(lds.xs + at, codes[r])
 
 
@@ -519,6 +531,7 @@ def unit(
     """One (expert, <= 16 tokens) unit, or one half of it (`half` 1, 2; 0 the
     whole unit): gate/up -> silu * up -> MXFP4 -> down -> f32 partials of
     each (row, slot), a second half's into `part2`."""
+    sh = g.sh
     lane, wave = g.lane, g.wave
     whole = half == 0
     hh = half - 1
@@ -574,8 +587,8 @@ def unit(
                         us, (tp * scale_tiles + k // 2) * 64 + lane, fx.Int32, cm=CM_NT
                     )
         q = 4 * k + group
-        xb = lds_ld(lds.x + row * (HIDDEN // 8) + q * 4, 4)
-        xc = lds_ld(lds.xs + row * XGROUPS + q) & 0xFF
+        xb = lds_ld(lds.x + row * (sh.HIDDEN // 8) + q * 4, 4)
+        xc = lds_ld(lds.xs + row * xgroups(sh) + q) & 0xFF
         return weights, xb, xc
 
     def compute(k, loaded):
@@ -589,7 +602,7 @@ def unit(
             sa = (code >> (odd * 8)) & 0x00FF00FF
             accs[t] = mfma_f4(weights[t], xb, accs[t], sa, xc, opsel_a=2 * (k % 2))
 
-    pipelined(HIDDEN // 128, s.up_depth, issue, compute)
+    pipelined(sh.HIDDEN // 128, s.up_depth, issue, compute)
     fx.barrier()
     # the f32 bridge panel [16 tokens][ri] aliases the gathered rows
     assert TILE * s.ri <= lds_words(s).x, "the bridge panel fits lds.x"
@@ -632,7 +645,7 @@ def unit(
         r = i32(4 * qd) + group
         dest.append((r < count, _assignment(lds.index, s, start, count, r)))
     out = (half == 2).select(fx.Int64(part2), fx.Int64(part))
-    for blk in range(i32(0), i32(DOWN_TILES // DOWN_BLOCK), i32(1)):
+    for blk in range(i32(0), i32(down_tiles(sh) // DOWN_BLOCK), i32(1)):
         down_block(g, s, lds, db, ds, out, wave, lane, dest, blk, xb, xc, group_live)
     fx.barrier()
     if (half == 2) & (g.tid < count):
@@ -641,7 +654,8 @@ def unit(
 
 @traced
 def down_block(g, s, lds, db, ds, part, wave, lane, dest, blk, xb, xc, group_live):
-    first = wave * DOWN_TILES + blk * DOWN_BLOCK
+    sh = g.sh
+    first = wave * down_tiles(sh) + blk * DOWN_BLOCK
     partials = [zeros(4) for _ in range(DOWN_BLOCK)]
     scale_tiles = s.w2_scale_cols // 8
 
@@ -696,7 +710,7 @@ def down_block(g, s, lds, db, ds, part, wave, lane, dest, blk, xb, xc, group_liv
         valid, a = dest[qd]
         v = lds_ld(st_base + (4 * qd + group) * STAGE_STRIDE + row * 4, 4)
         if valid:
-            st(part, a * HIDDEN + column, v, CM_DEV)
+            st(part, a * sh.HIDDEN + column, v, CM_DEV)
 
 
 # --------------------------------------------------------------------------
@@ -710,8 +724,9 @@ def combine(g, xch, route_buf, part, part2, flags, rows: int):
     line: lane `l` sums 8 columns of token `l // 8` and pushes them to
     every rank (a partial line's lanes past the rows repeat the last row and
     push nothing), then lane 0 the line's flag."""
+    sh = g.sh
     lpg = ex_.lines_per_group(rows)
-    lines = ex_.GROUPS * lpg
+    lines = ex_.groups(sh) * lpg
     row = xch._row(xch.rank)
     for line in range(g.spread, lines, BLOCKS * WAVES):  # ``Grid.spread``
         grp, blk = line // lpg, line % lpg
@@ -719,44 +734,44 @@ def combine(g, xch, route_buf, part, part2, flags, rows: int):
         tk = (token < rows).select(token, i32(rows - 1))
         col = grp * ex_.COLS + (g.lane % 8) * 8
         ws = [
-            ld(route_buf, rows * SLOTS + tk * SLOTS + j, fx.Float32, cm=CM_DEV)
-            for j in range(SLOTS)
+            ld(route_buf, rows * sh.SLOTS + tk * sh.SLOTS + j, fx.Float32, cm=CM_DEV)
+            for j in range(sh.SLOTS)
         ]
         ps = [
             [
                 ld(
                     part,
-                    (tk * SLOTS + j) * HIDDEN + col + 4 * h,
+                    (tk * sh.SLOTS + j) * sh.HIDDEN + col + 4 * h,
                     fx.Float32,
                     4,
                     cm=CM_DEV,
                 )
                 for h in range(2)
             ]
-            for j in range(SLOTS)
+            for j in range(sh.SLOTS)
         ]
         # a split unit's second half of (row, slot), marked with this use's tag
         halves = [
-            ld(flags, tk * SLOTS + j, fx.Int32, cm=CM_DEV) == xch.tag
-            for j in range(SLOTS)
+            ld(flags, tk * sh.SLOTS + j, fx.Int32, cm=CM_DEV) == xch.tag
+            for j in range(sh.SLOTS)
         ]
         ps2 = [
             [
                 ld(
                     part2,
-                    (tk * SLOTS + j) * HIDDEN + col + 4 * h,
+                    (tk * sh.SLOTS + j) * sh.HIDDEN + col + 4 * h,
                     fx.Float32,
                     4,
                     cm=CM_DEV,
-                    nbytes=rows * SLOTS * HIDDEN * 4,
+                    nbytes=rows * sh.SLOTS * sh.HIDDEN * 4,
                     mask=halves[j],
                 )
                 for h in range(2)
             ]
-            for j in range(SLOTS)
+            for j in range(sh.SLOTS)
         ]
         sums = [fx.Float32(0.0)] * 8
-        for j in range_constexpr(SLOTS):
+        for j in range_constexpr(sh.SLOTS):
             sums = [
                 sums[e] + ws[j] * (ps[j][e // 4][e % 4] + ps2[j][e // 4][e % 4])
                 for e in range(8)
@@ -765,7 +780,7 @@ def combine(g, xch, route_buf, part, part2, flags, rows: int):
         drain_stores()
         if g.lane == 0:
             for base in xch.bases:
-                st(base, row + i32(ex_.FLAGS_AT) + line, xch.tag, cm=CM_SYS)
+                st(base, row + i32(ex_.flags_at(sh)) + line, xch.tag, cm=CM_SYS)
 
 
 # --------------------------------------------------------------------------
@@ -797,8 +812,6 @@ SMALL_MAX = 12  # widest step the small-batch path runs (16: mixed, measured)
 # the router barrier runs ``stage_rows`` in its wait (``mlp``), and the layer
 # kernels' ``end_phase`` runs such a hook at the resident widths only
 assert SMALL_MAX <= tiled.RESIDENT_MAX
-UP_STEPS = HIDDEN // 128  # K steps of gate/up
-OWNERS = HIDDEN // TILE  # down owners: 16 output rows each
 LINE_OWNERS = ex_.COLS // TILE  # owners a line group
 DOWN_AHEAD = 4  # units a down wave loads ahead (deeper measured slower)
 MIN_KEY = -(1 << 31)
@@ -807,6 +820,16 @@ _SORT8 = (
     (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7), (0, 1),
     (2, 3), (4, 5), (6, 7), (2, 4), (3, 5), (1, 4), (3, 6), (1, 2), (3, 4), (5, 6),
 )  # fmt: skip
+
+
+def up_steps(sh) -> int:
+    """K steps of gate/up."""
+    return sh.HIDDEN // 128
+
+
+def owners(sh) -> int:
+    """Down owners: 16 output rows each."""
+    return sh.HIDDEN // TILE
 
 
 def small(rows: int) -> bool:
@@ -868,9 +891,9 @@ def _lds_struct(name: str, words: dict[str, int]):
     return fx.struct(type(name, (), {"__annotations__": fields}))
 
 
-ROUTER_STRIDE = (
-    HIDDEN // 2 + 4
-)  # i32 words a staged bf16 row: 16 pad bytes stagger banks
+def router_stride(sh) -> int:
+    """i32 words a staged bf16 row: 16 pad bytes stagger the banks."""
+    return sh.HIDDEN // 2 + 4
 
 
 def small_work(s: Shape) -> dict[str, int]:
@@ -880,21 +903,22 @@ def small_work(s: Shape) -> dict[str, int]:
     `x` `rx` and wave sums `red`, then a piece's f32 gate | up
     `panel`; every assignment's act4 | act4s rows `acts` and the down
     results `contrib`. `words`: its size."""
+    sh = s.sh
     A = s.assignments
     acts = -(-A * (s.ri // 8 + s.agroups) // 4) * 4
-    x4 = s.rows * (HIDDEN // 8) + s.rows * XGROUPS
-    staged = (ROUTER_ROWS + s.rows) * ROUTER_STRIDE
+    x4 = s.rows * (sh.HIDDEN // 8) + s.rows * xgroups(sh)
+    staged = (router_rows(sh) + s.rows) * router_stride(sh)
     return dict(
         x=0,
-        xs=s.rows * (HIDDEN // 8),
+        xs=s.rows * (sh.HIDDEN // 8),
         rw=x4,
-        rx=x4 + ROUTER_ROWS * ROUTER_STRIDE,
+        rx=x4 + router_rows(sh) * router_stride(sh),
         red=x4 + staged,
         panel=x4,
         acts=0,
         contrib=acts,
         words=max(
-            x4 + staged + ROUTER_GROUPS * WAVES * TILE * 4,
+            x4 + staged + router_groups(sh) * WAVES * TILE * 4,
             x4 + TILE * 64,
             acts + A * TILE,
         ),
@@ -997,34 +1021,45 @@ def mlp(g, s: Shape, gemm, ml, x, w: Weights, b: Bufs, xch, end_phase, pre=None)
 
 # -- phase 1: router logits -------------------------------------------------
 
-ROUTER_ROWS = -(-E_ALL // BLOCKS)  # gate rows a CTA: c, c + BLOCKS, ..
-ROUTER_STEPS = HIDDEN // (WAVES * 32)  # a wave's K quarter in 32-wide MFMA steps
-# lane groups of the MFMA tile holding them (4 rows a group): 1 on 256 CTAs
-# (3 rows), 2 on 128 (5)
-ROUTER_GROUPS = -(-ROUTER_ROWS // 4)
-assert ROUTER_ROWS <= TILE
+
+def router_rows(sh) -> int:
+    """Gate rows a CTA: c, c + BLOCKS, .."""
+    rows = -(-sh.E_ALL // BLOCKS)
+    assert rows <= TILE
+    return rows
+
+
+def router_steps(sh) -> int:
+    """A wave's K quarter in 32-wide MFMA steps."""
+    return sh.HIDDEN // (WAVES * 32)
+
+
+def router_groups(sh) -> int:
+    """Lane groups of the MFMA tile holding the rows (4 a group)."""
+    return -(-router_rows(sh) // 4)
 
 
 def prefetch(g, s: Shape, w: Weights):
     """Loads `mlp` can issue before the MLP mix (its input does not depend
     on them): the small path's router gate rows of this CTA, whole 16-byte
     loads (16 VGPRs a thread); None for the expert-major path."""
+    sh = g.sh
     if not small(s.rows):
         return None
-    chunks = HIDDEN // 8  # 16-byte pieces of a bf16 row
+    chunks = sh.HIDDEN // 8  # 16-byte pieces of a bf16 row
     out = []
-    for r in range(-(-(ROUTER_ROWS * chunks) // THREADS)):
+    for r in range(-(-(router_rows(sh) * chunks) // THREADS)):
         at = g.tid + i32(r * THREADS)
         expert = g.bid + BLOCKS * (at // chunks)
         out.append(
             ld(
                 w.w_gate,
-                expert * (HIDDEN // 2) + (at % chunks) * 4,
+                expert * (sh.HIDDEN // 2) + (at % chunks) * 4,
                 fx.Int32,
                 4,
                 cm=CM_NT,
-                nbytes=E_ALL * HIDDEN * 2,
-                mask=(at < ROUTER_ROWS * chunks) & (expert < E_ALL),
+                nbytes=sh.E_ALL * sh.HIDDEN * 2,
+                mask=(at < router_rows(sh) * chunks) & (expert < sh.E_ALL),
             )
         )
     return out
@@ -1038,9 +1073,10 @@ def router_gemv(g, lds, wl, x, part, rows: int):
     tokens its columns, wave `w` K quarter `w`; the quarters summed in wave
     order and rounded to bf16 into `part[token * padded + e]` (`route`'s
     logits)."""
-    plan = router_plan()
+    sh = g.sh
+    plan = router_plan(sh)
     lane, wave = g.lane, g.wave
-    chunks = HIDDEN // 8  # 16-byte pieces of a bf16 row
+    chunks = sh.HIDDEN // 8  # 16-byte pieces of a bf16 row
     xl = []
     for r in range_constexpr(-(-(rows * chunks) // THREADS)):
         at = g.tid + i32(r * THREADS)
@@ -1051,40 +1087,44 @@ def router_gemv(g, lds, wl, x, part, rows: int):
                 fx.Int32,
                 4,
                 cm=CM_DEV,
-                nbytes=rows * HIDDEN * 2,
+                nbytes=rows * sh.HIDDEN * 2,
                 mask=at < rows * chunks,
             )
         )
     for r in range_constexpr(len(wl)):
         at = g.tid + i32(r * THREADS)
-        if at < ROUTER_ROWS * chunks:
-            lds_st(lds.rw + (at // chunks) * ROUTER_STRIDE + (at % chunks) * 4, wl[r])
+        if at < router_rows(sh) * chunks:
+            lds_st(
+                lds.rw + (at // chunks) * router_stride(sh) + (at % chunks) * 4, wl[r]
+            )
     for r in range_constexpr(len(xl)):
         at = g.tid + i32(r * THREADS)
         if at < rows * chunks:
-            lds_st(lds.rx + (at // chunks) * ROUTER_STRIDE + (at % chunks) * 4, xl[r])
+            lds_st(
+                lds.rx + (at // chunks) * router_stride(sh) + (at % chunks) * 4, xl[r]
+            )
     fx.barrier()
     r, grp = lane % TILE, lane // TILE
-    w_on = r < ROUTER_ROWS
+    w_on = r < router_rows(sh)
     x_on = r < rows
-    wr = fx.min(r, i32(ROUTER_ROWS - 1))
+    wr = fx.min(r, i32(router_rows(sh) - 1))
     xr = fx.min(r, i32(rows - 1))
-    k0 = wave * (HIDDEN // WAVES) + 8 * grp
+    k0 = wave * (sh.HIDDEN // WAVES) + 8 * grp
     acc = zeros(4)
-    for k in range_constexpr(ROUTER_STEPS):
+    for k in range_constexpr(router_steps(sh)):
         at = (k0 + 32 * k) // 2
-        a = lds_ld(lds.rw + wr * ROUTER_STRIDE + at, 4)
-        b = lds_ld(lds.rx + xr * ROUTER_STRIDE + at, 4)
+        a = lds_ld(lds.rw + wr * router_stride(sh) + at, 4)
+        b = lds_ld(lds.rx + xr * router_stride(sh) + at, 4)
         a = w_on.select(a, zeros(4, fx.Int32))
         b = x_on.select(b, zeros(4, fx.Int32))
         acc = mfma_bf16(a.bitcast(fx.BFloat16), b.bitcast(fx.BFloat16), acc)
     # lanes 16 j .. 16 j + 15 hold rows 4 j .. 4 j + 3 of token ``lane % 16``;
     # group j's wave sums at ``red[j][wave][token]``
-    if const_expr(ROUTER_GROUPS == 1):
+    if const_expr(router_groups(sh) == 1):
         if grp == 0:
             lds_st(lds.red + (wave * TILE + r) * 4, acc.bitcast(fx.Int32))
     else:
-        if grp < ROUTER_GROUPS:
+        if grp < router_groups(sh):
             lds_st(
                 lds.red + ((grp * WAVES + wave) * TILE + r) * 4, acc.bitcast(fx.Int32)
             )
@@ -1092,7 +1132,7 @@ def router_gemv(g, lds, wl, x, part, rows: int):
 
     def wave_sums(w):
         out = []
-        for j in range_constexpr(ROUTER_GROUPS):
+        for j in range_constexpr(router_groups(sh)):
             first = (j * WAVES + w) * TILE
             at = lds.red + ((first + r) if first else r) * 4
             out.append(lds_ld(at, 4).bitcast(fx.Float32))
@@ -1100,12 +1140,12 @@ def router_gemv(g, lds, wl, x, part, rows: int):
 
     if (wave == 0) & (grp == 0) & (r < rows):
         sums = wave_sums(0)
-        tot = [sums[e // 4][e % 4] for e in range(ROUTER_ROWS)]
+        tot = [sums[e // 4][e % 4] for e in range(router_rows(sh))]
         for w in range_constexpr(1, WAVES):
             more = wave_sums(w)
-            tot = [tot[e] + more[e // 4][e % 4] for e in range(ROUTER_ROWS)]
-        for e in range_constexpr(ROUTER_ROWS):
-            if g.bid + BLOCKS * e < E_ALL:
+            tot = [tot[e] + more[e // 4][e % 4] for e in range(router_rows(sh))]
+        for e in range_constexpr(router_rows(sh)):
+            if g.bid + BLOCKS * e < sh.E_ALL:
                 st(
                     part,
                     r * plan.padded + g.bid + BLOCKS * e,
@@ -1117,14 +1157,14 @@ def router_gemv(g, lds, wl, x, part, rows: int):
 # -- phase 2: local routing, the schedule, the gate/up pieces ----------------
 
 
-def _route_key(v, expert):
-    """An order-preserving i32 key of a bf16-valued logit over `511 -
-    expert`: distinct keys, equal logits ranked by the lower expert; NaN
-    last."""
+def _route_key(sh, v, expert):
+    """An order-preserving i32 key of a bf16-valued logit over
+    `EXPERTS - 1 - expert`: distinct keys, equal logits ranked by the lower
+    expert; NaN last."""
     v = (v == v).select(v, fx.Float32(-3.0e38))
     bits = v.bitcast(fx.Int32)
     k = (bits < 0).select(bits ^ i32(0x7FFFFFFF), bits)
-    return (k & i32(-65536)) | (i32(EXPERTS - 1) - expert)
+    return (k & i32(-65536)) | (i32(sh.EXPERTS - 1) - expert)
 
 
 def _key_logit(key):
@@ -1143,9 +1183,10 @@ def _route_loads(g, logits, rows: int):
     """Each pass's lane's row (pass `k`, wave `w`'s half `h`: row `8 k +
     w + 4 h`): its logits of the lane's `EXPERTS / lanes` experts, and the
     shared expert's gate logit."""
-    plan = router_plan()
+    sh = g.sh
+    plan = router_plan(sh)
     lanes = _route_lanes(rows)
-    per = EXPERTS // lanes
+    per = sh.EXPERTS // lanes
     out = []
     for k in range(-(-rows // (WAVES * 64 // lanes))):
         r = fx.min(
@@ -1156,7 +1197,7 @@ def _route_loads(g, logits, rows: int):
         v = [
             ld(logits, first + 4 * h, fx.Float32, 4, cm=CM_DEV) for h in range(per // 4)
         ]
-        out.append((v, ld(logits, r * plan.padded + EXPERTS, fx.Float32, cm=CM_DEV)))
+        out.append((v, ld(logits, r * plan.padded + sh.EXPERTS, fx.Float32, cm=CM_DEV)))
     return out
 
 
@@ -1188,20 +1229,21 @@ def route_rows(g, loaded, ids, wts, rows: int):
     pass each) into LDS (`ids`, `wts`: [rows * SLOTS]), the passes
     interleaved: the lane's keys sorted, a pick one max of keys over the row's
     lanes."""
+    sh = g.sh
     lanes = _route_lanes(rows)
-    per = EXPERTS // lanes
+    per = sh.EXPERTS // lanes
     offsets = (32, 16, 8, 4, 2, 1)[6 - (lanes.bit_length() - 1) :]
     pl = g.lane % lanes
     passes = len(loaded)
     keys = [
-        _sort_desc([_route_key(v[p // 4][p % 4], pl * per + p) for p in range(per)])
+        _sort_desc([_route_key(sh, v[p // 4][p % 4], pl * per + p) for p in range(per)])
         for v, _ in loaded
     ]
     mine = [i32(MIN_KEY)] * passes
     top = [fx.Float32(0.0)] * passes
     total = [fx.Float32(0.0)] * passes
     mex = [fx.Float32(0.0)] * passes
-    for j in range_constexpr(TOPK):
+    for j in range_constexpr(sh.TOPK):
         for k in range_constexpr(passes):
             ks = keys[k]
             m = butterfly(ks[0], offsets, fx.max)
@@ -1219,12 +1261,14 @@ def route_rows(g, loaded, ids, wts, rows: int):
     for k in range_constexpr(passes):
         r = k * WAVES * 64 // lanes + g.wave + WAVES * (g.lane // lanes)
         scale = fx.Float32(1.0) / total[k]
-        if (r < rows) & (pl < TOPK):
-            lds_st(ids + r * SLOTS + pl, i32(EXPERTS - 1) - (mine[k] & 0xFFFF))
-            lds_st(wts + r * SLOTS + pl, (mex[k] * scale).bitcast(fx.Int32))
-        if (r < rows) & (pl == TOPK):
-            lds_st(ids + r * SLOTS + TOPK, i32(EXPERTS))
-            lds_st(wts + r * SLOTS + TOPK, sigmoid(loaded[k][1]).bitcast(fx.Int32))
+        if (r < rows) & (pl < sh.TOPK):
+            lds_st(ids + r * sh.SLOTS + pl, i32(sh.EXPERTS - 1) - (mine[k] & 0xFFFF))
+            lds_st(wts + r * sh.SLOTS + pl, (mex[k] * scale).bitcast(fx.Int32))
+        if (r < rows) & (pl == sh.TOPK):
+            lds_st(ids + r * sh.SLOTS + sh.TOPK, i32(sh.EXPERTS))
+            lds_st(
+                wts + r * sh.SLOTS + sh.TOPK, sigmoid(loaded[k][1]).bitcast(fx.Int32)
+            )
 
 
 @traced
@@ -1233,10 +1277,15 @@ def stage_rows(g, rows: int, lds):
     LDS: the e2m1 rows `lds.x` (`[rows][HIDDEN / 8]` words), their scale codes
     `lds.xs` (`[rows][XGROUPS]`), for the gate/up phase; run in the router
     barrier's wait (no global access)."""
-    for r in range_constexpr(-(-(rows * XGROUPS) // THREADS)):
+    sh = g.sh
+    for r in range_constexpr(-(-(rows * xgroups(sh)) // THREADS)):
         unit = g.tid + i32(r * THREADS)
-        u = fx.min(unit, i32(rows * XGROUPS - 1))
-        at = lds.rx + (u // XGROUPS) * ROUTER_STRIDE + (u % XGROUPS) * (mx.GROUP // 2)
+        u = fx.min(unit, i32(rows * xgroups(sh) - 1))
+        at = (
+            lds.rx
+            + (u // xgroups(sh)) * router_stride(sh)
+            + (u % xgroups(sh)) * (mx.GROUP // 2)
+        )
         words = [lds_ld(at + 4 * m, 4) for m in range(4)]
         pairs = [words[m][j] for m in range(4) for j in range(4)]
         vals = []
@@ -1246,7 +1295,7 @@ def stage_rows(g, rows: int, lds):
                 (fx.Int32(p) & i32(-65536)).bitcast(fx.Float32),
             ]
         code = mx.scale_code(mx.amax(vals))
-        if unit < rows * XGROUPS:
+        if unit < rows * xgroups(sh):
             lds_st(
                 lds.x + unit * 4,
                 fx.Vector.from_elements(mx.quant_bf16_group(pairs, code), fx.Int32),
@@ -1258,6 +1307,7 @@ def _piece_loads(g, s, lds, w, p, total):
     """Piece `p`'s gate/up operands for this wave: 16-row tile `w % 2` of
     gate (w < 2) or up of the piece's 32 rows, all of K, and their scale
     words; none past `total` (no memory access)."""
+    sh = g.sh
     live = p < total
     pp = live.select(p, i32(0))
     u, blk = pp // s.agroups, pp % s.agroups
@@ -1279,7 +1329,7 @@ def _piece_loads(g, s, lds, w, p, total):
             nbytes=s.w13_bytes,
             mask=live,
         )
-        for k in range(UP_STEPS)
+        for k in range(up_steps(sh))
     ]
     codes = [
         ld(
@@ -1290,7 +1340,7 @@ def _piece_loads(g, s, lds, w, p, total):
             nbytes=s.w13_scale_bytes,
             mask=live,
         )
-        for k in range(UP_STEPS // 2)
+        for k in range(up_steps(sh) // 2)
     ]
     return weights + codes
 
@@ -1301,19 +1351,20 @@ def up_piece(g, s, lds, sc, p, loaded):
     ..`) on its operands (`_piece_loads`) against its tokens' rows of the
     staged `x`: `silu(gate) * up` through MXFP4 to the tokens' `act4`
     rows."""
+    sh = g.sh
     lane, wave = g.lane, g.wave
     row, group = lane % TILE, lane // TILE
     proj, half = wave // 2, wave % 2
     u, blk = p // s.agroups, p % s.agroups
     start = uniform(lds_ld(lds.units + u * 3 + 1))
     count = uniform(lds_ld(lds.units + u * 3 + 2))
-    weights, codes = loaded[:UP_STEPS], loaded[UP_STEPS:]
-    xr = lds_ld(lds.index + s.token_base + start + fx.min(row, count - 1)) // SLOTS
+    weights, codes = loaded[: up_steps(sh)], loaded[up_steps(sh) :]
+    xr = lds_ld(lds.index + s.token_base + start + fx.min(row, count - 1)) // sh.SLOTS
     acc = zeros(4)
-    for k in range_constexpr(UP_STEPS):
+    for k in range_constexpr(up_steps(sh)):
         q = 4 * k + group
-        xb = lds_ld(lds.x + xr * (HIDDEN // 8) + q * 4, 4)
-        xc = lds_ld(lds.xs + xr * XGROUPS + q) & 0xFF
+        xb = lds_ld(lds.x + xr * (sh.HIDDEN // 8) + q * 4, 4)
+        xc = lds_ld(lds.xs + xr * xgroups(sh) + q) & 0xFF
         sa = (codes[k // 2] >> (half * 8)) & 0x00FF00FF
         acc = mfma_f4(weights[k], xb, acc, sa, xc, opsel_a=2 * (k % 2))
     # the f32 panel [16 tokens][gate 32 | up 32]
@@ -1346,12 +1397,13 @@ def schedule_units(g, s, lds):
     then one block scan of (units, tokens) packed in a word; `units` (`[n][3]`:
     expert, start, count), each expert's token start, `n` at `index[2
     E_ALL]`. The masks must be zero."""
-    E, idx = E_ALL, lds.index
+    sh = g.sh
+    E, idx = sh.E_ALL, lds.index
     masks = idx + s.mask_base
     if g.tid < s.assignments:
         fx.llvm.atomic_or(
             masks + lds_ld(lds.ids + g.tid),
-            i32(1) << (g.tid // SLOTS),
+            i32(1) << (g.tid // sh.SLOTS),
             syncscope="workgroup",
         )
     fx.barrier()
@@ -1381,11 +1433,12 @@ def schedule_units(g, s, lds):
 @traced
 def schedule_tokens(g, s, lds):
     """Each unit's assignments in row order at its start (`schedule_units`)."""
+    sh = g.sh
     idx = lds.index
     if g.tid < s.assignments:
         e = lds_ld(lds.ids + g.tid)
-        below = lds_ld(idx + s.mask_base + e) & ((i32(1) << (g.tid // SLOTS)) - 1)
-        at = lds_ld(idx + E_ALL + e) + fx.Int32(fx.ctpop(below))
+        below = lds_ld(idx + s.mask_base + e) & ((i32(1) << (g.tid // sh.SLOTS)) - 1)
+        at = lds_ld(idx + sh.E_ALL + e) + fx.Int32(fx.ctpop(below))
         lds_st(idx + s.token_base + at, g.tid)
     fx.barrier()
 
@@ -1397,12 +1450,13 @@ def small_up(g, s, lds, x, w, b, sc):
     a piece a CTA, two pieces' operands loaded together (carrying the next
     piece's through the loop measured slower). CTA 0 also stores the route
     (`route`'s layout)."""
+    sh = g.sh
     A = s.assignments
     assert s.rows <= 32 and A <= THREADS
     rl = _route_loads(g, b.part, s.rows)
-    for r in range_constexpr(-(-E_ALL // THREADS)):
+    for r in range_constexpr(-(-sh.E_ALL // THREADS)):
         at = g.tid + i32(r * THREADS)
-        if at < E_ALL:
+        if at < sh.E_ALL:
             lds_st(lds.index + s.mask_base + at, i32(0))
     route_rows(g, rl, lds.ids, lds.wts, s.rows)
     fx.barrier()
@@ -1410,9 +1464,9 @@ def small_up(g, s, lds, x, w, b, sc):
         st(b.route, g.tid, lds_ld(lds.ids + g.tid), CM_DEV)
         st(b.route, A + g.tid, lds_ld(lds.wts + g.tid), CM_DEV)
     schedule_units(g, s, lds)
-    total = uniform(lds_ld(lds.index + 2 * E_ALL)) * s.agroups
+    total = uniform(lds_ld(lds.index + 2 * sh.E_ALL)) * s.agroups
     schedule_tokens(g, s, lds)
-    if const_expr(s.rows * TOPK * s.agroups <= BLOCKS):
+    if const_expr(s.rows * sh.TOPK * s.agroups <= BLOCKS):
         # at most a piece a CTA with distinct experts
         for p in range(g.bid, total, BLOCKS):
             up_piece(g, s, lds, sc, p, _piece_loads(g, s, lds, w, p, total))
@@ -1437,24 +1491,25 @@ def small_down(g, s, lds, w, b, sc, xch):
     with the routing weights to `y`; the line group's last owner pushes its
     lines. The first units' down weights depend only on the schedule: they
     are issued with the activation rows' loads (`stage_acts`)."""
+    sh = g.sh
     A = s.assignments
     assert A <= THREADS, "a thread an assignment"
     tile = g.bid
-    if tile < OWNERS:
+    if tile < owners(sh):
         pending = stage_acts(g, s, lds, sc, lambda: down_issue(g, s, lds, w, tile))
         fx.barrier()
         _own_tile(g, s, lds, w, sc, tile, pending)
-        if const_expr(OWNERS <= BLOCKS):
+        if const_expr(owners(sh) <= BLOCKS):
             _own_arrive(g, xch, sc, tile, s.rows)
-    if const_expr(OWNERS > BLOCKS):
+    if const_expr(owners(sh) > BLOCKS):
         # on fewer CTAs than owners a CTA owns tiles `bid, bid + BLOCKS, ..`,
         # on the activation rows it staged for its first; every tile's sums
         # are stored before its first arrival (arriving between tiles broke
         # the later tiles' sums)
-        for tile in range(g.bid + BLOCKS, OWNERS, BLOCKS):
+        for tile in range(g.bid + BLOCKS, owners(sh), BLOCKS):
             fx.barrier()  # the previous tile's sums read `contrib`
             _own_tile(g, s, lds, w, sc, tile, down_issue(g, s, lds, w, tile))
-        for tile in range(g.bid, OWNERS, BLOCKS):
+        for tile in range(g.bid, owners(sh), BLOCKS):
             _own_arrive(g, xch, sc, tile, s.rows)
 
 
@@ -1470,17 +1525,18 @@ def _own_arrive(g, xch, sc, tile, rows: int):
 def _own_tile(g, s, lds, w, sc, tile, pending):
     """Output tile `tile`'s down projection of every unit, its weighted slot
     sums to `y`."""
+    sh = g.sh
     rows = s.rows
     down_units(g, s, lds, w, tile, pending)
     fx.barrier()
     if g.tid < rows * TILE:
         r, c = g.tid // TILE, g.tid % TILE
         y = fx.Float32(0.0)
-        for j in range_constexpr(SLOTS):
-            wj = lds_ld(lds.wts + r * SLOTS + j).bitcast(fx.Float32)
-            cj = lds_ld(lds.contrib + (r * SLOTS + j) * TILE + c).bitcast(fx.Float32)
+        for j in range_constexpr(sh.SLOTS):
+            wj = lds_ld(lds.wts + r * sh.SLOTS + j).bitcast(fx.Float32)
+            cj = lds_ld(lds.contrib + (r * sh.SLOTS + j) * TILE + c).bitcast(fx.Float32)
             y = y + wj * cj
-        st(sc.y, r * HIDDEN + tile * TILE + c, y, CM_DEV)
+        st(sc.y, r * sh.HIDDEN + tile * TILE + c, y, CM_DEV)
 
 
 @traced
@@ -1517,7 +1573,7 @@ def stage_acts(g, s, lds, sc, between):
 def _down_unit(g, s, lds, i):
     """The wave's `i`-th unit (`w + 4 i`): (live, expert, the lane's
     token's assignment, the unit's token count; 0 past the unit count)."""
-    n = uniform(lds_ld(lds.index + 2 * E_ALL))
+    n = uniform(lds_ld(lds.index + 2 * g.sh.E_ALL))
     u = g.wave + i32(WAVES * i)
     live = u < n
     uu = live.select(u, i32(0))
@@ -1575,7 +1631,7 @@ def _down_acts(g, s, lds, i):
 
 def _wave_units(s) -> int:
     """A down wave's units, of the step's <= rows * TOPK + 1."""
-    return -(-(s.rows * TOPK + 1) // WAVES)
+    return -(-(s.rows * s.sh.TOPK + 1) // WAVES)
 
 
 def down_issue(g, s, lds, w, tile):
@@ -1621,6 +1677,7 @@ def push_group(g, xch, y, grp, rows: int):
     """Line group `grp`'s exchange lines from `y` ([rows, HIDDEN] f32), a
     wave a line (`combine`'s lanes: token `l // 8`, columns `8 (l % 8)
     ..`), then each line's flag in every rank's mailbox."""
+    sh = g.sh
     lpg = ex_.lines_per_group(rows)
     row = xch._row(xch.rank)
     for blk in range(g.wave, i32(lpg), i32(WAVES)):
@@ -1629,10 +1686,11 @@ def push_group(g, xch, y, grp, rows: int):
         tk = (token < rows).select(token, i32(rows - 1))
         col = grp * ex_.COLS + (g.lane % 8) * 8
         v = [
-            ld(y, tk * HIDDEN + col + 4 * h, fx.Float32, 4, cm=CM_DEV) for h in range(2)
+            ld(y, tk * sh.HIDDEN + col + 4 * h, fx.Float32, 4, cm=CM_DEV)
+            for h in range(2)
         ]
         xch.put(grp, token, g.lane % 8, [v[e // 4][e % 4] for e in range(8)])
         drain_stores()
         if g.lane == 0:
             for base in xch.bases:
-                st(base, row + i32(ex_.FLAGS_AT) + line, xch.tag, cm=CM_SYS)
+                st(base, row + i32(ex_.flags_at(sh)) + line, xch.tag, cm=CM_SYS)

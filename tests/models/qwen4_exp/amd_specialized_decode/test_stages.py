@@ -119,13 +119,14 @@ class Harness:
             _DeviceBytes,
         )
         from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import grid
+        from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
         from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
 
         self.dev = torch.device("cuda")
         self.sync = torch.zeros(grid.sync_words(), dtype=torch.int32, device=self.dev)
         self.health = torch.zeros(8192, dtype=torch.int32, device=self.dev)
         self.epoch = torch.zeros(4, dtype=torch.int32, device=self.dev)
-        nbytes = exchange.mailbox_bytes(1)
+        nbytes = exchange.mailbox_bytes(shard(1))
         self.mbox = UncachedIpcHeap.alloc_uncached(nbytes)
         self.mbox_t = torch.as_tensor(
             _DeviceBytes(self.mbox, nbytes), device=self.dev
@@ -157,17 +158,24 @@ class Harness:
 def exchange_lines(mbox, tp, slot, src, rows, codec):
     """Source rank `src`'s lines in exchange slot `slot` of a mailbox (i32
     words) as [rows, HIDDEN]."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import (
         exchange as ex,
     )
 
-    words, lpg = ex.row_words(), ex.lines_per_group(rows)
+    sh = shard(tp)
+    HIDDEN = sh.HIDDEN
+
+    words, lpg = ex.row_words(sh), ex.lines_per_group(rows)
     at = (slot * tp + src) * words
-    row = mbox[at : at + ex.payload_words(rows, codec)]
+    row = mbox[at : at + ex.payload_words(sh, rows, codec)]
     if codec == "int4":
-        return ref.int4_lines(row, rows, ex.GROUPS, lpg, HIDDEN)
-    y = row.contiguous().view(torch.bfloat16).view(ex.GROUPS, lpg, ex.TOKENS, ex.COLS)
+        return ref.int4_lines(row, rows, ex.groups(sh), lpg, HIDDEN)
+    y = (
+        row.contiguous()
+        .view(torch.bfloat16)
+        .view(ex.groups(sh), lpg, ex.TOKENS, ex.COLS)
+    )
     return y.permute(1, 2, 0, 3).reshape(lpg * ex.TOKENS, HIDDEN)[:rows]
 
 
@@ -375,14 +383,16 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         BLOCKS,
-        HIDDEN,
-        LOWRANK,
         THREADS,
+        shard,
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import hc, tiled
 
-    chunks = max(hc.down_plan(rows).per, hc.UP_CHUNKS)
+    sh = shard(1)
+    HIDDEN, LOWRANK = sh.HIDDEN, sh.LOWRANK
+
+    chunks = max(hc.down_plan(sh, rows).per, hc.up_chunks(sh))
     aux_words = max(hc.up_lds_words(rows), ex.GroupTile.words(rows))
 
     @fx.struct
@@ -416,15 +426,15 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
         prologue(g)
         # past the resident widths the down weights issued during the stats, as
         # the layer kernels do up to ``tiled.PRELOAD_ROWS``
         pre = None
         if fx.const_expr(not tiled.resident(rows)):
-            down_w = hc.down_weights(w_di)
+            down_w = hc.down_weights(sh, w_di)
             early = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
-            pre = tiled.unit_preload(early, down_w, hc.down_plan(rows), g.bid)
+            pre = tiled.unit_preload(early, down_w, hc.down_plan(sh, rows), g.bid)
         hc.stats(g, state, rrms, rows, EPS)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
         up = tiled.Gemm(sm.stage.ptr, rows, tid, k_total=LOWRANK, chunks=chunks)
@@ -465,9 +475,9 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
             # y through a one-rank exchange (a 64-column group a CTA), then the
             # combine
             tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 5
-            xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, 1, 1, tag, rows, codec)
+            xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, shard(1), 1, tag, rows, codec)
             tile = ex.GroupTile(sm.aux.ptr, rows)
-            for grp in range(bid, ex.GROUPS, BLOCKS):
+            for grp in range(bid, ex.groups(sh), BLOCKS):
                 for idx in range(tid, rows * 8, THREADS):
                     token, piece = idx // 8, idx % 8
                     at = (token * HIDDEN + grp * 64 + piece * 8) // 2
@@ -540,14 +550,16 @@ def test_gated_residual_resident(harness, rows, cold):
 
 
 def _check_gated_residual(harness, rows, codec, combine, cold=False):
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        DOWN_ROWS,
-        HC,
-        HC_HIDDEN,
-        HIDDEN,
-        LOWRANK,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HC, shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import hc
+
+    sh = shard(1)
+    DOWN_ROWS, HC_HIDDEN, HIDDEN, LOWRANK = (
+        sh.DOWN_ROWS,
+        sh.HC_HIDDEN,
+        sh.HIDDEN,
+        sh.LOWRANK,
+    )
 
     gen = torch.Generator().manual_seed(1)
     state = (torch.randn(rows, HC_HIDDEN, generator=gen) * 2).to(torch.bfloat16)
@@ -566,7 +578,7 @@ def _check_gated_residual(harness, rows, codec, combine, cold=False):
     }
     x_out = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
     inj, rrms, rrms2 = (torch.zeros(rows, HC, device="cuda") for _ in range(3))
-    words = max(hc.down_plan(rows).partial_words(rows), hc.mix_words(rows)[0])
+    words = max(hc.down_plan(sh, rows).partial_words(rows), hc.mix_words(sh, rows)[0])
     part = torch.zeros(words, device="cuda")
     down = torch.zeros(rows, 2 * LOWRANK, dtype=torch.bfloat16, device="cuda")
     harness.mbox_t.zero_()
@@ -612,9 +624,10 @@ def mailboxes():
     from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import (
         _DeviceBytes,
     )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
 
-    nbytes = exchange.mailbox_bytes(2)
+    nbytes = exchange.mailbox_bytes(shard(2))
     ptrs = [UncachedIpcHeap.alloc_uncached(nbytes) for _ in range(2)]
     views = [
         torch.as_tensor(_DeviceBytes(p, nbytes), device="cuda").view(torch.int32)
@@ -645,11 +658,14 @@ def _exchange_kernel(rows, codec):
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         BLOCKS,
-        HIDDEN,
         THREADS,
+        shard,
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import hc
+
+    sh = shard(2)
+    HIDDEN = sh.HIDDEN
 
     @fx.struct
     class Smem:
@@ -675,15 +691,15 @@ def _exchange_kernel(rows, codec):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
         prologue(g)
         bases = [fx.Int64(mbox0), fx.Int64(mbox1)]
         own = (rank == 1).select(bases[1], bases[0])
         tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 7
-        xch = ex.Exchange(bases, own, rank, 2, 1, tag, rows, codec)
+        xch = ex.Exchange(bases, own, rank, sh, 1, tag, rows, codec)
         tile = ex.GroupTile(sm.tile.ptr, rows)
         if push != 0:
-            for grp in range(bid, ex.GROUPS, BLOCKS):
+            for grp in range(bid, ex.groups(sh), BLOCKS):
                 for idx in range(tid, rows * 8, THREADS):
                     token, piece = idx // 8, idx % 8
                     w = ld_i32x4(
@@ -742,12 +758,11 @@ def test_exchange_two_ranks(harness, mailboxes, rows, codec):
     own included, and adds them in rank order) and match the reference; each
     mailbox holds both ranks' lines and tagged flags, and nothing past a
     partial line's rows, past the step's payload or past its flags."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        HC,
-        HC_HIDDEN,
-        HIDDEN,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HC, shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
+
+    sh = shard(2)
+    HC_HIDDEN, HIDDEN = sh.HC_HIDDEN, sh.HIDDEN
 
     ptrs, views = mailboxes
     gen = torch.Generator().manual_seed(4)
@@ -787,7 +802,7 @@ def test_exchange_two_ranks(harness, mailboxes, rows, codec):
     assert rel(states[0], new) < HC_RTOL
 
     tag = harness.epoch[0].item() * 128 + 7
-    words, lpg, lw = ex.row_words(), ex.lines_per_group(rows), ex.line_words(codec)
+    words, lpg, lw = ex.row_words(sh), ex.lines_per_group(rows), ex.line_words(codec)
     live = torch.zeros(lpg * ex.TOKENS, dtype=torch.bool)
     live[:rows] = True
     for mbox in views:
@@ -798,19 +813,21 @@ def test_exchange_two_ranks(harness, mailboxes, rows, codec):
             else:
                 assert torch.equal(got, ys[src].double())
             row = mbox[(2 + src) * words : (3 + src) * words].cpu()
-            payload = row[: ex.payload_words(rows, codec)].view(ex.GROUPS, lpg, lw)
+            payload = row[: ex.payload_words(sh, rows, codec)].view(
+                ex.groups(sh), lpg, lw
+            )
             if codec == "bf16":
-                dead = payload.view(ex.GROUPS, lpg * ex.TOKENS, 32)[:, ~live]
+                dead = payload.view(ex.groups(sh), lpg * ex.TOKENS, 32)[:, ~live]
             else:
-                codes = payload[..., :64].reshape(ex.GROUPS, lpg * ex.TOKENS, 8)
-                scales = payload[..., 64:].reshape(ex.GROUPS, lpg * ex.TOKENS, 2)
+                codes = payload[..., :64].reshape(ex.groups(sh), lpg * ex.TOKENS, 8)
+                scales = payload[..., 64:].reshape(ex.groups(sh), lpg * ex.TOKENS, 2)
                 dead = torch.cat([codes[:, ~live], scales[:, ~live]], -1)
             assert (dead == SENTINEL).all()
-            rest = row[ex.payload_words(rows, codec) : ex.FLAGS_AT]
+            rest = row[ex.payload_words(sh, rows, codec) : ex.flags_at(sh)]
             assert (rest == SENTINEL).all()
-            flags = row[ex.FLAGS_AT :]
-            assert (flags[: ex.flag_words(rows)] == tag).all()
-            assert (flags[ex.flag_words(rows) :] == SENTINEL).all()
+            flags = row[ex.flags_at(sh) :]
+            assert (flags[: ex.flag_words(sh, rows)] == tag).all()
+            assert (flags[ex.flag_words(sh, rows) :] == SENTINEL).all()
 
 
 # --------------------------------------------------------------------------
@@ -837,8 +854,8 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import ld_i32x4
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         BLOCKS,
-        HIDDEN,
         THREADS,
+        shard,
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import (
@@ -847,13 +864,15 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
         tiled,
     )
 
-    chunks = max(gdn.proj_plan(sh).per, gdn.out_plan(sh.VALUE_DIM).per)
+    HIDDEN = sh.HIDDEN
+
+    chunks = max(gdn.proj_plan(sh).per, gdn.out_plan(sh, sh.VALUE_DIM).per)
 
     @fx.struct
     class Smem:
         stage: fx.Array[fx.Int32, tiled.stage_words(rows, chunks), 16]
         tile: fx.Array[fx.Int32, ex.GroupTile.words(rows), 16]
-        red: fx.Array[fx.Float32, gdn.recur_lds_words(), 16]
+        red: fx.Array[fx.Float32, gdn.recur_lds_words(sh), 16]
         word: fx.Array[fx.Int32, 4, 16]
 
     conv_stride = conv_stride or 3 * sh.CONV_DIM
@@ -889,7 +908,7 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
         prologue(g)
         w = gdn.Bufs(
             **sh._asdict(),
@@ -926,7 +945,7 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
             gtag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 9
             gdn.proj(g, gemm, w, b, rows, 0, gdn.proj_issue(g, w), gtag)
             gdn.recur(g, w, b, sm.red.ptr, rows, EPS, None, gtag)
-            out_w = tiled.issue_unit(bid, tid, weights, gdn.out_plan(sh.VALUE_DIM))
+            out_w = tiled.issue_unit(bid, tid, weights, gdn.out_plan(sh, sh.VALUE_DIM))
             source = tagged.Pairs(g, core, sh.VALUE_DIM, gtag)
         else:
             # each GEMM's first weights preloaded, out_proj's during the
@@ -939,7 +958,7 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
             out_w = None
             if fx.const_expr(out):
                 out_w = tiled.unit_preload(
-                    gemm, weights, gdn.out_plan(sh.VALUE_DIM), g.bid
+                    gemm, weights, gdn.out_plan(sh, sh.VALUE_DIM), g.bid
                 )
             gdn.recur(g, w, b, sm.red.ptr, rows, EPS)
             source = tiled.Source(core, sh.VALUE_DIM)
@@ -947,7 +966,7 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
                 grid_sync(g)
         if fx.const_expr(out):
             tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 3
-            xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, 1, 0, tag, rows)
+            xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, shard(1), 0, tag, rows)
             gdn.out(
                 g,
                 gemm,
@@ -1043,8 +1062,9 @@ def test_gated_delta_net_resident(harness, tp, rows):
 
 
 def _check_gated_delta_net(harness, sh, rows, pads, out):
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
+
+    HIDDEN = sh.HIDDEN
 
     gen = torch.Generator().manual_seed(2)
     slots = rows + 9
@@ -1090,7 +1110,7 @@ def _check_gated_delta_net(harness, sh, rows, pads, out):
     part = torch.zeros(
         max(
             gdn.proj_plan(sh).partial_words(rows),
-            gdn.out_plan(sh.VALUE_DIM).partial_words(rows),
+            gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows),
         ),
         device="cuda",
     )
@@ -1149,7 +1169,7 @@ def _check_gated_delta_net(harness, sh, rows, pads, out):
 def _gdn_weights(sh, gen):
     """Random GDN weights of one rank of shard `sh`: (kernel tensors by name,
     the reference's dequantized weights)."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
+    HIDDEN = sh.HIDDEN
 
     wq_data, wq_scale, wq = mxfp4(sh.QKVZ, HIDDEN, gen, 115, 121)
     wba = (torch.randn(sh.BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
@@ -1198,7 +1218,7 @@ def _gdn_step(harness, sh, rows, w, x, st_idx, conv_state, ssm):
     part = torch.zeros(
         max(
             gdn.proj_plan(sh).partial_words(rows),
-            gdn.out_plan(sh.VALUE_DIM).partial_words(rows),
+            gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows),
         ),
         device="cuda",
     )
@@ -1264,12 +1284,10 @@ def test_gated_delta_net_prefix_cache_boundary(harness, tp, rows):
     steps of the float64 reference end, the old slots still hold the state
     after step 1 (the cached prefix), and no other slot or padding changed.
     The last row of two or more is a graph pad row (slot 0) in both steps."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        HIDDEN,
-        shard,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
 
     sh = shard(tp)
+    HIDDEN = sh.HIDDEN
     gen = torch.Generator().manual_seed(5)
     w, (wq, wba, wconv, a_log, dt_bias, normw, wo) = _gdn_weights(sh, gen)
     slots = 2 * rows + 9
@@ -1356,13 +1374,17 @@ def _moe_kernel(sh, rows, codec="bf16"):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.plan import (
         source_digest,
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, THREADS
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
+        BLOCKS,
+        THREADS,
+        shard,
+    )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe, tiled
 
     digest = source_digest()  # FlyDSL does not hash the stages' sources
     rip = RIP[sh.TP]
-    shape = moe.Shape(rows, rip, sh.RI)
+    shape = moe.Shape(rows, rip, sh)
     MoeLds = moe.lds_struct(shape)
 
     @fx.struct
@@ -1407,7 +1429,7 @@ def _moe_kernel(sh, rows, codec="bf16"):
         alloc = fx.SharedAllocator()
         sm = alloc.allocate(Smem).peek()
         ph = alloc.allocate(PhaseLds)
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
         prologue(g)
         tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 9
         gemm = tiled.Gemm(ph.gemm.peek().stage.ptr, rows, tid)
@@ -1415,8 +1437,8 @@ def _moe_kernel(sh, rows, codec="bf16"):
         # layer kernels do up to ``tiled.PRELOAD_ROWS``
         pre = None
         if fx.const_expr(not tiled.resident(rows)):
-            router_w = moe.router_weights(w_gate)
-            pre = tiled.unit_preload(gemm, router_w, moe.router_plan(), g.bid)
+            router_w = moe.router_weights(sh, w_gate)
+            pre = tiled.unit_preload(gemm, router_w, moe.router_plan(sh), g.bid)
         moe.mlp(
             g,
             shape,
@@ -1425,7 +1447,7 @@ def _moe_kernel(sh, rows, codec="bf16"):
             x,
             moe.Weights(w_gate, w13, w13s, w2, w2s),
             moe.Bufs(part, route, x4, x4s, mpart, mpart2, flags),
-            ex.Exchange([fx.Int64(mbox)], mbox, 0, 1, 2, tag, rows, codec),
+            ex.Exchange([fx.Int64(mbox)], mbox, 0, shard(1), 2, tag, rows, codec),
             lambda name, between=None: grid_sync(g, between),
             pre,
         )
@@ -1509,11 +1531,10 @@ def _routed_inputs(gen, rows, picks):
     expert has a near-orthogonal direction `u_e`; a row is the sum of its
     experts' directions (slightly unequal) plus noise, the gate rows `2
     u_e`."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        E_ALL,
-        EXPERTS,
-        HIDDEN,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
+
+    sh = shard(1)
+    E_ALL, EXPERTS, HIDDEN = sh.E_ALL, sh.EXPERTS, sh.HIDDEN
 
     u = torch.randn(EXPERTS, HIDDEN, generator=gen)
     u = u / u.norm(dim=1, keepdim=True)
@@ -1531,10 +1552,10 @@ def _split_assignments(ids):
     units are (expert, <= 16 rows) in expert order, and a last round at most
     half full (every unit below 129 units, so every row of a narrow step)
     runs as two halves a unit."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BLOCKS,
-        E_ALL,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, shard
+
+    sh = shard(1)
+    E_ALL = sh.E_ALL
 
     counts = torch.bincount(ids.flatten().long(), minlength=E_ALL).tolist()
     sizes = [min(16, c - k) for c in counts for k in range(0, c, 16)]
@@ -1546,7 +1567,10 @@ def _split_assignments(ids):
 def _skewed_picks(rows, gen):
     """A real-checkpoint-like B128 routing: 20 hot experts of 24 rows and 280
     of about 3 (328 units with the shared expert's 8: 72 run as halves)."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import TOPK
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
+
+    sh = shard(1)
+    TOPK = sh.TOPK
 
     left = torch.zeros(512, dtype=torch.long)
     left[:20] = 24
@@ -1595,18 +1619,17 @@ def test_moe(harness, tp, rows, routing, codec):
     (every row on the same experts) and `skewed` (from 128 rows) routings run
     split units as intermediate halves; 192 hot rows fill over half a grid, so
     do not."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BLOCKS,
-        E_ALL,
-        EXPERTS,
-        HIDDEN,
-        SLOTS,
-        TOPK,
-        shard,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe
 
     sh = shard(tp)
+    E_ALL, EXPERTS, HIDDEN, SLOTS, TOPK = (
+        sh.E_ALL,
+        sh.EXPERTS,
+        sh.HIDDEN,
+        sh.SLOTS,
+        sh.TOPK,
+    )
     gen = torch.Generator().manual_seed(3)
     if routing == "random":
         x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
@@ -1627,7 +1650,7 @@ def test_moe(harness, tp, rows, routing, codec):
         n: v.cuda()
         for n, v in dict(x=x, w_gate=w_gate, w13=w13, w13s=w13s, w2=w2, w2s=w2s).items()
     }
-    part = torch.zeros(moe.router_plan().partial_words(rows), device="cuda")
+    part = torch.zeros(moe.router_plan(sh).partial_words(rows), device="cuda")
     route = torch.zeros(2 * rows * SLOTS, dtype=torch.int32, device="cuda")
     x4 = torch.zeros(rows, HIDDEN // 8, dtype=torch.int32, device="cuda")
     x4s = torch.zeros(rows, HIDDEN // 32, dtype=torch.int32, device="cuda")
@@ -1744,11 +1767,7 @@ def _lazy_expert_weights(gen, experts, rows, k, rows_real, k_real):
 def small_moe_weights():
     """`weights(tp)`: the experts at `tp` on the device, with their
     dequantized references, built on first use."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        E_ALL,
-        HIDDEN,
-        shard,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
 
     built = {}
 
@@ -1757,9 +1776,11 @@ def small_moe_weights():
             sh, rip = shard(tp), RIP[tp]
             gen = torch.Generator().manual_seed(5)
             w13, w13s, w13d = _lazy_expert_weights(
-                gen, E_ALL, 2 * rip, HIDDEN, sh.RI, HIDDEN
+                gen, sh.E_ALL, 2 * rip, sh.HIDDEN, sh.RI, sh.HIDDEN
             )
-            w2, w2s, w2d = _lazy_expert_weights(gen, E_ALL, HIDDEN, rip, HIDDEN, sh.RI)
+            w2, w2s, w2d = _lazy_expert_weights(
+                gen, sh.E_ALL, sh.HIDDEN, rip, sh.HIDDEN, sh.RI
+            )
             dev = {
                 n: v.cuda() for n, v in dict(w13=w13, w13s=w13s, w2=w2, w2s=w2s).items()
             }
@@ -1806,17 +1827,17 @@ def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
     drawing 10 of 16 experts; `inactive`: the last three rows zero (padding),
     which route to experts 0..9 (ties go to the lower expert) with equal
     weights and give exactly zero. `int4`: the exchange's INT4 lines."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        E_ALL,
-        EXPERTS,
-        HIDDEN,
-        SLOTS,
-        TOPK,
-        shard,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe
 
     sh = shard(tp)
+    E_ALL, EXPERTS, HIDDEN, SLOTS, TOPK = (
+        sh.E_ALL,
+        sh.EXPERTS,
+        sh.HIDDEN,
+        sh.SLOTS,
+        sh.TOPK,
+    )
     assert moe.small(rows)
     dev, w13d, w2d = small_moe_weights(tp)
     gen = torch.Generator().manual_seed(rows)
@@ -1846,7 +1867,7 @@ def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
     top_v_r, _ = torch.topk(logits_r[:, :EXPERTS], TOPK + 1, dim=-1)
     non_tie = (top_v_r[:, TOPK - 1] - top_v_r[:, TOPK]) > MOE_LOGIT_MARGIN
 
-    part = torch.zeros(moe.router_plan().partial_words(rows), device="cuda")
+    part = torch.zeros(moe.router_plan(sh).partial_words(rows), device="cuda")
     route = torch.zeros(2 * rows * SLOTS, dtype=torch.int32, device="cuda")
     x4 = torch.zeros(rows, HIDDEN // 8, dtype=torch.int32, device="cuda")
     x4s = torch.zeros(rows, HIDDEN // 32, dtype=torch.int32, device="cuda")
@@ -1971,7 +1992,9 @@ def test_unsupported_tp_is_refused_with_every_reason():
     config.model_config = SimpleNamespace(
         enable_sleep_mode=False,
         dtype=torch.bfloat16,
-        hf_text_config=SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES))),
+        hf_text_config=SimpleNamespace(
+            **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
+        ),
     )
     with pytest.raises(ValueError) as refusal:
         specialized_decode_config(config)
@@ -2002,7 +2025,9 @@ def test_tp2_is_refused():
     config.model_config = SimpleNamespace(
         enable_sleep_mode=False,
         dtype=torch.bfloat16,
-        hf_text_config=SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES))),
+        hf_text_config=SimpleNamespace(
+            **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
+        ),
     )
     with pytest.raises(ValueError) as refusal:
         specialized_decode_config(config)
@@ -2173,7 +2198,9 @@ def test_unsupported_rejects_batch_invariant(monkeypatch):
 
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
-    text_cfg = SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES)))
+    text_cfg = SimpleNamespace(
+        **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
+    )
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
@@ -2225,7 +2252,9 @@ def test_unsupported_allows_gdn_prefix_caching(monkeypatch, prefix_caching):
 
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
-    text_cfg = SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES)))
+    text_cfg = SimpleNamespace(
+        **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
+    )
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
@@ -2317,7 +2346,9 @@ def test_unsupported_refuses_every_kv_connector(monkeypatch, tp, connector):
             model_config=SimpleNamespace(
                 dtype=torch.bfloat16,
                 enable_sleep_mode=False,
-                hf_text_config=SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES))),
+                hf_text_config=SimpleNamespace(
+                    **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
+                ),
             ),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=tp,
@@ -2694,7 +2725,7 @@ def _qsa_proj_kernel(sh, rows):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, THREADS
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa, tiled
 
-    chunks = max(qsa.qkv_plan(sh).per, qsa.ix_plan().per)  # a resident unit's K slice
+    chunks = max(qsa.qkv_plan(sh).per, qsa.ix_plan(sh).per)  # a resident unit's K slice
 
     @fx.struct
     class Smem:
@@ -2716,7 +2747,7 @@ def _qsa_proj_kernel(sh, rows):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
         prologue(g)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
         qsa.proj(g, gemm, sh, w_qkv, w_ix, x, qkv, ix, part, rows)
@@ -2751,10 +2782,11 @@ def test_qsa_proj(harness, tp, rows):
     products rounded to bf16 once, against float64 and against torch's bf16
     GEMM (the stock `qkv_proj` / `index_qk_proj`); rows past the step
     untouched."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN, shard
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
 
     sh = shard(tp)
+    HIDDEN = sh.HIDDEN
     gen = torch.Generator().manual_seed(rows)
     x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
     w_qkv = (torch.randn(sh.QKV, HIDDEN, generator=gen) * 0.05).to(torch.bfloat16)
@@ -3052,11 +3084,12 @@ def _two_sided_gdn(harness, sh) -> dict:
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
         causal_conv1d_update,
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
     from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
         fused_recurrent_gated_delta_rule,
     )
+
+    HIDDEN = sh.HIDDEN
 
     rows = 16
     gen = torch.Generator().manual_seed(12)
@@ -3104,7 +3137,7 @@ def _two_sided_gdn(harness, sh) -> dict:
     part = torch.zeros(
         max(
             gdn.proj_plan(sh).partial_words(rows),
-            gdn.out_plan(sh.VALUE_DIM).partial_words(rows),
+            gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows),
         ),
         device="cuda",
     )
@@ -3219,14 +3252,15 @@ def _two_sided_moe(harness, sh, rows: int) -> dict:
     from aiter import ActivationType, QuantType
     from aiter.fused_moe import fused_moe
 
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        E_ALL,
-        EXPERTS,
-        HIDDEN,
-        SLOTS,
-        TOPK,
-    )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe
+
+    E_ALL, EXPERTS, HIDDEN, SLOTS, TOPK = (
+        sh.E_ALL,
+        sh.EXPERTS,
+        sh.HIDDEN,
+        sh.SLOTS,
+        sh.TOPK,
+    )
 
     rip = RIP[sh.TP]
     gen = torch.Generator().manual_seed(20 + rows)
@@ -3239,7 +3273,7 @@ def _two_sided_moe(harness, sh, rows: int) -> dict:
         n: v.cuda()
         for n, v in dict(x=x, w_gate=w_gate, w13=w13, w13s=w13s, w2=w2, w2s=w2s).items()
     }
-    part = torch.zeros(moe.router_plan().partial_words(rows), device="cuda")
+    part = torch.zeros(moe.router_plan(sh).partial_words(rows), device="cuda")
     route = torch.zeros(2 * rows * SLOTS, dtype=torch.int32, device="cuda")
     x4 = torch.zeros(rows, HIDDEN // 8, dtype=torch.int32, device="cuda")
     x4s = torch.zeros(rows, HIDDEN // 32, dtype=torch.int32, device="cuda")

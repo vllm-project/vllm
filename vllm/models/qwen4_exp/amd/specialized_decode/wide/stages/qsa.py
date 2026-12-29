@@ -28,7 +28,6 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import (
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
     BLOCKS,
-    HIDDEN,
     TPS,
     shard,
 )
@@ -47,23 +46,23 @@ def i32(v):
 
 
 def qkv_plan(sh):
-    return tiled.SplitK(sh.QKV, HIDDEN, QKV_SPLITS[sh.TP])
+    return tiled.SplitK(sh.QKV, sh.HIDDEN, QKV_SPLITS[sh.TP])
 
 
-def ix_plan():
-    return tiled.SplitK(IX, HIDDEN, IX_SPLITS)
+def ix_plan(sh):
+    return tiled.SplitK(IX, sh.HIDDEN, IX_SPLITS)
 
 
 def partial_words(sh, rows: int) -> int:
     """f32 words of split-K partials the phase needs: qkv's, then ix's."""
-    return qkv_plan(sh).partial_words(rows) + ix_plan().partial_words(rows)
+    return qkv_plan(sh).partial_words(rows) + ix_plan(sh).partial_words(rows)
 
 
 # the ix units follow the qkv units on the grid (`proj`): on 256 CTAs a CTA
 # runs one of the two, on fewer the CTAs past the qkv units' last round take
 # them
 assert BLOCKS < 256 or all(
-    qkv_plan(shard(tp)).units + ix_plan().units <= BLOCKS for tp in TPS
+    qkv_plan(sh).units + ix_plan(sh).units <= BLOCKS for sh in map(shard, TPS)
 )
 assert all(qkv_plan(shard(tp)).groups <= FOLD_IX[tp] for tp in TPS)
 
@@ -94,7 +93,7 @@ def _store_bf16(out, cols: int, rows: int):
 def proj(g, gemm, sh, w_qkv, w_ix, x, qkv_out, ix_out, part, rows: int):
     """Both projections of the step's `rows` rows of `x` [rows, HIDDEN]
     bf16 (written earlier in the launch); `part`: the scratch's partials."""
-    source = tiled.Source(x, HIDDEN)
+    source = tiled.Source(x, sh.HIDDEN)
     plan = qkv_plan(sh)
     epi, after = tiled.fold(g, gemm, plan, part, 0, _store_bf16(qkv_out, sh.QKV, rows))
     tiled.gemm_units(
@@ -102,17 +101,17 @@ def proj(g, gemm, sh, w_qkv, w_ix, x, qkv_out, ix_out, part, rows: int):
         BLOCKS,
         gemm,
         source,
-        tiled.Bf16Weights(w_qkv, sh.QKV, HIDDEN),
+        tiled.Bf16Weights(w_qkv, sh.QKV, sh.HIDDEN),
         plan,
         epi,
         after,
     )
-    iplan = ix_plan()
+    iplan = ix_plan(sh)
     ipart = fx.Int64(part) + fx.Int64(plan.partial_words(rows) * 4)
     iepi, iafter = tiled.fold(
         g, gemm, iplan, ipart, FOLD_IX[sh.TP], _store_bf16(ix_out, IX, rows)
     )
-    weights = tiled.Bf16Weights(w_ix, IX, HIDDEN)
+    weights = tiled.Bf16Weights(w_ix, IX, sh.HIDDEN)
     for unit in range(g.bid - i32(plan.units), i32(iplan.units), i32(BLOCKS)):
         if unit >= i32(0):
             group, split, firsts, rws = tiled.unit_rows(iplan, unit, gemm.tid)
