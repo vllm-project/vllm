@@ -6,7 +6,7 @@
 import time
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 import vllm.envs as envs
 from vllm.config import ModelConfig
@@ -303,6 +303,9 @@ class CompletionRequest(OpenAIBaseModel):
 
     # --8<-- [end:completion-extra-params]
 
+    # Only generation consumes internal source spans for echoed logprobs.
+    _retain_echo_offsets: bool = PrivateAttr(default=False)
+
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
@@ -314,6 +317,7 @@ class CompletionRequest(OpenAIBaseModel):
             max_total_tokens_param="max_model_len",
             max_output_tokens_param="max_tokens",
             return_token_offsets=bool(self.return_token_offsets),
+            retain_token_offsets=self._retain_echo_offsets,
         )
 
     # Default sampling parameters for completion requests
@@ -657,6 +661,39 @@ class CompletionRequest(OpenAIBaseModel):
                 "this limit, set the VLLM_MAX_COMPLETION_PROMPTS "
                 "environment variable.",
                 parameter="prompt_embeds",
+            )
+
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_pd_kv_transfer_prompt_count(cls, data):
+        if not isinstance(data, dict):
+            return data
+        kv_transfer_params = data.get("kv_transfer_params")
+        if not isinstance(kv_transfer_params, dict) or not (
+            kv_transfer_params.get("do_remote_prefill")
+            or kv_transfer_params.get("do_remote_decode")
+        ):
+            return data
+
+        # Count engine inputs the way prompt_to_seq does: a string, a flat
+        # token list or a single embedding is one prompt.
+        num_prompts = 0
+        for value in (data.get("prompt"), data.get("prompt_embeds")):
+            if value is None:
+                continue
+            if isinstance(value, list) and not (
+                len(value) > 0 and is_list_of(value, int)
+            ):
+                num_prompts += len(value)
+            else:
+                num_prompts += 1
+        if num_prompts > 1:
+            raise VLLMValidationError(
+                "Completions with P/D `kv_transfer_params` take a single "
+                f"prompt: one KV transfer cannot serve {num_prompts} prompts.",
+                parameter="kv_transfer_params",
             )
 
         return data

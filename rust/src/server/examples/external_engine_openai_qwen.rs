@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
         media_access: Default::default(),
+        media_concurrency: NonZeroUsize::new(4).unwrap(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions::default(),
@@ -103,13 +104,14 @@ async fn main() -> Result<()> {
             engine_start_index: 0,
             engine_count: args.engine_count,
             data_parallel_size: args.engine_count,
-            ready_timeout: Duration::from_secs(args.ready_timeout_secs),
+            ready_timeout: Some(Duration::from_secs(args.ready_timeout_secs)),
             local_input_address: None,
             local_output_address: None,
         },
         coordinator_mode: CoordinatorMode::MaybeInProc,
         lora_modules: Vec::new(),
         default_mm_loras: Default::default(),
+        allow_runtime_lora_updating: false,
         stream_interval: NonZeroU32::MIN,
         admission_limits: Default::default(),
         disable_log_stats: false,
@@ -202,7 +204,7 @@ async fn stream_completion(
     let request: CreateChatCompletionRequest = CreateChatCompletionRequestArgs::default()
         .model(model)
         .stream(true)
-        .temperature(0.0)
+        .temperature(0.0_f32)
         .max_completion_tokens(128u32)
         .messages([ChatCompletionRequestUserMessageArgs::default()
             .content(prompt)

@@ -117,7 +117,8 @@ impl RendererRegistry {
     }
 
     /// The renderer `selection` names for the model, with its canonical name,
-    /// or `None` for the built-in HF renderer.
+    /// or `None` for the built-in HF renderer, which an alias of `hf` also
+    /// names.
     pub fn resolve(
         &self,
         selection: &RendererSelection,
@@ -130,7 +131,10 @@ impl RendererRegistry {
                 None => return Ok(None),
             },
             RendererSelection::Hf => return Ok(None),
-            RendererSelection::Explicit(name) => name,
+            RendererSelection::Explicit(name) => match self.canonical_name(name) {
+                RendererSelection::HF_LITERAL => return Ok(None),
+                name => name,
+            },
         };
         match self.get_named(name) {
             Some(entry) => Ok(Some(entry)),
@@ -174,7 +178,9 @@ pub(crate) fn register_builtin(registry: &mut RendererRegistry) {
         .register(names::QWEN4, Qwen4ChatRenderer::create)
         .auto_by_model_type("qwen4_moe", names::QWEN4)
         .register(names::ERGO, ErgoChatRenderer::create)
-        .auto_by_model_type("ergo", names::ERGO);
+        .auto_by_model_type("ergo", names::ERGO)
+        // Python's `hy_v4` mode renders HY4-VL with its HF renderer.
+        .alias("hy_v4", RendererSelection::HF_LITERAL);
 }
 
 #[cfg(test)]
@@ -253,6 +259,11 @@ mod tests {
             resolved_name(&builtin(), "auto", "inkling2_loop"),
             "inkling"
         );
+    }
+
+    #[test]
+    fn hy_v4_names_the_hf_renderer() {
+        assert_eq!(resolved_name(&builtin(), "hy_v4", "hy_v4_vl"), "hf");
     }
 
     #[test]

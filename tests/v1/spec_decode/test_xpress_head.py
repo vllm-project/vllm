@@ -119,12 +119,9 @@ _RANK, _MLP_HIDDEN, _BLOCK = 256, 512, 16
 
 
 def _fused_mlp_tiles() -> list[tuple[int, int]]:
-    if current_platform.is_xpu() and torch.xpu.is_available():
-        smem = torch.xpu.get_device_properties(0).local_mem_size
-    elif current_platform.is_cuda_alike() and torch.cuda.is_available():
-        smem = get_max_shared_memory_bytes()
-    else:
+    if not torch.accelerator.is_available():
         return []
+    smem = get_max_shared_memory_bytes()
     tiles = []
     for stages in (1, 2, 3):
         fit = [ht for ht in (64, 32, 16) if (3 * stages + 1) * _RANK * ht * 2 <= smem]

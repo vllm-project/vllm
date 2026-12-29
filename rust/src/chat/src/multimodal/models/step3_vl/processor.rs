@@ -18,11 +18,14 @@
 
 use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType};
 
-use llm_multimodal::vision::transforms::{resize, stack_batch, to_tensor_and_normalize};
+use llm_multimodal::vision::transforms::{resize, to_tensor_and_normalize};
 use llm_multimodal::{
     ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs, TransformError,
     VisionPreProcessor,
 };
+use ndarray::Axis;
+
+use crate::multimodal::models::{CLIP_MEAN, CLIP_STD, PreProcessorConfigExt};
 
 /// Reference `MAX_IMAGE_SIZE`: longer side is downscaled below this.
 const MAX_IMAGE_SIZE: u32 = 3024;
@@ -133,6 +136,13 @@ fn square_pad(img: &RgbImage) -> RgbImage {
     let mut padded = RgbImage::from_pixel(size, size, Rgb([0, 0, 0]));
     image::imageops::overlay(&mut padded, img, 0, 0);
     padded
+}
+
+/// Reference `Image.crop`: the part of the window outside the image is black.
+fn crop_window(img: &RgbImage, (x, y, width, height): Window) -> RgbImage {
+    let mut patch = RgbImage::new(width, height);
+    image::imageops::replace(&mut patch, img, -i64::from(x), -i64::from(y));
+    patch
 }
 
 /// One image split into a global view and sliding-window patches.
@@ -265,8 +275,8 @@ impl Step3VLProcessor {
         let (windows, x_num, _y_num) = slide_window(crop_width, crop_height, window_size);
         let mut patches = Vec::with_capacity(windows.len());
         let mut newline_mask = vec![0u32; windows.len()];
-        for (patch_id, &(x, y, pw, ph)) in windows.iter().enumerate() {
-            patches.push(image::imageops::crop_imm(&img_for_crop, x, y, pw, ph).to_image());
+        for (patch_id, &window) in windows.iter().enumerate() {
+            patches.push(crop_window(&img_for_crop, window));
             if (patch_id as u32 + 1).is_multiple_of(x_num) {
                 newline_mask[patch_id] = 1;
             }
@@ -285,11 +295,11 @@ impl Step3VLProcessor {
 
 impl VisionPreProcessor for Step3VLProcessor {
     fn default_mean(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
@@ -342,7 +352,9 @@ impl VisionPreProcessor for Step3VLProcessor {
             item_sizes.push((image.width(), image.height()));
         }
 
-        let encoder_input = stack_batch(&globals)?;
+        let globals: Vec<_> = globals.iter().map(|global| global.view()).collect();
+        let encoder_input = ndarray::stack(Axis(0), &globals)
+            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         let total_patches = patch_data.len() / (3 * patch_size as usize * patch_size as usize);
         let patch_pixel_values = ModelSpecificValue::Tensor {
             data: patch_data,
@@ -355,7 +367,10 @@ impl VisionPreProcessor for Step3VLProcessor {
                 .with_extra("num_patches", ModelSpecificValue::int_1d(num_patches))
                 .with_extra(
                     "patch_newline_mask",
-                    ModelSpecificValue::uint_1d(newline_mask),
+                    ModelSpecificValue::UintTensor {
+                        shape: vec![newline_mask.len()],
+                        data: newline_mask,
+                    },
                 ),
         )
     }
@@ -490,6 +505,20 @@ mod tests {
         let patched = processor.patch_one(&solid(400, 300)).unwrap();
         assert!(patched.patches.is_empty());
         assert!(patched.newline_mask.is_empty());
+    }
+
+    #[test]
+    fn a_window_wider_than_the_image_is_filled_with_black() {
+        // 333x1000 resizes to 333x1008 for two 504x504 windows.
+        let patched = Step3VLProcessor::new().patch_one(&solid(333, 1000)).unwrap();
+        assert_eq!(patched.patches.len(), 2);
+        for patch in &patched.patches {
+            assert_eq!(patch.dimensions(), (504, 504));
+            for (x, y, pixel) in patch.enumerate_pixels() {
+                let expected = if x < 333 { [120, 30, 200] } else { [0; 3] };
+                assert_eq!(pixel.0, expected, "({x}, {y})");
+            }
+        }
     }
 
     #[test]
