@@ -103,15 +103,17 @@ def make_fused_ep(moe, layer, experts) -> "FusedEpMxfp8Moe | None":
         or moe.num_local_experts != 32
         or moe.experts_per_token != 8
         or moe.activation != MoEActivation.SILU
+        # The launch returns bf16, the staged path the model dtype.
+        or moe.in_dtype != torch.bfloat16
         # The launch has no SwiGLU clamp.
         or experts.quant_config.gemm1_clamp_limit is not None
         or layer.apply_router_weight_on_input
     ):
         logger.info_once(
-            "Fused EP MoE not used: it needs DP8 x EP8, allgather_reducescatter, "
-            "linear expert placement without EPLB, and 32 top-8 SiLU experts "
-            "without a SwiGLU clamp per rank of hidden size 6144 and "
-            "intermediate size 2048."
+            "Fused EP MoE not used: it needs a bf16 model on DP8 x EP8, "
+            "allgather_reducescatter, linear expert placement without EPLB, and "
+            "32 top-8 SiLU experts without a SwiGLU clamp per rank of hidden size "
+            "6144 and intermediate size 2048."
         )
         return None
     if _agreed is None:

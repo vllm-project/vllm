@@ -63,7 +63,9 @@ def launch(monkeypatch):
     return launch
 
 
-def _parts(top_k=8, num_local_experts=32, clamp=None, **config):
+def _parts(
+    top_k=8, num_local_experts=32, clamp=None, in_dtype=torch.bfloat16, **config
+):
     """The MoE config, layer and AITER experts `make_fused_ep` reads."""
     parallel = dict(
         dp_size=8,
@@ -79,6 +81,7 @@ def _parts(top_k=8, num_local_experts=32, clamp=None, **config):
         num_local_experts=num_local_experts,
         experts_per_token=top_k,
         activation=MoEActivation.SILU,
+        in_dtype=in_dtype,
     )
     layer = types.SimpleNamespace(
         expert_placement_strategy="linear",
@@ -179,6 +182,8 @@ def test_one_rank_without_the_launch_turns_it_off(launch, monkeypatch, problem):
         {"num_local_experts": 33},
         # The launch has no SwiGLU clamp.
         {"clamp": 7.0},
+        # The launch returns bf16: a float16 model would get mixed dtypes.
+        {"in_dtype": torch.float16},
     ],
 )
 def test_other_deployments_keep_the_staged_path(launch, config):
