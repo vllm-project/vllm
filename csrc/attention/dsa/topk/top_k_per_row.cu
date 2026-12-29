@@ -1115,9 +1115,11 @@ static __global__ void TOP_K_PER_ROW_LAUNCH_BOUNDS(kNumThreadsPerBlock)
   } else if constexpr (multipleBlocksPerRow) {
     outLogits +=
         static_cast<int64_t>(rowIdx) * gridDim.y * topK + blockIdx.y * topK;
-    if (rowEnd <= topK) {
-      // Split blocks would pad to k with -FLT_MAX, which serializes the merge.
-      // Block 0 writes the row's indices to the output instead.
+    if (rowEnd / static_cast<int>(gridDim.y) < topK) {
+      // Split blocks of fewer than topK columns would pad their candidates
+      // with index -1 and -FLT_MAX, which ranks above real -inf logits in the
+      // merge and serializes it. Block 0 selects from the whole row and writes
+      // the row's indices to the output instead; the merge skips the row.
       if (blockIdx.y > 0) return;
       outIndices = rowOutIndices + static_cast<int64_t>(rowIdx) * topK;
     } else {
@@ -1128,7 +1130,7 @@ static __global__ void TOP_K_PER_ROW_LAUNCH_BOUNDS(kNumThreadsPerBlock)
           static_cast<int64_t>(rowIdx) * gridDim.y * topK + blockIdx.y * topK;
     }
   } else if constexpr (mergeBlocks) {
-    if (rowEnd <= topK) return;
+    if (rowEnd / numBlocksToMerge < topK) return;  // see above
     rowEnd = numBlocksToMerge * topK;
     indices += static_cast<int64_t>(rowIdx) * numBlocksToMerge * topK;
     outIndices += static_cast<int64_t>(rowIdx) * topK;

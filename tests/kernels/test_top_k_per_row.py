@@ -3706,8 +3706,9 @@ def test_top_k_per_row_decode_canonical_strided(num_cols: int, top_k: int) -> No
         top_k // 2, num_cols + 1, (batch_size,), dtype=torch.int32, device="cuda"
     )
     seq_lens[0] = num_cols
-    # Rows a little longer than top_k: on the split path (10 blocks) every
-    # block of these rows has at most top_k columns.
+    # Rows a little longer than top_k. On the split path (10 blocks) the first
+    # two take a single block, as their split blocks would hold fewer than
+    # top_k columns; the third splits into blocks of top_k columns or more.
     seq_lens[1:4] = torch.tensor(
         [top_k + 1, 3 * top_k + 5, min(10 * top_k + 9, num_cols)]
     )
@@ -3847,3 +3848,57 @@ def test_top_k_per_row_nan_short_row(kernel: str, nan_bits: int) -> None:
             logits, torch.zeros_like(lens), lens, out, 1, 7, 1, 2
         )
     assert out.tolist() == [[0, 1]]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize("top_k", [1024, 2048, 4096])
+@torch.inference_mode()
+def test_top_k_per_row_decode_split_special_values(top_k: int) -> None:
+    """Split decode (>= 200K columns) of rows up to a few times k, where a
+    split block would hold at most k columns: rows of -inf and -FLT_MAX still
+    give the canonical top-k, and a row longer than k contains no -1."""
+    num_cols, k = 262_144, top_k
+    fmax = torch.finfo(torch.float32).max
+    g = torch.Generator(device="cuda").manual_seed(0)
+    lens = [k + 1, 2 * k, 3 * k + 5, 5 * k + 3, 7 * k + 1, 10 * k, 10 * k + 9]
+    lens += [k - 1, num_cols]
+    logits = torch.full((len(lens), num_cols), float("-inf"), device="cuda")
+
+    def put(row: int, count: int, values: torch.Tensor | float) -> None:
+        pos = torch.randperm(lens[row], device="cuda", generator=g)[:count]
+        logits[row, pos] = values
+
+    def randn(count: int) -> torch.Tensor:
+        return torch.randn(count, device="cuda", generator=g)
+
+    # 0: all -inf.
+    put(1, k // 4, randn(k // 4))  # 1: fewer than k finite logits
+    put(2, k // 2, randn(k // 2))  # 2: ... with NaNs and +inf
+    put(2, k // 4, _nan_bits(k // 4, g))
+    put(2, 16, float("inf"))
+    logits[3] = -fmax  # 3: all -FLT_MAX, a few -inf
+    put(3, k // 8, float("-inf"))
+    logits[4, 6 * k :] = -fmax  # 4: -FLT_MAX in the last blocks only
+    put(4, k // 4, randn(k // 4))
+    put(5, k // 2, -fmax)  # 5: -FLT_MAX scattered
+    put(5, k // 2, randn(k // 2))
+    logits[6] = -fmax  # 6: the last block is longer than k
+    put(6, k // 2, randn(k // 2))
+    put(7, k - 1, randn(k - 1))  # 7: shorter than k, padded with -1
+    put(8, k // 2, randn(k // 2))  # 8: a full row, mostly -inf
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+
+    def run() -> torch.Tensor:
+        out = torch.full((len(lens), k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.top_k_per_row_decode(
+            logits, 1, seq_lens, out, len(lens), logits.stride(0), 1, k
+        )
+        return out
+
+    first = run()
+    assert (first[seq_lens > k] >= 0).all()
+    torch.testing.assert_close(
+        first, _canonical_topk_reference(logits, seq_lens, k), rtol=0, atol=0
+    )
+    for _ in range(3):
+        assert torch.equal(run(), first)
