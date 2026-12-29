@@ -660,7 +660,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::types::{MultiModalHashes, MultiModalPlaceholders};
-    use futures::{TryStreamExt as _, stream};
+    use futures::stream;
     use vllm_engine_core_client::protocol::dtype::TensorDtype;
     use vllm_engine_core_client::protocol::multimodal::{MmModality, PlaceholderRange};
     use vllm_engine_core_client::protocol::output::{RequestSpecDecodeMetrics, StopReason};
