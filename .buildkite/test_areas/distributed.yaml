@@ -841,6 +841,7 @@ steps:
   - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
   - tests/distributed/test_context_parallel.py
   - vllm/model_executor/models/
+  - vllm/model_executor/layers/fused_moe/
   - vllm/v1/simple_kv_offload/
   - tests/v1/attention/test_shardq.py
   - tests/v1/distributed/test_dbo.py
@@ -850,9 +851,12 @@ steps:
       pytest -v -s
       tests/distributed/test_context_parallel.py::test_mooncake_consumer_starts_with_two_pcp_shards
       tests/distributed/test_context_parallel.py::test_kimi_image_pcp_matches_unpartitioned
-      tests/distributed/test_context_parallel.py::test_flash_attention_diffkv_dcp
+      tests/distributed/test_context_parallel.py::test_flash_attention_dcp_matches_tp
+      tests/distributed/test_context_parallel.py::test_unused_parallel_group_fails
       tests/distributed/test_context_parallel.py::test_flash_attention_dcp_sinks
       tests/distributed/test_context_parallel.py::test_dcp_routed_experts_match_tp[2]
+      tests/distributed/test_context_parallel.py::test_pcp_routed_experts_match_tp[1-no-ep]
+      tests/distributed/test_context_parallel.py::test_pcp_routed_experts_match_tp[1-ep]
       tests/distributed/test_context_parallel.py::test_flashinfer_dcp_fp8_kv_cache
     - >-
       pytest -v -s
@@ -1014,8 +1018,12 @@ steps:
   - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
   - tests/distributed/test_context_parallel.py
   - vllm/model_executor/kernels/attention/dsa/
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/v1/kv_offload/
   - vllm/models/kimi_k3/
   - vllm/models/deepseek_v32/
+  - tests/distributed/aux_output_connector/
+  - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
   - tests/distributed/test_kimi_linear_context_parallel.py
   - tests/v1/attention/test_dcp_shardq.py
   - tests/distributed/test_custom_all_gather_reduce_scatter.py
@@ -1027,7 +1035,9 @@ steps:
     - pytest -v -s tests/distributed/test_custom_all_gather_reduce_scatter.py
     - >-
       pytest -v -s
-      tests/distributed/test_context_parallel.py::test_flash_attention_diffkv_dcp
+      tests/distributed/test_context_parallel.py::test_flash_attention_dcp_matches_tp
+      tests/distributed/test_context_parallel.py::test_pcp_dcp_routed_expert_objects_with_cpu_offloading
+      tests/distributed/test_context_parallel.py::test_pcp_routed_expert_replay_with_mtp
       tests/distributed/test_context_parallel.py::test_flashinfer_dcp_fp8_kv_cache
     - >-
       pytest -v -s
@@ -1112,6 +1122,7 @@ steps:
   - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
   - tests/distributed/test_context_parallel.py
   - vllm/model_executor/models/
+  - vllm/model_executor/layers/fused_moe/
   - vllm/models/qwen3_5/
   - vllm/v1/simple_kv_offload/
   - tests/distributed/test_dcp_a2a.py
@@ -1121,6 +1132,8 @@ steps:
       pytest -v -s
       tests/distributed/test_context_parallel.py::test_cuda_cp_generation_short
       tests/distributed/test_context_parallel.py::test_dcp_routed_experts_match_tp[4]
+      tests/distributed/test_context_parallel.py::test_pcp_routed_experts_match_tp[2-no-ep]
+      tests/distributed/test_context_parallel.py::test_pcp_routed_experts_match_tp[2-ep]
     - >-
       pytest -v -s
       tests/distributed/test_dcp_a2a.py::test_distributed_packed_a2a_matches_reference
