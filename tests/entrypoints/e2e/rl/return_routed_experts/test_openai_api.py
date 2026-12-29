@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
+import json
 
 import numpy as np
 import pybase64 as base64
@@ -29,6 +30,40 @@ def decode_routed_experts(encoded: str | None) -> np.ndarray:
     assert (routed_experts >= 0).all()
     assert (routed_experts < NUM_LOCAL_EXPERTS).all()
     return routed_experts
+
+
+# Layer 0 is dense (first_k_dense_replace=1); layers 1-3 route 2 of 8 experts.
+DENSE_FIRST_MODEL = "vllm/tiny-random-DeepseekV2ForCausalLM"
+
+
+def _dense_first_routed_experts(compact_layers: bool) -> np.ndarray:
+    aux_output_config = {
+        "enable_return_routed_experts": True,
+        "compact_layers": compact_layers,
+    }
+    args = [
+        "--max-model-len",
+        "256",
+        "--enforce-eager",
+        "--aux-output-config",
+        json.dumps(aux_output_config),
+    ]
+    with RemoteOpenAIServer(DENSE_FIRST_MODEL, args) as server:
+        result = server.get_client().completions.create(
+            model=DENSE_FIRST_MODEL, prompt="Hello, world", max_tokens=10, temperature=0
+        )
+    encoded = result.model_dump()["choices"][0]["routed_experts"]
+    return np.load(io.BytesIO(base64.b64decode(encoded)))
+
+
+# Runs before the module-scoped server fixture so two engines never share the GPU.
+def test_compact_layers_return_only_moe_layer_rows():
+    """compact_layers returns the full layout's MoE rows and no dense row."""
+    full = _dense_first_routed_experts(compact_layers=False)
+    compact = _dense_first_routed_experts(compact_layers=True)
+
+    assert full.shape[1:] == (4, 2) and not full[:, 0].any()
+    np.testing.assert_array_equal(compact, full[:, 1:])
 
 
 @pytest.fixture(scope="module")

@@ -48,7 +48,7 @@ model:
     - "fp8"
   base_env:
     # The first NVFP4 start spends about 10 minutes autotuning FlashInfer MoE
-    # kernels, close to the 600 s default engine-ready timeout.
+    # kernels; allow up to an hour.
     VLLM_ENGINE_READY_TIMEOUT_S: "3600"
 
 features:
@@ -370,8 +370,8 @@ guide: |
   At TP4 the weights take about 73 GB per GPU, leaving room for the full
   context window many times over; an 8-GPU node can host two replicas. The
   first start takes about 10 minutes because FlashInfer autotunes the MoE
-  kernel. That is close to vLLM's default 600 s engine-ready timeout, so the
-  generated command sets `VLLM_ENGINE_READY_TIMEOUT_S=3600`.
+  kernel, so the generated command allows up to an hour with
+  `VLLM_ENGINE_READY_TIMEOUT_S=3600`.
 
   ### NVFP4 with TP8 on H100
 

@@ -26,6 +26,12 @@ from ..registry import _MULTIMODAL_EXAMPLE_MODELS, HF_EXAMPLE_MODELS
             "model.language_model.layers.0.mlp.up_proj.weight",
         ),
         (
+            "qwen3_5",
+            "Qwen3_5ForConditionalGeneration",
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.mlp.up_proj.weight",
+        ),
+        (
             "cosmos3",
             "Cosmos3ForConditionalGeneration",
             "embed_tokens.weight",
@@ -62,12 +68,16 @@ def test_qwen3_vl_marker_embed_weights_mapper(module, cls_name, embed_key, layer
     table whatever the checkpoint layout, and nothing else is rerouted."""
     import importlib
 
-    model_cls = getattr(
-        importlib.import_module(f"vllm.model_executor.models.{module}"), cls_name
-    )
+    weight_keys = [embed_key, layer_key]
+    if module == "qwen3_5":
+        module_path = "vllm.models.qwen3_5"
+        weight_keys.append("mtp.layers.0.mlp.up_proj.weight")
+    else:
+        module_path = f"vllm.model_executor.models.{module}"
+    model_cls = getattr(importlib.import_module(module_path), cls_name)
     mapper = model_cls._get_marker_embed_weights_mapper()
 
-    assert mapper.apply_list([embed_key, layer_key]) == [
+    assert mapper.apply_list(weight_keys) == [
         "marker_embed_tokens.weight",
         "language_model.model.layers.0.mlp.up_proj.weight",
     ]
@@ -283,7 +293,7 @@ def test_cosmos3_edge_modelopt_quantizer_weights_mapper():
 
 @pytest.mark.cpu_test
 def test_bailing_vl_mapper_handles_module_and_parameter_names():
-    from vllm.model_executor.models.bailing_moe_v3_vl import (
+    from vllm.models.bailing_v3.common.multimodal import (
         BailingMoeV3VLForConditionalGeneration,
     )
 

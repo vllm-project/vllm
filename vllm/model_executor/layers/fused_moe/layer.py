@@ -117,6 +117,7 @@ def FusedMoEFactory(
     swiglu_beta: float | None = None,
     activation_situ_beta: float | None = None,
     activation_situ_linear_beta: float | None = None,
+    activation_clamped_relu2_limit: float | None = None,
     qat_activation_key: QuantKey | None = None,
     e_score_correction_bias: torch.Tensor | None = None,
     apply_router_weight_on_input: bool = False,
@@ -191,6 +192,7 @@ def FusedMoEFactory(
         swiglu_limit: SwiGLU activation limit
         activation_situ_beta: SituGLU activation beta
         activation_situ_linear_beta: SituGLU linear beta
+        activation_clamped_relu2_limit: Clamp scale of clamped_relu2_no_mul
         qat_activation_key: Activation quantization scheme the experts were
             trained against, for checkpoints that do not record it
         e_score_correction_bias: Expert score correction bias tensor
@@ -315,7 +317,8 @@ def FusedMoEFactory(
         placement_strategy=vllm_config.parallel_config.expert_placement_strategy,
         enable_eplb=eplb_state is not None,
         num_fused_shared_experts=num_fused_shared_experts,
-        rocm_aiter_enabled=rocm_aiter_ops.is_fused_moe_enabled() and is_act_and_mul,
+        rocm_aiter_enabled=rocm_aiter_ops.is_fused_moe_enabled()
+        and (is_act_and_mul or moe_activation == MoEActivation.RELU2_NO_MUL),
     )
 
     # TODO(bnell): we should not have to create a router if the kernel is
@@ -423,6 +426,7 @@ def FusedMoEFactory(
         swiglu_beta=swiglu_beta,
         activation_situ_beta=activation_situ_beta,
         activation_situ_linear_beta=activation_situ_linear_beta,
+        activation_clamped_relu2_limit=activation_clamped_relu2_limit,
         qat_activation_key=qat_activation_key,
         max_capture_size=vllm_config.compilation_config.max_cudagraph_capture_size,
         skip_final_all_reduce=skip_final_all_reduce,
