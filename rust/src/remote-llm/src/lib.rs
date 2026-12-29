@@ -27,8 +27,8 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
-    GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage, Result,
-    WeightVersions,
+    GenerateRequest, GenerationTask, Llm, LlmInfo, MmInputFormat, NotReady, PromptCacheUsage,
+    Result, WeightVersions,
 };
 
 use vllm_proto as pb;
@@ -76,7 +76,7 @@ impl GrpcLlm {
     pub fn new(channel: Channel, max_model_len: NonZeroU32) -> Self {
         let info = LlmInfo {
             max_model_len: max_model_len.get(),
-            model_dtype: None,
+            mm_input_format: MmInputFormat::Images,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,
@@ -211,11 +211,6 @@ impl Llm for GrpcLlm {
 }
 
 fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
-    if request.mm_features.is_some() {
-        return Err(Error::Unsupported {
-            field: "multimodal inputs",
-        });
-    }
     if request.lora_request.is_some() {
         return Err(Error::Unsupported {
             field: "lora_request",

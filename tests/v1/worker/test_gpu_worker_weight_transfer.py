@@ -88,7 +88,7 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker.vllm_config = VllmConfig()
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
-    worker._incomplete_weight_updates = set()
+    worker._weight_update_states = {}
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
@@ -316,7 +316,7 @@ def test_refused_draft_start_keeps_weights_complete(monkeypatch):
     assert not Worker.has_incomplete_weight_update(worker)
 
 
-def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
+def test_draft_update_keeps_failed_base_load_poisoned(monkeypatch):
     engine = _RecordingEngine(raise_on_update=True)
     engine.supports_draft_weight_update = True
     worker = _make_worker(engine)
@@ -329,6 +329,7 @@ def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     Worker.finish_weight_update(worker)
 
     assert Worker.has_incomplete_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "poisoned"
 
 
 def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
@@ -364,11 +365,11 @@ def test_start_while_active_restarts_the_update(received_chunk):
     assert engine.start_count == 2
     assert engine.reset_count == 1
     assert worker._weight_update_active is True
-    assert Worker.has_incomplete_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "incomplete"
 
     Worker.update_weights(worker, {"names": ["w"]})
     Worker.finish_weight_update(worker)
-    assert not Worker.has_incomplete_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "committed"
 
 
 def test_draft_start_abandons_an_open_target_update(monkeypatch):
@@ -382,7 +383,7 @@ def test_draft_start_abandons_an_open_target_update(monkeypatch):
     assert engine.start_count == 2
     assert worker._weight_update_is_draft is True
     Worker.finish_weight_update(worker)
-    assert Worker.has_incomplete_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "poisoned"
 
 
 def test_update_without_start_raises():
@@ -427,3 +428,51 @@ def test_missing_engine_raises():
     worker = _make_worker(None)
     with pytest.raises(RuntimeError, match="Weight transfer not configured"):
         Worker.start_weight_update(worker)
+
+
+def test_weight_update_state_follows_the_session():
+    worker = _make_worker(_RecordingEngine())
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+    Worker.start_weight_update(worker)
+    Worker.update_weights(worker, {"names": ["w"]})
+    assert Worker.get_weight_update_state(worker) == "incomplete"
+
+    Worker.finish_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+
+@pytest.mark.parametrize("fail_on", ["update", "finish"])
+def test_failed_update_poisons_the_worker_until_an_update_finishes(fail_on):
+    engine = _RecordingEngine(
+        raise_on_update=fail_on == "update", raise_on_finish=fail_on == "finish"
+    )
+    worker = _make_worker(engine)
+    Worker.start_weight_update(worker)
+    with pytest.raises(ValueError, match="boom"):
+        Worker.update_weights(worker, {"names": ["w"]})
+        Worker.finish_weight_update(worker)
+
+    assert worker._weight_update_active is False
+    assert Worker.get_weight_update_state(worker) == "poisoned"
+
+    engine.raise_on_update = engine.raise_on_finish = False
+    Worker.start_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "incomplete"
+    Worker.update_weights(worker, {"names": ["w"]})
+    Worker.finish_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+
+def test_failed_target_refresh_poisons_the_worker(monkeypatch):
+    worker = _make_worker(_RecordingEngine())
+
+    def fail() -> None:
+        raise RuntimeError("refresh failed")
+
+    monkeypatch.setattr(worker.model_runner, "on_target_weights_replaced", fail)
+    Worker.start_weight_update(worker)
+    with pytest.raises(RuntimeError, match="refresh failed"):
+        Worker.finish_weight_update(worker)
+
+    assert Worker.get_weight_update_state(worker) == "poisoned"
