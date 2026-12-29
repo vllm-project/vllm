@@ -390,15 +390,24 @@ def set_logger_level(level: Any, logger_name: str | None = None) -> dict[str, st
 
     Returns the canonical ``level`` name and ``logger`` name that were applied.
     """
+    global _last_configured_logging_config
+
     level_value = parse_log_level(level)
     target_name = _normalize_logger_name(logger_name)
     target = logging.getLogger(target_name)
     target.setLevel(level_value)
     _set_vllm_handler_levels(level_value, exact=(target_name == _VLLM_ROOT_LOGGER_NAME))
-    return {
-        "level": logging.getLevelName(level_value),
-        "logger": target_name,
-    }
+
+    level_name = logging.getLevelName(level_value)
+    if target_name == _VLLM_ROOT_LOGGER_NAME and _last_configured_logging_config:
+        # Keep the active config in step with the loggers, so a later call to
+        # configure_logging_if_needed() neither reverts this change nor reports
+        # a stale level.
+        _last_configured_logging_config = replace(
+            _last_configured_logging_config, log_level=level_name
+        )
+
+    return {"level": level_name, "logger": target_name}
 
 
 @contextmanager

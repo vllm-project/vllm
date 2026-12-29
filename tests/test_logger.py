@@ -27,6 +27,7 @@ from vllm.logger import (
     _configure_vllm_root_logger,
     _use_color,
     configure_logging,
+    configure_logging_if_needed,
     enable_trace_function_call,
     init_logger,
 )
@@ -585,6 +586,20 @@ def test_set_logger_level_rejects_unknown_value():
 
     with pytest.raises(ValueError, match="invalid log level"):
         set_logger_level("nope")
+
+
+def test_set_logger_level_keeps_active_config_in_step(monkeypatch):
+    """The runtime change must be reflected in the active config, so a later
+    configure_logging_if_needed() neither reverts it nor reports a stale level."""
+    monkeypatch.setenv("VLLM_LOGGING_COLOR", "0")
+    configure_logging(LoggingConfig(log_level="INFO"))
+    from vllm import logger as logger_mod
+
+    logger_mod.set_logger_level("DEBUG")
+
+    assert logger_mod._last_configured_logging_config.log_level == "DEBUG"
+    configure_logging_if_needed(logger_mod._last_configured_logging_config)
+    assert logging.getLogger("vllm").level == logging.DEBUG
 
 
 def test_log_level_broadcast_roundtrip(monkeypatch):
