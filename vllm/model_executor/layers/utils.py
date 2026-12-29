@@ -636,9 +636,29 @@ def rocm_unquantized_gemm(
     return torch.ops.vllm.rocm_unquantized_gemm(x, weight, bias)
 
 
+def rocm_prefill_unquantized_gemm_impl(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+) -> torch.Tensor:
+    """The persistent BF16 GEMM of long prefill chunks, and `rocm_unquantized_gemm_impl`
+    for every other call."""
+    from vllm.model_executor.kernels.linear.flydsl.persistent_gemm_dispatch import (
+        try_gemm,
+    )
+
+    out = try_gemm(x, weight, bias)
+    if out is not None:
+        return out
+    return rocm_unquantized_gemm_impl(x, weight, bias)
+
+
 direct_register_custom_op(
     op_name="rocm_unquantized_gemm",
-    op_func=rocm_unquantized_gemm_impl,
+    # Without the gate the op is the stock function itself.
+    op_func=(
+        rocm_prefill_unquantized_gemm_impl
+        if envs.VLLM_ROCM_PREFILL_BF16_PERSISTENT
+        else rocm_unquantized_gemm_impl
+    ),
     fake_impl=rocm_unquantized_gemm_fake,
 )
 
