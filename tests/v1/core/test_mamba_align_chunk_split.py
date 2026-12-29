@@ -225,11 +225,21 @@ def test_partial_checkpoint_resume_stops_at_mamba_block_boundary() -> None:
     )
 
 
-def test_lookahead_keeps_the_trailing_cache_boundary() -> None:
+def test_lookahead_boundary_skips_the_final_chunk() -> None:
     (request,) = create_requests(1, num_tokens=3602, block_size=ATTN_BLOCK_SIZE)
+
+    # An intermediate chunk still stops at the last cacheable boundary, so
+    # the lookahead hash of the partial tail is cached for later requests.
+    assert (
+        _split(request, request.num_tokens - 1, num_hash_lookahead_tokens=1)
+        == 2 * MAMBA_BLOCK_SIZE
+    )
+
+    # The prompt's final chunk is exempt from the stop: it runs to the end
+    # and decode advances its slot to the boundary.
     assert (
         _split(request, request.num_tokens, num_hash_lookahead_tokens=1)
-        == 2 * MAMBA_BLOCK_SIZE
+        == request.num_tokens
     )
 
 
