@@ -97,7 +97,7 @@ def test_get_file_name_full_structure():
     path = fm.get_file_name(key)
 
     expected_path = (
-        "/tmp/cache/test-model_166b62903cfb_r3/000/10_g2/0001020304050607.bin"
+        "/tmp/cache/test-model_c569db7901f4_r3/000/10_g2/0001020304050607.bin"
     )
     assert path == expected_path
 
@@ -125,6 +125,7 @@ def test_get_run_config_fields():
         "dcp_size": 2,
         "dtype": "bfloat16",
         "kv_cache_layout": "LBNHC",
+        "file_layout_version": 1,
         "kv_cache_groups": [
             {
                 "tokens_per_block": 64,
@@ -227,11 +228,11 @@ def test_canonical_layout_changes_storage_namespace():
     direct = make_mapper_from_offloading_spec()
     canonical = make_mapper_from_offloading_spec(canonical_layout=True)
     assert "canonical_format" not in direct.fields
-    assert canonical.fields["canonical_format"] == "v2-nhd"
+    assert canonical.fields["canonical_format"] == "v3-nhd"
     hnd = make_mapper_from_offloading_spec(
         canonical_layout=True, kv_cache_layout="LBHNC"
     )
-    assert hnd.fields["canonical_format"] == "v2-hnd"
+    assert hnd.fields["canonical_format"] == "v3-hnd"
     assert len({direct.base_path, canonical.base_path, hnd.base_path}) == 3
 
 
@@ -254,7 +255,7 @@ def test_canonical_namespace_does_not_repeat_the_layout():
     fm = make_mapper_from_offloading_spec(
         canonical_layout=True, kv_cache_layout="LBNHC"
     )
-    assert fm.fields["canonical_format"] == "v2-nhd"
+    assert fm.fields["canonical_format"] == "v3-nhd"
     assert "kv_cache_layout" not in fm.fields
 
 
@@ -369,3 +370,26 @@ def test_kv_identity_namespaces_files():
 
     assert first.get_run_config()["kv_identity"] == "a"
     assert first.base_path != second.base_path
+
+
+def test_canonical_layout_unifies_tp_and_dcp_mla_namespaces():
+    shared = dict(
+        model_name="mla-model",
+        groups=((64, "mla_layer"),),
+        tokens_per_hash=64,
+        canonical_layout=True,
+        replicated_layout=False,
+        kv_cache_layout="LBHNC",
+        is_parallelism_agnostic=True,
+        parallel_agnostic=True,
+    )
+    dcp1 = make_mapper_from_offloading_spec(
+        tp_size=4, dcp_size=1, world_size=4, **shared
+    )
+    dcp2 = make_mapper_from_offloading_spec(
+        tp_size=4, dcp_size=2, world_size=4, **shared
+    )
+    assert dcp1.base_path == dcp2.base_path
+    assert dcp1.get_run_config() == dcp2.get_run_config()
+    assert "replicated_layout" not in dcp1.fields
+    assert dcp1.fields["canonical_format"] == "v3-hnd"

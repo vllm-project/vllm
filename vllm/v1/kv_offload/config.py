@@ -22,6 +22,14 @@ def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) ->
     return check_bool_option(key, extra_config.get(key, default))
 
 
+def get_int_option(extra_config: Mapping[str, Any], key: str, default: int) -> int:
+    value = extra_config.get(key, default)
+    try:
+        return int(value)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"{key} must be an integer, got {value!r}") from None
+
+
 class OffloadAccessMode(Enum):
     """Direction(s) in which an offloading connector may transfer data.
 
@@ -76,6 +84,9 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    # This group's layer names on each pipeline stage, by PP rank. Empty with
+    # one stage.
+    stage_layer_names: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +169,8 @@ class OffloadingConfig:
     canonical_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
-    # Identical GQA head copies per shard in a certified canonical TP layout.
+    # Writer groups holding identical copies of each canonical KV slice
+    # (GQA head replicas, MLA TP replicas, or DCP writer groups).
     canonical_kv_replicas: int = 1
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None

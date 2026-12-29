@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm.config import ParallelGroup, VllmConfig
+from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.warmup.jit_warmup import (
     kernel_launcher,
@@ -429,8 +429,7 @@ class ConvertReqIndexToGlobalIndexKernel(
             NUM_TOPK_TOKENS=num_topk_tokens,
             max_num_blocks_per_req=max_num_blocks_per_req,
         )
-        pcp_sizes = vllm_config.parallel_config.prefill_context_parallel_group_sizes
-        if dcp_size > 1 and pcp_sizes.get(ParallelGroup.ATTENTION, 1) > 1:
+        if dcp_size > 1 and vllm_config.parallel_config.use_attention_pcp:
             from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 
             # DCP ShardQ steps remap onto the gathered context's pages, without

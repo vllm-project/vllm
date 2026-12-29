@@ -12,6 +12,7 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.inputs import EngineInput, PromptType
 from vllm.lora.request import LoRARequest
 from vllm.outputs import PoolingRequestOutput, RequestOutput
@@ -369,7 +370,7 @@ class EngineClient(ABC):
         raise NotImplementedError
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
+        """Finish the weight update and optionally commit its version (idempotent)."""
         raise NotImplementedError
 
     async def update_weight_version(self, new_version: str) -> None:
@@ -378,4 +379,8 @@ class EngineClient(ABC):
 
     async def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
+        raise NotImplementedError
+
+    async def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        """Return the committed weight version and weight update state."""
         raise NotImplementedError
