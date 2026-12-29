@@ -31,7 +31,7 @@ from tests.v1.kv_offload.conftest import (
     positions_for,
 )
 from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
