@@ -126,10 +126,18 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         self.slot_mapping_buffer = torch.empty(
             max_num_batched_tokens, dtype=torch.int64, device=self.device
         )
-        # Speculative rejection can resume before the chunk's last row, so
-        # every PCP rank needs the full ring tail. Ordinary decode only needs
-        # the latest open row to complete the next ratio-2 pair.
-        self.tail_size = self.capacity if self.vllm_config.speculative_config else 1
+        # Speculative rejection or disaggregated KV transfer can resume before
+        # the chunk's last row (e.g., 1-token rollback on even-length PCP
+        # prompts), so every PCP rank needs the full ring tail. Ordinary decode
+        # only needs the latest open row to complete the next ratio-2 pair.
+        self.tail_size = (
+            self.capacity
+            if (
+                self.vllm_config.speculative_config is not None
+                or self.vllm_config.kv_transfer_config is not None
+            )
+            else 1
+        )
 
     def build(
         self,
