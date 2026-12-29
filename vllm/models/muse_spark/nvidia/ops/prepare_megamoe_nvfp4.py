@@ -77,7 +77,7 @@ def _prepare_megamoe_nvfp4_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     k_block_id = tl.program_id(1)
 
     k_offsets = k_block_id * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -243,7 +243,7 @@ def _norm_quant_megamoe_nvfp4_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
     d = tl.arange(0, HIDDEN)
     row = tl.load(x + token * x_stride + d).to(tl.float32)
