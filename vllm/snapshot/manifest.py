@@ -22,7 +22,6 @@ from pydantic import (
 
 from vllm.snapshot.device_map import (
     DeviceMap,
-    canonical_gpu_uuid,
     normalize_gpu_uuid,
 )
 
@@ -161,7 +160,7 @@ class ReleaseMarker(BaseModel):
     release: Literal[True]
     host: StrictStr | None = None
     port: Annotated[StrictInt, Field(ge=1, le=65535)]
-    target_gpu_uuid: StrictStr | None = None
+    target_gpu_index: Annotated[StrictInt, Field(ge=0)] | None = None
 
     @field_validator("release", mode="before")
     @classmethod
@@ -170,16 +169,6 @@ class ReleaseMarker(BaseModel):
         if value is not True:
             raise ValueError("release must be JSON true")
         return value
-
-    @field_validator("target_gpu_uuid")
-    @classmethod
-    def _validate_target_gpu_uuid(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        normalized = canonical_gpu_uuid(value)
-        if normalized is None:
-            raise ValueError(f"target_gpu_uuid is not a GPU UUID: {value.strip()}")
-        return normalized
 
 
 class ReadyMarker(BaseModel):

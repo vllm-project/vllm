@@ -151,7 +151,9 @@ def restore_snapshot(
         except SnapshotDeviceMapError as error:
             raise SnapshotRestoreError(str(error)) from error
     if device_map is None:
-        target_uuid: str | None = None
+        target_uuid: str | None = (
+            manifest.gpu_uuid if device_map_spec is not None else None
+        )
         identity = toolset.current_identity(manifest.gpu_uuid)
     else:
         target_uuid = device_map.target_for(manifest.gpu_uuid)
@@ -164,6 +166,9 @@ def restore_snapshot(
         device_map=device_map,
         ignore_cuda_visible_devices=device_map_spec is not None,
     )
+    target_gpu_index = (
+        toolset.gpu_index(target_uuid) if target_uuid is not None else None
+    )
 
     # The manifest is the only source for the work directory: the barrier
     # paths are frozen into the captured argv, so restore takes no --work-dir.
@@ -173,7 +178,9 @@ def restore_snapshot(
     try:
         root_pid = toolset.restore(artifact, manifest, device_map=device_map)
         # The tree is still waiting at the barrier.
-        toolset.release(work_dir, args.host, args.port, target_gpu_uuid=target_uuid)
+        toolset.release(
+            work_dir, args.host, args.port, target_gpu_index=target_gpu_index
+        )
         toolset.wait_listener(root_pid, args.host, args.port)
         actual = toolset.request_oracle(args.host, args.port, manifest)
         expected = Oracle(

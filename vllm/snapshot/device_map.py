@@ -38,7 +38,7 @@ def normalize_gpu_uuid(value: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class DeviceMap:
-    """Validated GPU UUID bijection passed to CRIU on snapshot restore."""
+    """Validated GPU UUID mapping passed to CRIU on snapshot restore."""
 
     pairs: tuple[tuple[str, str], ...]
 
@@ -72,8 +72,6 @@ def parse_device_map(spec: str) -> DeviceMap:
     if any(not entry.strip() for entry in entries):
         raise SnapshotDeviceMapError("--device-map must be OLD_UUID=NEW_UUID")
     pairs = [_parse_pair(entry) for entry in entries]
-    if all(source == target for source, target in pairs):
-        raise SnapshotDeviceMapError("--device-map must name two different GPUs")
     sources = [source for source, _ in pairs]
     targets = [target for _, target in pairs]
     if len(set(sources)) != len(sources) or len(set(targets)) != len(targets):
@@ -106,9 +104,10 @@ def build_auto_device_map(
     *,
     target_uuid: str | None = None,
 ) -> DeviceMap | None:
-    """Build a full GPU bijection for `auto` or a target GPU UUID.
+    """Build a GPU UUID map for `auto` or a target GPU UUID.
 
-    Returns `None` when the target GPU and visible GPU set are unchanged.
+    Returns `None` when the visible GPU inventory is unchanged and every
+    mapped GPU already matches its captured UUID.
     """
     captured = canonical_gpu_uuid(captured_uuid)
     if captured is None:
@@ -135,11 +134,20 @@ def build_auto_device_map(
             "gpu_inventory; recreate the snapshot or pass an explicit "
             "OLD_UUID=NEW_UUID[,...] map"
         )
-    if len(sources) != len(targets):
+    if len(sources) != len(targets) and not (
+        target_uuid is not None and len(sources) == 1
+    ):
+        if target_uuid is None and len(sources) == 1:
+            raise SnapshotDeviceMapError(
+                "--device-map auto requires the same number of visible GPUs as "
+                f"capture (captured 1, found {len(targets)}); pass "
+                "--device-map GPU-<target> to choose a target GPU"
+            )
         raise SnapshotDeviceMapError(
             "--device-map requires the same number of visible GPUs as "
             f"capture (captured {len(sources)}, found {len(targets)}); "
-            "match the visible GPU count"
+            "match the visible GPU count or pass an explicit "
+            "OLD_UUID=NEW_UUID[,...] map"
         )
 
     if target_uuid is not None:
@@ -158,20 +166,23 @@ def build_auto_device_map(
         target = targets[sources.index(captured)]
 
     mapping = {captured: target}
-    rem_src = [gpu for gpu in sources if gpu != captured]
-    rem_dst = [gpu for gpu in targets if gpu != target]
-    shared = set(rem_src) & set(rem_dst)
-    mapping.update((gpu, gpu) for gpu in shared)
-    mapping.update(
-        zip(
-            (gpu for gpu in rem_src if gpu not in shared),
-            (gpu for gpu in rem_dst if gpu not in shared),
-            strict=True,
+    if len(sources) > 1:
+        rem_src = [gpu for gpu in sources if gpu != captured]
+        rem_dst = [gpu for gpu in targets if gpu != target]
+        shared = set(rem_src) & set(rem_dst)
+        mapping.update((gpu, gpu) for gpu in shared)
+        mapping.update(
+            zip(
+                (gpu for gpu in rem_src if gpu not in shared),
+                (gpu for gpu in rem_dst if gpu not in shared),
+                strict=True,
+            )
         )
-    )
 
     pairs = tuple((source, mapping[source]) for source in sources)
-    if all(source == destination for source, destination in pairs):
+    if sources == targets and all(
+        source == destination for source, destination in pairs
+    ):
         return None
     return DeviceMap(pairs=pairs)
 
@@ -180,12 +191,16 @@ def _validate_explicit_device_map(
     device_map: DeviceMap,
     source_gpus: Sequence[str],
     target_gpus: Sequence[str],
-) -> None:
+) -> bool:
+    """Validate an explicit map and return whether capture and restore see the
+    same ordered GPU inventory.
+    """
     targets = _normalize_gpu_list(target_gpus, label="target")
     if not targets:
         raise SnapshotDeviceMapError(
             "--device-map could not find any visible GPU on this host"
         )
+    sources: tuple[str, ...] = ()
     if source_gpus:
         sources = _normalize_gpu_list(source_gpus, label="source")
         source_set = set(sources)
@@ -213,13 +228,16 @@ def _validate_explicit_device_map(
             "--device-map names target GPU(s) not visible on this host: "
             f"{', '.join(extra_targets)}"
         )
-    mapped_targets = {target for _, target in device_map.pairs}
-    missing_targets = [gpu for gpu in targets if gpu not in mapped_targets]
-    if missing_targets:
-        raise SnapshotDeviceMapError(
-            "--device-map must cover every visible GPU on this host; "
-            f"missing target GPU(s): {', '.join(missing_targets)}"
-        )
+    if not source_gpus:
+        mapped_targets = {target for _, target in device_map.pairs}
+        missing_targets = [gpu for gpu in targets if gpu not in mapped_targets]
+        if missing_targets:
+            raise SnapshotDeviceMapError(
+                "--device-map must cover every visible GPU on this host; "
+                f"missing target GPU(s): {', '.join(missing_targets)}"
+            )
+        return len(targets) == 1
+    return sources == targets
 
 
 def resolve_device_map(
@@ -228,7 +246,7 @@ def resolve_device_map(
     source_gpus: Sequence[str],
     target_gpus: Sequence[str],
 ) -> DeviceMap | None:
-    """Resolve `auto`, a single target GPU UUID, or an explicit bijection."""
+    """Resolve `auto`, a single target GPU UUID, or an explicit GPU map."""
     if spec is None:
         return None
     stripped = spec.strip()
@@ -252,5 +270,7 @@ def resolve_device_map(
             "--device-map does not map the GPU the snapshot was captured on: "
             f"{normalize_gpu_uuid(captured_uuid)}"
         )
-    _validate_explicit_device_map(device_map, source_gpus, target_gpus)
+    same_inventory = _validate_explicit_device_map(device_map, source_gpus, target_gpus)
+    if same_inventory and all(source == target for source, target in device_map.pairs):
+        return None
     return device_map

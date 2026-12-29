@@ -177,19 +177,19 @@ vllm snapshot restore /snapshots/qwen3-0.6b \
   --host 0.0.0.0 --port 8000
 ```
 
-- `--device-map GPU-<target>` moves the captured GPU to `GPU-<target>` and
-  automatically completes the full bijection over the remaining visible GPUs
-  (swapping on the same host, or pairing remaining GPUs by PCI bus order on
-  another host).
+- `--device-map GPU-<target>` moves the captured GPU to `GPU-<target>` (using
+  a single pair when captured in a 1-GPU container and restored onto a
+  multi-GPU host or container, or completing the full bijection when capture
+  and restore expose the same number of GPUs).
 - `--device-map auto` maps the captured GPU by PCI bus slot using
-  `gpu_inventory` and the restore host's visible GPUs, and completes the
-  bijection over the remaining visible GPUs. If `auto` or `GPU-<target>`
-  resolves to the captured GPU with an unchanged visible GPU set, restore skips
-  remapping and does not require CRIU 4.3.
+  `gpu_inventory` and the restore host's visible GPUs (requiring the same
+  visible GPU count as capture), and completes the bijection over the remaining
+  visible GPUs.
 - Explicit `--device-map OLD_UUID=NEW_UUID[,...]` must cover every GPU in
-  `gpu_inventory` (when present in the manifest) and every GPU visible on the
-  restore host (one pair in a single-GPU container, or a full bijection on a
-  multi-GPU host). Incomplete or mistyped maps are rejected before CRIU runs:
+  `gpu_inventory` (when present in the manifest) with unique visible targets on
+  the restore host; for legacy manifests without `gpu_inventory`, it must cover
+  every visible GPU on the restore host. Incomplete or mistyped maps are
+  rejected before CRIU runs:
 
   ```bash
   vllm snapshot restore /snapshots/qwen3-0.6b \
@@ -197,6 +197,13 @@ vllm snapshot restore /snapshots/qwen3-0.6b \
     --host 0.0.0.0 --port 8000
   ```
 
+- If `auto`, `GPU-<target>`, or an explicit map leaves every GPU mapped to
+  itself with the same visible GPU inventory as capture, restore skips CRIU
+  remapping and does not require CRIU 4.3 while still excluding
+  `CUDA_VISIBLE_DEVICES` from environment comparison. When the visible GPU set
+  changes (for example restoring a 1-GPU container snapshot onto a multi-GPU
+  host), even a self-map is passed to CRIU so the context lands on the
+  requested GPU rather than ordinal 0.
 - Remapping requires CRIU 4.3+.
 - When `--device-map` is given, target selection is taken from the CLI and
   `CUDA_VISIBLE_DEVICES` is excluded from the restore environment comparison

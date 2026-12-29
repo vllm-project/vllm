@@ -141,12 +141,20 @@ model, revision, gpu_uuid, token_id, text = sys.argv[1:]
 expected = {
     "boundary": "post-engine-init-reloadable-state-released",
     "model": model, "model_revision": revision,
-    "gpu_uuid": gpu_uuid, "oracle_token_ids": [int(token_id)],
+    "gpu_uuid": gpu_uuid,
+    "oracle_token_ids": [int(token_id)],
     "oracle_text": text,
 }
 bad = next((field for field, value in expected.items() if data.get(field) != value), None)
 if bad:
     raise SystemExit(f"inspect field {bad} mismatch: {data.get(bad)!r}")
+inventory = data.get("gpu_inventory")
+if (
+    not isinstance(inventory, list)
+    or gpu_uuid not in inventory
+    or len(set(inventory)) != len(inventory)
+):
+    raise SystemExit(f"inspect gpu_inventory invalid: {inventory!r}")
 logprob = data.get("oracle_sampled_token_logprob")
 if type(logprob) is not float or not math.isfinite(logprob):
     raise SystemExit("inspect logprob is not finite")
@@ -302,7 +310,8 @@ run "start the same container" 60 docker start "$CONTAINER_NAME" >/dev/null
 [[ "$(docker container inspect --format '{{.Id}}' "$CONTAINER_NAME")" == "$CONTAINER_ID" ]] \
     || die "docker start replaced the container"
 run "restore compact snapshot 2" 900 "${OFFLINE_EXEC[@]}" \
-    vllm snapshot restore /e2e/artifact --host 127.0.0.1 --port "$PORT_TWO"
+    vllm snapshot restore /e2e/artifact --device-map "$GPU_UUID" \
+    --host 127.0.0.1 --port "$PORT_TWO"
 PORT_LISTENERS="$(port_listeners "$PORT_TWO")" || die "failed to inspect restore 2 port"
 [[ -n "$PORT_LISTENERS" ]] || die "restore 2 did not bind its port"
 GPU_PIDS="$(gpu_pids)" || die "failed to inspect the selected GPU"

@@ -898,6 +898,28 @@ class LocalSnapshotTools:
         entries.sort(key=lambda item: item[0])
         return tuple(uuid for _bus_id, uuid in entries)
 
+    def gpu_index(self, gpu_uuid: str) -> int:
+        """Return the NVML device index for a visible GPU UUID."""
+        output = self._run(
+            [
+                self.nvidia_smi,
+                "--query-gpu=index",
+                "--format=csv,noheader",
+                f"--id={gpu_uuid}",
+            ]
+        ).stdout.strip()
+        try:
+            index = int(output)
+        except ValueError as error:
+            raise RuntimeError(
+                f"unexpected nvidia-smi GPU index for {gpu_uuid}: {output!r}"
+            ) from error
+        if index < 0:
+            raise RuntimeError(
+                f"unexpected nvidia-smi GPU index for {gpu_uuid}: {output!r}"
+            )
+        return index
+
     def _artifact_bytes(self, workdir: Path) -> int:
         return sum(path.stat().st_size for path in workdir.rglob("*") if path.is_file())
 
@@ -1359,7 +1381,7 @@ class LocalSnapshotTools:
         host: str | None,
         port: int,
         *,
-        target_gpu_uuid: str | None = None,
+        target_gpu_index: int | None = None,
     ) -> None:
         if not 1 <= port <= 65535:
             raise SnapshotRestoreError(f"snapshot restore port is invalid: {port}")
@@ -1375,8 +1397,8 @@ class LocalSnapshotTools:
                 ) from error
 
         marker: dict[str, object] = {"release": True, "host": host, "port": port}
-        if target_gpu_uuid is not None:
-            marker["target_gpu_uuid"] = target_gpu_uuid
+        if target_gpu_index is not None:
+            marker["target_gpu_index"] = target_gpu_index
         _write_json_atomic(work_dir / "release.json", marker, overwrite=True)
 
     def _connect_host(self, host: str | None) -> str:

@@ -175,7 +175,7 @@ class SnapshotSubcommand(CLISubcommand):
             default=None,
             help="Restore onto another GPU of the same model (requires CRIU "
             "4.3+): pass 'auto', a target GPU UUID, or comma-separated "
-            "OLD_UUID=NEW_UUID pairs covering all visible GPUs.",
+            "OLD_UUID=NEW_UUID pairs covering every captured GPU.",
         )
         restore_parser.set_defaults(snapshot_dispatch=run_restore)
 

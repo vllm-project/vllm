@@ -76,18 +76,9 @@ def remap_assigned_physical_gpu_ids(ids: list[int], visible_ids: list[int]) -> N
     checkpoint restore onto different GPUs."""
     global _assigned_physical_gpu_ids, _assigned_visible_device_ids
     global _remapped_visible_to_physical_gpu_ids
-    if not ids:
-        raise ValueError("ids must not be empty")
-    if len(visible_ids) != len(ids):
-        raise ValueError(
-            f"visible_ids length ({len(visible_ids)}) must match "
-            f"ids length ({len(ids)})"
-        )
-    if len(set(visible_ids)) != len(visible_ids):
-        raise ValueError(f"visible_ids must not contain duplicates: {visible_ids}")
+    _remapped_visible_to_physical_gpu_ids = dict(zip(visible_ids, ids, strict=True))
     _assigned_physical_gpu_ids = list(ids)
     _assigned_visible_device_ids = list(visible_ids)
-    _remapped_visible_to_physical_gpu_ids = dict(zip(visible_ids, ids, strict=True))
 
 
 @functools.cache
@@ -420,6 +411,16 @@ class Platform:
         return cls.device_control_id_to_physical_device_id(
             visible_device_ids[device_id]
         )
+
+    @classmethod
+    def remap_device(cls, device_control_id: int | str, visible_id: int = 0) -> None:
+        """Remap this process's assigned GPU after checkpoint restore."""
+        physical_id = (
+            device_control_id
+            if isinstance(device_control_id, int)
+            else cls.device_control_id_to_physical_device_id(device_control_id)
+        )
+        remap_assigned_physical_gpu_ids([physical_id], [visible_id])
 
     @classmethod
     def import_kernels(cls) -> None:
