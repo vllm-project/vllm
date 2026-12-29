@@ -119,7 +119,13 @@ def unsupported_platform(vllm_config, overrides: dict[str, str]) -> list[str]:
                     cache.cache_dtype not in ("fp8", "fp8_e4m3"),
                     "KV cache dtypes other than FP8 E4M3",
                 ),
-                (bool(cache.kv_cache_dtype_skip_layers), "mixed KV cache dtypes"),
+                (
+                    bool(
+                        cache.kv_cache_dtype_skip_layers
+                        or cache.kv_cache_dtype_per_layer
+                    ),
+                    "mixed KV cache dtypes",
+                ),
                 (
                     backend not in (None, AttentionBackendEnum.FLASHINFER_MLA_SPARSE),
                     "attention backends other than FLASHINFER_MLA_SPARSE",

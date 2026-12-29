@@ -24,6 +24,10 @@ class FakeMemoryProfiler:
         return False
 
 
+class FakeMoEModel(torch.nn.Module):
+    is_moe = True
+
+
 class FakeEplbState:
     instances: list["FakeEplbState"] = []
 
@@ -79,6 +83,9 @@ def _make_runner(**overrides: Any) -> Any:
         enable_eplb=True,
         enable_elastic_ep=False,
         enable_batch_sharded_sampling=False,
+        decode_context_parallel_size=1,
+        decode_context_parallel_group_sizes={},
+        _pcp_attention_auto=False,
         eplb_config=SimpleNamespace(log_balancedness=True),
     )
     runner.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
@@ -127,7 +134,7 @@ def _make_runner(**overrides: Any) -> Any:
 
 def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
     FakeEplbState.instances.clear()
-    model = SimpleNamespace(is_moe=True)
+    model = FakeMoEModel()
 
     monkeypatch.setattr(mrv2, "DeviceMemoryProfiler", FakeMemoryProfiler)
     monkeypatch.setattr(eplb, "EplbState", FakeEplbState)
@@ -161,7 +168,7 @@ def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
 
 def test_v2_load_model_with_dummy_weights_defers_eplb_async_loop(monkeypatch):
     FakeEplbState.instances.clear()
-    model = SimpleNamespace(is_moe=True)
+    model = FakeMoEModel()
 
     monkeypatch.setattr(mrv2, "DeviceMemoryProfiler", FakeMemoryProfiler)
     monkeypatch.setattr(eplb, "EplbState", FakeEplbState)
@@ -200,8 +207,8 @@ def test_v2_setup_eplb_from_mapping_updates_state_in_place():
 
 def test_v2_load_model_registers_dspark_speculator_when_supported(monkeypatch):
     FakeEplbState.instances.clear()
-    target_model = SimpleNamespace(is_moe=True)
-    draft_model = SimpleNamespace(is_moe=True)
+    target_model = FakeMoEModel()
+    draft_model = FakeMoEModel()
     draft_model_config = SimpleNamespace(
         model="dspark-draft",
         hf_config=SimpleNamespace(model_type="deepseek_v4"),
