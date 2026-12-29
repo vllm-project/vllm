@@ -823,3 +823,19 @@ def test_shared_mxfp8(k, n, backend, tmp_path, default_vllm_config, dist_init):
                     QuantizedActivation(q, swizzled, y.dtype, y.shape, kMxfp8Dynamic),
                 )
                 assert torch.equal(actual, linear.quant_method.apply(linear, y))
+
+
+def test_swiglu_gemm():
+    """Each size at which the kernel, its tactic or its tile count changes."""
+    from vllm.models.ergo.nvidia.specialized_decode.drafter.gqa import SwigluGemm
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    weight = torch.randn(4096, 8192, device="cuda", generator=gen) * 0.02
+    weight = weight.bfloat16()
+    gemm = SwigluGemm(weight, range(0))
+    for m in (1, 8, 16, 17, 256, 257, 448):
+        x = torch.randn(m, 8192, device="cuda", generator=gen).bfloat16()
+        gate, up = (x.double() @ weight.double().t()).chunk(2, dim=-1)
+        ref = torch.nn.functional.silu(gate) * up
+        err = gemm(x).double() - ref
+        assert err.norm() < 3e-3 * ref.norm(), m
