@@ -103,6 +103,7 @@ class RequestOutputCollector:
             self.ready.clear()
         elif (error := self.error) is not None:
             self.error = None
+            self.ready.clear()
             raise error
         return output
 

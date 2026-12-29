@@ -2034,6 +2034,18 @@ async def test_engine_error_follows_unread_output(stream_interval: int):
     assert output.outputs[0].token_ids == [4, 5, 6]
     with pytest.raises(RetryableRequestError, match="down"):
         await queue.get()
+    assert not queue.ready.is_set()
+
+
+@pytest.mark.asyncio
+async def test_collector_blocks_after_raising_error():
+    """A get() after the error was raised waits for the next put(), rather than
+    spinning on a stale ready event."""
+    queue = RequestOutputCollector(RequestOutputKind.DELTA, "request-0")
+    queue.put(RuntimeError("failed"))
+    with pytest.raises(RuntimeError, match="failed"):
+        await queue.get()
+    assert not queue.ready.is_set()
 
 
 @pytest.mark.parametrize("output_kind", list(RequestOutputKind))
