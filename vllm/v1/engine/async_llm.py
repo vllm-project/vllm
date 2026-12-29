@@ -1622,8 +1622,7 @@ class AsyncLLM(EngineClient):
         return await self.engine_core.get_weight_version_async()
 
     async def get_weight_info(self) -> tuple[str, WeightUpdateState]:
-        """Return the committed weight version and the state weight updates
-        left the model in, read together."""
+        """Return the committed weight version and weight update state."""
         return await self.engine_core.get_weight_info_async()
 
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:

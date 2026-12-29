@@ -566,7 +566,7 @@ class LLMEngine:
         return self.engine_core.get_weight_version()
 
     def get_weight_update_state(self) -> WeightUpdateState:
-        """Return the state weight updates left the model in."""
+        """Return the current weight update state."""
         return self.engine_core.get_weight_info()[1]
 
     def apply_model(self, func: Callable[[nn.Module], _R]) -> list[_R]:

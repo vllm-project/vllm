@@ -1143,8 +1143,7 @@ impl EngineCoreClient {
         self.call_utility_consensus("get_weight_version", ()).await
     }
 
-    /// Return the committed weight version and the worst state weight updates
-    /// left any connected engine in. Each engine reads both in one call.
+    /// Return the committed weight version and worst weight update state across engines.
     pub async fn get_weight_info(&self) -> Result<(String, WeightUpdateState)> {
         let infos: Vec<(String, WeightUpdateState)> =
             self.call_utility("get_weight_info", ()).await?;
@@ -1154,11 +1153,9 @@ impl EngineCoreClient {
                 values: format!("{infos:?}"),
             });
         }
-        let state = infos.iter().map(|(_, state)| *state).max();
-        // `engine_count >= 1` is enforced during startup handshake so `infos`
-        // must be non-empty.
+        let state = infos.iter().map(|(_, state)| *state).max().unwrap();
         let (version, _) = infos.into_iter().next().unwrap();
-        Ok((version, state.unwrap()))
+        Ok((version, state))
     }
 
     /// Check that every engine can run the model now, as Python's

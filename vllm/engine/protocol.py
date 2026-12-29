@@ -378,6 +378,5 @@ class EngineClient(ABC):
         raise NotImplementedError
 
     async def get_weight_info(self) -> tuple[str, WeightUpdateState]:
-        """Return the committed weight version and the state weight updates
-        left the model in, read together."""
+        """Return the committed weight version and weight update state."""
         raise NotImplementedError

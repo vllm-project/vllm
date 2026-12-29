@@ -231,7 +231,7 @@ class WorkerBase:
         return False
 
     def get_weight_update_state(self) -> str:
-        """The state weight update sessions left the model in."""
+        """Return the current weight update state."""
         return WeightUpdateState.COMMITTED.value
 
     def apply_model(self, fn: Callable[[nn.Module], _R]) -> _R:

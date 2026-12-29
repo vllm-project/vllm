@@ -22,11 +22,11 @@ class WeightUpdateState(enum.StrEnum):
 class WeightVersionState:
     current: str = "default"
     finished: str | None = None
-    uncommitted: str | None = None
+    pending_commit: bool = False
 
     def set(self, version: str, *, from_finish: bool = False) -> None:
         self.current = version
-        self.uncommitted = None
+        self.pending_commit = False
         if not from_finish:
             self.finished = None
 
@@ -42,10 +42,10 @@ class WeightVersionState:
         self.finished = None
         collective_rpc("finish_weight_update")
         self.finished = version
-        self.uncommitted = version
+        self.pending_commit = version is not None
 
     def get_info(self, collective_rpc: Callable[[str], list[Any]]) -> tuple[str, str]:
         states = list(collective_rpc("get_weight_update_state"))
-        if self.uncommitted is not None:
+        if self.pending_commit:
             states.append(WeightUpdateState.INCOMPLETE)
         return self.current, WeightUpdateState.worst(states).value
