@@ -63,14 +63,19 @@ class RequestOutputCollector:
     def __init__(self, output_kind: RequestOutputKind, request_id: str):
         self.aggregate = output_kind == RequestOutputKind.DELTA
         self.request_id = request_id
-        self.output: RequestOutput | PoolingRequestOutput | Exception | None = None
+        self.output: RequestOutput | PoolingRequestOutput | None = None
+        # Raised once the pending output has been consumed.
+        self.error: Exception | None = None
         self.ready = asyncio.Event()
 
         self._input_stream_task: asyncio.Task | None = None
 
     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
         """Non-blocking put operation."""
-        if self.output is None or isinstance(output, Exception):
+        if isinstance(output, Exception):
+            self.error = output
+            self.ready.set()
+        elif self.output is None:
             self.output = output
             self.ready.set()
         elif isinstance(self.output, RequestOutput) and isinstance(
@@ -86,12 +91,8 @@ class RequestOutputCollector:
 
     async def get(self) -> RequestOutput | PoolingRequestOutput:
         """Get operation blocks on put event."""
-        while (output := self.output) is None:
+        while (output := self.get_nowait()) is None:
             await self.ready.wait()
-        self.output = None
-        self.ready.clear()
-        if isinstance(output, Exception):
-            raise output
         return output
 
     def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
@@ -100,8 +101,9 @@ class RequestOutputCollector:
         if output is not None:
             self.output = None
             self.ready.clear()
-        if isinstance(output, Exception):
-            raise output
+        elif (error := self.error) is not None:
+            self.error = None
+            raise error
         return output
 
     def close(self):
@@ -115,9 +117,7 @@ class RequestOutputCollector:
             self._input_stream_task = None
 
 
-def _is_chunk_boundary(
-    output: RequestOutput | PoolingRequestOutput | Exception | None,
-) -> bool:
+def _is_chunk_boundary(output: RequestOutput | PoolingRequestOutput | None) -> bool:
     """Whether the output marks the end of a streaming-input chunk: a
     finish_reason on a request that has not finished."""
     return (
@@ -136,9 +136,9 @@ class StreamingInputOutputCollector(RequestOutputCollector):
         self._backlog: deque[RequestOutput] = deque()
 
     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
-        if isinstance(output, Exception):
-            self._backlog.clear()
-        elif self._backlog or _is_chunk_boundary(self.output):
+        if not isinstance(output, Exception) and (
+            self._backlog or _is_chunk_boundary(self.output)
+        ):
             assert isinstance(output, RequestOutput)
             if self._backlog and not _is_chunk_boundary(self._backlog[-1]):
                 self._backlog[-1].add(output, aggregate=self.aggregate)
@@ -146,13 +146,6 @@ class StreamingInputOutputCollector(RequestOutputCollector):
                 self._backlog.append(output)
             return
         super().put(output)
-
-    async def get(self) -> RequestOutput | PoolingRequestOutput:
-        output = await super().get()
-        if self._backlog:
-            self.output = self._backlog.popleft()
-            self.ready.set()
-        return output
 
     def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
         output = super().get_nowait()
@@ -392,6 +385,7 @@ class RequestState:
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
         error: RequestError | None = None,
+        flush: bool = False,
     ) -> RequestOutput | PoolingRequestOutput | None:
         finished = finish_reason is not None
         final_only = self.output_kind == RequestOutputKind.FINAL_ONLY
@@ -416,9 +410,11 @@ class RequestState:
             # Send output request only when
             # 1. It has finished, or
             # 2. It is the first token, or
-            # 3. It has reached the stream interval number of tokens
+            # 3. It has reached the stream interval number of tokens, or
+            # 4. Held-back tokens are being flushed
             if not (
                 finished
+                or flush
                 or self.sent_tokens_offset == 0
                 or self.detokenizer.num_output_tokens() - self.sent_tokens_offset
                 >= self.stream_interval
@@ -459,6 +455,17 @@ class RequestState:
             num_cached_tokens=num_cached_tokens,
             num_cache_creation_tokens=num_cache_creation_tokens,
         )
+
+    def flush_held_tokens(self) -> RequestOutput | PoolingRequestOutput | None:
+        """Output for the tokens held back by the stream interval, if any."""
+        if (
+            self.stream_interval > 1
+            and self.output_kind == RequestOutputKind.DELTA
+            and self.detokenizer is not None
+            and self.detokenizer.num_output_tokens() > self.sent_tokens_offset
+        ):
+            return self.make_request_output([], None, None, None, flush=True)
+        return None
 
     def _new_request_output(
         self,
@@ -813,6 +820,8 @@ class OutputProcessor:
             error = engine_core_output.error
             if error is not None and req_state.queue is not None:
                 # Rejected on arrival, e.g. by a paused engine; nothing was run.
+                if held_output := req_state.flush_held_tokens():
+                    req_state.queue.put(held_output)
                 req_state.queue.put(error.to_exception())
                 self._finish_request(req_state)
                 if req_state.streaming_input:

@@ -1998,6 +1998,37 @@ def test_request_rejected_by_engine(runner: str, error, exception_type):
         queue.get_nowait()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_interval", [1, 10])
+async def test_engine_error_follows_unread_output(stream_interval: int):
+    """A stream the engine fails, e.g. at the shutdown deadline, first delivers
+    the tokens not yet read or held back by the stream interval."""
+    processor = OutputProcessor(
+        None, collect_stats=False, stream_interval=stream_interval
+    )
+    queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, "stream-req")
+    request = _make_streaming_input_request("stream-req", [1, 2, 3])
+    processor.add_request(request, None, queue=queue)
+    error = RequestError(code="engine_shutting_down", message="down", retryable=True)
+
+    for output in (
+        EngineCoreOutput("stream-req", [4]),
+        EngineCoreOutput("stream-req", [5]),
+        EngineCoreOutput("stream-req", [6]),
+        EngineCoreOutput(
+            "stream-req", [], finish_reason=FinishReason.ERROR, error=error
+        ),
+    ):
+        processor.process_outputs([output])
+
+    output = await queue.get()
+    assert isinstance(output, RequestOutput)
+    assert not output.finished
+    assert output.outputs[0].token_ids == [4, 5, 6]
+    with pytest.raises(RetryableRequestError, match="down"):
+        await queue.get()
+
+
 @pytest.mark.parametrize("output_kind", list(RequestOutputKind))
 def test_sampling_masks_follow_output_kind(output_kind):
     state = RequestState.__new__(RequestState)
