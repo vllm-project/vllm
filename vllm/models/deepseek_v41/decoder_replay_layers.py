@@ -60,6 +60,11 @@ class DecoderReplayLayers:
     first replay layer's SWA metadata, built with the batch's window starts.
     `has_early_aux` tells whether layers before the replay layers capture aux
     hidden states, which the forward holds across the replay layers.
+    `finalize`, if given, takes a replay batch's per-row `(hidden_states,
+    pre_mix)` outputs and returns the model's final hidden states for those
+    rows, or None to leave them to the model: the final collapse and norm then
+    run on the replay rows only, and the call returns `(final hidden states,
+    None, *rest)` (eager replay batches only).
     """
 
     def __init__(
@@ -70,6 +75,8 @@ class DecoderReplayLayers:
         metadata_prefixes: set[str],
         first_swa_prefix: str,
         has_early_aux: Callable[[], bool] = lambda: False,
+        finalize: Callable[[torch.Tensor, torch.Tensor], torch.Tensor | None]
+        | None = None,
     ) -> None:
         self.window = window
         self.run_layers = run_layers
@@ -77,6 +84,7 @@ class DecoderReplayLayers:
         self.metadata_prefixes = metadata_prefixes
         self.first_swa_prefix = first_swa_prefix
         self.has_early_aux = has_early_aux
+        self.finalize = finalize
         # Set by the model state every step; None runs the layers on the batch.
         self.replay_batch: ReplayBatch | None = None
         # Set by the model state with replay graphs: PIECEWISE model graphs of
@@ -151,11 +159,21 @@ class DecoderReplayLayers:
                     row_outputs = self.run_parts(replay_batch.parts(), row_inputs)
                 else:
                     row_outputs = self.run_layers(*row_inputs)
-        # The trimmed rows' outputs stay zero; nothing reads them.
+        num_rows = rows.numel()
+        if self.finalize is not None and not in_piecewise_cudagraph():
+            final = self.finalize(row_outputs[0][:num_rows], row_outputs[1][:num_rows])
+            if final is not None:
+                row_outputs = (final, None, *row_outputs[2:])
+        # The trimmed rows' outputs stay zero; nothing reads them: the sampler
+        # reads each request's last row, which a replay batch keeps, and a
+        # sliding-window drafter's context K/V of the other rows lies outside its
+        # window (`ModelState.draft_context_rows`).
         num_tokens = hidden_states.shape[0]
         return tuple(
-            out.new_zeros((num_tokens, *out.shape[1:])).index_copy_(
-                0, rows, out[: rows.numel()]
+            None
+            if out is None
+            else out.new_zeros((num_tokens, *out.shape[1:])).index_copy_(
+                0, rows, out[:num_rows]
             )
             for out in row_outputs
         )

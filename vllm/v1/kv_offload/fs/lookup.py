@@ -13,7 +13,7 @@ except ImportError:
     _HAS_BATCH_LOOKUP_C = False
 
 from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
-from vllm.v1.kv_offload.base import OffloadKey, ReqContext
+from vllm.v1.kv_offload.base import OffloadKey
 from vllm.v1.kv_offload.file_mapper import FileMapper
 
 
@@ -28,9 +28,7 @@ class FsAsyncLookupManager(AsyncLookupManager):
         # Direct FS: each worker reads its own file, so a hit needs all of them.
         self._ranks = tuple(file_mapper.ranks) if all_ranks else (file_mapper.rank,)
 
-    def batch_lookup(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
         fm = self._file_mapper
         found = [True] * len(keys)
         # One rank at a time, probing only keys whose files all exist so far.
