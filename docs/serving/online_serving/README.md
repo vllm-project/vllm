@@ -331,12 +331,13 @@ in the following order.
 `add_generation_prompt` adds a generation prompt to start a new assistant message.
 For example, a ChatML template can append `<|im_start|>assistant` followed by a newline.
 
-The default is `true` for generative models.
-When `continue_final_message=true`, the default changes to `false`.
-See [Pooling models](../../models/pooling_models/README.md#chat-template-config) for pooling defaults.
+For generative models, the default is `true`. It changes to `false` when
+`continue_final_message=true`.
 
 The Responses API infers `continue_final_message` from the input and sets
 `add_generation_prompt` to its inverse.
+
+The default is `false` for [pooling models](../../models/pooling_models/README.md#chat-template-config).
 
 #### `continue_final_message`
 
