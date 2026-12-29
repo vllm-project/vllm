@@ -26,6 +26,7 @@ vLLM currently supports the following reasoning models:
 | [Hunyuan A13B series](https://huggingface.co/collections/tencent/hunyuan-a13b-685ec38e5b46321e3ea7c4be) | `hunyuan_a13b` | `json`, `regex` | ✅ |
 | [IBM Granite 3.2 language models](https://huggingface.co/collections/ibm-granite/granite-32-language-models-67b3bc8c13508f6d064cff9a) | `granite` | ❌ | ❌ |
 | [IBM Granite 4.2 language models](https://huggingface.co/ibm-granite/granite-4.2-30b) | `granite_thinking_parser` | `json`, `regex` | ✅ |
+| INTELLECT-4 | `intellect4` | `json`, `regex` | ✅ |
 | [Kolibri 1](https://huggingface.co/Aleph-Alpha/Kolibri-1) | `hf` | `json`, `regex` | ✅ |
 | [MiniMax-M2](https://huggingface.co/MiniMaxAI/MiniMax-M2) | `minimax_m2_append_think` | `json`, `regex` | ✅ |
 | [Qwen3 series](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) | `qwen3` | `json`, `regex` | ✅ |
@@ -450,6 +451,10 @@ onto its own controls:
 | `"enabled"` | Sets `thinking_token_budget` to `budget_tokens` (must be at least 1024 and less than `max_tokens`). |
 | `"adaptive"` | Pins nothing: the model chooses depth beneath the `output_config.effort` ceiling. |
 | `"between_tools"` | Maps to `"disabled"`; thinking is off up front, and on models that cannot turn it off a low effort is used instead. |
+
+When a reasoning parser is active, `usage.output_tokens_details.thinking_tokens`
+reports the number of reasoning tokens, the same count as
+`usage.completion_tokens_details.reasoning_tokens` on `/v1/chat/completions`.
 
 ### `thinking.type=between_tools`
 

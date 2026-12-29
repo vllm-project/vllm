@@ -42,7 +42,7 @@ def _swiglu_oai_kernel(
     HAS_LIMIT: tl.constexpr,
     BLOCK_I: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     pid_i = tl.program_id(1)
     cols = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
     mask = cols < n_inter
@@ -92,7 +92,7 @@ def _swiglu_oai_quant_kernel(
     computes the SwiGLU in fp32, then derives the block E8M0 scale and emits the
     FP8 values + scale in a single pass — no bf16 `act` round-trip to HBM.
     """
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0).to(tl.int64)
     pid_b = tl.program_id(1)  # which 32-element block along I
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_c = pid_b * 32 + tl.arange(0, 32)

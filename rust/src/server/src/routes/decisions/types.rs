@@ -361,6 +361,8 @@ pub struct OutputTokensDetails {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use serde_json::json;
 
     use super::*;
@@ -391,8 +393,8 @@ mod tests {
             input(image).unwrap_err(),
             "Decisions supports text input only; images are not supported"
         );
-        assert!(input(json!([{"role": "assistant", "content": "x"}])).is_err());
-        assert!(input(json!([{"role": "user", "content": "x", "extra": 1}])).is_err());
+        input(json!([{"role": "assistant", "content": "x"}])).unwrap_err();
+        input(json!([{"role": "user", "content": "x", "extra": 1}])).unwrap_err();
     }
 
     #[test]
@@ -402,16 +404,13 @@ mod tests {
             "type": "choice", "instructions": "Pick", "choices": [{"value": true}, {"value": "x"}],
         }))
         .unwrap();
-        assert!(matches!(
-            question,
-            DecisionQuestion::Choice { name: None, .. }
-        ));
+        assert_matches!(question, DecisionQuestion::Choice { name: None, .. });
         question.check_limits().unwrap();
 
         let error = parse(json!({"type": "predicate", "instructions": "Q", "name": null}));
         assert!(error.unwrap_err().to_string().contains("name must be a string when provided"));
-        assert!(parse(json!({"type": "predicate", "instructions": "Q", "extra": 1})).is_err());
-        assert!(parse(json!({"type": "predicate", "instructions": 1})).is_err());
+        parse(json!({"type": "predicate", "instructions": "Q", "extra": 1})).unwrap_err();
+        parse(json!({"type": "predicate", "instructions": 1})).unwrap_err();
 
         // A string and a boolean with the same text are distinct values.
         let distinct = parse(json!({
