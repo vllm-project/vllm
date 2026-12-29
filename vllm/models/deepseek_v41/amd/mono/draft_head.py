@@ -147,6 +147,7 @@ def _markov_head_kernel(
     WORDS: tl.constexpr = TP if FOLD else TP * T
     word = tl.arange(0, WORDS)
     lane_p = tl.arange(0, RS)
+    PAYLOAD: tl.constexpr = (1 << 33) - 1
     mail = mail_ptr.to(tl.pointer_type(tl.int64))
     anchor = tl.load(anchor_ptr + lane, mask=live, other=0)
     prev = tl.load(input_ids_ptr + anchor, mask=live, other=0).to(tl.int64)
@@ -245,34 +246,31 @@ def _markov_head_kernel(
                 mask=bmask,
                 other=0.0,
             )
-        # poll this rank's mailbox for every word
+        # Poll this rank's mailbox for every word. With fewer words than threads
+        # the warps hold copies of them, some older than others, so two
+        # reductions of `got` may not see the same words: one minimum answers
+        # both questions, -1 if a word is missing, else the inverted best word.
         got = tl.load(at, cache_modifier=".cv", volatile=True)
-        pending = tl.sum(((got >> 33) != tag).to(tl.int32))
+        low = tl.min(
+            tl.where((got >> 33) == tag, PAYLOAD - (got & PAYLOAD), -1), axis=0
+        )
+        pending = tl.sum((low < 0).to(tl.int32))
         polls = 0
         while (pending > 0) & (polls < MAX_POLLS):
             got = tl.load(at, cache_modifier=".cv", volatile=True)
-            pending = tl.sum(((got >> 33) != tag).to(tl.int32))
+            low = tl.min(
+                tl.where((got >> 33) == tag, PAYLOAD - (got & PAYLOAD), -1), axis=0
+            )
+            pending = tl.sum((low < 0).to(tl.int32))
             polls += 1
-        if FOLD:
-            # fewer words than threads: every warp polls a copy of them, and
-            # `pending` counts one, so the others' may be older
-            got = tl.load(at, cache_modifier=".cv", volatile=True)
-        missing = tl.sum(((got >> 33) != tag).to(tl.int32), axis=0)
-        pending = tl.sum(missing)
         if pending > 0:
             tl.store(err_ptr, ERR_CODE)
-        payload = got & ((1 << 33) - 1)
-        win = tl.max(payload, axis=0)
         # the polled lanes are fewer than the MFMA's columns: spread them
-        win = tl.sum(
-            tl.where(lane_p[:, None] == lane[None, :], win[:, None], 0), axis=0
+        low = tl.sum(
+            tl.where(lane_p[:, None] == lane[None, :], low[:, None], 0), axis=0
         )
-        bad = (
-            tl.sum(
-                tl.where(lane_p[:, None] == lane[None, :], missing[:, None], 0), axis=0
-            )
-            > 0
-        )
+        bad = low < 0
+        win = PAYLOAD - low
         # token 0 is a real token: the caller's assert on the error word fails
         # the step before a timed-out draft is used
         prev = tl.where(live & ~bad, 0x1FFFF - (win & 0x1FFFF), 0)
