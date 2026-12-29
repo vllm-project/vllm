@@ -65,6 +65,7 @@ from vllm.renderers.inputs.preprocess import (
     parse_model_prompt,
     prompt_to_seq,
 )
+from vllm.renderers.message_truncation import fit_messages
 from vllm.renderers.metrics import observe_request_render_duration
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.utils.mistral import is_mistral_tool_parser
@@ -137,6 +138,13 @@ def _has_prompt_token_id_reuse_connector(renderer: BaseRenderer) -> bool:
             for child in config.kv_connector_extra_config.get("connectors", [])
         )
     return config.kv_connector not in _OFFLOAD_ONLY_CONNECTORS
+
+
+def _truncates_by_turns(request: Any) -> bool:
+    return (
+        getattr(request, "truncation_mode", None) == "keep_instructions"
+        and request.truncate_prompt_tokens is not None
+    )
 
 
 def _reused_prompt_token_ids(
@@ -410,6 +418,11 @@ class OnlineRenderer:
                 tool_dicts=tool_dicts,
                 skip_mm_cache=skip_mm_cache,
                 tok_params=tok_params,
+            )
+        elif _truncates_by_turns(request):
+            return self.create_error_response(
+                "`truncation_mode='keep_instructions'` is not supported for Harmony "
+                "models."
             )
         else:
             # For GPT-OSS.
@@ -910,6 +923,79 @@ class OnlineRenderer:
             tok_params=tok_params,
         )
 
+    async def _render_chat_by_turns(
+        self,
+        conversations: list[list[Any]],
+        chat_params: ChatParams,
+        tok_params: TokenizeParams,
+        *,
+        prompt_extras: dict[str, Any] | None,
+        skip_mm_cache: bool,
+    ) -> tuple[list[list[ConversationMessage]], list[EngineInput]]:
+        """`render_chat_async` for one conversation, dropping turns to fit."""
+        (messages,) = conversations
+        max_tokens = tok_params.truncate_prompt_tokens
+        if max_tokens is None or max_tokens < 0:
+            max_tokens = tok_params.max_truncation_tokens
+        assert max_tokens is not None
+        full_params = replace(
+            tok_params,
+            max_total_tokens=None,
+            max_output_tokens=None,
+            truncate_prompt_tokens=None,
+            truncation_side=None,
+        )
+        text_params = TokenizeParams(max_total_tokens=None, add_special_tokens=False)
+        has_media = has_non_text_content(messages)
+        fitted, tokens_before, tokens_after = None, 0, 0
+
+        async def count_tokens(messages: list[Any]) -> int:
+            nonlocal fitted, tokens_before, tokens_after
+            # Media sent to the mm cache must reach the engine, so it is
+            # bypassed until the messages to send are known.
+            rendered = await self.renderer.render_chat_async(
+                [messages],
+                chat_params,
+                full_params,
+                prompt_extras=prompt_extras,
+                skip_mm_cache=skip_mm_cache or has_media,
+            )
+            prompt = extract_prompt_components(self.model_config, rendered[1][0])
+            num_tokens = len(prompt.token_ids or ())
+            tokens_before = tokens_before or num_tokens
+            if num_tokens <= max_tokens:
+                fitted, tokens_after = rendered, num_tokens
+            return num_tokens
+
+        async def cut_head(text: str, num_tokens: int) -> tuple[str, int]:
+            prompt = await self.renderer.tokenize_prompt_async(
+                {"prompt": text}, text_params
+            )
+            token_ids = cast(TokensPrompt, prompt)["prompt_token_ids"]
+            rest = await self.renderer.tokenize_prompt_async(
+                TokensPrompt(prompt_token_ids=token_ids[num_tokens:]),
+                replace(text_params, needs_detokenization=True),
+            )
+            # Drop what is left of a character split by the cut.
+            text = cast(TokensPrompt, rest).get("prompt", "").lstrip("\ufffd")
+            return text, min(num_tokens, len(token_ids))
+
+        kept = await fit_messages(messages, max_tokens, count_tokens, cut_head)
+        if kept is not messages:
+            logger.info(
+                "Shortened a chat from %d to %d tokens (dropped %d of %d messages)",
+                tokens_before,
+                tokens_after,
+                len(messages) - len(kept),
+                len(messages),
+            )
+        if has_media and not skip_mm_cache:
+            return await self.renderer.render_chat_async(
+                [kept], chat_params, full_params, prompt_extras=prompt_extras
+            )
+        assert fitted is not None
+        return fitted
+
     async def _preprocess_chat(
         self,
         request: _ChatRequest,
@@ -939,7 +1025,12 @@ class OnlineRenderer:
             conversation: list[ConversationMessage] = []
             engine_input = tokens_input(reuse_ids, cache_salt=cache_salt)
         else:
-            (conversation,), (engine_input,) = await renderer.render_chat_async(
+            render = (
+                self._render_chat_by_turns
+                if _truncates_by_turns(request)
+                else renderer.render_chat_async
+            )
+            (conversation,), (engine_input,) = await render(
                 [messages],
                 chat_params,
                 tok_params,

@@ -334,6 +334,17 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "are sliced without this exception."
         ),
     )
+    truncation_mode: Literal["tokens", "keep_instructions"] = Field(
+        default="tokens",
+        description=(
+            "How `truncate_prompt_tokens` shortens a chat prompt. 'tokens' slices "
+            "the rendered prompt. 'keep_instructions' always keeps system and "
+            "developer messages and tools. It drops whole turns starting from the "
+            "oldest, and if the last turn alone is too long, cuts the start of its "
+            "longest user or tool text. Requests whose kept parts alone exceed the "
+            "limit are rejected."
+        ),
+    )
     prompt_logprobs: int | None = None
     logprob_token_ids: list[int] | None = Field(
         default=None,
@@ -649,6 +660,21 @@ class ChatCompletionRequest(OpenAIBaseModel):
             tool_calls = msg.get("tool_calls")
             if tool_calls is not None and not isinstance(tool_calls, list):
                 msg["tool_calls"] = _coerce_tool_calls_to_list(tool_calls)
+        return self
+
+    @model_validator(mode="after")
+    def check_truncation_mode(self) -> "ChatCompletionRequest":
+        if (
+            self.truncation_mode == "keep_instructions"
+            and self.truncation_side == "right"
+        ):
+            raise VLLMValidationError(
+                "`truncation_mode='keep_instructions'` keeps the end of the "
+                "conversation and cannot be combined with "
+                "`truncation_side='right'`.",
+                parameter="truncation_side",
+                value=self.truncation_side,
+            )
         return self
 
     _grammar_from_parser: bool = PrivateAttr(default=False)

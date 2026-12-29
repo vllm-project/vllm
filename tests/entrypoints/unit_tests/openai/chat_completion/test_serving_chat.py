@@ -1540,6 +1540,123 @@ async def test_serving_chat_truncation_side_controls_prompt_truncation():
     assert left_token_ids == full_token_ids[-4:]
 
 
+TURNS_TEMPLATE = (
+    "{% if tools %}tools: {{ tools | tojson }}|{% endif %}"
+    "{% for m in messages %}{{ m.role }}: {{ m.content or '' }}"
+    "{% if m.tool_calls %} {{ m.tool_calls | tojson }}{% endif %}|"
+    "{% endfor %}"
+)
+SYSTEM = {"role": "system", "content": "Always answer in French."}
+
+
+async def _render_by_turns(
+    messages: list[dict[str, Any]],
+    truncate_prompt_tokens: int,
+    tokenizer: str = MODEL_NAME_SHORT,
+    **kwargs,
+) -> tuple[list[int], str]:
+    model_config = MockModelConfig()
+    model_config.model = MODEL_NAME_SHORT
+    model_config.tokenizer = tokenizer
+    engine = MockEngine(
+        model_config=model_config, renderer=_build_renderer(model_config)
+    )
+    serving_chat = _build_serving_chat(engine)
+    engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(chat_template=TURNS_TEMPLATE)
+    )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME_SHORT,
+        messages=messages,
+        max_tokens=1,
+        truncate_prompt_tokens=truncate_prompt_tokens,
+        truncation_mode="keep_instructions",
+        **kwargs,
+    )
+    result = await serving_chat.render_chat_request(request)
+    assert not isinstance(result, ErrorResponse)
+    _, (engine_input,) = result
+    token_ids = serving_chat._extract_prompt_components(engine_input).token_ids
+    assert token_ids is not None
+    return token_ids, engine.renderer.get_tokenizer().decode(token_ids)
+
+
+@pytest.mark.asyncio
+async def test_keep_instructions_drops_oldest_turns(caplog_vllm):
+    """The system prompt and tools survive; whole turns go, oldest first."""
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": {}}}
+    messages: list[dict[str, Any]] = [SYSTEM]
+    for i in range(10):
+        messages.append({"role": "user", "content": f"question {i}"})
+        messages.append({"role": "assistant", "content": f"answer {i}"})
+    messages.append({"role": "user", "content": "last question"})
+
+    token_ids, text = await _render_by_turns(
+        messages, 99, tools=[tool], tool_choice="none"
+    )
+
+    # 89 tokens are kept; the turn before would take 11 more.
+    assert len(token_ids) <= 99
+    assert text.startswith("tools: ")
+    assert "|system: Always answer in French.|user: question 6|" in text
+    assert text.endswith("answer 9|user: last question|")
+    assert f"to {len(token_ids)} tokens (dropped 12 of 22 messages)" in caplog_vllm.text
+
+
+@pytest.mark.asyncio
+async def test_keep_instructions_cuts_start_of_long_last_turn():
+    """When the last turn alone is too long, its longest text loses its start;
+    the question and the tool call stay intact."""
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{}"},
+    }
+    result = " ".join(f"row{i}" for i in range(100)) + " The code is 7291."
+    messages = [
+        SYSTEM,
+        {"role": "user", "content": "old question"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "Find the code."},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "call_1", "content": result},
+    ]
+
+    token_ids, text = await _render_by_turns(messages, 80)
+
+    assert len(token_ids) <= 80
+    assert "old" not in text
+    assert "system: Always answer in French.|user: Find the code.|" in text
+    assert '"name": "lookup"' in text
+    assert text.endswith(" The code is 7291.|")
+    assert "row0 " not in text
+
+
+@pytest.mark.parametrize("tokenizer", [MODEL_NAME_SHORT, "mistralai/Mistral-7B-v0.1"])
+@pytest.mark.asyncio
+async def test_keep_instructions_cuts_at_character(tokenizer: str):
+    """A character that spans several tokens is not left half cut (GPT-2), and
+    cutting only the empty token before a text does not repeat forever (Mistral)."""
+    messages = [SYSTEM, {"role": "user", "content": "가나다라마바사" * 10}]
+
+    token_ids, text = await _render_by_turns(messages, 40, tokenizer)
+
+    assert len(token_ids) <= 40
+    assert "\ufffd" not in text
+    assert text.endswith("마바사|")
+
+
+@pytest.mark.asyncio
+async def test_keep_instructions_rejects_when_instructions_do_not_fit():
+    """Nothing is sliced off the system prompt; the request fails instead."""
+    messages = [
+        {"role": "system", "content": "rule " * 100},
+        {"role": "user", "content": "hi"},
+    ]
+    with pytest.raises(VLLMValidationError, match="truncate_prompt_tokens"):
+        await _render_by_turns(messages, 50)
+
+
 def test_serving_chat_starts_without_tokenizer():
     """Regression test: building the serving objects must not require a
     tokenizer, which is absent under `skip_tokenizer_init`."""
