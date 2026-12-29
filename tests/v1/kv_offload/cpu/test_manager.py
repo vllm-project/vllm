@@ -7,7 +7,7 @@ from functools import partial
 import numpy as np
 import pytest
 
-from tests.v1.kv_offload.conftest import positions_for
+from tests.v1.kv_offload.conftest import flatten_stats, positions_for
 from tests.v1.kv_offload.cpu.helpers import slot_layouts
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -148,7 +148,7 @@ def check_split_usage_stats(
 ):
     stats = manager.get_stats()
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == pytest.approx(
         write
     )
@@ -296,7 +296,7 @@ def test_on_step_end_quarantines_a_fatal_store(num_slots):
     assert len(manager._quarantined_chunk_ids) == num_slots
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == 0
+    assert flatten_stats(stats)[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == 0
     replacement = manager.prepare_store(
         to_keys([2]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
@@ -794,10 +794,10 @@ def test_filter_reused_manager_reports_stores_skipped_counter():
     )
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 3
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 3
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 0
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 0
 
 
 def test_cpu_manager_reports_no_config_info_without_info():
@@ -816,7 +816,7 @@ def test_cpu_manager_reports_cache_usage_gauge():
     def check_usage_stats(manager: CPUOffloadingManager, value: float):
         stats = manager.get_stats()
         assert stats is not None
-        assert stats.reduce()[
+        assert flatten_stats(stats)[
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC
         ] == pytest.approx(value)
 
@@ -874,7 +874,7 @@ def test_cpu_manager_reports_allocation_size_histogram():
     stats = manager.get_stats()
 
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"] == 2
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_sum"] == 3
 
@@ -883,7 +883,7 @@ def test_cpu_manager_reports_allocation_size_histogram():
     second_stats = manager.get_stats()
     assert second_stats is not None
     assert f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count" not in (
-        second_stats.reduce()
+        flatten_stats(second_stats)
     )
 
 
@@ -977,7 +977,7 @@ def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
     stats = manager.get_stats()
 
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"] == 1
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_sum"] == 3
 
@@ -1008,7 +1008,7 @@ def test_cpu_manager_reports_allocation_size_of_a_trimmed_store():
     stats = manager.get_stats()
 
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"] == 1
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_sum"] == 1
 
@@ -2365,7 +2365,7 @@ def test_store_threshold_does_not_count_retries_of_a_failed_offer(
     assert manager.counts[cold] == 1
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
 
 @pytest.mark.parametrize("store_threshold", [2, 3])
@@ -2406,7 +2406,7 @@ def test_store_threshold_counts_a_key_once_per_request(store_threshold: int):
     assert manager.counts[cold] == 1
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
     manager.prepare_store(
         [cold], [16], make_req_context("other"), trigger=StoreTrigger.ON_COMPUTE
@@ -2456,7 +2456,7 @@ def test_reset_cache_preserves_store_threshold_counts_and_deduplicates_live_requ
     assert manager.counts == {key: 1}
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
     # A distinct request after reset still benefits from the preserved history.
     other_req_after_reset = manager.prepare_store(
@@ -4076,7 +4076,7 @@ def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
     assert len(set(slots.flatten())) == 3
     assert manager.get_num_available_chunks() == 0
     stats = manager.get_stats()
-    assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == 1
     manager.complete_store([replicated, split], [16, 16], ctx, trigger=trigger)
     manager.on_request_finished(ctx)
 
