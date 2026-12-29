@@ -167,6 +167,16 @@ vllm serve Qwen/Qwen3.5-35B-A3B --quantization online \
 | a static key, e.g. `fp8_per_tensor_static` | rejected, unsupported |
 | no request, and no backend is available for the default key | 16-bit activations with a warning; [`VLLM_STRICT_QUANT_SCHEME=1`](https://github.com/vllm-project/vllm/pull/59460) raises instead |
 
+On ROCm gfx950, the AITER MegaMoE experts of DeepSeek-V4 and V4.1
+(`--moe-backend aiter_mega_moe`) run MXFP8 activations by default; `mxfp4`
+selects MXFP4 activations (A4W4) for the target model, and other values are
+rejected at startup. A speculative draft (MTP or DSpark) keeps MXFP8:
+
+```bash
+vllm serve <deepseek-v4.1-model> --moe-backend aiter_mega_moe \
+    --quantization-config.moe.activation mxfp4
+```
+
 For MXFP4 linear layers on RDNA3/RDNA3.5 (gfx11), `int8_per_group_32` selects
 the W4A8 int8-dot GEMV for decode (batches of up to 8 tokens); larger batches
 run weight-only. On W4A4 checkpoints this replaces the MXFP4 activation
