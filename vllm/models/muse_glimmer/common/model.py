@@ -103,6 +103,7 @@ from vllm.model_executor.models.vision import (
     get_fp8_padded_hidden_size,
     is_vit_use_data_parallel,
 )
+from vllm.models.muse_glimmer.amd.gateup_swiglu import try_gateup_swiglu
 from vllm.models.muse_glimmer.common.kernels import (
     apply_packed_gate,
     fused_sandwich_norm,
@@ -1536,9 +1537,11 @@ class MuseGlimmerMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
-        x, _ = self.down_proj(x)
+        fused = try_gateup_swiglu(self.gate_up_proj, x)
+        if fused is None:
+            gate_up, _ = self.gate_up_proj(x)
+            fused = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+        x, _ = self.down_proj(fused)
         return x
 
 
