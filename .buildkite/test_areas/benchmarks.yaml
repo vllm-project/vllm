@@ -27,6 +27,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Attention Benchmark Smoke"
   key: attention-benchmarks-smoke-test-b200
+  gpu_memory_gib: 4
   device: b200-k8s
   optional: true
   working_dir: "/vllm-workspace/"
