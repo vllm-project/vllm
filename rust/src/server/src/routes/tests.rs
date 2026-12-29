@@ -4038,7 +4038,13 @@ async fn glm_loop_render_places_the_image_after_literal_placeholder_text() {
     .unwrap();
     let backend = glm_test_backend(dir.path(), &tokenizer, Default::default()).await;
     let mut app = build_render_router(Arc::new(RenderState {
-        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        chat: ChatRequestProcessor::new(
+            backend,
+            MmInputFormat::Features {
+                dtype: ModelDtype::BFloat16,
+            },
+            None,
+        ),
         ..test_render_state(None)
     }));
     let literal = "This is the literal <|image|>. Here is the photo:";
