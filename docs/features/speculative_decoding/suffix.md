@@ -42,6 +42,8 @@ Seeded sampling isn't reproducible with suffix decoding: drafts come from previo
 !!! warning "The corpus is shared"
     The corpus holds responses from all requests, whatever their `cache_salt` or LoRA adapter, and any request can draft from it. Drafts never change the output distribution, but how many are accepted shows in decode speed. Where requests must not influence each other, set `suffix_decoding_corpus_tokens: 0`.
 
+    This relies on lossless verification. The lossy `rejection_sample_method` options, `fly` and `synthetic`, can accept drafts the target model rejects, so vLLM refuses them at startup while the corpus is enabled. To use them, set `suffix_decoding_corpus_tokens: 0`.
+
 ## Adaptive verification
 
 ```python

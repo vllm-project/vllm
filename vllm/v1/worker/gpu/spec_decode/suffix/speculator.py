@@ -32,6 +32,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+from vllm.v1.worker.gpu.spec_decode.suffix.config import SuffixSpeculatorConfig
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -534,12 +535,12 @@ class SuffixSpeculator(BaseSpeculator):
         # Corpus of finished responses separated by -1, plus two hash tables
         # keyed on the last 4 and last 2 tokens before each position. A
         # capacity of 0 disables it.
-        self.corpus_len: int = (
-            spec.suffix_decoding_corpus_tokens
-            if spec.suffix_decoding_max_cached_requests != 0
-            else 0
-        )
-        if self.corpus_len > 0 and self.max_depth < 2:
+        self.has_corpus = SuffixSpeculatorConfig.corpus_enabled(spec)
+        if (
+            not self.has_corpus
+            and spec.suffix_decoding_corpus_tokens > 0
+            and spec.suffix_decoding_max_cached_requests != 0
+        ):
             # Corpus matches need the 2-token hash key.
             logger.warning(
                 "suffix_decoding_max_tree_depth=%d is too short for "
@@ -547,8 +548,9 @@ class SuffixSpeculator(BaseSpeculator):
                 "request's own history only.",
                 self.max_depth,
             )
-            self.corpus_len = 0
-        self.has_corpus = self.corpus_len > 0
+        self.corpus_len: int = (
+            spec.suffix_decoding_corpus_tokens if self.has_corpus else 0
+        )
         self.num_buckets = triton.next_power_of_2(max(16, self.corpus_len // 4))
         self.corpus = torch.full(
             (max(self.corpus_len, 1),), -1, dtype=torch.int32, device=device

@@ -41,6 +41,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     get_speculator_config_class,
     registered_speculative_methods,
 )
+from vllm.v1.worker.gpu.spec_decode.suffix.config import SuffixSpeculatorConfig
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
@@ -634,7 +635,10 @@ class SpeculativeConfig:
     probability calibrated to synthetic_acceptance_rate. 'block' uses block
     verification (Sun et al.), which jointly verifies the draft tokens as a
     block instead of one at a time. 'fly' applies FLy's lossy, entropy-gated
-    deferred window to the native per-token acceptance decisions."""
+    deferred window to the native per-token acceptance decisions. 'fly' and
+    'synthetic' can accept draft tokens that the target model rejects, so they
+    are not allowed with method="suffix" while its cross-request corpus is
+    enabled."""
 
     synthetic_acceptance_rates: list[float] | None = None
     """Per-position *unconditional* acceptance rates for synthetic rejection
@@ -2218,8 +2222,7 @@ class SpeculativeConfig:
         if (
             self.method == "suffix"
             and self.rejection_sample_method in ("fly", "synthetic")
-            and self.suffix_decoding_corpus_tokens > 0
-            and self.suffix_decoding_max_cached_requests > 0
+            and SuffixSpeculatorConfig.corpus_enabled(self)
         ):
             raise ValueError(
                 f"rejection_sample_method={self.rejection_sample_method!r} can "

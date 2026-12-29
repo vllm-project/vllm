@@ -7272,9 +7272,20 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
             },
             False,
         ),
+        (
+            {"rejection_sample_method": "fly", "suffix_decoding_max_tree_depth": 1},
+            False,
+        ),
         ({"rejection_sample_method": "standard"}, False),
     ],
-    ids=["fly", "synthetic", "fly-corpus-off", "fly-no-cached-requests", "standard"],
+    ids=[
+        "fly",
+        "synthetic",
+        "fly-corpus-off",
+        "fly-no-cached-requests",
+        "fly-depth-1",
+        "standard",
+    ],
 )
 def test_suffix_corpus_rejects_lossy_verifiers(overrides, should_raise):
     """A lossy verifier can commit drafts the target rejects, so it is not

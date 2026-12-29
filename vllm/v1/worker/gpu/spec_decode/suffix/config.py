@@ -46,3 +46,13 @@ class SuffixSpeculatorConfig(SpeculatorConfig):
                 f"suffix_decoding_max_cached_requests="
                 f"{spec.suffix_decoding_max_cached_requests} must be >= 0"
             )
+
+    @staticmethod
+    def corpus_enabled(spec: "SpeculativeConfig") -> bool:
+        """Whether the speculator builds the cross-request corpus."""
+        # Corpus matches need the 2-token hash key, so depth 1 cannot use it.
+        return (
+            spec.suffix_decoding_corpus_tokens > 0
+            and spec.suffix_decoding_max_cached_requests > 0
+            and spec.suffix_decoding_max_tree_depth >= 2
+        )
