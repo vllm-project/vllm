@@ -49,6 +49,25 @@ P2P_TOTAL_BYTES = P2P_PAYLOAD_OFF + P2P_NUM_SLOTS * P2P_SLOT_BYTES  # 262,272 by
 
 
 @dsl_user_op
+def ld_global_v2_nc(addr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32]:
+    """Streaming 8-byte load for read-only FP8 weights (bypasses L1 allocation)."""
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::no_allocate.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), out, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), out, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def ld_global_v4_nc(addr: Int64, *, loc=None, ip=None) -> tuple[Uint32, ...]:
     """Streaming 16-byte load for read-only weights (bypasses L1 allocation)."""
     out = llvm.inline_asm(
@@ -682,6 +701,99 @@ def dot8_bf16(
     acc = fma_bf16x2(a1, b1, acc)
     acc = fma_bf16x2(a2, b2, acc)
     acc = fma_bf16x2(a3, b3, acc)
+    return acc
+
+
+@dsl_user_op
+def fp8x4_to_bf16x4(w_u32: Uint32, *, loc=None, ip=None) -> tuple[Uint32, Uint32]:
+    """Convert 4 packed E4M3FN bytes to 2x BF16x2 via SM90 `cvt.rn.f16x2.e4m3x2`."""
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(w_u32).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b16 b0, b1, h0, h1, h2, h3; .reg .b32 f0, f1; "
+        ".reg .f32 s0, s1, s2, s3; "
+        "mov.b32 {b0, b1}, $2; "
+        "cvt.rn.f16x2.e4m3x2 f0, b0; "
+        "cvt.rn.f16x2.e4m3x2 f1, b1; "
+        "mov.b32 {h0, h1}, f0; "
+        "mov.b32 {h2, h3}, f1; "
+        "cvt.f32.f16 s0, h0; cvt.f32.f16 s1, h1; "
+        "cvt.f32.f16 s2, h2; cvt.f32.f16 s3, h3; "
+        "cvt.rn.bf16x2.f32 $0, s1, s0; "
+        "cvt.rn.bf16x2.f32 $1, s3, s2; }",
+        "=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), out, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), out, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def fma_bf16x4_fp8x4(
+    x01: Uint32, x23: Uint32, w_fp8x4: Uint32, acc: Float32, *, loc=None, ip=None
+) -> Float32:
+    """Accumulate `dot(bf16[4], e4m3fn[4])` into FP32 `acc` on SM90."""
+    val = llvm.inline_asm(
+        T.f32(),
+        [
+            Uint32(x01).ir_value(loc=loc, ip=ip),
+            Uint32(x23).ir_value(loc=loc, ip=ip),
+            Uint32(w_fp8x4).ir_value(loc=loc, ip=ip),
+            Float32(acc).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b16 b0, b1, h0, h1, h2, h3; .reg .b32 f0, f1; "
+        ".reg .u32 xu0, xu1, xu2, xu3; "
+        ".reg .f32 fx0, fx1, fx2, fx3, fw0, fw1, fw2, fw3, t0, t1, t2; "
+        "mov.b32 {b0, b1}, $3; "
+        "cvt.rn.f16x2.e4m3x2 f0, b0; "
+        "cvt.rn.f16x2.e4m3x2 f1, b1; "
+        "mov.b32 {h0, h1}, f0; "
+        "mov.b32 {h2, h3}, f1; "
+        "cvt.f32.f16 fw0, h0; cvt.f32.f16 fw1, h1; "
+        "cvt.f32.f16 fw2, h2; cvt.f32.f16 fw3, h3; "
+        "shl.b32 xu0, $1, 16; and.b32 xu1, $1, 0xffff0000; "
+        "shl.b32 xu2, $2, 16; and.b32 xu3, $2, 0xffff0000; "
+        "mov.b32 fx0, xu0; mov.b32 fx1, xu1; "
+        "mov.b32 fx2, xu2; mov.b32 fx3, xu3; "
+        "fma.rn.f32 t0, fx0, fw0, $4; "
+        "fma.rn.f32 t1, fx1, fw1, t0; "
+        "fma.rn.f32 t2, fx2, fw2, t1; "
+        "fma.rn.f32 $0, fx3, fw3, t2; }",
+        "=f,r,r,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(val)
+
+
+@cute.jit
+def dot16_bf16_fp8(
+    xa0: Uint32,
+    xa1: Uint32,
+    xa2: Uint32,
+    xa3: Uint32,
+    xb0: Uint32,
+    xb1: Uint32,
+    xb2: Uint32,
+    xb3: Uint32,
+    w0: Uint32,
+    w1: Uint32,
+    w2: Uint32,
+    w3: Uint32,
+    acc: Float32,
+) -> Float32:
+    """Dot product of 16x BF16 activations with 16x packed E4M3FN weights (16B)."""
+    acc = fma_bf16x4_fp8x4(xa0, xa1, w0, acc)
+    acc = fma_bf16x4_fp8x4(xa2, xa3, w1, acc)
+    acc = fma_bf16x4_fp8x4(xb0, xb1, w2, acc)
+    acc = fma_bf16x4_fp8x4(xb2, xb3, w3, acc)
     return acc
 
 

@@ -33,6 +33,7 @@ class LaunchKey:
     ssm_bf16: bool
     gate_sigmoid: bool
     tp_size: int = 1
+    fp8_mode: int = 0
 
 
 class SM90MonoRunner:
@@ -91,6 +92,7 @@ class SM90MonoRunner:
                 ssm_bf16=key.ssm_bf16,
                 gate_sigmoid=key.gate_sigmoid,
                 tp_size=key.tp_size,
+                fp8_mode=key.fp8_mode,
             )
             z = Int64(self._dummy.data_ptr())
             fn = cute.compile(

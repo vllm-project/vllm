@@ -118,10 +118,32 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         reasons.append("ReplaySSM")
     if mc.dtype != torch.bfloat16:
         reasons.append(f"model dtype {mc.dtype} (requires bfloat16)")
-    if vllm_config.quant_config is not None:
-        reasons.append(
-            f"quantization {vllm_config.quant_config.get_name()} (BF16 only)"
-        )
+    qc = vllm_config.quant_config
+    if qc is not None:
+        qname = qc.get_name()
+        if qname == "fp8":
+            wb = getattr(qc, "weight_block_size", None)
+            if wb is not None and list(wb) != [128, 128]:
+                reasons.append(
+                    f"fp8 weight_block_size={wb} (supported: None or [128, 128])"
+                )
+        elif qname == "online":
+            qargs = getattr(qc, "config_args", None) or getattr(
+                vllm_config.model_config, "quantization_config", None
+            )
+            ok_fp8 = True
+            if qargs is not None:
+                for spec_attr in ("linear", "moe"):
+                    qspec = getattr(qargs, spec_attr, None)
+                    wkey = getattr(qspec, "weight", None)
+                    if wkey is not None and wkey.dtype != torch.float8_e4m3fn:
+                        ok_fp8 = False
+            if not ok_fp8:
+                reasons.append("online quantization requires float8_e4m3fn weights")
+        else:
+            reasons.append(
+                f"quantization {qname} (supported: BF16 or FP8 per-tensor/block-128)"
+            )
     if vllm_config.lora_config is not None:
         reasons.append("LoRA")
 
@@ -181,6 +203,7 @@ class SM90MonoDecode:
         self.p2p: SM90P2PComm | None = None
         self.tp_size: int = 1
         self.tp_rank: int = 0
+        self.fp8_mode: int = 0  # 0=BF16, 1=per-tensor/expert FP8, 2=block-128x128 FP8
         # Keep small FP32/contiguous parameter views alive for the lifetime of the model
         self._aux_tensors: list[torch.Tensor] = []
         self._layer_static_ptrs: dict[int, list[int]] = {}
@@ -212,6 +235,57 @@ class SM90MonoDecode:
             self._aux_tensors.append(out)
         return out
 
+    def _row_major_weight(
+        self, t: torch.Tensor, expected_n: int, expected_k: int
+    ) -> torch.Tensor:
+        """Return contiguous `[N, K]` view (zero-copy for col-major `[K, N]`)."""
+        w = t.detach()
+        if tuple(w.shape) == (expected_k, expected_n) and (
+            expected_n != expected_k
+            or (not w.is_contiguous() and w.t().is_contiguous())
+        ):
+            w = w.t()
+        assert tuple(w.shape) == (expected_n, expected_k), (
+            f"weight shape {tuple(w.shape)} != ({expected_n}, {expected_k})"
+        )
+        if not w.is_contiguous():
+            w = w.contiguous()
+            self._aux_tensors.append(w)
+        return w
+
+    def _fp8_linear_scale(
+        self,
+        mod,
+        fp8_mode: int,
+        expected_n: int,
+        expected_k: int,
+        *,
+        repeat_n_to: int | None = None,
+    ) -> torch.Tensor:
+        sc = (
+            getattr(mod, "weight_scale_inv", None)
+            if fp8_mode == 2
+            else getattr(mod, "weight_scale", None)
+        )
+        if sc is None:
+            sc = getattr(mod, "weight_scale", None) or getattr(
+                mod, "weight_scale_inv", None
+            )
+        assert sc is not None, f"missing FP8 weight scale on {type(mod).__name__}"
+        sc = self._keep_contiguous(sc, torch.float32)
+        if fp8_mode == 1:
+            assert sc.numel() == 1, f"expected scalar FP8 scale, got {sc.shape}"
+        else:
+            want_nb = (expected_n + 127) // 128
+            want_kb = (expected_k + 127) // 128
+            assert tuple(sc.shape) == (want_nb, want_kb), (
+                f"block FP8 scale {tuple(sc.shape)} != ({want_nb}, {want_kb})"
+            )
+            if repeat_n_to is not None and want_nb == 1 and repeat_n_to == 2:
+                sc = sc.repeat(2, 1).contiguous()
+                self._aux_tensors.append(sc)
+        return sc
+
     def build(self) -> None:
         """Capture weight pointers, setup NVLink P2P (TP>1), and allocate buffers."""
         from vllm.distributed.parallel_state import get_tp_group
@@ -239,9 +313,27 @@ class SM90MonoDecode:
         gdn_hv_local = C.GDN_HV // tp
         gdn_val_local = C.GDN_VAL_DIM // tp
 
+        # Detect BF16 vs FP8 (per-tensor/expert vs block-128x128) from layer 0 MoE
+        ex0 = _routed_experts(layers[0].mlp.experts)
+        if ex0.w13_weight.dtype == torch.float8_e4m3fn:
+            if getattr(ex0, "w13_weight_scale_inv", None) is not None:
+                self.fp8_mode = 2
+            else:
+                self.fp8_mode = 1
+        elif ex0.w13_weight.dtype == torch.bfloat16:
+            self.fp8_mode = 0
+        else:
+            raise ValueError(
+                f"SM90 monokernel unsupported weight dtype: {ex0.w13_weight.dtype}"
+            )
+        fp8_mode = self.fp8_mode
+        want_w_dtype = torch.float8_e4m3fn if fp8_mode != 0 else torch.bfloat16
+        n_blks_shard = max(1, moe_inter_local // 128)
+        k_blks_w2 = max(1, moe_inter_local // 128)
+
         for i, layer in enumerate(layers):
             row = [0] * PTRS_PER_LAYER
-            # 0..2: attn_hc
+            # 0..2: attn_hc (always BF16)
             ahc = layer.attn_hyper_connection
             t0 = self._keep_contiguous(ahc.hc_norm.weight)
             t1 = self._keep_contiguous(ahc.input_mix_weight_down_block_inject.weight)
@@ -256,24 +348,28 @@ class SM90MonoDecode:
             # 3..9: gdn weights (10..11 filled by _bind() once KV caches exist)
             if layer.layer_type == "linear_attention":
                 att = layer.linear_attn
-                g3 = self._keep_contiguous(att.in_proj_qkvz.weight)
-                g4 = self._keep_contiguous(att.in_proj_ba.weight)
+                g3 = self._row_major_weight(
+                    att.in_proj_qkvz.weight, gdn_qkvz_local, C.HIDDEN
+                )
+                g4 = self._row_major_weight(
+                    att.in_proj_ba.weight, gdn_ba_local, C.HIDDEN
+                )
                 g5 = self._keep_contiguous(att.conv1d.weight.squeeze(1), torch.bfloat16)
                 g6 = self._keep_contiguous(att.A_log, torch.float32)
                 g7 = self._keep_contiguous(att.dt_bias, torch.float32)
                 g8 = self._keep_contiguous(att.norm.weight, torch.float32)
-                g9 = self._keep_contiguous(att.out_proj.weight)
-                assert tuple(g3.shape) == (gdn_qkvz_local, C.HIDDEN), f"qkvz {g3.shape}"
-                assert tuple(g4.shape) == (gdn_ba_local, C.HIDDEN), f"ba {g4.shape}"
+                g9 = self._row_major_weight(
+                    att.out_proj.weight, C.HIDDEN, gdn_val_local
+                )
+                assert g3.dtype == want_w_dtype, f"qkvz dtype {g3.dtype}"
+                assert g4.dtype == want_w_dtype, f"ba dtype {g4.dtype}"
+                assert g9.dtype == want_w_dtype, f"out_proj dtype {g9.dtype}"
                 assert tuple(g5.shape) == (gdn_conv_local, C.GDN_CONV_K), (
                     f"conv {g5.shape}"
                 )
                 assert tuple(g6.shape) == (gdn_hv_local,), f"A_log {g6.shape}"
                 assert tuple(g7.shape) == (gdn_hv_local,), f"dt_bias {g7.shape}"
                 assert tuple(g8.shape) == (C.GDN_DV,), f"gdn norm {g8.shape}"
-                assert tuple(g9.shape) == (C.HIDDEN, gdn_val_local), (
-                    f"out_proj {g9.shape}"
-                )
                 row[3], row[4], row[5] = g3.data_ptr(), g4.data_ptr(), g5.data_ptr()
                 row[6], row[7], row[8], row[9] = (
                     g6.data_ptr(),
@@ -281,8 +377,21 @@ class SM90MonoDecode:
                     g8.data_ptr(),
                     g9.data_ptr(),
                 )
+                if fp8_mode != 0:
+                    s_qkvz = self._fp8_linear_scale(
+                        att.in_proj_qkvz, fp8_mode, gdn_qkvz_local, C.HIDDEN
+                    )
+                    s_ba = self._fp8_linear_scale(
+                        att.in_proj_ba, fp8_mode, gdn_ba_local, C.HIDDEN
+                    )
+                    s_out = self._fp8_linear_scale(
+                        att.out_proj, fp8_mode, C.HIDDEN, gdn_val_local
+                    )
+                    row[22] = s_qkvz.data_ptr()
+                    row[23] = s_ba.data_ptr()
+                    row[24] = s_out.data_ptr()
 
-            # 12..14: mlp_hc
+            # 12..14: mlp_hc (always BF16)
             mhc = layer.mlp_hyper_connection
             m0 = self._keep_contiguous(mhc.hc_norm.weight)
             m1 = self._keep_contiguous(mhc.input_mix_weight_down_block_inject.weight)
@@ -303,6 +412,9 @@ class SM90MonoDecode:
                 raise ValueError(
                     f"SM90 monokernel requires contiguous w13/w2 on layer {i}"
                 )
+            assert w13.dtype == want_w_dtype and w2.dtype == want_w_dtype, (
+                f"MoE weight dtype mismatch: {w13.dtype}, {w2.dtype}"
+            )
             assert w13.shape[0] >= C.N_EXPERTS and tuple(w13.shape[1:]) == (
                 2 * moe_inter_local,
                 C.HIDDEN,
@@ -321,24 +433,72 @@ class SM90MonoDecode:
             row[16] = wsg.data_ptr()
             row[17] = w13.data_ptr()
             row[18] = w2.data_ptr()
+
+            w13_sc = None
+            w2_sc = None
+            if fp8_mode != 0:
+                sc_attr13 = (
+                    "w13_weight_scale_inv" if fp8_mode == 2 else "w13_weight_scale"
+                )
+                sc_attr2 = "w2_weight_scale_inv" if fp8_mode == 2 else "w2_weight_scale"
+                w13_sc = self._keep_contiguous(
+                    getattr(experts, sc_attr13), torch.float32
+                )
+                w2_sc = self._keep_contiguous(getattr(experts, sc_attr2), torch.float32)
+                if fp8_mode == 1:
+                    assert w13_sc.ndim == 1 and w13_sc.shape[0] >= C.N_EXPERTS, (
+                        f"w13_scale {w13_sc.shape}"
+                    )
+                    assert w2_sc.ndim == 1 and w2_sc.shape[0] >= C.N_EXPERTS, (
+                        f"w2_scale {w2_sc.shape}"
+                    )
+                else:
+                    assert tuple(w13_sc.shape[1:]) == (2 * n_blks_shard, 16), (
+                        f"w13_scale_inv {w13_sc.shape}"
+                    )
+                    assert tuple(w2_sc.shape[1:]) == (16, k_blks_w2), (
+                        f"w2_scale_inv {w2_sc.shape}"
+                    )
+                row[25] = w13_sc.data_ptr()
+                row[26] = w2_sc.data_ptr()
+
             if mlp.shared_expert is not None:
-                wsh13 = self._keep_contiguous(
-                    mlp.shared_expert.gate_up_proj.weight, torch.bfloat16
+                wsh13 = self._row_major_weight(
+                    mlp.shared_expert.gate_up_proj.weight,
+                    2 * moe_inter_local,
+                    C.HIDDEN,
                 )
-                wsh2 = self._keep_contiguous(
-                    mlp.shared_expert.down_proj.weight, torch.bfloat16
+                wsh2 = self._row_major_weight(
+                    mlp.shared_expert.down_proj.weight, C.HIDDEN, moe_inter_local
                 )
-                assert tuple(wsh13.shape) == (2 * moe_inter_local, C.HIDDEN), (
-                    f"sh13 {wsh13.shape}"
-                )
-                assert tuple(wsh2.shape) == (C.HIDDEN, moe_inter_local), (
-                    f"sh2 {wsh2.shape}"
+                assert wsh13.dtype == want_w_dtype and wsh2.dtype == want_w_dtype, (
+                    f"shared expert dtype {wsh13.dtype}, {wsh2.dtype}"
                 )
                 row[19] = wsh13.data_ptr()
                 row[20] = wsh2.data_ptr()
+                if fp8_mode != 0:
+                    s_sh13 = self._fp8_linear_scale(
+                        mlp.shared_expert.gate_up_proj,
+                        fp8_mode,
+                        2 * moe_inter_local,
+                        C.HIDDEN,
+                        repeat_n_to=2 * n_blks_shard,
+                    )
+                    s_sh2 = self._fp8_linear_scale(
+                        mlp.shared_expert.down_proj,
+                        fp8_mode,
+                        C.HIDDEN,
+                        moe_inter_local,
+                    )
+                    row[27] = s_sh13.data_ptr()
+                    row[28] = s_sh2.data_ptr()
             else:
                 row[19] = w13[C.N_EXPERTS].data_ptr()
                 row[20] = w2[C.N_EXPERTS].data_ptr()
+                if fp8_mode != 0:
+                    assert w13_sc is not None and w2_sc is not None
+                    row[27] = w13_sc[C.N_EXPERTS].data_ptr()
+                    row[28] = w2_sc[C.N_EXPERTS].data_ptr()
 
             self._layer_static_ptrs[i] = row
 
@@ -367,10 +527,14 @@ class SM90MonoDecode:
         )
         self.nacc = torch.ones(C.MAX_R, dtype=torch.int32, device=dev)
 
+        mode_name = {0: "BF16", 1: "FP8(per-tensor)", 2: "FP8(block-128)"}[
+            self.fp8_mode
+        ]
         logger.info(
-            "Qwen4 SM90 monokernel ready (TP=%d, rank=%d, NVLink P2P=%s): "
+            "Qwen4 SM90 monokernel ready (dtype=%s, TP=%d, rank=%d, NVLink P2P=%s): "
             "%d launches (%d CTAs = %dx%d SMs), up to %d reqs x %d tok, "
             "zero extra expert weight copies.",
+            mode_name,
             self.tp_size,
             self.tp_rank,
             self.p2p is not None,
@@ -461,6 +625,7 @@ class SM90MonoDecode:
             ssm_bf16=self._ssm_bf16,
             gate_sigmoid=self.gate_sigmoid,
             tp_size=self.tp_size,
+            fp8_mode=self.fp8_mode,
         )
 
     def _capture_warmup(self) -> bool:

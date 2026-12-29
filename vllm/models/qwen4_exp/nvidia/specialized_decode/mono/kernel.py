@@ -35,13 +35,15 @@ from .sync import (
     p2p_sync_all_ranks,
 )
 
-# Pointer table row layout (22 x int64 = 176 bytes per layer row):
+# Pointer table row layout (29 x int64 = 232 bytes per layer row):
 #   0..2   : attn_hc (norm_w, w_down, w_up)
 #   3..11  : gdn (qkvz, ba, conv_w, a_log, dt_bias, norm_w, w_out, conv_s, ssm_s)
 #   12..14 : mlp_hc  (norm_w, w_down, w_up)
 #   15..20 : moe     (w_gate, w_sh_gate, w13, w2, w_sh13, w_sh2)
 #   21     : gdn     sidx_addr (per-KV-group state_indices buffer pointer)
-PTRS_PER_LAYER = 22
+#   22..24 : fp8     gdn weight scales (s_qkvz, s_ba, s_gdn_out)
+#   25..28 : fp8     moe weight scales (s_w13, s_w2, s_sh13, s_sh2)
+PTRS_PER_LAYER = 29
 PTR_ROW_BYTES = PTRS_PER_LAYER * 8
 
 
@@ -63,6 +65,7 @@ def build_mono_launcher(
     ssm_bf16: bool,
     gate_sigmoid: bool,
     tp_size: int = 1,
+    fp8_mode: int = 0,
 ):
     """Build and return a `@cute.jit` launcher for one specialized launch topology."""
     num_tokens = nreq * ntok
@@ -215,6 +218,11 @@ def build_mono_launcher(
                 num_blocks,
                 not fuse_moe_f32,
                 tp_size,
+                ld_global_i64(p + Int64(25 * 8)),
+                ld_global_i64(p + Int64(26 * 8)),
+                ld_global_i64(p + Int64(27 * 8)),
+                ld_global_i64(p + Int64(28 * 8)),
+                fp8_mode,
             )
             cur_h = h_out_addr
             row_idx = Int32(1)
@@ -381,6 +389,10 @@ def build_mono_launcher(
                 is_spec,
                 gate_sigmoid,
                 tp_size,
+                ld_global_i64(p + Int64(22 * 8)),
+                ld_global_i64(p + Int64(23 * 8)),
+                ld_global_i64(p + Int64(24 * 8)),
+                fp8_mode,
             )
             if cutlass.const_expr(use_p2p):
                 phase, p2p_phase = p2p_sync_all_ranks(
@@ -469,6 +481,11 @@ def build_mono_launcher(
                 num_blocks,
                 not fuse_moe_f32,
                 tp_size,
+                ld_global_i64(p + Int64(25 * 8)),
+                ld_global_i64(p + Int64(26 * 8)),
+                ld_global_i64(p + Int64(27 * 8)),
+                ld_global_i64(p + Int64(28 * 8)),
+                fp8_mode,
             )
             g = g + Int32(1)
             row_idx = row_idx + Int32(1)
