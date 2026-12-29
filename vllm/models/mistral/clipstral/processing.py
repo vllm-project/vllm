@@ -25,6 +25,7 @@ from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
 IMAGE_MEAN: tuple[float, float, float] = (0.48145466, 0.4578275, 0.40821073)
 IMAGE_STD: tuple[float, float, float] = (0.26862954, 0.26130258, 0.27577711)
+DEVICE_NORM_SCALE = 128
 
 DEFAULT_PATCH_SIZE = 14
 DEFAULT_SPATIAL_MERGE_SIZE = 2
@@ -145,13 +146,17 @@ def transform_image(
 ) -> torch.Tensor:
     """Apply Clipstral resize + normalization to a `(3, H, W)` image.
 
-    With `do_rescale=False` pixels stay uint8 in [0, 255] throughout.
+    With `do_rescale=False`, resizing happens in float32. If normalization is
+    also disabled, pixels are returned as int16 fixed-point values scaled by
+    `DEVICE_NORM_SCALE`.
     """
     img = _to_chw_tensor(image)
     if do_rescale and img.dtype == torch.uint8:
         img = img.float().div_(255.0)
     elif not do_rescale and img.dtype != torch.uint8:
-        img = img.mul(255.0).round_().clamp_(0, 255).to(torch.uint8)
+        img = img.mul(255.0).round_().clamp_(0, 255)
+    elif not do_rescale:
+        img = img.float()
     _, h, w = img.shape
 
     if transform == "keep_ratio":
@@ -171,6 +176,13 @@ def transform_image(
         )
 
     if not do_normalize:
+        if not do_rescale:
+            return (
+                img.mul_(DEVICE_NORM_SCALE)
+                .round_()
+                .clamp_(0, 255 * DEVICE_NORM_SCALE)
+                .to(torch.int16)
+            )
         return img
     mean = torch.tensor(IMAGE_MEAN).view(3, 1, 1)
     std = torch.tensor(IMAGE_STD).view(3, 1, 1)

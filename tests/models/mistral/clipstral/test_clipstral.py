@@ -46,6 +46,7 @@ from vllm.models.mistral.clipstral.processing import (
     MistralContrastiveImageProcessorKwargs,
     MistralContrastiveVideoProcessorKwargs,
     compute_keep_ratio_size,
+    transform_image,
 )
 from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.video import (
@@ -131,6 +132,25 @@ def test_mistral_contrastive_image_and_video_preprocessing() -> None:
         )
         == expected
     )
+
+
+def test_mistral_contrastive_device_normalize_preserves_fractional_resize() -> None:
+    plane = np.arange(16, dtype=np.uint8).reshape(4, 4)
+    image = np.stack([plane] * 3, axis=-1)
+
+    actual = transform_image(
+        image,
+        transform="squash",
+        size=2,
+        use_cv2_resize=True,
+        do_rescale=False,
+        do_normalize=False,
+    )
+
+    expected = torch.tensor([2.5, 4.5, 10.5, 12.5]).view(1, 2, 2).repeat(3, 1, 1)
+    expected = (expected * 128).to(torch.int16)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, check_dtype=False)
+    assert actual.dtype == torch.int16
 
 
 @pytest.mark.parametrize("total_frames", [1, 10, 16, 25])
