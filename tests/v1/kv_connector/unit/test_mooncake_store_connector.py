@@ -21,6 +21,9 @@ from vllm import SamplingParams
 from vllm.config import KVEventsConfig, set_current_vllm_config
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    kv_connector_may_load_foreign_kv,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
@@ -102,6 +105,26 @@ def test_store_tp_does_not_override_backend_kv_cache_layout(extra_config):
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "may_load_foreign_kv"),
+    [
+        (None, True),
+        ({"canonical_kv": True}, False),
+        ({"canonical_kv": False}, True),
+        ({"canonical_kv": "true"}, True),
+        ({"canonical_kv": 1}, True),
+    ],
+)
+def test_canonical_kv_is_opt_in(extra_config, may_load_foreign_kv):
+    """Backends keep foreign-KV-unsafe fast paths only when the operator opts in."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+    )
+    assert kv_connector_may_load_foreign_kv(vllm_config) is may_load_foreign_kv
 
 
 def _make_kv_cache_config() -> KVCacheConfig:
