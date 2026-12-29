@@ -128,9 +128,9 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
-        REFERENCE_HASH: The peer's block hash of REFERENCE_TOKENS as the first
-            block of a prompt. Equal values show that both peers use the same
-            hash algorithm and seed. Absent from peers that predate the field.
+        REFERENCE_HASH: The peer's hash of REFERENCE_BLOCK. Equal values show
+            that both peers use the same hash algorithm; HASH_SEED covers the
+            seed. Absent from peers that predate the field.
         TRANSPORT_COMPAT: Dict of transport-declared values peers must agree
             on, keyed by wire name (see
             DataTransport.connect_compat_fields). A key absent from the dict
@@ -148,8 +148,9 @@ class ConnectMsg:
     REFERENCE_HASH = "reference_hash"
     TRANSPORT_COMPAT = "transport_compat"
 
-    # Part of the wire protocol: peers that hash other tokens reject each other.
-    REFERENCE_TOKENS = tuple(range(16))
+    # The input of a block hash: parent hash, token ids, extra keys. Part of the
+    # wire protocol: peers that hash another block reject each other.
+    REFERENCE_BLOCK = (bytes(32), tuple(range(16)), None)
 
     @staticmethod
     def validate(msg: dict) -> None:

@@ -26,12 +26,11 @@ from tests.v1.kv_offload.conftest import (
     positions_for,
 )
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
-from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import get_hash_fn_by_name, sha256
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import (
     DEFAULT_NONE_HASH_SEED,
-    get_request_block_hasher,
+    hash_block_tokens,
     init_none_hash,
 )
 from vllm.v1.kv_offload.base import (
@@ -80,7 +79,6 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     DisconnectMsg,
 )
 from vllm.v1.kv_offload.tiering.p2p.session.server import StoreDrainResult
-from vllm.v1.request import Request
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -296,57 +294,34 @@ class TestInitHashSeed:
         )
         assert mgr._get_hash_seed() == "random-seed-abc"
 
-    def test_reference_hash_covers_algorithm_and_seed(self, monkeypatch):
-        """Equal only if both the algorithm and the seed are equal."""
-
-        def reference_hash(algo: str, seed: str) -> bytes:
-            monkeypatch.setenv("PYTHONHASHSEED", seed)
-            mgr = self._build(monkeypatch, hash_algo=algo)
-            init_none_hash(get_hash_fn_by_name(algo))
-            return mgr._get_reference_hash()
-
-        base = reference_hash("sha256", "0")
-        assert reference_hash("sha256", "0") == base
-        assert reference_hash("sha256_cbor", "0") != base
-        assert reference_hash("sha256", "1") != base
-
-    @pytest.mark.parametrize("algo", ["sha256", "sha256_cbor"])
-    def test_reference_hash_is_a_request_block_hash(self, monkeypatch, algo):
-        """The hash peers compare is computed like the hashes they look up."""
-        monkeypatch.setenv("PYTHONHASHSEED", "0")
-        hash_fn = get_hash_fn_by_name(algo)
-        mgr = self._build(monkeypatch, hash_algo=algo)
-        init_none_hash(hash_fn)
-        tokens = list(ConnectMsg.REFERENCE_TOKENS)
-        request = Request(
-            request_id="r",
-            prompt_token_ids=tokens,
-            sampling_params=SamplingParams(max_tokens=1),
-            pooling_params=None,
-            block_hasher=get_request_block_hasher(len(tokens), hash_fn),
-        )
-        assert request.block_hashes == [mgr._get_reference_hash()]
-
-    def test_peers_wait_until_init_none_hash(self, monkeypatch):
-        """The tier-poll thread starts before the engine sets NONE_HASH."""
-        monkeypatch.setenv("PYTHONHASHSEED", "12345")
+    @pytest.mark.parametrize(
+        "algo, other", [("sha256", "sha256_cbor"), ("sha256_cbor", "sha256")]
+    )
+    def test_reference_hash_depends_only_on_the_algorithm(
+        self, monkeypatch, algo, other
+    ):
+        """NONE_HASH is process-global: a second engine may set it with another
+        algorithm, and the tier is built before its own engine sets it."""
         monkeypatch.setattr(kv_cache_utils, "_NONE_HASH_SEED", None)
+        # Set before deleting: it may not exist yet, and this restores it.
         monkeypatch.setattr(kv_cache_utils, "NONE_HASH", b"", raising=False)
         monkeypatch.delattr(kv_cache_utils, "NONE_HASH")
-        mgr = _make_manager()
-        mgr._hash_seed = mgr._reference_hash = None
-        mgr._hash_fn = sha256
-        _attach_fake_transports(mgr)
-        polls = []
-        monkeypatch.setattr(mgr._control, "poll", lambda: polls.append(1) or [])
+        before = self._build(monkeypatch, hash_algo=algo)._reference_hash
 
-        mgr._poll_once()
-        assert not polls
+        monkeypatch.setenv("PYTHONHASHSEED", "1")
+        init_none_hash(get_hash_fn_by_name(other))
 
-        init_none_hash(sha256)
-        mgr._poll_once()
-        assert polls
-        assert mgr._get_hash_seed() == "12345"
+        assert self._build(monkeypatch, hash_algo=algo)._reference_hash == before
+        assert self._build(monkeypatch, hash_algo=other)._reference_hash != before
+
+    @pytest.mark.parametrize("algo", ["sha256", "sha256_cbor"])
+    def test_reference_hash_is_computed_like_a_block_hash(self, monkeypatch, algo):
+        """Else equal reference hashes would say nothing about real blocks."""
+        parent, tokens, extra_keys = ConnectMsg.REFERENCE_BLOCK
+        mgr = self._build(monkeypatch, hash_algo=algo)
+        assert mgr._reference_hash == hash_block_tokens(
+            get_hash_fn_by_name(algo), parent, tokens, extra_keys
+        )
 
 
 class TestBackpressureRejected:
@@ -2145,7 +2120,6 @@ class TestBidirectionalManager:
             "warning",
             lambda msg, *args, **_: warnings.append(msg % args if args else msg),
         )
-        init_none_hash(sha256)
         spec = CPUOffloadingSpec(make_offloading_config())
         managers: list[P2PSecondaryTierManager] = []
 

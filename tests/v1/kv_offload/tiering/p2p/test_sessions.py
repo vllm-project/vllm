@@ -665,6 +665,15 @@ class TestConnectHandshake:
         assert "peer:8000" not in transport._remote_peers
         assert "--prefix-caching-hash-algo" in (session.death_reason or "")
 
+    def test_seed_mismatch_rejected_when_reference_hash_matches(self):
+        """The reference hash does not cover the seed."""
+        _, peer_conn, _ = _make_session(local_hash_seed="other")
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "PYTHONHASHSEED" in (session.death_reason or "")
+
     def test_reference_hash_match_succeeds(self, caplog):
         """Matching reference hashes register the peer without a warning."""
         _, peer_conn, _ = _make_session()

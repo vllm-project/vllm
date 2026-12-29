@@ -19,11 +19,7 @@ from typing_extensions import override
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.hashing import get_hash_fn_by_name
-from vllm.v1.core.kv_cache_utils import (
-    get_none_hash_seed,
-    hash_block_tokens,
-    none_hash_initialized,
-)
+from vllm.v1.core.kv_cache_utils import get_none_hash_seed
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -375,15 +371,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # Block hashes chain from NONE_HASH (see v1/core/kv_cache_utils.py).
         # Peers whose algorithms or seeds differ compute different hashes for
         # identical content, so lookups silently miss and no KV crosses the
-        # wire. The seed and a reference block hash are advertised and verified
-        # against each peer during the handshake, so a mismatch is rejected
-        # loudly instead of degrading silently. Both are resolved on the first
-        # session: this tier is built before init_none_hash runs, and a
-        # non-cryptographic hash algorithm seeds NONE_HASH randomly, so the
-        # values are only known afterwards.
+        # wire. The seed and the hash of a reference block are advertised and
+        # verified against each peer during the handshake, so a mismatch is
+        # rejected loudly instead of degrading silently. The seed is resolved
+        # lazily in _get_hash_seed: this tier is built before init_none_hash
+        # runs, and a non-cryptographic hash algorithm seeds NONE_HASH
+        # randomly, so the value is only known afterwards.
         self._hash_seed: str | None = None
-        self._hash_fn = get_hash_fn_by_name(offloading_spec.config.cache.hash_algo)
-        self._reference_hash: bytes | None = None
+        hash_fn = get_hash_fn_by_name(offloading_spec.config.cache.hash_algo)
+        self._reference_hash = hash_fn(ConnectMsg.REFERENCE_BLOCK)
         if host is None:
             host = envs.VLLM_P2P_SIDE_CHANNEL_HOST
         if port is None:
@@ -933,14 +929,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             self._hash_seed = get_none_hash_seed()
         return self._hash_seed
 
-    def _get_reference_hash(self) -> bytes:
-        """The block hash peers compare, resolved on first session."""
-        if self._reference_hash is None:
-            self._reference_hash = hash_block_tokens(
-                self._hash_fn, None, ConnectMsg.REFERENCE_TOKENS
-            )
-        return self._reference_hash
-
     def _get_or_create_session(self, peer_id: str) -> P2PSession | None:
         """Return the existing session for peer_id, or open one outbound.
 
@@ -981,7 +969,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 transport=self._data,
                 local_block_len=self._data.block_len,
                 local_hash_seed=self._get_hash_seed(),
-                local_reference_hash=self._get_reference_hash(),
+                local_reference_hash=self._reference_hash,
                 conn=conn,
             )
         except Exception:
@@ -1052,7 +1040,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     transport=self._data,
                     local_block_len=self._data.block_len,
                     local_hash_seed=self._get_hash_seed(),
-                    local_reference_hash=self._get_reference_hash(),
+                    local_reference_hash=self._reference_hash,
                     conn=conn,
                 )
                 logger.info(
@@ -1353,11 +1341,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if not self.is_ready():
             if self._init_failed:
                 self._skipped_prefill_ids.clear()
-            return
-        if self._reference_hash is None and not none_hash_initialized():
-            # The tier-poll thread can run before the engine calls
-            # init_none_hash. A session needs both hash values, so leave early
-            # peers in the control socket until then.
             return
         if self._skipped_prefill_ids:
             now = time.monotonic()

@@ -690,13 +690,10 @@ class P2PSession:
             remote_hash = msg.get(ConnectMsg.REFERENCE_HASH)
             if remote_hash is not None and remote_hash != self._local_reference_hash:
                 raise ValueError(
-                    f"block hash mismatch from {self.peer_id}: "
-                    f"remote={remote_hash.hex()}, "
-                    f"local={self._local_reference_hash.hex()} "
-                    f"(hash seed: remote={msg[ConnectMsg.HASH_SEED]!r}, "
-                    f"local={self._local_hash_seed!r}). Set the same "
-                    "--prefix-caching-hash-algo and PYTHONHASHSEED on all P2P "
-                    "peers."
+                    f"hash algorithm mismatch from {self.peer_id}: reference "
+                    f"block hash remote={remote_hash.hex()}, "
+                    f"local={self._local_reference_hash.hex()}. Set the same "
+                    "--prefix-caching-hash-algo on all P2P peers."
                 )
             if msg[ConnectMsg.HASH_SEED] != self._local_hash_seed:
                 raise ValueError(
