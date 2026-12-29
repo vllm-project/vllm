@@ -2066,6 +2066,67 @@ def test_processor_inputs_hashes_separate_content_and_uuid_domains():
     assert aliased_key != content_key
 
 
+def test_processor_inputs_hashes_bind_uuid_to_content():
+    rng = np.random.RandomState(0)
+    img_a = random_image(rng, min_wh=8, max_wh=9)
+    img_b = random_image(rng, min_wh=8, max_wh=9)
+
+    def hash_with(image, *, bind=True, uuid="shared-id", hf_kwargs=None):
+        return ProcessorInputs(
+            prompt=[],
+            mm_data_items=MultiModalDataParser().parse_mm_data({"image": [image]}),
+            mm_uuid_items={"image": [uuid]},
+            hf_processor_mm_kwargs=hf_kwargs or {},
+        ).get_mm_hashes("test-model", "blake3", bind_uuids_to_content=bind)["image"][0]
+
+    assert hash_with(img_a, bind=False) == "uuid:shared-id"
+
+    base = hash_with(img_a)
+    assert base.startswith("uuid:") and base != "uuid:shared-id"
+    assert base == hash_with(img_a)
+    assert base != hash_with(img_b)
+    assert base != hash_with(img_a, uuid="other-id")
+
+    kwargs = {"images_kwargs": {"size": {"longest_edge": 224}}}
+    assert hash_with(img_a, hf_kwargs=kwargs) != hash_with(img_b, hf_kwargs=kwargs)
+
+    content_key = ProcessorInputs(
+        prompt=[],
+        mm_data_items=MultiModalDataParser().parse_mm_data({"image": [img_a]}),
+    ).get_mm_hashes("test-model", "blake3")["image"][0]
+    assert hash_with(img_a, uuid=content_key) != content_key
+
+
+def test_processor_inputs_content_binding_rejects_uuid_only():
+    inputs = ProcessorInputs(
+        prompt=[],
+        mm_data_items=MultiModalDataParser().parse_mm_data({"image": [None]}),
+        mm_uuid_items={"image": ["image-uuid"]},
+    )
+    assert inputs.get_mm_hashes("test-model", "blake3") == {
+        "image": ["uuid:image-uuid"]
+    }
+    with pytest.raises(VLLMValidationError, match="mm_uuid_content_binding"):
+        inputs.get_mm_hashes("test-model", "blake3", bind_uuids_to_content=True)
+
+
+def test_processor_inputs_content_binding_multi_item():
+    rng = np.random.RandomState(0)
+    img_a, img_b, img_c = (random_image(rng, min_wh=8, max_wh=9) for _ in range(3))
+
+    def hashes(images):
+        return ProcessorInputs(
+            prompt=[],
+            mm_data_items=MultiModalDataParser().parse_mm_data({"image": images}),
+            mm_uuid_items={"image": ["u0", "u1"]},
+        ).get_mm_hashes("test-model", "blake3", bind_uuids_to_content=True)["image"]
+
+    base = hashes([img_a, img_b])
+    changed = hashes([img_a, img_c])
+    assert changed[0] == base[0]
+    assert changed[1] != base[1]
+
+
 def test_processor_inputs_hashes_scope_kwargs_by_modality():
     """Changing one modality's options must not invalidate another item."""
     rng = np.random.RandomState(0)

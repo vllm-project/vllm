@@ -603,7 +603,7 @@ You can pass pre-computed audio embeddings similar to image embeddings:
 When using multi-modal inputs, vLLM normally hashes each media item by content to enable caching across requests. You can optionally pass `multi_modal_uuids` to provide your own stable IDs for each item so caching can reuse work across requests without rehashing the raw content.
 
 !!! warning
-    vLLM does not check a provided UUID against the media. Requests that use the same UUID can share cached processor and encoder outputs when the rest of the cache key also matches and the entry is still cached. `media_io_kwargs` and `mm_processor_kwargs` are part of that key, and with `enable_tower_connector_lora` the encoder key also includes the LoRA adapter. The caller is not part of the key, so outputs can be shared across callers. If untrusted callers can choose UUIDs, read [Multimodal Media UUID Security](../usage/security.md#multimodal-media-uuid-security) first.
+    By default, vLLM does not check a provided UUID against the media. Requests that use the same UUID can share cached processor and encoder outputs when the rest of the cache key also matches and the entry is still cached. `media_io_kwargs` and `mm_processor_kwargs` are part of that key, and with `enable_tower_connector_lora` the encoder key also includes the LoRA adapter. The caller is not part of the key, so outputs can be shared across callers. Starting the server with `--mm-uuid-content-binding` binds the cache key to the media content as well (and rejects UUID-only requests that omit media data). If untrusted callers can choose UUIDs, read [Multimodal Media UUID Security](../usage/security.md#multimodal-media-uuid-security) first.
 
 ??? code
 
@@ -633,7 +633,7 @@ When using multi-modal inputs, vLLM normally hashes each media item by content t
         print(o.outputs[0].text)
     ```
 
-Using UUIDs, you can also skip sending media data entirely if you expect cache hits for respective items. Note that the request will fail if the skipped media doesn't have a corresponding UUID, or if the UUID fails to hit the cache. If several skipped items miss the cache, the error names all of them by modality and index.
+Using UUIDs, you can also skip sending media data entirely if you expect cache hits for respective items. Note that the request will fail if the skipped media doesn't have a corresponding UUID, or if the UUID fails to hit the cache. If several skipped items miss the cache, the error names all of them by modality and index. Skipping media data is not supported when `--mm-uuid-content-binding` is enabled: every item with a UUID must be sent with its media data.
 
 ??? code
 

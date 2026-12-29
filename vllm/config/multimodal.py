@@ -405,6 +405,13 @@ class MultiModalConfig:
     mm_hasher_algorithm: MMHasherAlgorithm = "blake3"
     """Hash algorithm to use for multi-modal input caching. Use `"sha256"` or
     `"sha512"` for FIPS-compliant deployments."""
+    mm_uuid_content_binding: bool = False
+    """When enabled, bind each client-supplied `uuid` to the media content it
+    is sent with by mixing the content hash into the cache key, and reject
+    `uuid` references that omit the media. This prevents a reused `uuid` from
+    sharing cached processor or encoder outputs with different media, at the
+    cost of hashing the media on requests that supply both a `uuid` and media.
+    Disabled by default."""
     mm_shm_cache_max_object_size_mb: int = Field(default=128, ge=0)
     """Size limit (in MiB) for each object stored in the multi-modal processor
     shared memory cache. Only effective when `mm_processor_cache_type` is
@@ -726,6 +733,7 @@ class MultiModalConfig:
             "mm_processor_cache_gb",
             "mm_processor_cache_type",
             "mm_hasher_algorithm",
+            "mm_uuid_content_binding",
             "mm_shm_cache_buffer_name",
             "mm_shm_cache_max_object_size_mb",
             "mm_encoder_only",

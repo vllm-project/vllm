@@ -489,6 +489,8 @@ which commonly occurs in multi-turn conversations.
 Multi-modal processor caching is automatically enabled
 to avoid repeatedly processing the same multi-modal inputs in `BaseMultiModalProcessor`.
 
+When clients supply `multi_modal_uuids` / `uuid`, vLLM uses the UUID as the cache identity by default. Setting `--mm-uuid-content-binding` (default: `False`) mixes the media content into the cache key alongside the UUID so that reusing a UUID with different media does not share cached results. This requires sending the media data on every request (UUID-only cache references are rejected) and hashing the media on requests that send both, while still skipping processor and encoder work on cache hits.
+
 ### IPC Caching
 
 Multi-modal IPC caching is automatically enabled when

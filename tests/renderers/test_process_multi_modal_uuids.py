@@ -28,11 +28,13 @@ def _build_renderer(
     mm_cache_gb: float = 4.0,
     enable_prefix_caching: bool = True,
     ec_config: ECTransferConfig | None = None,
+    mm_uuid_content_binding: bool = False,
 ) -> HfRenderer:
     model_config = ModelConfig(
         model="Qwen/Qwen2.5-VL-3B-Instruct",
         max_model_len=128,
         mm_processor_cache_gb=mm_cache_gb,
+        mm_uuid_content_binding=mm_uuid_content_binding,
     )
 
     vllm_config = VllmConfig(
@@ -256,3 +258,45 @@ def test_ec_encoders_hash_media_without_uuids_when_local_caches_are_disabled():
     hash_a = render_hash(encoder_a, image_a)
     assert hash_a != render_hash(encoder_b, image_b)
     assert hash_a == render_hash(encoder_b, image_a)
+
+
+def test_mm_uuid_content_binding_scopes_hashes():
+    size = (56, 56)
+    image_a = cherry_pil_image.resize(size)
+    image_b = stop_pil_image.resize(size)
+
+    def render_hash(renderer, image):
+        marker = renderer.get_tokenizer().convert_tokens_to_ids("<|image_pad|>")
+        return renderer._process_multimodal(
+            prompt=[marker],
+            mm_data={"image": [image]},
+            mm_uuids={"image": ["shared-id"]},
+            mm_processor_kwargs=None,
+        )["mm_hashes"]["image"][0]
+
+    off_a = _build_renderer(mm_uuid_content_binding=False)
+    off_b = _build_renderer(mm_uuid_content_binding=False)
+    assert render_hash(off_a, image_a) == "uuid:shared-id"
+    assert render_hash(off_b, image_b) == "uuid:shared-id"
+
+    on_a = _build_renderer(mm_uuid_content_binding=True)
+    on_b = _build_renderer(mm_uuid_content_binding=True)
+    assert render_hash(on_a, image_a) != render_hash(on_b, image_b)
+    assert render_hash(on_a, image_a) == render_hash(on_b, image_a)
+
+
+def test_mm_uuid_content_binding_rejects_uuid_only_reference():
+    renderer = _build_renderer(mm_uuid_content_binding=True)
+
+    with pytest.raises(
+        VLLMValidationError, match="mm_uuid_content_binding"
+    ) as exc_info:
+        renderer._process_multimodal(
+            prompt=[1],
+            mm_data={"image": [None]},
+            mm_uuids={"image": ["cached-id"]},
+            mm_processor_kwargs=None,
+        )
+
+    error_response = create_error_response(exc_info.value)
+    assert error_response.error.code == HTTPStatus.BAD_REQUEST
