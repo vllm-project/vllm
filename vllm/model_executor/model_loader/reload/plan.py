@@ -396,7 +396,11 @@ def _merge_strided(shape: tuple[int, ...], stride: tuple[int, ...]) -> tuple:
 def _uses_eplb(module: torch.nn.Module) -> bool:
     moe_config = getattr(module, "moe_config", None)
     parallel = getattr(moe_config, "moe_parallel_config", None)
-    return getattr(parallel, "enable_eplb", False)
+    eplb_state = getattr(module, "eplb_state", None)  # MegaMoE has no moe_config
+    return (
+        getattr(parallel, "enable_eplb", False)
+        or getattr(eplb_state, "logical_to_physical_map", None) is not None
+    )
 
 
 def check_plannable(model: torch.nn.Module) -> None:

@@ -997,13 +997,20 @@ def test_check_sparse_patchable_needs_no_direct_reload():
         check_sparse_patchable(model)
 
 
-def test_check_sparse_patchable_refuses_eplb():
+@pytest.mark.parametrize("holder", ["moe_config", "eplb_state"])
+def test_check_sparse_patchable_refuses_eplb(holder):
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
     from vllm.model_executor.model_loader.reload import check_sparse_patchable
 
     model = torch.nn.Module()
     _set_moe_backend(model, "TRITON")
-    parallel = SimpleNamespace(enable_eplb=True)
-    model.moe_config = SimpleNamespace(moe_parallel_config=parallel)
+    if holder == "moe_config":
+        parallel = SimpleNamespace(enable_eplb=True)
+        model.moe_config = SimpleNamespace(moe_parallel_config=parallel)
+    else:  # MegaMoE experts hold only this state, left empty without EPLB
+        model.eplb_state = EplbLayerState()
+        check_sparse_patchable(model)
+        model.eplb_state.logical_to_physical_map = torch.zeros(1, 1)
     with pytest.raises(RuntimeError, match="EPLB"):
         check_sparse_patchable(model)
 
