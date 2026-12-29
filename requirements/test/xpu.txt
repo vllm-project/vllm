@@ -7419,20 +7419,11 @@ transformers==5.27.0 \
     #   peft
     #   sentence-transformers
     #   xgrammar
-triton==3.9.0 \
-    --hash=sha256:00ce1b4a4de0bb7f343a68a569e708b7d0fd565446cc7fe560bb4d9db4055d94 \
-    --hash=sha256:35befd851cacf5a4c655e1e35c862ed715520becff1660e45271631b94b91ce9 \
-    --hash=sha256:5542f4328472fd827dbb1ec43873364c2894682cc3f5d1c74a643762900e243e \
-    --hash=sha256:8b4859955053aafe67db5bbbade04e8d99ddb11bccfc521165a6618a8289711e \
-    --hash=sha256:8d0b97b333d919e86d06a6b3c8656c27eecaf14f74c1eb64d210234603268ba2 \
-    --hash=sha256:990d43d967bbcc90f973fc17ad9cd7352e67940f41b31d94afd53b9867a3c1a1 \
-    --hash=sha256:a2cccbc1683f8dcaa29a7351d11ca2118795606058fc5c9abf43a8c46ed5a9d3 \
-    --hash=sha256:bf6d2a3860b0c71b208e1311840ef4730e930c141c5041563b94e0d2ae427f20 \
-    --hash=sha256:c3c305cc58b740ed4ee0548e74c739366e30e4175304489d22a1b1e4593ea2e6 \
-    --hash=sha256:cde0935daf68686f8c2e0b64dae6624f103b18427a36541bee819a4906c1cf04 \
-    --hash=sha256:dd187344f3a851ca4f3b16bdd6be03edefe1239b01818c093582814ecac1e7c3 \
-    --hash=sha256:feaaec13578ca84301d561d034cb08b3ae293d7f0b7ab6b8ddbb2d6796363716
-    # via xgrammar
+triton==3.9.1+xpu \
+    --hash=sha256:3baddca4a362aa457d126b0ed43e5ab4f7c9f1c821108f5e3b4ccae8ab60c81b
+    # via
+    #   -c requirements/xpu.txt
+    #   xgrammar
 triton-xpu==3.9.1 \
     --hash=sha256:3001d69a0c37c14c65c6221cdba60f046177f1655c53340e091451d443b689aa \
     --hash=sha256:371dd0827684ea6ca5b6d2509948b1795e8f86a8c3d8d7b156d7755650a349b0 \
@@ -7442,7 +7433,9 @@ triton-xpu==3.9.1 \
     --hash=sha256:eb247b07eae89b71a3a0bd5f0b53ee0857a41f9fa67a63ee0a0260b624c00ca5 \
     --hash=sha256:ef2ecb498a36524e608ee3319315f5bf7a149918d56492856039ea1092eb7964 \
     --hash=sha256:f76ccac440a2cd7a0907e6aa8d2ad6939ddbcc7d7a1371bcdb01ea430cde6d68
-    # via torch
+    # via
+    #   torch
+    #   triton
 truststore==0.10.5 \
     --hash=sha256:30d36967ccaded5cbb38d602c433f53600036c79d502f4533a49b60a03bbefcd \
     --hash=sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c
