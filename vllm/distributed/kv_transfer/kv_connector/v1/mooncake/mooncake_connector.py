@@ -3924,7 +3924,11 @@ class MooncakeConnectorWorker:
         params = group.manager_config.params
         if isinstance(params, MambaManager.Params):
             # Scratch slots are local to each peer and never transferred.
-            params = replace(params, num_speculative_blocks=0)
+            params = replace(
+                params,
+                num_speculative_blocks=0,
+                num_block_table_speculative_blocks=0,
+            )
         policy = (group.manager_cls.__name__, params)
         if issubclass(group.manager_cls, CircularBufferManager):
             assert isinstance(spec, AttentionSpec)
