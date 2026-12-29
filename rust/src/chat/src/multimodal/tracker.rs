@@ -159,6 +159,22 @@ impl AsyncMultiModalTracker {
         })
     }
 
+    /// Fetch images without deriving their cache keys, for a caller that has
+    /// no cache.
+    pub(super) async fn fetch_images(
+        self,
+        parts: Vec<MediaContentPart>,
+    ) -> Result<Vec<RawMediaInput<ImageSource, ImageFetchConfig>>> {
+        let (plans, _, _) = self.plan_parts(parts, |_, _| false)?;
+        let images = fetch_plans(
+            plans,
+            |s| self.connector.fetch_image_bytes(s),
+            |_, _| String::new(),
+        )
+        .await?;
+        Ok(images.into_iter().map(|(image, _)| image).collect())
+    }
+
     fn plan_parts(
         &self,
         parts: Vec<MediaContentPart>,
