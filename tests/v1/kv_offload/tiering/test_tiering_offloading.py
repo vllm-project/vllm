@@ -1400,6 +1400,26 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(keys, positions, _CTX) is not None
         assert calls == [(tier, keys, positions, _CTX) for tier in tiers]
 
+    def test_a_key_report_reaches_the_leases_of_the_primary_tier(self, manager_setup):
+        """A lease retains a reported key that is stored after its request."""
+        early, *others = to_keys(range(6))
+        turn = ReqContext(
+            req_id="turn",
+            kv_hints=KvHintsEnvelope(
+                "0.1", "m", [KvHintAction("a", "cpu.retain", "1.0", {"lease_id": "L"})]
+            ),
+        )
+        self._start_request(turn)
+        self.manager.on_request_keys([early], [16], turn)
+        self.manager.on_request_finished(turn)
+
+        self._start_request()
+        for key in (early, *others[:4]):
+            self._write_primary([key])
+        # early is the oldest of the five chunks that fill the primary.
+        result = self.primary_tier.prepare_write(others[4:], {}, _CTX)
+        assert result is not None and result.evicted_keys == others[:1]
+
     def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
         """A promotion queued for one request holds its room until it claims a
         slot, so another request's commit cannot count the same room."""
