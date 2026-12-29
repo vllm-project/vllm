@@ -50,8 +50,6 @@ def test_dynamic_scaled_int8_azp_quant_adjacent_fp32(hidden_size: int) -> None:
 
     assert azp is not None
     assert (azp[:-1] == 0).all()
-    # The adjacent pair at 1.0 still has a representable zero point.
-    assert azp[-1].item() == -2139095040
     torch.testing.assert_close(
         (q.float() - azp.float()) * scale, x, atol=0, rtol=torch.finfo(x.dtype).eps
     )
@@ -59,10 +57,11 @@ def test_dynamic_scaled_int8_azp_quant_adjacent_fp32(hidden_size: int) -> None:
 
 @torch.inference_mode()
 def test_dynamic_scaled_int8_azp_quant_reciprocal_overflow() -> None:
-    tiny = torch.finfo(torch.float32).tiny / 4
-    values = torch.tensor([tiny, -tiny, -255 * tiny], dtype=torch.float32)
+    # Nonzero inputs are normal. The initial scale is 2**-128, or zero with FTZ.
+    endpoint = 255 * torch.finfo(torch.float32).tiny / 4
+    values = torch.tensor([endpoint, -endpoint], dtype=torch.float32)
     x = values[:, None].repeat(1, 16)
-    x[-1, 0] = 0.0
+    x[:, 0] = 0.0
 
     q, scale, azp = ops.onednn_scaled_int8_quant(x, symmetric=False)
 

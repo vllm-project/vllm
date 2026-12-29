@@ -149,12 +149,12 @@ void dynamic_scaled_int8_quant_impl(const scalar_t* input, int8_t* output,
       float max_scalar = max_value.reduce_max();
       float min_scalar = min_value.reduce_min();
       scale_val = (max_scalar - min_scalar) / 255.0f;
-      if (scale_val > 0.0f) {
-        azp_val = std::nearbyint(-128.0f - min_scalar / scale_val);
-      }
+      azp_val = scale_val > 0.0f
+                    ? std::nearbyint(-128.0f - min_scalar / scale_val)
+                    : std::numeric_limits<float>::infinity();
       // INT32_MAX rounds up to 2^31 in FP32. Only the lower bound is inclusive.
       constexpr float azp_min = std::numeric_limits<int32_t>::min();
-      if (scale_val == 0.0f || !(azp_val >= azp_min && azp_val < -azp_min)) {
+      if (!(azp_val >= azp_min && azp_val < -azp_min)) {
         const float absmax =
             std::max(std::fabs(min_scalar), std::fabs(max_scalar));
         scale_val = absmax == 0.0f ? 1.0f : absmax;
