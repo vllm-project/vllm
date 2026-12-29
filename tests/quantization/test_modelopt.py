@@ -39,6 +39,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
     KNvfp4Static,
     ModelOptFp8Config,
     ModelOptInt8Config,
+    ModelOptKVCacheMethod,
     ModelOptLinearMethod,
     ModelOptMixedPrecisionConfig,
     ModelOptMxFp8Config,
@@ -592,6 +593,42 @@ def test_modelopt_nvfp4_reads_exclude_modules_from_config_json():
     method = config.get_quant_method(_mock_lm_head(), prefix="lm_head")
 
     assert isinstance(method, UnquantizedLinearMethod)
+
+
+@pytest.mark.parametrize(
+    ("kv_keys", "expected"),
+    [
+        ({"kv_cache_scheme": "NVFP4"}, "NVFP4"),
+        (
+            {"kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"}},
+            "FP8",
+        ),
+        ({}, None),
+    ],
+)
+def test_modelopt_mixed_precision_reads_kv_cache_scheme_from_config_json(
+    kv_keys, expected
+):
+    """config.json's quantization_config is flat, without the "quantization"
+    wrapper of hf_quant_config.json. A string kv cache algorithm there must
+    reach Attention layers, or their k_scale / v_scale are never created and
+    the checkpoint's scales are dropped."""
+    layers = {"model.layers.0.mlp.down_proj": {"quant_algo": "NVFP4"}}
+    flat = {
+        "quant_algo": "MIXED_PRECISION",
+        "quant_method": "modelopt",
+        "group_size": 16,
+        "quantized_layers": layers,
+        **kv_keys,
+    }
+    config = ModelOptMixedPrecisionConfig.from_config(flat)
+    assert isinstance(config, ModelOptMixedPrecisionConfig)
+    assert config.kv_cache_quant_method == expected
+
+    method = config.get_quant_method(
+        MagicMock(spec=Attention), "model.layers.0.self_attn.attn"
+    )
+    assert isinstance(method, ModelOptKVCacheMethod) == (expected is not None)
 
 
 def test_modelopt_mixed_precision_quantizes_parallel_lm_head():
