@@ -180,6 +180,30 @@ def test_cohere_chat_generation_prompt(server: RemoteOpenAIServer):
     assert input_tokens(None) == input_tokens(False) < input_tokens(True)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"texts": ["Hello"]},
+        {"inputs": [{"content": [{"type": "text", "text": "Hello"}]}]},
+    ],
+)
+def test_cohere_rejects_conflicting_generation_flags(
+    server: RemoteOpenAIServer, payload
+):
+    response = requests.post(
+        server.url_for("v2/embed"),
+        json={
+            "model": MODEL_NAME,
+            **payload,
+            "add_generation_prompt": True,
+            "continue_final_message": True,
+        },
+        timeout=10,
+    )
+    assert response.status_code == 400, response.text
+    assert "Cannot set both" in response.json()["error"]["message"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_negative_token_ids(client: openai.AsyncOpenAI, model_name: str):

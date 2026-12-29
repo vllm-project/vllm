@@ -305,6 +305,11 @@ class CohereEmbedRequest(MultimodalRequestMixin):
                 "Exactly one of texts, images, or inputs must be provided, "
                 "and it must be non-empty"
             )
+        if self.continue_final_message and self.add_generation_prompt:
+            raise ValueError(
+                "Cannot set both `continue_final_message` and "
+                "`add_generation_prompt` to True."
+            )
         return self
 
 

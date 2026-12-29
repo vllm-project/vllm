@@ -341,8 +341,11 @@ The default is `false` for [pooling models](../../models/pooling_models/README.m
 
 #### `continue_final_message`
 
-Setting `continue_final_message=true` leaves the final message open without an
-end-of-sequence (EOS) token, allowing the model to continue a prefilled response.
+When supported by the model's chat template and renderer, `continue_final_message=true`
+leaves the final message open without an end-of-sequence (EOS) token so the model
+can continue a prefilled response. For example, the native DeepSeek V4 renderer
+still closes the assistant turn, and the native Qwen4 renderer rejects this option.
+
 The default is `false`.
 `add_generation_prompt` and `continue_final_message` cannot both be `true`.
 
