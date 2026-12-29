@@ -70,7 +70,8 @@ Its keys are:
 `w8a8`, `w8a16`, `w4a4`, and `w4a16` in a key give the weight and activation
 bits the layer requests. NVFP4 weight-only layers (`nvfp4_w4a16`) use only the
 kernels that run 16-bit activations, so a backend listed for NVFP4 can have no
-kernel for that key.
+kernel for that key. An exception is Muse Glimmer on MI355X, whose `aiter`
+backend [runs long prefills in MXFP8](../../models/supported_models.md).
 
 With a backend set, a quantization type is restricted to that backend's
 kernels:

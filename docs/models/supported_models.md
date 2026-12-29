@@ -876,6 +876,22 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     To convert only the fused gate and up projections, use
     `model.layers.*.mlp.gate_up_proj` as the target pattern.
 
+    For faster prefill on MI355X, you can run the target decoder's MLP in MXFP8
+    on model steps of at least 3,072 tokens. The weights are converted for each
+    step, so no second copy stays in memory. Smaller steps and the assistant
+    stay in NVFP4; decode tokens in a step of that size run in MXFP8 too. The
+    activations are then quantized to 8 bits in place of 4, which can change
+    results. This needs `hipcc` and a tensor parallel size of 1; vLLM logs a
+    warning for linears that cannot use it. Set `VLLM_ROCM_USE_AITER=1` and
+    append:
+
+    ```bash
+    --kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a4":"aiter"}}'
+    ```
+
+    Adding `"nvfp4_w4a16":"aiter"` does the same for attention, and quantizes
+    its 16-bit activations to 8 bits.
+
 !!! note
     For Muse Spark text attention on NVIDIA GPUs, use `--lora-target-modules qkv_proj o_proj`.
     The packed `qkv_proj` includes the attention output gate. Routed expert LoRA is unsupported.
