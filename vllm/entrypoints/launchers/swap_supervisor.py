@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import aiohttp
+import psutil
 import uvicorn
 import yaml
 from fastapi import FastAPI, Request, Response
@@ -50,6 +51,8 @@ logger = init_logger(__name__)
 CHILD_EXIT_GRACE_S = 30.0
 IDLE_CHECK_INTERVAL_S = 1.0
 SERVE_COMMAND = [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve"]
+# Key of the host's memory in memory readings, next to the device IDs.
+HOST = "host"
 _HOP_BY_HOP_HEADERS = frozenset(
     {"connection", "content-length", "host", "keep-alive", "transfer-encoding"}
 )
@@ -73,6 +76,44 @@ class SwapConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     models: list[SwapModelConfig] = Field(min_length=1)
+
+
+def free_memory(devices: frozenset[str] | None) -> dict[str, tuple[int, int]]:
+    """Free and total bytes of host memory and of each of `devices` (`None`:
+    every visible one). Devices are read through NVML, which creates no CUDA
+    context, and are left out where that is unavailable."""
+    from vllm.platforms import current_platform
+    from vllm.utils.import_utils import import_pynvml
+
+    host = psutil.virtual_memory()
+    memory = {HOST: (host.available, host.total)}
+    if not current_platform.is_cuda():
+        return memory
+    pynvml = import_pynvml()
+    try:
+        pynvml.nvmlInit()
+    except pynvml.NVMLError:
+        return memory
+    try:
+        if devices is None:
+            visible = os.environ.get(current_platform.device_control_env_var)
+            count = len(visible.split(",")) if visible else pynvml.nvmlDeviceGetCount()
+            devices = frozenset(map(str, range(count)))
+        for device in devices:
+            if device.isdigit():
+                index = current_platform.visible_device_id_to_physical_device_id(
+                    int(device)
+                )
+                handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+            else:
+                handle = pynvml.nvmlDeviceGetHandleByUUID(device)
+            info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            memory[device] = (info.free, info.total)
+    except (pynvml.NVMLError, IndexError, ValueError):
+        logger.debug("Failed to read device memory", exc_info=True)
+    finally:
+        pynvml.nvmlShutdown()
+    return memory
 
 
 class ModelState(enum.Enum):
@@ -116,7 +157,7 @@ class ModelServer:
         self.devices = (
             frozenset(str(i) for i in args.device_ids) if args.device_ids else None
         )
-        self.utilization: float = args.gpu_memory_utilization or 1.0
+        self.utilization: float | None = args.gpu_memory_utilization
 
         self.state = ModelState.UNLOADED
         self.in_flight = 0
@@ -125,6 +166,10 @@ class ModelServer:
         self.awake_since = 0.0
         self.last_used = 0.0
         self.failure: tuple[float, Exception] | None = None
+        # Bytes of host memory that the last load took, and of host and device
+        # memory that the last sleep took (negative where it released memory).
+        self.load_host_memory = 0
+        self.sleep_memory: dict[str, int] = {}
         self._process: asyncio.subprocess.Process | None = None
         self._session: aiohttp.ClientSession | None = None
 
@@ -138,6 +183,13 @@ class ModelServer:
                 auto_decompress=False,
             )
         return self._session
+
+    @property
+    def running(self) -> bool:
+        return self._process is not None and self._process.returncode is None
+
+    def uses(self, device: str | None) -> bool:
+        return self.devices is None or device in self.devices
 
     def overlaps(self, other: ModelServer) -> bool:
         if self.devices is None or other.devices is None:
@@ -195,7 +247,7 @@ class ModelServer:
         started = time.monotonic()
         self.state = ModelState.LOADING
         try:
-            if self._process is None or self._process.returncode is not None:
+            if not self.running:
                 await self._launch()
             elif self.config.sleep_level == 2:
                 await self._post("/wake_up", params={"tags": "weights"})
@@ -224,19 +276,25 @@ class ModelServer:
 
     async def stop(self) -> None:
         process, self._process = self._process, None
+        # A sleeping server has no requests to finish, and may not exit.
+        wait = self.state is not ModelState.SLEEPING
         self.state = ModelState.UNLOADED
         if process is None:
             return
         try:
-            if process.returncode is None:
+            if process.returncode is None and wait:
                 process.terminate()
                 await asyncio.wait_for(process.wait(), CHILD_EXIT_GRACE_S)
         except TimeoutError:
             logger.warning("%s did not exit; force killing", self.names[0])
         finally:
             # `start_new_session` makes the child's PID its process group ID.
+            # The group's memory is free once its last process is gone.
             with contextlib.suppress(OSError):
                 os.killpg(process.pid, signal.SIGKILL)
+                for _ in range(100):
+                    os.killpg(process.pid, 0)
+                    await asyncio.sleep(0.05)
 
     async def close(self) -> None:
         # Open connections would hold up the server's graceful shutdown.
@@ -253,6 +311,9 @@ class SwapManager:
     used ones sleep once their in-flight requests finish. Waiting models are
     served oldest request first, and a model serves the requests that were
     waiting for it before it can be put to sleep again.
+
+    Sleeping models keep some memory. They are stopped, least recently used
+    first, when a model is short of free memory to be loaded or woken up.
     """
 
     def __init__(self, servers: list[ModelServer]):
@@ -280,12 +341,9 @@ class SwapManager:
             key=lambda s: s.last_used,
         )
 
-        def uses(server: ModelServer, device: str | None) -> bool:
-            return server.devices is None or device in server.devices
-
         def over_budget(device: str | None) -> bool:
-            used = sum(s.utilization for s in awake if uses(s, device))
-            return used + target.utilization > 1 + 1e-6
+            used = sum(s.utilization or 1 for s in awake if s.uses(device))
+            return used + (target.utilization or 1) > 1 + 1e-6
 
         # `None` stands for the devices that no model names.
         devices: set[str | None] = {None}
@@ -293,7 +351,7 @@ class SwapManager:
         evictions = []
         for server in list(awake):
             if any(
-                over_budget(d) for d in devices if uses(server, d) and uses(target, d)
+                over_budget(d) for d in devices if server.uses(d) and target.uses(d)
             ):
                 awake.remove(server)
                 evictions.append(server)
@@ -329,15 +387,86 @@ class SwapManager:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    async def _make_room(
+        self,
+        server: ModelServer,
+        needs: dict[str, int],
+        keep: list[ModelServer] | None = None,
+    ) -> bool:
+        """Stop sleeping models, least recently used first, until `needs`
+        bytes of memory are free for `server`. Returns whether they are."""
+        sleeping = sorted(
+            (
+                s
+                for s in self.servers
+                if s.state is ModelState.SLEEPING
+                and s is not server
+                and s not in (keep or ())
+            ),
+            key=lambda s: s.last_used,
+        )
+        while True:
+            memory = free_memory(server.devices)
+            short = [k for k, n in needs.items() if k in memory and memory[k][0] < n]
+            holders = (s for s in sleeping if HOST in short or any(map(s.uses, short)))
+            if not short or (holder := next(holders, None)) is None:
+                return not short
+            logger.info(
+                "Stopping %s to free memory for %s (short on: %s)",
+                holder.names[0],
+                server.names[0],
+                ", ".join(k if k == HOST else f"device {k}" for k in short),
+            )
+            sleeping.remove(holder)
+            await holder.stop()
+
+    async def _sleep(self, server: ModelServer, evictions: list[ModelServer]) -> None:
+        """Put `server` to sleep. It is stopped instead if the host memory
+        that its last level 1 sleep took cannot be freed."""
+        needs = {HOST: server.sleep_memory.get(HOST, 0)}
+        if server.config.sleep_level == 1 and not await self._make_room(
+            server, needs, keep=evictions
+        ):
+            return await server.stop()
+        before = free_memory(server.devices)
+        await server.sleep()
+        after = free_memory(server.devices)
+        server.sleep_memory = {
+            k: before[k][0] - after[k][0] for k in before.keys() & after.keys()
+        }
+
+    async def _wake(self, server: ModelServer) -> None:
+        """Wake `server` up, or load it, after freeing the memory it takes:
+        what its sleep released or, to load, the host memory of its last load
+        and the share of each device that it sets."""
+        if server.running:
+            needs = {k: -n for k, n in server.sleep_memory.items() if k != HOST}
+            if not await self._make_room(server, needs):
+                server.state = ModelState.SLEEPING
+                raise RuntimeError(f"Not enough memory to wake up {server.names[0]}")
+            return await server.wake()
+        needs = {HOST: server.load_host_memory}
+        if server.utilization is not None:
+            needs |= {
+                k: int(server.utilization * total)
+                for k, (_, total) in free_memory(server.devices).items()
+                if k != HOST
+            }
+        if not await self._make_room(server, needs):
+            logger.warning("%s may not fit in the free memory", server.names[0])
+        before = free_memory(server.devices)[HOST][0]
+        await server.wake()
+        server.load_host_memory = before - free_memory(server.devices)[HOST][0]
+
     async def _swap(
         self, target: ModelServer | None, evictions: list[ModelServer]
     ) -> None:
         failure = None
         try:
             for server in evictions:
-                await server.sleep()
+                await self._sleep(server, evictions)
             if target is not None:
-                await target.wake()
+                await self._wake(target)
         except Exception as e:
             logger.exception("Failed to swap models")
             failure = (time.monotonic(), e)

@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 
 import httpx
+import psutil
 import pytest
 
 import vllm.entrypoints.launchers.swap_supervisor as swap
@@ -38,6 +39,7 @@ def fake_children(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_server = Path(__file__).with_name("fake_vllm_server.py")
     monkeypatch.setattr(swap, "SERVE_COMMAND", [sys.executable, str(fake_server)])
     monkeypatch.setattr(swap, "IDLE_CHECK_INTERVAL_S", 0.05)
+    monkeypatch.setattr(swap, "free_memory", lambda devices: {swap.HOST: (0, 0)})
 
 
 @contextlib.asynccontextmanager
@@ -65,6 +67,29 @@ async def swap_app(
 
 def events(server: ModelServer) -> list[str]:
     return Path(server.uds + ".log").read_text().splitlines()
+
+
+class FakeMemory:
+    """Stands in for NVML and psutil, with 100 bytes of host memory and of
+    device 0. A model takes its share of the device while awake and `asleep`
+    bytes of it while asleep, when a level 1 sleep also holds `backup` bytes of
+    host memory. `other` bytes are in use by other processes."""
+
+    def __init__(self, manager: SwapManager, asleep: int = 0, backup: int = 0):
+        self.manager, self.asleep, self.backup = manager, asleep, backup
+        self.other = {swap.HOST: 0, "0": 0}
+
+    def __call__(self, devices: frozenset[str] | None) -> dict[str, tuple[int, int]]:
+        used = dict(self.other)
+        for server in self.manager.servers:
+            pid_file = Path(server.uds + ".pid")
+            if pid_file.exists() and psutil.pid_exists(int(pid_file.read_text())):
+                sleeps = [e.startswith("POST /sleep") for e in events(server)]
+                asleep = sleeps[::-1].index(True) == 0 if any(sleeps) else False
+                awake = round((server.utilization or 1) * 100)
+                used["0"] += self.asleep if asleep else awake
+                used[swap.HOST] += self.backup if asleep else 0
+        return {key: (100 - bytes_used, 100) for key, bytes_used in used.items()}
 
 
 async def wait_until(condition: Callable[[], bool], timeout: float = 10) -> None:
@@ -295,3 +320,76 @@ async def test_model_whose_server_crashed_is_loaded_again():
             ).status_code != 200:
                 await asyncio.sleep(0.01)
         assert events(manager.servers[0]).count("start") == 2
+
+
+@pytest.mark.parametrize(
+    ("asleep", "state"), [(10, ModelState.UNLOADED), (0, ModelState.SLEEPING)]
+)
+async def test_sleeping_model_is_stopped_if_requested_model_does_not_fit(
+    monkeypatch: pytest.MonkeyPatch, asleep: int, state: ModelState
+):
+    """What a sleeping model keeps on the device is freed, by stopping it,
+    before a model is loaded that would not fit next to it."""
+    models = [
+        {"serve": {"model": name, "gpu-memory-utilization": 0.5}}
+        for name in ("model-a", "model-b", "model-c")
+    ]
+    async with swap_app(*models) as (manager, client):
+        monkeypatch.setattr(swap, "free_memory", FakeMemory(manager, asleep=asleep))
+        for name in ("model-a", "model-b", "model-c"):
+            assert (await client.post(CHAT, json={"model": name})).status_code == 200
+
+        assert [s.state for s in manager.servers] == [state] + [ModelState.AWAKE] * 2
+
+
+async def test_sleeping_model_is_kept_while_model_without_a_share_is_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A model that sets no share of the device takes what is free, so there
+    is no amount to free for it by stopping sleeping models."""
+    async with swap_app(MODEL_A, MODEL_B) as (manager, client):
+        monkeypatch.setattr(swap, "free_memory", FakeMemory(manager, asleep=10))
+        await client.post(CHAT, json={"model": "model-a"})
+        await client.post(CHAT, json={"model": "model-b"})
+
+        assert manager.servers[0].state is ModelState.SLEEPING
+
+
+async def test_model_stays_asleep_without_the_memory_to_wake_up(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    models = [
+        {"serve": {"model": name, "gpu-memory-utilization": 0.9}}
+        for name in ("model-a", "model-b")
+    ]
+    async with swap_app(*models) as (manager, client):
+        memory = FakeMemory(manager, asleep=10)
+        monkeypatch.setattr(swap, "free_memory", memory)
+        a = manager.servers[0]
+        await client.post(CHAT, json={"model": "model-a"})
+        await client.post(CHAT, json={"model": "model-b"})
+
+        memory.other["0"] = 50
+        assert (await client.post(CHAT, json={"model": "model-a"})).status_code == 503
+        assert a.state is ModelState.SLEEPING
+
+        memory.other["0"] = 0
+        assert (await client.post(CHAT, json={"model": "model-a"})).status_code == 200
+        assert events(a).count("start") == 1
+
+
+async def test_model_is_stopped_if_its_sleep_does_not_fit_in_host_memory(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async with swap_app(MODEL_A, MODEL_B) as (manager, client):
+        memory = FakeMemory(manager, backup=30)
+        monkeypatch.setattr(swap, "free_memory", memory)
+        a = manager.servers[0]
+        for name in ("model-a", "model-b", "model-a"):
+            await client.post(CHAT, json={"model": name})
+        assert events(a).count("POST /sleep?level=1") == 1
+
+        memory.other[swap.HOST] = 80
+        await client.post(CHAT, json={"model": "model-b"})
+        assert a.state is ModelState.UNLOADED
+        assert events(a).count("POST /sleep?level=1") == 1

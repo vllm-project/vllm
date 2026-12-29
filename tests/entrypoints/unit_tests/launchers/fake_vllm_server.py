@@ -3,14 +3,15 @@
 """Stands in for a `vllm serve` child of the swap supervisor.
 
 Serves the endpoints the supervisor uses on the Unix socket named in its
-config file, and appends each event to `<uds>.log`. A model named `fail-*`
-exits instead of loading.
+config file, appends each event to `<uds>.log` and writes its PID to
+`<uds>.pid`. A model named `fail-*` exits instead of loading.
 """
 
 import argparse
 import asyncio
 import os
 import sys
+from pathlib import Path
 
 import yaml
 from aiohttp import web
@@ -64,6 +65,7 @@ def main() -> None:
     for path in ("/sleep", "/wake_up", "/collective_rpc"):
         app.router.add_post(path, control)
     app.router.add_post("/{path:.*}", inference)
+    Path(config["uds"] + ".pid").write_text(str(os.getpid()))
     log("start")
     web.run_app(app, path=config["uds"], print=None)
 

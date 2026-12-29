@@ -103,25 +103,46 @@ served in the order of their oldest request, and all requests that were waiting
 for a model when it wakes up are served, as one batch, before it can be put to
 sleep again.
 
-## Sizing
+## Memory
 
-- **GPU memory.** A sleeping model still holds the part of its GPU memory that
-  Sleep Mode does not release, such as its CUDA context and captured CUDA
-  graphs. As a reference, a 135M-parameter model kept about 0.6 GiB while
-  asleep. Leave room for this when choosing `gpu-memory-utilization`, as well as
-  for other processes using the GPU. `--sleep-mode-offload-cudagraph` releases
-  CUDA graph memory too (see [Sleep Mode](sleep_mode.md#releasing-cuda-graph-memory)),
-  and `sleep-level: null` releases everything.
-- **CPU memory.** With `sleep-level: 1`, each sleeping model keeps a copy of its
-  weights in CPU memory. Use `sleep-level: 2` or `null` for models whose weights
-  do not fit there together.
-- **Latency.** The first request for a model pays for a full load. After that,
-  waking a model up takes a small fraction of that time at level 1, and the
-  time to read its weights again at level 2.
+`vllm swap` reads the free memory of the host and, on NVIDIA GPUs, of each GPU
+before it changes a model's state, and makes room first instead of letting the
+change fail:
+
+- **Before loading a model that sets `gpu-memory-utilization`**, each of its
+  GPUs must have that share free. A model that does not set it takes what is
+  free.
+- **Before waking a model up**, its GPUs must have free what its sleep released.
+  If they do not, for example because another program took the memory, the
+  model stays asleep and its requests fail with status 503 until they do.
+- **Host memory** is checked from the second time on: a load needs what the
+  model's last load took, and a level 1 sleep what its last sleep took.
+
+To make room, sleeping models are stopped, least recently used first, until
+enough is free. A sleeping model still holds the part of its GPU memory that
+Sleep Mode does not release, such as its CUDA context and captured CUDA graphs
+(about 0.6 GiB for a 135M-parameter model), and with `sleep-level: 1` a copy
+of its weights in host memory. Stopping it frees both, and it is loaded from
+scratch when it is next requested. A model whose level 1 sleep would still not
+fit in host memory is stopped instead of put to sleep.
+
+Sleeping models are therefore kept for as long as their memory is not needed,
+so that they wake up quickly, and no longer. To never keep a model asleep, set
+`sleep-level: null`.
+
+Notes on sizing:
+
+- Leave room in `gpu-memory-utilization` for other programs using the GPU.
+- For models that are awake together on a GPU, also set
+  [`kv-cache-memory-bytes`](../cli/serve.md). A model that starts next to a
+  running one can otherwise overestimate its own memory use and fail to start.
+- The first request for a model pays for a full load. After that, waking it up
+  takes a small fraction of that time at level 1, and the time to read its
+  weights again at level 2.
 
 If a model fails to load, for example because its share of the GPU is too small
-for it or the memory is taken by another process, its waiting requests fail
-with status 503 and the error is in the log. The next request tries again.
+for it, its waiting requests fail with status 503 and the error is in the log.
+The next request tries again.
 
 ## Limitations
 
@@ -136,5 +157,7 @@ with status 503 and the error is in the log. The next request tries again.
   need, and log its security warning. Their development endpoints are reachable
   only through their private sockets; `vllm swap` does not forward them unless
   it is started with `VLLM_SERVER_DEV_MODE=1` itself.
-- Memory is accounted from the configured shares, not measured, and only for
-  the GPUs of this host.
+- Free GPU memory is read through NVML. On other GPUs, only the configured
+  shares are accounted for, and sleeping models are not stopped to make room.
+- The host memory that a model needs is not known before its first load and
+  its first sleep.
