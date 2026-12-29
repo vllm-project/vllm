@@ -456,9 +456,6 @@ def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int)
 
         def check_state() -> None:
             assert _eviction_order(rs) == _eviction_order(py)
-            assert rs.block_pool.get_num_uncached_free_blocks(
-                8
-            ) == py.block_pool.get_num_uncached_free_blocks(8)
             assert rs.usage == pytest.approx(py.usage, abs=1e-12)
             assert sorted(
                 len(e.reuse_gaps_seconds) for e in rs_metrics.drain_events()
@@ -581,8 +578,8 @@ def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int)
                     py.free_blocks(py_blks)
                     rs.free_blocks(rs_blks)
                     if rng.random() < 0.3:
-                        py.block_pool.deprioritize_blocks(py_blks)
-                        rs.block_pool.deprioritize_blocks(rs_blks)
+                        py.deprioritize_block_ids(b.block_id for b in py_blks)
+                        rs.deprioritize_block_ids(b.block_id for b in rs_blks)
                     check_state()
                 else:
                     still_def.append((py_blks, rs_blks, due))

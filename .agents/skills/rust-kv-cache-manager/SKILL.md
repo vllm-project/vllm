@@ -28,8 +28,8 @@ For how the Rust crates and the PyO3 binding divide the work, see the
 - **No backend-specific types in callers.** Keep `Scheduler`,
   `SchedulerOutput`, workers, and connectors completely agnostic to the
   backend. Return standard `KVCacheBlocks` semantics: fresh independent
-  `list[int]` / `array("i")` from `get_block_ids(..., packed=...)` and live
-  views from `get_blocks()`.
+  `list[int]` / `array("i")` from `get_block_ids(..., packed=...)` and snapshots
+  of block positions with live block metadata from `get_blocks()`.
 
 ```python
 # Good: top-level contract on KVCacheManager (implemented by both Python and Rust)

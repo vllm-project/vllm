@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, overload
 
 from vllm.v1.core.block_pool import BlockPoolEvents
@@ -18,71 +18,6 @@ from vllm.v1.core.kv_cache_utils import (
 if TYPE_CHECKING:
     from vllm._rust_kv_cache import KVCacheManagerCore as _NativeKVCacheManagerCore
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
-
-
-class _LiveGroupBlockSequence(Sequence[KVCacheBlock]):
-    """Live per-group block sequence bound to a single request generation."""
-
-    def __init__(
-        self,
-        core: _NativeKVCacheManagerCore,
-        request_id: str,
-        generation: int,
-        group_id: int,
-        block_lookup: Sequence[KVCacheBlock],
-    ) -> None:
-        self._core = core
-        self._request_id = request_id
-        self._generation = generation
-        self._group_id = group_id
-        self._block_lookup = block_lookup
-        self._cached_version = -1
-        self._cached_ids: list[int] = []
-
-    def _ids(self) -> list[int]:
-        ver = self._core.block_table_version
-        if ver != self._cached_version:
-            self._cached_ids = (
-                self._core.get_group_block_ids(
-                    self._request_id, self._group_id, self._generation
-                )
-                or []
-            )
-            self._cached_version = ver
-        return self._cached_ids
-
-    @overload
-    def __getitem__(self, index: int) -> KVCacheBlock: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> Sequence[KVCacheBlock]: ...
-
-    def __getitem__(self, index: int | slice) -> KVCacheBlock | Sequence[KVCacheBlock]:
-        ids = self._ids()
-        if isinstance(index, slice):
-            return [self._block_lookup[bid] for bid in ids[index]]
-        return self._block_lookup[ids[index]]
-
-    def __iter__(self) -> Iterator[KVCacheBlock]:
-        lookup = self._block_lookup
-        for bid in self._ids():
-            yield lookup[bid]
-
-    def __len__(self) -> int:
-        return len(self._ids())
-
-
-class _FreeBlockQueueProxy:
-    def __init__(self, manager: RustKVCacheManager) -> None:
-        self._manager = manager
-
-    def iter_blocks_after(self, cursor: KVCacheBlock | None) -> Iterator[KVCacheBlock]:
-        core = self._manager._core
-        blocks = self._manager.block_pool.blocks
-        curr = core.next_free_block_id(None if cursor is None else cursor.block_id)
-        while curr is not None:
-            yield blocks[curr]
-            curr = core.next_free_block_id(curr)
 
 
 class _NativeKVCacheBlock(KVCacheBlock):
@@ -169,53 +104,10 @@ class _BlockPoolFacade(BlockPoolEvents):
             manager.enable_kv_cache_events,
         )
         self._manager = manager
-        self.num_gpu_blocks = manager.kv_cache_config.num_blocks
-        self.blocks = _LazyBlockList(manager._core, self.num_gpu_blocks)
-        self.null_block = self.blocks[0]
-        self.free_block_queue = _FreeBlockQueueProxy(manager)
-        self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
-
-    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
-        block_ids = self._manager._core.allocate_raw_blocks(num_blocks)
-        if self._manager._has_post_hooks:
-            self._manager._flush_post_hooks()
-        return [self.blocks[bid] for bid in block_ids]
-
-    def get_num_free_blocks(self) -> int:
-        return self._manager._core.num_free_blocks
-
-    def get_num_uncached_free_blocks(self, limit: int) -> int:
-        return self._manager._core.num_uncached_free_blocks(limit)
+        self.blocks = _LazyBlockList(manager._core, manager.kv_cache_config.num_blocks)
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         self._manager.touch_block_ids(b.block_id for b in blocks if not b.is_null)
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         self._manager.free_blocks(ordered_blocks)
-
-    def unpin_blocks(
-        self,
-        blocks: Iterable[KVCacheBlock],
-        on_reuse: Callable[[KVCacheBlock], None],
-    ) -> None:
-        block_ids: list[int] = []
-        for block in blocks:
-            assert not block.is_null
-            block_ids.append(block.block_id)
-            self._reuse_watchers[block.block_id] = on_reuse
-        if block_ids:
-            self._manager._has_post_hooks = True
-            self._manager._core.unpin_block_ids(block_ids)
-
-    def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
-        block_ids = [block.block_id for block in blocks if not block.is_null]
-        if block_ids:
-            self._manager._core.deprioritize_block_ids(block_ids)
-
-    def _notify_triggered_reuse(self) -> None:
-        if not self._reuse_watchers:
-            return
-        for bid in self._manager._core.take_triggered_reuse_ids():
-            watcher = self._reuse_watchers.pop(bid, None)
-            if watcher is not None:
-                watcher(self.blocks[bid])

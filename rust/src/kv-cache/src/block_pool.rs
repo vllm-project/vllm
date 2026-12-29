@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 //! Physical block pool: arena storage, intrusive free/LRU queue with cached-head
-//! splicing, ref counts, secondary/partial hashes, CoW hash moves, unpin reuse
-//! notifications, and optional metrics tracking.
+//! splicing, ref counts, secondary/partial hashes, CoW hash moves, and optional
+//! metrics tracking.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -76,9 +76,6 @@ pub struct BlockPool {
     unmaterialized_block_ids: FxHashSet<u32>,
     metrics_ops: Vec<(u8, u32)>,
     raw_events: Vec<RawKVCacheEvent>,
-    reuse_watchers: FxHashMap<u32, u64>,
-    next_reuse_watcher_seq: u64,
-    triggered_reuse_ids: Vec<u32>,
 }
 
 impl BlockPool {
@@ -117,9 +114,6 @@ impl BlockPool {
             unmaterialized_block_ids: FxHashSet::default(),
             metrics_ops: Vec::new(),
             raw_events: Vec::new(),
-            reuse_watchers: FxHashMap::default(),
-            next_reuse_watcher_seq: 0,
-            triggered_reuse_ids: Vec::new(),
         })
     }
 
@@ -302,9 +296,6 @@ impl BlockPool {
 
     pub(crate) fn allocate(&mut self) -> Result<u32> {
         let block_id = self.pop_free()?;
-        if !self.reuse_watchers.is_empty() && self.reuse_watchers.remove(&block_id).is_some() {
-            self.triggered_reuse_ids.push(block_id);
-        }
         if self.enable_caching {
             if self.track_metrics || self.blocks[block_id as usize].cache_key.is_some() {
                 self.maybe_evict_cached_block(block_id);
@@ -338,7 +329,7 @@ impl BlockPool {
         Ok(())
     }
 
-    pub fn allocate_n(&mut self, count: usize) -> Result<Vec<u32>> {
+    pub(crate) fn allocate_n(&mut self, count: usize) -> Result<Vec<u32>> {
         let mut out = Vec::new();
         self.allocate_into(count, &mut out)?;
         Ok(out)
@@ -454,49 +445,7 @@ impl BlockPool {
         Ok(())
     }
 
-    pub fn unpin(&mut self, block_ids: &[u32]) -> Result<()> {
-        let mut decremented = Vec::with_capacity(block_ids.len());
-        let mut released = Vec::new();
-        for &block_id in block_ids {
-            if block_id == 0 {
-                for prev in decremented {
-                    self.blocks[prev as usize].ref_count += 1;
-                }
-                bail_invariant!("cannot unpin null block");
-            }
-            let state = match self.state_mut(block_id) {
-                Ok(s) if s.ref_count > 0 => s,
-                Ok(_) => {
-                    for prev in decremented {
-                        self.blocks[prev as usize].ref_count += 1;
-                    }
-                    bail_invariant!("cannot unpin unreferenced block {block_id}");
-                }
-                Err(err) => {
-                    for prev in decremented {
-                        self.blocks[prev as usize].ref_count += 1;
-                    }
-                    return Err(err);
-                }
-            };
-            state.ref_count -= 1;
-            decremented.push(block_id);
-            if state.ref_count == 0 {
-                released.push(block_id);
-            }
-        }
-        for &block_id in &decremented {
-            self.reuse_watchers.entry(block_id).or_insert_with(|| {
-                let seq = self.next_reuse_watcher_seq;
-                self.next_reuse_watcher_seq += 1;
-                seq
-            });
-        }
-        self.append_free(&released);
-        Ok(())
-    }
-
-    pub fn deprioritize(&mut self, block_ids: &[u32]) -> Result<()> {
+    pub(crate) fn deprioritize(&mut self, block_ids: &[u32]) -> Result<()> {
         self.deprioritize_impl(block_ids, false)
     }
 
@@ -727,12 +676,6 @@ impl BlockPool {
         }
         self.secondary_cache_keys.clear();
         self.unmaterialized_block_ids.clear();
-        if !self.reuse_watchers.is_empty() {
-            let mut ordered: Vec<(u64, u32)> =
-                self.reuse_watchers.drain().map(|(bid, seq)| (seq, bid)).collect();
-            ordered.sort_unstable_by_key(|&(seq, _)| seq);
-            self.triggered_reuse_ids.extend(ordered.into_iter().map(|(_, bid)| bid));
-        }
         for state in &mut self.blocks {
             state.cache_key = None;
             state.block_hash_num_tokens = 0;
@@ -765,22 +708,6 @@ impl BlockPool {
             cursor = self.blocks[block_id as usize].next_free;
         }
         out
-    }
-
-    pub fn num_uncached_free_blocks(&self, limit: usize) -> usize {
-        let mut count = 0;
-        let mut cursor = self.free_head;
-        while count < limit
-            && let Some(block_id) = cursor
-        {
-            let state = &self.blocks[block_id as usize];
-            if state.cache_key.is_some() {
-                break;
-            }
-            count += 1;
-            cursor = state.next_free;
-        }
-        count
     }
 
     pub(crate) fn num_blocks(&self) -> usize {
@@ -825,10 +752,6 @@ impl BlockPool {
 
     pub fn take_raw_events(&mut self) -> Vec<RawKVCacheEvent> {
         std::mem::take(&mut self.raw_events)
-    }
-
-    pub fn take_triggered_reuse_ids(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.triggered_reuse_ids)
     }
 }
 
@@ -884,28 +807,6 @@ mod tests {
     }
 
     #[test]
-    fn reuse_watchers_fire_in_insertion_order_on_reset() {
-        let mut pool = pool(5);
-        let blocks = pool.allocate_n(4).unwrap();
-        // Unpin in non-monotonic order: [3, 1, 4, 2].
-        pool.unpin(&[blocks[2], blocks[0], blocks[3], blocks[1]]).unwrap();
-        // Re-registering an existing watcher keeps its original position.
-        pool.touch(&[blocks[0]]).unwrap();
-        pool.unpin(&[blocks[0]]).unwrap();
-        // Pop and free block 3 (blocks[2]), then re-unpin it so it moves to the end.
-        let reused = pool.allocate().unwrap();
-        assert_eq!(reused, blocks[2]);
-        assert_eq!(pool.take_triggered_reuse_ids(), vec![blocks[2]]);
-        pool.unpin(&[reused]).unwrap();
-
-        assert!(pool.reset_prefix_cache());
-        assert_eq!(
-            pool.take_triggered_reuse_ids(),
-            vec![blocks[0], blocks[3], blocks[1], blocks[2]]
-        );
-    }
-
-    #[test]
     fn deprioritize_cached_skips_unhashed_blocks() {
         let mut pool = pool(5);
         let blocks = pool.allocate_n(4).unwrap();
@@ -947,18 +848,6 @@ mod tests {
         assert_eq!(pool.ref_count(b1), 1);
         assert_eq!(pool.ref_count(b2), 1);
         assert_eq!(pool.free_queue_block_ids(), before_fq);
-    }
-
-    #[test]
-    fn unpin_is_atomic_on_invalid_id() {
-        let mut pool = pool(4);
-        let b1 = pool.allocate().unwrap();
-        let before_fq = pool.free_queue_block_ids();
-
-        assert!(pool.unpin(&[b1, 0]).is_err());
-        assert_eq!(pool.ref_count(b1), 1);
-        assert_eq!(pool.free_queue_block_ids(), before_fq);
-        assert!(pool.reuse_watchers.is_empty());
     }
 
     #[test]

@@ -34,7 +34,6 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.rust_kv_cache_proxy import (
     _BlockPoolFacade,
     _LazyBlockList,
-    _LiveGroupBlockSequence,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
@@ -254,51 +253,6 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
 
     def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
         return tuple(self._core.count_hashed_view(self._view))
-
-
-class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
-    """Live view over a request's block tables bound to its admission generation."""
-
-    def __init__(
-        self,
-        core: _NativeKVCacheManagerCore,
-        request_id: str,
-        generation: int,
-        num_groups: int,
-        block_lookup: _LazyBlockList,
-    ) -> None:
-        self._core = core
-        self._request_id = request_id
-        self._generation = generation
-        self.blocks = tuple(
-            _LiveGroupBlockSequence(core, request_id, generation, gid, block_lookup)
-            for gid in range(num_groups)
-        )
-
-    def _export_ids(
-        self, packed: bool
-    ) -> tuple[list[int], ...] | tuple[array[int], ...]:
-        if packed:
-            return _unpack_to_arrays(
-                *self._core.export_request_blocks(self._request_id, self._generation)
-            )
-        return tuple(self._core.get_block_ids(self._request_id, self._generation))
-
-    def get_unhashed_block_ids(self) -> list[int]:
-        assert len(self.blocks) == 1, "Only one group is supported"
-        return self._core.request_unhashed_block_ids(
-            self._request_id, True, self._generation
-        )[0]
-
-    def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
-        return self._core.request_unhashed_block_ids(
-            self._request_id, False, self._generation
-        )
-
-    def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
-        return tuple(
-            self._core.request_hashed_block_counts(self._request_id, self._generation)
-        )
 
 
 class KVCacheManagerProtocol(Protocol):
@@ -724,7 +678,7 @@ class RustKVCacheManager:
         )
 
     # ------------------------------------------------------------------
-    # Metrics / reuse-watcher synchronization (zero cost when off)
+    # Metrics and event synchronization (zero cost when off)
     # ------------------------------------------------------------------
 
     def _flush_metrics(self) -> None:
@@ -782,8 +736,6 @@ class RustKVCacheManager:
             self._flush_events(request)
         if self.metrics_collector is not None:
             self._flush_metrics()
-        if self.block_pool._reuse_watchers:
-            self.block_pool._notify_triggered_reuse()
 
     def _free_args(
         self, request: Request
@@ -1086,7 +1038,7 @@ class RustKVCacheManager:
     def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None:
         ids = [bid for bid in block_ids if bid != 0]
         if ids:
-            self._core.deprioritize_block_ids(ids, True)
+            self._core.deprioritize_block_ids(ids)
 
     def remove_skipped_blocks(
         self,
@@ -1099,12 +1051,7 @@ class RustKVCacheManager:
         )
 
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
-        gen = self._core.request_generation(request_id)
-        if gen is None:
-            return self.empty_kv_cache_blocks
-        return _LiveRequestKVCacheBlocks(
-            self._core, request_id, gen, self._num_groups, self.block_pool.blocks
-        )
+        return self._wrap_view(self._core.get_blocks(request_id))
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         return tuple(self._core.get_block_ids(request_id))

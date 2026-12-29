@@ -22,6 +22,7 @@ import torch
 
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from tests.v1.kv_connector.unit.utils import occupy_free_blocks
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
@@ -2497,6 +2498,34 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded, evicted_gro
     manager.free(req1)
 
 
+def test_get_blocks_snapshots_request_table(make_manager):
+    manager = make_manager(
+        make_kv_cache_config(16, 16),
+        max_model_len=64,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_caching=True,
+    )
+    req = make_request("r", list(range(48)), 16, sha256)
+    assert manager.allocate_slots(req, 16) is not None
+    first = manager.get_blocks("r")
+    first_ids = first.get_block_ids()
+    (block,) = first.blocks[0]
+
+    req.num_computed_tokens = 16
+    assert manager.allocate_slots(req, 16) is not None
+    assert len(manager.get_blocks("r").blocks[0]) == 2
+    assert first.get_block_ids() == first_ids
+    assert len(first.blocks[0]) == 1
+
+    manager.free(req)
+    assert block.ref_cnt == 0
+    replacement = make_request("r", [99] * 48, 16, sha256)
+    assert manager.allocate_slots(replacement, 48) is not None
+    assert len(manager.get_blocks("r").blocks[0]) == 3
+    assert first.get_block_ids() == first_ids
+
+
 @pytest.mark.parametrize("dcp", [1, 2, 4])
 def test_block_ids_for_computed_tokens_use_dcp_block_size(make_manager, dcp):
     """The block ids handed to a KV connector cover the computed tokens in
@@ -2751,7 +2780,7 @@ def test_prefill_hybrid_model():
     assert blocks is not None and blocks.get_block_ids() == ([13], [14], [15])
     for block_per_group in computed_blocks.blocks:
         for block in block_per_group:
-            if block != manager.block_pool.null_block:
+            if not block.is_null:
                 assert block.ref_cnt == 2
 
     block_hashes = req1.block_hashes
@@ -6439,16 +6468,12 @@ def _take_free_blocks(manager: KVCacheManager, num_blocks: int) -> list[KVCacheB
 def _assert_no_double_allocation(manager: KVCacheManager, req_id: str) -> None:
     """No physical block may be handed out twice across groups, and every
     block referenced by the request must have a live ref_cnt."""
-    block_ids = manager.get_blocks(req_id).get_block_ids()
-    flat = [block_id for group in block_ids for block_id in group]
-    assert len(set(flat)) == len(flat), "Block IDs are not unique across groups"
-    null_id = manager.block_pool.null_block.block_id
-    for block_id in flat:
-        if block_id == null_id:
-            continue
-        assert manager.block_pool.blocks[block_id].ref_cnt >= 1, (
-            f"block {block_id} referenced by the request has ref_cnt 0"
-        )
+    blocks = [block for group in manager.get_blocks(req_id).blocks for block in group]
+    ids = [block.block_id for block in blocks]
+    assert len(set(ids)) == len(ids), "Block IDs are not unique across groups"
+    for block in blocks:
+        if not block.is_null:
+            assert block.ref_cnt >= 1, f"block {block.block_id} has ref_cnt 0"
 
 
 def _two_phase_block_size(manager: KVCacheManager) -> int:
@@ -7629,7 +7654,6 @@ def test_mamba_deprioritize_superseded_state(make_manager):
     turn2 = make_request("t2", [1] * 40 + [2] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, turn2, [64, 80]) == 32
 
-    pool = manager.block_pool
     # After turn2, turn1 is the immediate predecessor fallback and must stay
     # behind older's blocks in normal LRU order (not deprioritized yet).
     free_ids = _free_block_ids(manager)
@@ -7647,12 +7671,12 @@ def test_mamba_deprioritize_superseded_state(make_manager):
     assert num_uncached > 0
 
     # Consuming all uncached blocks keeps the deprioritized states alive.
-    pool.get_new_blocks(num_uncached)
+    occupy_free_blocks(manager, num_uncached)
     assert all(manager.has_cached_block(turn1.block_hashes[1], gid) for gid in (1, 2))
 
     # The first 2 cached evictions take turn1's superseded states across both
     # Mamba groups while keeping turn2's fallback and older's prefix intact.
-    pool.get_new_blocks(2)
+    occupy_free_blocks(manager, 2)
     assert not manager.has_cached_block(turn1.block_hashes[1], 1)
     assert not manager.has_cached_block(turn1.block_hashes[1], 2)
     assert all(manager.has_cached_block(turn2.block_hashes[4], gid) for gid in (1, 2))
@@ -7684,9 +7708,8 @@ def test_mamba_deprioritize_keeps_shared_prefix_junction(make_manager):
     )
     assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
 
-    pool = manager.block_pool
     num_uncached = _num_uncached_free_blocks(manager)
-    pool.get_new_blocks(num_uncached + 1)
+    occupy_free_blocks(manager, num_uncached + 1)
     assert manager.has_cached_block(writer.block_hashes[1], 1)
 
 
@@ -7756,9 +7779,8 @@ def test_mamba_deprioritize_preempted_request_keeps_old_state(status):
     assert turn3.request_id not in mamba_mgr._req_hit
     assert turn3.request_id not in mamba_mgr._req_tip
 
-    pool = manager.block_pool
     num_uncached = _num_uncached_free_blocks(manager)
-    pool.get_new_blocks(num_uncached + 1)
+    occupy_free_blocks(manager, num_uncached + 1)
     assert manager.has_cached_block(turn1.block_hashes[1], 1)
 
 
@@ -7793,7 +7815,6 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback(make_manager):
     branch_e = make_request("e", [1] * 40 + [3] * 40 + [5] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, branch_e, [112, 120]) == 80
 
-    pool = manager.block_pool
     free_ids = _free_block_ids(manager)
     a_block = manager.get_cached_block_id(root_a.block_hashes[1], 1)
     older_block = manager.get_cached_block_id(older.block_hashes[1], 1)
@@ -7806,7 +7827,7 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback(make_manager):
     )
     assert _run_mamba_finished_request(manager, branch_f, [144, 160]) == 112
     num_uncached = _num_uncached_free_blocks(manager)
-    pool.get_new_blocks(num_uncached + 1)
+    occupy_free_blocks(manager, num_uncached + 1)
     assert not manager.has_cached_block(branch_b.block_hashes[4], 1)
     assert manager.has_cached_block(root_a.block_hashes[1], 1)
 
@@ -7891,15 +7912,15 @@ def test_mamba_sync_external_hit_admission(
         )
 
     # Leave one block too few, then release just enough for the hit.
-    filler = manager.block_pool.get_new_blocks(
-        manager.get_num_free_blocks() - required_blocks + 1
+    filler = occupy_free_blocks(
+        manager, manager.get_num_free_blocks() - required_blocks + 1
     )
     assert allocate() is None
     assert manager.get_num_free_blocks() == required_blocks - 1
-    manager.free_blocks([filler.pop()])
+    manager.free_block_ids([filler.pop()])
     assert allocate() is not None
     assert manager.get_num_free_blocks() == 0
-    manager.free_blocks(filler)
+    manager.free_block_ids(filler)
 
 
 def _sparse_swa_kv_cache_manager(make_manager, num_blocks: int = 200) -> KVCacheManager:

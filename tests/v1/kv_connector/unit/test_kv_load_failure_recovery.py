@@ -72,8 +72,8 @@ def test_failed_receive_completion_honors_failure_policy(policy):
     ]
     scheduler.connector.request_finished.return_value = (False, None)
     scheduler.connector.take_events.return_value = ()
-    block_pool = scheduler.kv_cache_manager.block_pool
-    free_blocks_before = block_pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    free_blocks_before = manager.get_num_free_blocks()
     scheduler_output = scheduler.schedule()
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
@@ -85,7 +85,7 @@ def test_failed_receive_completion_honors_failure_policy(policy):
     if policy == "fail":
         assert request.status == RequestStatus.FINISHED_ERROR
         assert request.request_id not in scheduler.requests
-        assert block_pool.get_num_free_blocks() == free_blocks_before
+        assert manager.get_num_free_blocks() == free_blocks_before
     else:
         assert request.num_computed_tokens == 0
         next_output = scheduler.schedule()

@@ -75,7 +75,7 @@ flowchart TB
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| Python adapter | [`rust_kv_cache_manager.py`](../../vllm/v1/core/rust_kv_cache_manager.py) | Compiles `KVCacheConfig` into native layout configs, implements `KVCacheManagerProtocol`, exposes `KVCacheBlocks` wrappers, and flushes Python-side hooks (events, metrics, reuse watchers). |
+| Python adapter | [`rust_kv_cache_manager.py`](../../vllm/v1/core/rust_kv_cache_manager.py) | Compiles `KVCacheConfig` into native layout configs, implements `KVCacheManagerProtocol`, exposes `KVCacheBlocks` wrappers, and flushes Python-side hooks (events and metrics). |
 | Legacy proxy | [`rust_kv_cache_proxy.py`](../../vllm/v1/core/rust_kv_cache_proxy.py) | Provides live block views and a block pool adapter for legacy connectors. |
 | PyO3 binding | [`rust/src/kv-cache/python/`](../../rust/src/kv-cache/python/src/lib.rs), [`vllm/_rust_kv_cache.pyi`](../../vllm/_rust_kv_cache.pyi) | Thin `cdylib` (`abi3-py310` on GIL builds) exposing only `KVCacheManagerCore`, `ManagerConfig`, and frozen `NativeBlockView`. Contains no policy logic. |
 | Pure-Rust core | [`rust/src/kv-cache/src/`](../../rust/src/kv-cache/src/lib.rs) | Self-contained metadata engine (`BlockPool`, `BlockTable`, `KVCacheCoordinator`, `allocation`, and per-policy `managers/`). Builds and tests with plain `cargo test`, without `libpython`. |
@@ -109,9 +109,8 @@ The boundary between Python and Rust follows three rules:
   copying on lookup). A native Rust caller can implement the same traits
   directly without changing the core.
 - **Calls go strictly one way (Python → Rust)**: the core never stores or
-  invokes Python callbacks. KV cache events, residency metrics, and reuse
-  watcher notifications are buffered as compact data in Rust and flushed by the
-  Python adapter after each call returns.
+  invokes Python callbacks. KV cache events and residency metrics
+  are buffered in Rust and flushed by the Python adapter after each call.
 - **Coarse calls, deferred materialization, safe semantics**:
     - Prefix hits flow from `get_computed_blocks()` back into
       `allocate_slots()` via an opaque, immutable `NativeBlockView`, avoiding
@@ -119,9 +118,8 @@ The boundary between Python and Rust follows three rules:
     - Worker handoff exports packed integer buffers (`array("i")`), while every
       public `get_block_ids()` call returns fresh independent containers so
       caller mutations cannot corrupt internal state.
-    - `get_blocks()` returns a live view bound to the request's admission
-      lifetime, preserving Python's live-view semantics while remaining safe
-      across request-ID reuse.
+    - `get_blocks()` snapshots the block IDs of each group. Block metadata
+      stays live. Fetch a new snapshot after changing the request's allocation.
     - Core errors map centrally to standard Python exceptions without panicking,
       and caller-side Python exceptions propagate unchanged.
 

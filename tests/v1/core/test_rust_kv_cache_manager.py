@@ -30,6 +30,7 @@ from tests.v1.core.utils import (
     new_kv_cache_group,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import occupy_free_blocks
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import PlaceholderRange
@@ -1285,7 +1286,7 @@ def test_rust_dcp_parity_with_python(dcp_world_size: int):
 
 
 def test_rust_kv_connector_and_metrics_match_python():
-    """Verify KV connector operations, unpin watchers, and KV cache residency
+    """Verify KV connector operations and KV cache residency
     metrics match Python KVCacheManager."""
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
@@ -1349,11 +1350,6 @@ def test_rust_kv_connector_and_metrics_match_python():
         r1.num_computed_tokens = local_hit + 16
         mgr.cache_blocks(r1, r1.num_computed_tokens)
 
-        reused_ids: list[int] = []
-        raw_blk = mgr.block_pool.get_new_blocks(1)[0]
-        mgr.block_pool.unpin_blocks([raw_blk], lambda b: reused_ids.append(b.block_id))
-        uncached_free = mgr.block_pool.get_num_uncached_free_blocks(10)
-
         mgr.free(r1)
         assert mgr.reset_prefix_cache()
         assert mgr.take_events() == []
@@ -1363,8 +1359,6 @@ def test_rust_kv_connector_and_metrics_match_python():
             local_hit,
             diverged,
             zeroed_skipped,
-            len(reused_ids),
-            uncached_free > 0,
             len(collector.block_metrics),
             remaining,
             has_fa_hit,
@@ -1377,11 +1371,10 @@ def test_rust_kv_connector_and_metrics_match_python():
     assert res_rs == res_py
     assert res_rs[2] is True
     assert res_rs[3] == 0
-    assert res_rs[4] == 1
-    assert res_rs[7] > 0
-    assert res_rs[8] is True
-    assert res_rs[9] is False
-    assert res_rs[10] == (4, 0)
+    assert res_rs[5] > 0
+    assert res_rs[6] is True
+    assert res_rs[7] is False
+    assert res_rs[8] == (4, 0)
 
 
 def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
@@ -2543,11 +2536,7 @@ def test_rust_free_block_ids_is_atomic_on_invalid_id():
     assert mgr.get_num_free_blocks() == 15
 
 
-def test_rust_live_view_generation_and_duplicate_group_ids_and_queries():
-    """A4, B4.2 & A7 regression:
-    - Live view binds to admission generation and never rebinds after free/re-admit.
-    - Duplicate `group_ids=[0, 0]` returns independent containers.
-    - Direct pure-Rust unhashed/hashed queries on live views match Python."""
+def test_rust_get_blocks_hash_queries_and_duplicate_group_ids():
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     cfg = _make_hybrid_kv_cache_config(16, num_blocks=32, spec_types=["full", "full"])
@@ -2573,7 +2562,6 @@ def test_rust_live_view_generation_and_duplicate_group_ids_and_queries():
     py_view = py_mgr.get_blocks("a")
     rs_view = rs_mgr.get_blocks("a")
 
-    # A7: live-view unhashed/hashed queries match Python directly.
     assert (
         rs_view.get_unhashed_block_ids_all_groups()
         == py_view.get_unhashed_block_ids_all_groups()
@@ -2583,31 +2571,12 @@ def test_rust_live_view_generation_and_duplicate_group_ids_and_queries():
         == py_view.get_num_hashed_blocks_per_group()
     )
 
-    # B4.2: duplicate group_ids produce independent containers (list and array).
+    # Duplicate group IDs produce independent containers.
     for packed in (False, True):
         dup = rs_view.get_block_ids(group_ids=[0, 0], packed=packed)
         assert dup is not None
         dup[0].append(999)
         assert 999 not in dup[1]
-
-    # Live growth within the same admission generation is observed.
-    req_rs.num_computed_tokens = 24
-    req_rs.append_output_token_ids([100] * 16)
-    assert rs_mgr.allocate_slots(req_rs, 16) is not None
-    assert len(rs_view.get_block_ids()[0]) == 3
-
-    # A4: after free + re-admission under the same request_id, old view must
-    # NOT rebind to the new request's block table.
-    rs_mgr.free(req_rs)
-    req_rs_new = make_request("a", list(range(500, 516)), 16, sha256)
-    assert rs_mgr.allocate_slots(req_rs_new, 16) is not None
-    assert rs_view.get_block_ids() == ([], [])
-    assert rs_view.get_block_ids(packed=True) == (array("i"), array("i"))
-    assert rs_view.get_unhashed_block_ids_all_groups() == [[], []]
-    assert rs_view.get_num_hashed_blocks_per_group() == (0, 0)
-    assert len(rs_view.blocks[0]) == 0
-    # Fresh get_blocks() sees the new admission.
-    assert len(rs_mgr.get_blocks("a").get_block_ids()[0]) == 1
 
 
 def _parameters(fn):
@@ -3434,9 +3403,8 @@ def test_rust_partial_tail_rehash_and_zeroing_parity():
 
 
 @pytest.mark.cpu_test
-def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
-    """get_block_ids() must return fresh independent containers (both list and
-    packed array), and get_blocks() must stay live across request mutations."""
+def test_rust_block_ids_mutation_isolation():
+    """Each list or packed array returned by get_block_ids() is independent."""
     from vllm.v1.core.rust_kv_cache_manager import KVCacheBlockIds, RustKVCacheManager
 
     cfg_py = make_kv_cache_config(16, 128)
@@ -3456,9 +3424,6 @@ def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
         enable_caching=True,
     )
 
-    # 1. Mutation isolation on KVCacheBlockIds, empty_kv_cache_blocks,
-    #    small allocations, _NativeKVCacheBlocks (large alloc),
-    #    and _LiveRequestKVCacheBlocks (get_blocks).
     raw_ids = KVCacheBlockIds(([7],), rs_mgr.block_pool.blocks)
     list_view = raw_ids.get_block_ids()
     list_view[0].append(99)
@@ -3472,11 +3437,9 @@ def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
     empty_list[0].append(123)
     assert rs_mgr.empty_kv_cache_blocks.get_block_ids() == ([],)
 
-    # Unknown request returns non-live empty_kv_cache_blocks (matching Python).
     assert py_mgr.get_blocks("unknown") is py_mgr.empty_kv_cache_blocks
     assert rs_mgr.get_blocks("unknown") is rs_mgr.empty_kv_cache_blocks
 
-    # Small allocation + live get_blocks() across growth.
     r_py = make_request("r1", list(range(64)), 16, sha256)
     r_rs = make_request("r1", list(range(64)), 16, sha256)
     py_alloc1 = py_mgr.allocate_slots(r_py, 16)
@@ -3489,27 +3452,18 @@ def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
     rs_a1_packed[0].append(888)
     assert rs_alloc1.get_block_ids(packed=True) == py_alloc1.get_block_ids(packed=True)
 
-    r_py.num_computed_tokens = r_rs.num_computed_tokens = 16
-    py_live = py_mgr.get_blocks("r1")
-    rs_live = rs_mgr.get_blocks("r1")
-    assert rs_live.get_block_ids() == py_live.get_block_ids()
+    py_snapshot = py_mgr.get_blocks("r1")
+    rs_snapshot = rs_mgr.get_blocks("r1")
+    assert rs_snapshot.get_block_ids() == py_snapshot.get_block_ids()
 
-    # Mutating returned containers from live view does not affect subsequent reads.
-    rs_live_list = rs_live.get_block_ids()
-    rs_live_list[0].append(777)
-    assert rs_live.get_block_ids() == py_live.get_block_ids()
-    rs_live_packed = rs_live.get_block_ids(packed=True)
-    rs_live_packed[0].append(666)
-    assert rs_live.get_block_ids(packed=True) == py_live.get_block_ids(packed=True)
-
-    # Second allocation updates the retained get_blocks() handle live.
-    py_mgr.allocate_slots(r_py, 16)
-    rs_mgr.allocate_slots(r_rs, 16)
-    assert rs_live.get_block_ids() == py_live.get_block_ids()
-    assert len(rs_live.get_block_ids()[0]) == 2
-    assert [b.block_id for b in rs_live.blocks[0]] == [
-        b.block_id for b in py_live.blocks[0]
-    ]
+    rs_snapshot_list = rs_snapshot.get_block_ids()
+    rs_snapshot_list[0].append(777)
+    assert rs_snapshot.get_block_ids() == py_snapshot.get_block_ids()
+    rs_snapshot_packed = rs_snapshot.get_block_ids(packed=True)
+    rs_snapshot_packed[0].append(666)
+    assert rs_snapshot.get_block_ids(packed=True) == py_snapshot.get_block_ids(
+        packed=True
+    )
 
     # Large allocation (> 32 blocks -> _NativeKVCacheBlocks) mutation isolation.
     r_big_py = make_request("r_big", list(range(640)), 16, sha256)
@@ -3526,9 +3480,7 @@ def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
 
 
 @pytest.mark.cpu_test
-def test_rust_evict_uncomputed_event_order_and_watcher_reset_order():
-    """Verify per-group KV event order in evict_uncomputed_blocks() and
-    insertion-order reuse watcher callbacks on reset_prefix_cache()."""
+def test_rust_evict_uncomputed_event_order():
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def make_hybrid_cfg() -> KVCacheConfig:
@@ -3570,9 +3522,9 @@ def test_rust_evict_uncomputed_event_order_and_watcher_reset_order():
         )
         # Seed free queue as [2, 3, 1, ...] so group 0 gets [2, 3] and
         # group 1 gets a smaller block_id [1].
-        seed = mgr.block_pool.get_new_blocks(3)  # [1, 2, 3]
-        mgr.free_blocks([seed[0]])  # queue head: 1
-        mgr.free_blocks([seed[2], seed[1]])  # queue head: 2, 3, 1, ...
+        seed = occupy_free_blocks(mgr, 3)  # [1, 2, 3]
+        mgr.free_block_ids([seed[0]])  # queue head: 1
+        mgr.free_block_ids([seed[2], seed[1]])  # queue head: 2, 3, 1, ...
         req = make_request("r_ev", list(range(32)), 16, sha256)
         mgr.new_step_starts()
         assert mgr.allocate_slots(req, 32) is not None
@@ -3581,37 +3533,6 @@ def test_rust_evict_uncomputed_event_order_and_watcher_reset_order():
         return mgr.take_events()
 
     assert run_evict_events(RustKVCacheManager) == run_evict_events(KVCacheManager)
-
-    # Reuse watcher callback ordering across unpin, partial reuse, re-unpin, and reset.
-    def run_watcher_order(mgr_cls: type[Any]) -> tuple[list[int], list[int]]:
-        mgr = mgr_cls(
-            kv_cache_config=make_kv_cache_config(16, 6),
-            max_model_len=128,
-            scheduler_block_size=16,
-            hash_block_size=16,
-            enable_caching=True,
-        )
-        fired_alloc: list[int] = []
-        fired_reset: list[int] = []
-        blks = mgr.block_pool.get_new_blocks(4)
-        mgr.block_pool.unpin_blocks(
-            [blks[2], blks[0], blks[3], blks[1]],
-            lambda b: fired_alloc.append(b.block_id),
-        )
-        # Re-unpin existing watcher -> original insertion order preserved.
-        mgr.block_pool.touch([blks[0]])
-        mgr.block_pool.unpin_blocks([blks[0]], lambda b: fired_reset.append(b.block_id))
-        # Pop the first free block (blks[2]), then re-unpin it at the tail of order.
-        reused = mgr.block_pool.get_new_blocks(1)
-        mgr.block_pool.unpin_blocks(reused, lambda b: fired_reset.append(b.block_id))
-        # Also overwrite remaining watchers to collect into fired_reset.
-        for blk in (blks[3], blks[1]):
-            mgr.block_pool.touch([blk])
-            mgr.block_pool.unpin_blocks([blk], lambda b: fired_reset.append(b.block_id))
-        assert mgr.reset_prefix_cache() is True
-        return fired_alloc, fired_reset
-
-    assert run_watcher_order(RustKVCacheManager) == run_watcher_order(KVCacheManager)
 
 
 @pytest.mark.cpu_test
@@ -3758,9 +3679,7 @@ def test_rust_mamba_tips_recomputed_prefix_eviction_parity():
 
 
 @pytest.mark.cpu_test
-def test_rust_block_pool_offload_compat_and_live_per_group_blocks():
-    """Verify iter_blocks_after(), secondary hashes, and O(G*B)
-    per-group caching on _LiveRequestKVCacheBlocks.blocks."""
+def test_rust_offload_free_block_order_and_secondary_hashes():
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     hash_bs = 16
@@ -3804,13 +3723,10 @@ def test_rust_block_pool_offload_compat_and_live_per_group_blocks():
             hash_block_size=hash_bs,
             enable_caching=True,
         )
-        # 1. Free-queue iter_blocks_after(None) and iter_blocks_after(cursor).
-        all_free = list(mgr.block_pool.free_block_queue.iter_blocks_after(None))
-        mid = all_free[5]
-        after_mid = list(mgr.block_pool.free_block_queue.iter_blocks_after(mid))
-        assert [b.block_id for b in after_mid] == [b.block_id for b in all_free[6:]]
+        all_free = list(mgr.iter_free_block_hashes(mgr.get_num_free_blocks()))
+        assert len(all_free) == mgr.get_num_free_blocks()
+        assert list(mgr.iter_free_block_hashes(6)) == all_free[:6]
 
-        # 2. Secondary block hashes via partial Mamba prefix caching.
         req = make_request("r_sec", list(range(48)), hash_bs, sha256)
         mgr.new_step_starts()
         assert mgr.allocate_slots(req, 16) is not None
@@ -3827,37 +3743,6 @@ def test_rust_block_pool_offload_compat_and_live_per_group_blocks():
         return [b.block_id for b in all_free], sec_map
 
     assert run_offload_probes(RustKVCacheManager) == run_offload_probes(KVCacheManager)
-
-    # 3. _LiveRequestKVCacheBlocks.blocks avoids re-exporting all groups on
-    #    repeated group/element indexing, while still updating after mutations.
-    rs_mgr = RustKVCacheManager(
-        kv_cache_config=make_cfg(),
-        max_model_len=256,
-        scheduler_block_size=mamba_bs,
-        hash_block_size=hash_bs,
-        enable_caching=True,
-    )
-    req = make_request("r_live", list(range(128)), hash_bs, sha256)
-    rs_mgr.new_step_starts()
-    assert rs_mgr.allocate_slots(req, 64) is not None
-    req.num_computed_tokens = 64
-    live = rs_mgr.get_blocks("r_live")
-    ver_before = rs_mgr._core.block_table_version
-
-    # Access both groups and all elements multiple times without mutation.
-    g0 = live.blocks[0]
-    g1 = live.blocks[1]
-    ids_g0 = [g0[i].block_id for i in range(len(g0))]
-    ids_g1 = [g1[i].block_id for i in range(len(g1))]
-    assert rs_mgr._core.block_table_version == ver_before
-    assert len(ids_g0) == 4 and len(ids_g1) == 1
-
-    # Mutate via second allocate_slots -> live view immediately observes growth.
-    rs_mgr.new_step_starts()
-    assert rs_mgr.allocate_slots(req, 32) is not None
-    assert rs_mgr._core.block_table_version != ver_before
-    assert len(live.blocks[0]) == 6
-    assert [b.block_id for b in live.blocks[0]] == rs_mgr.get_block_ids("r_live")[0]
 
 
 @pytest.mark.cpu_test

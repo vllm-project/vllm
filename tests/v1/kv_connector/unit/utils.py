@@ -134,6 +134,17 @@ def assert_scheduler_empty(scheduler: Scheduler):
     assert_kv_cache_empty(scheduler.kv_cache_manager)
 
 
+def occupy_free_blocks(manager: KVCacheManager, count: int | None = None) -> list[int]:
+    """Simulate memory pressure by pinning free blocks in eviction order."""
+    if count is None:
+        count = manager.get_num_free_blocks()
+    ids = [block.block_id for block in manager.iter_free_block_hashes(count)]
+    assert len(ids) == count
+    manager.touch_block_ids(ids)
+    manager.evict_blocks(set(ids))
+    return ids
+
+
 def assert_kv_cache_empty(manager: KVCacheManager) -> None:
     """No request bookkeeping or pinned blocks may survive teardown."""
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager

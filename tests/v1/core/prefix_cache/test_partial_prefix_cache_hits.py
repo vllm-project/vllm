@@ -2629,7 +2629,6 @@ def test_retention_snapshots_handed_off_with_exact_block_ids():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 8, num_computed, computed_blocks) is not None
 
-    mamba_blocks = manager.get_blocks("0").blocks[1]
     # Intermediate chunk boundary is skipped under retention_interval=0.
     assert drain_boundary_state_offloads(manager) == {}
 
@@ -2641,6 +2640,7 @@ def test_retention_snapshots_handed_off_with_exact_block_ids():
     ((group_id, block_id2, boundary2),) = offloads["0"]
     assert group_id == 1
     assert boundary2 == 4 * block_size
+    mamba_blocks = manager.get_blocks("0").blocks[1]
     assert block_id2 == mamba_blocks[3].block_id
     # Interior align-mode positions stay null and are never handed off.
     assert mamba_blocks[0].is_null and mamba_blocks[2].is_null
@@ -2667,11 +2667,10 @@ def test_snapshot_handoff_dense_default_retention():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 8, num_computed, computed_blocks) is not None
 
-    mamba_blocks = manager.get_blocks("0").blocks[1]
     ((group_id, block_id, boundary),) = drain_boundary_state_offloads(manager)["0"]
     assert group_id == 1
     assert boundary == 2 * block_size
-    assert block_id == mamba_blocks[1].block_id
+    assert block_id == manager.get_block_ids("0")[1][1]
 
     req0.num_computed_tokens = 8
     manager.new_step_starts()
@@ -2679,7 +2678,7 @@ def test_snapshot_handoff_dense_default_retention():
     ((group_id, block_id2, boundary2),) = drain_boundary_state_offloads(manager)["0"]
     assert group_id == 1
     assert boundary2 == 4 * block_size
-    assert block_id2 == mamba_blocks[3].block_id
+    assert block_id2 == manager.get_block_ids("0")[1][3]
 
 
 def _run_chunked_prefill(manager, req, chunk_size, num_chunks):
