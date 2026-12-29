@@ -500,7 +500,7 @@ async fn messages_render_matches_the_prompt_messages_prefills() {
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: None,
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
-        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        chat: ChatRequestProcessor::new(backend.clone(), MmInputFormat::for_test(), None),
         lora_modules: Vec::new(),
     }));
     let mut render_body = body.clone();
@@ -545,7 +545,7 @@ async fn messages_render_keeps_tool_calls_of_a_final_assistant_turn() {
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: None,
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
         lora_modules: Vec::new(),
     }));
     for (assistant, expected) in [
@@ -681,7 +681,7 @@ async fn disabled_thinking_falls_back_when_the_template_rejects_none() {
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: None,
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
-        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        chat: ChatRequestProcessor::new(backend.clone(), MmInputFormat::for_test(), None),
         lora_modules: Vec::new(),
     }));
     let mut render_body = body.clone();
@@ -773,6 +773,7 @@ async fn messages_report_text_and_stop_reason() {
         assert_eq!(body["stop_reason"], expected);
         assert_eq!(body.get("stop_sequence"), Some(&json!(stop_sequence)));
         assert_eq!(body["usage"]["output_tokens"], output.len());
+        assert_eq!(body["usage"].get("output_tokens_details"), None);
     }
 }
 
@@ -814,8 +815,13 @@ async fn messages_preserve_reasoning_blocks_and_usage() {
         let signature = body["content"][0]["signature"].as_str().unwrap();
         assert!(!signature.is_empty());
         body["content"][0]["signature"] = json!("<signature>");
+        let thinking = if expected_text.is_some() {
+            "reason"
+        } else {
+            "unfinished"
+        };
         let mut expected = vec![json!({"type": "thinking",
-            "thinking": if expected_text.is_some() { "reason" } else { "unfinished" },
+            "thinking": thinking,
             "signature": "<signature>"})];
         if let Some(text) = expected_text {
             expected.push(json!({"type": "text", "text": text}));
@@ -824,6 +830,10 @@ async fn messages_preserve_reasoning_blocks_and_usage() {
         assert_eq!(body["stop_reason"], expected_stop);
         assert_eq!(body["stop_sequence"], json!(null));
         assert_eq!(body["usage"]["output_tokens"], output_tokens);
+        assert_eq!(
+            body["usage"]["output_tokens_details"],
+            json!({"thinking_tokens": thinking.len()})
+        );
     }
 }
 
@@ -1052,6 +1062,10 @@ async fn streams_thinking_and_tools_in_order_with_named_events() {
     assert!(!sse.contains("[DONE]"));
     assert_eq!(payloads[0]["message"]["stop_reason"], json!(null));
     assert_eq!(payloads[0]["message"]["content"], json!([]));
+    assert_eq!(
+        payloads[0]["message"]["usage"].get("output_tokens_details"),
+        None
+    );
     let signature = payloads
         .iter()
         .position(|payload| payload["delta"]["type"] == "signature_delta")
@@ -1086,6 +1100,10 @@ async fn streams_thinking_and_tools_in_order_with_named_events() {
     let expected_tokens: usize =
         weather_tool_call_output_specs().iter().map(|(tokens, _)| tokens.len()).sum();
     assert_eq!(terminal["usage"]["output_tokens"], expected_tokens);
+    assert_eq!(
+        terminal["usage"]["output_tokens_details"],
+        json!({"thinking_tokens": thinking.len()})
+    );
     assert_eq!(event_names.last(), Some(&"message_stop"));
 }
 
@@ -1232,7 +1250,7 @@ async fn messages_attach_added_tools_to_their_system_message() {
         served_model_names: ServedModelNames::new(vec!["render-model".to_owned()]),
         max_model_len: None,
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
         lora_modules: Vec::new(),
     }));
 
