@@ -62,6 +62,11 @@ from vllm.config.multimodal import (
 )
 from vllm.distributed import get_pp_group, parallel_state
 from vllm.inputs import MultiModalDataDict
+from vllm.kernels.triton.vit_quant_fusion import (
+    fused_add_layer_norm_fp8_token_quant,
+    gelu_tanh_fp8_token_quant,
+    vit_fused_ops_enabled,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import _ACTIVATION_REGISTRY
 from vllm.model_executor.layers.attention.mm_encoder_attention import (
@@ -72,6 +77,10 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     IdentityInputNorm,
     build_mm_input_norm,
 )
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -79,6 +88,9 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -216,6 +228,38 @@ class Qwen3_VisionPatchEmbed(nn.Module):
         return x
 
 
+def _vision_norm_maybe_quant(
+    norm: LayerNorm,
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    linear: nn.Module,
+) -> tuple[torch.Tensor | QuantizedActivation, torch.Tensor]:
+    """Residual-add + LayerNorm fused with the consumer linear's FP8 quant."""
+    if (
+        vit_fused_ops_enabled()
+        and residual is not None
+        and isinstance(x, torch.Tensor)
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and residual.is_contiguous()
+        and getattr(norm, "weight", None) is not None
+        and get_input_quant_key(linear) == kFp8DynamicTokenSym
+    ):
+        q, scale, residual = fused_add_layer_norm_fp8_token_quant(
+            x, residual, norm.weight, norm.bias, norm.eps
+        )
+        qa = QuantizedActivation(
+            data=q,
+            scale=scale,
+            orig_dtype=x.dtype,
+            orig_shape=x.shape,
+            quant_key=kFp8DynamicTokenSym,
+        )
+        return qa, residual
+    return norm(x, residual=residual)
+
+
 class Qwen3_VisionMLP(nn.Module):
     def __init__(
         self,
@@ -248,8 +292,28 @@ class Qwen3_VisionMLP(nn.Module):
         )
         self.act_fn = act_fn
 
-    def forward(self, x: torch.Tensor):
-        mlp_output = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+    def forward(self, x: torch.Tensor | QuantizedActivation):
+        x = self.linear_fc1(x)
+        if (
+            vit_fused_ops_enabled()
+            and isinstance(self.act_fn, nn.GELU)
+            and self.act_fn.approximate == "tanh"
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and get_input_quant_key(self.linear_fc2) == kFp8DynamicTokenSym
+        ):
+            q, scale = gelu_tanh_fp8_token_quant(x)
+            x = QuantizedActivation(
+                data=q,
+                scale=scale,
+                orig_dtype=x.dtype,
+                orig_shape=x.shape,
+                quant_key=kFp8DynamicTokenSym,
+            )
+        else:
+            x = self.act_fn(x)
+        mlp_output = self.linear_fc2(x)
         return mlp_output
 
 
@@ -299,7 +363,9 @@ class Qwen3_VisionBlock(nn.Module):
             residual = x
             x = self.norm1(x)
         else:
-            x, residual = self.norm1(x, residual=residual)
+            x, residual = _vision_norm_maybe_quant(
+                self.norm1, x, residual, self.attn.qkv
+            )
         x = self.attn(
             x,
             cu_seqlens=cu_seqlens,
@@ -308,7 +374,9 @@ class Qwen3_VisionBlock(nn.Module):
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-        x, residual = self.norm2(x, residual=residual)
+        x, residual = _vision_norm_maybe_quant(
+            self.norm2, x, residual, self.mlp.linear_fc1
+        )
         x = self.mlp(x)
         return x, residual
 

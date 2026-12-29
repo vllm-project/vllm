@@ -47,6 +47,10 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import VideoDummyOptions
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
+from vllm.kernels.triton.vit_quant_fusion import (
+    fused_vision_qkv_rope,
+    vit_fused_ops_enabled,
+)
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv3dLayer
@@ -384,25 +388,46 @@ class Qwen2_5_VisionAttention(nn.Module):
         )
 
         if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
-            qk, v = qkv[:, :, :2], qkv[:, :, 2]
+            if (
+                vit_fused_ops_enabled()
+                and batch_size == 1
+                and isinstance(x, torch.Tensor)
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and x.is_contiguous()
+                and rotary_pos_emb_cos.shape[0] == seq_len
+                and rotary_pos_emb_cos.shape[-1] * 2
+                == self.hidden_size_per_attention_head
+                and rotary_pos_emb_cos.dtype == x.dtype
+                and rotary_pos_emb_sin.dtype == x.dtype
+            ):
+                q, k = fused_vision_qkv_rope(
+                    x,
+                    rotary_pos_emb_cos,
+                    rotary_pos_emb_sin,
+                    self.num_attention_heads_per_partition,
+                )
+                v = qkv[:, :, 2]
+            else:
+                qk, v = qkv[:, :, :2], qkv[:, :, 2]
 
-            qk_reshaped = einops.rearrange(
-                qk, "b s two head head_dim -> (two b) s head head_dim", two=2
-            )
-            qk_reshaped = qk_reshaped.contiguous()
-            qk_rotated = self.apply_rotary_emb(
-                qk_reshaped,
-                rotary_pos_emb_cos,
-                rotary_pos_emb_sin,
-            )
-            qk_rotated = qk_rotated.view(
-                2,
-                batch_size,
-                seq_len,
-                self.num_attention_heads_per_partition,
-                self.hidden_size_per_attention_head,
-            )
-            q, k = qk_rotated.unbind(dim=0)
+                qk_reshaped = einops.rearrange(
+                    qk, "b s two head head_dim -> (two b) s head head_dim", two=2
+                )
+                qk_reshaped = qk_reshaped.contiguous()
+                qk_rotated = self.apply_rotary_emb(
+                    qk_reshaped,
+                    rotary_pos_emb_cos,
+                    rotary_pos_emb_sin,
+                )
+                qk_rotated = qk_rotated.view(
+                    2,
+                    batch_size,
+                    seq_len,
+                    self.num_attention_heads_per_partition,
+                    self.hidden_size_per_attention_head,
+                )
+                q, k = qk_rotated.unbind(dim=0)
         else:
             q, k, v = qkv.unbind(dim=2)
 
