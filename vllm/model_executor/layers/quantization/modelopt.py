@@ -1880,11 +1880,12 @@ _NVFP4_EMBEDDING_TIED = (
 
 
 class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
-    """W4A16 NVFP4 token embedding.
+    """NVFP4 token embedding.
 
-    Weights use the ModelOpt NVFP4 layout: two e2m1 values per byte (low nibble
-    first), one e4m3 scale per 16 values and a per-tensor fp32 scale. A lookup
-    gathers the packed rows and dequantizes only those.
+    Both W4A16_NVFP4 and NVFP4 checkpoint labels use this weight-only layout:
+    two e2m1 values per byte (low nibble first), one e4m3 scale per 16 values
+    and a per-tensor fp32 scale. A lookup gathers the packed rows and
+    dequantizes only those.
     """
 
     # Post-load processing only builds a constant lookup table.
@@ -2519,7 +2520,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             raise ValueError(f"{quant_algo} requires a linear or routed experts")
 
         if (
-            quant_algo == "W4A16_NVFP4"
+            quant_algo in ("W4A16_NVFP4", "NVFP4")
             and isinstance(layer, VocabParallelEmbedding)
             and not isinstance(layer, ParallelLMHead)
         ):

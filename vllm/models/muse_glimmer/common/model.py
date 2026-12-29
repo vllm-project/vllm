@@ -1986,6 +1986,9 @@ class MuseGlimmerForCausalLM(
             re.compile(r"^(model\.vision_tower\..+)\.weight_scale_inv$"): (
                 r"\1.weight_scale"
             ),
+            re.compile(
+                r"^(model\.language_model\.layers\.\d+\.self_attn\..+)\.weight_scale_inv$"
+            ): (r"\1.weight_scale"),
         },
         orig_to_new_substr={
             "model.vision_tower.patch_embedder.position_embedding_table.weight": (

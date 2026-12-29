@@ -37,6 +37,25 @@ def test_glimmer_qkv_gate_mapping_keeps_mlp_and_vision_shards():
     )
 
 
+@pytest.mark.cpu_test
+def test_glimmer_mxfp8_text_scale_names():
+    mapper = MuseGlimmerForCausalLM.hf_to_vllm_mapper
+    assert mapper.apply_list(
+        [
+            "model.language_model.layers.0.self_attn.q_proj.weight_scale_inv",
+            "model.language_model.layers.0.self_attn.gate_proj.weight_scale_inv",
+            "model.language_model.layers.0.self_attn.o_proj.weight_scale_inv",
+            # Other FP8 block-scale names outside self_attn keep their name.
+            "model.language_model.layers.0.mlp.down_proj.weight_scale_inv",
+        ]
+    ) == [
+        "model.layers.0.self_attn.qkv_proj.weight_scale",
+        "model.layers.0.self_attn.output_gate_proj.weight_scale",
+        "model.layers.0.self_attn.o_proj.weight_scale",
+        "model.layers.0.mlp.down_proj.weight_scale_inv",
+    ]
+
+
 def _engine_config(tmp_path, architecture="MuseGlimmerForCausalLM"):
     from transformers import MuseGlimmerConfig
 
