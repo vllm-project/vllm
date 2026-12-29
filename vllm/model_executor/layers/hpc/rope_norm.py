@@ -17,7 +17,6 @@ from vllm.config import get_current_vllm_config_or_none
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
-from vllm.model_executor.layers.hpc.hpc_module import HpcModule
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.hpc_attn import HpcAttnMetadata
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -86,7 +85,7 @@ direct_register_custom_op(
 
 
 @CustomOp.register("hpc_rope_norm")
-class HpcRopeNorm(CustomOp, HpcModule):
+class HpcRopeNorm(CustomOp):
     """HPC fused RoPE + QK-Norm + KV-Cache-Write (+ optional FP8 Q quant).
 
     Registered as a sub-module in model layers (e.g. HunYuanAttention).
@@ -328,22 +327,24 @@ class HpcRopeNorm(CustomOp, HpcModule):
         `cache` is a (num_blocks, block_size, num_kv_heads, head_dim) view
         with arbitrary block/token/head strides; `src` is the dense
         (num_tokens, num_kv_heads, head_dim) buffer produced by the fused HPC
-        kernel. FP8 payloads are moved as raw bytes because `index_copy_`
-        has no FP8 kernel.
+        kernel. FP8 payloads are moved as raw bytes because the indexed
+        copies have no FP8 kernel.
 
         Padded tokens carry `PAD_SLOT_ID` (-1); clamping sends them to the
-        reserved null block instead of tripping `index_copy_`'s bounds check.
+        reserved null block instead of tripping the bounds check.
         This keeps the op CUDA-graph safe (static shape, no host sync), unlike
         masking the padded rows out.
         """
-        # (num_blocks, block_size, ...) -> (num_slots, num_kv_heads, head_dim).
-        # Valid as a view for any layout whose block stride is a whole number
-        # of token strides, which holds for every layout the backend accepts.
-        flat = cache.flatten(0, 1)
-        if flat.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-            flat = flat.view(torch.uint8)
+        if cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            cache = cache.view(torch.uint8)
             src = src.view(torch.uint8)
-        flat.index_copy_(0, slot_mapping.clamp_min(NULL_BLOCK_ID), src)
+        slots = slot_mapping.clamp_min(NULL_BLOCK_ID)
+        block_size = cache.shape[1]
+        if cache.stride(0) == block_size * cache.stride(1):
+            cache.flatten(0, 1).index_copy_(0, slots, src)
+        else:
+            # Padded pages cannot be flattened into a view of the cache.
+            cache[slots // block_size, slots % block_size] = src
 
     def _forward_impl(
         self,

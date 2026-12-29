@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Clipstral against the checkpoint's own modeling code (`trust_remote_code`)."""
 
-import pytest
 import torch
 from transformers import AutoImageProcessor, AutoModel, AutoTokenizer
 
@@ -39,8 +38,7 @@ def _hf_embeddings(images, video) -> list[list[float]]:
     return out.float().tolist()
 
 
-@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
-def test_clipstral_matches_hf(vllm_runner, mm_device_do_normalize: bool) -> None:
+def test_clipstral_matches_hf(vllm_runner) -> None:
     images = [ImageAsset(name).pil_image for name in ("stop_sign", "cherry_blossom")]
     video = VideoAsset(name="baby_reading", num_frames=16)
     # Run vLLM first: it needs a fresh process without CUDA initialized.
@@ -49,7 +47,6 @@ def test_clipstral_matches_hf(vllm_runner, mm_device_do_normalize: bool) -> None
         runner="pooling",
         dtype="bfloat16",
         limit_mm_per_prompt={"image": 1, "video": 1},
-        mm_device_do_normalize=mm_device_do_normalize,
     ) as vllm_model:
         outputs = (
             vllm_model.embed(TEXTS)

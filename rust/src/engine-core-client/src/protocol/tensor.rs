@@ -320,7 +320,7 @@ impl WireNdArray {
             Endianness::Native => u32::from_ne_bytes,
         };
         let bytes = self.data.as_raw_view()?;
-        Some(bytes.chunks_exact(4).map(|c| decode(c.try_into().unwrap())).collect())
+        Some(bytes.as_chunks().0.iter().copied().map(decode).collect())
     }
 }
 
@@ -342,6 +342,24 @@ pub enum WireArrayData {
 }
 
 impl WireTensor {
+    /// Decode an inline floating-point tensor into float32 values.
+    pub fn to_f32_vec(&self) -> Result<Vec<f32>, String> {
+        self.validate_inline()?;
+        let data = self.data.as_raw_view().expect("validated inline tensor");
+        let decode: fn(&[u8]) -> f32 = match self.dtype {
+            TensorDtype::F32 => |b| f32::from_ne_bytes(b.try_into().unwrap()),
+            TensorDtype::F16 => |b| f16::from_ne_bytes(b.try_into().unwrap()).to_f32(),
+            TensorDtype::Bf16 => |b| bf16::from_ne_bytes(b.try_into().unwrap()).to_f32(),
+            dtype => {
+                return Err(format!(
+                    "expected a floating-point tensor, got {}",
+                    dtype.as_str()
+                ));
+            }
+        };
+        Ok(data.chunks_exact(self.dtype.element_size()).map(decode).collect())
+    }
+
     /// Validate the shape and storage of an inline tensor.
     pub fn validate_inline(&self) -> Result<(), String> {
         let expected = self
@@ -473,16 +491,16 @@ mod tests {
             Some(rows(&[1, 2, 3]))
         );
         let other_row_shape = WireNdArray::from_raw(TensorDtype::U8, vec![1, 1], vec![0]);
-        assert!(WireNdArray::concat_rows([rows(&[1]), other_row_shape]).is_err());
+        WireNdArray::concat_rows([rows(&[1]), other_row_shape]).unwrap_err();
         let other_dtype = WireNdArray::from_raw(TensorDtype::I8, vec![1, 2], vec![0, 0]);
-        assert!(WireNdArray::concat_rows([rows(&[1]), other_dtype]).is_err());
+        WireNdArray::concat_rows([rows(&[1]), other_dtype]).unwrap_err();
 
         // A single array is validated like several.
         let scalar = WireNdArray::from_raw(TensorDtype::U8, vec![], vec![7]);
-        assert!(WireNdArray::concat_rows([scalar]).is_err());
+        WireNdArray::concat_rows([scalar]).unwrap_err();
         let mut unresolved = rows(&[1]);
         unresolved.data = WireArrayData::AuxIndex(1);
-        assert!(WireNdArray::concat_rows([unresolved]).is_err());
+        WireNdArray::concat_rows([unresolved]).unwrap_err();
     }
 
     #[test]
@@ -511,7 +529,7 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&array).unwrap();
         let wire: Value = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(wire.as_array().unwrap()[0], Value::from("<f4"));
-        assert!(rmp_serde::from_slice::<WireTensor>(&bytes).is_err());
+        rmp_serde::from_slice::<WireTensor>(&bytes).unwrap_err();
     }
 
     #[test]
@@ -581,6 +599,21 @@ mod tests {
     fn constructors_validate_shape_product() {
         let err = WireTensor::from_f32(vec![2, 2], vec![1.0, 2.0]).unwrap_err();
         assert!(err.contains("does not match shape"));
+    }
+
+    #[test]
+    fn floating_point_tensors_decode_to_f32() {
+        let f32_tensor = WireTensor::from_f32(vec![2], vec![1.0, -2.5]).unwrap();
+        assert_eq!(f32_tensor.to_f32_vec().unwrap(), vec![1.0, -2.5]);
+
+        let f16_tensor =
+            WireTensor::from_f16(vec![2], vec![f16::from_f32(1.0), f16::from_f32(-2.5)]).unwrap();
+        assert_eq!(f16_tensor.to_f32_vec().unwrap(), vec![1.0, -2.5]);
+
+        let bf16_tensor =
+            WireTensor::from_bf16(vec![2], vec![bf16::from_f32(1.0), bf16::from_f32(-2.5)])
+                .unwrap();
+        assert_eq!(bf16_tensor.to_f32_vec().unwrap(), vec![1.0, -2.5]);
     }
 
     #[test]

@@ -11,12 +11,15 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
 
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+    parse_transfer_timeout_s,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
     BatchTransferResult,
     MemoryRegion,
@@ -66,25 +69,19 @@ class TentTransferBackend(TransferBackend):
         device_name: str,
         transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
         overrides: Mapping[str, Any] | None = None,
+        protocol_explicit: bool = False,
     ) -> None:
-        if (
-            isinstance(transfer_timeout_s, bool)
-            or not math.isfinite(transfer_timeout_s)
-            or transfer_timeout_s < 0
-        ):
-            raise RuntimeError(
-                "The TENT transfer timeout must be a finite non-negative number."
-            )
-        self._timeout_s = float(transfer_timeout_s)
+        self._timeout_s = parse_transfer_timeout_s(transfer_timeout_s)
         self._timeout_ms = (
             math.ceil(self._timeout_s * 1000) if self._timeout_s > 0 else 0
         )
         self._tent = _import_tent_module()
-        config = build_tent_config(
+        config, self.caller_sources, self.rdma_whitelist = build_tent_config(
             hostname=hostname,
             protocol=protocol,
             device_name=device_name,
             overrides=overrides,
+            protocol_explicit=protocol_explicit,
         )
         advertised_hostname = str(config["rpc_server_hostname"])
         socket.getaddrinfo(advertised_hostname, None)
@@ -126,6 +123,18 @@ class TentTransferBackend(TransferBackend):
         self._drain = threading.Condition()
         self._closing = False
         self._inflight = 0
+
+    @property
+    def config_report_reader(self) -> Callable[[], object] | None:
+        getter = getattr(self._engine, "get_config_report", None)
+        if not callable(getter):
+            logger.warning(
+                "Mooncake TENT has no callable get_config_report(). Skipping "
+                "native checks and the startup report. Upgrade to a Mooncake "
+                "build that supports get_config_report()."
+            )
+            return None
+        return getter
 
     @property
     def rpc_port(self) -> int:

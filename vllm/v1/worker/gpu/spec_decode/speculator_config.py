@@ -14,7 +14,10 @@ they're used in every process. Custom speculators are registered with
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, final, get_args
 
+from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
+
+logger = init_logger(__name__)
 
 # vllm.config imports this module, so it imports vllm.config lazily.
 if TYPE_CHECKING:
@@ -296,13 +299,28 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
                 spec.target_parallel_config, spec.draft_decode_context_parallel_size
             )
         )
+        prev_draft_max_model_len = spec.draft_model_config.max_model_len
+        draft_max_model_len = prev_draft_max_model_len
+        # Size draft layers (e.g. the sparse indexer's logits and top-k
+        # buffers) for every position max_model_len lets the draft take.
+        if config_cls.shares_target_positions:
+            draft_max_model_len = config_cls(spec).max_model_len or target.max_model_len
         spec.draft_model_config.max_model_len = (
             SpeculativeConfig._maybe_override_draft_max_model_len(
                 spec.max_model_len,
-                spec.draft_model_config.max_model_len,
+                draft_max_model_len,
                 target.max_model_len,
             )
         )
+        if (
+            spec.max_model_len is None
+            and spec.draft_model_config.max_model_len > prev_draft_max_model_len
+        ):
+            logger.info(
+                "Overriding draft model max model len from %d to %d",
+                prev_draft_max_model_len,
+                spec.draft_model_config.max_model_len,
+            )
         # From the final draft config, so EP agrees with its expert count.
         spec.draft_parallel_config = SpeculativeConfig.create_draft_parallel_config(
             spec.target_parallel_config,

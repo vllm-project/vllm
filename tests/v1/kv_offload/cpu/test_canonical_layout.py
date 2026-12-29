@@ -229,6 +229,7 @@ def test_cross_topology_roundtrip(writer_tp: int, reader_tp: int):
             engine_id=engine_id,
             num_chunks=num_blocks,
             rank=rank,
+            unlink_owner=len(regions) == writer_tp + reader_tp - 1,
             kv_bytes_per_chunk=row_stride,
             cpu_page_size=row_stride // world_size,
             registrar=get_device_runtime(),
@@ -238,7 +239,7 @@ def test_cross_topology_roundtrip(writer_tp: int, reader_tp: int):
         # only legal on pinned memory; production pins via CPUOffloadingWorker
         pin_mmap_region(region)
         assert region.is_pinned
-        return region.create_next_canonical_view(_CANONICAL_PAGE)
+        return region.create_canonical_view(0, _CANONICAL_PAGE)
 
     try:
         for rank in range(writer_tp):

@@ -36,6 +36,8 @@ from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     DispatchedTokens,
     combine_tokens,
     dispatch_tokens,
+    gather_dispatch,
+    quantize_for_dispatch,
     run_experts,
 )
 from vllm.platforms import current_platform
@@ -49,6 +51,8 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if TYPE_CHECKING:
     from typing import Literal, TypeAlias, overload
+
+    import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 
     _LayerNameType: TypeAlias = str | LayerName
 else:
@@ -72,6 +76,8 @@ class _Routed:
     tokens: DispatchedTokens | None = None
     # Whether the compute stream has yet to wait for that dispatch.
     dispatch_pending: bool = False
+    # Keep the compute stream's buffers alive until it waits for the gather.
+    quantized: tuple | None = None
 
 
 @dataclass
@@ -125,6 +131,17 @@ def _launch_on_side_stream(
     return result
 
 
+def _dispatch_quantizes(experts: "mk.FusedMoEExperts") -> bool:
+    """Whether the dispatch quantizes the tokens for `experts`: they take
+    quantized activations (NVFP4, FP8) and leave quantizing them to the
+    prepare step. BF16 experts take the tokens as they are, as do experts that
+    quantize their inputs themselves (`expects_unquantized_inputs`)."""
+    return (
+        experts.quant_config.quant_dtype is not None
+        and not experts.expects_unquantized_inputs
+    )
+
+
 def _capturing_graph_piece() -> bool:
     """Whether a piecewise CUDA graph piece is being captured.
 
@@ -176,12 +193,16 @@ class NemotronShortcutMoERunner(MoERunner):
 
         Only the all-gather/reduce-scatter transport, the one these experts
         use with DP. DBO overlaps it with the other microbatch instead, and
-        PCP adds collectives outside the kernel.
+        PCP adds collectives outside the kernel. MoE LoRA is wired through
+        `FusedMoEKernel.apply`, which the side-stream path does not call.
+        NVFP4 experts quantize on the compute stream and overlap only the
+        all-gather (see `_begin_impl`).
         """
         kernel = self._quant_method.moe_kernel
         return (
             current_platform.is_cuda()
             and not self.enable_dbo
+            and not self.moe_config.is_lora_enabled
             and self.moe_config.pcp_size == 1
             and kernel is not None
             and isinstance(
@@ -279,12 +300,37 @@ class NemotronShortcutMoERunner(MoERunner):
                 "Nemotron Shortcut MoE: all-gather and reduce-scatter run on a "
                 "side stream, overlapped with the mixer and the shared experts"
             )
-            # The mixer reads neither the routing nor the dispatch.
-            routed = _launch_on_side_stream(
-                hidden_states.device,
-                self._dispatch_done,
-                lambda: self._route(hidden_states, router_logits, dispatch=True),
-            )
+            kernel = self._quant_method.moe_kernel
+            assert kernel is not None
+            if _dispatch_quantizes(kernel.fused_experts):
+                # With the entire NVFP4 dispatch on the side stream, CUDA
+                # graph capture hit an illegal memory access. Keep routing
+                # and quantization together so only the gather crosses streams.
+                routed = self._route(hidden_states, router_logits, dispatch=False)
+                quantized = quantize_for_dispatch(kernel, routed.hidden_states)
+
+                def gather() -> DispatchedTokens:
+                    # The DP chunk sizes the collective takes.
+                    with self._sequence_parallel_context():
+                        return gather_dispatch(
+                            kernel,
+                            routed.hidden_states,
+                            quantized,
+                            routed.topk_weights,
+                            routed.topk_ids,
+                        )
+
+                routed.tokens = _launch_on_side_stream(
+                    hidden_states.device, self._dispatch_done, gather
+                )
+                routed.quantized = quantized
+            else:
+                # The mixer reads neither the routing nor the dispatch.
+                routed = _launch_on_side_stream(
+                    hidden_states.device,
+                    self._dispatch_done,
+                    lambda: self._route(hidden_states, router_logits, dispatch=True),
+                )
             routed.dispatch_pending = True
         else:
             routed = self._route(
@@ -585,9 +631,15 @@ def _finish_split(
     layer_name: _LayerNameType,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     shared, output = _runner(layer_name)._finish_impl(shared_output, split=True)
-    if shared is shared_output:  # not reduced here (TP 1): never alias an input
+    shared = shared.to(output_template.dtype)
+    # Not reduced here (TP 1), `shared` is `shared_output` or a view of it, and
+    # a custom op may not return its input's memory.
+    if (
+        shared.untyped_storage().data_ptr()
+        == shared_output.untyped_storage().data_ptr()
+    ):
         shared = shared.clone()
-    return shared.to(output_template.dtype), output.to(output_template.dtype)
+    return shared, output.to(output_template.dtype)
 
 
 def _finish_split_fake(

@@ -4,6 +4,9 @@
 //! Fast GPT-2 byte-level detokenization that writes into a single `Vec<u8>`,
 //! avoiding the `Vec<String>` / `String::join` assembly in fastokens' generic
 //! `Decoder::decode` pipeline.
+//!
+//! It also maps raw bytes to their byte-level vocabulary key
+//! ([`encode_byte_level`]); fastokens keeps its own table private.
 
 /// Reverse GPT-2 byte-to-unicode mapping: codepoint → original byte. The GPT-2
 /// table only emits codepoints in U+0000..U+0143, so a flat array suffices.
@@ -49,19 +52,7 @@ pub fn decode_byte_level<'a, I: IntoIterator<Item = &'a str>>(tokens: I) -> Vec<
     let (lower, _) = iter.size_hint();
     let mut bytes: Vec<u8> = Vec::with_capacity(lower.saturating_mul(4));
     for token in iter {
-        let start = bytes.len();
-        for c in token.chars() {
-            if let Some(&Some(b)) = CHAR_TO_BYTE.get(c as usize) {
-                bytes.push(b);
-            } else {
-                // As in HF, a token with any non-GPT2 codepoint is raw text and
-                // passes through whole: DeepSeek's U+FF5C and U+2581, or raw
-                // characters in added tokens (e.g. `\n</parameter>`).
-                bytes.truncate(start);
-                bytes.extend_from_slice(token.as_bytes());
-                break;
-            }
-        }
+        push_token_bytes(token, &mut bytes);
     }
     bytes
 }
@@ -102,12 +93,57 @@ impl ByteLevelTable {
     }
 }
 
+/// Return the raw bytes of one byte-level encoded token string.
+pub fn byte_level_token_bytes(token: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(token.len());
+    push_token_bytes(token, &mut bytes);
+    bytes
+}
+
+/// Append the raw bytes of one byte-level encoded token string to `bytes`.
+fn push_token_bytes(token: &str, bytes: &mut Vec<u8>) {
+    let start = bytes.len();
+    for c in token.chars() {
+        if let Some(&Some(b)) = CHAR_TO_BYTE.get(c as usize) {
+            bytes.push(b);
+        } else {
+            // As in HF, a token with any non-GPT2 codepoint is raw text and
+            // passes through whole: DeepSeek's U+FF5C and U+2581, or raw
+            // characters in added tokens (e.g. `\n</parameter>`).
+            bytes.truncate(start);
+            bytes.extend_from_slice(token.as_bytes());
+            break;
+        }
+    }
+}
+
+/// GPT-2 byte-to-unicode mapping, the inverse of [`CHAR_TO_BYTE`].
+const BYTE_TO_CHAR: [char; 256] = build_byte_to_char();
+
+const fn build_byte_to_char() -> [char; 256] {
+    let mut table = ['\0'; 256];
+    let mut cp = 0;
+    while cp < CHAR_TO_BYTE.len() {
+        if let Some(b) = CHAR_TO_BYTE[cp] {
+            table[b as usize] = char::from_u32(cp as u32).unwrap();
+        }
+        cp += 1;
+    }
+    table
+}
+
+/// Byte-level encode raw bytes: the vocabulary key a byte-level BPE model
+/// stores for them.
+pub(crate) fn encode_byte_level(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| BYTE_TO_CHAR[b as usize]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn decode_byte_level<'a>(tokens: impl IntoIterator<Item = &'a str>) -> String {
-        String::from_utf8_lossy(&super::decode_byte_level(tokens)).into_owned()
+        String::from_utf8_lossy_owned(super::decode_byte_level(tokens))
     }
 
     fn build_byte_to_char_ref() -> [char; 256] {
@@ -188,5 +224,21 @@ mod tests {
         // in a raw token instead of decoding to bytes 0x20 and 0xE9.
         assert_eq!(decode_byte_level(["\u{120}x\n"]), "\u{120}x\n");
         assert_eq!(decode_byte_level(["\ncafé"]), "\ncafé");
+    }
+
+    #[test]
+    fn encode_byte_level_matches_gpt2_table() {
+        let byte_to_char = build_byte_to_char_ref();
+        for b in 0u8..=255 {
+            assert_eq!(
+                encode_byte_level(&[b]),
+                byte_to_char[b as usize].to_string()
+            );
+        }
+        let bytes = "é I'\n".as_bytes();
+        assert_eq!(
+            decode_byte_level([encode_byte_level(bytes).as_str()]),
+            "é I'\n"
+        );
     }
 }
