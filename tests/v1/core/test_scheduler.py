@@ -1987,6 +1987,23 @@ def test_declared_shared_prefix_is_reused_by_the_next_request(
     )
 
 
+@pytest.mark.parametrize("shared_prefix_tokens", [None, -1])
+def test_declared_prefix_does_not_hide_a_detected_one(
+    shared_prefix_tokens: int | None,
+):
+    """The second request shows where the system prompt ends. Its state is kept
+    there, also if every request declares all of its own prompt but the last token."""
+    scheduler = _hybrid_scheduler(_reusable_mamba_layer(16), 16, hash_block_size=4)
+    init_none_hash(sha256)
+    hits = [
+        _prefix_hit_when_served_alone(
+            scheduler, f"user{user}", [1] * 160 + [user] * 57, 4, shared_prefix_tokens
+        )
+        for user in (2, 3, 4)
+    ]
+    assert hits == [0, 0, 160]
+
+
 @pytest.mark.parametrize(
     ("shared_prefix_tokens", "num_hit_tokens"), [(None, 0), (-2, 108)]
 )

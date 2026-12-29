@@ -53,7 +53,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 
 A positive value counts tokens from the start of the prompt. To get the length of a system prompt, send it to `/tokenize` with `"add_generation_prompt": false`. A negative value leaves out that many tokens at the end. It depends only on the chat template, so a gateway can set it once per model: `-1` for a template whose `<think>\n` becomes `<think>\n\n</think>` in the next turn.
 
-vLLM keeps the state at the last block boundary in that prefix, or at the last multiple of the prefix match unit with `--enable-mamba-shared-prefix-checkpoint`. The value is a hint: a wrong one can cost reuse or one more prefill step, but does not change the output. Models with only full attention ignore it.
+vLLM keeps the state at the last block boundary in that prefix, or at the last multiple of the prefix match unit with `--enable-mamba-shared-prefix-checkpoint`. A shared prefix that vLLM finds itself goes first. The value is a hint: a wrong one can cost reuse or one more prefill step, but does not change the output. Models with only full attention ignore it.
 
 ### Decode checkpoint alignment
 

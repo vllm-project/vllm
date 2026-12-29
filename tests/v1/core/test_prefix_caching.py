@@ -7628,7 +7628,8 @@ def test_declared_shared_prefix_boundary(
         )
 
     first = make("0", 50)
-    blocks, num_hit, boundary = manager.get_computed_blocks(first)
+    blocks, num_hit, _ = manager.get_computed_blocks(first)
+    boundary = manager.get_declared_prefix_boundary(first, num_hit)
     assert (num_hit, boundary) == (0, expected)
     first.shared_prefix_boundary = boundary
     # The scheduler ends a chunk at the boundary.
@@ -7638,32 +7639,10 @@ def test_declared_shared_prefix_boundary(
     assert manager.allocate_slots(first, first.num_tokens - boundary) is not None
 
     # The hit covers the declared prefix, so there is nothing left to pin.
-    _, num_hit, boundary = manager.get_computed_blocks(make("1", 60))
-    assert (num_hit, boundary) == (expected, 0)
-
-
-def test_declared_shared_prefix_boundary_with_divergent_hits():
-    """The lookup for connectors that accept divergent hits detects no shared
-    prefix, but still pins a declared one."""
-    block_size = 16
-    manager = make_kv_cache_manager(
-        _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"]),
-        max_model_len=8192,
-        enable_caching=True,
-        hash_block_size=block_size,
-        retention_interval=0,
-    )
-    request = make_request(
-        "0",
-        [7] * (8 * block_size),
-        block_size,
-        sha256,
-        sampling_params=SamplingParams(
-            max_tokens=1, extra_args={"shared_prefix_tokens": 4 * block_size}
-        ),
-    )
-    _, num_hit, boundary, _ = manager.get_computed_blocks_for_connector(request)
-    assert (num_hit, boundary) == (0, 4 * block_size)
+    second = make("1", 60)
+    _, num_hit, detected = manager.get_computed_blocks(second)
+    assert (num_hit, detected) == (expected, 0)
+    assert manager.get_declared_prefix_boundary(second, num_hit) == 0
 
 
 def test_device_eviction_keeps_host_prefix():
