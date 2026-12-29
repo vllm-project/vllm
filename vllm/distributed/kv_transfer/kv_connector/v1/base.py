@@ -243,33 +243,20 @@ class KVConnectorBase_V1(ABC):
         num_computed_tokens: int,
         num_reconciled_tokens: int,
     ) -> tuple[int, int] | None:
-        """Resolve a divergent local hybrid hit by backfilling external state.
+        """Back a divergent local hybrid hit with one external boundary.
 
-        Only consulted for connectors with
-        `supports_divergent_local_hybrid_hits` when the local per-group hits
-        diverged and `get_num_new_matched_tokens()` reported no external
-        tokens beyond the divergent hit. A connector holding the full
-        per-group state set at a boundary at or below `num_computed_tokens`
-        can keep most of the deeper local prefix and restore the lagging
-        recurrent state by loading just that boundary, instead of the
-        scheduler discarding the divergent hit and recomputing.
-
-        Args:
-            request: the request object.
-            num_computed_tokens: the number of locally computed tokens
-                backing the divergent hit (block-aligned).
-            num_reconciled_tokens: the local hit every group agrees on, which
-                the scheduler resumes from otherwise; a backfilled boundary
-                must lie past it.
+        Called for connectors with `supports_divergent_local_hybrid_hits` when
+        the local per-group hits diverged and `get_num_new_matched_tokens()`
+        found nothing beyond them. `num_computed_tokens` is the (block-aligned)
+        deeper local hit; `num_reconciled_tokens` is the hit every group
+        agrees on, which the scheduler resumes from otherwise.
 
         Returns:
-            A `(num_local_tokens, num_external_tokens)` tuple: keep the local
-            prefix up to `num_local_tokens` and load `num_external_tokens`
-            beyond it asynchronously, making
-            `num_local_tokens + num_external_tokens` a resume boundary with
-            valid state in every group. `(0, 0)` if no boundary can be
-            backed, or `None` if a boundary is committed but not readable
-            yet and the caller should retry on a later step.
+            `(num_local, num_external)`: keep the local prefix up to
+            `num_local` and asynchronously load `num_external` tokens past it,
+            so that their sum, above `num_reconciled_tokens`, has valid state
+            in every group. `(0, 0)` to reconcile, or `None` to retry on a
+            later step.
 
         """
         return (0, 0)

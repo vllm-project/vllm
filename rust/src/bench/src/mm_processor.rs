@@ -64,6 +64,7 @@ pub enum MmProcessorCacheType {
 }
 
 #[derive(Args, Debug, Clone)]
+#[command(mut_args(crate::cli::accept_underscores))]
 pub struct MmProcessorArgs {
     /// Model to serve and benchmark (Hugging Face id or local path).
     #[arg(long)]
