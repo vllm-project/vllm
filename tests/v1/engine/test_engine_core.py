@@ -1485,7 +1485,7 @@ def test_frozen_encoder_survives_clearing_pause(mode):
     core.pause_generation(mode=mode, clear_cache=True)
     scheduler.reset_prefix_cache.assert_called_once_with(True, True)
     scheduler.reset_encoder_cache.assert_not_called()
-    core.model_executor.reset_encoder_cache.assert_not_called()
+    assert "reset_encoder_cache" not in _executor_calls(core)
     core.reset_encoder_cache()
     scheduler.reset_encoder_cache.assert_called_once()
-    core.model_executor.reset_encoder_cache.assert_called_once()
+    assert _executor_calls(core).count("reset_encoder_cache") == 1
