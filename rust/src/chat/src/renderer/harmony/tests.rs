@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -276,7 +277,7 @@ fn normalized_reasoning_respects_harmony_capability_and_deployment_effort() {
         .chat_options
         .template_kwargs
         .insert("thinking".into(), serde_json::json!(false));
-    assert!(renderer.render(&request).is_err());
+    renderer.render(&request).unwrap_err();
 }
 
 #[test]
@@ -313,10 +314,7 @@ fn rejects_multimodal_input() {
 
     let error = test_renderer(false).render(&request).unwrap_err();
 
-    assert!(matches!(
-        error,
-        Error::UnsupportedMultimodalContent("image_url")
-    ));
+    assert_matches!(error, Error::UnsupportedMultimodalContent("image_url"));
 }
 
 #[test]
@@ -366,6 +364,51 @@ fn writes_text_to_the_channel_its_phase_names() {
     let rendered = render_prompt_text(&request);
     let (_, conversation) = rendered.split_once("<|start|>user").unwrap();
     expect!["<|message|>Weather?<|end|><|start|>assistant<|channel|>commentary<|message|>Checking.<|end|><|start|>assistant<|channel|>final<|message|>Sunny.<|end|><|start|>user<|message|>Thanks.<|end|><|start|>assistant"].assert_eq(conversation);
+}
+
+/// Python writes the commentary of a tool-call turn before its reasoning.
+#[test]
+fn writes_assistant_blocks_in_their_order() {
+    let reasoning = |text: &str| AssistantContentBlock::Reasoning {
+        text: text.to_string(),
+    };
+    let text = |text: &str| AssistantContentBlock::Text {
+        text: text.to_string(),
+        phase: None,
+    };
+    let call = |id: &str| {
+        AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: id.to_string(),
+            name: "f".to_string(),
+            arguments: "{}".to_string(),
+        })
+    };
+    let request = ChatRequest {
+        messages: vec![
+            ChatMessage::user("Weather?"),
+            ChatMessage::assistant_blocks(vec![
+                reasoning("Look it up."),
+                text("Checking"),
+                text(" now."),
+                call("call_1"),
+                reasoning("Once more."),
+                call("call_2"),
+            ]),
+        ],
+        ..ChatRequest::for_test()
+    };
+
+    let rendered = render_prompt_text(&request);
+    let (_, conversation) = rendered.split_once("<|start|>user").unwrap();
+    expect![[r#"
+        <|message|>Weather?<|end|>
+        <|start|>assistant<|channel|>analysis<|message|>Look it up.<|end|>
+        <|start|>assistant<|channel|>commentary<|message|>Checking now.<|end|>
+        <|start|>assistant to=functions.f<|channel|>commentary json<|message|>{}<|call|>
+        <|start|>assistant<|channel|>analysis<|message|>Once more.<|end|>
+        <|start|>assistant to=functions.f<|channel|>commentary json<|message|>{}<|call|>
+        <|start|>assistant"#]]
+    .assert_eq(&conversation.replace("<|start|>", "\n<|start|>"));
 }
 
 #[test]
