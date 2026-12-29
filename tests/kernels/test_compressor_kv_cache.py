@@ -1729,10 +1729,11 @@ def test_v41_pcp_ring_links_match_request_positions(
         local_query_start = [0]
         keys = [-1] * num_rows
         for row, segment in enumerate(local_segments):
-            req = segment.global_batch_req_idx
-            begin = starts[req] + segment.global_batch_slice.start - query_start[req]
-            local = segment.rank_local_batch_slice
-            positions[local] = torch.arange(begin, begin + segment.num_tokens)
+            req = segment.request_index
+            begin = starts[req] + segment.offset
+            local_start = local_query_start[-1]
+            local = slice(local_start, local_start + segment.length)
+            positions[local] = torch.arange(begin, begin + segment.length)
             slots[local] = blocks[req] * capacity + positions[local] % capacity
             local_query_start.append(local.stop)
             keys[row] = (blocks[req] << 32) | int(positions[local.stop - 1])
@@ -1924,9 +1925,9 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
             local_indices = manager._padded_gather_idx[
                 rank * width : (rank + 1) * width
             ]
-            local_lengths = [s.num_tokens for s in segments[rank]] or [0]
+            local_lengths = [s.length for s in segments[rank]] or [0]
             local_qsl = torch.tensor([0, *np.cumsum(local_lengths)], dtype=torch.int32)
-            local_reqs = [s.global_batch_req_idx for s in segments[rank]] or [0]
+            local_reqs = [s.request_index for s in segments[rank]] or [0]
             common = CommonAttentionMetadata(
                 query_start_loc=local_qsl.to(device),
                 query_start_loc_cpu=local_qsl,
