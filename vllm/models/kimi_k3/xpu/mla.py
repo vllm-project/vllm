@@ -15,13 +15,15 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.models.common.ops.sequence_parallel import (
-    get_full_num_tokens,
-    is_residual_sp_active,
     sp_all_gather,
 )
 from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
 from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
-from vllm.models.kimi_k3.xpu.sequence_parallel import kimi_residual_sp_enabled
+from vllm.models.kimi_k3.xpu.ops.sequence_parallel import (
+    get_full_num_tokens,
+    is_residual_sp_active,
+    kimi_residual_sp_enabled,
+)
 
 
 class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):

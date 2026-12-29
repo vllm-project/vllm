@@ -6,13 +6,15 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.models.common.ops.sequence_parallel import (
-    get_full_num_tokens,
-    is_residual_sp_active,
     sp_all_gather,
 )
 from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
-from vllm.models.kimi_k3.xpu.sequence_parallel import kimi_residual_sp_enabled
+from vllm.models.kimi_k3.xpu.ops.sequence_parallel import (
+    get_full_num_tokens,
+    is_residual_sp_active,
+    kimi_residual_sp_enabled,
+)
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 

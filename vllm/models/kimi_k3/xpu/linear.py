@@ -72,11 +72,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.common.ops.sequence_parallel import (
-    get_full_num_tokens,
-    is_residual_sp_active,
     is_sequence_parallel_active,
-    publish_residual_sp,
-    residual_sp_min_tokens,
     sp_all_gather,
     sp_reduce_scatter,
     sp_shard,
@@ -94,7 +90,13 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import (
 from vllm.models.kimi_k3.xpu.kda import KimiK3XpuDeltaAttention
 from vllm.models.kimi_k3.xpu.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.xpu.ops.attn_res import attn_res
-from vllm.models.kimi_k3.xpu.sequence_parallel import kimi_residual_sp_enabled
+from vllm.models.kimi_k3.xpu.ops.sequence_parallel import (
+    get_full_num_tokens,
+    is_residual_sp_active,
+    kimi_residual_sp_enabled,
+    publish_residual_sp,
+    residual_sp_min_tokens,
+)
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
