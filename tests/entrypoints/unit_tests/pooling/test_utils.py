@@ -194,6 +194,7 @@ async def blocking_byte_server(tmp_path, monkeypatch):
 @pytest.mark.parametrize("action", ["cancel", "replace", "replace_and_cancel"])
 async def test_interrupted_byte_batch_releases_next_batch(blocking_byte_server, action):
     server = blocking_byte_server
+    old_pool = server.renderer._executor._inner
     batch = server.batch("blocked", "skipped")
     await asyncio.wait_for(server.started.wait(), timeout=5)
     if action != "cancel":
@@ -207,6 +208,10 @@ async def test_interrupted_byte_batch_releases_next_batch(blocking_byte_server, 
         server.release.set()
     response = await asyncio.wait_for(server.batch("one", "two"), timeout=5)
     assert response.status_code == 200
+    if action != "cancel":
+        # Let the abandoned worker reach the cancellation check before asserting.
+        server.release.set()
+        await asyncio.wait_for(asyncio.to_thread(old_pool.shutdown), timeout=5)
     assert server.rendered == ["blocked", "one", "two"]
 
 

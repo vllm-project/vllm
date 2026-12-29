@@ -152,12 +152,19 @@ class _SwappableExecutor(Executor):
             # A queued template never ran. Let an active batch finish without
             # making the new pool wait for a potentially stuck worker.
             lock.release()
+            # job.cancel() can synchronously cancel the wrapped asyncio waiter.
+            was_pending = not waiter.done()
             if job.cancel() or not queued_timeout:
-                aborted += waiter.cancel()
+                waiter.cancel()
+                aborted += was_pending
         self._batch_waiters.clear()
         if aborted:
             logger.warning(
                 "Render pool replacement aborted %d byte batch(es).", aborted
+            )
+        elif queued_timeout:
+            logger.debug(
+                "Render pool replaced after a chat template timed out in the queue."
             )
 
 
