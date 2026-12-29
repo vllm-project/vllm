@@ -112,7 +112,7 @@ def _extract_logprob_outputs(request_outputs):
 
 @multi_gpu_test(num_gpus=2)
 def test_xpu_kimi_k3_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch):
-    """TP=2 + residual SP matches plain TP across SP-active chunks (even and
+    """TP=2 + HC-SP matches plain TP across SP-active chunks (even and
     odd lengths with padding) and the small-batch fallback."""
     from vllm import SamplingParams
 
@@ -130,9 +130,9 @@ def test_xpu_kimi_k3_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch
     )
 
     outputs_by_mode = {}
-    # 0 is plain TP; 64 shards the chunks of the long prompt only.
-    for min_tokens in ("0", "64"):
-        monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", min_tokens)
+    # 64 shards the chunks of the long prompt only.
+    monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "64")
+    for enable_hc_sp in (False, True):
         with vllm_runner(
             str(tmp_path),
             load_format="dummy",
@@ -142,6 +142,7 @@ def test_xpu_kimi_k3_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch
             enable_prefix_caching=False,
             enable_chunked_prefill=True,
             tensor_parallel_size=2,
+            enable_hc_sp=enable_hc_sp,
             distributed_executor_backend="mp",
             max_model_len=512,
             max_num_seqs=4,
@@ -149,13 +150,13 @@ def test_xpu_kimi_k3_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch
             kv_cache_memory_bytes=256 * 1024**2,
             seed=0,
         ) as runner:
-            outputs_by_mode[min_tokens] = _extract_logprob_outputs(
+            outputs_by_mode[enable_hc_sp] = _extract_logprob_outputs(
                 runner.llm.generate(prompts, params)
             )
 
     check_logprobs_close(
-        outputs_0_lst=outputs_by_mode["0"],
-        outputs_1_lst=outputs_by_mode["64"],
+        outputs_0_lst=outputs_by_mode[False],
+        outputs_1_lst=outputs_by_mode[True],
         name_0="tp",
         name_1="tp_sp",
         always_check_logprobs=True,

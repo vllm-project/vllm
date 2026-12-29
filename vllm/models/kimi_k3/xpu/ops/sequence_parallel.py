@@ -24,7 +24,7 @@ def _common_guards(vllm_config: VllmConfig) -> bool:
     parallel_config = vllm_config.parallel_config
     speculative_config = vllm_config.speculative_config
     return (
-        envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+        parallel_config.enable_hc_sp
         and parallel_config.tensor_parallel_size > 1
         and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
