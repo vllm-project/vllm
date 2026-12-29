@@ -30,10 +30,9 @@
 //!
 //! The engine consumes flat normalized patch rows (`pixel_values`,
 //! `pixel_values_videos`) with per-item grids kept on CPU, mirroring
-//! `_get_mm_fields_config`. Normalization happens in the processor: the Rust
-//! frontend always launches the engine with `VLLM_USE_RUST_FRONTEND=1`, which
-//! forces `mm_device_do_normalize=False`, so the model builds
-//! `IdentityInputNorm` and pixels would otherwise pass through unnormalized.
+//! `_get_mm_fields_config`. Normalization happens in the processor, so the
+//! engine runs with `mm_device_do_normalize=False` and builds
+//! `IdentityInputNorm`.
 //! Both lanes use the image processor's CLIP stats — what the Python serving
 //! path's on-device `FusedMMInputNorm` applies to `pixel_values` and
 //! `pixel_values_videos` alike. The frontend's flat
@@ -1509,6 +1508,7 @@ mod tests {
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
+            false,
             HashMap::new(),
             &Default::default(),
             &registry,

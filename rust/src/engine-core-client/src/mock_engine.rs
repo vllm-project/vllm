@@ -85,6 +85,7 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         enable_expert_parallel: false,
         supports_prompt_logprobs: true,
         allow_missing_mm_embeddings: false,
+        mm_device_do_normalize: false,
         is_kv_consumer: false,
         writes_aux_objects: false,
         max_mm_embeds_per_request: None,

@@ -280,12 +280,12 @@ async fn run_mm_processor_with_engine(
     .await
     .context("failed to load model backends")?;
 
-    if backends.chat_backend.multimodal_model_info().is_none() {
+    let Some(mm_info) = backends.chat_backend.multimodal_model_info() else {
         anyhow::bail!(
             "model `{}` has no multimodal processor registered",
             args.model
         );
-    }
+    };
 
     // Connect to the engine over the same transport the serving frontend uses.
     let engine_count =
@@ -309,6 +309,9 @@ async fn run_mm_processor_with_engine(
     })
     .await
     .context("failed to connect to engine core")?;
+    for engine in client.ready_responses() {
+        mm_info.check_engine_normalization(engine.mm_device_do_normalize)?;
+    }
 
     let mut mm_handouts = None;
     if let Some(cache) = &mm_cache {

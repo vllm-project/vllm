@@ -467,6 +467,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        mm_device_do_normalize: false,
                         video_pruning_rate: None,
                         media: MediaArgs {
                             allowed_local_media_path: None,
@@ -4528,6 +4529,7 @@ fn serve_args_accept_handshake_aliases() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        mm_device_do_normalize: false,
                         video_pruning_rate: None,
                         media: MediaArgs {
                             allowed_local_media_path: None,
@@ -4755,6 +4757,7 @@ fn serve_hybrid_lb_frontend_connects_only_its_ranks() {
             "4",
             "--mm-processor-cache-gb",
             "0",
+            "--no-mm-device-do-normalize",
             "--headless-client-handshake-address",
             "ipc:///tmp/vllm-rs-h",
             "--reasoning-parser",
@@ -4926,6 +4929,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                mm_device_do_normalize: false,
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
@@ -5094,6 +5098,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                mm_device_do_normalize: false,
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
@@ -5368,6 +5373,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                mm_device_do_normalize: false,
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
@@ -5723,4 +5729,38 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         panic!("expected render args")
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
+}
+
+/// The managed engine is always told the frontend's setting, since its own
+/// default follows only the model.
+#[test]
+fn mm_device_do_normalize_reaches_frontend_engine_and_render() {
+    for (flags, expected) in [
+        (&[][..], false),
+        (&["--mm-device-do-normalize"][..], true),
+        (&["--no-mm-device-do-normalize"][..], false),
+    ] {
+        let args = parse_serve_flags(flags).unwrap();
+        assert_eq!(args.to_server_config().mm_device_do_normalize, expected);
+        let command = args
+            .to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry())
+            .to_command();
+        let engine_args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+        // The last one wins.
+        let engine_flag =
+            engine_args.iter().rfind(|arg| arg.ends_with("mm-device-do-normalize")).unwrap();
+        assert_eq!(*engine_flag == "--mm-device-do-normalize", expected);
+    }
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "Qwen/Qwen2-VL-2B-Instruct",
+        "--mm-device-do-normalize",
+    ])
+    .unwrap();
+    let Command::Render(args) = cli.command else {
+        panic!("expected render args")
+    };
+    assert!(args.into_config().mm_device_do_normalize);
 }

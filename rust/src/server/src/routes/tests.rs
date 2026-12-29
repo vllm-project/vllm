@@ -726,6 +726,7 @@ fn qwen_multimodal_model_info() -> vllm_chat::multimodal::MultimodalModelInfo {
     qwen_multimodal_model_info_with_options(
         Default::default(),
         Default::default(),
+        false,
         &Default::default(),
     )
 }
@@ -736,6 +737,7 @@ fn qwen_multimodal_model_info_with_limits(
     qwen_multimodal_model_info_with_options(
         limit_mm_per_prompt,
         Default::default(),
+        false,
         &Default::default(),
     )
 }
@@ -743,6 +745,7 @@ fn qwen_multimodal_model_info_with_limits(
 fn qwen_multimodal_model_info_with_options(
     limit_mm_per_prompt: vllm_chat::multimodal::MmLimitPerPrompt,
     mm_processor_kwargs: std::collections::HashMap<String, serde_json::Value>,
+    mm_device_do_normalize: bool,
     media_access: &vllm_chat::multimodal::MediaAccess,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
     let config_path = std::env::temp_dir().join(format!(
@@ -764,6 +767,7 @@ fn qwen_multimodal_model_info_with_options(
         Arc::new(fake_chat_tokenizer()),
         limit_mm_per_prompt,
         &mm_processor_kwargs,
+        mm_device_do_normalize,
         media_access,
         &crate::builtin_registry().multimodal,
     )
@@ -823,6 +827,7 @@ fn step5_vl_multimodal_model_info_with_limits(
         Arc::new(step5_vl_chat_tokenizer()),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        false,
         &Default::default(),
         &crate::builtin_registry().multimodal,
     )
@@ -7506,6 +7511,7 @@ async fn non_stream_chat_retries_image_url_before_sending_mm_features() {
             qwen_multimodal_model_info_with_options(
                 Default::default(),
                 Default::default(),
+                false,
                 &vllm_chat::multimodal::MediaAccess {
                     allowed_domains: Some(vec!["127.0.0.1".to_string()]),
                     fetch_max_retries: 1,
@@ -7595,6 +7601,7 @@ fn multimodal_render_app_with_media_access(
         qwen_multimodal_model_info_with_options(
             Default::default(),
             Default::default(),
+            false,
             media_access,
         ),
     ));
@@ -7620,6 +7627,7 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
             qwen_multimodal_model_info_with_options(
                 Default::default(),
                 kwargs,
+                false,
                 &Default::default(),
             ),
         ));
@@ -7649,6 +7657,43 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
     "#]]
     .assert_debug_eq(&lengths);
     assert_ne!(features[0]["kwargs_data"], features[1]["kwargs_data"]);
+}
+
+/// With `--mm-device-do-normalize`, render sends the pixels of the same patches as
+/// raw `uint8` instead of normalized floats.
+#[tokio::test]
+async fn render_sends_raw_pixels_with_mm_device_do_normalize() {
+    let mut pixels = Vec::new();
+    for mm_device_do_normalize in [false, true] {
+        let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                Default::default(),
+                mm_device_do_normalize,
+                &Default::default(),
+            ),
+        ));
+        let mut app = build_render_router(Arc::new(RenderState {
+            text: TextRequestProcessor::new(backend.clone(), u32::MAX),
+            chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+            ..test_render_state(None)
+        }));
+        let (status, result) = post_json(
+            &mut app,
+            "/v1/chat/completions/render",
+            render_image_request(TINY_PNG_DATA_URI),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let mut item = decode_feature_item(&result["features"]["kwargs_data"]["image"][0]);
+        let Some(MmKwargValue::Tensor(tensor)) = item.remove("pixel_values").unwrap().data else {
+            panic!("pixel_values should be a tensor");
+        };
+        pixels.push(tensor);
+    }
+    assert_eq!(pixels[0].dtype, TensorDtype::Bf16);
+    assert_eq!(pixels[1].dtype, TensorDtype::U8);
+    assert_eq!(pixels[0].shape, pixels[1].shape);
 }
 
 /// A chat render request for one image at `url`.
@@ -8439,6 +8484,44 @@ async fn generate_rejects_metadata_only_features_without_a_processor_or_consumer
     assert_eq!(json["error"]["param"], "features");
 }
 
+/// Normalized pixels from a producer without `--mm-device-do-normalize` are refused
+/// where the engine would normalize them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_normalized_pixels_with_mm_device_do_normalize() {
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(None, Some("image-1")).await)
+            .expect("decode render response");
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-normalized-pixels",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                Default::default(),
+                true,
+                &Default::default(),
+            ),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "features");
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("the engine runs with mm_device_do_normalize=true"),
+        "{message}"
+    );
+}
+
 /// A client `uuid` spelled like another item's content hash gets a different
 /// cache key, so it cannot hit that item's engine cache entries.
 #[tokio::test]
@@ -8672,6 +8755,7 @@ where
                     ("min_pixels".to_string(), json!(3136)),
                     ("max_pixels".to_string(), json!(3136)),
                 ]),
+                false,
                 &Default::default(),
             ),
         )),
@@ -8808,6 +8892,7 @@ async fn failed_chat_requests_release_shm_mm_cache_handles() {
                     ("min_pixels".to_string(), json!(3136)),
                     ("max_pixels".to_string(), json!(3136)),
                 ]),
+                false,
                 &Default::default(),
             ),
         )),

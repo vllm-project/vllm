@@ -41,6 +41,19 @@ def test_supports_multimodal_inputs(model_id, limit_mm_per_prompt, expected):
     assert ctx.model_config.supports_multimodal_inputs is expected
 
 
+@pytest.mark.parametrize("requested", [None, True, False])
+def test_mm_device_do_normalize_under_rust_frontend(monkeypatch, requested):
+    """The launcher passes what the Rust frontend supports, so the config only
+    checks the model."""
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        model_config_kwargs={"mm_device_do_normalize": requested},
+    )
+    mm_config = ctx.model_config.get_multimodal_config()
+    assert mm_config.mm_device_do_normalize is (requested is not False)
+
+
 @pytest.mark.parametrize("backend", ["FLASH_ATTN", "TORCH_SDPA"])
 def test_mm_encoder_attn_backend_str_conversion(backend):
     config = MultiModalConfig(mm_encoder_attn_backend=backend)

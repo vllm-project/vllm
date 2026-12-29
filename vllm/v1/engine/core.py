@@ -2304,6 +2304,7 @@ class EngineCoreProc(EngineCore):
             allow_missing_mm_embeddings=(
                 mm_config is not None and mm_config.allow_missing_mm_embeddings
             ),
+            mm_device_do_normalize=bool(mm_config and mm_config.mm_device_do_normalize),
             is_kv_consumer=(
                 self.vllm_config.kv_transfer_config is not None
                 and self.vllm_config.kv_transfer_config.is_kv_consumer

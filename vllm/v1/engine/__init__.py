@@ -187,6 +187,9 @@ class EngineCoreReadyResponse:
     # Whether a disaggregated consumer accepts placeholder metadata without
     # embedding tensors.
     allow_missing_mm_embeddings: bool = False
+    # Whether this engine normalizes image and video pixels itself, for frontends
+    # without a VllmConfig (the Rust frontend).
+    mm_device_do_normalize: bool = False
     # Whether this engine receives KV cache transferred from another instance
     # (`kv_role` is `kv_consumer` or `kv_both`).
     is_kv_consumer: bool = False

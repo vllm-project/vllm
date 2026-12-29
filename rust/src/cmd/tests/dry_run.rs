@@ -81,6 +81,54 @@ fn dry_run_reports_invalid_configuration() {
     );
 }
 
+/// The launcher turns `mm_device_do_normalize` on by default only for a model
+/// whose processor supports it.
+#[test]
+fn dry_run_judges_mm_device_do_normalize_by_the_processor() {
+    for (config, tokens, expected) in [
+        (
+            r#"{"model_type":"qwen3_vl","vocab_size":16,"image_token_id":1,"video_token_id":2,"vision_start_token_id":3,"vision_end_token_id":4,"vision_config":{"patch_size":16}}"#,
+            &["<|image_pad|>", "<|video_pad|>"][..],
+            expect![[r#"
+                {"supported":true}
+            "#]],
+        ),
+        (
+            r#"{"model_type":"llama4","vocab_size":16,"image_token_index":4,"vision_config":{"image_size":336,"patch_size":14}}"#,
+            &[
+                "<|image_start|>",
+                "<|image_end|>",
+                "<|image|>",
+                "<|patch|>",
+                "<|tile_x_separator|>",
+                "<|tile_y_separator|>",
+            ][..],
+            expect![[r#"
+                {"supported":false,"reason":"failed to create chat/text backends: multimodal preprocessing error: the Rust frontend can only send normalized `image` pixels for this model; pass --no-mm-device-do-normalize"}
+            "#]],
+        ),
+    ] {
+        let model = tempfile::tempdir().expect("create temp dir");
+        std::fs::write(model.path().join("config.json"), config).expect("write config.json");
+        let vocab: serde_json::Map<_, _> = std::iter::once(&"<unk>")
+            .chain(tokens)
+            .enumerate()
+            .map(|(id, token)| (token.to_string(), json!(id)))
+            .collect();
+        let tokenizer = json!({
+            "version": "1.0",
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"},
+        });
+        std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string())
+            .expect("write tokenizer.json");
+        check(
+            model.path(),
+            json!({"mm_device_do_normalize": true}),
+            expected,
+        );
+    }
+}
+
 #[test]
 fn dry_run_reports_unloadable_model_files() {
     let model = model_without_tokenizer();

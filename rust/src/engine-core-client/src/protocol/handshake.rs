@@ -160,6 +160,10 @@ pub struct EngineCoreReadyResponse {
     /// Whether the engine accepts placeholder metadata without embedding tensors.
     #[serde(default)]
     pub allow_missing_mm_embeddings: bool,
+    /// Whether the engine normalizes image and video pixels itself, taking them
+    /// as raw `uint8`.
+    #[serde(default)]
+    pub mm_device_do_normalize: bool,
     /// Whether the engine receives KV cache transferred from another instance
     /// (`kv_role` is `kv_consumer` or `kv_both`).
     #[serde(default)]

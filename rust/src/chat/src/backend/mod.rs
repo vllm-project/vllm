@@ -119,6 +119,9 @@ pub struct LoadModelBackendsOptions {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Send image and video pixels as the raw `uint8` that an engine with
+    /// `mm_device_do_normalize` normalizes itself.
+    pub mm_device_do_normalize: bool,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
 }

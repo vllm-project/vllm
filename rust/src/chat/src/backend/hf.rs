@@ -61,6 +61,7 @@ impl HfChatBackend {
                 tokenizer.clone(),
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
+                options.mm_device_do_normalize,
                 &options.media_access,
                 &registry.multimodal,
             )?
@@ -351,6 +352,7 @@ mod tests {
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
+                mm_device_do_normalize: false,
                 media_access: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,

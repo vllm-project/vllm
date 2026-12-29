@@ -25,10 +25,8 @@
 //!   kwarg and as the fallback when no sampling info is available.
 //!
 //! Pixels are emitted NORMALIZED (rescale by 1/255, then CLIP mean/std) as
-//! f32: the Rust frontend always launches the engine with
-//! `VLLM_USE_RUST_FRONTEND=1`, which forces `mm_device_do_normalize=False`, so
-//! the model builds `IdentityInputNorm` and pixels would otherwise pass
-//! through unnormalized. Both lanes use the CLIP stats (OPENAI_CLIP_MEAN /
+//! f32, so the engine runs with `mm_device_do_normalize=False` and builds
+//! `IdentityInputNorm`. Both lanes use the CLIP stats (OPENAI_CLIP_MEAN /
 //! OPENAI_CLIP_STD): in the Python serving path the on-device
 //! `FusedMMInputNorm` is built from the image processor config and applies to
 //! `pixel_values` and `pixel_values_videos` alike
