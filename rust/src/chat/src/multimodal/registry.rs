@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
@@ -44,8 +44,37 @@ pub(crate) impl ModelMetadata<'_> {
     }
 }
 
+/// What the Rust frontend does differently for one checkpoint `model_type`,
+/// beyond what its processor spec says.
+#[derive(Clone, Default)]
+pub struct MultimodalOverrides {
+    /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
+    /// count, as Python's `BaseProcessingInfo.default_mm_limits`.
+    pub default_item_limits: HashMap<MmModality, usize>,
+    /// Video metadata the model reads under another key than the processor
+    /// writes, kept on the CPU: processor key → model key.
+    pub renamed_video_metadata: HashMap<String, String>,
+    /// Config fields of the `(start, end)` tokens a video replacement takes the
+    /// place of together with the placeholder, where they surround it.
+    pub video_wrapper: Option<(&'static str, &'static str)>,
+    /// Preprocess the images of a request one by one: the processor pads a batch
+    /// to the largest image, and the model takes each image at its own size.
+    pub separate_images: bool,
+    /// Tokenize the text before, between and after the images as separate
+    /// prompts, each with its own special tokens.
+    pub split_prompt_at_images: bool,
+}
+
+impl MultimodalOverrides {
+    /// The IDs of the `video_wrapper` tokens, if a loaded model has them.
+    pub(crate) fn video_wrapper(&self, metadata: &ModelMetadata<'_>) -> Option<(u32, u32)> {
+        let (start, end) = self.video_wrapper?;
+        Some((metadata.config_u32(&[start])?, metadata.config_u32(&[end])?))
+    }
+}
+
 /// Model-specific multimodal facts: processor specs consulted before the
-/// `llm-multimodal` registry, model type aliases, and default item limits.
+/// `llm-multimodal` registry, model type aliases, and per-model overrides.
 #[derive(Clone, Default)]
 pub struct MultimodalRegistry {
     /// Consulted before the `llm-multimodal` registry, first match in
@@ -53,20 +82,9 @@ pub struct MultimodalRegistry {
     specs: Vec<&'static dyn ModelProcessorSpec>,
     /// Config `model_type` → the `model_type` whose spec it reuses.
     model_type_aliases: HashMap<String, String>,
-    /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
-    /// count, by checkpoint `model_type`.
-    default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
-    /// Video metadata the model reads under another key than the processor
-    /// writes, by checkpoint `model_type`: processor key → model key.
-    renamed_video_metadata: HashMap<String, HashMap<String, String>>,
-    /// Config fields of the `(start, end)` tokens a video replacement takes the
-    /// place of together with the placeholder, by checkpoint `model_type`.
-    video_wrappers: HashMap<String, (String, String)>,
-    /// Checkpoint `model_type`s whose images are preprocessed one by one.
-    separate_images: HashSet<String>,
-    /// Checkpoint `model_type`s whose prompts are split at the images before
-    /// they are tokenized.
-    split_prompts: HashSet<String>,
+    /// By checkpoint `model_type` rather than the resolved spec, which may also
+    /// match a model by its path.
+    overrides: HashMap<String, MultimodalOverrides>,
 }
 
 impl MultimodalRegistry {
@@ -86,59 +104,10 @@ impl MultimodalRegistry {
         self
     }
 
-    /// Cap `modality` at `limit` items per prompt for a checkpoint whose
-    /// config `model_type` is `model_type`, when `--limit-mm-per-prompt` gives
-    /// it no count, as Python's `BaseProcessingInfo.default_mm_limits` does.
-    /// Keyed by `model_type` rather than the resolved spec, which may also
-    /// match a model by its path.
-    pub fn set_default_item_limit(
-        &mut self,
-        model_type: &str,
-        modality: MmModality,
-        limit: usize,
-    ) -> &mut Self {
-        (self.default_item_limits.entry(model_type.to_string()).or_default())
-            .insert(modality, limit);
-        self
-    }
-
-    /// Send the video metadata the processor writes as `key` under `model_key`,
-    /// kept on the CPU, to a checkpoint whose config `model_type` is
-    /// `model_type`.
-    pub fn rename_video_metadata(
-        &mut self,
-        model_type: &str,
-        key: &str,
-        model_key: &str,
-    ) -> &mut Self {
-        (self.renamed_video_metadata.entry(model_type.to_string()).or_default())
-            .insert(key.to_string(), model_key.to_string());
-        self
-    }
-
-    /// For a checkpoint whose config `model_type` is `model_type`, replace a
-    /// video placeholder together with the tokens the config fields `start` and
-    /// `end` name where they surround it, and alone elsewhere.
-    pub fn replace_video_wrapper(&mut self, model_type: &str, start: &str, end: &str) -> &mut Self {
-        self.video_wrappers
-            .insert(model_type.to_string(), (start.to_string(), end.to_string()));
-        self
-    }
-
-    /// Preprocess the images of a request one by one for a checkpoint whose
-    /// config `model_type` is `model_type`: its processor pads a batch to the
-    /// largest image, and the model takes each image at its own size.
-    pub fn preprocess_images_separately(&mut self, model_type: &str) -> &mut Self {
-        self.separate_images.insert(model_type.to_string());
-        self
-    }
-
-    /// Tokenize the text before, between and after the images as separate
-    /// prompts, each with its own special tokens, for a checkpoint whose config
-    /// `model_type` is `model_type`.
-    pub fn split_prompt_at_images(&mut self, model_type: &str) -> &mut Self {
-        self.split_prompts.insert(model_type.to_string());
-        self
+    /// The overrides of the checkpoints whose config `model_type` is
+    /// `model_type`, to fill in.
+    pub fn overrides_mut(&mut self, model_type: &str) -> &mut MultimodalOverrides {
+        self.overrides.entry(model_type.to_string()).or_default()
     }
 
     /// Resolve the model processor spec for one loaded model: a registered
@@ -178,53 +147,13 @@ impl MultimodalRegistry {
             .or_else(|| LLM_MULTIMODAL_REGISTRY.lookup(metadata))
     }
 
-    /// The default item cap per prompt for `modality` of a loaded model, if
-    /// its architecture has one.
-    pub(crate) fn default_item_limit(
-        &self,
-        metadata: &ModelMetadata<'_>,
-        modality: MmModality,
-    ) -> Option<usize> {
-        let model_type = metadata.config_model_type()?;
-        self.default_item_limits.get(model_type)?.get(&modality).copied()
-    }
-
-    /// The model keys of the video metadata a loaded model reads under another
-    /// name, by processor key.
-    pub(crate) fn renamed_video_metadata(
-        &self,
-        metadata: &ModelMetadata<'_>,
-    ) -> HashMap<String, String> {
+    /// The overrides of a loaded model.
+    pub(crate) fn overrides(&self, metadata: &ModelMetadata<'_>) -> MultimodalOverrides {
         metadata
             .config_model_type()
-            .and_then(|model_type| self.renamed_video_metadata.get(model_type))
+            .and_then(|model_type| self.overrides.get(model_type))
             .cloned()
             .unwrap_or_default()
-    }
-
-    /// The `(start, end)` tokens a loaded model's video replacement takes the
-    /// place of together with the placeholder, if any.
-    pub(crate) fn video_wrapper(&self, metadata: &ModelMetadata<'_>) -> Option<(u32, u32)> {
-        let (start, end) = self.video_wrappers.get(metadata.config_model_type()?)?;
-        Some((
-            metadata.config_u32(&[start.as_str()])?,
-            metadata.config_u32(&[end.as_str()])?,
-        ))
-    }
-
-    /// Whether a loaded model's images are preprocessed one by one.
-    pub(crate) fn preprocesses_images_separately(&self, metadata: &ModelMetadata<'_>) -> bool {
-        metadata
-            .config_model_type()
-            .is_some_and(|model_type| self.separate_images.contains(model_type))
-    }
-
-    /// Whether a loaded model's prompts are split at the images before they are
-    /// tokenized.
-    pub(crate) fn splits_prompt_at_images(&self, metadata: &ModelMetadata<'_>) -> bool {
-        metadata
-            .config_model_type()
-            .is_some_and(|model_type| self.split_prompts.contains(model_type))
     }
 }
 
@@ -321,14 +250,18 @@ mod tests {
     }
 
     #[test]
-    fn default_item_limit_is_keyed_by_model_type_and_modality() {
+    fn overrides_are_keyed_by_model_type() {
         let mut registry = MultimodalRegistry::default();
-        registry.set_default_item_limit("test_model_type", MmModality::Video, 7);
+        registry
+            .overrides_mut("test_model_type")
+            .default_item_limits
+            .insert(MmModality::Video, 7);
 
         let tokenizer = TestTokenizer::new(&[]);
         let limit = |model_type: &str, modality| {
             let config = json!({"model_type": model_type});
-            registry.default_item_limit(&metadata_of(&tokenizer, &config), modality)
+            let overrides = registry.overrides(&metadata_of(&tokenizer, &config));
+            overrides.default_item_limits.get(&modality).copied()
         };
         assert_eq!(limit("test_model_type", MmModality::Video), Some(7));
         assert_eq!(limit("test_model_type", MmModality::Image), None);
