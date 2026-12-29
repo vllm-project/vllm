@@ -1116,14 +1116,16 @@ async def async_request_infinity_embeddings(
         else request_func_input.model,
     }
 
-    if request_func_input.prompt:
+    mm_content = request_func_input.multi_modal_content
+    if request_func_input.prompt or not mm_content:
         payload["input"] = request_func_input.prompt
     else:
-        mm_content = request_func_input.multi_modal_content
-        assert isinstance(mm_content, dict)
-
-        mm_type = mm_content["type"]
-        payload["input"] = mm_content[mm_type]["url"]
+        items = mm_content if isinstance(mm_content, list) else [mm_content]
+        mm_type = items[0]["type"]
+        if any(item["type"] != mm_type for item in items):
+            raise ValueError("Infinity embeddings require one modality per request.")
+        urls = [item[mm_type]["url"] for item in items]
+        payload["input"] = urls[0] if len(urls) == 1 else urls
         payload["modality"] = mm_type.split("_", 1)[0]
 
     _update_payload_common(payload, request_func_input)
@@ -1137,7 +1139,7 @@ async def async_request_infinity_embeddings(
         payload=payload,
         headers=headers,
         pbar=pbar,
-        num_input_sequences=_get_num_input_sequences(request_func_input.prompt),
+        num_input_sequences=_get_num_input_sequences(payload.get("input")),
         prompt_len=request_func_input.prompt_len,
     )
 

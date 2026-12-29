@@ -1562,11 +1562,14 @@ vllm bench serve \
 
 #### Multi-modal Embeddings
 
-Unlike generative models which use Completions API or Chat Completions API,
-you should set `--endpoint /v1/embeddings` to use the Embeddings API. The backend to use depends on the model:
+When benchmarking embeddings served by vLLM, set `--endpoint /v1/embeddings` and choose the backend for your model.
 
 - CLIP: `--backend openai-embeddings-clip`
 - VLM2Vec: `--backend openai-embeddings-vlm2vec`
+
+For CLIP served by Infinity, use `--backend infinity-embeddings-clip --endpoint /embeddings`.
+With `--dataset-name custom_image`, each row produces one request that preserves the order of `image_files`.
+Each image counts as a separate input sequence.
 
 For other models, please add your own implementation inside [vllm/benchmarks/lib/endpoint_request_func.py](../../vllm/benchmarks/lib/endpoint_request_func.py) to match the expected instruction format.
 
