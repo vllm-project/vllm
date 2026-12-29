@@ -48,7 +48,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     bind_routed_experts_capturer,
 )
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_pin_memory_available
 
 if TYPE_CHECKING:
@@ -242,9 +242,9 @@ class _ObjectRun:
 @dataclass(slots=True)
 class _WorkerRequestState:
     aux_output_keys: list[str] = field(default_factory=list)
+    # Blocks not in the store: without a key yet, or missing their first rows.
     pending_blocks: list[tuple[int, np.ndarray]] = field(default_factory=list)
     capture_cursor: int | None = None
-    buffer_start: int = 0
     scheduled_cursor: int = 0
     emit_cursor: int = 0
     pending_outputs: int = 0
@@ -684,7 +684,6 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         buffer = self._buffer
         store = self._store
         assert buffer is not None and store is not None
-        block_size = buffer.block_size
 
         # Publish the whole batch before materializing any consumer output.
         materialize_outputs: list[tuple[str, int, int]] = []
@@ -697,8 +696,6 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             capture_cursor = state.capture_cursor
             if capture_cursor is None:
                 capture_cursor = capture_start
-                # KV loaded up to mid-block has no rows here for that block.
-                state.buffer_start = round_up(capture_start, block_size)
 
             assert capture_start >= capture_cursor, (
                 "auxiliary output capture moved backwards"
@@ -710,11 +707,9 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 )
                 capture_start = capture_cursor
 
-            skip = max(state.buffer_start - capture_start, 0)
-
             emit_start = state.emit_cursor
             # Complete blocks without keys remain pending until a hash update.
-            completed = buffer.capture(request_id, capture_start + skip, rows[skip:])
+            completed = buffer.capture(request_id, capture_start, rows)
             token_end = capture_start + len(rows)
             state.capture_cursor = token_end
             state.scheduled_cursor = token_start + num_tokens
@@ -735,32 +730,39 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         self._publish_blocks(block_batches)
 
         for request_id, emit_start, token_end in materialize_outputs:
-            state = self._requests[request_id]
-            stored_end = (
-                min(token_end // block_size, len(state.aux_output_keys)) * block_size
-            )
-            if emit_start < stored_end:
-                first_block = emit_start // block_size
+            rows = self._read_rows(request_id, emit_start, token_end)
+            outputs[request_id] = AuxRequestOutput(emit_start, rows)
+            self._requests[request_id].emit_cursor = token_end
+        return outputs
+
+    def _read_rows(self, request_id: str, position: int, token_end: int) -> np.ndarray:
+        """Copy rows from the blocks the request holds, the others from the store."""
+        store, buffer = self._store, self._buffer
+        assert store is not None and buffer is not None
+        block_size = buffer.block_size
+        state = self._requests[request_id]
+        held = state.pending_blocks + buffer.tail(request_id)
+        parts = []
+        for start, rows in (*held, (token_end, None)):
+            if position < start:
+                first, last = position // block_size, cdiv(start, block_size)
+                assert last <= len(state.aux_output_keys), (
+                    "auxiliary output range is unavailable: "
+                    f"request={request_id}, range=[{position}, {start})"
+                )
                 stored = materialize_routed_experts(
                     store,
-                    state.aux_output_keys[first_block : stored_end // block_size],
+                    state.aux_output_keys[first:last],
                     shape_per_token=buffer.shape_per_token,
                     dtype=buffer.dtype,
                 )
-                local_start = emit_start % block_size
-                rows = stored[local_start : local_start + stored_end - emit_start]
-                if stored_end < token_end:
-                    suffix = buffer.read(
-                        request_id, stored_end, token_end, state.pending_blocks
-                    )
-                    rows = np.concatenate((rows, suffix))
-            else:
-                rows = buffer.read(
-                    request_id, emit_start, token_end, state.pending_blocks
-                )
-            outputs[request_id] = AuxRequestOutput(emit_start, rows)
-            state.emit_cursor = token_end
-        return outputs
+                offset = first * block_size
+                parts.append(stored[position - offset : start - offset])
+                position = start
+            if rows is not None and position < start + len(rows):
+                parts.append(rows[position - start :].copy())
+                position = start + len(rows)
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
     def _publish_blocks(
         self,
@@ -773,14 +775,18 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         assert store is not None and buffer is not None
         ready_batches = []
         for state, completed in batches:
-            blocks = state.pending_blocks + completed
             keyed_end = len(state.aux_output_keys) * buffer.block_size
-            ready = [(start, rows) for start, rows in blocks if start < keyed_end]
-            state.pending_blocks = [
-                (start, buffer.retain_block(rows))
-                for start, rows in blocks
-                if start >= keyed_end
-            ]
+            ready, pending = [], []
+            for start, rows in state.pending_blocks + completed:
+                # Shorter if KV was loaded up to mid-block: only for this request.
+                full = len(rows) == buffer.block_size
+                if full and start < keyed_end:
+                    ready.append((start, rows))
+                elif full or start + len(rows) > state.emit_cursor:
+                    pending.append((start, buffer.retain_block(rows)))
+                else:
+                    buffer.release_block(rows)
+            state.pending_blocks = pending
             if ready:
                 ready_batches.append((state.aux_output_keys, ready))
         if ready_batches or retain_keys or release_keys:
