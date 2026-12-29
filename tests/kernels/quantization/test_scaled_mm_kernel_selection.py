@@ -22,6 +22,7 @@ from vllm.model_executor.kernels.linear import (
     ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
     CutlassFp8BlockLinearKernel,
+    FlashInferFp8LinearKernel,
     Fp8BlockLinearKernel,
     Fp8LinearKernel,
     Fp8LinearLayerConfig,
@@ -222,6 +223,35 @@ def test_cutlass_fp8_block_kernel_can_implement_shapes(
         out_dtype=torch.bfloat16,
     )
     can_impl, _ = CutlassFp8BlockLinearKernel.can_implement(config)
+    assert can_impl is expected
+
+
+@pytest.mark.parametrize(
+    ("is_sm12x", "weight_shape", "expected"),
+    [
+        # Nemotron-3.5-Super-VL TP=1 Mamba-2 in_proj (18560 % 128 == 0)
+        (True, (18560, 4096), True),
+        # Nemotron-3.5-Super-VL TP=2 Mamba-2 in_proj (9280 % 128 == 64)
+        (True, (9280, 4096), False),
+        # Unaligned K on SM12x
+        (True, (4096, 4032), False),
+        # SM100/SM103 does not route through the SM12x blockwise runner
+        (False, (9280, 4096), True),
+    ],
+)
+@patch("vllm.model_executor.kernels.linear.fp8.flashinfer.current_platform")
+def test_flashinfer_fp8_kernel_can_implement_shapes(
+    platform_mock, is_sm12x, weight_shape, expected
+):
+    platform_mock.is_device_capability_family.return_value = is_sm12x
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8StaticTensorSym,
+        activation_quant_key=kFp8StaticTensorSym,
+        weight_shape=weight_shape,
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+    )
+    can_impl, _ = FlashInferFp8LinearKernel.can_implement(config)
     assert can_impl is expected
 
 

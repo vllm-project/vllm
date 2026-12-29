@@ -67,6 +67,18 @@ class FlashInferFp8LinearKernel(Fp8LinearKernel):
         if not (per_tensor_activation_scales and per_tensor_weight_scales):
             return False, "requires per tensor activation and weight scales."
 
+        # FlashInfer's SM12x CUTLASS FP8 runner wraps the blockwise-scaled
+        # kernel (ScaleGranularityN=128, TileK=128) and pads unaligned weights
+        # via torch.zeros + copy_ on every forward pass.
+        n, k = c.weight_shape
+        if current_platform.is_device_capability_family(120) and (
+            n % 128 != 0 or k % 128 != 0
+        ):
+            return (
+                False,
+                f"SM12x needs N and K divisible by 128, got N={n}, K={k}.",
+            )
+
         return True, None
 
     def input_quant_key(self) -> QuantKey | None:
