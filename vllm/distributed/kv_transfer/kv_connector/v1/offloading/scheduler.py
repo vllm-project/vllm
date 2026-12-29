@@ -58,7 +58,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -427,11 +427,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Threshold value for stale jobs. All job ids >= _stale_job_threshold are
         # active jobs.
         self._stale_job_threshold: int = 0
-        # Jobs flushed by a cache reset -> worker reports still due. Their
+        # Jobs flushed by a cache reset awaiting worker reports. Their
         # chunks are released at once, but a worker may still write them (a
         # late DMA) until it reports; the manager learns through
         # on_reset_flushed() once every one has.
-        self._reset_fence: dict[int, int] = {}
+        self._reset_fence: dict[int, TransferJobStatus] = {}
         self._reset_fence_since = 0.0
         self._reset_store_fatal = False
         self._job_statuses: dict[int, TransferJobStatus] = {}
@@ -483,6 +483,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     # synchronization of its own. Declared on the class so an instance built
     # without __init__ still reads None rather than raising.
     _step_region: ExitStack | None = None
+    _stores_protected = False
 
     # ------------------------------------------------------------------
     # Manager exclusion
@@ -521,6 +522,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if region is None:
             return
         self._step_region = None
+        self._stores_protected = False
         region.close()
 
     @contextmanager
@@ -558,6 +560,42 @@ class OffloadingConnectorScheduler(OffloadingParent):
         job_id = self._job_counter
         self._job_counter += 1
         return job_id
+
+    def protect_pending_stores(self, kv_cache_manager: KVCacheManager | None) -> None:
+        """Keep store sources out of this step's unordered load allocations."""
+        if self._stores_protected:
+            return
+        assert self._step_region is not None
+        self._stores_protected = True
+
+        # A preemption can release an ON_COMPUTE source before request_finished
+        # registers its deferred fences. A reset also clears the reuse index.
+        sources = set(self._block_id_to_pending_jobs)
+        for job in self._job_statuses.values():
+            if (
+                job.deferred_fence_block_ids
+                and self._req_status[job.req_id].req.status is RequestStatus.PREEMPTED
+            ):
+                sources.update(job.deferred_fence_block_ids)
+        for job in self._reset_fence.values():
+            sources.update(job.fenced_block_ids or ())
+            sources.update(job.deferred_fence_block_ids or ())
+
+        # These sources can be free before their jobs are built this step.
+        preemption = self._store_handlers.get(StoreTrigger.ON_PREEMPTION)
+        if isinstance(preemption, OnPreemptionStoreHandler):
+            sources.update(preemption.pending_spill_block_ids(self._req_status))
+            sources.discard(0)
+        if self._store_finished_decode:
+            for state in self._req_status.values():
+                if not state.finished_signaled:
+                    for _, block_id, _ in state.finished_boundary_state_offloads:
+                        sources.add(block_id)
+
+        if sources:
+            assert kv_cache_manager is not None
+            kv_cache_manager.touch_block_ids(sources)
+            self._step_region.callback(kv_cache_manager.free_block_ids, sources)
 
     def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
         for bid in block_ids or ():
@@ -2723,8 +2761,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if job_id < self._stale_job_threshold:
                 if job_id in self._reset_fence:
                     self._reset_store_fatal |= job_id in meta.fatal_jobs
-                    self._reset_fence[job_id] -= count
-                    if self._reset_fence[job_id] <= 0:
+                    self._reset_fence[job_id].pending_count -= count
+                    if self._reset_fence[job_id].pending_count <= 0:
                         del self._reset_fence[job_id]
                         if not self._reset_fence and self._reset_store_fatal:
                             logger.warning_once(
@@ -3025,10 +3063,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter
         if self._job_statuses:
-            self._reset_fence.update(
-                (job_id, job.pending_count)
-                for job_id, job in self._job_statuses.items()
-            )
+            self._reset_fence.update(self._job_statuses)
             self._reset_store_fatal |= any(
                 job.fatal for job in self._job_statuses.values()
             )

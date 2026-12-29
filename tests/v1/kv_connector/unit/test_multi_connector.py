@@ -22,7 +22,7 @@ from tests.v1.kv_connector.unit.utils import (
     maybe_update_block_size,
     set_mtp_config,
 )
-from vllm import LLM, SamplingParams
+from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -383,6 +383,10 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         self.last_blocks: KVCacheBlocks | None = None
         self.lookups = []
         self.completions = KVConnectorTransferResults()
+
+    @property
+    def has_unordered_loads(self):
+        return self.options.get("unordered", super().has_unordered_loads)
 
     @property
     def supports_load_range(self):
@@ -816,13 +820,15 @@ def test_cpu_offload_tiering_supports_range_loads():
 
 
 @pytest.fixture
-def range_scheduler(request):
-    def prepare(*, cpu_index=0, sync_load_budget_bytes=0):
+def pending_range_store(request):
+    def prepare(*, cpu_index, unordered, sync_load_budget_bytes=0):
         peer_first = cpu_index == 1
+        peer_end = 32 if peer_first else 63
         config = _cpu_range_config(
             {
-                "lookup_responses": [0, 0, 32] if peer_first else [0, 0, 63],
+                "lookup_responses": [0, 0, peer_end, peer_end],
                 "source": CacheHitSource.P2P,
+                "unordered": unordered,
             },
             cpu_index=cpu_index,
             sync_load_budget_bytes=sync_load_budget_bytes,
@@ -867,12 +873,26 @@ def range_scheduler(request):
         length = 64 if peer_first else 63
         req = create_request(num_tokens=length, common_prefix_len=length)
         scheduler.add_request(req)
-        output = scheduler.schedule()
-        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         multi = scheduler.connector
         assert isinstance(multi, MultiConnector)
         peer = multi.sub_connectors[1 - cpu_index]
         assert isinstance(peer, RangeTransport)
+        return scheduler, req, peer, store_id, store
+
+    return prepare
+
+
+@pytest.fixture
+def range_scheduler(pending_range_store):
+    def prepare(*, cpu_index=0, sync_load_budget_bytes=0):
+        # An ordered peer can reuse the source behind a compute-stream wait.
+        scheduler, req, peer, store_id, store = pending_range_store(
+            cpu_index=cpu_index,
+            unordered=False,
+            sync_load_budget_bytes=sync_load_budget_bytes,
+        )
+        output = scheduler.schedule()
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         meta = output.kv_connector_metadata
         assert isinstance(meta, MultiKVConnectorMetadata)
         cpu = meta.metadata[cpu_index]
@@ -883,6 +903,33 @@ def range_scheduler(request):
         return scheduler, req, output, peer, cpu, blocks, store_id, store
 
     return prepare
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("cpu_index", [0, 1])
+def test_unordered_split_load_waits_for_pending_store(pending_range_store, cpu_index):
+    """Neither half of a split load can start until the peer can safely write."""
+    scheduler, req, peer, store_id, _ = pending_range_store(
+        cpu_index=cpu_index, unordered=True
+    )
+    blocked = scheduler.schedule()
+    assert req.status == RequestStatus.WAITING
+    assert not blocked.kv_connector_metadata.pending_async_loads
+    assert not blocked.kv_connector_metadata.metadata[cpu_index].load_jobs
+
+    done = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+    reports = (None, done) if cpu_index else (done, None)
+    scheduler.update_from_output(
+        blocked,
+        create_model_runner_output(
+            [], kv_connector_worker_meta=MultiKVConnectorWorkerMetadata(reports)
+        ),
+    )
+    ready = scheduler.schedule()
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert ready.kv_connector_metadata.pending_async_loads == {req.request_id: (0, 1)}
+    assert ready.kv_connector_metadata.metadata[cpu_index].load_jobs
+    assert peer.loads[-1] == (KVLoadRange(0, 32) if cpu_index else KVLoadRange(32, 63))
 
 
 def _finish_range_load(scheduler, req, output, report, *, failed=False):
@@ -1472,6 +1519,65 @@ def test_failed_load_with_persistent_hit_makes_progress(
     scheduler.add_request(next_request)
     scheduler.schedule()
     assert next_request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+@pytest.mark.timeout(180)
+def test_unordered_receive_cannot_take_a_queued_store_source(vllm_runner, monkeypatch):
+    """The first step after X finishes submits its store. Y must not own X's
+    blocks at the start of that step, even if Y is subsequently cancelled."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "OffloadingConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"cpu_bytes_to_use": 64 << 20},
+                },
+                {
+                    "kv_connector": "RangeTransport",
+                    "kv_connector_module_path": __name__,
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"lookup_responses": [0, 64, 0]},
+                },
+            ]
+        },
+    )
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        revision="c1899de289a04d12100db370d81485cdf75e47ca",
+        block_size=16,
+        max_model_len=80,
+        max_num_seqs=1,
+        num_gpu_blocks_override=6,
+        kv_cache_memory_bytes=128 << 20,
+        kv_transfer_config=transfer,
+        enable_prefix_caching=True,
+        async_scheduling=False,
+        enforce_eager=True,
+    ) as runner:
+        llm = runner.llm
+        engine = llm.llm_engine
+        client = engine.engine_core
+        assert isinstance(client, InprocClient)
+        scheduler = client.engine_core.scheduler
+        assert isinstance(scheduler, Scheduler)
+        params = SamplingParams(temperature=0, max_tokens=1)
+        x = TokensPrompt(prompt_token_ids=[3] * 65)
+        y = TokensPrompt(prompt_token_ids=[7] * 65)
+        (cold,) = llm.generate(x, params, use_tqdm=False)
+        reader = engine.add_request("reader", y, params)
+        engine.step()
+        assert scheduler.kv_cache_manager.get_block_ids(reader) == ([],)
+        engine.abort_request(["reader"])
+
+        assert llm.reset_prefix_cache()
+        (restored,) = llm.generate(x, params, use_tqdm=False)
+        assert restored.num_cached_tokens == 64
+        assert restored.outputs[0].token_ids == cold.outputs[0].token_ids
 
 
 @pytest.mark.parametrize("load_policy", ["first_hit", "range_aware"])

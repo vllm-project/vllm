@@ -630,6 +630,15 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def protect_pending_stores(self) -> None:
+        """Protect store sources before an unordered load allocates its blocks.
+
+        MultiConnector may call this more than once per scheduling step.
+        Temporary references can be released in build_connector_meta,
+        including when allocation failed.
+        """
+        return
+
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         """KV cache groups restored by this connector's load for `request`.
 

@@ -17,6 +17,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _full_attention_spec,
     _make_kv_cache_config,
@@ -55,6 +56,7 @@ from tests.v1.kv_connector.unit.utils import (
 from tests.v1.spec_decode.utils import attach_speculator_config
 from vllm import SamplingParams
 from vllm.config import (
+    CacheConfig,
     KVEventsConfig,
     KVTransferConfig,
     ParallelConfig,
@@ -68,6 +70,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
     MultiKVConnectorMetadata,
+    MultiKVConnectorWorkerMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    NixlConnectorMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
     scheduler as scheduler_module,
@@ -4004,6 +4010,118 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
         assert not offload_meta.load_jobs
         assert counts == (4, 4)
         assert all(manager.primary_tier.is_evictable(key) for key in keys)
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "trigger,release",
+    [
+        ("on_compute", "finish"),
+        ("on_compute", "reset"),
+        ("on_compute", "preempt"),
+        ("on_preemption", "preempt"),
+    ],
+)
+@pytest.mark.parametrize(
+    "connector,offload_idx", [("NixlConnector", 1), ("NixlPushConnector", 0)]
+)
+@patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
+def test_nixl_cannot_overwrite_a_pending_store(
+    trigger, release, connector, offload_idx
+):
+    """A NIXL receive can write before the compute stream reaches its wait."""
+    children: list[dict[str, Any]] = [
+        {"kv_connector": connector, "kv_role": "kv_consumer"}
+    ]
+    children.insert(
+        offload_idx,
+        {
+            "kv_connector": "OffloadingConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "cpu_bytes_to_use": 16 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+                "store_trigger": trigger,
+            },
+        },
+    )
+    config = create_test_vllm_config(
+        cache_config=CacheConfig(block_size=4),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": children},
+        ),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.scheduler_config.async_scheduling = False
+    config.parallel_config.tensor_parallel_size = 2
+    config.parallel_config.world_size = 2
+    scheduler = create_scheduler(config, num_blocks=5)
+    try:
+        # Fill all four usable blocks. Finish or preempt without acknowledging
+        # the store, so any remote prefill would overwrite a source block.
+        preempt = release == "preempt"
+        writer = create_request(
+            request_id=1, num_tokens=16, block_size=4, max_tokens=2 if preempt else 1
+        )
+        scheduler.add_request(writer)
+        jobs: set[int] = set()
+        steps = [[writer], []] if preempt else [[writer]]
+        for running in steps:
+            output = scheduler.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, MultiKVConnectorMetadata)
+            offload = meta.metadata[offload_idx]
+            assert isinstance(offload, OffloadingConnectorMetadata)
+            jobs.update(offload.store_jobs)
+            scheduler.update_from_output(output, create_model_runner_output(running))
+        assert writer.status == (
+            RequestStatus.PREEMPTED if preempt else RequestStatus.FINISHED_LENGTH_CAPPED
+        )
+        (job_id,) = jobs
+        if release == "reset":
+            assert scheduler.reset_connector_cache()
+
+        reader = create_request(
+            request_id=2,
+            num_tokens=16,
+            block_size=4,
+            do_remote_prefill=True,
+            num_remote_blocks=4,
+        )
+        assert reader.kv_transfer_params is not None
+        reader.kv_transfer_params["transfer_id"] = "remote-prefill"
+        scheduler.add_request(reader)
+        # Either D rank can authorize the peer to write both ranks.
+        for _ in range(2):
+            output = scheduler.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, MultiKVConnectorMetadata)
+            nixl = meta.metadata[1 - offload_idx]
+            assert isinstance(nixl, NixlConnectorMetadata)
+            assert reader.request_id not in nixl.reqs_to_recv
+            assert reader.request_id not in nixl.push_registrations
+            ack = OffloadingWorkerMetadata(completed_jobs={job_id: 1})
+            reports = (None, ack) if offload_idx else (ack, None)
+            scheduler.update_from_output(
+                output,
+                create_model_runner_output(
+                    [], kv_connector_worker_meta=MultiKVConnectorWorkerMetadata(reports)
+                ),
+            )
+
+        if preempt:
+            scheduler.finish_requests(writer.request_id, RequestStatus.FINISHED_ABORTED)
+        meta = scheduler.schedule().kv_connector_metadata
+        assert isinstance(meta, MultiKVConnectorMetadata)
+        nixl = meta.metadata[1 - offload_idx]
+        assert isinstance(nixl, NixlConnectorMetadata)
+        recv = nixl.reqs_to_recv[reader.request_id]
+        assert set(recv.local_block_ids[0]) == {1, 2, 3, 4}
+        if connector == "NixlPushConnector":
+            assert reader.request_id in nixl.push_registrations
     finally:
         scheduler.shutdown()
 

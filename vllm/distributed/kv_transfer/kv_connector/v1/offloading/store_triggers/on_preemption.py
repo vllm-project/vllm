@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 
 from typing_extensions import override
 
@@ -32,6 +32,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     StoreTrigger,
 )
+from vllm.v1.request import RequestStatus
 
 logger = init_logger(__name__)
 
@@ -74,6 +75,16 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     @override
     def reset(self) -> None:
         self._last_computed_tokens.clear()
+
+    def pending_spill_block_ids(
+        self, req_states: Mapping[ReqId, RequestOffloadState]
+    ) -> Iterator[int]:
+        """A cache reset can preempt a request before the next allocation."""
+        for req_id in self._last_computed_tokens:
+            state = req_states[req_id]
+            if state.req.status is RequestStatus.PREEMPTED and not state.transfer_jobs:
+                for group in state.group_states:
+                    yield from group.block_ids
 
     @override
     def first_live_chunk_idx(

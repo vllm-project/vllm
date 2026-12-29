@@ -253,6 +253,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             load_start_token=load_range.start_token,
         )
 
+    def protect_pending_stores(self) -> None:
+        self.scheduler.protect_pending_stores(self._kv_cache_manager)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:

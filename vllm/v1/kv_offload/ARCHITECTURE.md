@@ -109,11 +109,15 @@ search for `from vllm` under the package and fix the one you touch.
 1. `add_request` → `OffloadingConnector.on_new_request` creates the per-request
    state and calls `manager.on_new_request`.
 2. `get_num_new_matched_tokens` → connector lookup → `manager.lookup` /
-   `commit_hits`. The scheduler gets a hit length, not storage detail.
+   `commit_hits`. If a hit can write outside compute-stream ordering,
+   `MultiConnector` calls `protect_pending_stores` before allocation.
+   The offload adapter holds temporary GPU references to exposed store
+   sources. The allocator can use other blocks or retry the request later.
 3. `allocate_slots` → `update_state_after_alloc` → `manager.prepare_load`; the
    adapter builds a load spec of destination block ids.
-4. `build_connector_meta` packs load/store jobs and calls
-   `manager.on_schedule_end`.
+4. `build_connector_meta` packs load/store jobs, calls `manager.on_schedule_end`
+   and releases the step's temporary references even if allocation failed.
+   Pending stores remain tracked until all workers report completion.
 5. `handle_preemptions` submits stores that must complete before block reuse
    and fences compute on their completion, then drains previously queued
    `ON_COMPUTE` stores and any remaining background `ON_PREEMPTION` stores
