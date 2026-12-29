@@ -7,7 +7,7 @@ from functools import partial
 import numpy as np
 import pytest
 
-from tests.v1.kv_offload.conftest import positions_for
+from tests.v1.kv_offload.conftest import flatten_stats, positions_for
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LoadStoreSpec,
@@ -147,7 +147,7 @@ def check_split_usage_stats(
 ):
     stats = manager.get_stats()
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == pytest.approx(
         write
     )
@@ -772,10 +772,10 @@ def test_filter_reused_manager_reports_stores_skipped_counter():
     )
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 3
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 3
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 0
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 0
 
 
 def test_cpu_manager_reports_no_config_info_without_info():
@@ -794,7 +794,7 @@ def test_cpu_manager_reports_cache_usage_gauge():
     def check_usage_stats(manager: CPUOffloadingManager, value: float):
         stats = manager.get_stats()
         assert stats is not None
-        assert stats.reduce()[
+        assert flatten_stats(stats)[
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC
         ] == pytest.approx(value)
 
@@ -852,7 +852,7 @@ def test_cpu_manager_reports_allocation_size_histogram():
     stats = manager.get_stats()
 
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"] == 2
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_sum"] == 3
 
@@ -861,7 +861,7 @@ def test_cpu_manager_reports_allocation_size_histogram():
     second_stats = manager.get_stats()
     assert second_stats is not None
     assert f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count" not in (
-        second_stats.reduce()
+        flatten_stats(second_stats)
     )
 
 
@@ -936,7 +936,7 @@ def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
     stats = manager.get_stats()
 
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"] == 1
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_sum"] == 3
 
@@ -967,7 +967,7 @@ def test_cpu_manager_reports_allocation_size_of_a_trimmed_store():
     stats = manager.get_stats()
 
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"] == 1
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_sum"] == 1
 
@@ -1721,6 +1721,37 @@ class TestARCPolicy:
         # target should have increased
         assert arc_policy.target_t1_size > initial_target
 
+    @pytest.mark.parametrize("ghost_list", ["b1", "b2"])
+    def test_ghost_hit_moves_to_t2(self, ghost_list: str):
+        """A chunk stored again after its eviction was accessed before."""
+        cpu_manager, arc_policy = self._make_manager(num_chunks=1, enable_events=False)
+        key, other = to_keys([1, 2])
+        store_independent_keys(cpu_manager, [key])
+        if ghost_list == "b2":
+            reuse_keys(cpu_manager, [key])
+        store_independent_keys(cpu_manager, [other])
+        assert key in getattr(arc_policy, ghost_list)
+
+        ctx = make_req_context("ghost-hit")
+        trigger = StoreTrigger.ON_COMPUTE
+        assert cpu_manager.prepare_store([key], [16], ctx, trigger=trigger) is not None
+        cpu_manager.complete_store([key], [16], ctx, trigger=trigger)
+        # like any reuse, it counts when the request finishes
+        assert key in arc_policy.t1
+
+        cpu_manager.on_request_finished(ctx)
+        assert key in arc_policy.t2
+        assert key not in arc_policy.t1
+
+    def test_returning_chunk_outlives_one_off_chunks(self):
+        cpu_manager, arc_policy = self._make_manager(num_chunks=2, enable_events=False)
+        returning, *one_off = to_keys(range(1, 8))
+        store_independent_keys(cpu_manager, [returning, *one_off[:2]])
+        assert returning in arc_policy.b1
+
+        store_independent_keys(cpu_manager, [returning, *one_off[2:]])
+        assert arc_policy.get(returning) is not None
+
     def test_t1_t2_eviction_policy(self):
         """Tests that ARC evicts from T1 or T2 based on target_t1_size.
         If |T1| >= target_t1_size, evict from T1, otherwise from T2.
@@ -2324,7 +2355,7 @@ def test_store_threshold_does_not_count_retries_of_a_failed_offer(
     assert manager.counts[cold] == 1
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
 
 @pytest.mark.parametrize("store_threshold", [2, 3])
@@ -2365,7 +2396,7 @@ def test_store_threshold_counts_a_key_once_per_request(store_threshold: int):
     assert manager.counts[cold] == 1
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
     manager.prepare_store(
         [cold], [16], make_req_context("other"), trigger=StoreTrigger.ON_COMPUTE
@@ -2415,7 +2446,7 @@ def test_reset_cache_preserves_store_threshold_counts_and_deduplicates_live_requ
     assert manager.counts == {key: 1}
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
     # A distinct request after reset still benefits from the preserved history.
     other_req_after_reset = manager.prepare_store(
@@ -2926,8 +2957,8 @@ def test_arc_ghost_hit_adapts_once_per_request_before_insertion():
         [ghost_key], [16], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     manager.on_request_finished(ghost_ctx)
-    assert ghost_key in policy.t1
-    assert ghost_key not in policy.t2
+    assert ghost_key in policy.t2
+    assert ghost_key not in policy.t1
 
 
 def test_arc_pending_chunk_is_not_a_frequency_hit():

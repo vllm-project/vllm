@@ -106,9 +106,6 @@ async def test_chat_completion_render_with_base64_image_url(
         assert p["length"] > 0
 
 
-@pytest.mark.skip_rust_frontend(
-    "its local media error does not name --allowed-local-media-path"
-)
 @pytest.mark.asyncio
 async def test_chat_completion_render_allowed_media_domains_ignore_case(
     vision_client,
@@ -141,6 +138,9 @@ async def test_chat_completion_render_allowed_media_domains_ignore_case(
     assert response.json()["features"]["mm_hashes"]["image"]
 
 
+@pytest.mark.skip_rust_frontend(
+    "its local media error does not name --allowed-local-media-path"
+)
 @pytest.mark.asyncio
 async def test_chat_completion_render_rejects_local_file_when_disabled(
     vision_client,
