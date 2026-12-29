@@ -258,6 +258,48 @@ class TestCustomToolStreaming:
         assert done.id.startswith("ctc_")
         assert events[0].item.call_id == done.call_id
 
+    def test_namespaced_custom_tool_events(self):
+        processor = SimpleStreamingEventProcessor(
+            tools=[
+                NamespaceTool(
+                    type="namespace",
+                    name="crm",
+                    description="CRM",
+                    tools=[CustomTool(type="custom", name="apply_patch")],
+                )
+            ]
+        )
+        events = _run_through_processor(
+            processor,
+            DeltaMessage(
+                tool_calls=[
+                    _make_tool_call(
+                        0, name="crm__apply_patch", arguments='{"input": "patch"}'
+                    )
+                ]
+            ),
+        )
+        events += processor.close_current()
+
+        assert [e.type for e in events] == [
+            "response.output_item.added",
+            "response.custom_tool_call_input.delta",
+            "response.custom_tool_call_input.done",
+            "response.output_item.done",
+        ]
+        added, done = events[0].item, events[-1].item
+        assert isinstance(done, ResponseCustomToolCall)
+        assert (added.type, added.name, added.namespace) == (
+            "custom_tool_call",
+            "apply_patch",
+            "crm",
+        )
+        assert (done.name, done.namespace, done.input) == (
+            "apply_patch",
+            "crm",
+            "patch",
+        )
+
     def test_unrelated_keys_are_not_streamed_as_payload(self):
         """Review repro: chunks of an object whose input key arrives last must
         not leak fragments of other keys into the payload."""

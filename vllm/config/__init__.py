@@ -30,6 +30,7 @@ from vllm.config.model import (
     str_dtype_to_torch_dtype,
     try_match_architecture_defaults,
 )
+from vllm.config.model_share import ModelShareConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.offload import (
@@ -38,7 +39,7 @@ from vllm.config.offload import (
     PrefetchOffloadConfig,
     UVAOffloadConfig,
 )
-from vllm.config.parallel import EPLBConfig, ParallelConfig
+from vllm.config.parallel import EPLBConfig, ParallelConfig, ParallelGroup
 from vllm.config.pooler import PoolerConfig
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.reasoning import ReasoningConfig
@@ -114,6 +115,8 @@ __all__ = [
     "iter_architecture_defaults",
     "str_dtype_to_torch_dtype",
     "try_match_architecture_defaults",
+    # From vllm.config.model_share
+    "ModelShareConfig",
     # From vllm.config.multimodal
     "MultiModalConfig",
     # From vllm.config.observability
@@ -126,6 +129,7 @@ __all__ = [
     # From vllm.config.parallel
     "EPLBConfig",
     "ParallelConfig",
+    "ParallelGroup",
     # From vllm.config.pooler
     "PoolerConfig",
     # From vllm.config.reasoning

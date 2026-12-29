@@ -12,15 +12,20 @@ import torch.multiprocessing as mp
 from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
+_cuda_sm12x = (
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+)
+
 _is_rocm = current_platform.is_rocm()
 if not (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
-    or current_platform.is_device_capability_family(120)
+    or _cuda_sm12x
     or (_is_rocm and is_supported_rocm_arch())
 ):
     pytest.skip(
-        "Inkling2 requires Hopper, Blackwell, gfx942 or gfx950", allow_module_level=True
+        "Inkling2 requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
+        allow_module_level=True,
     )
 
 from vllm.models.inkling2 import (  # noqa: E402
