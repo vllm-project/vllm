@@ -9,6 +9,7 @@ import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.sched.slot_aware_prefill import SlotAwarePrefillScheduler
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
@@ -1015,3 +1016,113 @@ def test_pp_microbatch_cap_progress(unchunked: str | None):
         steps.append(scheduler.schedule().total_num_scheduled_tokens)
     assert sum(steps) == 400 and 0 not in steps
     assert not unchunked or steps == [400]
+
+
+@pytest.mark.parametrize(
+    "scheduler_cls, expected",
+    [(AsyncScheduler, 2), (SlotAwarePrefillScheduler, 3)],
+)
+def test_pending_final_prefills_hold_active_slots(scheduler_cls, expected):
+    scheduler = create_scheduler(
+        scheduler_cls=scheduler_cls,
+        async_scheduling=True,
+        max_num_seqs=8,
+        max_num_active_seqs=4,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        kv_role="kv_producer",
+    )
+    requests = create_requests(num_requests=5, num_tokens=8, max_tokens=1)
+    for req in requests[:2]:
+        scheduler.add_request(req)
+    first = scheduler.schedule()
+    for req in requests[2:]:
+        scheduler.add_request(req)
+
+    # Mirror the choice EngineCore makes with one batch in flight.
+    if not scheduler.should_schedule():
+        scheduler.update_from_output(first, _make_model_runner_output(first))
+    assert scheduler.should_schedule()
+    second = scheduler.schedule()
+    assert list(second.num_scheduled_tokens) == [
+        r.request_id for r in requests[2 : 2 + expected]
+    ]
+
+
+@pytest.mark.parametrize(
+    "waiting, last_max_tokens, role",
+    [(2, 1, "kv_producer"), (3, 2, "kv_producer"), (3, 1, "kv_both")],
+)
+def test_keep_prefill_overlap(waiting, last_max_tokens, role):
+    scheduler = create_scheduler(
+        scheduler_cls=SlotAwarePrefillScheduler,
+        async_scheduling=True,
+        max_num_seqs=4,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        kv_role=role,
+    )
+    reqs = create_requests(num_requests=1 + waiting, num_tokens=8, max_tokens=1)
+    (last,) = create_requests(
+        num_requests=1, num_tokens=8, max_tokens=last_max_tokens, req_ids=["last"]
+    )
+    scheduler.add_request(reqs[0])
+    scheduler.add_request(last)
+    scheduler.schedule()
+    for req in reqs[1:]:
+        scheduler.add_request(req)
+    assert scheduler.should_schedule()
+
+
+@pytest.mark.parametrize(
+    "scheduler_cls, waiting, expected, deferrals",
+    [
+        (AsyncScheduler, 32, [6, 2] * 4, 0),
+        (SlotAwarePrefillScheduler, 32, [8] * 4, 1),
+        (AsyncScheduler, 6, [6], 0),
+        (SlotAwarePrefillScheduler, 6, [6], 0),
+    ],
+)
+def test_prefill_batch_sequence(scheduler_cls, waiting, expected, deferrals):
+    """Check whether a partial batch keeps splitting an existing backlog."""
+    scheduler = create_scheduler(
+        scheduler_cls=scheduler_cls,
+        async_scheduling=True,
+        max_num_seqs=16,
+        max_num_active_seqs=8,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        kv_role="kv_producer",
+    )
+    requests = create_requests(num_requests=2 + waiting, num_tokens=8, max_tokens=1)
+    for req in requests[:2]:
+        scheduler.add_request(req)
+    first = scheduler.schedule()
+    assert list(first.num_scheduled_tokens) == [r.request_id for r in requests[:2]]
+    pending = deque([first])
+    for req in requests[2:]:
+        scheduler.add_request(req)
+
+    batches = []
+    ids = []
+    deferred = 0
+    # Mirror EngineCore's two-deep FIFO, including steps with no scheduled tokens.
+    for _ in range(2 * len(requests)):
+        if scheduler.get_num_unfinished_requests() == 0:
+            break
+        if scheduler.should_schedule():
+            step = scheduler.schedule()
+            pending.append(step)
+            assert len(scheduler.running) <= 8
+            if step.num_scheduled_tokens:
+                batches.append(len(step.num_scheduled_tokens))
+                ids.extend(step.num_scheduled_tokens)
+            if len(pending) < 2:
+                continue
+        else:
+            deferred += 1
+        oldest = pending.popleft()
+        scheduler.update_from_output(oldest, _make_model_runner_output(oldest))
+
+    assert batches == expected
+    assert deferred == deferrals
+    assert ids == [r.request_id for r in requests[2:]]
+    assert scheduler.get_num_unfinished_requests() == 0
+    assert all(r.num_output_tokens == 1 for r in requests)

@@ -52,6 +52,19 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
 
+## Batching when active requests limit prefill
+
+A dedicated KV producer can have queued prompts while requests awaiting their final results still count toward `--max-num-active-seqs`. With eight slots and two pending requests, the scheduler can admit only six new prompts.
+
+To let the producer apply those results before choosing another batch, add these options to the producer command with pipeline and data parallel sizes of one.
+
+```bash
+--async-scheduling \
+--scheduler-cls vllm.v1.core.sched.slot_aware_prefill.SlotAwarePrefillScheduler
+```
+
+The scheduler defers admission when some slots are free, more requests are waiting than fit, and all running requests have submitted their last step. Waiting can delay the first prompts and reduce overlap. Check TTFT and throughput on your workload, especially when token or KV cache capacity limits the batch. Remove the scheduler override to restore the default behavior.
+
 ## Benchmarking long-prefix prefill
 
 `PrefillBenchConnector` fills a synthetic KV prefix so a fixed prompt suffix can attend to a long context.
