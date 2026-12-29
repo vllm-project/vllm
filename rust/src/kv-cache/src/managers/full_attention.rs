@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Independent `FullAttentionManager` and `RswaManager` implementations
+//! Full attention and Reference Sliding Window Attention (R-SWA)
 //! (mirroring `FullAttentionManager` / `RSWAManager` in
 //! `vllm/v1/core/single_type_kv_cache_manager.py`).
 
@@ -11,17 +11,17 @@ use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
 use crate::error::{Result, bail_invalid_config};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
-    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
-    apply_consumer_cow, cache_full_blocks_in_table, estimate_table_cached_tokens,
-    record_table_blocks_for_zeroing, remove_blocks_in_range_early_stop, scan_groups_forward,
-    standard_blocks_to_allocate,
+    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, SingleTypeManager,
+    StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
+    cache_full_blocks_in_table, estimate_table_cached_tokens, record_table_blocks_for_zeroing,
+    remove_blocks_in_range, scan_groups_forward, standard_blocks_to_allocate,
 };
 
 pub(crate) struct FullAttentionManager {
     group_id: usize,
     block_size: usize,
     max_admission_blocks: usize,
+    rswa_window: Option<usize>,
     requests: FxHashMap<ReqId, CachedBlockState>,
     partial_hits: FxHashMap<ReqId, (usize, u32)>,
 }
@@ -31,7 +31,11 @@ impl FullAttentionManager {
         group_id: usize,
         block_size: usize,
         max_admission_blocks: usize,
+        rswa_window: Option<usize>,
     ) -> Result<Self> {
+        if rswa_window == Some(0) {
+            bail_invalid_config!("R-SWA groups require a positive rswa_window");
+        }
         if block_size == 0 {
             bail_invalid_config!("group {group_id} block size must be positive");
         }
@@ -39,6 +43,7 @@ impl FullAttentionManager {
             group_id,
             block_size,
             max_admission_blocks,
+            rswa_window,
             requests: FxHashMap::default(),
             partial_hits: FxHashMap::default(),
         })
@@ -59,6 +64,7 @@ impl SingleTypeManager for FullAttentionManager {
         pool: &BlockPool,
         _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
+        computed_blocks: &BlockTable,
     ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
@@ -74,6 +80,7 @@ impl SingleTypeManager for FullAttentionManager {
             0,
             true,
             p,
+            computed_blocks,
         )
     }
 
@@ -202,26 +209,32 @@ impl SingleTypeManager for FullAttentionManager {
         Ok(())
     }
 
-    fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        Some(self)
-    }
-}
-
-impl PrefixCacheManager for FullAttentionManager {
-    fn is_prefix_cache_enabled(&self) -> bool {
-        true
-    }
-
     fn lookup_key(&self) -> Option<LookupKey> {
         Some(LookupKey::FullAttention(self.block_size))
     }
 
     fn needs_prompt_metadata(&self, enable_caching: bool, hash_block_size: usize) -> bool {
-        enable_caching && self.block_size != hash_block_size
+        self.rswa_window.is_some() || (enable_caching && self.block_size != hash_block_size)
+    }
+
+    fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        req_id: ReqId,
+        processed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        let (Some(window), Some(prompt_tokens)) = (self.rswa_window, num_prompt_tokens) else {
+            return Ok(());
+        };
+        let Some(state) = self.requests.get_mut(&req_id) else {
+            return Ok(());
+        };
+        // R-SWA frees only whole blocks between the prompt and the decode window.
+        let first_gap = prompt_tokens.div_ceil(self.block_size);
+        let last_gap = prompt_tokens.max(processed_tokens.saturating_sub(window)) / self.block_size;
+        remove_blocks_in_range(pool, &mut state.table, first_gap, last_gap)
     }
 
     fn find_longest_cache_hit_groups(
@@ -386,234 +399,5 @@ impl PrefixCacheManager for FullAttentionManager {
                 .get(&req_id)
                 .map_or(0, |r| estimate_table_cached_tokens(pool, &r.table)),
         )
-    }
-}
-
-/// R-SWA manager: composes `FullAttentionManager` and adds prompt-to-window
-/// gap eviction on `remove_skipped_blocks`.
-pub(crate) struct RswaManager {
-    inner: FullAttentionManager,
-    rswa_window: usize,
-}
-
-impl RswaManager {
-    pub(crate) fn new(
-        group_id: usize,
-        block_size: usize,
-        rswa_window: usize,
-        max_admission_blocks: usize,
-    ) -> Result<Self> {
-        if rswa_window == 0 {
-            bail_invalid_config!("R-SWA groups require a positive rswa_window");
-        }
-        Ok(Self {
-            inner: FullAttentionManager::new(group_id, block_size, max_admission_blocks)?,
-            rswa_window,
-        })
-    }
-}
-
-impl SingleTypeManager for RswaManager {
-    fn block_size(&self) -> usize {
-        self.inner.block_size()
-    }
-
-    fn max_admission_blocks(&self) -> usize {
-        self.inner.max_admission_blocks()
-    }
-
-    fn get_num_blocks_to_allocate(
-        &self,
-        pool: &BlockPool,
-        coord: &CoordConfig,
-        p: &AllocCheckContext<'_>,
-    ) -> Result<usize> {
-        self.inner.get_num_blocks_to_allocate(pool, coord, p)
-    }
-
-    fn add_local_computed_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        computed: &BlockTable,
-        num_local_computed_tokens: usize,
-        num_external_computed_tokens: usize,
-    ) -> Result<()> {
-        self.inner.add_local_computed_blocks(
-            pool,
-            coord,
-            req_id,
-            computed,
-            num_local_computed_tokens,
-            num_external_computed_tokens,
-        )
-    }
-
-    fn allocate_external_computed_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        num_local_computed_tokens: usize,
-        num_external_computed_tokens: usize,
-        num_tokens_main_model: usize,
-        skip_zeroing: bool,
-    ) -> Result<()> {
-        self.inner.allocate_external_computed_blocks(
-            pool,
-            outputs,
-            coord,
-            req_id,
-            num_local_computed_tokens,
-            num_external_computed_tokens,
-            num_tokens_main_model,
-            skip_zeroing,
-        )
-    }
-
-    fn allocate_new_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        request_id: &str,
-        num_tokens: usize,
-        num_tokens_main_model: usize,
-        num_encoder_tokens: usize,
-        reachable_boundaries: &[usize],
-    ) -> Result<Option<BlockTable>> {
-        self.inner.allocate_new_blocks(
-            pool,
-            outputs,
-            coord,
-            req_id,
-            request_id,
-            num_tokens,
-            num_tokens_main_model,
-            num_encoder_tokens,
-            reachable_boundaries,
-        )
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
-        self.inner.pop_blocks_for_free(req_id)
-    }
-
-    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
-        self.inner.request_block_slice(req_id)
-    }
-
-    fn record_blocks_for_zeroing(
-        &self,
-        req_id: ReqId,
-        start_token: usize,
-        outputs: &mut StepOutputs,
-    ) -> Result<()> {
-        self.inner.record_blocks_for_zeroing(req_id, start_token, outputs)
-    }
-
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-    ) -> Result<()> {
-        let Some(prompt_tokens) = num_prompt_tokens else {
-            return Ok(());
-        };
-        let Some(state) = self.inner.requests.get_mut(&req_id) else {
-            return Ok(());
-        };
-        let bs = self.inner.block_size;
-        let first_gap = prompt_tokens.div_ceil(bs);
-        let last_gap = prompt_tokens.max(processed_tokens.saturating_sub(self.rswa_window)) / bs;
-        remove_blocks_in_range_early_stop(pool, &mut state.table, first_gap, last_gap)
-    }
-
-    fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        Some(self)
-    }
-}
-
-impl PrefixCacheManager for RswaManager {
-    fn is_prefix_cache_enabled(&self) -> bool {
-        true
-    }
-
-    fn lookup_key(&self) -> Option<LookupKey> {
-        self.inner.lookup_key()
-    }
-
-    fn needs_prompt_metadata(&self, _enable_caching: bool, _hash_block_size: usize) -> bool {
-        true
-    }
-
-    fn find_longest_cache_hit_groups(
-        &self,
-        pool: &BlockPool,
-        coord: &CoordConfig,
-        group_ids: &[usize],
-        block_hashes: &dyn BlockHashSource,
-        max_length: usize,
-        num_request_tokens: Option<usize>,
-        num_hashes: usize,
-    ) -> Result<(Vec<BlockTable>, usize)> {
-        self.inner.find_longest_cache_hit_groups(
-            pool,
-            coord,
-            group_ids,
-            block_hashes,
-            max_length,
-            num_request_tokens,
-            num_hashes,
-        )
-    }
-
-    fn has_cached_entry(&self, req_id: ReqId) -> bool {
-        self.inner.has_cached_entry(req_id)
-    }
-
-    fn needs_caching(
-        &self,
-        pool: &BlockPool,
-        coord: &CoordConfig,
-        num_groups: usize,
-        req_id: ReqId,
-        max_cacheable: usize,
-        processed_computed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-    ) -> bool {
-        self.inner.needs_caching(
-            pool,
-            coord,
-            num_groups,
-            req_id,
-            max_cacheable,
-            processed_computed_tokens,
-            num_prompt_tokens,
-        )
-    }
-
-    fn cache_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        ctx: &CacheContext<'_>,
-    ) -> Result<()> {
-        self.inner.cache_blocks(pool, outputs, coord, ctx)
-    }
-
-    fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
-        self.inner.estimate_cached_tokens(pool, req_id)
     }
 }

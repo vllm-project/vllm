@@ -21,7 +21,7 @@ use crate::error::{Result, bail_invalid_argument, bail_invariant};
 use crate::managers::chunked_local::ChunkedLocalManager;
 use crate::managers::circular_buffer::CircularBufferManager;
 use crate::managers::cross_attention::CrossAttentionManager;
-use crate::managers::full_attention::{FullAttentionManager, RswaManager};
+use crate::managers::full_attention::FullAttentionManager;
 use crate::managers::mamba::MambaManager;
 use crate::managers::sliding_window::{
     DFlashSlidingWindowManager, SlidingWindowManager, SparseSlidingWindowManager,
@@ -159,18 +159,17 @@ impl StepOutputs {
     }
 }
 
-pub(crate) struct AllocCheckContext<'a> {
-    pub(crate) req_id: Option<ReqId>,
-    pub(crate) num_tokens: usize,
-    pub(crate) num_tokens_main_model: usize,
-    pub(crate) num_encoder_tokens: usize,
-    pub(crate) total_computed_tokens: usize,
-    pub(crate) num_local_computed_tokens: usize,
-    pub(crate) computed_blocks: &'a BlockTable,
-    pub(crate) prefill_end: usize,
-    pub(crate) num_prompt_tokens: Option<usize>,
-    pub(crate) apply_admission_cap: bool,
-    pub(crate) reachable_boundaries: &'a [usize],
+pub struct AllocCheckContext<'a> {
+    pub req_id: Option<ReqId>,
+    pub num_tokens: usize,
+    pub num_tokens_main_model: usize,
+    pub num_encoder_tokens: usize,
+    pub total_computed_tokens: usize,
+    pub num_local_computed_tokens: usize,
+    pub prefill_end: usize,
+    pub num_prompt_tokens: Option<usize>,
+    pub apply_admission_cap: bool,
+    pub reachable_boundaries: &'a [usize],
 }
 
 pub(crate) struct CacheContext<'a> {
@@ -197,7 +196,7 @@ pub(crate) struct FreeContext<'a> {
     pub(crate) is_finished_normally: bool,
 }
 
-/// Equivalence key used solely by `KVCacheCoordinator` during startup to group
+/// Equivalence key used by `KVCacheCoordinator` during startup to group
 /// cacheable managers with identical lookup semantics so each block hash is
 /// read from Python once per equivalence class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -355,7 +354,7 @@ pub(crate) fn apply_consumer_cow(
     pool.inc_ref(cow_bid)
 }
 
-pub(crate) fn remove_blocks_in_range_early_stop(
+fn remove_blocks_in_range(
     pool: &mut BlockPool,
     table: &mut BlockTable,
     first_block: usize,
@@ -397,22 +396,23 @@ pub(crate) fn standard_blocks_to_allocate(
     num_skipped_blocks: usize,
     count_partial_cow: bool,
     p: &AllocCheckContext<'_>,
+    computed_blocks: &BlockTable,
 ) -> Result<usize> {
     let req = eff_tokens.div_ceil(block_size);
     let table_len = held_blocks.len();
     let uncapped = if is_cached_tracked {
-        if !p.computed_blocks.is_empty() {
+        if !computed_blocks.is_empty() {
             bail_invariant!("a running request cannot add prefix-cache hits");
         }
         req.saturating_sub(table_len.max(unbacked))
     } else {
         let mut new_blocks = req.saturating_sub(
-            num_skipped_blocks.max(p.computed_blocks.total_len() + table_len).max(unbacked),
+            num_skipped_blocks.max(computed_blocks.total_len() + table_len).max(unbacked),
         );
         let skip_in_group = num_skipped_blocks.saturating_sub(table_len);
-        let evictable = pool.count_evictable(p.computed_blocks.live_from(skip_in_group))?;
+        let evictable = pool.count_evictable(computed_blocks.live_from(skip_in_group))?;
         if count_partial_cow
-            && !p.computed_blocks.is_empty()
+            && !computed_blocks.is_empty()
             && !p.num_local_computed_tokens.is_multiple_of(block_size)
         {
             new_blocks += 1;
@@ -624,12 +624,10 @@ pub(crate) fn record_table_blocks_for_zeroing(
 }
 
 // ---------------------------------------------------------------------------
-// Core SingleTypeManager trait + focused capability sub-traits & factory
+// Core SingleTypeManager trait and factory
 // ---------------------------------------------------------------------------
 
 /// Core per-request block lifecycle implemented by every cache manager.
-/// Prefix-caching methods live in `PrefixCacheManager`, while Mamba-only hooks
-/// live directly on `MambaManager` (`as_mamba` / `as_mamba_mut`).
 pub(crate) trait SingleTypeManager: Send + Sync {
     fn block_size(&self) -> usize;
 
@@ -641,6 +639,29 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         0
     }
 
+    fn request_table_mut(&mut self, _req_id: ReqId) -> Option<&mut BlockTable> {
+        None
+    }
+
+    fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        req_id: ReqId,
+        processed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        let skipped = self.num_skipped_tokens(processed_tokens);
+        if skipped == 0 {
+            return Ok(());
+        }
+        let end = skipped / self.block_size();
+        if let Some(table) = self.request_table_mut(req_id) {
+            remove_blocks_in_range(pool, table, 0, end)?;
+        }
+        Ok(())
+    }
+
     fn is_cross_attention(&self) -> bool {
         false
     }
@@ -650,6 +671,7 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         pool: &BlockPool,
         coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
+        computed_blocks: &BlockTable,
     ) -> Result<usize>;
 
     fn add_local_computed_blocks(
@@ -710,17 +732,6 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>>;
 
-    fn remove_skipped_blocks(
-        &mut self,
-        _pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        _req_id: ReqId,
-        _processed_tokens: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     fn cache_retained_blocks(
         &mut self,
         _pool: &mut BlockPool,
@@ -751,41 +762,31 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         outputs: &mut StepOutputs,
     ) -> Result<()>;
 
-    fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
-        None
-    }
-
-    fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        None
-    }
-
-    fn as_mamba(&self) -> Option<&MambaManager> {
-        None
-    }
-
     fn as_mamba_mut(&mut self) -> Option<&mut MambaManager> {
         None
     }
-}
 
-/// Capability trait for managers that participate in prefix caching.
-pub(crate) trait PrefixCacheManager: SingleTypeManager {
-    fn is_prefix_cache_enabled(&self) -> bool;
+    /// Non-cacheable groups have no lookup key.
+    fn lookup_key(&self) -> Option<LookupKey> {
+        None
+    }
 
-    fn lookup_key(&self) -> Option<LookupKey>;
-
-    fn needs_prompt_metadata(&self, enable_caching: bool, hash_block_size: usize) -> bool;
+    fn needs_prompt_metadata(&self, _enable_caching: bool, _hash_block_size: usize) -> bool {
+        false
+    }
 
     fn find_longest_cache_hit_groups(
         &self,
-        pool: &BlockPool,
-        coord: &CoordConfig,
-        group_ids: &[usize],
-        block_hashes: &dyn BlockHashSource,
-        max_length: usize,
-        num_request_tokens: Option<usize>,
-        num_hashes: usize,
-    ) -> Result<(Vec<BlockTable>, usize)>;
+        _pool: &BlockPool,
+        _coord: &CoordConfig,
+        _group_ids: &[usize],
+        _block_hashes: &dyn BlockHashSource,
+        _max_length: usize,
+        _num_request_tokens: Option<usize>,
+        _num_hashes: usize,
+    ) -> Result<(Vec<BlockTable>, usize)> {
+        bail_invariant!("lookup group representative does not support prefix lookup")
+    }
 
     fn truncate_computed(
         &self,
@@ -795,34 +796,42 @@ pub(crate) trait PrefixCacheManager: SingleTypeManager {
         truncate_computed_table(
             group,
             self.block_size(),
-            self.is_prefix_cache_enabled(),
+            self.lookup_key().is_some(),
             false,
             num_computed_tokens,
         )
     }
 
-    fn has_cached_entry(&self, req_id: ReqId) -> bool;
+    fn has_cached_entry(&self, _req_id: ReqId) -> bool {
+        false
+    }
 
     fn needs_caching(
         &self,
-        pool: &BlockPool,
-        coord: &CoordConfig,
-        num_groups: usize,
-        req_id: ReqId,
-        max_cacheable: usize,
-        processed_computed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-    ) -> bool;
+        _pool: &BlockPool,
+        _coord: &CoordConfig,
+        _num_groups: usize,
+        _req_id: ReqId,
+        _max_cacheable: usize,
+        _processed_computed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> bool {
+        false
+    }
 
     fn cache_blocks(
         &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        ctx: &CacheContext<'_>,
-    ) -> Result<()>;
+        _pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
+        _ctx: &CacheContext<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
 
-    fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize>;
+    fn estimate_cached_tokens(&self, _pool: &BlockPool, _req_id: ReqId) -> Option<usize> {
+        None
+    }
 }
 
 pub(crate) fn create_manager(
@@ -837,16 +846,17 @@ pub(crate) fn create_manager(
             group_id,
             block_size,
             max_admission_blocks,
+            None,
         )?)),
         ManagerConfig::Rswa {
             block_size,
             rswa_window,
             max_admission_blocks,
-        } => Ok(Box::new(RswaManager::new(
+        } => Ok(Box::new(FullAttentionManager::new(
             group_id,
             block_size,
-            rswa_window,
             max_admission_blocks,
+            Some(rswa_window),
         )?)),
         ManagerConfig::SlidingWindow {
             block_size,

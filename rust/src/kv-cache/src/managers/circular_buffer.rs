@@ -41,6 +41,7 @@ impl SingleTypeManager for CircularBufferManager {
         _pool: &BlockPool,
         _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
+        _computed_blocks: &BlockTable,
     ) -> Result<usize> {
         Ok(usize::from(
             !p.req_id.is_some_and(|id| self.req_to_block.contains_key(&id)),

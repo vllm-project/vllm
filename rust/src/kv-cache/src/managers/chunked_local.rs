@@ -11,11 +11,10 @@ use crate::block_pool::BlockPool;
 use crate::block_table::{BlockHashSource, BlockTable, ReqId};
 use crate::error::{Result, bail_invalid_config};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
-    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
-    apply_consumer_cow, cache_full_blocks_in_table, estimate_table_cached_tokens,
-    record_table_blocks_for_zeroing, remove_blocks_in_range_early_stop, scan_groups_forward,
-    standard_blocks_to_allocate,
+    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, SingleTypeManager,
+    StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
+    cache_full_blocks_in_table, estimate_table_cached_tokens, record_table_blocks_for_zeroing,
+    scan_groups_forward, standard_blocks_to_allocate,
 };
 
 pub(crate) struct ChunkedLocalManager {
@@ -71,6 +70,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         pool: &BlockPool,
         _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
+        computed_blocks: &BlockTable,
     ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
@@ -87,6 +87,7 @@ impl SingleTypeManager for ChunkedLocalManager {
             num_skipped,
             true,
             p,
+            computed_blocks,
         )
     }
 
@@ -219,36 +220,8 @@ impl SingleTypeManager for ChunkedLocalManager {
         Ok(())
     }
 
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> Result<()> {
-        let skipped = self.num_skipped_tokens(processed_tokens);
-        if skipped == 0 {
-            return Ok(());
-        }
-        let Some(state) = self.requests.get_mut(&req_id) else {
-            return Ok(());
-        };
-        remove_blocks_in_range_early_stop(pool, &mut state.table, 0, skipped / self.block_size)
-    }
-
-    fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        Some(self)
-    }
-}
-
-impl PrefixCacheManager for ChunkedLocalManager {
-    fn is_prefix_cache_enabled(&self) -> bool {
-        true
+    fn request_table_mut(&mut self, req_id: ReqId) -> Option<&mut BlockTable> {
+        self.requests.get_mut(&req_id).map(|state| &mut state.table)
     }
 
     fn lookup_key(&self) -> Option<LookupKey> {
@@ -256,10 +229,6 @@ impl PrefixCacheManager for ChunkedLocalManager {
             block_size: self.block_size,
             chunk_size: self.chunk_size,
         })
-    }
-
-    fn needs_prompt_metadata(&self, _enable_caching: bool, _hash_block_size: usize) -> bool {
-        false
     }
 
     fn find_longest_cache_hit_groups(

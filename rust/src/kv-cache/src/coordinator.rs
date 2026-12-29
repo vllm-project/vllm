@@ -16,11 +16,10 @@ use crate::block_table::{
 use crate::error::{
     KVCacheError, Result, bail_invalid_argument, bail_invalid_config, bail_invariant,
 };
-use crate::managers::mamba::{MambaManager, PendingCheckpointGroup};
+use crate::managers::mamba::PendingCheckpointGroup;
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, ManagerConfig,
-    PrefixCacheManager, SingleTypeManager, StepOutputs, create_manager, num_recyclable_blocks,
-    truncate_computed_table,
+    SingleTypeManager, StepOutputs, create_manager, num_recyclable_blocks,
 };
 
 struct LookupGroup {
@@ -29,20 +28,6 @@ struct LookupGroup {
     is_full_attention_family: bool,
     block_size: usize,
     group_ids: Vec<usize>,
-}
-
-pub struct CoordAllocCheck<'a> {
-    pub req_id: Option<ReqId>,
-    pub num_tokens: usize,
-    pub num_tokens_main_model: usize,
-    pub num_encoder_tokens: usize,
-    pub total_computed_tokens: usize,
-    pub num_local_computed_tokens: usize,
-    pub computed_groups: &'a [BlockTable],
-    pub prefill_end: usize,
-    pub num_prompt_tokens: Option<usize>,
-    pub apply_admission_cap: bool,
-    pub reachable_boundaries: &'a [usize],
 }
 
 pub struct KVCacheCoordinator {
@@ -110,7 +95,7 @@ impl KVCacheCoordinator {
         for (group_id, cfg) in manager_configs.into_iter().enumerate() {
             let mgr = create_manager(group_id, cfg)?;
             if enable_caching
-                && mgr.as_prefix_cache().is_some_and(PrefixCacheManager::is_prefix_cache_enabled)
+                && mgr.lookup_key().is_some()
                 && !mgr.block_size().is_multiple_of(hash_block_size)
             {
                 bail_invalid_config!(
@@ -129,66 +114,47 @@ impl KVCacheCoordinator {
             scheduler_block_size
         };
 
+        if let Some(ids) = &lookup_group_ids
+            && ids.len() != group_count
+        {
+            bail_invalid_config!(
+                "lookup_group_ids length {} does not match group count {group_count}",
+                ids.len()
+            );
+        }
         let mut lookup_groups: Vec<LookupGroup> = Vec::new();
-        if let Some(partition_ids) = lookup_group_ids {
-            if partition_ids.len() != group_count {
+        let mut partition_to_slot = FxHashMap::default();
+        for (gid, mgr) in managers.iter().enumerate() {
+            let key = mgr.lookup_key();
+            let partition = lookup_group_ids.as_ref().and_then(|ids| ids[gid]);
+            if lookup_group_ids.is_some() && partition.is_some() != key.is_some() {
                 bail_invalid_config!(
-                    "lookup_group_ids length {} does not match group count {group_count}",
-                    partition_ids.len()
+                    "lookup_group_ids[{gid}] cacheability does not match manager policy"
                 );
             }
-            let mut partition_to_slot: FxHashMap<usize, usize> = FxHashMap::default();
-            for (gid, (mgr, part_opt)) in managers.iter().zip(partition_ids).enumerate() {
-                let key_opt = mgr.as_prefix_cache().and_then(PrefixCacheManager::lookup_key);
-                match (key_opt, part_opt) {
-                    (Some(key), Some(part_id)) => {
-                        if let Some(&slot) = partition_to_slot.get(&part_id) {
-                            if lookup_groups[slot].key != key {
-                                bail_invalid_config!(
-                                    "incompatible lookup policies in lookup partition {part_id}"
-                                );
-                            }
-                            lookup_groups[slot].group_ids.push(gid);
-                        } else {
-                            let slot = lookup_groups.len();
-                            partition_to_slot.insert(part_id, slot);
-                            lookup_groups.push(LookupGroup {
-                                key,
-                                representative_gid: gid,
-                                is_full_attention_family: matches!(
-                                    key,
-                                    LookupKey::FullAttention(_)
-                                ),
-                                block_size: mgr.block_size(),
-                                group_ids: vec![gid],
-                            });
-                        }
-                    }
-                    (None, None) => {}
-                    _ => {
-                        bail_invalid_config!(
-                            "lookup_group_ids[{gid}] cacheability does not match manager policy"
-                        );
-                    }
+            let Some(key) = key else { continue };
+            let group = if let Some(part_id) = partition {
+                let slot = *partition_to_slot.entry(part_id).or_insert(lookup_groups.len());
+                let group = lookup_groups.get_mut(slot);
+                if group.as_ref().is_some_and(|g| g.key != key) {
+                    bail_invalid_config!(
+                        "incompatible lookup policies in lookup partition {part_id}"
+                    );
                 }
-            }
-        } else {
-            for (gid, mgr) in managers.iter().enumerate() {
-                let Some(key) = mgr.as_prefix_cache().and_then(PrefixCacheManager::lookup_key)
-                else {
-                    continue;
-                };
-                if let Some(group) = lookup_groups.iter_mut().find(|g| g.key == key) {
-                    group.group_ids.push(gid);
-                } else {
-                    lookup_groups.push(LookupGroup {
-                        key,
-                        representative_gid: gid,
-                        is_full_attention_family: matches!(key, LookupKey::FullAttention(_)),
-                        block_size: mgr.block_size(),
-                        group_ids: vec![gid],
-                    });
-                }
+                group
+            } else {
+                lookup_groups.iter_mut().find(|g| g.key == key)
+            };
+            if let Some(group) = group {
+                group.group_ids.push(gid);
+            } else {
+                lookup_groups.push(LookupGroup {
+                    key,
+                    representative_gid: gid,
+                    is_full_attention_family: matches!(key, LookupKey::FullAttention(_)),
+                    block_size: mgr.block_size(),
+                    group_ids: vec![gid],
+                });
             }
         }
         // Full-attention classes first: downward-closed left-to-right scan bounds
@@ -205,22 +171,20 @@ impl KVCacheCoordinator {
             .enumerate()
             .filter_map(|(gid, mgr)| {
                 matches!(
-                    mgr.as_prefix_cache().and_then(PrefixCacheManager::lookup_key),
+                    mgr.lookup_key(),
                     Some(LookupKey::FullAttention(bs)) if bs == hash_block_size
                 )
                 .then_some(gid)
             })
             .collect();
 
-        let has_mamba_prefix_cached = managers
-            .iter()
-            .any(|m| m.as_mamba().is_some_and(MambaManager::is_prefix_cached));
+        let has_mamba_prefix_cached =
+            lookup_groups.iter().any(|g| matches!(g.key, LookupKey::Mamba(_)));
         let needs_prompt_metadata = has_sparse_swa
             || retention_interval.is_some()
-            || managers.iter().any(|m| {
-                m.as_prefix_cache()
-                    .is_some_and(|pc| pc.needs_prompt_metadata(enable_caching, hash_block_size))
-            });
+            || managers
+                .iter()
+                .any(|m| m.needs_prompt_metadata(enable_caching, hash_block_size));
 
         let pool = BlockPool::new(
             num_blocks,
@@ -335,8 +299,6 @@ impl KVCacheCoordinator {
                 req_len
             };
             let (tables, hit_len) = self.managers[lg.representative_gid]
-                .as_prefix_cache()
-                .expect("lookup group representative is prefix-cacheable")
                 .find_longest_cache_hit_groups(
                     &self.pool,
                     &self.config,
@@ -367,8 +329,6 @@ impl KVCacheCoordinator {
                     continue;
                 }
                 let (tables, new_hit_len) = self.managers[lg.representative_gid]
-                    .as_prefix_cache()
-                    .expect("lookup group representative is prefix-cacheable")
                     .find_longest_cache_hit_groups(
                         &self.pool,
                         &self.config,
@@ -446,8 +406,6 @@ impl KVCacheCoordinator {
 
         for lg in &self.lookup_groups {
             let (tables, group_hit) = self.managers[lg.representative_gid]
-                .as_prefix_cache()
-                .expect("lookup group representative is prefix-cacheable")
                 .find_longest_cache_hit_groups(
                     &self.pool,
                     &self.config,
@@ -502,17 +460,7 @@ impl KVCacheCoordinator {
         }
         let mut truncated = Vec::with_capacity(groups.len());
         for (mgr, group) in self.managers.iter().zip(groups) {
-            let tbl = match mgr.as_prefix_cache() {
-                Some(pc) => pc.truncate_computed(group, num_computed_tokens)?,
-                None => truncate_computed_table(
-                    group,
-                    mgr.block_size(),
-                    false,
-                    false,
-                    num_computed_tokens,
-                )?,
-            };
-            truncated.push(tbl);
+            truncated.push(mgr.truncate_computed(group, num_computed_tokens)?);
         }
         Ok(truncated)
     }
@@ -548,28 +496,17 @@ impl KVCacheCoordinator {
             .sum())
     }
 
-    pub fn get_num_blocks_to_allocate(&self, p: &CoordAllocCheck<'_>) -> Result<usize> {
-        self.validate_group_count(p.computed_groups.len())?;
+    pub fn get_num_blocks_to_allocate(
+        &self,
+        context: &AllocCheckContext<'_>,
+        computed_groups: &[BlockTable],
+    ) -> Result<usize> {
+        self.validate_group_count(computed_groups.len())?;
         let pool_blocks = self.pool.num_blocks();
         let mut needed = 0usize;
-        for (mgr, computed_blocks) in self.managers.iter().zip(p.computed_groups) {
-            let group_needed = mgr.get_num_blocks_to_allocate(
-                &self.pool,
-                &self.config,
-                &AllocCheckContext {
-                    req_id: p.req_id,
-                    num_tokens: p.num_tokens,
-                    num_tokens_main_model: p.num_tokens_main_model,
-                    num_encoder_tokens: p.num_encoder_tokens,
-                    total_computed_tokens: p.total_computed_tokens,
-                    num_local_computed_tokens: p.num_local_computed_tokens,
-                    computed_blocks,
-                    prefill_end: p.prefill_end,
-                    num_prompt_tokens: p.num_prompt_tokens,
-                    apply_admission_cap: p.apply_admission_cap,
-                    reachable_boundaries: p.reachable_boundaries,
-                },
-            )?;
+        for (mgr, computed_blocks) in self.managers.iter().zip(computed_groups) {
+            let group_needed =
+                mgr.get_num_blocks_to_allocate(&self.pool, &self.config, context, computed_blocks)?;
             if group_needed > pool_blocks {
                 return Ok(pool_blocks + 1);
             }
@@ -633,10 +570,7 @@ impl KVCacheCoordinator {
             self.validate_group_count(groups.len())?;
         }
         if let Some(req_id) = req_id
-            && self
-                .managers
-                .iter()
-                .any(|m| m.as_prefix_cache().is_some_and(|pc| pc.has_cached_entry(req_id)))
+            && self.managers.iter().any(|m| m.has_cached_entry(req_id))
         {
             if computed_groups.is_some_and(|groups| groups.iter().any(|g| !g.is_empty())) {
                 bail_invariant!("a running request cannot add prefix-cache hits");
@@ -755,17 +689,15 @@ impl KVCacheCoordinator {
         let num_groups = self.managers.len();
         let max_cacheable = self.config.get_num_cacheable_tokens(num_groups, num_tokens_main_model);
         self.managers.iter().any(|mgr| {
-            mgr.as_prefix_cache().is_some_and(|pc| {
-                pc.needs_caching(
-                    &self.pool,
-                    &self.config,
-                    num_groups,
-                    req_id,
-                    max_cacheable,
-                    processed_computed_tokens,
-                    num_prompt_tokens,
-                )
-            })
+            mgr.needs_caching(
+                &self.pool,
+                &self.config,
+                num_groups,
+                req_id,
+                max_cacheable,
+                processed_computed_tokens,
+                num_prompt_tokens,
+            )
         })
     }
 
@@ -806,10 +738,7 @@ impl KVCacheCoordinator {
         };
         let event_checkpoint = self.pool.raw_events_len();
         for mgr in &mut self.managers {
-            if let Some(pc) = mgr.as_prefix_cache_mut()
-                && pc.is_prefix_cache_enabled()
-                && let Err(err) = pc.cache_blocks(&mut self.pool, outputs, &self.config, &ctx)
-            {
+            if let Err(err) = mgr.cache_blocks(&mut self.pool, outputs, &self.config, &ctx) {
                 self.pool.drop_stored_events_since(event_checkpoint);
                 return Err(err);
             }
@@ -1088,10 +1017,7 @@ impl KVCacheCoordinator {
         };
         let mut result: Option<usize> = None;
         for mgr in &self.managers {
-            let Some(group_cached) = mgr
-                .as_prefix_cache()
-                .and_then(|pc| pc.estimate_cached_tokens(&self.pool, req_id))
-            else {
+            let Some(group_cached) = mgr.estimate_cached_tokens(&self.pool, req_id) else {
                 continue;
             };
             result = Some(match result {

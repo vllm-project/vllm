@@ -16,9 +16,11 @@ use pyo3::types::{PyAny, PyBytes, PyList, PyString, PyTuple};
 use vllm_kv_cache::allocation::{AllocOutcome, AllocRequest, AllocSlots};
 use vllm_kv_cache::block_pool::{BlockPool, RawKVCacheEvent};
 use vllm_kv_cache::block_table::{BlockHashSource, BlockTable};
-use vllm_kv_cache::coordinator::{CoordAllocCheck, KVCacheCoordinator};
+use vllm_kv_cache::coordinator::KVCacheCoordinator;
 use vllm_kv_cache::error::{KVCacheError, Result as CoreResult};
-use vllm_kv_cache::managers::{ManagerConfig, PendingCheckpointGroup, StepOutputs};
+use vllm_kv_cache::managers::{
+    AllocCheckContext, ManagerConfig, PendingCheckpointGroup, StepOutputs,
+};
 
 use crate::error::Result;
 
@@ -902,21 +904,19 @@ impl KVCacheManagerCore {
         let computed_groups = resolved
             .as_ref()
             .map_or(self.coordinator.empty_groups(), ResolvedComputed::as_groups);
-        Ok(
-            self.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
-                req_id: self.coordinator.req_ids().get(request_id),
-                num_tokens,
-                num_tokens_main_model,
-                num_encoder_tokens,
-                total_computed_tokens,
-                num_local_computed_tokens,
-                computed_groups,
-                prefill_end,
-                num_prompt_tokens,
-                apply_admission_cap,
-                reachable_boundaries: reachable_boundaries.as_deref().unwrap_or(&[]),
-            })?,
-        )
+        let context = AllocCheckContext {
+            req_id: self.coordinator.req_ids().get(request_id),
+            num_tokens,
+            num_tokens_main_model,
+            num_encoder_tokens,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            prefill_end,
+            num_prompt_tokens,
+            apply_admission_cap,
+            reachable_boundaries: reachable_boundaries.as_deref().unwrap_or(&[]),
+        };
+        Ok(self.coordinator.get_num_blocks_to_allocate(&context, computed_groups)?)
     }
 
     fn defers_hit(&self, computed_blocks: ComputedBlocks<'_>) -> Result<bool> {

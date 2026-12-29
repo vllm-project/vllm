@@ -5,8 +5,9 @@ import itertools
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, overload
+from typing import Any, Literal, NamedTuple, cast, overload
 
+from vllm import envs
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -1301,3 +1302,27 @@ class KVCacheManager:
     def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
         """Whether any group must wait a step to take this prefix-cache hit."""
         return self.coordinator.defers_hit(new_computed_blocks.blocks)
+
+
+def create_kv_cache_manager(
+    *, requires_gpu_block_pool: bool = False, **kwargs: Any
+) -> KVCacheManager:
+    """Select the KV cache backend without importing Rust in Python mode."""
+    mode = envs.VLLM_USE_RUST_KV_CACHE_MANAGER
+    if requires_gpu_block_pool and mode is True:
+        raise ValueError("The configured KV connector requires a Python BlockPool")
+    if mode is False or requires_gpu_block_pool:
+        return KVCacheManager(**kwargs)
+
+    from vllm.v1.core.rust_kv_cache_manager import (
+        KVCacheManagerProtocol,
+        RustKVCacheManager,
+        create_rust_kv_cache_manager,
+    )
+
+    manager: KVCacheManagerProtocol[Any]
+    if mode is True:
+        manager = RustKVCacheManager(**kwargs)
+    else:
+        manager = create_rust_kv_cache_manager(**kwargs)
+    return cast(KVCacheManager, manager)

@@ -3,8 +3,9 @@
 `RustKVCacheManager` is an opt-in native KV cache metadata engine behind vLLM's
 [`KVCacheManager`][vllm.v1.core.kv_cache_manager.KVCacheManager] interface.
 It moves block-pool management, multi-group coordination, and prefix-cache
-lookup and eviction into a pure-Rust core. The scheduler selects a backend
-once, then uses the same scheduling path for both.
+lookup and eviction into a pure-Rust core. The scheduler calls
+`create_kv_cache_manager()` once and uses the same scheduling path for both
+backends.
 
 !!! note
     **Status: opt-in (`VLLM_USE_RUST_KV_CACHE_MANAGER`).** Defaults to `0`
@@ -65,7 +66,7 @@ flowchart TB
 
     subgraph Core["Pure-Rust Core — vllm-kv-cache (no PyO3)"]
         Coord["KVCacheCoordinator & Allocation<br/>Admission · Multi-group reconciliation · Ordered free"]
-        Mgrs["Per-Policy SingleTypeManagers<br/>Full · SWA · DFlash · SparseSWA · RSWA<br/>ChunkedLocal · CircularBuffer · CrossAttn · Mamba"]
+        Mgrs["Per-Policy SingleTypeManagers<br/>Full (including R-SWA) · SWA · DFlash · SparseSWA<br/>ChunkedLocal · CircularBuffer · CrossAttn · Mamba"]
         Pool["BlockPool & BlockTables<br/>Arena pool · Intrusive LRU queue · Prefix hash index"]
     end
 
@@ -174,7 +175,8 @@ under memory pressure.
 
 ### 4. Fail-Closed Backend Selection
 
-`Scheduler` selects the backend from `VLLM_USE_RUST_KV_CACHE_MANAGER`:
+`create_kv_cache_manager()` reads `VLLM_USE_RUST_KV_CACHE_MANAGER` to select
+the backend.
 
 | Mode | Behavior |
 | --- | --- |

@@ -13,10 +13,10 @@ use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
 use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, PrefixCacheManager,
-    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
-    apply_consumer_cow, cache_full_blocks_in_table, estimate_table_cached_tokens,
-    remove_blocks_in_range_early_stop, standard_blocks_to_allocate, truncate_computed_table,
+    AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, SingleTypeManager,
+    StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
+    cache_full_blocks_in_table, estimate_table_cached_tokens, remove_blocks_in_range,
+    standard_blocks_to_allocate, truncate_computed_table,
 };
 
 pub type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
@@ -327,6 +327,7 @@ impl SingleTypeManager for MambaManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
+        computed_blocks: &BlockTable,
     ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
@@ -347,6 +348,7 @@ impl SingleTypeManager for MambaManager {
                 num_skipped,
                 false,
                 p,
+                computed_blocks,
             );
         }
 
@@ -358,16 +360,16 @@ impl SingleTypeManager for MambaManager {
             1 + self.num_speculative_blocks
         };
         let mut skip_in_group = 0usize;
-        let mut num_hit_blocks = p.computed_blocks.total_len() + table_len;
+        let mut num_hit_blocks = computed_blocks.total_len() + table_len;
         let mut num_external_blocks = 0usize;
         if p.total_computed_tokens > p.num_local_computed_tokens && table_len == 0 {
             skip_in_group = self.num_skipped_tokens(p.total_computed_tokens) / self.block_size;
-            let num_local_blocks = skip_in_group.max(p.computed_blocks.total_len());
+            let num_local_blocks = skip_in_group.max(computed_blocks.total_len());
             num_hit_blocks =
                 num_local_blocks.max(p.total_computed_tokens.div_ceil(self.block_size));
             num_external_blocks = num_hit_blocks - num_local_blocks;
         }
-        let remaining_computed_len = p.computed_blocks.total_len().saturating_sub(skip_in_group);
+        let remaining_computed_len = computed_blocks.total_len().saturating_sub(skip_in_group);
         let num_table_new = req.saturating_sub(num_hit_blocks).min(cap);
         let has_partial = (remaining_computed_len > 0
             && !p.num_local_computed_tokens.is_multiple_of(self.block_size))
@@ -383,7 +385,7 @@ impl SingleTypeManager for MambaManager {
             + usize::from(has_partial)
             + usize::from(ckpt_pos > 0)
             + num_external_blocks
-            + pool.count_evictable(p.computed_blocks.live_from(skip_in_group))?)
+            + pool.count_evictable(computed_blocks.live_from(skip_in_group))?)
     }
 
     fn add_local_computed_blocks(
@@ -740,7 +742,7 @@ impl SingleTypeManager for MambaManager {
                 return Ok(());
             }
             if let Some(state) = self.requests.get_mut(&req_id) {
-                remove_blocks_in_range_early_stop(pool, &mut state.table, 0, skipped_blocks)?;
+                remove_blocks_in_range(pool, &mut state.table, 0, skipped_blocks)?;
             }
             return Ok(());
         }
@@ -789,26 +791,8 @@ impl SingleTypeManager for MambaManager {
         Ok(())
     }
 
-    fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_mamba(&self) -> Option<&MambaManager> {
-        Some(self)
-    }
-
     fn as_mamba_mut(&mut self) -> Option<&mut MambaManager> {
         Some(self)
-    }
-}
-
-impl PrefixCacheManager for MambaManager {
-    fn is_prefix_cache_enabled(&self) -> bool {
-        self.enable_prefix_caching
     }
 
     fn lookup_key(&self) -> Option<LookupKey> {
@@ -995,10 +979,6 @@ impl PrefixCacheManager for MambaManager {
 }
 
 impl MambaManager {
-    pub(crate) fn is_prefix_cached(&self) -> bool {
-        self.enable_prefix_caching
-    }
-
     pub(crate) fn prepare_prefill_checkpoints(
         &mut self,
         pool: &mut BlockPool,

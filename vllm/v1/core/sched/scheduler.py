@@ -8,7 +8,6 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
-from vllm import envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.config.speculative import build_dynamic_sd_schedule_lookup
@@ -46,7 +45,7 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, create_kv_cache_manager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
@@ -394,19 +393,10 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
-        if envs.VLLM_USE_RUST_KV_CACHE_MANAGER is False:
-            kv_cache_manager_factory = KVCacheManager
-        else:
-            from vllm.v1.core.rust_kv_cache_manager import create_kv_cache_manager
-
-            kv_cache_manager_factory = create_kv_cache_manager
-            if self.connector is not None and self.connector.requires_gpu_block_pool:
-                if envs.VLLM_USE_RUST_KV_CACHE_MANAGER is True:
-                    raise ValueError(
-                        "The configured KV connector requires a Python BlockPool"
-                    )
-                kv_cache_manager_factory = KVCacheManager
-        self.kv_cache_manager = kv_cache_manager_factory(
+        self.kv_cache_manager = create_kv_cache_manager(
+            requires_gpu_block_pool=(
+                self.connector is not None and self.connector.requires_gpu_block_pool
+            ),
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,

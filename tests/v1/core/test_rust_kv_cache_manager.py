@@ -3782,6 +3782,7 @@ def test_rust_import_succeeds_when_native_extension_missing():
     import sys
 
     code = """
+import os
 import sys
 from importlib.abc import MetaPathFinder
 
@@ -3791,16 +3792,13 @@ class _BlockRustExt(MetaPathFinder):
             raise ModuleNotFoundError("blocked vllm._rust_kv_cache for test")
         return None
 
+os.environ.pop("VLLM_USE_RUST_KV_CACHE_MANAGER", None)
 sys.meta_path.insert(0, _BlockRustExt())
 
 import torch
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.v1.core import rust_kv_cache_manager as rkvm
-from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheManager, create_kv_cache_manager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
-
-assert rkvm._RUST_IMPORT_ERROR is not None
-assert rkvm._NativeKVCacheManagerCore is None
 
 cfg = KVCacheConfig(
     num_blocks=32,
@@ -3817,22 +3815,26 @@ cfg = KVCacheConfig(
         )
     ],
 )
-assert rkvm.RustKVCacheManager.is_supported(cfg) is False
-mgr = rkvm.create_rust_kv_cache_manager(
+kwargs = dict(
     kv_cache_config=cfg,
     max_model_len=256,
     scheduler_block_size=16,
     hash_block_size=16,
 )
-assert type(mgr) is KVCacheManager
+assert type(create_kv_cache_manager(**kwargs)) is KVCacheManager
+assert "vllm.v1.core.rust_kv_cache_manager" not in sys.modules
 
+os.environ["VLLM_USE_RUST_KV_CACHE_MANAGER"] = "auto"
+assert type(create_kv_cache_manager(**kwargs)) is KVCacheManager
+from vllm.v1.core import rust_kv_cache_manager as rkvm
+
+assert rkvm._RUST_IMPORT_ERROR is not None
+assert rkvm._NativeKVCacheManagerCore is None
+assert rkvm.RustKVCacheManager.is_supported(cfg) is False
+
+os.environ["VLLM_USE_RUST_KV_CACHE_MANAGER"] = "1"
 try:
-    rkvm.RustKVCacheManager(
-        kv_cache_config=cfg,
-        max_model_len=256,
-        scheduler_block_size=16,
-        hash_block_size=16,
-    )
+    create_kv_cache_manager(**kwargs)
 except ImportError as exc:
     assert "vllm._rust_kv_cache" in str(exc)
 else:

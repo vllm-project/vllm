@@ -57,6 +57,7 @@ impl SingleTypeManager for CrossAttentionManager {
         pool: &BlockPool,
         _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
+        _computed_blocks: &BlockTable,
     ) -> Result<usize> {
         let held = p
             .req_id
