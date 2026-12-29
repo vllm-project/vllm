@@ -43,7 +43,7 @@ class MoEActivation(Enum):
     GELU_NO_MUL = "gelu_no_mul"
     GELU_TANH_NO_MUL = "gelu_tanh_no_mul"
     RELU2_NO_MUL = "relu2_no_mul"
-    # Tanh soft-clamped ReLU^2 used by Mistral Large 5 routed experts.
+    # Tanh soft-clamped ReLU^2 used by Mistral 5 routed experts.
     CLAMPED_RELU2_NO_MUL = "clamped_relu2_no_mul"
 
     @property

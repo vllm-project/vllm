@@ -52,7 +52,7 @@ from vllm.v1.request import Request
 from .data import MooncakeStoreConnectorMetadata
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
-from .worker import MooncakeStoreWorker, _is_mla_group
+from .worker import KVCacheMapping, MooncakeStoreWorker, _is_mla_group
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -130,6 +130,12 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         # Registers the device KV cache with an RDMA engine.
         return KVCacheAccess.REGISTERS
+
+    @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        # Operator opt-in when all peers sharing the store use the same KV layout.
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        return extra_config.get("canonical_kv") is True
 
     @property
     def supports_transfer_polling(self) -> bool:
@@ -389,7 +395,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return self.connector_worker.get_mem_pool_context()
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheMapping):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
