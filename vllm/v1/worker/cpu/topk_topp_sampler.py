@@ -32,57 +32,92 @@ def apply_top_k_top_p_pytorch(
     k: torch.Tensor | None,
     p: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Apply top-k and top-p masks to the logits.
-
-    If a top-p is used, this function will sort the logits tensor,
-    which can be slow for large batches.
-
-    The logits tensor may be updated in-place.
-    """
+    """Mask logits in place, preferring lower token IDs at equal scores."""
     if p is None:
-        if k is None:
-            return logits
-        # Avoid sorting vocab for top-k only case.
-        return apply_top_k_only(logits, k)
+        return logits if k is None else apply_top_k_only(logits, k)
+    if logits.numel() == 0:
+        return logits
 
-    logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
+    # Only the cutoff score and its tie budget matter. Avoid a stable CPU sort.
+    batch, vocab = logits.shape
+    logits.nan_to_num_(nan=-torch.inf, posinf=torch.inf, neginf=-torch.inf)
+    values = logits.sort(dim=1).values
+    if k is None:
+        start = None
+        cdf = values.softmax(dim=1)
+    else:
+        start = (vocab - k.long()).clamp_min_(0).unsqueeze(1)
+        ranks = torch.arange(vocab, device=logits.device)
+        cdf = values.masked_fill(ranks < start, -torch.inf)
+        torch.softmax(cdf, dim=1, out=cdf)
+    torch.cumsum(cdf, dim=1, out=cdf)
 
-    if k is not None:
-        # Apply top-k.
-        top_k_mask = logits_sort.size(1) - k.to(torch.long)  # shape: B
-        # Get all the top_k values.
-        top_k_mask = logits_sort.gather(1, top_k_mask.unsqueeze(dim=1))
-        top_k_mask = logits_sort < top_k_mask
-        logits_sort.masked_fill_(top_k_mask, -float("inf"))
+    # Discard mass <= 1-p, except when p=1 or the softmax is undefined.
+    threshold = torch.where(p < 1, 1 - p, -1.0).expand(batch).unsqueeze(1)
+    cut = torch.searchsorted(cdf, threshold.contiguous(), right=True)
+    cut.clamp_max_(vocab - 1).masked_fill_(cdf[:, -1:].isnan(), 0)
+    if start is not None:
+        cut = torch.maximum(cut, start)
+    cutoff = values.gather(1, cut)
+    logits.masked_fill_(logits < cutoff, -torch.inf)
 
-    # Apply top-p.
-    probs_sort = logits_sort.softmax(dim=-1)
-    probs_sum = torch.cumsum(probs_sort, dim=-1, out=probs_sort)
-    top_p_mask = probs_sum <= 1 - p.unsqueeze(dim=1)
-    # at least one
-    top_p_mask[:, -1] = False
-    logits_sort.masked_fill_(top_p_mask, -float("inf"))
+    previous = values.gather(1, (cut - 1).clamp_min_(0))
+    split = (cut > 0) & (previous == cutoff) & (cutoff > -torch.inf)
+    if split.any():
+        keep = torch.searchsorted(values.contiguous(), cutoff, right=True) - cut
+        _mask_excess_ties(logits, cutoff, keep, split)
+    return logits
 
-    # Re-sort the probabilities.
-    return logits.scatter_(dim=-1, index=logits_idx, src=logits_sort)
+
+def _mask_excess_ties(
+    logits: torch.Tensor, cutoff: torch.Tensor, keep: torch.Tensor, split: torch.Tensor
+) -> None:
+    # Avoid a batch-wide prefix sum when only a few rows need tie breaking.
+    # For dense ties, ranking in place saves the copy out and back.
+    rows = split.nonzero(as_tuple=True)[0]
+    scores = logits
+    if 2 * rows.numel() < logits.shape[0]:
+        scores = logits.index_select(0, rows)
+        cutoff = cutoff[rows]
+        keep = keep[rows]
+    tied = scores == cutoff
+    rank = tied.cumsum(dim=1, dtype=torch.int32)
+    scores.masked_fill_(tied & (rank > keep.int()), -torch.inf)
+    if scores is not logits:
+        logits.index_copy_(0, rows, scores)
 
 
 def apply_top_k_only(logits: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-    """Apply top-k mask to the logits without sorting the entire vocab.
+    """Keep the first k scores in descending score, ascending token ID order."""
+    logits.nan_to_num_(nan=-torch.inf, posinf=torch.inf, neginf=-torch.inf)
+    batch, vocab = logits.shape
+    if logits.numel() == 0 or vocab == 1:
+        return logits
 
-    The logits tensor may be updated in-place.
-    """
-    no_top_k_mask = k == logits.shape[1]
-    # Set non-top-k rows to 1 so that we can gather.
-    k = k.masked_fill(no_top_k_mask, 1)
-    max_top_k = k.max()
-    # topk.values tensor has shape [batch_size, max_top_k].
-    # Convert top k to 0-based index in range [0, max_top_k).
-    k_index = k.sub_(1).unsqueeze(1)
-    top_k_mask = logits.topk(max_top_k, dim=1).values.gather(1, k_index.long())
-    # Handle non-topk rows.
-    top_k_mask.masked_fill_(no_top_k_mask.unsqueeze(1), -float("inf"))
-    return logits.masked_fill_(logits < top_k_mask, -float("inf"))
+    k = k.long().expand(batch).unsqueeze(1)
+    disabled = k >= vocab
+    k = k.masked_fill(disabled, 1)
+    # A few extra candidates usually capture the entire boundary tie.
+    width = min(vocab, int(k.max()) + 16)
+    values, ids = logits.topk(width, dim=1)
+    cutoff = values.gather(1, k - 1)
+    cutoff.masked_fill_(disabled, -torch.inf)
+    logits.masked_fill_(logits < cutoff, -torch.inf)
+    split = (values.gather(1, k) == cutoff) & (cutoff > -torch.inf)
+    if not split.any():
+        return logits
+
+    keep = k - (values > cutoff).sum(dim=1, keepdim=True)
+    if width < vocab and (split & (values[:, -1:] == cutoff)).any():
+        # The window may omit lower token IDs. Rank ties across the full row.
+        _mask_excess_ties(logits, cutoff, keep, split)
+        return logits
+
+    tied_ids = ids.masked_fill((values != cutoff) | ~split, vocab).sort(dim=1).values
+    drop = (tied_ids < vocab) & (torch.arange(width, device=logits.device) >= keep)
+    rows, slots = drop.nonzero(as_tuple=True)
+    logits[rows, tied_ids[rows, slots]] = -torch.inf
+    return logits
 
 
 def apply_top_k_top_p_cpu(

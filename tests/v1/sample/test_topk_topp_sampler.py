@@ -10,6 +10,9 @@ from tests.utils import large_gpu_mark
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.worker.cpu.topk_topp_sampler import apply_top_k_top_p_cpu
+from vllm.v1.worker.cpu.topk_topp_sampler import (
+    apply_top_k_top_p_pytorch as apply_top_k_top_p_pytorch_cpu,
+)
 from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
     apply_top_k_top_p,
     apply_top_k_top_p_pytorch,
@@ -80,6 +83,60 @@ def test_topk_impl_equivalence():
     result2 = apply_top_k_top_p_pytorch(logits=logits.clone(), k=k, p=no_op_top_p)
 
     assert torch.allclose(result1, result2)
+
+
+@pytest.fixture(
+    params=[
+        pytest.param((apply_top_k_top_p_pytorch, DEVICE_TYPE), id="sort"),
+        pytest.param((apply_top_k_top_p_pytorch_cpu, "cpu"), id="cpu"),
+    ],
+)
+def pytorch_fallback(request):
+    return request.param
+
+
+@pytest.mark.parametrize("mode", ["topk", "topp", "both"])
+def test_pytorch_cutoff_ties_prefer_lower_token_ids(pytorch_fallback, mode):
+    filter_logits, device = pytorch_fallback
+    logits = torch.tensor(
+        [
+            [4, 5, 4, 3, 4, 1],
+            [1] * 6,
+            [-torch.inf, -0.0, 0.0, -torch.inf, 0.0, -1],
+            [0, -120, -130, -140, -150, -160],
+            [-torch.inf] * 6,
+        ],
+        device=device,
+    )
+    k = torch.tensor([3, 3, 2, 6, 3], dtype=torch.int32, device=device)
+    p = torch.tensor([0.75, 0.5, 0.6, 1.0, 0.9], device=device)
+    if mode == "topp":
+        k = None
+    if mode == "topk":
+        p = None
+
+    actual = filter_logits(logits.clone(), k, p)
+    _assert_exact_filter(logits, actual, k, p)
+
+
+def test_pytorch_nan_does_not_take_a_topk_slot(pytorch_fallback):
+    filter_logits, device = pytorch_fallback
+    logits = torch.tensor([[torch.nan, 2, 2], [1, torch.nan, 1]], device=device)
+    k = torch.tensor([1], device=device)
+    expected = torch.tensor(
+        [[-torch.inf, 2, -torch.inf], [1, -torch.inf, -torch.inf]], device=device
+    )
+    assert torch.equal(filter_logits(logits, k, None), expected)
+
+
+def test_pytorch_cpu_topk_ties_beyond_candidates():
+    # Only the middle row has a boundary tie, larger than the top-k window.
+    logits = torch.ones(3, 128, device="cpu")
+    logits[:2, 100] = 2
+    logits[1, 1::2] = -torch.inf
+    k = torch.tensor([1, 3, 128], device="cpu")
+    actual = apply_top_k_top_p_pytorch_cpu(logits.clone(), k, None)
+    _assert_exact_filter(logits, actual, k, None)
 
 
 @pytest.mark.skipif(
@@ -200,17 +257,7 @@ class TestTritonTopkTopp:
         triton_kept = (result_triton != float("-inf")).sum(dim=-1)
 
         if p is None:
-            # Top-k only: Triton keeps exactly k (index-ordered tie-break at
-            # the k-th value) while the sort-based reference keeps all ties,
-            # so PyTorch may only keep extra tokens tied with the k-th value.
-            pytorch_mask = result_pytorch != float("-inf")
-            triton_mask = result_triton != float("-inf")
-            kth = torch.where(triton_mask, logits.float(), float("inf"))
-            kth = kth.amin(dim=-1, keepdim=True).expand_as(logits)
-            extra = pytorch_mask & ~triton_mask
-            assert not (triton_mask & ~pytorch_mask).any() and torch.equal(
-                logits.float()[extra], kth[extra]
-            ), (
+            assert torch.equal(result_pytorch, result_triton), (
                 f"Top-k mask mismatch: PyTorch kept {pytorch_kept.tolist()}, "
                 f"Triton kept {triton_kept.tolist()}"
             )
@@ -1142,7 +1189,7 @@ class TestTritonTopkTopp:
 
         monkeypatch.setattr(tt, "_MAX_VOCAB_SIZE", max_vocab)
         monkeypatch.setattr(tt, "apply_top_k_top_p_triton", spy)
-        source = torch.randn(8, 32000, generator=self.generator)
+        source = _make_logits("bf16", 8, 32000, self.generator)
         k = torch.full((8,), 50, dtype=torch.int32)
         actual = apply_top_k_top_p(source.clone(), k, None)
         assert len(calls) == kernel_calls
