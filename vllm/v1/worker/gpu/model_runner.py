@@ -1543,15 +1543,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
-        if has_prefill and self.pcp_manager is None:
-            # One new prompt token over existing context (possibly padded with
-            # placeholder drafts) runs as a decode. PCP partitions prefill rows.
+        pcp = self.pcp_manager
+        if has_prefill and (pcp is None or pcp.needs_global_context):
+            # A prompt tail with placeholder drafts needs rollback even when
+            # PCP partitions it as a prefill and disallows decode graphs.
             num_new_tokens = num_scheduled_tokens
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
-            decode_graph_eligible = bool(
+            decode_graph_eligible = pcp is None and bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
             )
 

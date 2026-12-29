@@ -24,6 +24,7 @@ from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
@@ -170,8 +171,7 @@ def _make_speculator(
     return speculator
 
 
-@pytest.mark.parametrize(("hc_mult", "expected"), [(None, 64), (4, 256)])
-def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected):
+def _mtp_speculator(monkeypatch, hc_mult=None, dp_size=1):
     # Qwen4Exp targets expose multi-stream HC residuals to the drafter.
     monkeypatch.setattr(base_spec_module, "_target_feeds_hc_residual", lambda _: True)
     hf_config = SimpleNamespace()
@@ -195,8 +195,8 @@ def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected)
     vllm_config = SimpleNamespace(
         speculative_config=speculative_config,
         scheduler_config=SimpleNamespace(
-            max_num_seqs=2,
-            max_num_batched_tokens=8,
+            max_num_seqs=3,
+            max_num_batched_tokens=12,
         ),
         model_config=SimpleNamespace(
             max_model_len=32,
@@ -204,16 +204,61 @@ def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected)
             use_fp64_gumbel=False,
         ),
         parallel_config=SimpleNamespace(
-            data_parallel_size=1,
+            data_parallel_size=dp_size,
             data_parallel_rank=0,
             decode_context_parallel_size=1,
             use_ubatching=False,
         ),
     )
 
-    speculator = _TestSpeculator(vllm_config, torch.device("cpu"))
+    return _TestSpeculator(vllm_config, torch.device("cpu"))
 
-    assert speculator.hidden_size == expected
+
+@pytest.mark.parametrize(("hc_mult", "expected"), [(None, 64), (4, 256)])
+def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected):
+    assert _mtp_speculator(monkeypatch, hc_mult).hidden_size == expected
+
+
+@pytest.mark.parametrize(
+    "reqs,tokens,width", [(1, 4, 4), (2, 8, 4), (3, 12, 4), (2, 7, None), (2, 8, None)]
+)
+def test_pcp_draft_reuses_target_dp_sync(monkeypatch, reqs, tokens, width):
+    device = torch.device("cpu")
+    spec = _mtp_speculator(monkeypatch, dp_size=2)
+    manager = PCPManager(2, 1, device, True, 3, 12)
+    spec.pcp_manager = manager
+    batch = InputBatch.make_dummy(reqs, tokens, InputBuffers(3, 12, device))
+    local = manager.partition_batch(
+        batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, tokens, None)
+    )
+    padded = local.num_tokens_after_padding
+    sync = DPSyncState(torch.tensor([padded, padded]), width, width, True, reqs)
+    # Replace only GPU input preparation and model execution.
+    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", lambda *args: None)
+
+    def prefill(num_reqs, num_tokens, *args, **kwargs):
+        spec.draft_tokens[:num_reqs, 0] = num_tokens
+
+    monkeypatch.setattr(spec, "_prefill", prefill)
+    zeros = torch.zeros(3, dtype=torch.long)
+    drafts = spec.propose(
+        batch,
+        {},
+        {},
+        torch.zeros(padded, 64),
+        None,
+        zeros,
+        zeros,
+        zeros,
+        zeros,
+        zeros.float(),
+        zeros,
+        dp_sync_state=sync,
+        dummy_run=True,
+        skip_attn_for_dummy_run=True,
+        num_speculative_tokens=1,
+    )
+    assert drafts[:, 0].tolist() == [padded] * reqs
 
 
 def test_mm_support_configured_after_model_load(monkeypatch):

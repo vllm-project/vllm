@@ -106,7 +106,7 @@ class PCPManager:
         )
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
-        self._needs_global_context = needs_global_context
+        self.needs_global_context = needs_global_context
         self._restore_idx_buffer = self._gather_idx_buffer = None
         if needs_global_context:
             assert max_num_tokens is not None
@@ -386,7 +386,7 @@ class PCPManager:
     def _build_global_context(
         self, batch: InputBatch, local_tokens: int, *, dummy: bool = False
     ) -> PCPGlobalContext | None:
-        if not self._needs_global_context or self._block_tables is None:
+        if not self.needs_global_context or self._block_tables is None:
             return None
         assert self._global_batch_slot_mappings is not None
         assert self._restore_idx_buffer is not None
@@ -686,7 +686,7 @@ class PCPManager:
         )
         # Unsharded dummy runs bypass partition_batch. Use the staged views
         # so subsequent profiling context updates reach both layouts.
-        if self._needs_global_context:
+        if self.needs_global_context:
             self._global_batch = input_batch
             self._local_batch = None
             self.global_context = self._build_global_context(
@@ -705,7 +705,7 @@ class PCPManager:
 
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         assert self._local_block_tables is not None
-        if self._needs_global_context:
+        if self.needs_global_context:
             assert self._block_tables is not None
             self._block_tables.get_dummy_block_tables(self._block_tables.max_num_reqs)
         return tuple(
@@ -724,7 +724,7 @@ class PCPManager:
             out=self._local_block_tables,
             out_ptrs=self._local_block_table_ptrs,
         )
-        if self._needs_global_context:
+        if self.needs_global_context:
             batch = self.global_batch
             self._block_tables.gather_block_tables(batch.idx_mapping, batch.num_reqs)
         slot_mappings = self.prepare_slot_mappings()
@@ -746,7 +746,7 @@ class PCPManager:
 
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         assert self._gathered_kv_slot_mappings is not None
-        if self._needs_global_context:
+        if self.needs_global_context:
             assert self._global_batch_slot_mappings is not None
             self._global_batch_slot_mappings.fill_(PAD_SLOT_ID)
         self._gathered_kv_slot_mappings.fill_(PAD_SLOT_ID)

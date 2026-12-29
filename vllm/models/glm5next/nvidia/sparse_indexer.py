@@ -140,17 +140,46 @@ def _write_kpool_cache(
         ndecode = metadata.num_decode_tokens
 
     if ndecode < slots.numel():
+
+        def compress(start: int, end: int) -> None:
+            _kpool_compress_insert(
+                k[start:end],
+                gate[start:end],
+                ape,
+                kv_cache,
+                slots[start:end],
+                kpool,
+                head_dim,
+                round_scale,
+            )
+
+        start = ndecode
+        if tail is not None and tail.kpool_tail_updates:
+            assert (
+                tail_cache is not None
+                and tail_slots is not None
+                and positions is not None
+            )
+            for prefix in tail.kpool_tail_updates:
+                # End sliding windows at the request boundary and update the
+                # old ring before seeding the new tail.
+                compress(start, prefix.start)
+                kpool_ops.kpool_decode_update_and_maybe_write_cache_batched(
+                    kv_cache,
+                    tail_cache,
+                    tail_slots[None, prefix],
+                    k[None, prefix],
+                    gate[None, prefix],
+                    ape,
+                    slots[None, prefix],
+                    positions[None, prefix],
+                    kpool,
+                    head_dim,
+                    round_scale=round_scale,
+                )
+                start = prefix.stop
+        compress(start, slots.numel())
         prefill = slice(ndecode, slots.numel())
-        _kpool_compress_insert(
-            k[prefill],
-            gate[prefill],
-            ape,
-            kv_cache,
-            slots[prefill],
-            kpool,
-            head_dim,
-            round_scale,
-        )
         if tail_cache is not None and tail_slots is not None:
             kpool_ops.kpool_seed_tail_cache(
                 tail_cache,

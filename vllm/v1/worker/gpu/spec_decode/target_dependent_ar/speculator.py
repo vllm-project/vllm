@@ -189,13 +189,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 num_tokens_padded = prefill.num_tokens_after_padding
         self.hidden_states[:num_tokens_padded].copy_(hidden_states)
 
-        # When all requests are decoding (no true prefills), each has
-        # num_speculative_steps + 1 tokens, enabling FULL graph replay.
+        # The target agreed on the global query width before PCP partitioning.
+        # Only the execution shape and EPLB token count are rank-local.
         uniform_token_count = get_uniform_decode_token_count(
             num_reqs,
-            # Use the actual number of tokens without padding added by
-            # the target model during FULL cudagraph.
-            num_tokens,
+            input_batch.num_tokens,
             max_query_len,
             input_batch.decode_graph_eligible,
         )

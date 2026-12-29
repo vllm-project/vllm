@@ -357,7 +357,11 @@ class MambaHybridModelState(DefaultModelState):
                         )
 
         if pcp_global_ctx is not None:
-            num_decodes = num_reqs - int(np.count_nonzero(is_prefilling_np))
+            # Only the leading verification rows form a contiguous decode batch.
+            # Kpool handles later verification rows in their original positions.
+            num_decodes = (
+                int(is_prefilling_np.argmax()) if is_prefilling_np.any() else num_reqs
+            )
             num_decode_tokens = int(input_batch.query_start_loc_np[num_decodes])
             decode_lens = input_batch.num_scheduled_tokens[:num_decodes]
             max_decode_len = int(decode_lens.max(initial=0))
