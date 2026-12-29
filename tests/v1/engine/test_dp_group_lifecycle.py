@@ -1,30 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The DP coordinator drains every rank when one starts a drain shutdown, and
-reports a rank that stops sending heartbeats, so that a multi-node DP group
-neither keeps admitting work on unsignalled nodes nor hangs on a lost one."""
+"""The DP coordinator drains every rank when one starts a drain shutdown, so
+that a multi-node DP group does not keep admitting work on unsignalled nodes."""
 
 import contextlib
 import queue
-import threading
 import time
 from types import SimpleNamespace
 
 import msgspec
-import pytest
 import zmq
 
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import get_mp_context
 from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType
-from vllm.v1.engine import core as core_module
 from vllm.v1.engine.coordinator import DPCoordinatorProc
 from vllm.v1.engine.core import DPEngineCoreProc, EngineShutdownState
 from vllm.v1.serial_utils import MsgpackEncoder
 
 
 @contextlib.contextmanager
-def coordinator(tmp_path, peer_timeout_s: float, engine_count: int = 2):
+def coordinator(tmp_path, engine_count: int = 2):
     ctx = get_mp_context()
     recv, send = ctx.Pipe(duplex=False)
     proc = ctx.Process(
@@ -35,7 +31,6 @@ def coordinator(tmp_path, peer_timeout_s: float, engine_count: int = 2):
             back_output_address=f"ipc://{tmp_path}/out",
             back_publish_address=f"ipc://{tmp_path}/pub",
             zmq_addr_pipe=send,
-            peer_timeout_s=peer_timeout_s,
         ),
         daemon=True,
     )
@@ -87,38 +82,13 @@ def of_type(messages, request_type):
 
 
 def test_drain_shutdown_of_one_engine_drains_all_once(tmp_path):
-    with coordinator(tmp_path, peer_timeout_s=0) as engines:
+    with coordinator(tmp_path) as engines:
         send(engines[1][1], 1, dp_shutdown=True)
         # The other engine echoes the shutdown once it starts draining.
         send(engines[0][1], 0, dp_shutdown=True)
         for sub, _ in engines:
             messages = received(sub, timeout_s=1)
             assert of_type(messages, EngineCoreRequestType.DP_SHUTDOWN) == [1]
-
-
-def test_silent_engine_is_reported_lost(tmp_path):
-    with coordinator(tmp_path, peer_timeout_s=1.5) as engines:
-        (sub0, push0), (_, push1) = engines
-        assert of_type(received(sub0, 1), EngineCoreRequestType.DP_HEARTBEAT)
-        send(push1, 1)
-        lost: list = []
-        deadline = time.monotonic() + 5
-        while not lost and time.monotonic() < deadline:
-            send(push0, 0)  # engine 0 keeps sending heartbeats
-            lost = of_type(received(sub0, 0.3), EngineCoreRequestType.DP_PEER_LOST)
-        assert lost == [1]
-
-
-@pytest.mark.parametrize("peer_timeout_s", [0, 1.5])
-def test_no_peer_lost_after_drain_starts(tmp_path, peer_timeout_s):
-    with coordinator(tmp_path, peer_timeout_s=peer_timeout_s) as engines:
-        (sub0, push0), (_, push1) = engines
-        send(push1, 1)
-        send(push0, 0, dp_shutdown=True)
-        # Both engines then exit and go silent, which is not a failure.
-        messages = received(sub0, timeout_s=3)
-        assert of_type(messages, EngineCoreRequestType.DP_SHUTDOWN) == [0]
-        assert not of_type(messages, EngineCoreRequestType.DP_PEER_LOST)
 
 
 class _StubScheduler:
@@ -138,7 +108,6 @@ def _dp_engine(num_clients: int = 2):
     engine._shutdown_deadline = float("inf")
     engine.draining_dp_group = False
     engine.dp_group_drain = True
-    engine.dp_peer_timeout_s = 30
     engine.has_coordinator = True
     engine.engines_running = False
     engine.batch_queue = None
@@ -146,8 +115,6 @@ def _dp_engine(num_clients: int = 2):
     engine.vllm_config = SimpleNamespace(shutdown_timeout=30)
     engine.addresses = SimpleNamespace(outputs=[f"out{i}" for i in range(num_clients)])
     engine.output_queue = queue.Queue()
-    engine._dp_liveness_stopped = threading.Event()
-    engine._dp_failed = threading.Lock()
     return engine
 
 
@@ -171,23 +138,3 @@ def test_engine_drains_when_a_peer_starts_a_drain_shutdown():
     notices = _drain(engine.output_queue)
     assert sorted(client for client, _ in notices) == [-1, 0, 1]
     assert all(outputs.dp_shutdown for _, outputs in notices)
-
-
-def test_engine_exits_when_a_peer_is_lost(monkeypatch):
-    engine = _dp_engine()
-    exits = []
-    monkeypatch.setattr(engine, "_send_engine_dead", lambda: None)
-    monkeypatch.setattr(core_module.os, "_exit", exits.append)
-    engine._on_dp_liveness_message(EngineCoreRequestType.DP_PEER_LOST, 3)
-    engine._on_dp_liveness_message(EngineCoreRequestType.DP_PEER_LOST, 3)
-    assert exits == [1]
-
-
-def test_engine_ignores_peer_lost_while_draining(monkeypatch):
-    engine = _dp_engine()
-    exits = []
-    monkeypatch.setattr(core_module.os, "_exit", exits.append)
-    engine._handle_client_request(EngineCoreRequestType.DP_SHUTDOWN, 1)
-    engine._handle_shutdown()
-    engine._on_dp_liveness_message(EngineCoreRequestType.DP_PEER_LOST, 3)
-    assert exits == []
