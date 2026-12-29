@@ -5,13 +5,12 @@ routed-expert backends (`FlatExperts`) of `moe.Inkling2Experts`, in place of
 the Humming expert GEMMs of the CUDA copy.
 
 MXFP8 runs the SYCL grouped-GEMM fused MoE of vllm-xpu-kernels
-(`XpuFusedMoe`): bf16 activations (W8A16, as Humming on Hopper) where the
-built `XpuFusedMoe` runs its xe_2 grouped GEMM, MXFP8-quantized ones where it
-runs xe_3 (`mxfp8_quantizes_activations`). It takes `[gate | up]` halves
-where the checkpoint interleaves the `w13` rows, and applies the routing
-weight to the down-projection rows in fp32 while combining them
-(`combines`), where Hopper scales the SiTU output before the down projection
-and rounds it to bf16.
+(`XpuFusedMoe`): bf16 activations (W8A16, as Humming on Hopper) on Xe2/Xe3
+devices (`XPUExperts._uses_unquantized_inputs()`), and MXFP8-quantized
+activations on Xe3P. It takes `[gate | up]` halves where the checkpoint
+interleaves the `w13` rows, and applies the routing weight to the
+down-projection rows in fp32 while combining them (`combines`), where Hopper
+scales the SiTU output before the down projection and rounds it to bf16.
 
 NVFP4 runs Hopper's flow with the NVFP4 W4A16 grouped expert GEMM of
 `ops/nvfp4_moe.py` on bf16 activations (the checkpoint's own recipe
@@ -29,10 +28,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExperts
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
-from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    xpu_mxfp8_quantize,
+)
 
 from .ops.moe import swiglu
 from .ops.nvfp4_moe import (
@@ -58,91 +60,13 @@ def deinterleave_rows(t: torch.Tensor) -> None:
         expert.copy_(torch.cat((expert[0::2], expert[1::2])))
 
 
-_SITU_ARGS = ("activation_situ_beta", "activation_situ_linear_beta")
-
-
-def check_fused_moe_support(fused_moe_interface) -> None:
-    """Fail at model init, before any weight is touched, unless the installed
-    vllm-xpu-kernels `fused_moe_interface` has what the MXFP8 experts use:
-    `XpuFusedMoe._uses_xe2` (from `_uses_xe2_grouped_gemm`, added in 0.1.17),
-    which `mxfp8_quantizes_activations` reads, the SiTU betas of
-    `XpuFusedMoe` (since 0.1.13) and `XpuFusedMoe.prepack_weights` (since
-    0.1.18; before it the constructor relayouted the weights itself). The
-    private module function stands in for the private attribute it sets: a
-    release that renames the function but keeps the attribute is rejected
-    here until this check follows it."""
-    import inspect
-
-    params = inspect.signature(fused_moe_interface.XpuFusedMoe).parameters
-    if (
-        hasattr(fused_moe_interface, "_uses_xe2_grouped_gemm")
-        and hasattr(fused_moe_interface.XpuFusedMoe, "prepack_weights")
-        and all(name in params for name in _SITU_ARGS)
-    ):
-        return
-    from importlib.metadata import PackageNotFoundError, version
-
-    try:
-        found = version("vllm-xpu-kernels")
-    except PackageNotFoundError:
-        found = "unknown"
-    raise NotImplementedError(
-        "Inkling 2 MXFP8 experts on XPU need vllm-xpu-kernels >= 0.1.18 "
-        f"(XpuFusedMoe with SiTU, _uses_xe2 and prepack_weights); found {found}"
-    )
-
-
-def _situ_activation(gate_cap: float, up_cap: float) -> dict:
-    """`XpuFusedMoe` activation arguments of the Inkling2 SiTU."""
-    if gate_cap > 0:
-        return {
-            "activation": "situ",
-            "activation_situ_beta": gate_cap,
-            "activation_situ_linear_beta": up_cap if up_cap > 0 else None,
-        }
-    if up_cap == 0:
-        return {"activation": "silu"}
-    raise NotImplementedError(
-        "XPU fused MoE has no SiTU with only the up projection softcapped"
-    )
-
-
-def mxfp8_quantizes_activations(moe) -> bool:
-    """Whether the MXFP8 experts feed the built `XpuFusedMoe` `moe`
-    MXFP8-quantized activations: exactly when its grouped GEMM is the xe_3
-    one, which takes block-scaled activations (`not moe._uses_xe2`, the
-    library's own kernel choice: devices that are neither Xe2 nor Xe3, or
-    `FORCE_XE3P_KERNEL`); the xe_2 one takes bf16 activations (W8A16).
-    Upstream `XPUExperts` decides from the device test alone
-    (`fused_moe/experts/xpu_moe.py`), which disagrees with the library
-    under `FORCE_XE3P_KERNEL`."""
-    return not moe._uses_xe2
-
-
-def quantize_mxfp8_activations(
-    x: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """MXFP8 activations as the modular kernel's prepare step makes them for
-    `XPUExperts` (`prepare_finalize/no_dp_ep.py:_quantize_input` with a
-    dynamic MXFP8 quant config): `moe_kernel_quantize_input(...,
-    quant_dtype="mxfp8")`, on XPU `xpu_mxfp8_quantize`: e4m3 values and e8m0
-    scales `[T, H / 32]`."""
-    return moe_kernel_quantize_input(
-        A=x, A_scale=None, quant_dtype="mxfp8", per_act_token_quant=False
-    )
-
-
 class XpuMxfp8Experts:
     """MXFP8 experts on the SYCL fused MoE (`XpuFusedMoe`).
 
-    `XpuFusedMoe` (vllm-xpu-kernels' fused MoE interface) is called
-    directly, because upstream `XPUExperts` has no SiTU yet
-    (vllm-project/vllm#49598). The activation decision
-    (`mxfp8_quantizes_activations`, from the built `XpuFusedMoe`) and the
-    activation quantization (`quantize_mxfp8_activations`, upstream's
-    prepare step) are separate functions; `XPUExperts` is a modular-kernel
-    expert class with its own config and prepare / finalize, so a later
-    switch to it is not shown to be local to this class.
+    Wraps `XpuFusedMoe` directly for `Inkling2Experts`'s lightweight
+    `FlatExperts` interface (custom `select_experts` routing with local-shard
+    `ids`), while sharing upstream `XPUExperts._uses_unquantized_inputs()` for
+    the Xe2/Xe3 (W8A16) vs. Xe3P (MXFP8 activations) decision.
 
     Load-time memory: the de-interleave copies one expert at a time, but
     `XpuFusedMoe.prepack_weights` then builds the relayout (`[E, K, N]` on
@@ -187,8 +111,6 @@ class XpuMxfp8Experts:
         for (n, k), w, s in zip(shapes, (w13, w2), (w13_scale, w2_scale)):
             assert w.shape[1:] == (n, k) and s.shape[1:] == (n, k // 32)
             assert w.dtype == torch.float8_e4m3fn and s.dtype == torch.uint8
-        # Validated before the Parameters are rewritten.
-        activation = _situ_activation(gate_cap, up_cap)
         # The checkpoint interleaves the gate / up rows; the SYCL kernel
         # reads `[gate | up]` halves (and would silently compute garbage on
         # the interleaved layout).
@@ -203,10 +125,12 @@ class XpuMxfp8Experts:
             w2_bias=None,
             n_experts_per_token=topk,
             num_experts=w13.shape[0],
-            **activation,
+            activation="situ" if gate_cap > 0 else "silu",
+            activation_situ_beta=gate_cap if gate_cap > 0 else None,
+            activation_situ_linear_beta=up_cap if up_cap > 0 else None,
         )
         self.moe.prepack_weights()
-        self.quantize_activations = mxfp8_quantizes_activations(self.moe)
+        self.quantize_activations = not XPUExperts._uses_unquantized_inputs()
 
     def __call__(
         self,
@@ -222,9 +146,10 @@ class XpuMxfp8Experts:
         times their fp32 routing `weights`, summed and rounded once."""
         out = torch.empty_like(x)
         if x.shape[0] > 0:
-            a, a_scale = x, None
             if self.quantize_activations:
-                a, a_scale = quantize_mxfp8_activations(x)
+                a, a_scale = xpu_mxfp8_quantize(x)
+            else:
+                a, a_scale = x, None
             self.moe.apply(out, a, weights.view(ids.shape), ids, a1q_scale=a_scale)
         return out
 
@@ -333,13 +258,6 @@ def xpu_flat_experts(
     quant_format: "QuantFormat", topk: int, gate_cap: float, up_cap: float
 ) -> Callable[..., "FlatExperts"]:
     """The `FlatExperts` constructor of `quant_format` experts with `topk`
-    slots per token and the SiTU softcaps of the layer. MXFP8 fails here
-    (at model init, before any weight is loaded) on a vllm-xpu-kernels
-    without the SiTU fused MoE, or on softcaps it cannot express."""
+    slots per token and the SiTU softcaps of the layer."""
     cls: type = XpuMxfp8Experts if quant_format == "mxfp8" else XpuNvfp4Experts
-    if quant_format == "mxfp8":
-        from vllm_xpu_kernels import fused_moe_interface
-
-        check_fused_moe_support(fused_moe_interface)
-        _situ_activation(gate_cap, up_cap)
     return partial(cls, topk=topk, gate_cap=gate_cap, up_cap=up_cap)

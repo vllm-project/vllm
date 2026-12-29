@@ -572,22 +572,20 @@ def test_xpu_experts_keep_kernel_weights_as_parameters(dist_init, fmt: str):
         experts.process_weights_after_loading()
 
 
-@pytest.mark.parametrize("force_xe3p", [None, "1"])
-def test_mxfp8_activation_decision_follows_the_fused_moe_kernel(
-    monkeypatch, force_xe3p
-):
-    """MXFP8 activations are quantized exactly when the built `XpuFusedMoe`
-    runs its xe_3 grouped GEMM (`not _uses_xe2`), which `FORCE_XE3P_KERNEL`
-    also selects; only the build runs (no GEMM)."""
-    if force_xe3p is None:
-        monkeypatch.delenv("FORCE_XE3P_KERNEL", raising=False)
-    else:
-        monkeypatch.setenv("FORCE_XE3P_KERNEL", force_xe3p)
+@pytest.mark.parametrize("unquantized_inputs", [True, False])
+def test_mxfp8_activation_decision_follows_xpu_experts(monkeypatch, unquantized_inputs):
+    """MXFP8 activations are quantized iff `XPUExperts._uses_unquantized_inputs()`
+    is False (Xe3P vs. Xe2/Xe3); only the build runs (no GEMM)."""
+    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExperts
+
+    monkeypatch.setattr(
+        XPUExperts,
+        "_uses_unquantized_inputs",
+        staticmethod(lambda: unquantized_inputs),
+    )
     hidden, inter, _, _ = SHAPES["mini"]
     experts = _build_experts(
         "mxfp8", random_weights("mxfp8", 8, hidden, inter), hidden, inter
     )
     assert isinstance(experts, XpuMxfp8Experts)
-    assert experts.quantize_activations == (not experts.moe._uses_xe2)
-    if force_xe3p:
-        assert experts.quantize_activations
+    assert experts.quantize_activations == (not unquantized_inputs)
