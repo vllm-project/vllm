@@ -33,6 +33,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
     MHC_SEAM_AUX_MAX_ROWS,
@@ -150,8 +151,12 @@ class AkrMhc:
             return
         if layer.attn_norm.weight.dtype != torch.bfloat16 or not seam_rows_ok(1, True):
             return
-        self.attn_pack = mhc_pack_gate_weight(layer.hc_attn_fn.data, HC, HIDDEN)
-        self.ffn_pack = mhc_pack_gate_weight(layer.hc_ffn_fn.data, HC, HIDDEN)
+        refill_derived(
+            self, "attn_pack", mhc_pack_gate_weight(layer.hc_attn_fn.data, HC, HIDDEN)
+        )
+        refill_derived(
+            self, "ffn_pack", mhc_pack_gate_weight(layer.hc_ffn_fn.data, HC, HIDDEN)
+        )
         wqa_wkv = getattr(getattr(layer, "attn", None), "fused_wqa_wkv", None)
         self.attn_codes = (
             wqa_wkv is not None
@@ -166,22 +171,34 @@ class AkrMhc:
 
         layer = self.layer
         if ROUTES.on("mhc_wo_b") and hasattr(layer.attn, "forward_codes"):
-            self.wo_b = prepared("mhc_wo_b", _postmix(layer.attn.wo_b, routed=False))
+            refill_derived(
+                self, "wo_b", prepared("mhc_wo_b", _postmix(layer.attn.wo_b, False))
+            )
         if self.wo_b is not None:
             w = self.wo_b.weight
-            self.gate_ffn = mxfp8_postmix_pack_gate_weight(
-                layer.hc_ffn_fn.data.contiguous(), *w.shape, False
+            refill_derived(
+                self,
+                "gate_ffn",
+                mxfp8_postmix_pack_gate_weight(
+                    layer.hc_ffn_fn.data.contiguous(), *w.shape, False
+                ),
             )
         shared = layer.ffn.shared_experts
         if ROUTES.on("mhc_ffn") and shared is not None and shared.akr is not None:
-            self.shared_down = prepared(
-                "mhc_ffn", _postmix(shared.down_proj, routed=True)
+            refill_derived(
+                self,
+                "shared_down",
+                prepared("mhc_ffn", _postmix(shared.down_proj, True)),
             )
         if self.shared_down is not None:
             # the previous layer's FFN chain runs this layer's attention seam
             w = self.shared_down.weight
-            self.gate_attn = mxfp8_postmix_pack_gate_weight(
-                layer.hc_attn_fn.data.contiguous(), *w.shape, True
+            refill_derived(
+                self,
+                "gate_attn",
+                mxfp8_postmix_pack_gate_weight(
+                    layer.hc_attn_fn.data.contiguous(), *w.shape, True
+                ),
             )
 
     # ---------------------------------------------------------------- decisions
