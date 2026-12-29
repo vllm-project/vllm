@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from vllm.config import CUDAGraphMode, get_current_vllm_config
-from vllm.forward_context import set_forward_context
+from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.fused_moe.prepare_finalize import naive_dp_ep
 from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
     MoEPrepareAndFinalizeNaiveDPEPModular,
@@ -181,8 +181,8 @@ def test_mtp_routing_follows_rejections_on_replay(group):
     weights, ids = route(logits)
     rows = torch.zeros(300, device="cuda", dtype=torch.long)
     graph = torch.cuda.CUDAGraph()
-    with set_forward_context(None, get_current_vllm_config()) as context:
-        context.draft_prefill_rows = rows
+    with set_forward_context(None, get_current_vllm_config()):
+        get_forward_context().draft_prefill_rows = rows
         route(logits)
         with torch.cuda.graph(graph):
             masked_weights, masked_ids = route(logits)

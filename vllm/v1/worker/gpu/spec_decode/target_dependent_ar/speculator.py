@@ -7,7 +7,11 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    set_forward_context,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -296,9 +300,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             slot_mapping=slot_mappings,
             batch_descriptor=batch_descriptor,
             is_padding=is_padding,
-        ) as context:
+        ):
             if draft_prefill_rows is not None:
-                context.draft_prefill_rows = draft_prefill_rows
+                get_forward_context().draft_prefill_rows = draft_prefill_rows
             inputs_embeds = None
             if self.supports_mm_inputs:
                 assert self.inputs_embeds is not None
