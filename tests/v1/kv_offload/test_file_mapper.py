@@ -62,19 +62,15 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         ),
         replicated_layout=kwargs.get("replicated_layout", False),
         canonical_layout=kwargs.get("canonical_layout", False),
-        canonical_gdn_rank_major=kwargs.get("canonical_gdn_rank_major", False),
-        canonical_gdn_tp_candidates=kwargs.get("canonical_gdn_tp_candidates", ()),
         kv_cache_layout=kwargs.get("kv_cache_layout", "LBNHC"),
     )
     spec = MagicMock(spec=OffloadingSpec)
     spec.config = config
-    spec.kv_bytes_per_chunk = kwargs.get("kv_bytes_per_chunk", 4096)
     return FileMapper.from_offloading_spec(
         root_dir=kwargs.get("root_dir", "/tmp/cache"),
         offloading_spec=spec,
         blocks_per_file=config.cache.blocks_per_chunk,
         parallel_agnostic=kwargs.get("parallel_agnostic", False),
-        source_tp_namespace=kwargs.get("source_tp_namespace", False),
     )
 
 
@@ -100,7 +96,7 @@ def test_get_file_name_full_structure():
     path = fm.get_file_name(key)
 
     expected_path = (
-        "/tmp/cache/test-model_7009c7b2fce1_r3/000/10_g2/0001020304050607.bin"
+        "/tmp/cache/test-model_a469a92f9c3a_r3/000/10_g2/0001020304050607.bin"
     )
     assert path == expected_path
 
@@ -128,6 +124,7 @@ def test_get_run_config_fields():
         "dcp_size": 2,
         "dtype": "bfloat16",
         "kv_cache_layout": "LBNHC",
+        "file_layout_version": 1,
         "kv_cache_groups": [
             {
                 "tokens_per_block": 64,
@@ -229,11 +226,11 @@ def test_canonical_layout_changes_storage_namespace():
     direct = make_mapper_from_offloading_spec()
     canonical = make_mapper_from_offloading_spec(canonical_layout=True)
     assert "canonical_format" not in direct.fields
-    assert canonical.fields["canonical_format"] == "v2-nhd"
+    assert canonical.fields["canonical_format"] == "v3-nhd"
     hnd = make_mapper_from_offloading_spec(
         canonical_layout=True, kv_cache_layout="LBHNC"
     )
-    assert hnd.fields["canonical_format"] == "v2-hnd"
+    assert hnd.fields["canonical_format"] == "v3-hnd"
     assert len({direct.base_path, canonical.base_path, hnd.base_path}) == 3
 
 
@@ -256,7 +253,7 @@ def test_canonical_namespace_does_not_repeat_the_layout():
     fm = make_mapper_from_offloading_spec(
         canonical_layout=True, kv_cache_layout="LBNHC"
     )
-    assert fm.fields["canonical_format"] == "v2-nhd"
+    assert fm.fields["canonical_format"] == "v3-nhd"
     assert "kv_cache_layout" not in fm.fields
 
 
@@ -364,77 +361,24 @@ def test_replicated_layout_run_config_tp_invariant():
     assert tp2.get_run_config() == tp4.get_run_config()
 
 
-# ---------------------------------------------------------------------------
-# Rank-major canonical pages (GDN): TP-tagged namespace
-# ---------------------------------------------------------------------------
-
-
-def test_source_tp_namespace_requires_matching_row_size():
-    def mapper(size):
-        return make_mapper_from_offloading_spec(
-            tp_size=2,
-            canonical_layout=True,
-            canonical_gdn_rank_major=True,
-            canonical_gdn_tp_candidates=(2, 4),
-            source_tp_namespace=True,
-            kv_bytes_per_chunk=size,
-        )
-
-    assert mapper(4096).base_path != mapper(8192).base_path
-    with pytest.raises(ValueError, match="row size"):
-        mapper(0)
-
-
-def test_source_tp_namespace_shares_base_path_across_tp_sizes():
-    """A rank-major canonical page is the same block at any TP: the namespace
-    drops the topology and moves the writer TP into the file name."""
-    key = make_offload_key(bytes(range(8)), 0)
-    tp2 = make_mapper_from_offloading_spec(
-        tp_size=2,
+def test_canonical_layout_unifies_tp_and_dcp_mla_namespaces():
+    shared = dict(
+        model_name="mla-model",
+        groups=((64, "mla_layer"),),
+        tokens_per_hash=64,
         canonical_layout=True,
-        canonical_format="gdn",
-        canonical_gdn_rank_major=True,
-        canonical_gdn_tp_candidates=(1, 2, 4, 8),
-        source_tp_namespace=True,
-    )
-    tp4 = make_mapper_from_offloading_spec(
-        tp_size=4,
-        canonical_layout=True,
-        canonical_format="gdn",
-        canonical_gdn_rank_major=True,
-        canonical_gdn_tp_candidates=(1, 2, 4, 8),
-        source_tp_namespace=True,
-    )
-    assert tp2.base_path == tp4.base_path
-    assert tp2.fields["source_tp_namespace"] is True
-    assert tp2.rank == 0 and tp2.fields["tp_size"] == 1
-    assert "_tp2/" in tp2.get_file_name(key)
-    assert "_tp4/" in tp4.get_file_name(key)
-    # Any compatible writer TP is addressable from either engine.
-    assert tp4.get_file_name(key, source_tp=2) == tp2.get_file_name(key)
-    assert tp2.source_tp_candidates == (2, 1, 4, 8)
-    assert tp4.source_tp_candidates == (4, 1, 2, 8)
-    with pytest.raises(ValueError):
-        tp4.get_file_name(key, source_tp=3)
-
-
-def test_source_tp_namespace_opts_in_only_the_cross_tp_tier():
-    """The topology is only collapsed when the tier can re-map another writer
-    TP; a tier that cannot (p2p) keeps its exact-topology namespace."""
-    kwargs = dict(
-        canonical_layout=True,
-        canonical_format="gdn",
-        canonical_gdn_rank_major=True,
-        canonical_gdn_tp_candidates=(1, 2, 4),
+        replicated_layout=False,
+        kv_cache_layout="LBHNC",
+        is_parallelism_agnostic=True,
         parallel_agnostic=True,
     )
-    opted_in = make_mapper_from_offloading_spec(
-        tp_size=2, source_tp_namespace=True, **kwargs
+    dcp1 = make_mapper_from_offloading_spec(
+        tp_size=4, dcp_size=1, world_size=4, **shared
     )
-    opted_out = make_mapper_from_offloading_spec(tp_size=2, **kwargs)
-    assert opted_in.base_path != opted_out.base_path
-    assert opted_in.source_tp == 2
-    assert opted_out.source_tp is None
-    assert opted_out.fields["tp_size"] == 2
-    assert opted_out.fields.get("parallel_agnostic") is False
-    assert "_r0/" in opted_out.get_file_name(make_offload_key(bytes(range(8)), 0))
+    dcp2 = make_mapper_from_offloading_spec(
+        tp_size=4, dcp_size=2, world_size=4, **shared
+    )
+    assert dcp1.base_path == dcp2.base_path
+    assert dcp1.get_run_config() == dcp2.get_run_config()
+    assert "replicated_layout" not in dcp1.fields
+    assert dcp1.fields["canonical_format"] == "v3-hnd"

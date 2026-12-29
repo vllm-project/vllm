@@ -25,7 +25,6 @@ from tests.v1.kv_offload.tiering.conftest import (
     make_gdn_offloading_spec,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
-    run_gdn_cross_tp_promotion,
 )
 from vllm.v1.kv_offload.base import (
     Locality,
@@ -1647,11 +1646,27 @@ def test_obj_tier_canonical_isolates_incompatible_kv_layouts(make_tier):
     assert lookup_and_wait(canon_hnd_reader, keys) == [LookupResult.MISS] * 2
 
 
-def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
+@pytest.mark.parametrize(
+    "layout,writer_tp,reader_tp",
+    [
+        (None, 1, 2),
+        ("ds", 2, 4),
+        ("ds", 4, 2),
+        ("sd", 2, 4),
+        ("sd", 4, 2),
+    ],
+)
+def test_obj_tier_eviction_and_cross_tp_restart_promotion(
+    manager_lock, layout, writer_tp, reader_tp
+):
     """Canonical blocks cascaded to object storage survive CPU eviction and a
     restart at another TP size, promoting exact bytes back into primary CPU."""
-    tp1_spec = _gqa_obj_spec(1, canonical=True)
-    tp2_spec = _gqa_obj_spec(2, canonical=True)
+    if layout is None:
+        tp1_spec = _gqa_obj_spec(writer_tp, canonical=True)
+        tp2_spec = _gqa_obj_spec(reader_tp, canonical=True)
+    else:
+        tp1_spec = make_gdn_offloading_spec(writer_tp, layout)
+        tp2_spec = make_gdn_offloading_spec(reader_tp, layout)
     chunk_bytes = tp1_spec.kv_bytes_per_chunk
     shared_objects: dict[str, bytes] = {}
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
@@ -1678,6 +1693,7 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
         manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(72), key(73)],
+        gdn_layout=layout,
         expected=expected,
     )
     assert tiers[0]._file_mapper.base_path == tiers[1]._file_mapper.base_path
@@ -1688,14 +1704,33 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
         )
 
 
-@pytest.mark.parametrize("writer_tp,reader_tp", [(2, 4), (4, 2)])
-def test_gdn_canonical_obj_cross_tp_promotion(manager_lock, writer_tp, reader_tp):
-    """GDN canonical pages stored in object storage at one TP are promoted at
-    another TP with the writer TP attached to the promoted chunk."""
-    chunk_bytes = make_gdn_offloading_spec(writer_tp).kv_bytes_per_chunk
+def test_obj_tier_cross_dcp_restart_promotion_and_chunk_isolation(
+    make_tier, manager_lock
+):
+    """Canonical object-store blocks written at TP=4, DCP=2 (block_size=8)
+    promote cleanly after restart at TP=2, DCP=1 (block_size=16), while a
+    DCP=1 engine with block_size=8, blocks_per_chunk=2 misses."""
+    dcp2_spec = make_gqa_offloading_spec(
+        4, dcp_size=2, canonical=True, total_kv_heads=2, block_size=8, head_size=64
+    )
+    dcp1_spec = make_gqa_offloading_spec(
+        2, dcp_size=1, canonical=True, total_kv_heads=2, block_size=16, head_size=64
+    )
+    chunk2_spec = make_gqa_offloading_spec(
+        2,
+        dcp_size=1,
+        blocks_per_chunk=2,
+        canonical=True,
+        total_kv_heads=2,
+        block_size=8,
+        head_size=64,
+    )
+    chunk_bytes = dcp2_spec.kv_bytes_per_chunk
+    assert chunk2_spec.kv_bytes_per_chunk == chunk_bytes
     shared_objects: dict[str, bytes] = {}
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
-    expected = ((expected % 251) + 11).to(torch.uint8)
+    expected = ((expected % 227) + 13).to(torch.uint8)
+    target_keys = [key(80), key(81)]
     tiers: list[ObjectStoreSecondaryTierManager] = []
 
     def make_obj_tier(spec, view, lock):
@@ -1708,108 +1743,29 @@ def test_gdn_canonical_obj_cross_tp_promotion(manager_lock, writer_tp, reader_tp
         tiers.append(tier)
         return tier
 
-    run_gdn_cross_tp_promotion(
+    run_eviction_and_cross_tp_restart_promotion(
         make_tier_fn=make_obj_tier,
         alloc_tensor_fn=lambda n, size: torch.zeros((n, size), dtype=torch.uint8),
-        writer_tp=writer_tp,
-        reader_tp=reader_tp,
+        tp1_spec=dcp2_spec,
+        tp2_spec=dcp1_spec,
         manager_lock=manager_lock,
-        target_keys=[key(80), key(81)],
+        target_keys=target_keys,
+        evict_keys=[key(82), key(83)],
         expected=expected,
     )
     assert tiers[0]._file_mapper.base_path == tiers[1]._file_mapper.base_path
+    for k, row in zip(target_keys, expected, strict=True):
+        assert (
+            shared_objects[tiers[0]._file_mapper.get_file_name(k)]
+            == row.numpy().tobytes()
+        )
 
-
-def test_gdn_canonical_obj_reports_writer_tp():
-    """The object store tier reports the writer TP of a promoted rank-major
-    page, and a TP4 engine's own store takes precedence over the TP2 page."""
-    writer_spec = make_gdn_offloading_spec(2)
-    reader_spec = make_gdn_offloading_spec(4)
-    chunk_bytes = writer_spec.kv_bytes_per_chunk
-    assert reader_spec.kv_bytes_per_chunk == chunk_bytes
-    payload = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
-    payload = ((payload % 247) + 5).to(torch.uint8)
-    keys = [key(90), key(91)]
-    shared_objects: dict[str, bytes] = {}
-
-    writer_tensor = torch.zeros((2, chunk_bytes), dtype=torch.uint8)
-    writer_tensor[:] = payload
-    writer, _ = _make_tier(
-        offloading_spec=writer_spec,
-        primary_kv_view=memoryview(writer_tensor.numpy()),
+    chunk2_reader, _ = make_tier(
+        offloading_spec=chunk2_spec,
+        primary_kv_view=memoryview(
+            torch.zeros((2, chunk_bytes), dtype=torch.uint8).numpy()
+        ),
         shared_objects=shared_objects,
     )
-    try:
-        writer.submit_store(make_job(1, keys, [0, 1]))
-        (result,) = drain(writer)
-        assert result.success
-        tp2_objects = [writer._file_mapper.get_file_name(k) for k in keys]
-        assert all("_tp2/" in name for name in tp2_objects)
-    finally:
-        writer.shutdown()
-
-    reader_tensor = torch.zeros((2, chunk_bytes), dtype=torch.uint8)
-    reader, _ = _make_tier(
-        offloading_spec=reader_spec,
-        primary_kv_view=memoryview(reader_tensor.numpy()),
-        shared_objects=shared_objects,
-    )
-    try:
-        assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
-        other = ReqContext(req_id="other-reader")
-        assert list(reader.lookup(keys, other)) == [LookupResult.HIT] * 2
-        reader.on_request_finished(_CTX)
-        reader.submit_load(make_job(2, keys, [1, 0], req_context=other))
-        (result,) = drain(reader)
-        assert result.success
-        assert result.source_tps == {k: 2 for k in keys}
-        assert torch.equal(reader_tensor[[1, 0]], payload)
-
-        # The last reader releases its lookup. A load without that probe must
-        # use the local object, even if the foreign object still exists.
-        reader.on_request_finished(other)
-        for k in keys:
-            shared_objects[reader._file_mapper.get_file_name(k)] = bytes(chunk_bytes)
-        reader.submit_load(make_job(5, keys, [0, 1]))
-        (result,) = drain(reader)
-        assert result.success and result.source_tps is None
-        assert not reader_tensor.any()
-
-        # A successful local store also supersedes a live foreign probe.
-        for k in keys:
-            del shared_objects[reader._file_mapper.get_file_name(k)]
-        assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
-        reader_tensor[:] = payload
-        reader.submit_store(make_job(3, keys, [0, 1]))
-        (store_result,) = drain(reader)
-        assert store_result.success
-        tp4_objects = [reader._file_mapper.get_file_name(k) for k in keys]
-        assert all("_tp4/" in name for name in tp4_objects)
-        assert set(tp4_objects).isdisjoint(tp2_objects)
-
-        reader.submit_load(make_job(4, keys, [0, 1]))
-        (result,) = drain(reader)
-        assert result.success
-        assert result.source_tps is None
-    finally:
-        reader.shutdown()
-
-
-def test_gdn_canonical_obj_probes_only_local_misses(make_tier):
-    objects: dict[str, bytes] = {}
-    tier, agent = make_tier(
-        offloading_spec=make_gdn_offloading_spec(4), shared_objects=objects
-    )
-    fm = tier._file_mapper
-    keys = [key(1), key(2)]
-    local = [fm.get_file_name(k) for k in keys]
-    remote = [
-        fm.get_file_name(keys[1], source_tp=tp) for tp in fm.source_tp_candidates[1:]
-    ]
-    objects[local[0]] = objects[remote[0]] = b"data"
-    with patch.object(agent, "query_memory", wraps=agent.query_memory) as query:
-        assert lookup_and_wait(tier, keys) == [LookupResult.HIT] * 2
-        assert [[q[3] for q in call.args[0]] for call in query.call_args_list] == [
-            local,
-            remote,
-        ]
+    assert chunk2_reader._file_mapper.base_path != tiers[0]._file_mapper.base_path
+    assert lookup_and_wait(chunk2_reader, target_keys) == [LookupResult.MISS] * 2

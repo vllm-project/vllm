@@ -1,38 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_gdn_spec,
     make_kv_cache_group,
     sliding_window_layer,
 )
-from tests.v1.kv_connector.unit.utils import gdn_spec
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
     _opaque_fallback_mapping,
     _RankContext,
-    _verify_cross_tp_tiling,
     _verify_tiling,
-    canonical_format_id,
+    certify_canonical_layer,
     derive_canonical_mappings,
-    gdn_canonical_mapping,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import ConvComponentSpec
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
-    MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
-from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
+    CanonicalPageMapping,
+    CopyRun,
+    GPULoadStoreSpec,
+)
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.rows import TensorRows
+from vllm.v1.kv_offload.cpu.worker import CopyPlanner
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 NUM_BLOCKS = 3
 
@@ -48,11 +59,11 @@ def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):
     )
 
 
-def _full_spec(num_kv_heads: int = 2, **kwargs) -> AttentionSpec:
-    # block_size=4, head_dim=64, int8
+def _full_spec(num_kv_heads: int = 2, block_size: int = 4, **kwargs) -> AttentionSpec:
+    # Default: block_size=4, head_dim=64, int8
     return TritonAttentionBackend.customize_spec(
         AttentionSpec(
-            block_size=4,
+            block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=64,
             dtype=torch.int8,
@@ -61,10 +72,10 @@ def _full_spec(num_kv_heads: int = 2, **kwargs) -> AttentionSpec:
     )
 
 
-def _mla_spec(**kwargs) -> MLAAttentionSpec:
-    # page = 4 * 64 = 256B, one 64B latent row per token
+def _mla_spec(block_size: int = 4, **kwargs) -> MLAAttentionSpec:
+    # Default: page = 4 * 64 = 256B, one 64B latent row per token
     return MLAAttentionSpec(
-        block_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8, **kwargs
+        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.int8, **kwargs
     )
 
 
@@ -246,7 +257,7 @@ def test_dcp_interleaves_tokens_within_replicas():
     assert all(m is not None for m in per_rank)
     # 8 canonical tokens x 2 heads x 64B per region
     assert per_rank[0].canonical_page_size_bytes == 2048
-    assert not per_rank[0].parallelism_agnostic
+    assert all(m.parallelism_agnostic for m in per_rank)
     # rank 2 = head shard 1, cp rank 0: K tokens 0,2,4,6 at head offset 64
     assert _triples(per_rank[2].runs)[:4] == [
         (0, 64, 64),
@@ -278,7 +289,15 @@ def test_pcp_tokens_and_tp_heads_compose():
         _mapping(spec, cache, _ctx(rank, tp=2, pcp=2, total=2)) for rank in range(4)
     ]
     assert all(m is not None and m.runs for m in per_rank)
+    assert all(not m.parallelism_agnostic for m in per_rank)
     _verify_tiling("pcp", per_rank)
+    # PCP combined with DCP also stays non-portable while MRV2 PCP KV layout differs.
+    pcp_dcp = [
+        _mapping(spec, cache, _ctx(rank, tp=2, dcp=2, pcp=2, total=1))
+        for rank in range(4)
+    ]
+    assert all(not m.parallelism_agnostic for m in pcp_dcp)
+    _verify_tiling("pcp-dcp", pcp_dcp)
 
 
 def test_interleave_chunks_stay_contiguous():
@@ -442,7 +461,7 @@ def _reference_page(form, tokens, heads, head_size) -> bytes:
     else:
         cells = ((kv, token, head) for token, head in token_heads for kv in range(2))
     return bytes(
-        (32 * token + 8 * head + 4 * kv + dim) % 256
+        (31 * token + 13 * head + 5 * kv + dim) % 251
         for kv, token, head in cells
         for dim in range(head_size)
     )
@@ -488,6 +507,185 @@ def test_tp2_pcp2_store_load_matches_reference(form, interleave):
         assert _load_one(mapping, reference) == page, f"rank {rank}"
 
 
+_DCP2_TOKENS = {
+    1: ((0, 2, 4, 6), (1, 3, 5, 7)),
+    2: ((0, 1, 4, 5), (2, 3, 6, 7)),
+    4: ((0, 1, 2, 3), (4, 5, 6, 7)),
+}
+
+
+@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
+@pytest.mark.parametrize("interleave", [1, 2, 4])
+def test_tp2_dcp2_store_load_matches_reference(form, interleave):
+    """TP=2, DCP=2 preserves independent reference bytes and matches TP=1, DCP=1."""
+    spec = _full_spec(num_kv_heads=1)
+    cache = CACHE_BUILDERS[form](spec)
+    mappings = [
+        _mapping(
+            spec,
+            cache,
+            _ctx(rank, tp=2, dcp=2, pcp=1, interleave=interleave, total=1),
+        )
+        for rank in range(2)
+    ]
+    dcp_tokens = _DCP2_TOKENS[interleave]
+    pages = [
+        _reference_page(form, tokens, (0,), spec.head_size) for tokens in dcp_tokens
+    ]
+    reference = _reference_page(form, range(8), (0,), spec.head_size)
+
+    _verify_tiling("tp2-dcp2", mappings)
+    stored = _store_all(mappings, pages, len(reference))
+    assert stored == reference
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert mapping.canonical_page_size_bytes == len(reference)
+        assert mapping.local_page_size_bytes == len(page)
+        assert mapping.num_writers == 1
+        assert mapping.parallelism_agnostic
+        assert _load_one(mapping, stored) == page, f"rank {rank}"
+
+    # Cross-topology byte equivalence with TP=1, DCP=1 holding the same 8 tokens.
+    plain_spec = _full_spec(num_kv_heads=1, block_size=8)
+    plain_mapping = _mapping(
+        plain_spec,
+        CACHE_BUILDERS[form](plain_spec),
+        _ctx(0, tp=1, dcp=1, total=1),
+    )
+    assert _load_one(plain_mapping, stored) == reference
+    plain_stored = _store_all([plain_mapping], [reference], len(reference))
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert _load_one(mapping, plain_stored) == page, f"rank {rank}"
+
+
+@pytest.mark.parametrize("interleave", [1, 2, 4])
+def test_tp2_dcp2_mla_store_load_matches_reference(interleave):
+    """MLA TP=2, DCP=2 preserves independent latent bytes and matches TP=1, DCP=1."""
+    spec = _mla_spec()
+    mappings = [
+        _mapping(spec, None, _ctx(rank, tp=2, dcp=2, pcp=1, interleave=interleave))
+        for rank in range(2)
+    ]
+
+    def mla_page(tokens) -> bytes:
+        return bytes(
+            (32 * token + dim) % 256
+            for token in tokens
+            for dim in range(spec.head_size)
+        )
+
+    pages = [mla_page(tokens) for tokens in _DCP2_TOKENS[interleave]]
+    reference = mla_page(range(8))
+
+    _verify_tiling("tp2-dcp2-mla", mappings)
+    stored = _store_all(mappings, pages, len(reference))
+    assert stored == reference
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert mapping.canonical_page_size_bytes == len(reference)
+        assert mapping.local_page_size_bytes == len(page)
+        assert mapping.num_writers == 1
+        assert mapping.parallelism_agnostic
+        assert _load_one(mapping, stored) == page, f"rank {rank}"
+
+    plain_mapping = _mapping(_mla_spec(block_size=8), None, _ctx(0, tp=1, dcp=1))
+    assert _load_one(plain_mapping, stored) == reference
+    plain_stored = _store_all([plain_mapping], [reference], len(reference))
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert _load_one(mapping, plain_stored) == page, f"rank {rank}"
+
+
+@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
+@pytest.mark.parametrize("interleave", [1, 2])
+def test_tp4_dcp2_head_sharded_store_load_matches_reference(form, interleave):
+    """TP head sharding and DCP token sharding compose against reference bytes."""
+    spec = _full_spec(num_kv_heads=1)
+    cache = CACHE_BUILDERS[form](spec)
+    mappings = [
+        _mapping(
+            spec,
+            cache,
+            _ctx(rank, tp=4, dcp=2, pcp=1, interleave=interleave, total=2),
+        )
+        for rank in range(4)
+    ]
+    dcp_tokens = _DCP2_TOKENS[interleave]
+    # Rank order: (head 0, cp 0), (head 0, cp 1), (head 1, cp 0), (head 1, cp 1).
+    rank_coordinates = (
+        (dcp_tokens[0], (0,)),
+        (dcp_tokens[1], (0,)),
+        (dcp_tokens[0], (1,)),
+        (dcp_tokens[1], (1,)),
+    )
+    pages = [
+        _reference_page(form, tokens, heads, spec.head_size)
+        for tokens, heads in rank_coordinates
+    ]
+    reference = _reference_page(form, range(8), (0, 1), spec.head_size)
+
+    _verify_tiling("tp4-dcp2-sharded", mappings)
+    stored = _store_all(mappings, pages, len(reference))
+    assert stored == reference
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert mapping.canonical_page_size_bytes == len(reference)
+        assert mapping.local_page_size_bytes == len(page)
+        assert mapping.num_writers == 1
+        assert mapping.parallelism_agnostic
+        assert _load_one(mapping, stored) == page, f"rank {rank}"
+
+    # Cross-topology equivalence with TP=2, DCP=1 (8-token blocks, 2 total heads).
+    tp2_spec = _full_spec(num_kv_heads=1, block_size=8)
+    tp2_cache = CACHE_BUILDERS[form](tp2_spec)
+    tp2_mappings = [
+        _mapping(tp2_spec, tp2_cache, _ctx(rank, tp=2, dcp=1, total=2))
+        for rank in range(2)
+    ]
+    tp2_expected = [
+        _reference_page(form, range(8), (rank,), spec.head_size) for rank in range(2)
+    ]
+    tp2_pages = [_load_one(m, stored) for m in tp2_mappings]
+    assert tp2_pages == tp2_expected
+    assert _store_all(tp2_mappings, tp2_expected, len(reference)) == reference
+
+
+@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
+@pytest.mark.parametrize("interleave", [1, 2])
+def test_tp4_dcp2_residual_replicas_rotate_writers_against_reference(form, interleave):
+    """Residual KV replicas under DCP rotate block writers without corrupting bytes."""
+    spec = _full_spec(num_kv_heads=1)
+    cache = CACHE_BUILDERS[form](spec)
+    mappings = [
+        _mapping(
+            spec,
+            cache,
+            _ctx(rank, tp=4, dcp=2, pcp=1, interleave=interleave, total=1),
+        )
+        for rank in range(4)
+    ]
+    dcp_tokens = _DCP2_TOKENS[interleave]
+    # Ranks 0,2 hold cp_rank 0; ranks 1,3 hold cp_rank 1.
+    pages = [
+        _reference_page(form, dcp_tokens[rank % 2], (0,), spec.head_size)
+        for rank in range(4)
+    ]
+    reference = _reference_page(form, range(8), (0,), spec.head_size)
+
+    _verify_tiling("tp4-dcp2-replicas", mappings)
+    assert all(m.parallelism_agnostic for m in mappings)
+    assert all(m.num_writers == 2 for m in mappings)
+    assert [m.is_writer(0) for m in mappings] == [True, True, False, False]
+    assert [m.is_writer(1) for m in mappings] == [False, False, True, True]
+
+    for block_id in (0, 1):
+        # Poison non-writer pages to verify they never contribute to the store.
+        block_pages = [
+            page if m.is_writer(block_id) else bytes([0xFF] * len(page))
+            for m, page in zip(mappings, pages)
+        ]
+        stored = _store_all(mappings, block_pages, len(reference), block_id=block_id)
+        assert stored == reference
+        for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+            assert _load_one(mapping, stored) == page, f"block {block_id}, rank {rank}"
+
+
 def test_cp_round_trip():
     # tp=4 / dcp=2 / 2 KV heads: 4 workers jointly hold one canonical page
     spec = _full_spec(num_kv_heads=1)
@@ -531,6 +729,14 @@ def test_fail_closed_cases():
     assert _try_mapping(spec, nhd, _ctx(0, tp=4, dcp=2)) is None
     # Interleave must divide the block size
     assert _try_mapping(spec, nhd, _ctx(0, tp=2, dcp=2, interleave=3, total=2)) is None
+    # Unsharded attention layers (e.g. draft layers) fail closed under DCP > 1
+    unsharded = _full_spec(num_kv_heads=1, dcp_sharded=False)
+    unsharded_nhd = _split_nhd_cache(unsharded)
+    assert _try_mapping(unsharded, unsharded_nhd, _ctx(0, tp=2, dcp=2, total=1)) is None
+    assert (
+        _try_mapping(unsharded, unsharded_nhd, _ctx(0, tp=1, dcp=1, total=1))
+        is not None
+    )
     # Per-token-head scales are packed with the data
     quant_spec = _full_spec(kv_quant_mode=KVQuantMode.FP8_PER_TOKEN_HEAD)
     assert _try_mapping(quant_spec, _split_nhd_cache(quant_spec), _ctx(0, tp=4)) is None
@@ -538,6 +744,43 @@ def test_fail_closed_cases():
     assert (
         _try_mapping(_mla_spec(tokens_per_state=2), None, _ctx(0, tp=2, dcp=2)) is None
     )
+    # Sparse indexer and aligned DSv4 MLA pages are not uniform token rows under CP
+    indexer_spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        max_tp_shards=1,
+        head_size=132,
+        dtype=torch.uint8,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    assert _try_mapping(indexer_spec, None, _ctx(0, tp=2, dcp=2)) is None
+    aligned_unpadded = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        max_tp_shards=1,
+        head_size=132,
+        dtype=torch.uint8,
+        alignment=512,
+    )
+    assert aligned_unpadded.page_size_bytes == aligned_unpadded.real_page_size_bytes
+    assert _try_mapping(aligned_unpadded, None, _ctx(0, tp=2, dcp=2)) is None
+    # Padded MLA remains portable at DCP=1, fails closed under DCP > 1
+    padded_mla = _mla_spec(alignment=512)
+    assert padded_mla.page_size_bytes != padded_mla.real_page_size_bytes
+    assert _try_mapping(padded_mla, None, _ctx(0, tp=2, dcp=1)) is not None
+    assert _try_mapping(padded_mla, None, _ctx(0, tp=2, dcp=2)) is None
+    # Sliding-window MLA fails closed on manager class
+    assert (
+        certify_canonical_layer(
+            _mla_spec(), SlidingWindowManager, tp_size=2, dcp_size=1
+        )
+        is None
+    )
+    # Split kernel blocks cannot represent a single GQA page.
+    kernel_split_spec = _full_spec(block_stride_alignment=MultipleOf(2))
+    assert _try_mapping(kernel_split_spec, nhd, _ctx(0, tp=4)) is None
+    unsplit_spec = _full_spec(block_stride_alignment=MultipleOf(8))
+    assert _try_mapping(unsplit_spec, nhd, _ctx(0, tp=4)) is not None
     # Unrecognized physical layouts
     swapped = torch.zeros(
         NUM_BLOCKS,
@@ -550,6 +793,60 @@ def test_fail_closed_cases():
     assert _try_mapping(spec, swapped, _ctx(0, tp=4)) is None
     # Non-attention specs
     assert _try_mapping(KVCacheSpec(block_size=4), None, _ctx(0, tp=4, total=8)) is None
+    # Split K/V head-slot layouts (e.g. B12x with num_head_slots=2) match
+    # packed HND's 4D shape (B, 2, N, 2*D) whenever num_kv_heads == 2, even
+    # though dim 1 indexes K vs V planes rather than KV heads.
+    split_slot_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        num_head_slots=2,
+        state_content_bytes=2 * 64,
+    )
+    split_slot_cache = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 64, dtype=torch.int8)
+    assert (
+        _try_mapping(split_slot_spec, split_slot_cache, _ctx(0, tp=4, total=8)) is None
+    )
+    # Custom num_head_slots alone (with default state_content_bytes=None) must
+    # also fail closed.
+    slot_only_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        num_head_slots=2,
+    )
+    assert (
+        _try_mapping(slot_only_spec, split_slot_cache, _ctx(0, tp=4, total=8)) is None
+    )
+    # Custom packed state_content_bytes must also fail closed.
+    custom_content_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        state_content_bytes=2 * 64,
+    )
+    assert (
+        _try_mapping(custom_content_spec, _packed_hnd_cache(spec), _ctx(0, tp=4))
+        is None
+    )
+    # Asymmetric K/V head sizes (e.g. MiMo-V2-Flash with K=192, V=128) must
+    # also fail closed.
+    asym_kv_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=192,
+        head_size_v=128,
+        dtype=torch.int8,
+    )
+    asym_kv_cache = torch.zeros(NUM_BLOCKS, 2, 4, 192 + 128, dtype=torch.int8)
+    assert _try_mapping(asym_kv_spec, asym_kv_cache, _ctx(0, tp=4, total=8)) is None
+    asym_kv_packed_cache = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 192, dtype=torch.int8)
+    assert (
+        _try_mapping(asym_kv_spec, asym_kv_packed_cache, _ctx(0, tp=4, total=8)) is None
+    )
 
 
 def test_opaque_fallback_places_page_whole():
@@ -569,7 +866,7 @@ def test_opaque_fallback_places_page_whole():
 def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     config = MagicMock()
     config.parallel_config.tensor_parallel_size = tp
-    config.parallel_config.decode_context_parallel_size = dcp
+    config.parallel_config.max_dcp_size = dcp
     config.parallel_config.prefill_context_parallel_size = pcp
     config.parallel_config.cp_kv_cache_interleave_size = interleave
     config.parallel_config.world_size = pp * tp * pcp
@@ -606,7 +903,8 @@ def test_derive_mixed_model_with_dcp():
         _vllm_config(tp=4, dcp=2, total_kv_heads=2), kv_cache_config, kv_caches
     )
     assert set(mappings) == {"attn", "mla", "quant"}
-    assert not mappings["attn"].parallelism_agnostic
+    assert mappings["attn"].parallelism_agnostic
+    assert mappings["mla"].parallelism_agnostic
     assert mappings["attn"].runs
     # Uncertifiable layers degrade to an opaque page, never disappear
     assert not mappings["quant"].parallelism_agnostic
@@ -628,66 +926,236 @@ def test_derive_refuses_foreign_worker_groups():
     )
 
 
-# ---------------------------------------------------------------------------
-# GDN canonical pages: rank-major at the writer TP, cross-TP reads
-# ---------------------------------------------------------------------------
-
-_GDN_HF = SimpleNamespace(
-    linear_num_key_heads=8,
-    linear_num_value_heads=16,
-    linear_key_head_dim=4,
-    linear_value_head_dim=4,
-    linear_conv_kernel_dim=4,
-)
-
-
-def _gdn_spec(tp: int, layout: str = "ds", window: int = 4) -> MambaSpec:
-    """GDN MambaSpec sized for one rank at `tp` (kh=8, vh=16, kd=vd=4)."""
-    widths = (8 * 4 // tp, 8 * 4 // tp, 16 * 4 // tp)
-    channels = sum(widths)
-    conv_shape = (channels, window) if layout == "ds" else (window, channels)
-    return gdn_spec(
-        conv_dim=0 if layout == "ds" else 1,
-        block_size=16,
-        shapes=(conv_shape, (16 // tp, 4, 4)),
-        dtypes=(torch.float16, torch.float16),
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    )
-
-
-def _gdn_cache(spec: MambaSpec, num_blocks: int = NUM_BLOCKS) -> torch.Tensor:
-    return torch.zeros(num_blocks, 1, 1, spec.page_size_bytes, dtype=torch.uint8)
-
-
-def _gdn_mapping(
-    spec: MambaSpec, cache: torch.Tensor, ctx: _RankContext
-) -> CanonicalPageMapping:
-    mapping = _layer_mapping(spec, cache, NUM_BLOCKS, ctx, _GDN_HF)
-    assert mapping is not None
-    return mapping
-
-
-def _gdn_mappings(
-    tp: int, layout: str = "ds", window: int = 4
-) -> list[CanonicalPageMapping]:
-    spec = _gdn_spec(tp, layout, window)
-    cache = _gdn_cache(spec)
-    return [_gdn_mapping(spec, cache, _ctx(rank, tp=tp)) for rank in range(tp)]
-
-
-@pytest.mark.parametrize("tp", [1, 2, 4, 8])
-@pytest.mark.parametrize("layout", ["ds", "sd"])
-def test_gdn_rank_major_mapping(tp, layout):
-    spec = _gdn_spec(tp, layout)
+def test_mla_validates_tensor_view_shape_and_strides():
+    """Packed and kernel-block-split unpadded MLA views certify, while
+    non-contiguous or list views fail closed."""
+    spec = _mla_spec()
     page = spec.real_page_size_bytes
-    for rank, mapping in enumerate(_gdn_mappings(tp, layout)):
-        assert mapping.canonical_page_size_bytes == page * tp
-        assert mapping.local_page_size_bytes == page
-        assert mapping.runs == (CopyRun(0, rank * page, page, 1, page, page),)
-        assert not mapping.parallelism_agnostic
-        assert mapping.format_tag is not None
-        assert mapping.format_tag.startswith("gdn-v4-rankmajor")
-        assert mapping.num_writers == 1 and mapping.writer_index == 0
+    packed_buf = torch.zeros(NUM_BLOCKS * 2 * page, dtype=torch.int8)
+    packed_view = packed_buf.as_strided(
+        (NUM_BLOCKS, 1, spec.block_size, spec.head_size),
+        (2 * page, page, spec.head_size, 1),
+    )
+    mapping = _try_mapping(spec, packed_view, _ctx(0, tp=2))
+    assert mapping is not None
+    assert mapping.parallelism_agnostic
+    assert mapping.canonical_page_size_bytes == page
+
+    # Contiguous kernel-block-split unpadded pages stay one contiguous span.
+    split_view = torch.zeros(
+        NUM_BLOCKS * 2, 1, spec.block_size // 2, spec.head_size, dtype=torch.int8
+    )
+    split_mapping = _try_mapping(spec, split_view, _ctx(0, tp=2))
+    assert split_mapping == mapping
+
+    # Non-contiguous split kernel blocks (stride gap between kernel blocks) fail closed.
+    split_gapped = torch.zeros(
+        NUM_BLOCKS * 2, 2, spec.block_size // 2, spec.head_size, dtype=torch.int8
+    )[:, :1]
+    assert _try_mapping(spec, split_gapped, _ctx(0, tp=2)) is None
+
+    # Non-contiguous inner token stride or list views fail closed.
+    gapped = torch.zeros(
+        NUM_BLOCKS, 1, spec.block_size, spec.head_size * 2, dtype=torch.int8
+    )[:, :, :, : spec.head_size]
+    assert _try_mapping(spec, gapped, _ctx(0, tp=2)) is None
+    assert _try_mapping(spec, [packed_view], _ctx(0, tp=2)) is None
+
+
+@pytest.mark.parametrize("form", ["split_nhd", "split_hnd"])
+def test_copy_planner_dcp_writer_rotation_and_cross_interleave_reload(form):
+    """CopyPlanner filters poisoned non-writers under TP=4, DCP=2 (interleave=2)
+    and reloads exact reference shards at TP=1, DCP=1 and TP=2, DCP=2 (interleave=1)."""
+
+    def run_planner(planner: CopyPlanner, dev_tensor: torch.Tensor, mapping, cpu_ids):
+        page = mapping.local_page_size_bytes
+        kv_caches = CanonicalKVCaches(
+            tensors=[CanonicalKVCacheTensor(tensor=dev_tensor, page_size_bytes=page)],
+            group_data_refs=[
+                [
+                    CanonicalKVCacheRef(
+                        tensor_idx=0, page_size_bytes=page, mapping=mapping
+                    )
+                ]
+            ],
+        )
+        gpu_spec = GPULoadStoreSpec([0, 1], group_sizes=(2,), block_indices=(0,))
+        device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
+        cap = planner._estimate_max_copy_ops(device_ptrs.group_block_counts)
+        src = np.empty(cap, dtype=np.uint64)
+        dst = np.empty(cap, dtype=np.uint64)
+        sizes = np.empty(cap, dtype=np.int64)
+        n_ops, _ = planner._fill_ops(
+            device_ptrs, CPULoadStoreSpec(cpu_ids), src, dst, sizes
+        )
+        for s, d, n in zip(src[:n_ops], dst[:n_ops], sizes[:n_ops], strict=True):
+            ctypes.memmove(int(d), int(s), int(n))
+
+    writer_spec = _full_spec(num_kv_heads=1, block_size=4)
+    writer_group = [make_kv_cache_group(["attn"], writer_spec)]
+    canon_refs = [
+        _reference_page(form, range(b * 8, (b + 1) * 8), (0,), writer_spec.head_size)
+        for b in range(2)
+    ]
+    assert canon_refs[0] != canon_refs[1]
+    canon_bytes = len(canon_refs[0])
+    cpu_buffer = torch.zeros((4, canon_bytes), dtype=torch.int8)
+    cpu_ids = [2, 1]  # even page id -> writer group 0; odd page id -> writer group 1
+
+    for rank in range(4):
+        cfg = _vllm_config(tp=4, dcp=2, interleave=2, total_kv_heads=1)
+        cfg.parallel_config.rank = rank
+        raw_cache = CACHE_BUILDERS[form](writer_spec)
+        mapping = derive_canonical_mappings(
+            cfg, _kv_cache_config(writer_group), {"attn": raw_cache}
+        )["attn"]
+        assert mapping.parallelism_agnostic and mapping.num_writers == 2
+
+        tokens = _DCP2_TOKENS[2][rank % 2]
+        dev_pages = torch.empty((2, mapping.local_page_size_bytes), dtype=torch.int8)
+        for blk_idx, cpu_id in enumerate(cpu_ids):
+            if mapping.is_writer(cpu_id):
+                payload = _reference_page(
+                    form, [b + blk_idx * 8 for b in tokens], (0,), writer_spec.head_size
+                )
+            else:
+                payload = bytes([0xFF] * mapping.local_page_size_bytes)
+            dev_pages[blk_idx] = torch.frombuffer(bytearray(payload), dtype=torch.int8)
+
+        planner = CopyPlanner(
+            cpu_rows=[TensorRows.of(cpu_buffer)],
+            blocks_per_chunk=1,
+            layer_refs_per_group=[
+                [
+                    CanonicalKVCacheRef(
+                        tensor_idx=0,
+                        page_size_bytes=mapping.local_page_size_bytes,
+                        mapping=mapping,
+                    )
+                ]
+            ],
+            device_to_cpu=True,
+            canonical_layout=True,
+        )
+        run_planner(planner, dev_pages, mapping, cpu_ids)
+
+    assert bytes(cpu_buffer[2].numpy()) == canon_refs[0]
+    assert bytes(cpu_buffer[1].numpy()) == canon_refs[1]
+
+    # Reload into TP=1, DCP=1 (8-token blocks) and TP=2, DCP=2 with interleave=1.
+    for tp, dcp, interleave, bs in ((1, 1, 1, 8), (2, 2, 1, 4)):
+        r_spec = _full_spec(num_kv_heads=1, block_size=bs)
+        r_group = [make_kv_cache_group(["attn"], r_spec)]
+        for rank in range(tp):
+            r_cfg = _vllm_config(
+                tp=tp, dcp=dcp, interleave=interleave, total_kv_heads=1
+            )
+            r_cfg.parallel_config.rank = rank
+            r_mapping = derive_canonical_mappings(
+                r_cfg,
+                _kv_cache_config(r_group),
+                {"attn": CACHE_BUILDERS[form](r_spec)},
+            )["attn"]
+            out_dev = torch.zeros(
+                (2, r_mapping.local_page_size_bytes), dtype=torch.int8
+            )
+            load_planner = CopyPlanner(
+                cpu_rows=[TensorRows.of(cpu_buffer)],
+                blocks_per_chunk=1,
+                layer_refs_per_group=[
+                    [
+                        CanonicalKVCacheRef(
+                            tensor_idx=0,
+                            page_size_bytes=r_mapping.local_page_size_bytes,
+                            mapping=r_mapping,
+                        )
+                    ]
+                ],
+                device_to_cpu=False,
+                canonical_layout=True,
+            )
+            run_planner(load_planner, out_dev, r_mapping, cpu_ids)
+            tok_seq = range(8) if dcp == 1 else _DCP2_TOKENS[1][rank]
+            for blk_idx in range(2):
+                exp = _reference_page(
+                    form, [t + blk_idx * 8 for t in tok_seq], (0,), r_spec.head_size
+                )
+                assert bytes(out_dev[blk_idx].numpy()) == exp
+
+
+def test_dsa_indexer_split_key_scale_physical_layout_under_tp_and_dcp():
+    """DSA indexer packs `[K_0..K_{bs-1}][S_0..S_{bs-1}]` (128B key + 4B scale).
+    Cross-TP at DCP=1 preserves the split layout whole, while DCP>1 fails closed
+    to per-rank opaque storage instead of interleaving 132B rows."""
+
+    def build_indexer_page(tokens) -> bytes:
+        k_section = b"".join(
+            bytes((17 * tok + d) % 251 for d in range(128)) for tok in tokens
+        )
+        s_section = b"".join(
+            bytes((131 + 29 * tok + s) % 251 for s in range(4)) for tok in tokens
+        )
+        return k_section + s_section
+
+    def make_indexer_spec(block_size: int) -> MLAAttentionSpec:
+        return MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=132,
+            dtype=torch.uint8,
+            cache_role=SparseCacheRole.INDEXER,
+        )
+
+    # DCP=1: whole-block page is TP-replicated and portable across TP=2 -> TP=1.
+    dcp1_spec = make_indexer_spec(64)
+    dcp1_page = build_indexer_page(range(64))
+    tp2_dcp1 = [_mapping(dcp1_spec, None, _ctx(r, tp=2, dcp=1)) for r in range(2)]
+    tp1_dcp1 = _mapping(dcp1_spec, None, _ctx(0, tp=1, dcp=1))
+    assert all(m.parallelism_agnostic for m in tp2_dcp1)
+    stored_dcp1 = _store_all(tp2_dcp1, [dcp1_page, dcp1_page], len(dcp1_page))
+    assert stored_dcp1 == dcp1_page
+    assert _load_one(tp1_dcp1, stored_dcp1) == dcp1_page
+
+    # DCP=2: _layer_mapping refuses token-row interleaving; derive_canonical_mappings
+    # falls back to non-portable opaque per-rank pages that preserve [K][S] intact.
+    dcp2_spec = make_indexer_spec(64)
+    dcp2_group = [make_kv_cache_group(["idx"], dcp2_spec)]
+    dcp2_pages = [build_indexer_page(range(r, 128, 2)) for r in range(2)]
+    dcp2_mappings = []
+    for rank in range(2):
+        cfg = _vllm_config(tp=2, dcp=2, total_kv_heads=1)
+        cfg.parallel_config.rank = rank
+        m = derive_canonical_mappings(cfg, _kv_cache_config(dcp2_group), {})["idx"]
+        assert not m.parallelism_agnostic
+        dcp2_mappings.append(m)
+    opaque_stored = _store_all(
+        dcp2_mappings, dcp2_pages, dcp2_mappings[0].canonical_page_size_bytes
+    )
+    for rank in range(2):
+        assert _load_one(dcp2_mappings[rank], opaque_stored) == dcp2_pages[rank]
+
+
+def _gdn_mappings(tp: int, layout: str, window: int, dtype: torch.dtype):
+    spec = make_gdn_spec(tp, layout, window)
+    size = spec.unpadded_page_size_bytes
+    spec = replace(spec, page_size_padded=size + 16)
+    cache = torch.zeros((NUM_BLOCKS, 1, 1, size + 16), dtype=dtype)[..., :size]
+    mappings = []
+    for rank in range(tp):
+        mapping = _layer_mapping(
+            spec, cache, NUM_BLOCKS, _ctx(rank, tp=tp), MambaManager
+        )
+        assert mapping is not None and mapping.parallelism_agnostic
+        assert mapping.local_page_size_bytes == size
+        assert mapping.canonical_page_size_bytes == size * tp
+        if tp > 1:
+            assert sum(r.num_fragments for r in mapping.runs) == (
+                4 if layout == "ds" else 3 * window + 1
+            )
+        mappings.append(mapping)
+    _verify_tiling("gdn", mappings)
+    return mappings
 
 
 @pytest.mark.parametrize("layout", ["ds", "sd"])
@@ -710,95 +1178,44 @@ def test_gdn_cross_tp_store_load(writer_tp, reader_tp, layout, window):
             history = history.T
         return history.numpy().tobytes() + state.chunk(tp)[rank].numpy().tobytes()
 
-    writer = _gdn_mappings(writer_tp, layout, window)
+    reference = rank_page(1, 0)
+    writer = _gdn_mappings(writer_tp, layout, window, torch.int8)
     pages = [rank_page(writer_tp, rank) for rank in range(writer_tp)]
-    reference = b"".join(pages)
-    canonical_size = len(reference)
-    assert all(m.canonical_page_size_bytes == canonical_size for m in writer)
-    assert _store_all(writer, pages, canonical_size) == reference
-
-    reader = _gdn_mappings(reader_tp, layout, window)
-    loaded = []
+    assert _store_all(writer, pages, len(reference)) == reference
+    reader = _gdn_mappings(reader_tp, layout, window, torch.uint8)
     for rank, mapping in enumerate(reader):
-        runs = (mapping.cross_tp_runs or {}).get(writer_tp)
-        assert runs is not None
-        page = bytearray(mapping.local_page_size_bytes)
-        for local, canonical, n in _triples(runs):
-            page[local : local + n] = reference[canonical : canonical + n]
-        assert page == rank_page(reader_tp, rank)
-        loaded.append(bytes(page))
-    # Reader-layout canonical page of the same state.
-    canonical_reader = _store_all(reader, loaded, canonical_size)
-
-    # Reading the reader-layout canonical page back at the writer TP must
-    # reproduce the original writer canonical page byte for byte.
-    reloaded = []
-    for mapping in writer:
-        runs = (mapping.cross_tp_runs or {}).get(reader_tp)
-        assert runs is not None
-        page = bytearray(mapping.local_page_size_bytes)
-        for local, canonical, n in _triples(runs):
-            page[local : local + n] = canonical_reader[canonical : canonical + n]
-        reloaded.append(bytes(page))
-    assert _store_all(writer, reloaded, canonical_size) == reference
-
-
-@pytest.mark.parametrize("tp", [1, 2, 4, 8])
-def test_gdn_cross_tp_tiling(tp):
-    per_rank = _gdn_mappings(tp)
-    _verify_tiling("gdn", per_rank)
-    _verify_cross_tp_tiling("gdn", per_rank)
-
-
-def test_gdn_cross_tp_candidates_are_common_tp_divisors():
-    # gcd(kh=8, vh=16) == 8 -> TPs 1, 2, 4, 8 can share the same layout.
-    mapping = _gdn_mappings(4)[0]
-    assert sorted((mapping.cross_tp_runs or {}).keys()) == [1, 2, 8]
-
-
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda spec: MambaSpec(
-            block_size=spec.block_size,
-            shapes=spec.shapes,
-            dtypes=spec.dtypes,
-            mamba_type=MambaAttentionBackendEnum.MAMBA2,
-        ),
-        lambda spec: MambaSpec(
-            block_size=spec.block_size,
-            shapes=spec.shapes,
-            dtypes=(torch.int8, spec.dtypes[1]),
-            mamba_type=spec.mamba_type,
-        ),
-        lambda spec: MambaSpec(
-            block_size=spec.block_size,
-            shapes=spec.shapes,
-            dtypes=spec.dtypes,
-            mamba_type=spec.mamba_type,
-            tp_replicated=True,
-        ),
-    ],
-)
-def test_gdn_mapping_fails_closed(mutate):
-    spec = mutate(_gdn_spec(4))
-    cache = _gdn_cache(spec)
-    assert _layer_mapping(spec, cache, NUM_BLOCKS, _ctx(0, tp=4), _GDN_HF) is None
+        assert _load_one(mapping, reference) == rank_page(reader_tp, rank)
 
 
 @pytest.mark.parametrize("layout", ["ds", "sd"])
-@pytest.mark.parametrize("missing", [True, False], ids=["missing", "qvk"])
-def test_gdn_rejects_unverified_component_order(layout, missing):
-    spec = _gdn_spec(4, layout)
-    conv, state = spec.components.values()
+def test_gdn_requires_declared_fully_sharded_components(layout):
+    spec = make_gdn_spec(2, layout)
+    conv = spec.components["conv"]
     assert isinstance(conv, ConvComponentSpec)
-    q, k, v = conv.parts
-    bad = replace(conv, parts=(q, v, k))
-    components = () if missing else (("conv", bad), ("temporal", state))
-    wrong = replace(spec, component_specs=components)
-    assert gdn_canonical_mapping(wrong, _GDN_HF, 4, 0) is None
+    temporal = spec.components["temporal"]
+
+    def eligible(candidate):
+        return certify_canonical_layer(candidate, MambaManager, tp_size=2, dcp_size=1)
+
+    assert eligible(spec) == 1
+    assert eligible(replace(spec, tp_replicated=True)) is None
+    assert eligible(replace(spec, component_specs=())) is None
+    for invalid in (
+        replace(conv, parts=tuple(reversed(conv.parts))),
+        replace(conv, dim_first=not conv.dim_first),
+        replace(conv, part_max_tp_shards=(("q", 1),)),
+    ):
+        components = (("conv", invalid), ("temporal", temporal))
+        assert eligible(replace(spec, component_specs=components)) is None
+    assert eligible(replace(spec, page_size_padded=1)) is None
+    assert certify_canonical_layer(spec, MambaManager, tp_size=2, dcp_size=2) is None
 
 
-def test_gdn_canonical_format_id_includes_state_formats():
-    assert canonical_format_id("LBNHC") == "v2-nhd"
-    assert canonical_format_id("LBNHC", ("a", "b")) == "v2-nhd+a+b"
+def test_gdn_refuses_invalid_live_views():
+    spec = make_gdn_spec(2)
+    n = spec.unpadded_page_size_bytes
+    page = torch.zeros((NUM_BLOCKS, 1, 1, n), dtype=torch.int8)
+    for cache in (page.float(), page[..., ::2], page.reshape(NUM_BLOCKS, n), [page]):
+        assert (
+            _layer_mapping(spec, cache, NUM_BLOCKS, _ctx(0, tp=2), MambaManager) is None
+        )

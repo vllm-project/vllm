@@ -9,13 +9,25 @@ heads, all block_size * dcp * pcp tokens, in the worker's page encoding.
 Uncertifiable layers get an opaque fallback mapping (fail closed).
 """
 
+import math
 from dataclasses import dataclass, replace
-from math import gcd
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.model_executor.layers.mamba.mamba_utils import create_conv_temporal_state_spec
+from vllm.config.cache import _layout_from_name
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    ConvComponentSpec,
+    create_conv_temporal_state_spec,
+)
+from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -23,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
 
@@ -30,12 +43,10 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Version of the canonical byte format; bump on any layout change
-CANONICAL_FORMAT_VERSION = 2
+CANONICAL_FORMAT_VERSION = 3
 
 
-def canonical_format_id(
-    kv_cache_layout: str, state_formats: tuple[str, ...] = ()
-) -> str:
+def canonical_format_id(kv_cache_layout: str) -> str:
     """Identity of the canonical byte format, for namespacing persisted KV.
     Canonical pages keep the worker's KV layout family, so the id couples the
     format version with that family; consumers must match it exactly. The family
@@ -44,241 +55,7 @@ def canonical_format_id(
     layout = KVCacheLayout[kv_cache_layout]
     legacy = {KVCacheLayout.LBNHC: "nhd", KVCacheLayout.LBHNC: "hnd"}
     family = legacy.get(layout, layout.name.lower())
-    return "+".join((f"v{CANONICAL_FORMAT_VERSION}-{family}", *state_formats))
-
-
-def _common_tp_sizes(kh: int, vh: int) -> tuple[int, ...]:
-    common = gcd(kh, vh)
-    return tuple(tp for tp in range(1, common + 1) if common % tp == 0)
-
-
-def short_conv_format_tag(spec: MambaSpec) -> str:
-    """Rank-independent format tag for a TP-replicated short-conv state."""
-    return f"short-conv-{spec.shapes}-{spec.dtypes}"
-
-
-@dataclass(frozen=True)
-class _GdnGeometry:
-    kh: int
-    vh: int
-    kd: int
-    vd: int
-    window: int
-    layout: str
-    conv_elem: int
-    recurrent_elem: int
-
-    @property
-    def field_widths(self) -> tuple[int, int, int]:
-        return (self.kh * self.kd, self.kh * self.kd, self.vh * self.vd)
-
-    def widths(self, tp_size: int) -> tuple[int, int, int]:
-        wq, wk, wv = self.field_widths
-        return (wq // tp_size, wk // tp_size, wv // tp_size)
-
-    def conv_bytes(self, tp_size: int) -> int:
-        return sum(self.widths(tp_size)) * self.window * self.conv_elem
-
-    def recurrent_bytes(self, tp_size: int) -> int:
-        return (self.vh // tp_size) * self.vd * self.kd * self.recurrent_elem
-
-    def page_bytes(self, tp_size: int) -> int:
-        return self.conv_bytes(tp_size) + self.recurrent_bytes(tp_size)
-
-
-def _gdn_cross_tp_runs(
-    geometry: _GdnGeometry,
-    target_tp: int,
-    target_rank: int,
-    source_tp: int,
-) -> tuple[CopyRun, ...] | None:
-    if (
-        source_tp <= 0
-        or target_tp <= 0
-        or not 0 <= target_rank < target_tp
-        or any(width % source_tp for width in geometry.field_widths)
-    ):
-        return None
-
-    target_widths = geometry.widths(target_tp)
-    source_widths = geometry.widths(source_tp)
-    target_channels = sum(target_widths)
-    source_channels = sum(source_widths)
-    target_conv_bytes = geometry.conv_bytes(target_tp)
-    source_conv_bytes = geometry.conv_bytes(source_tp)
-    target_page = geometry.page_bytes(target_tp)
-    source_page = geometry.page_bytes(source_tp)
-    if target_page * target_tp != source_page * source_tp:
-        return None
-
-    elem = geometry.conv_elem
-    runs: list[CopyRun] = []
-    for field_idx, (target_width, source_width) in enumerate(
-        zip(target_widths, source_widths, strict=True)
-    ):
-        target_start = target_rank * target_width
-        target_end = target_start + target_width
-        target_field = sum(target_widths[:field_idx])
-        source_field = sum(source_widths[:field_idx])
-        for source_rank in range(source_tp):
-            source_start = source_rank * source_width
-            source_end = source_start + source_width
-            start = max(target_start, source_start)
-            end = min(target_end, source_end)
-            if start >= end:
-                continue
-            length = end - start
-            if geometry.layout == "sd":
-                runs.append(
-                    CopyRun(
-                        (target_field + start - target_start) * elem,
-                        source_rank * source_page
-                        + (source_field + start - source_start) * elem,
-                        length * elem,
-                        geometry.window,
-                        target_channels * elem,
-                        source_channels * elem,
-                    )
-                )
-            else:
-                row_bytes = geometry.window * elem
-                runs.append(
-                    CopyRun(
-                        (target_field + start - target_start) * row_bytes,
-                        source_rank * source_page
-                        + (source_field + start - source_start) * row_bytes,
-                        length * row_bytes,
-                        1,
-                        length * row_bytes,
-                        length * row_bytes,
-                    )
-                )
-
-    target_heads = geometry.vh // target_tp
-    source_heads = geometry.vh // source_tp
-    head_bytes = geometry.vd * geometry.kd * geometry.recurrent_elem
-    target_head_start = target_rank * target_heads
-    target_head_end = target_head_start + target_heads
-    for source_rank in range(source_tp):
-        source_head_start = source_rank * source_heads
-        source_head_end = source_head_start + source_heads
-        start = max(target_head_start, source_head_start)
-        end = min(target_head_end, source_head_end)
-        if start >= end:
-            continue
-        length = (end - start) * head_bytes
-        runs.append(
-            CopyRun(
-                target_conv_bytes + (start - target_head_start) * head_bytes,
-                source_rank * source_page
-                + source_conv_bytes
-                + (start - source_head_start) * head_bytes,
-                length,
-                1,
-                length,
-                length,
-            )
-        )
-    return _coalesce_runs(runs)
-
-
-def gdn_canonical_mapping(
-    spec: MambaSpec, hf_config: Any, tp_size: int, rank: int
-) -> tuple[CanonicalPageMapping, str] | None:
-    """Map each rank's GDN page into one contiguous canonical slot.
-
-    GDN packs local Q, K, V histories followed by the recurrent state in
-    each page. Keeping each rank page contiguous preserves the full local
-    copy; cross_tp_runs describe the slices needed when a reader has a
-    different TP from the writer.
-    """
-    if (
-        spec.mamba_type.name != "GDN_ATTN"
-        or spec.tp_replicated
-        or len(spec.shapes) != 2
-        or len(spec.dtypes) != 2
-        or tp_size <= 0
-    ):
-        return None
-    names = (
-        "linear_num_key_heads",
-        "linear_num_value_heads",
-        "linear_key_head_dim",
-        "linear_value_head_dim",
-        "linear_conv_kernel_dim",
-    )
-    values: list[int] = []
-    for name in names:
-        value = getattr(hf_config, name, None)
-        if type(value) is not int or value <= 0:
-            return None
-        values.append(value)
-    kh, vh, kd, vd, kernel = values
-    if kh % tp_size or vh % tp_size:
-        return None
-    widths = (kh * kd // tp_size, kh * kd // tp_size, vh * vd // tp_size)
-    channels = sum(widths)
-    conv_shape, recurrent_shape = spec.shapes
-    if len(conv_shape) != 2 or recurrent_shape != (vh // tp_size, vd, kd):
-        return None
-    if conv_shape[0] == channels and conv_shape[1] != channels:
-        layout, window = "ds", conv_shape[1]
-    elif conv_shape[1] == channels and conv_shape[0] != channels:
-        layout, window = "sd", conv_shape[0]
-    else:
-        return None
-    if window < kernel - 1 or window <= 0:
-        return None
-    if any(
-        dtype not in (torch.float16, torch.bfloat16, torch.float32)
-        for dtype in spec.dtypes
-    ):
-        return None
-    # Equal shapes do not imply the projection order or the sharding contract.
-    expected = create_conv_temporal_state_spec(
-        spec, {"q": widths[0], "k": widths[1], "v": widths[2]}, dim_first=layout == "ds"
-    )
-    if spec.component_specs != expected.component_specs:
-        return None
-    conv_elem, recurrent_elem = (dtype.itemsize for dtype in spec.dtypes)
-    geometry = _GdnGeometry(
-        kh=kh,
-        vh=vh,
-        kd=kd,
-        vd=vd,
-        window=window,
-        layout=layout,
-        conv_elem=conv_elem,
-        recurrent_elem=recurrent_elem,
-    )
-    page = geometry.page_bytes(tp_size)
-    if page != spec.real_page_size_bytes:
-        return None
-    runs = (CopyRun(0, rank * page, page, 1, page, page),)
-    cross_tp_runs: dict[int, tuple[CopyRun, ...]] = {}
-    for source_tp in _common_tp_sizes(kh, vh):
-        if source_tp == tp_size:
-            continue
-        alternate = _gdn_cross_tp_runs(geometry, tp_size, rank, source_tp)
-        if alternate is not None:
-            cross_tp_runs[source_tp] = alternate
-    conv_dtype, recurrent_dtype = (
-        str(dtype).removeprefix("torch.") for dtype in spec.dtypes
-    )
-    identity = (
-        f"gdn-v4-rankmajor-{layout}-{conv_dtype}-{recurrent_dtype}"
-        f"-k{kh}x{kd}-v{vh}x{vd}-w{window}"
-    )
-    return CanonicalPageMapping(
-        canonical_page_size_bytes=page * tp_size,
-        local_page_size_bytes=page,
-        runs=runs,
-        num_writers=1,
-        writer_index=0,
-        parallelism_agnostic=False,
-        format_tag=identity,
-        cross_tp_runs=cross_tp_runs or None,
-    ), identity
+    return f"v{CANONICAL_FORMAT_VERSION}-{family}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,6 +81,12 @@ class _RankContext:
     def total_cp_rank(self) -> int:
         pcp_rank = self.rank // self.tp_size
         return pcp_rank * self.dcp_size + self.tp_rank % self.dcp_size
+
+    @property
+    def portable(self) -> bool:
+        # Under PCP > 1, KV tokens remain replicated across PCP-only ranks and
+        # shard by dcp_size rather than cp_size, so pages are not topology-free.
+        return self.pcp_size == 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,16 +285,203 @@ def _attention_byte_regions(
     return None
 
 
-def _replicated_page(page: int, ctx: _RankContext, tag: str) -> CanonicalPageMapping:
-    return CanonicalPageMapping(
-        canonical_page_size_bytes=page,
-        local_page_size_bytes=page,
-        runs=(CopyRun(0, 0, page, 1, page, page),),
-        num_writers=ctx.tp_size,
-        writer_index=ctx.tp_rank,
-        parallelism_agnostic=True,
-        format_tag=tag,
+def _gdn_conv(spec: MambaSpec) -> ConvComponentSpec | None:
+    """Only a declared, fully sharded Q/K/V convolution and temporal state."""
+    if (
+        spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN
+        or spec.tp_replicated
+        or tuple(map(len, spec.shapes)) != (2, 3)
+        or len(spec.dtypes) != 2
+        or any(d <= 0 for shape in spec.shapes for d in shape)
+        or any(
+            d not in (torch.float16, torch.bfloat16, torch.float32) for d in spec.dtypes
+        )
+    ):
+        return None
+    conv = spec.components.get("conv")
+    if not isinstance(conv, ConvComponentSpec):
+        return None
+    channels, _ = spec.shapes[0] if conv.dim_first else spec.shapes[0][::-1]
+    heads, vd, kd = spec.shapes[1]
+    value = heads * vd
+    key, remainder = divmod(channels - value, 2)
+    if remainder or key <= 0 or key % kd or heads % (key // kd):
+        return None
+    expected = create_conv_temporal_state_spec(
+        spec, {"q": key, "k": key, "v": value}, dim_first=conv.dim_first
     )
+    if spec.component_specs != expected.component_specs:
+        return None
+    alignment = spec.dtypes[1].itemsize
+    if (
+        (
+            spec.page_size_padded is not None
+            and spec.page_size_padded < spec.unpadded_page_size_bytes
+        )
+        or spec.page_size_bytes % alignment
+        or conv.unpadded_page_size_bytes % alignment
+    ):
+        return None
+    return conv
+
+
+def gdn_format_tag(spec: MambaSpec, tp_size: int) -> str:
+    """Identify the global state schema independently of the writer TP."""
+    conv = spec.components["conv"]
+    assert isinstance(conv, ConvComponentSpec)
+    layout = "ds" if conv.dim_first else "sd"
+    heads, vd, kd = spec.shapes[1]
+    channels = sum(width for _, width in conv.parts)
+    return (
+        f"gdn-v1-{layout}-{conv.state_len}x{channels * tp_size}-{spec.dtypes[0]}"
+        f"-{heads * tp_size}x{vd}x{kd}-{spec.dtypes[1]}"
+    )
+
+
+def _gdn_mapping(
+    spec: MambaSpec,
+    raw: torch.Tensor | list[torch.Tensor] | None,
+    num_blocks: int,
+    ctx: _RankContext,
+) -> CanonicalPageMapping | None:
+    page = spec.unpadded_page_size_bytes
+    if (
+        not isinstance(raw, torch.Tensor)
+        or raw.dtype not in (torch.int8, torch.uint8)
+        or tuple(raw.shape) != (num_blocks, 1, 1, page)
+        or raw.stride(-1) != 1
+        or raw.stride(0) < spec.page_size_bytes
+        or raw.storage_offset() % spec.dtypes[1].itemsize
+        or raw.stride(0) % spec.dtypes[1].itemsize
+    ):
+        return None
+    conv = spec.components["conv"]
+    assert isinstance(conv, ConvComponentSpec)
+    # DS shards contiguous channel histories. SD repeats the same sharding
+    # within each row of the global [history, Q | K | V] matrix.
+    rows = 1 if conv.dim_first else conv.state_len
+    conv_bytes = conv.unpadded_page_size_bytes
+    stride = conv_bytes // rows
+    runs = []
+    offset = 0
+    tp, rank = ctx.tp_size, ctx.tp_rank
+    for part in conv.components.values():
+        width = part.unpadded_page_size_bytes // rows
+        runs.append(
+            CopyRun(
+                offset, offset * tp + rank * width, width, rows, stride, stride * tp
+            )
+        )
+        offset += width
+    state = page - conv_bytes
+    runs.append(
+        CopyRun(conv_bytes, conv_bytes * tp + rank * state, state, 1, state, state)
+    )
+    return CanonicalPageMapping(
+        canonical_page_size_bytes=page * tp,
+        local_page_size_bytes=page,
+        runs=_coalesce_runs(runs),
+        num_writers=1,
+        writer_index=0,
+        parallelism_agnostic=True,
+    )
+
+
+def certify_canonical_layer(
+    spec: KVCacheSpec,
+    manager_cls: type[SingleTypeKVCacheManager] = FullAttentionManager,
+    *,
+    tp_size: int,
+    dcp_size: int,
+    pcp_size: int = 1,
+    interleave: int = 1,
+    total_kv_heads: int = 0,
+    kv_cache_layout: str | None = None,
+) -> int | None:
+    """Certified writer count for one canonical layer, or None (fail closed)."""
+    if isinstance(spec, MambaSpec):
+        if (
+            dcp_size != 1
+            or pcp_size != 1
+            or not issubclass(manager_cls, MambaManager)
+            or _gdn_conv(spec) is None
+        ):
+            return None
+        return 1
+    if not isinstance(spec, AttentionSpec):
+        return None
+    if kv_cache_layout is not None:
+        layout = _layout_from_name(kv_cache_layout)
+        # A single MLA head stays contiguous even when H precedes L or B.
+        if not layout.is_block_compact and not (
+            type(spec) is MLAAttentionSpec and spec.num_kv_heads == 1
+        ):
+            return None
+    if spec.kv_quant_mode.is_per_token_head or spec.tokens_per_state != 1:
+        return None
+    alignment = spec.block_stride_alignment
+    if (
+        isinstance(alignment, MultipleOf)
+        and math.gcd(alignment.base, spec.block_size) != spec.block_size
+        and (
+            type(spec) is not MLAAttentionSpec
+            or spec.page_size_bytes != spec.real_page_size_bytes
+        )
+    ):
+        return None
+    cp_size = dcp_size * pcp_size
+    bs = spec.block_size
+    page = spec.real_page_size_bytes
+    if dcp_size > 1 and (not spec.dcp_sharded or spec.page_size_bytes != page):
+        return None
+    if cp_size > 1 and (interleave > bs or bs % interleave != 0):
+        return None
+
+    if type(spec) is MLAAttentionSpec:
+        # TP-replicated latent; CP shards its tokens across the DCP groups.
+        # Sparse indexer pages pack all tokens' keys before their scales
+        # ([K_0..K_{bs-1}][S_0..S_{bs-1}]), so they are not uniform token rows
+        # and cannot be token-interleaved across CP ranks yet.
+        if (
+            not issubclass(manager_cls, FullAttentionManager)
+            or spec.num_head_slots is not None
+            or page % bs != 0
+            or tp_size % dcp_size != 0
+            or (
+                cp_size > 1
+                and (
+                    spec.cache_role is SparseCacheRole.INDEXER
+                    or spec.alignment is not None
+                )
+            )
+        ):
+            return None
+        return tp_size // dcp_size
+    if isinstance(spec, MLAAttentionSpec):
+        return None
+
+    if not issubclass(manager_cls, (FullAttentionManager, SlidingWindowManager)):
+        return None
+    if (
+        spec.num_head_slots is not None
+        or spec.state_content_bytes is not None
+        or spec.head_size_v != spec.head_size
+    ):
+        return None
+    if total_kv_heads <= 0 or spec.num_kv_heads != max(1, total_kv_heads // tp_size):
+        return None
+    if total_kv_heads >= tp_size:
+        if total_kv_heads % tp_size != 0:
+            return None
+        replication = 1
+    else:
+        if tp_size % total_kv_heads != 0:
+            return None
+        replication = tp_size // total_kv_heads
+    # DCP shards tokens across ranks holding replicated KV.
+    if replication % dcp_size != 0:
+        return None
+    return replication // dcp_size
 
 
 def _layer_mapping(
@@ -519,70 +489,59 @@ def _layer_mapping(
     kv_cache: torch.Tensor | list[torch.Tensor] | None,
     num_blocks: int,
     ctx: _RankContext,
-    hf_config: Any = None,
+    manager_cls: type[SingleTypeKVCacheManager] = FullAttentionManager,
+    kv_cache_layout: str | None = None,
 ) -> CanonicalPageMapping | None:
     """Certified mapping for one layer at one rank, or None (fail closed)."""
-    if isinstance(spec, MambaSpec):
-        if (
-            ctx.cp_size != 1
-            or not isinstance(kv_cache, torch.Tensor)
-            or kv_cache.ndim < 2
-            or kv_cache.shape[0] != num_blocks
-            or not kv_cache[0].is_contiguous()
-            or kv_cache[0].numel() * kv_cache.element_size()
-            not in (spec.real_page_size_bytes, spec.page_size_bytes)
-            or kv_cache.stride(0) * kv_cache.element_size() != spec.page_size_bytes
-        ):
-            return None
-        if spec.tp_replicated and spec.mamba_type.name == "SHORT_CONV":
-            return _replicated_page(
-                spec.real_page_size_bytes, ctx, short_conv_format_tag(spec)
-            )
-        result = gdn_canonical_mapping(spec, hf_config, ctx.tp_size, ctx.tp_rank)
-        return result[0] if result is not None else None
-    if not isinstance(spec, AttentionSpec):
+    num_writers = certify_canonical_layer(
+        spec,
+        manager_cls,
+        tp_size=ctx.tp_size,
+        dcp_size=ctx.dcp_size,
+        pcp_size=ctx.pcp_size,
+        interleave=ctx.interleave,
+        total_kv_heads=ctx.total_kv_heads,
+        kv_cache_layout=kv_cache_layout,
+    )
+    if num_writers is None:
         return None
+    if isinstance(spec, MambaSpec):
+        return _gdn_mapping(spec, kv_cache, num_blocks, ctx)
+    assert isinstance(spec, AttentionSpec)
     bs = spec.block_size
     page = spec.real_page_size_bytes
-    if ctx.cp_size > 1 and (ctx.interleave > bs or bs % ctx.interleave):
-        return None
 
     if isinstance(spec, MLAAttentionSpec):
-        # TP-replicated latent; CP shards its tokens across the DCP groups
-        if (
-            spec.tokens_per_state != 1
-            or page % bs
-            or ctx.tp_size % ctx.dcp_size
-            or spec.kv_quant_mode.is_per_token_head
-        ):
-            return None
         row = page // bs
+        if kv_cache is not None:
+            if not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim != 4:
+                return None
+            elem = kv_cache.element_size()
+            kbs = kv_cache.shape[2]
+            if (
+                row % elem
+                or kbs <= 0
+                or bs % kbs
+                or tuple(kv_cache.shape)
+                != (num_blocks * (bs // kbs), 1, kbs, row // elem)
+                or kv_cache.stride(3) != 1
+                or (kbs > 1 and kv_cache.stride(2) * elem != row)
+                or (kbs < bs and kv_cache.stride(0) * elem != kbs * row)
+            ):
+                return None
         return CanonicalPageMapping(
             canonical_page_size_bytes=ctx.cp_size * page,
             local_page_size_bytes=page,
             runs=_interleave_cp_tokens([ByteRegion(0, 0, row, row)], bs, ctx),
-            num_writers=ctx.tp_size // ctx.dcp_size,
+            num_writers=num_writers,
             writer_index=ctx.tp_rank // ctx.dcp_size,
-            parallelism_agnostic=ctx.cp_size == 1,
+            parallelism_agnostic=ctx.portable,
         )
 
-    if spec.kv_quant_mode.is_per_token_head or not isinstance(kv_cache, torch.Tensor):
+    if not isinstance(kv_cache, torch.Tensor):
         return None
-    total, tp = ctx.total_kv_heads, ctx.tp_size
-    if spec.num_kv_heads != max(1, total // tp):
-        return None
-    if total >= tp:
-        if total % tp:
-            return None
-        num_head_shards, replication = tp, 1
-    else:
-        if tp % total:
-            return None
-        num_head_shards, replication = total, tp // total
-    # DCP shards tokens across ranks holding replicated KV
-    if replication % ctx.dcp_size:
-        return None
-
+    replication = num_writers * ctx.dcp_size
+    num_head_shards = ctx.tp_size // replication
     head_shard = ctx.tp_rank // replication
     regions = _attention_byte_regions(
         kv_cache, spec, num_blocks, head_shard, num_head_shards, ctx.cp_size
@@ -593,9 +552,9 @@ def _layer_mapping(
         canonical_page_size_bytes=ctx.cp_size * num_head_shards * page,
         local_page_size_bytes=page,
         runs=_interleave_cp_tokens(regions, bs, ctx),
-        num_writers=replication // ctx.dcp_size,
+        num_writers=num_writers,
         writer_index=(ctx.tp_rank % replication) // ctx.dcp_size,
-        parallelism_agnostic=ctx.cp_size == 1,
+        parallelism_agnostic=ctx.portable,
     )
 
 
@@ -660,37 +619,6 @@ def _verify_tiling(layer_name: str, per_rank: list[CanonicalPageMapping]) -> Non
         )
 
 
-def _verify_cross_tp_tiling(
-    layer_name: str, per_rank: list[CanonicalPageMapping]
-) -> None:
-    """Validate the per-source-TP mappings from a source canonical page to
-    every target rank's local page."""
-    source_tps = set(per_rank[0].cross_tp_runs or ())
-    for mapping in per_rank[1:]:
-        assert set(mapping.cross_tp_runs or ()) == source_tps, (
-            f"ranks disagree on cross-TP source layouts for layer {layer_name}"
-        )
-    if not source_tps:
-        return
-    size = per_rank[0].canonical_page_size_bytes
-    for source_tp in sorted(source_tps):
-        stored: list[tuple[int, int]] = []
-        for mapping in per_rank:
-            runs = (mapping.cross_tp_runs or {})[source_tp]
-            local = _run_intervals(runs, canonical=False)
-            assert _is_exact_partition(local, mapping.local_page_size_bytes), (
-                f"cross-TP runs do not cover local page of layer {layer_name} "
-                f"source_tp={source_tp}"
-            )
-            assert mapping.canonical_page_size_bytes == size
-            stored += _run_intervals(runs, canonical=True)
-        stored.sort()
-        assert _is_exact_partition(stored, size), (
-            f"cross-TP runs do not tile canonical page of layer {layer_name} "
-            f"source_tp={source_tp}"
-        )
-
-
 def _unpadded_page_size(spec: KVCacheSpec) -> int | None:
     if isinstance(spec, AttentionSpec):
         return spec.unpadded_page_size_bytes
@@ -719,7 +647,7 @@ def derive_canonical_mappings(
     def ctx(rank: int) -> _RankContext:
         return _RankContext(
             tp_size=tp_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_size=parallel_config.max_dcp_size,
             pcp_size=pcp_size,
             interleave=parallel_config.cp_kv_cache_interleave_size,
             total_kv_heads=vllm_config.model_config.get_total_num_kv_heads(),
@@ -728,6 +656,8 @@ def derive_canonical_mappings(
 
     my_rank = parallel_config.rank
     num_blocks = kv_cache_config.num_blocks
+    raw_layout = vllm_config.cache_config.kv_cache_layout
+    kv_cache_layout = raw_layout if isinstance(raw_layout, str) else None
 
     mappings: dict[str, CanonicalPageMapping] = {}
     for kv_cache_group in kv_cache_config.kv_cache_groups:
@@ -739,7 +669,8 @@ def derive_canonical_mappings(
                     kv_caches.get(layer_name),
                     num_blocks,
                     ctx(rank),
-                    getattr(vllm_config.model_config, "hf_text_config", None),
+                    kv_cache_group.manager_cls,
+                    kv_cache_layout,
                 )
                 if mapping is None:
                     break
@@ -753,6 +684,5 @@ def derive_canonical_mappings(
                     for rank in range(group_size)
                 ]
             _verify_tiling(layer_name, per_rank)
-            _verify_cross_tp_tiling(layer_name, per_rank)
             mappings[layer_name] = per_rank[my_rank]
     return mappings
