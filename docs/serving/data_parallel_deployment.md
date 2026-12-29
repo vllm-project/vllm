@@ -85,7 +85,9 @@ By default, the Python frontend uses `--data-parallel-lb-mode req_count`. It con
 
 For disaggregated prefill nodes, set `--data-parallel-lb-mode prefill_tokens` on all nodes. The Python frontend then ranks engines by estimated uncomputed prompt tokens, breaking ties by request load. The estimate accounts for cached prefixes and scans at most 256 waiting requests across all queues. A decode-heavy rank with no prefill backlog can win over a rank with prompt work, so this mode is intended for prefill-only traffic. It is incompatible with external DP load balancing.
 
-API servers spawned together on one host reserve each dispatch under a shared lock. When all senders share those counters and successful sends reach admission, dispatched minus admitted tokens accounts exactly for work in transit across coordinator snapshots. Rejection after a successful send or an engine restart can leave stale reservations.
+API servers spawned together on one host reserve the first input of each request under a shared lock. A failed send or a rejection before scheduler admission releases that reservation once. A retry creates a new reservation, even with the same request ID. Streaming continuations reuse the original reservation. A request admitted solely for KV transfer cleanup counts as an admission, even if the engine immediately aborts it.
+
+When all senders share the counters, dispatched tokens after rollbacks minus admitted tokens in the latest coordinator snapshot account for work that snapshot has yet to reflect. An engine restart that resets admission counters can leave stale reservations.
 
 Frontends on different hosts or without shared memory estimate missing work locally. Rotating the scan order only breaks ties, so multiple clients can still choose the same unique minimum.
 

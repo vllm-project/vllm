@@ -12,7 +12,8 @@ import uuid
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
+from queue import Queue
 from threading import Barrier, Thread
 from typing import Any
 from unittest.mock import MagicMock
@@ -29,6 +30,8 @@ from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.parallel import DataParallelLBMode
 from vllm.distributed.kv_events import BlockStored, KVEventBatch, ZmqEventPublisher
 from vllm.engine.arg_utils import EngineArgs
+from vllm.exceptions import VLLMValidationError
+from vllm.multimodal.cache import MultiModalCacheMissError
 from vllm.platforms import current_platform
 from vllm.pooling_params import LateInteractionParams, PoolingParams
 from vllm.usage.usage_lib import UsageContext
@@ -39,24 +42,28 @@ from vllm.v1.engine import (
     EngineCoreReadyResponse,
     EngineCoreRequest,
     EngineCoreRequestType,
+    FinishReason,
     KVCacheGroupMetadata,
     UtilityOutput,
     UtilityResult,
 )
-from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
 from vllm.v1.engine.core_client import (
     AsyncMPClient,
     DPLBAsyncMPClient,
     EngineCoreClient,
     SyncMPClient,
 )
+from vllm.v1.engine.dplb_prefill_stats import PrefillRequest, PrefillStatsPublisher
 from vllm.v1.engine.dplb_prefill_tokens import SharedPrefillTokenState
 from vllm.v1.engine.utils import CoreEngineProcManager
 from vllm.v1.executor.abstract import Executor
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.pool.late_interaction import (
     LATE_INTERACTION_MODE_CACHE_QUERY,
     LATE_INTERACTION_MODE_SCORE_DOC,
 )
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from ...distributed.conftest import MockSubscriber
 from ...utils import create_new_process_for_each_test
@@ -110,7 +117,6 @@ def make_client(request, tmp_path, monkeypatch):
     context = zmq.Context()
     request.addfinalizer(lambda: context.destroy(linger=0))
     ctx = zmq.asyncio.Context(context)
-    monkeypatch.setattr(zmq, "Context", lambda **kwargs: context)
 
     def create(
         num_engines: int = 3,
@@ -156,9 +162,12 @@ def make_client(request, tmp_path, monkeypatch):
             if peers is not None:
                 peers.append(peer)
 
-        client = core_client.EngineCoreClient.make_async_mp_client(
-            config, Executor, False, addresses, client_count, client_index
-        )
+        # Leave pyzmq's zero-copy garbage collector its own context.
+        with monkeypatch.context() as patch:
+            patch.setattr(zmq, "Context", lambda **kwargs: context)
+            client = core_client.EngineCoreClient.make_async_mp_client(
+                config, Executor, False, addresses, client_count, client_index
+            )
         request.addfinalizer(client.shutdown)
         return client
 
@@ -519,9 +528,188 @@ def test_dplb_prefill_tokens_resize_preserves_survivors(make_client):
     assert shared.counters[:6] == [2, 0, 2, 1, 0, 1]
     shared.reset_removed(2)
     assert shared.counters[:6] == [2, 0, 0, 1, 0, 0]
+    # A stale admission total from before the reset cannot recreate a charge.
+    stale = [[1, 0, 0.0, 10, 0, 0]] * 2 + [[0, 0, 0.0, 0, 1, 2]]
+    assert shared.reserve(stale, 7, None) == 2
+    shared.rollback(2, 7)
     with pytest.raises(ValueError, match="exceeds shared prefill capacity"):
         shared.reserve([[0, 0, 0.0, 0, 0, 0]] * 4, 1, 3)
     assert shared.counters[:6] == [2, 0, 0, 1, 0, 0]
+
+
+class _RoutingCore(EngineCoreProc):
+    """Exercise ADD/rejection handlers without workers or IO threads."""
+
+    def __init__(self, prefill: bool = True):
+        from tests.config_utils import create_test_model_config
+        from tests.v1.core.utils import create_scheduler
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        self.scheduler = create_scheduler(
+            model=create_test_model_config().model,
+            skip_tokenizer_init=True,
+            scheduler_cls=partial(Scheduler, include_finished_set=True),
+        )
+        self.vllm_config = self.scheduler.vllm_config
+        self.output_queue = Queue()
+        self.engine_index = 0
+        self.shutdown_state = EngineShutdownState.RUNNING
+        self.reject_new_requests = False
+        self.mm_receiver_cache = self.prefix_hash_config = self.request_block_hasher = (
+            None
+        )
+        if prefill:
+            PrefillStatsPublisher.bind(self)
+
+    def admissions(self) -> tuple[int, int]:
+        self._maybe_publish_request_counts()
+        stats = self.output_queue.get_nowait()[1].scheduler_stats
+        return stats.admitted_requests, stats.admitted_tokens
+
+    def reject(self, req: EngineCoreRequest, reason: str):
+        if reason == "mm":
+            self._handle_mm_cache_miss(req, MultiModalCacheMissError(["missing"]))
+        elif reason == "validation":
+            self._handle_request_validation_error(req, VLLMValidationError("bad"))
+        elif reason == "preproc":
+            self._handle_request_preproc_error(req)
+        else:
+            self.reject_new_requests = True
+            if reason == "shutdown":
+                self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+            self._handle_client_request(
+                EngineCoreRequestType.ADD, self.preprocess_add_request(req)
+            )
+        error = self.output_queue.get_nowait()[1]
+        assert error.outputs[0].finish_reason == FinishReason.ERROR
+        return MsgpackEncoder().encode(error)
+
+
+async def _dispatch(client, peer, req):
+    await client.add_request_async(req)
+    kind, *frames = await asyncio.wait_for(peer.recv_multipart(), 5)
+    assert kind == EngineCoreRequestType.ADD.value
+    return MsgpackDecoder(PrefillRequest).decode(frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_shm", [False, True], ids=["local", "shm"])
+@pytest.mark.parametrize(
+    "reason", ["mm", "validation", "preproc", "paused", "shutdown", "kv"]
+)
+async def test_dplb_rejected_dispatch_retry(make_client, use_shm, reason):
+    shared = (
+        SharedPrefillTokenState.create(multiprocessing.get_context("spawn"), 2)
+        if use_shm
+        else None
+    )
+    peers = []
+    client = make_client(2, 2, "prefill_tokens", shared, peers=peers)
+    core = _RoutingCore()
+    params = SamplingParams(max_tokens=1)
+    if reason == "kv":
+        params.extra_args = {"kv_transfer_params": {"do_remote_prefill": True}}
+    req = make_request(params, [1] * 131_072)
+    req.data_parallel_rank = 0
+    reply = core.reject(await _dispatch(client, peers[0], req), reason)
+    with client.ctx.socket(zmq.PUSH) as out:
+        out.connect(client.output_address)
+        await out.send_multipart(reply)
+        assert (
+            await asyncio.wait_for(client.get_output_async(), 5)
+        ).finished_requests == {req.request_id}
+    admitted = int(reason == "kv")
+    assert not client.reqs_in_flight
+    if shared:
+        assert shared.counters[:4] == [131_072 * admitted, 0, admitted, 0]
+    else:
+        assert client.local.score(peers[0].identity, client.lb_engines[0]) == (0, 0)
+
+    # Retry before any new coordinator snapshot; rank 0 returns to its original score.
+    if not admitted:
+        req.data_parallel_rank = None
+        client.lb_engines[1][3] = 1
+    retry = await _dispatch(client, peers[0], req)
+    handle = type(client).process_engine_outputs
+    if admitted:
+        sched = core.scheduler
+        await handle(
+            client,
+            sched.update_from_output(sched.schedule(), EMPTY_MODEL_RUNNER_OUTPUT)[0],
+        )
+    # A duplicate rejection must not double-rollback or clear the retry.
+    await handle(client, client.decoder.decode(reply))
+    assert client.engine_inflight[peers[0].identity] == 1
+    if shared:
+        assert shared.counters[:4] == [131_072 * (1 + admitted), 0, 1 + admitted, 0]
+    core.reject_new_requests = False
+    core.shutdown_state = EngineShutdownState.RUNNING
+    core._handle_client_request(
+        EngineCoreRequestType.ADD, core.preprocess_add_request(retry)
+    )
+    assert core.admissions() == (1 + admitted, 131_072 * (1 + admitted))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["mm", "validation", "preproc"])
+@pytest.mark.parametrize("first", ["queued", "admitted", "rejected", "final"])
+async def test_dplb_streaming_rejection(make_client, first, reason):
+    shared = SharedPrefillTokenState.create(multiprocessing.get_context("spawn"), 2)
+    peers = []
+    client = make_client(2, 2, "prefill_tokens", shared, peers=peers)
+    core = _RoutingCore()
+    req = make_request(SamplingParams(max_tokens=1), [1] * 10)
+    req.resumable = True
+    one = await _dispatch(client, peers[0], req)
+    req.prompt_token_ids, req.resumable = [2], first != "final"
+    two = await _dispatch(client, peers[0], req)
+    if first == "rejected":
+        await type(client).process_engine_outputs(
+            client, client.decoder.decode(core.reject(one, reason))
+        )
+        core._handle_client_request(
+            EngineCoreRequestType.ADD, core.preprocess_add_request(two)
+        )
+        assert not core.scheduler.has_request(req.request_id)
+        assert shared.counters[:4] == [0, 0, 0, 0]
+        return
+
+    add = core.preprocess_add_request(one)
+    if first != "queued":
+        core._handle_client_request(EngineCoreRequestType.ADD, add)
+    await type(client).process_engine_outputs(
+        client, client.decoder.decode(core.reject(two, reason))
+    )
+    assert shared.counters[:4] == [10, 0, 1, 0]
+    assert client.reqs_in_flight[req.request_id] == peers[0].identity
+    if first == "final":
+        kind, payload = await asyncio.wait_for(peers[0].recv_multipart(), 5)
+        assert (kind, msgspec.msgpack.decode(payload)) == (
+            EngineCoreRequestType.ABORT.value,
+            [req.request_id],
+        )
+    if first == "queued":
+        core.abort_requests([req.request_id])
+        core._handle_client_request(EngineCoreRequestType.ADD, add)
+    core._handle_client_request(EngineCoreRequestType.ABORT, [req.request_id])
+    assert core.admissions() == (1, 10)
+    sched = core.scheduler
+    await type(client).process_engine_outputs(
+        client, sched.update_from_output(sched.schedule(), EMPTY_MODEL_RUNNER_OUTPUT)[0]
+    )
+    assert not client.reqs_in_flight and shared.counters[:4] == [10, 0, 1, 0]
+
+
+def test_dplb_req_count_rejection_wire_format():
+    core = _RoutingCore(prefill=False)
+    req = make_request(SamplingParams(max_tokens=1), [1])
+    reply = core.reject(req, "mm")
+    assert len(msgspec.msgpack.decode(reply[0])) == len(
+        EngineCoreOutputs.__struct_fields__
+    )
+    out = MsgpackDecoder(EngineCoreOutputs).decode(reply)
+    assert out.finished_requests == {req.request_id}
+    assert out.outputs[0].mm_cache_miss_hashes == ["missing"]
 
 
 @pytest.mark.asyncio

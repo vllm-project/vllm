@@ -3,30 +3,36 @@
 """Scheduler observation and coordinator snapshots for prefill-token DP routing."""
 
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain, islice
 from queue import Queue
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
 from vllm.v1.engine.coordinator import DPCoordinatorProc
 from vllm.v1.metrics.stats import SchedulerStats
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.interface import SchedulerInterface
     from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.engine.core import EngineCoreProc
     from vllm.v1.request import Request
 
 
-class _Admissions(dict[str, "Request"]):
-    """Scheduler.add_request inserts once per session, never on continuation."""
+class Dispatch(NamedTuple):
+    """A client-local attempt shared by all inputs of one session."""
 
-    requests = 0
-    tokens = 0
+    attempt: int
+    continuation: bool
 
-    def __setitem__(self, key: str, request: "Request") -> None:
-        super().__setitem__(key, request)
-        self.requests += 1
-        self.tokens += request.num_prompt_tokens
+
+class PrefillRequest(EngineCoreRequest):
+    dispatch: Dispatch | None = None
+
+
+class DispatchOutputs(EngineCoreOutputs):
+    rejected: Dispatch | None = None
+    admitted: bool = False
 
 
 def uncomputed_prompt_tokens(scheduler: "Scheduler") -> int:
@@ -57,6 +63,57 @@ class PrefillOutputs(EngineCoreOutputs):
 class PrefillStatsPublisher:
     """Bind before the first admission, on engines with an internal DP coordinator."""
 
+    @classmethod
+    def bind(cls, core: "EngineCoreProc") -> None:
+        publisher = cls(core.scheduler, core.output_queue, core)
+        core._maybe_publish_request_counts = publisher
+        core.process_input_sockets = partial(
+            core.process_input_sockets, request_cls=PrefillRequest
+        )
+        preprocess = core.preprocess_add_request
+        reject = core._reject_add
+
+        def preprocess_add(request: EngineCoreRequest) -> tuple["Request", int]:
+            req, wave = preprocess(request)
+            # Carry the marker through the queue, never consult the scheduler
+            # from the socket thread.
+            cast(Any, req).dispatch = cast(PrefillRequest, request).dispatch
+            return req, wave
+
+        def reject_add(request: "Request") -> bool:
+            dispatch = getattr(request, "dispatch", None)
+            # An already sent chunk can follow a rejected first input.
+            if (
+                dispatch
+                and dispatch.continuation
+                and not core.scheduler.has_request(request.request_id)
+            ):
+                return True
+            if not reject(request):
+                return False
+            # The rejection already finished this ID for the client. Keep the
+            # scheduler's worker-side cleanup, but don't finish a retry later.
+            finished = publisher.scheduler.finished_req_ids_dict
+            if request.abort_immediately and finished is not None:
+                finished[request.client_index].discard(request.request_id)
+            return True
+
+        def send_error(
+            send: Any, request: "EngineCoreRequest | Request", *args: Any, **kwargs: Any
+        ) -> None:
+            # Only a preprocessed Request can enter the KV cleanup path.
+            outputs_cls = partial(
+                DispatchOutputs,
+                rejected=getattr(request, "dispatch", None),
+                admitted=bool(getattr(request, "kv_transfer_params", None)),
+            )
+            send(request, *args, outputs_cls=outputs_cls, **kwargs)
+
+        core.preprocess_add_request = preprocess_add
+        core._reject_add = reject_add
+        core._send_request_error = partial(send_error, core._send_request_error)
+        core._handle_mm_cache_miss = partial(send_error, core._handle_mm_cache_miss)
+
     def __init__(
         self,
         scheduler: "SchedulerInterface",
@@ -69,11 +126,18 @@ class PrefillStatsPublisher:
             raise ValueError(
                 "prefill_tokens requires the vLLM Scheduler request queues"
             )
-        if scheduler.requests or type(scheduler.requests) is not dict:
-            raise ValueError("prefill_tokens requires an empty stock request table")
         self.scheduler = scheduler
-        self.admissions = _Admissions()
-        scheduler.requests = self.admissions
+        self.requests = self.tokens = 0
+        add = scheduler.add_request
+
+        def add_request(request: "Request") -> None:
+            new_session = not scheduler.has_request(request.request_id)
+            add(request)
+            if new_session:
+                self.requests += 1
+                self.tokens += request.num_prompt_tokens
+
+        scheduler.add_request = add_request
         self.output_queue = output_queue
         self.clock = clock
         self.last_counts = (0, 0, 0, 0, 0)
@@ -82,7 +146,7 @@ class PrefillStatsPublisher:
         scheduler = self.scheduler
         running, waiting = scheduler.get_request_counts()
         backlog = uncomputed_prompt_tokens(scheduler)
-        requests, tokens = self.admissions.requests, self.admissions.tokens
+        requests, tokens = self.requests, self.tokens
         counts = (running, waiting, backlog, requests, tokens)
         if counts == self.last_counts:
             return

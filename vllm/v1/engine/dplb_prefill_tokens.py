@@ -5,8 +5,10 @@
 from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
-from itertools import islice
-from typing import Any
+from itertools import count, islice
+from typing import Any, NamedTuple
+
+import msgspec
 
 from vllm.config import VllmConfig
 from vllm.renderers import BaseRenderer
@@ -14,8 +16,10 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
 from vllm.v1.engine.admission_control import AdmissionCounterBuffer
 from vllm.v1.engine.core_client import DPLBAsyncMPClient
+from vllm.v1.engine.dplb_prefill_stats import Dispatch, DispatchOutputs, PrefillRequest
 from vllm.v1.executor import Executor
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
+from vllm.v1.serial_utils import MsgpackDecoder
 
 Counts = list[int | float]
 
@@ -32,8 +36,8 @@ class SharedPrefillTokenState:
 
     Selection and reservation are atomic. When all senders share the ledger,
     dispatched minus admitted exactly conserves in-transit requests and prompt
-    tokens across snapshot replacements. It assumes successful sends reach
-    admission and the scheduler's counters have not been reset.
+    tokens across snapshot replacements. Rejected dispatches are rolled back
+    unless admitted for KV cleanup.
     """
 
     CONFIG_KEY = "mp_dplb_prefill_tokens"
@@ -94,13 +98,11 @@ class SharedPrefillTokenState:
                     ]
                     # A snapshot can include work from outside this SHM group.
                     reqs = self.capacity + idx
-                    counters[idx] = max(counters[idx], int(admitted_tokens))
-                    counters[reqs] = max(counters[reqs], int(admitted))
                     score = _score(
                         waiting,
                         kv,
-                        backlog + counters[idx] - admitted_tokens,
-                        waiting + running + counters[reqs] - admitted,
+                        backlog + max(0, counters[idx] - admitted_tokens),
+                        waiting + running + max(0, counters[reqs] - admitted),
                     )
                     if score < best:
                         rank, best = idx, score
@@ -157,6 +159,12 @@ class PrefillTokenDPLB:
             pending[1].discard(request_id)
 
 
+class _Reservation(NamedTuple):
+    attempt: int
+    rank: int
+    tokens: int
+
+
 class PrefillTokenAsyncMPClient(DPLBAsyncMPClient):
     """Route prefill-heavy traffic by remaining prompt work, then request load."""
 
@@ -178,6 +186,8 @@ class PrefillTokenAsyncMPClient(DPLBAsyncMPClient):
         if self.shared:
             self.shared.check_capacity(vllm_config.parallel_config.data_parallel_size)
         self.local = PrefillTokenDPLB(client_count)
+        self.attempts = count()
+        self.reservations: dict[str, _Reservation] = {}
         super().__init__(
             vllm_config,
             executor_class,
@@ -188,6 +198,11 @@ class PrefillTokenAsyncMPClient(DPLBAsyncMPClient):
             renderer,
         )
         self._extend_new_rows()
+
+    def _ensure_output_queue_task(self) -> None:
+        if self.resources.output_queue_task is None:
+            self.decoder = MsgpackDecoder(DispatchOutputs)
+        super()._ensure_output_queue_task()
 
     def _extend_new_rows(self) -> None:
         # Initial and elastic scale-up placeholders come from DPAsyncMPClient.
@@ -204,7 +219,11 @@ class PrefillTokenAsyncMPClient(DPLBAsyncMPClient):
 
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> bytes:
         req_id = request.request_id
-        if req_id in self.reqs_in_flight:
+        prior = self.reservations.get(req_id)
+        attempt = prior.attempt if prior else next(self.attempts)
+        if isinstance(request, PrefillRequest):
+            request.dispatch = Dispatch(attempt, prior is not None)
+        if prior:
             return super().get_core_engine_for_request(request)
 
         counts = self.lb_engines
@@ -231,6 +250,7 @@ class PrefillTokenAsyncMPClient(DPLBAsyncMPClient):
             self.local.reserve(self.core_engines[rank], counts[rank], req_id, tokens)
 
         engine = self.core_engines[rank]
+        self.reservations[req_id] = _Reservation(attempt, rank, tokens)
         if request.resumable:
             self.streaming_reqs.add(req_id)
         else:
@@ -241,39 +261,63 @@ class PrefillTokenAsyncMPClient(DPLBAsyncMPClient):
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         req_id = request.request_id
-        routed = req_id in self.reqs_in_flight
         streaming = req_id in self.streaming_reqs
-        engines = self.core_engines
+        wire = PrefillRequest(*msgspec.structs.astuple(request))
         try:
-            await super().add_request_async(request)
+            await super().add_request_async(wire)
         except BaseException:
+            reservation = self.reservations.get(req_id)
+            dispatch = wire.dispatch
+            if (
+                not reservation
+                or not dispatch
+                or reservation.attempt != dispatch.attempt
+            ):
+                raise
             if streaming:
                 self.streaming_reqs.add(req_id)
             else:
                 self.streaming_reqs.discard(req_id)
             # A continuation reuses its session's reservation.
-            if (
-                not routed
-                and (engine := self.reqs_in_flight.pop(req_id, None)) is not None
-            ):
+            if not dispatch.continuation:
+                engine = self.reqs_in_flight.pop(req_id)
                 self.engine_inflight[engine] -= 1
-                if self.shared:
-                    self.shared.rollback(
-                        engines.index(engine), self._prompt_tokens(request)
-                    )
-                else:
-                    self.local.release(engine, req_id)
+                self._release(req_id, engine, rejected=True)
             raise
+
+    def _release(self, req_id: str, engine: bytes, rejected: bool) -> None:
+        reservation = self.reservations.pop(req_id)
+        if not self.shared:
+            self.local.release(engine, req_id)
+        elif rejected:
+            self.shared.rollback(reservation.rank, reservation.tokens)
 
     @staticmethod
     async def process_engine_outputs(
         self: DPLBAsyncMPClient, outputs: EngineCoreOutputs
     ):
         assert isinstance(self, PrefillTokenAsyncMPClient)
-        if not self.shared and outputs.finished_requests:
+        rollback = False
+        if isinstance(outputs, DispatchOutputs) and (rejection := outputs.rejected):
+            if not outputs.outputs:
+                return
+            req_id = outputs.outputs[0].request_id
+            reservation = self.reservations.get(req_id)
+            if reservation is None or reservation.attempt != rejection.attempt:
+                outputs.outputs.clear()
+                return
+            if rejection.continuation:
+                # The final sentinel can close the frontend before it gets
+                # the error, leaving no output processor to abort the session.
+                if req_id not in self.streaming_reqs:
+                    await self.abort_requests_async([req_id])
+                return
+            rollback = not outputs.admitted
+            self.streaming_reqs.discard(req_id)
+        if outputs.finished_requests:
             for req_id in outputs.finished_requests:
                 if (engine := self.reqs_in_flight.get(req_id)) is not None:
-                    self.local.release(engine, req_id)
+                    self._release(req_id, engine, rollback)
         await DPLBAsyncMPClient.process_engine_outputs(self, outputs)
 
     async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
@@ -284,8 +328,13 @@ class PrefillTokenAsyncMPClient(DPLBAsyncMPClient):
     async def _commit_scale_down_elastic_ep(self, new_data_parallel_size: int) -> None:
         removed = self.core_engines[new_data_parallel_size:]
         await super()._commit_scale_down_elastic_ep(new_data_parallel_size)
+        for req_id, engine in list(self.reqs_in_flight.items()):
+            if engine in removed:
+                del self.reqs_in_flight[req_id], self.reservations[req_id]
+                self.streaming_reqs.discard(req_id)
         if self.shared:
             self.shared.reset_removed(new_data_parallel_size)
         for engine in removed:
+            self.engine_inflight.pop(engine, None)
             self.local.inflight.pop(engine, None)
             self.local.pending.pop(engine, None)

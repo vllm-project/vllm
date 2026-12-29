@@ -1478,9 +1478,7 @@ class EngineCoreProc(EngineCore):
             ):
                 from vllm.v1.engine.dplb_prefill_stats import PrefillStatsPublisher
 
-                self._maybe_publish_request_counts = PrefillStatsPublisher(
-                    self.scheduler, self.output_queue, self
-                )
+                PrefillStatsPublisher.bind(self)
 
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (
@@ -2155,9 +2153,7 @@ class EngineCoreProc(EngineCore):
             request.request_id,
             error.code,
         )
-        self._send_finish_outputs_to_client(
-            [request.request_id], request.client_index, FinishReason.ERROR, error
-        )
+        self._send_request_error(request, error)
         if request.kv_transfer_params:
             # Let the KV connector free any remote blocks held for it.
             request.abort_immediately = True
@@ -2338,13 +2334,15 @@ class EngineCoreProc(EngineCore):
         coord_input_address: str | None,
         identity: bytes,
         ready_event: threading.Event,
+        *,
+        request_cls: type[EngineCoreRequest] = EngineCoreRequest,
     ):
         """Input socket IO thread."""
         # Msgpack serialization decoding with optional tensor IPC receiver.
         # An in-process worker reads prompt embeddings from pinned memory.
         config = self.vllm_config
         add_request_decoder = MsgpackDecoder(
-            EngineCoreRequest,
+            request_cls,
             share_mem=not config.model_config.enable_prompt_embeds
             or config.parallel_config.distributed_executor_backend != "uni",
             oob_tensor_provider=self.tensor_ipc_receiver,
@@ -2513,7 +2511,11 @@ class EngineCoreProc(EngineCore):
                     reuse_buffers.append(buffer)
 
     def _handle_mm_cache_miss(
-        self, request: EngineCoreRequest, err: MultiModalCacheMissError
+        self,
+        request: EngineCoreRequest,
+        err: MultiModalCacheMissError,
+        *,
+        outputs_cls: Callable[..., EngineCoreOutputs] = EngineCoreOutputs,
     ) -> None:
         """Return a retryable response for a P0/P1 cache-drift miss.
 
@@ -2531,7 +2533,7 @@ class EngineCoreProc(EngineCore):
         self.output_queue.put_nowait(
             (
                 request.client_index,
-                EngineCoreOutputs(
+                outputs_cls(
                     engine_index=self.engine_index,
                     finished_requests={request.request_id},
                     outputs=[
@@ -2570,17 +2572,14 @@ class EngineCoreProc(EngineCore):
         logger.exception(
             "Unexpected error pre-processing request %s", request.request_id
         )
-        self._send_error_outputs_to_client([request.request_id], request.client_index)
+        self._send_request_error(request)
 
     def _handle_request_validation_error(
         self, request: EngineCoreRequest, error: VLLMValidationError
     ) -> None:
         logger.info("Request %s failed validation: %s", request.request_id, error)
-        self._send_finish_outputs_to_client(
-            [request.request_id],
-            request.client_index,
-            FinishReason.ERROR,
-            RequestError(code="validation_error", message=str(error)),
+        self._send_request_error(
+            request, RequestError(code="validation_error", message=str(error))
         )
 
     def pause_scheduler(
@@ -2733,13 +2732,33 @@ class EngineCoreProc(EngineCore):
         client_index: int,
         finish_reason: FinishReason,
         error: RequestError | None = None,
+        *,
+        outputs_cls: Callable[..., EngineCoreOutputs] = EngineCoreOutputs,
     ) -> None:
         outputs = [
             EngineCoreOutput(req_id, [], finish_reason=finish_reason, error=error)
             for req_id in req_ids
         ]
-        eco = EngineCoreOutputs(finished_requests=req_ids, outputs=outputs)
+        eco = outputs_cls(finished_requests=set(req_ids), outputs=outputs)
         self.output_queue.put_nowait((client_index, eco))
+
+    def _send_request_error(
+        self,
+        request: EngineCoreRequest | Request,
+        error: RequestError | None = None,
+        *,
+        outputs_cls: Callable[..., EngineCoreOutputs] = EngineCoreOutputs,
+    ) -> None:
+        kwargs = (
+            {"outputs_cls": outputs_cls} if outputs_cls is not EngineCoreOutputs else {}
+        )
+        self._send_finish_outputs_to_client(
+            [request.request_id],
+            request.client_index,
+            FinishReason.ERROR,
+            error,
+            **kwargs,
+        )
 
     def _send_abort_outputs_to_client(
         self, req_ids: list[str], client_index: int
