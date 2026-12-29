@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import contextlib
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -30,6 +29,7 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.device_allocator import MemAllocator
     from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     VllmConfig = None
@@ -153,9 +153,8 @@ class XPUPlatformBase(Platform):
 
     @classmethod
     def import_kernels(cls) -> None:
-        # Do not import vllm._C
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C  # noqa: F401
+        # vllm_xpu_kernels registers XPU ops at module import.
+        pass
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -625,6 +624,12 @@ class XPUPlatformBase(Platform):
     @classmethod
     def support_static_graph_mode(cls) -> bool:
         return True
+
+    @classmethod
+    def get_mem_allocator_instance(cls) -> "MemAllocator":
+        from vllm.device_allocator.xpumem import XpuMemAllocator
+
+        return XpuMemAllocator.get_instance()
 
     @classmethod
     def is_pin_memory_available(cls):

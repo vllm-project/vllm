@@ -4,7 +4,7 @@
 that mirror the filesystem root, so the CI test image (docker/Dockerfile, test
 stage) can add each one as its own layer:
   <out>/native  compiled C++/CUDA extensions and bundled kernel headers
-  <out>/rust    Rust frontend, relinked with every commit's version
+  <out>/rust    Rust frontend, stamped with every commit's version
   <out>/python  everything else: Python sources, metadata, console scripts
 Hosts that already have a commit's image then pull only the trees that differ
 in the next one, instead of the whole wheel.

@@ -84,7 +84,9 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `blip-2`                   | `Blip2ForConditionalGeneration`               | `Salesforce/blip2-opt-2.7b`, etc.                     |
 | `clip`                     | `CLIPModel`                                   | `openai/clip-vit-base-patch32`, etc.                  |
 | `cohere-compass`           | `CohereCompassForConditionalGeneration`       | `CohereLabs/North-Micro-Vision-Instruct`              |
+| `colmodernvbert`           | `ColModernVBertForRetrieval`                  | `ModernVBERT/colmodernvbert-merged`                   |
 | `colqwen3`                 | `ColQwen3`                                    | `TomoroAI/tomoro-colqwen3-embed-4b`, etc.             |
+| `colultravbert`            | `ColUltraVBertForRetrieval`                   | `vllm/ColUltraVBERT`                                  |
 | `cosmos3-edge`             | `Cosmos3EdgeForConditionalGeneration`         | `nvidia/Cosmos3-Edge`                                 |
 | `deepseek-ocr`             | `DeepseekOCRForCausalLM`                      | `deepseek-ai/DeepSeek-OCR`                            |
 | `deepseek-ocr-2`           | `DeepseekOCR2ForCausalLM`                     | `deepseek-ai/DeepSeek-OCR-2`                          |
@@ -102,14 +104,17 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `glm-ocr`                  | `GlmOcrForConditionalGeneration`              | `zai-org/GLM-OCR`                                     |
 | `granite4-vision`          | `Granite4VisionForConditionalGeneration`      | `ibm-granite/granite-vision-4.1-4b`, etc.             |
 | `h2ovl`                    | `H2OVLChatModel`                              | `h2oai/h2ovl-mississippi-800m`, etc.                  |
+| `hyperclovax-vision-v2`    | `HCXVisionV2ForCausalLM`                      | `naver-hyperclovax/HyperCLOVAX-SEED-Think-32B`        |
 | `idefics3`                 | `Idefics3ForConditionalGeneration`            | `HuggingFaceM4/Idefics3-8B-Llama3`, etc.              |
 | `intern-s1`                | `InternS1ForConditionalGeneration`            | `internlm/Intern-S1-mini`, etc.                       |
 | `intern-s1-pro`            | `InternS1ProForConditionalGeneration`         | `internlm/Intern-S1-Pro`                              |
 | `intern-s2-mobius`         | `InternS2MobiusForConditionalGeneration`      | `internlm/Intern-S2-Mobius`                           |
 | `internvl`                 | `InternVLChatModel`                           | `OpenGVLab/InternVL3-1B`, etc.                        |
 | `internvl-hf`              | `InternVLForConditionalGeneration`            | `OpenGVLab/InternVL3-1B-hf`, etc.                     |
+| `isaac`                    | `IsaacForConditionalGeneration`               | `PerceptronAI/Isaac-0.2-2B-Preview`                   |
 | `kimi-k2.5`                | `KimiK25ForConditionalGeneration`             | `moonshotai/Kimi-K2.5`, etc.                          |
 | `kimi-k3`                  | `KimiK3ForConditionalGeneration`              | `moonshotai/Kimi-K3`                                  |
+| `kimi-vl`                  | `KimiVLForConditionalGeneration`              | `moonshotai/Kimi-VL-A3B-Instruct`                     |
 | `lfm2-vl`                  | `Lfm2VlForConditionalGeneration`              | `LiquidAI/LFM2-VL-450M`, etc.                         |
 | `lfm3-vl`                  | `Lfm3VlForConditionalGeneration`              | `LiquidAI/LFM3-VL-2B`                                 |
 | `llama-4`                  | `Llama4ForConditionalGeneration`              | `meta-llama/Llama-4-Scout-17B-16E-Instruct`, etc.     |
@@ -126,6 +131,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `minicpm-v-4.7`            | `MiniCPMV4_7ForConditionalGeneration`         | `openbmb/MiniCPM-V-4.7-1B`                            |
 | `mistral3`                 | `Mistral3ForConditionalGeneration`            | `mistralai/Mistral-Small-3.2-24B-Instruct-2506`, etc. |
 | `moondream3`               | `Moondream3ForCausalLM`                       | `moondream/moondream3-preview`                        |
+| `muse-glimmer`             | `MuseGlimmerForCausalLM`                      | `meta-models/Muse-Glimmer-30B`                        |
 | `nano-nemotron-vl`         | `NemotronH_Nano_VL_V2`                        | `nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16`          |
 | `nano-nemotron-omni`       | `NemotronH_Nano_Omni_Reasoning_V3`            | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` |
 | `nemotron-omni`            | `NemotronH_Omni_Reasoning_V3`                 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |

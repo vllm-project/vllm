@@ -9,14 +9,16 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
-use tracing::info;
+use tracing::{info, warn};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_tokenizer::{
     DynTokenizer, HuggingFaceTokenizer, TekkenTokenizer, TiktokenOptions, TiktokenTokenizer,
     Tokenizer, UnavailableTokenizer,
 };
 
-use self::config::{GenerationConfig, load_generation_config, parse_sampling_defaults};
+use self::config::{
+    GenerationConfig, SamplingDefaults, load_generation_config, parse_sampling_defaults,
+};
 pub use self::config::{
     HfChatTemplate, HfNamedChatTemplate, HfSpecialTokens, HfTokenizerConfig, ModelConfig,
     NamedSpecialToken, load_model_config, load_tokenizer_config,
@@ -191,16 +193,26 @@ fn build_sampling_hints(
         // `lower_sampling_params` applies vLLM fallback values instead.
         GenerationConfigMode::Vllm => Map::new(),
     };
+    // vLLM-specific, so only the override sets it.
+    sampling.remove("default_max_new_tokens");
     sampling.extend(overrides.clone());
     let defaults = parse_sampling_defaults(sampling)?;
+    if mode == GenerationConfigMode::Auto && defaults != SamplingDefaults::default() {
+        warn!(
+            "Default vLLM sampling parameters have been overridden by the model's \
+             `generation_config.json`: `{}`. If this is not intended, please relaunch vLLM \
+             instance with `--generation-config vllm`.",
+            serde_json::to_string(&defaults).expect("sampling defaults serialize to JSON")
+        );
+    }
     // An operator-set `max_new_tokens` caps every request; the model's is a fallback.
-    let default_max_tokens = defaults.max_new_tokens.map(|max_tokens| {
-        if overrides.contains_key("max_new_tokens") {
-            DefaultMaxTokens::Cap(max_tokens)
-        } else {
-            DefaultMaxTokens::Fallback(max_tokens)
-        }
-    });
+    let cap = (defaults.max_new_tokens).filter(|_| overrides.contains_key("max_new_tokens"));
+    let fallback = defaults.default_max_new_tokens.map(|n| n.get());
+    let default_max_tokens = match (fallback, cap) {
+        (Some(fallback), Some(cap)) => Some(DefaultMaxTokens::FallbackAndCap { fallback, cap }),
+        (None, Some(cap)) => Some(DefaultMaxTokens::Cap(cap)),
+        (fallback, None) => fallback.or(defaults.max_new_tokens).map(DefaultMaxTokens::Fallback),
+    };
 
     Ok(SamplingHints {
         primary_eos_token_id,
@@ -359,7 +371,7 @@ mod tests {
             hf_token: None,
         };
 
-        assert!(ResolvedModelFiles::from_sources(&sources(false)).await.is_err());
+        ResolvedModelFiles::from_sources(&sources(false)).await.unwrap_err();
 
         let files = ResolvedModelFiles::from_sources(&ModelFileSources {
             // Ignored when skipping, even if it does not exist.
@@ -381,7 +393,7 @@ mod tests {
         )
         .unwrap();
         assert!(!backend.has_tokenizer());
-        assert!(backend.tokenizer().encode("hi", false).is_err());
+        backend.tokenizer().encode("hi", false).unwrap_err();
         assert_eq!(backend.tokenizer_vocab_size(), 128);
         // Without a tokenizer, the primary EOS comes from the model config.
         let hints = backend.sampling_hints().unwrap();
@@ -610,7 +622,7 @@ mod tests {
             hints(GenerationConfigMode::Auto, overrides).unwrap(),
             hints(GenerationConfigMode::Vllm, overrides).unwrap(),
         ));
-        assert!(hints(GenerationConfigMode::Vllm, r#"{"temperature": "hot"}"#).is_err());
+        hints(GenerationConfigMode::Vllm, r#"{"temperature": "hot"}"#).unwrap_err();
         assert_eq!(
             hints(
                 GenerationConfigMode::Auto,
@@ -620,5 +632,35 @@ mod tests {
             .default_skip_special_tokens,
             Some(true)
         );
+    }
+
+    #[test]
+    fn default_max_new_tokens_is_a_default_below_the_cap() {
+        use crate::backend::DefaultMaxTokens::{Fallback, FallbackAndCap};
+        let hint = |overrides: &str| {
+            let model = json_object(r#"{"max_new_tokens": 256, "default_max_new_tokens": 1}"#);
+            let overrides = json_object(overrides);
+            build_sampling_hints(
+                GenerationConfigMode::Auto,
+                model,
+                &overrides,
+                None,
+                BTreeSet::new(),
+            )
+            .map(|hints| hints.default_max_tokens)
+        };
+        assert_eq!(hint("{}").unwrap(), Some(Fallback(256)));
+        assert_eq!(
+            hint(r#"{"default_max_new_tokens": 8}"#).unwrap(),
+            Some(Fallback(8))
+        );
+        assert_eq!(
+            hint(r#"{"default_max_new_tokens": 8, "max_new_tokens": 64}"#).unwrap(),
+            Some(FallbackAndCap {
+                fallback: 8,
+                cap: 64
+            })
+        );
+        hint(r#"{"default_max_new_tokens": 0}"#).unwrap_err();
     }
 }
