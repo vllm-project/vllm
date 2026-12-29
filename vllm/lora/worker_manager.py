@@ -22,6 +22,7 @@ from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest, _TensorLoRARequest
 from vllm.lora.utils import get_adapter_absolute_path
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.torch_utils import PIN_MEMORY
 
 logger = init_logger(__name__)
 
@@ -390,8 +391,14 @@ class LoRAWeightReceiver(torch.nn.Module):
         }
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # Copy now: engines reuse IPC and NCCL buffers once this returns.
-        tensors = {name: t.detach().to("cpu", copy=True) for name, t in weights}
+        tensors = {  # pinned, so that loading need not copy them again
+            name: torch.empty_like(t, device="cpu", pin_memory=PIN_MEMORY).copy_(
+                t.detach(), non_blocking=PIN_MEMORY
+            )
+            for name, t in weights
+        }
+        if PIN_MEMORY:  # engines reuse IPC and NCCL buffers once this returns
+            torch.accelerator.current_stream().synchronize()
         self.adapter["_lora_tensors"].update(tensors)
         return set(tensors)
 

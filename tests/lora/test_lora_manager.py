@@ -1224,13 +1224,15 @@ def test_lru_cache_worker_adapter_manager(dist_init, dummy_model, device, tmp_pa
     in_memory = LoRARequest("20", 20, "memory://20", load_inplace=True)
     for scale in (1, 2):  # an update replaces the previous one
         receiver.start("20", peft_config)
-        sent = {name: t * scale for name, t in tensors.items()}
+        sent = {name: t.to(device) * scale for name, t in tensors.items()}
         receiver.load_weights(sent.items())
+        kept = {t.data_ptr() for t in receiver.adapter["_lora_tensors"].values()}
         for tensor in sent.values():
             tensor.zero_()  # engines reuse their receive buffers
         finalize_model_weights(receiver)
         worker_adapter_manager.add_adapter(in_memory)
     updated = worker_adapter_manager._adapter_manager.get_adapter(20)
+    assert {lora.lora_a.data_ptr() for lora in updated.loras.values()} <= kept
     worker_adapter_manager.add_adapter(in_memory)  # a retry
     assert receiver.received == {"memory://20": {}}  # no second copy is kept
     # An update can be refused before, or while, it replaces the adapter.
