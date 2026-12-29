@@ -68,7 +68,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingMetricMetadata,
     OffloadingParent,
-    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
@@ -111,7 +110,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
-    STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
         "secondary_tiers",
@@ -373,10 +371,21 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 labelnames=(TIER_LABEL,),
             )
         )
+        metrics[TieringOffloadingMetrics.TIER_READY] = OffloadingGaugeMetadata(
+            documentation=(
+                "1 once the secondary tier takes lookups and stores, else 0, "
+                "labeled by tier."
+            ),
+            labelnames=(TIER_LABEL,),
+        )
 
         return metrics
 
     def __init__(self, config: OffloadingConfig):
+        if self._store_threshold(config.extra_config) >= 2:
+            raise ValueError(
+                "store_threshold is not supported for TieringOffloadingSpec"
+            )
         super().__init__(config)
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
         self._manager: OffloadingManager | None = None
@@ -455,11 +464,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         """
         if not self._manager:
-            if int(self.extra_config.get("store_threshold", 0)) >= 2:
-                raise ValueError(
-                    "store_threshold is not supported for TieringOffloadingSpec"
-                )
-
             scheduler_mmap: SharedOffloadRegion | None = None
             primary_tier: CPUPrimaryTierOffloadingManager | None = None
             secondary_tiers: list[SecondaryTierManager] = []
@@ -560,9 +564,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             ):
                 logger.warning(
                     "Secondary-tier KV is only valid for engines with the same "
-                    "parallel configuration; sharing it across TP sizes needs "
-                    "canonical_layout=true in kv_connector_extra_config, "
-                    "parallelism-agnostic KV cache layers, and no PP, DCP or PCP."
+                    "parallel configuration; sharing it across TP and DCP sizes "
+                    "needs canonical_layout=true in kv_connector_extra_config, "
+                    "parallelism-agnostic KV cache layers, and no PP or PCP."
                 )
 
         return self._manager
@@ -684,8 +688,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             raise RuntimeError(
                 "canonical_layout was requested but the KV cache layout "
                 "could not be certified for canonical offload (offload "
-                "workers must be exactly the TP group, and packed / "
-                "cross-layer KV layouts are not supported). Remove "
+                "workers must be exactly the TP group, and every layer "
+                "must map cleanly to a single contiguous byte span). Remove "
                 "canonical_layout from kv_connector_extra_config."
             )
         self.all_layers_portable = all(

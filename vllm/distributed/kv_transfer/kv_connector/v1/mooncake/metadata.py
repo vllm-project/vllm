@@ -5,13 +5,13 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 
 ReqId = str  # Internal scheduler request ID
 TransferId = str  # KV transfer coordination ID (shared by P/D)
 WorkerKey = tuple[str, int, int, int]
+PeerKey = tuple[str, int, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,11 @@ class SendBlockMeta:
     # timeout.
     aborted: asyncio.Event = field(default_factory=asyncio.Event)
     kv_checksums: bytes | None = None
+    cancelled: bool = False
+    # Armed before request_finished(): completion is reported on commit.
+    awaiting_commit: bool = False
+    # Consumer workers currently sending or already served for this transfer.
+    claimed_peers: set[PeerKey] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -72,6 +77,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         # See comments in MooncakeBootstrapServer.
         self.reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]] = defaultdict(dict)
         self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
+        # P side: prompt blocks whose last prefill chunk runs this step, sent
+        # once its forward completes; committed or cancelled after finish.
+        self.reqs_to_arm: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
+        self.reqs_to_commit: set[TransferId] = set()
         self.reqs_not_processed: set[TransferId] = set()
         # KV checksums of finished reqs_to_send, sent to D with their KV.
         self.kv_checksums: dict[ReqId, bytes] = {}
@@ -103,31 +112,3 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             )
         else:
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
-
-
-def _get_kv_lease_duration(kv_transfer_config: KVTransferConfig) -> float | None:
-    """Return `kv_lease_duration` in seconds, or None when leases are off."""
-    duration = kv_transfer_config.get_from_extra_config("kv_lease_duration", None)
-    if duration is None:
-        return None
-    duration = float(duration)
-    if duration <= 0:
-        raise ValueError(f"kv_lease_duration must be positive, got {duration}.")
-    return duration
-
-
-def _use_layerwise(config: KVTransferConfig | None) -> bool:
-    assert config is not None
-    mode = config.get_from_extra_config("transfer_mode", "request")
-    if mode not in ("request", "layerwise"):
-        raise ValueError("Mooncake transfer_mode must be request or layerwise")
-    return mode == "layerwise"
-
-
-def _get_layerwise_transfer_interval(config: KVTransferConfig) -> int:
-    interval = config.get_from_extra_config("layerwise_transfer_interval", 1)
-    if type(interval) is not int or interval < 1:
-        raise ValueError(
-            "Mooncake layerwise_transfer_interval must be a positive integer"
-        )
-    return interval

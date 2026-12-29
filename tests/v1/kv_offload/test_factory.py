@@ -474,23 +474,26 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
 
 
 @pytest.mark.parametrize(
-    "rank,local_rank,per_rank_engine,replicas,expected_slot,unlink_owner",
+    "rank,local_rank,world_size,per_rank_engine,replicas,expected_slot,unlink_owner,expected_populate_shard",
     [
-        (1, 0, False, 1, 1, True),  # first worker on a second Ray host
-        (2, 1, False, 1, 2, False),
-        (2, 0, True, 1, 0, False),  # per-rank scheduler unlinks
-        (2, 0, False, 2, 1, True),  # two canonical KV heads
-        (3, 3, False, 4, 0, False),  # one canonical KV head
+        (1, 0, 4, False, 1, 1, True, None),  # first worker on a second Ray host
+        (2, 1, 4, False, 1, 2, False, None),
+        (2, 0, 4, True, 1, 0, False, None),  # per-rank scheduler unlinks
+        (2, 0, 4, False, 2, 1, True, None),  # two canonical KV heads
+        (3, 3, 4, False, 4, 0, False, (3, 4)),  # single canonical copy shards prefault
+        (0, 0, 1, False, 1, 0, True, None),  # single local worker needs no shard split
     ],
 )
 def test_tiering_spec_create_sharded_worker(
     monkeypatch,
     rank,
     local_rank,
+    world_size,
     per_rank_engine,
     replicas,
     expected_slot,
     unlink_owner,
+    expected_populate_shard,
 ):
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
@@ -498,8 +501,8 @@ def test_tiering_spec_create_sharded_worker(
         spec_name="TieringOffloadingSpec",
         worker_kv_bytes_per_block=SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
         rank=rank,
-        world_size=4,
-        tp_size=2 if per_rank_engine else 4,
+        world_size=world_size,
+        tp_size=2 if per_rank_engine else world_size,
         per_rank_engine=per_rank_engine,
         canonical_layout=replicas > 1,
     )
@@ -517,7 +520,7 @@ def test_tiering_spec_create_sharded_worker(
     assert args["rank"] == expected_slot
     assert (args["rank"] + 1) * args["cpu_page_size"] <= args["kv_bytes_per_chunk"]
     assert args["unlink_owner"] is unlink_owner
-    assert args["populate_shard"] is None
+    assert args["populate_shard"] == expected_populate_shard
 
 
 @pytest.mark.parametrize(
@@ -1122,6 +1125,17 @@ def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():
     assert isinstance(spec, CPUOffloadingSpec)
     assert isinstance(baseline, CPUOffloadingSpec)
     assert spec.num_chunks == baseline.num_chunks
+
+
+@pytest.mark.parametrize("ttl_s", [0, -1, 3601, float("nan"), float("inf")])
+def test_cpu_spec_rejects_out_of_range_default_retention_ttl(ttl_s):
+    with pytest.raises(ValueError, match="default_retention_ttl_s"):
+        _create_spec(extra_config={"default_retention_ttl_s": ttl_s})
+
+
+@pytest.mark.parametrize("spec_cls", [CPUOffloadingSpec, TieringOffloadingSpec])
+def test_default_retention_ttl_is_an_accepted_extra_config_key(spec_cls):
+    assert "default_retention_ttl_s" in spec_cls.get_extra_config_keys({})
 
 
 def test_duplicate_registration_raises():
