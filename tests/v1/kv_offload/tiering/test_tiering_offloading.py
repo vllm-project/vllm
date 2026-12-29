@@ -2261,8 +2261,16 @@ class TestTieringOffloadingManager:
         assert self.manager.lookup([chunks[0]], _CTX)[0] is LookupResult.HIT
         assert self.manager.lookup([chunks[1]], _CTX)[0] is LookupResult.MISS
 
-    def test_promotion_invalidate_during_load(self, manager_setup):
-        owner = _invalidate_request_ctx("owner", "promotions")
+    @pytest.mark.parametrize("retain", [False, True])
+    def test_promotion_invalidate_during_load(self, manager_setup, retain):
+        actions = [KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "promotions"})]
+        if retain:
+            actions.append(
+                KvHintAction(
+                    "b", "cpu.retain", "1.0", {"lease_id": "L1", "ttl_s": 600.0}
+                )
+            )
+        owner = ReqContext("owner", kv_hints=KvHintsEnvelope("0.1", "owner", actions))
         reader = ReqContext("reader")
         self._start_request(owner)
         self._start_request(reader)
@@ -2282,6 +2290,10 @@ class TestTieringOffloadingManager:
         self.manager.prepare_load([shared], [16], reader)
         self.manager.complete_load([shared], reader)
         assert self.primary_tier.lookup([shared], reader)[0] is LookupResult.HIT
+
+        # Only the shared copy survives, and its lease outlasts the reader's pin.
+        retained = self._reduced_stats()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC]
+        assert (retained > 0) == retain
 
     def test_reset_promotion_invalidation(self, manager_setup):
         ctx = _invalidate_request_ctx("owner", "promotions")

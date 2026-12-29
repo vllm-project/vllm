@@ -102,7 +102,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 documentation=(
                     "Keys targeted by applied KV hint actions, labeled by "
                     "action type and outcome (applied, not_cached, "
-                    "lease_limit, retained)."
+                    "lease_limit, retained, shared)."
                 ),
                 labelnames=("action_type", "outcome"),
             ),

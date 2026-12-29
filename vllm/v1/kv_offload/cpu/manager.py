@@ -207,8 +207,9 @@ class CPUOffloadingManager(OffloadingManager):
         targets: Iterable[tuple[OffloadKey, ChunkStatus | None]],
         *,
         own_pins: Counter[OffloadKey] | None = None,
-    ) -> None:
-        """Drop keys no live lease retains; ones in use are dropped once released."""
+    ) -> set[OffloadKey]:
+        """Invalidate targets and return copies kept by a lease or another reader."""
+        kept: set[OffloadKey] = set()
         removed_keys: list[OffloadKey] = []
         applied = not_cached = retained = shared = 0
         for key, expected in targets:
@@ -218,9 +219,11 @@ class CPUOffloadingManager(OffloadingManager):
                 continue
             if chunk.retained:
                 retained += 1
+                kept.add(key)
                 continue
             if own_pins is not None and chunk.ref_cnt > own_pins[key]:
                 shared += 1
+                kept.add(key)
                 continue
             applied += 1
             if chunk.ref_cnt == 0:
@@ -239,6 +242,7 @@ class CPUOffloadingManager(OffloadingManager):
                 applied=applied, not_cached=not_cached, retained=retained, shared=shared
             ),
         )
+        return kept
 
     def _get_load_store_spec(
         self,
@@ -796,18 +800,17 @@ class CPUOffloadingManager(OffloadingManager):
         # Keys a request-scoped invalidate drops are not retained.
         keys = state.seen_keys - (stored_chunks or {}).keys()
         promoted = state.promoted_chunks
-        if promoted:
-            keys.difference_update(promoted)
-        # After policy finalization and all of the request's prepare_store calls.
-        outcomes = self._retention.on_request_finished(req_context, keys)
-        self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
         if stored_chunks or promoted:
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
             self._retention.sweep_expired()
         if stored_chunks:
             self._invalidate(stored_chunks.items())
         if promoted:
-            self._invalidate(promoted.items(), own_pins=state.promotion_pins)
+            # Grant this request's lease only after deciding which copies survive.
+            kept = self._invalidate(promoted.items(), own_pins=state.promotion_pins)
+            keys.difference_update(promoted.keys() - kept)
+        outcomes = self._retention.on_request_finished(req_context, keys)
+        self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
 
     def _finalize_request_access(
         self, req_context: ReqContext
