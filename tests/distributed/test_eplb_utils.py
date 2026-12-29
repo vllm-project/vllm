@@ -777,6 +777,24 @@ def test_rearrange_hands_prefill_load_apart(monkeypatch):
     assert not rearrange_weights.called
 
 
+def test_covariance_logs_each_model_policy_once(monkeypatch, caplog_vllm):
+    state, target, _ = _two_layer_rocm_state(monkeypatch, CovarianceEplbPolicy())
+    state.parallel_config.eplb_config.use_async = True
+    draft = _EplbTestModel(num_experts=4, num_redundant=0)
+    draft.num_expert_groups = 1
+    config = _EPLB_TEST_MODEL_CONFIGS[1]
+    state.add_model(draft, config, model_name="flat draft")
+    ms = state.model_states[hash_config_cached(config)]
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 2)
+    for _ in range(2):
+        state.rearrange()
+        assert isinstance(target.eplb_stats, EplbStats)
+        assert isinstance(ms.eplb_stats, WindowContext)
+
+    assert caplog_vllm.text.count("EPLB policy for flat draft: covariance") == 1
+    assert caplog_vllm.text.count("target: default (preserve node-local") == 1
+
+
 def test_covariance_short_draft_switches_path_after_elastic_resize(monkeypatch):
     state, target, _ = _two_layer_rocm_state(monkeypatch, CovarianceEplbPolicy())
     config = _EPLB_TEST_MODEL_CONFIGS[1]

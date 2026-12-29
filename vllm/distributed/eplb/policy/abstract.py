@@ -74,7 +74,9 @@ class WindowPlan:
 
 
 class WindowPlanner(Protocol):
-    def supports(self, ctx: WindowContext) -> bool: ...
+    def supports(
+        self, ctx: WindowContext, *, model_name: str | None = None
+    ) -> bool: ...
 
     def plan(
         self,

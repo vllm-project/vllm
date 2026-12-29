@@ -10,8 +10,12 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from vllm.logger import init_logger
+
 from .abstract import AbstractEplbPolicy, EplbStats, WindowContext, WindowPlan
 from .default import DefaultEplbPolicy
+
+logger = init_logger(__name__)
 
 _DEFAULT_TILE_M = 32
 
@@ -92,14 +96,26 @@ def _load_gram(
 class CovarianceWindowPlanner:
     """Reduce physical counts and send only CPU statistics to the solver."""
 
-    def supports(self, ctx: WindowContext) -> bool:
-        return (
-            ctx.num_replicas == ctx.num_logical
-            and ctx.num_replicas % ctx.num_gpus == 0
-            and (
-                ctx.num_nodes == 1 or (ctx.single_nvlink_domain and ctx.num_groups == 1)
+    def supports(self, ctx: WindowContext, *, model_name: str | None = None) -> bool:
+        reason = None
+        if ctx.num_replicas != ctx.num_logical:
+            reason = "covariance requires one copy per expert"
+        elif ctx.num_replicas % ctx.num_gpus:
+            reason = "covariance requires equal EP shard sizes"
+        elif (
+            ctx.num_nodes > 1
+            and ctx.num_gpus % ctx.num_nodes == 0
+            and ctx.num_groups % ctx.num_nodes == 0
+        ):
+            reason = "preserve node-local expert groups"
+        if model_name is not None:
+            logger.info_once(
+                "EPLB policy for %s: %s",
+                model_name,
+                f"default ({reason})" if reason else "covariance",
+                scope="global",
             )
-        )
+        return reason is None
 
     def plan(
         self,

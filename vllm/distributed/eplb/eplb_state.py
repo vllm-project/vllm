@@ -1212,7 +1212,7 @@ class EplbState:
                     policy_type=type(self.policy),
                     route_copies=ms.route_copies,
                 )
-                if planner.supports(ctx):
+                if planner.supports(ctx, model_name=ms.model_name):
                     contexts[key] = ctx
                     continue
             if use_last_expert_load:

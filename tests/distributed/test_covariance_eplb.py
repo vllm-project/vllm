@@ -88,13 +88,21 @@ def test_dispatch_deduplicates_only_replicated_tp_before_rounding(default_vllm_c
     assert gram[1, 0, 0] == gram[1, 1, 1]
 
 
-def test_window_metadata_reads_wrapped_moe_runner_first_layer(
-    default_vllm_config, monkeypatch
-):
-    default_vllm_config.parallel_config.enable_expert_parallel = True
+@pytest.fixture
+def hybrid_fp8(monkeypatch):
     monkeypatch.setattr(
         dg_moe, "get_mk_alignment_for_contiguous_layout", lambda: [128, 128]
     )
+    monkeypatch.setattr(tdg_moe, "has_deep_gemm", lambda: True)
+    return fp8_w8a8_moe_quant_config(
+        w1_scale=torch.ones(1), w2_scale=torch.ones(1), block_shape=[128, 128]
+    )
+
+
+def test_window_metadata_reads_wrapped_moe_runner_first_layer(
+    default_vllm_config, monkeypatch, hybrid_fp8
+):
+    default_vllm_config.parallel_config.enable_expert_parallel = True
     with override_parallel_groups(SingleRankGroup()), torch.device("cpu"):
         small, large = [
             FusedMoEFactory(
@@ -112,17 +120,13 @@ def test_window_metadata_reads_wrapped_moe_runner_first_layer(
         ]
     assert _window_metadata([small], tp_size=2) == (None, (2,))
 
-    quant = fp8_w8a8_moe_quant_config(
-        w1_scale=torch.ones(1), w2_scale=torch.ones(1), block_shape=[128, 128]
-    )
     for layer in (small, large):
-        wrapper = tdg_moe.TritonOrDeepGemmExperts(layer.moe_config, quant)
+        wrapper = tdg_moe.TritonOrDeepGemmExperts(layer.moe_config, hybrid_fp8)
         layer.routed_experts.quant_method.moe_kernel = SimpleNamespace(
             fused_experts=wrapper
         )
 
     monkeypatch.setattr(tdg_moe, "is_deep_gemm_e8m0_used", lambda: True)
-    monkeypatch.setattr(tdg_moe, "has_deep_gemm", lambda: True)
     assert _window_metadata([small, large], tp_size=2) == (128, (2, 1))
 
     monkeypatch.setattr(tdg_moe, "is_deep_gemm_e8m0_used", lambda: False)
@@ -134,7 +138,7 @@ def test_window_metadata_reads_wrapped_moe_runner_first_layer(
         {"hidden_dim": 2000},
     ):
         cfg = replace(large.moe_config, **changes)
-        assert tdg_moe.TritonOrDeepGemmExperts(cfg, quant).eplb_tile_m_hint is None
+        assert tdg_moe.TritonOrDeepGemmExperts(cfg, hybrid_fp8).eplb_tile_m_hint is None
 
     def _fail_align():
         raise AssertionError("alignment getter should not run without DeepGEMM")
@@ -142,6 +146,36 @@ def test_window_metadata_reads_wrapped_moe_runner_first_layer(
     monkeypatch.setattr(dg_moe, "get_mk_alignment_for_contiguous_layout", _fail_align)
     monkeypatch.setattr(tdg_moe, "has_deep_gemm", lambda: False)
     assert _window_metadata([large], tp_size=2)[0] is None
+
+
+def test_hybrid_tile_hint_respects_local_token_limit(
+    default_vllm_config, monkeypatch, hybrid_fp8
+):
+    default_vllm_config.parallel_config.enable_expert_parallel = True
+    default_vllm_config.scheduler_config.max_num_batched_tokens = 96
+    with override_parallel_groups(SingleRankGroup()), torch.device("cpu"):
+        cfg = FusedMoEFactory(
+            4, 1, 2048, 1024, tp_size=2, enable_eplb=True, prefix="layers.0.experts"
+        ).moe_config
+    monkeypatch.setattr(tdg_moe, "is_deep_gemm_e8m0_used", lambda: False)
+
+    def hint(**changes):
+        return tdg_moe.TritonOrDeepGemmExperts(
+            replace(cfg, **changes), hybrid_fp8
+        ).eplb_tile_m_hint
+
+    assert hint() is None
+    assert hint(max_num_tokens=128) == 128
+    assert hint(elastic_ep_max_dp_size=2) == 128
+    for changes in (
+        dict(dp_size=2, all2all_backend="allgather_reducescatter"),
+        dict(pcp_size=2),
+        dict(sp_size=2, all2all_backend="deepep_v2"),
+    ):
+        parallel = replace(cfg.moe_parallel_config, **changes)
+        assert hint(moe_parallel_config=parallel) == 128
+    monkeypatch.setattr(tdg_moe, "is_deep_gemm_e8m0_used", lambda: True)
+    assert hint() == 128
 
 
 def test_covariance_swaps_match_exhaustive_search_with_ties():
@@ -196,6 +230,17 @@ _CTX = WindowContext(
 )
 
 
+@pytest.mark.parametrize("single_domain", [False, True])
+def test_covariance_preserves_hierarchical_group_packing(single_domain):
+    supports = CovarianceEplbPolicy.window_planner.supports
+    ctx = replace(_CTX, single_nvlink_domain=single_domain, num_groups=4)
+    assert not supports(ctx)
+    assert supports(replace(ctx, num_nodes=1))
+    assert supports(replace(ctx, num_groups=1))
+    assert supports(replace(ctx, num_nodes=4, num_gpus=4, num_groups=2))
+    assert supports(replace(ctx, num_nodes=4))
+
+
 def _check_layer_shards(rank: int, init_method: str) -> None:
     dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2)
     try:
@@ -218,6 +263,17 @@ def _check_layer_shards(rank: int, init_method: str) -> None:
         shard = plan()
         assert full is not None and shard is not None
         assert torch.equal(shard.new_map, full.new_map)
+
+        def replicated_solve(stats, previous):
+            assert len(previous) == len(old)
+            return policy.rebalance_experts(stats, previous)
+
+        replicated = plan(
+            replace(_CTX, single_nvlink_domain=False), solve=replicated_solve
+        )
+        assert replicated is not None
+        assert torch.equal(replicated.new_map, full.new_map)
+        assert torch.equal(replicated.logical_load, full.logical_load)
         expected = (3 * win.sum(0)).gather(1, old.argsort(1))
         torch.testing.assert_close(shard.logical_load, expected)
         torch.testing.assert_close(full.logical_load, expected)

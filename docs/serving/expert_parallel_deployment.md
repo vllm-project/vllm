@@ -335,16 +335,25 @@ vllm serve <target-moe-model> \
 Use `--enable-expert-parallel --enable-eplb` with
 `--eplb-config '{"policy":"covariance","num_redundant_experts":0}'`
 to separate experts that peak together. This works with the existing initial layout.
-Each model needs one copy per expert and evenly sized EP shards. Across nodes,
-use one expert group and a shared NVLink domain verified by `symm_mem`.
-Other layouts use the default planner. Target and draft qualify independently.
+Covariance requires one copy per expert and evenly sized EP shards. It works
+on one node and on flat multi-node layouts with any weight transfer communicator,
+including `torch_gloo` and `nixl`. Target and draft qualify independently.
+
+Across multiple nodes, EPLB keeps the default policy when both expert groups
+and EP ranks divide evenly among nodes. This keeps each group on one node to
+limit cross-node traffic, even within one NVLink domain. Otherwise placement
+is flat, including for models with one expert group. EPLB logs each model's
+effective policy once per distinct choice or fallback reason.
 
 With `step_interval < window_size`, counts follow each moved expert, including
 steps collected during async transfers. Fixed permutations retain overlap.
 Longer or equal intervals, elastic EP, fault tolerance, restore and resize
 invalidate covariance history. Async intervals restart after the final commit.
-Async Gloo can shard layers on a shared NVLink domain. Elastic and fault-tolerant
-planning stays replicated. Allow for host staging and first-solve Numba compilation.
+Covariance planning uses CPU Gloo collectives. Async planning shards layers
+only for a single expert group with multiple ranks and a shared NVLink domain
+verified by `symm_mem`. Other covariance runs, including elastic and
+fault-tolerant runs, solve the full window on each rank. Allow for host
+staging and first-solve Numba compilation.
 
 ### Decode and prefill aware incremental policy
 
