@@ -301,20 +301,13 @@ class EngineChannel:
         """The error for worker `rank`'s end having closed, with the failures
         workers reported."""
         failures: list[str] = []
-        deferred_errors: list[Exception] = []
         while True:
             try:
                 item = self._incoming.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(item, Exception):
-                deferred_errors.append(item)
-            else:
-                r, report = item
-                if isinstance(report, WorkerFailed):
-                    failures.append(f"worker {r}: {report.error}")
-        for err in deferred_errors:
-            self._incoming.put(err)
+            if isinstance(item, tuple) and isinstance(item[1], WorkerFailed):
+                failures.append(f"worker {item[0]}: {item[1].error}")
         return RuntimeError(
             f"KV connector worker {rank} stopped"
             + (f" ({'; '.join(failures)})" if failures else "")

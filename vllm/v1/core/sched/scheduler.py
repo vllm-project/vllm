@@ -3349,18 +3349,11 @@ class Scheduler(SchedulerInterface):
         if self._holds_kv_blocks(request):
             self.kv_holding_waiting.add_request(request)
         elif (
-            (self.connector is not None or self.kv_v2 is not None)
-            and (
-                self.scheduler_config.max_num_inflight_kv_loads
-                or self.scheduler_config.max_async_kv_loads_per_step
-            )
-            and (
-                self.kv_v2 is not None
-                or (
-                    self.connector is not None
-                    and self.connector.may_load_async(request)
-                )
-            )
+            self.kv_v2 is not None
+            or (self.connector is not None and self.connector.may_load_async(request))
+        ) and (
+            self.scheduler_config.max_num_inflight_kv_loads
+            or self.scheduler_config.max_async_kv_loads_per_step
         ):
             self.async_kv_waiting.add_request(request)
         else:
@@ -4002,11 +3995,7 @@ class Scheduler(SchedulerInterface):
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
         """
-        if self.kv_v2 is not None and (
-            not self.kv_v2.can_reset_cache()
-            if reset_connector
-            else self.kv_v2.has_pending_work()
-        ):
+        if self.kv_v2 is not None and self.kv_v2.has_pending_work():
             # Preflight before preempting running requests or mutating GPU state.
             return False
 

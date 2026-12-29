@@ -123,13 +123,6 @@ def validate_config(vllm_config: "VllmConfig") -> None:
         )
     if kv_transfer_config.enable_kv_checksum:
         raise ValueError("KV connector API V2 does not support KV checksums yet")
-    if (
-        vllm_config.model_config is not None
-        and vllm_config.model_config.is_encoder_decoder
-    ):
-        raise ValueError(
-            "Encoder-decoder models are not currently supported with KV connectors"
-        )
     if entry.validate_fn is not None:
         fn = getattr(importlib.import_module(entry.config_module), entry.validate_fn)
         fn(vllm_config)

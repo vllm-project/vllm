@@ -15,7 +15,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.distributed.kv_transfer.kv_connector.v2.base import KVConnectorWorker
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     GPUBlocks,
-    GroupBlocks,
     JobResult,
     TransferJob,
 )
@@ -60,7 +59,6 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
         )
         self._spec = create_validated_cpu_spec(vllm_config, kv_cache_config)
         self._group_ids = get_offloading_group_ids(kv_cache_config)
-        self._group_index = {gid: idx for idx, gid in enumerate(self._group_ids)}
         self._is_store_writer = is_direct_store_writer(self._spec)
         self._kv_caches = build_canonical_kv_caches(
             vllm_config,
@@ -81,25 +79,13 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
         }
 
     def _to_gpu_spec(self, gpu_blocks: GPUBlocks) -> GPULoadStoreSpec:
-        """Normalize incoming `GroupBlocks` by `group_id` into the worker's
-        exact registered group order, filling omitted groups as empty and
-        rejecting unknown or duplicate group IDs."""
-        ordered: list[GroupBlocks | None] = [None] * len(self._group_ids)
-        for g in gpu_blocks.groups:
-            pos = self._group_index.get(g.group_id)
-            if pos is None:
-                raise ValueError(
-                    f"Unknown KV cache group_id {g.group_id} for "
-                    f"OffloadingConnector (registered: {self._group_ids})"
-                )
-            if ordered[pos] is not None:
-                raise ValueError(f"Duplicate KV cache group_id {g.group_id} in job")
-            ordered[pos] = g
-
+        """Align `gpu_blocks` to `self._group_ids`, filling omitted groups as empty."""
+        by_gid = {g.group_id: g for g in gpu_blocks.groups}
         block_ids: list[int] = []
         group_sizes: list[int] = []
         block_indices: list[int] = []
-        for g in ordered:
+        for gid in self._group_ids:
+            g = by_gid.get(gid)
             if g is None or not g.block_ids:
                 group_sizes.append(0)
                 block_indices.append(0)
@@ -108,9 +94,7 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
                 group_sizes.append(len(g.block_ids))
                 block_indices.append(g.first_block)
         return GPULoadStoreSpec(
-            block_ids,
-            group_sizes=group_sizes,
-            block_indices=block_indices,
+            block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
 
     def submit(self, jobs: Sequence[TransferJob]) -> None:

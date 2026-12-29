@@ -220,8 +220,6 @@ class KVConnectorWorkerRuntime:
             poller.register(channel.commands, zmq.POLLIN)
             poller.register(self._wake_r, zmq.POLLIN)
             while not self._stopping:
-                if self._fatal_error is not None:
-                    raise self._fatal_error
                 poller.poll()
                 with contextlib.suppress(BlockingIOError):
                     while os.read(self._wake_r, 4096):

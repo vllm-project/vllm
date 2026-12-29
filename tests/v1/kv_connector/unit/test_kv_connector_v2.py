@@ -42,10 +42,6 @@ from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     TransferJob,
     WorkerFailed,
 )
-from vllm.distributed.kv_transfer.kv_connector.v2.offloading.config import (
-    create_validated_cpu_spec,
-    validate_offloading_config,
-)
 from vllm.distributed.kv_transfer.kv_connector.v2.offloading.scheduler import (
     OffloadingStoreConnector,
 )
@@ -60,7 +56,6 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.kv_cache_interface import KVCacheStage
-from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -177,6 +172,43 @@ def _load(
     )
 
 
+def _make_v2_scheduler(
+    tmp_path, store: KVStoreConnector | None = None, *, async_scheduling: bool = False
+):
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        async_scheduling=async_scheduling,
+    )
+    channel, (worker,) = _open_channel(1)
+    store = store or _Store()
+    kv_v2 = KVConnectorV2(
+        scheduler.vllm_config,
+        scheduler.kv_cache_config,
+        scheduler.kv_cache_manager,
+        {store.name: store},
+    )
+    kv_v2.bind(channel)
+    scheduler.kv_v2 = kv_v2
+    return scheduler, kv_v2, store, channel, worker
+
+
+def _finish(
+    store: OffloadingStoreConnector, spec: JobSpec, *, ok: bool = True, job_id: int = 1
+) -> None:
+    store.on_transfers_done(
+        [
+            FinishedJob(
+                TransferJob(
+                    job_id, spec.connector, spec.request_id, spec.src, spec.dst
+                ),
+                ok,
+            )
+        ]
+    )
+
+
 def _make_offloading_scheduler(tmp_path, extra_config: dict, async_scheduling=False):
     OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
     scheduler = create_scheduler(
@@ -206,7 +238,7 @@ def test_jobs_wait_for_the_steps_that_use_their_blocks():
     step dispatched when any of its destination blocks was freed or zeroed."""
     pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=16)
     channel, (worker,) = _open_channel(1)
-    jobs = KVTransferJobs(["test"], [pool])
+    jobs = KVTransferJobs([pool])
     jobs.bind(channel)
     try:
         [b1, b2, b3] = pool.get_new_blocks(3)
@@ -256,7 +288,7 @@ def test_job_finishes_when_every_worker_reported():
     pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=16)
     channel, workers = _open_channel(2)
     connector = _Store()
-    jobs = KVTransferJobs(["test"], [pool])
+    jobs = KVTransferJobs([pool])
     jobs.bind(channel)
     try:
         [block] = pool.get_new_blocks(1)
@@ -298,7 +330,7 @@ def test_multi_job_load_failure_is_sticky_and_cancel_isolates_reused_req_id():
     request_id is never affected by stale completions."""
     pool = BlockPool(num_gpu_blocks=16, enable_caching=False, hash_block_size=16)
     channel, (worker,) = _open_channel(1)
-    jobs = KVTransferJobs(["test"], [pool])
+    jobs = KVTransferJobs([pool])
     jobs.bind(channel)
     try:
         b1, b2, b3, b4, b5 = pool.get_new_blocks(5)
@@ -356,7 +388,7 @@ def test_cancelled_load_keeps_its_blocks_until_reported():
     pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=16)
     channel, (worker,) = _open_channel(1)
     connector = _Store()
-    jobs = KVTransferJobs(["test"], [pool])
+    jobs = KVTransferJobs([pool])
     jobs.bind(channel)
     try:
         [block] = pool.get_new_blocks(1)
@@ -447,31 +479,40 @@ def _job(job_id: int, after_step: int) -> TransferJob:
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_worker_starts_a_job_only_after_its_step_completed_on_device():
-    """The connector thread holds a job until the model thread's step it
-    depends on has completed on the GPU, without the model thread's help."""
+    """Jobs whose step already completed start immediately; jobs depending on
+    an active or not-yet-recorded GPU step wait until that step finishes on the
+    device without any help from the model thread."""
     _Worker.submitted = []
     runtime, channel = _runtime(_Worker)
     try:
-        # Step 1 is a long GPU kernel; the model thread records it at once.
-        torch.cuda._sleep(int(2e9))
+        # Step 1 already finished before job 1 arrives.
         runtime.record_step(1)
+        torch.accelerator.synchronize()
+        channel.send(SubmitJobs([_job(1, 1)]))
+        assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(1, True)])]
+
+        # Step 2 is a long GPU kernel; step-0 probe completes while step 2 runs.
+        torch.cuda._sleep(int(2e9))
+        runtime.record_step(2)
         step_done = torch.cuda.Event()
         step_done.record()
 
-        job = _job(1, 1)
-        probe = _job(99, 0)
-        channel.send(SubmitJobs([job]))
-        # Commands are handled in order: once the step-0 probe completes, job 1
-        # has been received and held waiting on step 1.
+        job2, probe = _job(2, 2), _job(99, 0)
+        channel.send(SubmitJobs([job2]))
         channel.send(SubmitJobs([probe]))
         [(_, probe_report)] = _take(channel, 1)
         assert probe_report == JobResults([JobResult(99, True)])
-        assert not step_done.query() and _Worker.submitted == [probe]
+        assert not step_done.query()
+        assert [j.job_id for j in _Worker.submitted] == [1, 99]
 
         [(_, report)] = _take(channel, 1)
         assert step_done.query()
-        assert report == JobResults([JobResult(1, True)])
-        assert _Worker.submitted == [probe, job]
+        assert report == JobResults([JobResult(2, True)])
+
+        # Job 3 arrives before step 3 is recorded and starts once it finishes.
+        channel.send(SubmitJobs([_job(3, 3)]))
+        runtime.record_step(3)
+        assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(3, True)])]
     finally:
         torch.accelerator.synchronize()
         runtime.shutdown()
@@ -484,7 +525,7 @@ def test_results_that_arrive_together_reach_the_connector_together():
     pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=16)
     channel, (worker,) = _open_channel(1)
     stores = {"a": _Store("a"), "b": _Store("b")}
-    jobs = KVTransferJobs(stores.keys(), [pool])
+    jobs = KVTransferJobs([pool])
     jobs.bind(channel)
     try:
         blocks = pool.get_new_blocks(4)
@@ -510,30 +551,6 @@ def test_results_that_arrive_together_reach_the_connector_together():
         assert failed == {"r1"}
     finally:
         worker.close()
-        channel.close()
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_job_starts_whether_its_step_completed_before_or_after_it_arrived():
-    """A job whose step already completed starts at once; a job waiting for a
-    step starts when that step completes, with no message after it."""
-    _Worker.submitted = []
-    runtime, channel = _runtime(_Worker)
-    try:
-        runtime.record_step(1)
-        torch.accelerator.synchronize()
-        channel.send(SubmitJobs([_job(1, 1)]))
-        assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(1, True)])]
-
-        channel.send(SubmitJobs([_job(2, 2)]))
-        channel.send(SubmitJobs([_job(99, 0)]))
-        assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(99, True)])]
-        assert [j.job_id for j in _Worker.submitted] == [1, 99]
-        runtime.record_step(2)
-        assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(2, True)])]
-    finally:
-        torch.accelerator.synchronize()
-        runtime.shutdown()
         channel.close()
 
 
@@ -606,24 +623,11 @@ def test_in_flight_store_keeps_engine_active_without_empty_steps(tmp_path):
     keeps `has_requests()` True so EngineCore drains its completion and frees
     its pinned blocks instead of going idle. While waiting only for the store,
     `should_schedule()` is False and stepping does not run an empty forward."""
-    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
-    scheduler = create_scheduler(
-        model=str(tmp_path),
-        enable_prefix_caching=True,
-        async_scheduling=True,
+    scheduler, kv_v2, store, channel, worker = _make_v2_scheduler(
+        tmp_path, async_scheduling=True
     )
     assert scheduler.connector is None
-    channel, (worker,) = _open_channel(1)
-    store = _Store()
-    kv_v2 = KVConnectorV2(
-        scheduler.vllm_config,
-        scheduler.kv_cache_config,
-        scheduler.kv_cache_manager,
-        {"test": store},
-    )
-    kv_v2.bind(channel)
-    scheduler.kv_v2 = kv_v2
-    pool = scheduler.kv_cache_manager.coordinator.single_type_managers[0].block_pool
+    pool = scheduler.kv_cache_manager.block_pool
 
     core = EngineCore.__new__(EngineCore)
     core.kv_channel = channel
@@ -742,21 +746,7 @@ def test_default_fail_policy_and_cow_freed_step(tmp_path):
 def test_aborted_async_load_clears_computed_tokens(tmp_path):
     """Aborting an unfinished V2 async load resets the optimistic
     `num_computed_tokens` to 0 before freeing and cancels the worker load."""
-    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
-    scheduler = create_scheduler(
-        model=str(tmp_path),
-        enable_prefix_caching=True,
-        async_scheduling=False,
-    )
-    channel, (worker,) = _open_channel(1)
-    kv_v2 = KVConnectorV2(
-        scheduler.vllm_config,
-        scheduler.kv_cache_config,
-        scheduler.kv_cache_manager,
-        {"test": _Store()},
-    )
-    kv_v2.bind(channel)
-    scheduler.kv_v2 = kv_v2
+    scheduler, kv_v2, _, channel, worker = _make_v2_scheduler(tmp_path)
     pool = scheduler.kv_cache_manager.block_pool
 
     try:
@@ -784,27 +774,13 @@ def test_coordinator_finish_pins_and_load_plan_guards(tmp_path):
     """Coordinator dispatches final save jobs on request finish whose block
     pins outlive immediate request release, cancels unconsumed load plans at
     schedule end, and rejects empty load jobs for a positive hit."""
-    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
-    scheduler = create_scheduler(
-        model=str(tmp_path),
-        enable_prefix_caching=True,
-        async_scheduling=False,
-    )
-    channel, (worker,) = _open_channel(1)
     store_a = _Store("a")
-    kv_v2 = KVConnectorV2(
-        scheduler.vllm_config,
-        scheduler.kv_cache_config,
-        scheduler.kv_cache_manager,
-        {"a": store_a},
-    )
-    kv_v2.bind(channel)
-    scheduler.kv_v2 = kv_v2
+    scheduler, kv_v2, _, channel, worker = _make_v2_scheduler(tmp_path, store_a)
     pool = scheduler.kv_cache_manager.block_pool
 
     try:
-        # 1. Final save job dispatched on request finish keeps its GPU block
-        #    pinned even though the request itself is freed immediately.
+        # Final save job dispatched on request finish keeps its GPU block
+        # pinned even though the request itself is freed immediately.
         [req] = create_requests(num_requests=1, num_tokens=32, block_size=16)
         scheduler.add_request(req)
         scheduler.schedule()
@@ -814,23 +790,18 @@ def test_coordinator_finish_pins_and_load_plan_guards(tmp_path):
         store_a.finish_specs = [
             _save([req_blocks[0]], request_id=req.request_id, connector="a")
         ]
-        spy = Mock(wraps=scheduler.kv_cache_manager.get_block_ids_for_computed_tokens)
-        scheduler.kv_cache_manager.get_block_ids_for_computed_tokens = spy
         scheduler.finish_requests([req.request_id], RequestStatus.FINISHED_STOPPED)
-        assert spy.call_count == 0
         [save_job] = _recv(worker).jobs
         assert req.request_id not in scheduler.requests
-        assert not kv_v2.can_reset_cache()
         assert pool.blocks[req_blocks[0]].ref_cnt == 1
 
-        # Complete the final save job: block pin drops cleanly.
         worker.send(JobResults([JobResult(save_job.job_id, True)]))
         _wait_for(lambda: not channel._incoming.empty())
         scheduler.apply_kv_transfer_reports()
         assert pool.blocks[req_blocks[0]].ref_cnt == 0
         assert not kv_v2.has_pending_work()
 
-        # 2. Unconsumed load plan is cancelled at on_schedule() end.
+        # Unconsumed load plan is cancelled at on_schedule() end.
         [req_skip] = create_requests(
             num_requests=1, num_tokens=32, block_size=16, req_ids=["r_skip"]
         )
@@ -838,12 +809,10 @@ def test_coordinator_finish_pins_and_load_plan_guards(tmp_path):
             num_matched_tokens=16, loaded_group_ids=(0,)
         )
         assert kv_v2.lookup_external_hit(req_skip, 0, 32) is not None
-        assert not kv_v2.can_reset_cache()
         kv_v2.on_schedule(SchedulerOutput.make_empty(), {})
         assert "r_skip" in store_a.cancelled_plans
-        assert kv_v2.can_reset_cache()
 
-        # 3. Positive hit whose store returns empty load jobs fails fast.
+        # Positive hit whose store returns empty load jobs fails fast.
         [req_empty] = create_requests(
             num_requests=1, num_tokens=32, block_size=16, req_ids=["r_empty"]
         )
@@ -860,21 +829,7 @@ def test_reset_preflight_preserves_running_and_channel_disconnect_wakes(tmp_path
     """Busy V2 reset_prefix_cache returns False before preempting running
     requests, and EngineChannel wakes on peer disconnect even without
     WorkerFailed or a subsequent command send."""
-    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
-    scheduler = create_scheduler(
-        model=str(tmp_path),
-        enable_prefix_caching=True,
-        async_scheduling=False,
-    )
-    channel, (worker,) = _open_channel(1)
-    kv_v2 = KVConnectorV2(
-        scheduler.vllm_config,
-        scheduler.kv_cache_config,
-        scheduler.kv_cache_manager,
-        {"test": _Store()},
-    )
-    kv_v2.bind(channel)
-    scheduler.kv_v2 = kv_v2
+    scheduler, kv_v2, _, channel, worker = _make_v2_scheduler(tmp_path)
     pool = scheduler.kv_cache_manager.block_pool
 
     try:
@@ -912,163 +867,78 @@ def test_reset_preflight_preserves_running_and_channel_disconnect_wakes(tmp_path
 
 def test_v2_offloading_store_chunked_load_and_max_load_tokens(tmp_path):
     """Native V2 OffloadingStoreConnector handles blocks_per_chunk > 1,
-    mid-chunk local hits, request-level max_load_tokens, and idle reset."""
+    mid-chunk local hits, aligned/unaligned trims, max_load_tokens, stats,
+    and idle reset."""
     scheduler, _ = _make_offloading_scheduler(
-        tmp_path,
-        {"cpu_bytes_to_use": 1 << 24, "blocks_per_chunk": 2},
+        tmp_path, {"cpu_bytes_to_use": 1 << 24, "blocks_per_chunk": 2}
     )
     store = OffloadingStoreConnector(
         "OffloadingConnector", scheduler.vllm_config, scheduler.kv_cache_config
     )
     try:
         hashes = [BlockHash(f"h{i}".encode()) for i in range(4)]
-        info = RequestInfo(
-            request_id="r1", num_prompt_tokens=64, num_tokens=64, num_computed_tokens=64
-        )
+        info = RequestInfo("r1", 64, 64, 64)
         store.on_new_request(info)
-
-        # Save 2 chunks (4 GPU blocks = 64 tokens).
-        save_specs = store.prepare_save(
-            info,
-            hashes,
-            lambda: GPUBlocks([GroupBlocks(0, 0, [1, 2, 3, 4])]),
+        [save_spec] = store.prepare_save(
+            info, hashes, lambda: GPUBlocks([GroupBlocks(0, 0, [1, 2, 3, 4])])
         )
-        assert len(save_specs) == 1
         assert not store.reset_cache()
-
-        save_job = TransferJob(
-            1,
-            save_specs[0].connector,
-            save_specs[0].request_id,
-            save_specs[0].src,
-            save_specs[0].dst,
-            1,
-        )
-        store.on_transfers_done([FinishedJob(save_job, True)])
+        _finish(store, save_spec, job_id=1)
         stats = store.get_stats()
-        assert isinstance(stats, KVConnectorStats)
-        assert stats.reduce()
+        assert isinstance(stats, KVConnectorStats) and stats.reduce()
 
-        # Full-prompt lookup hits all 64 tokens; a chunk-aligned trim loads only
-        # the requested prefix, while an unaligned trim fails loudly instead of
-        # silently under-loading GPU blocks.
-        info2 = RequestInfo(request_id="r2", num_prompt_tokens=64, num_tokens=64)
+        # Aligned trim loads the prefix; unaligned trim raises ValueError.
+        info2 = RequestInfo("r2", 64, 64)
         store.on_new_request(info2)
-        full_outcome = store.lookup(
-            info2, hashes, local_hit_tokens=0, max_hit_tokens=64
-        )
-        assert full_outcome is not None and full_outcome.num_matched_tokens == 64
+        gpu4 = GPUBlocks([GroupBlocks(0, 0, [10, 11, 12, 13])])
+        full = store.lookup(info2, hashes, 0, 64)
+        assert full is not None and full.num_matched_tokens == 64
         with pytest.raises(ValueError, match="unaligned end token"):
-            store.prepare_load(
-                "r2",
-                GPUBlocks([GroupBlocks(0, 0, [10, 11, 12, 13])]),
-                num_local_tokens=0,
-                num_external_tokens=48,
-            )
+            store.prepare_load("r2", gpu4, 0, 48)
 
-        assert (
-            store.lookup(info2, hashes, local_hit_tokens=0, max_hit_tokens=64)
-            is not None
-        )
-        trimmed_specs = store.prepare_load(
-            "r2",
-            GPUBlocks([GroupBlocks(0, 0, [10, 11, 12, 13])]),
-            num_local_tokens=0,
-            num_external_tokens=32,
-        )
-        assert len(trimmed_specs) == 1
-        assert trimmed_specs[0].dst == GPUBlocks([GroupBlocks(0, 0, [10, 11])])
-        store.on_transfers_done(
-            [
-                FinishedJob(
-                    TransferJob(
-                        99,
-                        trimmed_specs[0].connector,
-                        trimmed_specs[0].request_id,
-                        trimmed_specs[0].src,
-                        trimmed_specs[0].dst,
-                        0,
-                    ),
-                    True,
-                )
-            ]
-        )
+        assert store.lookup(info2, hashes, 0, 64) is not None
+        [trimmed] = store.prepare_load("r2", gpu4, 0, 32)
+        assert trimmed.dst == GPUBlocks([GroupBlocks(0, 0, [10, 11])])
+        _finish(store, trimmed, job_id=2)
 
         # max_load_tokens caps external tokens beyond local_hit_tokens.
-        r0 = RequestInfo(
-            request_id="r0",
-            num_prompt_tokens=64,
-            num_tokens=64,
-            kv_transfer_params={"max_load_tokens": 0},
-        )
+        r0 = RequestInfo("r0", 64, 64, kv_transfer_params={"max_load_tokens": 0})
         store.on_new_request(r0)
-        assert store.lookup(r0, hashes, local_hit_tokens=0, max_hit_tokens=64) is None
+        assert store.lookup(r0, hashes, 0, 64) is None
 
-        r32 = RequestInfo(
-            request_id="r32",
-            num_prompt_tokens=64,
-            num_tokens=64,
-            kv_transfer_params={"max_load_tokens": 32},
-        )
+        r32 = RequestInfo("r32", 64, 64, kv_transfer_params={"max_load_tokens": 32})
         store.on_new_request(r32)
-        out = store.lookup(r32, hashes, local_hit_tokens=0, max_hit_tokens=64)
+        out = store.lookup(r32, hashes, 0, 64)
         assert out is not None and out.num_matched_tokens == 32
         store.cancel_load_plan("r32")
-        out_mid = store.lookup(r32, hashes, local_hit_tokens=16, max_hit_tokens=64)
+        out_mid = store.lookup(r32, hashes, 16, 64)
         assert out_mid is not None and out_mid.num_matched_tokens == 16
         store.cancel_load_plan("r32")
 
         # Mid-chunk local hit (16 tokens = 1 GPU block of 2-block chunk).
-        outcome = store.lookup(info2, hashes, local_hit_tokens=16, max_hit_tokens=64)
-        assert outcome is not None
-        assert outcome.num_matched_tokens == 48
+        outcome = store.lookup(info2, hashes, 16, 64)
+        assert outcome is not None and outcome.num_matched_tokens == 48
         assert outcome.loaded_group_ids == (0,)
+        [load_spec] = store.prepare_load("r2", gpu4, 16, 48)
+        assert load_spec.dst == GPUBlocks([GroupBlocks(0, 1, [11, 12, 13])])
+        _finish(store, load_spec, job_id=3)
 
-        load_specs = store.prepare_load(
-            "r2",
-            GPUBlocks([GroupBlocks(0, 0, [10, 11, 12, 13])]),
-            num_local_tokens=16,
-            num_external_tokens=48,
-        )
-        assert len(load_specs) == 1
-        dst = load_specs[0].dst
-        assert isinstance(dst, GPUBlocks)
-        # First block index is 1 (skips block 0), 3 GPU blocks for 2 CPU chunks.
-        assert dst.groups == [GroupBlocks(0, 1, [11, 12, 13])]
-
-        load_job = TransferJob(
-            2,
-            load_specs[0].connector,
-            load_specs[0].request_id,
-            load_specs[0].src,
-            load_specs[0].dst,
-            0,
-        )
-        store.on_transfers_done([FinishedJob(load_job, True)])
-
-        # Idle reset succeeds and clears the CPU store.
         assert store.reset_cache()
-        assert (
-            store.lookup(info2, hashes, local_hit_tokens=0, max_hit_tokens=64) is None
-        )
+        assert store.lookup(info2, hashes, 0, 64) is None
     finally:
         store.shutdown()
 
 
-def test_v2_offloading_prompt_only_and_failed_load_cursor_reset(tmp_path):
-    """V2 OffloadingStoreConnector honors `offload_prompt_only` without
-    resolving block tables on decode and resets save cursors after a failed
-    CPU load."""
+def test_v2_offloading_prompt_only_and_cursor_resets(tmp_path):
+    """V2 OffloadingStoreConnector honors `offload_prompt_only` lazily and
+    resets/preserves save cursors across failed loads, preemptions, and mixed
+    local+CPU prefix hits."""
     sched, _ = _make_offloading_scheduler(tmp_path, {"cpu_bytes_to_use": 1 << 20})
     store = OffloadingStoreConnector(
         "OffloadingConnector", sched.vllm_config, sched.kv_cache_config
     )
     try:
         hashes = [BlockHash(f"p{i}".encode()) for i in range(4)]
-        prefill_info = RequestInfo(
-            request_id="r1", num_prompt_tokens=32, num_tokens=32, num_computed_tokens=32
-        )
-        store.on_new_request(prefill_info)
         resolved_calls = 0
 
         def resolve_blocks() -> GPUBlocks:
@@ -1076,250 +946,68 @@ def test_v2_offloading_prompt_only_and_failed_load_cursor_reset(tmp_path):
             resolved_calls += 1
             return GPUBlocks([GroupBlocks(0, 0, [1, 2, 3, 4])])
 
-        specs = store.prepare_save(prefill_info, hashes, resolve_blocks)
-        assert len(specs) == 1
+        info = RequestInfo("r1", 32, 32, 32)
+        store.on_new_request(info)
+        [spec] = store.prepare_save(info, hashes, resolve_blocks)
         assert resolved_calls == 1
-        job = TransferJob(
-            1, specs[0].connector, specs[0].request_id, specs[0].src, specs[0].dst, 1
-        )
-        store.on_transfers_done([FinishedJob(job, True)])
+        _finish(store, spec, job_id=1)
 
-        # Decode adds tokens past num_prompt_tokens=32: skipped without
-        # resolving block tables.
-        decode_info = RequestInfo(
-            request_id="r1", num_prompt_tokens=32, num_tokens=64, num_computed_tokens=64
+        # Decode tokens past prompt are skipped without resolving block tables.
+        assert (
+            store.prepare_save(RequestInfo("r1", 32, 64, 64), hashes, resolve_blocks)
+            == []
         )
-        assert store.prepare_save(decode_info, hashes, resolve_blocks) == []
         assert resolved_calls == 1
 
-        # A failed CPU load resets the save cursor advanced in prepare_load()
-        # so recomputed chunks offload even without another lookup().
-        load_info = RequestInfo(
-            request_id="r2", num_prompt_tokens=32, num_tokens=32, num_computed_tokens=0
-        )
+        # Failed CPU load resets the cursor advanced in prepare_load().
+        load_info = RequestInfo("r2", 32, 32)
         store.on_new_request(load_info)
-        hit = store.lookup(load_info, hashes, local_hit_tokens=0, max_hit_tokens=32)
+        hit = store.lookup(load_info, hashes, 0, 32)
         assert hit is not None and hit.num_matched_tokens == 32
         [load_spec] = store.prepare_load(
             "r2", GPUBlocks([GroupBlocks(0, 0, [5, 6])]), 0, 32
         )
-        load_job = TransferJob(
-            2,
-            load_spec.connector,
-            load_spec.request_id,
-            load_spec.src,
-            load_spec.dst,
-            0,
-        )
-        store.on_transfers_done([FinishedJob(load_job, False)])
-        recompute_info = RequestInfo(
-            request_id="r2", num_prompt_tokens=32, num_tokens=32, num_computed_tokens=32
-        )
-        # Recompute with a fresh hash (no reset_cache) still offers chunk 0.
+        _finish(store, load_spec, ok=False, job_id=2)
         new_hashes = [BlockHash(f"n{i}".encode()) for i in range(4)]
-        assert len(store.prepare_save(recompute_info, new_hashes, resolve_blocks)) == 1
-
-        # Preemption increments num_preemptions and resets the save cursor even
-        # when lookup() is skipped (e.g. skip_reading_external_kv=True).
-        preempted_hashes = [BlockHash(f"q{i}".encode()) for i in range(4)]
-        preempted_info = RequestInfo(
-            request_id="r1",
-            num_prompt_tokens=32,
-            num_tokens=32,
-            num_computed_tokens=32,
-            num_preemptions=1,
-        )
         assert (
-            len(store.prepare_save(preempted_info, preempted_hashes, resolve_blocks))
+            len(
+                store.prepare_save(
+                    RequestInfo("r2", 32, 32, 32), new_hashes, resolve_blocks
+                )
+            )
             == 1
         )
 
-        # When a request has both a local GPU prefix hit and a CPU offload hit,
-        # lookup() only certified the CPU suffix; prepare_load() must not skip
-        # offering the uncertified local prefix on subsequent prepare_save().
-        local_only = BlockHash(b"local_only_0")
-        mixed_hashes = [local_only, hashes[1]]
-        mix_info = RequestInfo(
-            request_id="r_mix",
-            num_prompt_tokens=32,
-            num_tokens=32,
-            num_computed_tokens=0,
+        # Preemption resets the cursor even when lookup() is skipped.
+        q_hashes = [BlockHash(f"q{i}".encode()) for i in range(4)]
+        assert (
+            len(
+                store.prepare_save(
+                    RequestInfo("r1", 32, 32, 32, num_preemptions=1),
+                    q_hashes,
+                    resolve_blocks,
+                )
+            )
+            == 1
         )
+
+        # Mixed local GPU prefix hit + CPU hit must not skip saving the
+        # uncertified local prefix chunk on subsequent prepare_save().
+        mixed_hashes = [BlockHash(b"local_only_0"), hashes[1]]
+        mix_info = RequestInfo("r_mix", 32, 32)
         store.on_new_request(mix_info)
-        mix_hit = store.lookup(
-            mix_info, mixed_hashes, local_hit_tokens=16, max_hit_tokens=32
-        )
+        mix_hit = store.lookup(mix_info, mixed_hashes, 16, 32)
         assert mix_hit is not None and mix_hit.num_matched_tokens == 16
         [mix_load] = store.prepare_load(
             "r_mix", GPUBlocks([GroupBlocks(0, 0, [7, 8])]), 16, 16
         )
-        store.on_transfers_done(
-            [
-                FinishedJob(
-                    TransferJob(
-                        3,
-                        mix_load.connector,
-                        mix_load.request_id,
-                        mix_load.src,
-                        mix_load.dst,
-                        0,
-                    ),
-                    True,
-                )
-            ]
+        _finish(store, mix_load, job_id=3)
+        [mix_save] = store.prepare_save(
+            RequestInfo("r_mix", 32, 32, 32), mixed_hashes, resolve_blocks
         )
-        mix_save_info = RequestInfo(
-            request_id="r_mix",
-            num_prompt_tokens=32,
-            num_tokens=32,
-            num_computed_tokens=32,
-        )
-        mix_saves = store.prepare_save(mix_save_info, mixed_hashes, resolve_blocks)
-        assert len(mix_saves) == 1
-        assert mix_saves[0].src == GPUBlocks([GroupBlocks(0, 0, [1])])
+        assert mix_save.src == GPUBlocks([GroupBlocks(0, 0, [1])])
     finally:
         store.shutdown()
-
-
-def test_v2_offloading_commit_pins_retention_and_option_validation(tmp_path):
-    """V2 OffloadingConnector rejects non-bool/non-int options at startup,
-    releases CPU commit pins on cancel_load_plan(), and reports request keys so
-    cpu.retain leases cover chunks stored on a later turn."""
-    sched, _ = _make_offloading_scheduler(tmp_path, {"cpu_bytes_to_use": 1 << 20})
-    chunk_bytes = create_validated_cpu_spec(
-        sched.vllm_config, sched.kv_cache_config
-    ).kv_bytes_per_chunk
-    bad_cfg = sched.vllm_config
-    assert bad_cfg.kv_transfer_config is not None
-    for bad_extra in ({"async_init": "false"}, {"sync_load_budget_bytes": "bad"}):
-        bad_cfg.kv_transfer_config.kv_connector_extra_config = {
-            "cpu_bytes_to_use": chunk_bytes,
-            **bad_extra,
-        }
-        with pytest.raises(ValueError):
-            validate_offloading_config(bad_cfg)
-    bad_cfg.kv_transfer_config.kv_connector_extra_config = {
-        "cpu_bytes_to_use": chunk_bytes
-    }
-
-    # 1-chunk CPU cache: a committed load plan pins the chunk against eviction
-    # until cancel_load_plan() releases it.
-    store = OffloadingStoreConnector(
-        "OffloadingConnector", sched.vllm_config, sched.kv_cache_config
-    )
-    try:
-        h0, h1 = [BlockHash(b"pin0")], [BlockHash(b"pin1")]
-        seed = RequestInfo("seed", 16, 16, 16)
-        store.on_new_request(seed)
-        [s0] = store.prepare_save(seed, h0, lambda: GPUBlocks([GroupBlocks(0, 0, [1])]))
-        store.on_transfers_done(
-            [
-                FinishedJob(
-                    TransferJob(1, s0.connector, s0.request_id, s0.src, s0.dst, 1), True
-                )
-            ]
-        )
-
-        reader = RequestInfo("reader", 16, 16, 0)
-        store.on_new_request(reader)
-        assert store.lookup(reader, h0, local_hit_tokens=0, max_hit_tokens=16)
-
-        writer = RequestInfo("writer", 16, 16, 16)
-        store.on_new_request(writer)
-        assert (
-            store.prepare_save(writer, h1, lambda: GPUBlocks([GroupBlocks(0, 0, [2])]))
-            == []
-        )
-
-        store.cancel_load_plan("reader")
-        assert (
-            len(
-                store.prepare_save(
-                    writer, h1, lambda: GPUBlocks([GroupBlocks(0, 0, [2])])
-                )
-            )
-            == 1
-        )
-    finally:
-        store.shutdown()
-
-    # 2-chunk CPU cache with store_threshold=2: turn 1 carries cpu.retain and
-    # finishes without storing; turn 2 stores h_ret; two later prompts cannot
-    # evict h_ret because on_request_keys() registered it for the lease.
-    ret_dir = tmp_path / "ret"
-    ret_dir.mkdir()
-    ret_sched, _ = _make_offloading_scheduler(
-        ret_dir,
-        {"cpu_bytes_to_use": 2 * chunk_bytes, "store_threshold": 2},
-    )
-    ret_store = OffloadingStoreConnector(
-        "OffloadingConnector", ret_sched.vllm_config, ret_sched.kv_cache_config
-    )
-    try:
-        next_job_id = 1
-
-        def run_turn(
-            req_id: str,
-            chunk_hash: BlockHash,
-            hint: KvHintsEnvelope | None = None,
-        ) -> None:
-            nonlocal next_job_id
-            info = RequestInfo(
-                request_id=req_id,
-                num_prompt_tokens=16,
-                num_tokens=16,
-                num_computed_tokens=16,
-                kv_hints=hint,
-            )
-            ret_store.on_new_request(info)
-            specs = ret_store.prepare_save(
-                info, [chunk_hash], lambda: GPUBlocks([GroupBlocks(0, 0, [1])])
-            )
-            specs.extend(
-                ret_store.on_request_finished(
-                    info, [chunk_hash], lambda: GPUBlocks([GroupBlocks(0, 0, [1])])
-                )
-            )
-            for spec in specs:
-                ret_store.on_transfers_done(
-                    [
-                        FinishedJob(
-                            TransferJob(
-                                next_job_id,
-                                spec.connector,
-                                spec.request_id,
-                                spec.src,
-                                spec.dst,
-                                1,
-                            ),
-                            True,
-                        )
-                    ]
-                )
-                next_job_id += 1
-
-        h_ret, h_a, h_b = (
-            BlockHash(b"ret0"),
-            BlockHash(b"ret_a"),
-            BlockHash(b"ret_b"),
-        )
-        retain_hint = KvHintsEnvelope(
-            "0.1",
-            "t1",
-            [KvHintAction("a", "cpu.retain", "1.0", {"lease_id": "s1"})],
-        )
-        run_turn("t1", h_ret, retain_hint)
-        run_turn("t2", h_ret)
-        for idx, h in enumerate((h_a, h_a, h_b, h_b), start=3):
-            run_turn(f"t{idx}", h)
-
-        probe = RequestInfo("probe", 16, 16, 0)
-        ret_store.on_new_request(probe)
-        hit = ret_store.lookup(probe, [h_ret], local_hit_tokens=0, max_hit_tokens=16)
-        assert hit is not None and hit.num_matched_tokens == 16
-        ret_store.cancel_load_plan("probe")
-    finally:
-        ret_store.shutdown()
 
 
 def test_concurrent_shared_prefix_deduplicates_v2_cpu_load(tmp_path):

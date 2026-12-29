@@ -147,44 +147,11 @@ class OffloadingStoreConnector(KVStoreConnector):
         # Tracking `num_preemptions` resets save cursors on preemption even
         # when lookup() is skipped (e.g. skip_reading_external_kv=True).
         self._save_cursors: dict[str, tuple[int, list[int]]] = {}
-        # req_id -> (num_reported_hashes, last_reported_hash) for on_request_keys().
-        self._reported_hashes: dict[str, tuple[int, BlockHash]] = {}
         self._stats: OffloadingConnectorStats | None = None
 
     def _alloc_op_id(self) -> int:
         self._next_op_id += 1
         return self._next_op_id
-
-    def _report_request_keys(
-        self,
-        request: RequestInfo,
-        block_hashes: Sequence[BlockHash],
-        ctx: ReqContext,
-    ) -> None:
-        """Report newly completed chunk keys under `self._manager.lock`."""
-        stop = len(block_hashes)
-        if stop == 0:
-            return
-        prev = self._reported_hashes.get(request.request_id)
-        if (
-            prev is not None
-            and prev[0] <= stop
-            and block_hashes[prev[0] - 1] == prev[1]
-        ):
-            start = prev[0]
-        else:
-            start = 0
-        if start >= stop:
-            return
-        self._reported_hashes[request.request_id] = (stop, block_hashes[stop - 1])
-        for g in self._groups:
-            first = start // g.hashes_per_chunk
-            last = stop // g.hashes_per_chunk
-            if first < last:
-                keys = [_chunk_key(g, block_hashes, idx) for idx in range(first, last)]
-                stride = g.tokens_per_chunk
-                positions = range((first + 1) * stride, (last + 1) * stride, stride)
-                self._manager.on_request_keys(keys, positions, ctx)
 
     def on_new_request(self, request: RequestInfo) -> None:
         ctx = _make_req_context(request)
@@ -220,9 +187,10 @@ class OffloadingStoreConnector(KVStoreConnector):
                     for chunk_idx in range(start_chunk, end_chunk)
                 ]
                 results = self._manager.lookup(group_keys, ctx)
-                assert len(results) == len(group_keys)
                 hits: list[tuple[OffloadKey, int]] = []
-                for offset, (key, res) in enumerate(zip(group_keys, results)):
+                for offset, (key, res) in enumerate(
+                    zip(group_keys, results, strict=True)
+                ):
                     if res is not LookupResult.HIT:
                         break
                     hits.append((key, (start_chunk + offset + 1) * g.tokens_per_chunk))
@@ -251,12 +219,10 @@ class OffloadingStoreConnector(KVStoreConnector):
             ):
                 return LookupOutcome(num_matched_tokens=None)
 
-            self._report_request_keys(request, block_hashes, ctx)
             committed = self._manager.commit_hits(keys, positions, ctx)
-            if committed is None or not committed.readable:
-                if committed is not None:
-                    self._manager.commit_hits((), (), ctx)
+            if committed is None:
                 return None
+            assert committed.readable
 
             matched = full_limit - local_hit_tokens
             hit_sources = {CacheHitSource.HOST: matched}
@@ -289,10 +255,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         plan = self._pending_loads.pop(request_id, None)
         if plan is None:
             return []
-        if num_external_tokens <= 0:
-            with self._manager.lock:
-                self._manager.commit_hits((), (), plan.ctx)
-            return []
 
         target_end = num_local_tokens + num_external_tokens
         trimmed = False
@@ -316,10 +278,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         else:
             keys = plan.keys
             positions = plan.positions
-            if not keys:
-                with self._manager.lock:
-                    self._manager.commit_hits((), (), plan.ctx)
-                return []
 
         # Advance the save cursor past confirmed offload hits only when there is
         # no local GPU prefix before them: lookup() starts at num_local_tokens
@@ -329,8 +287,6 @@ class OffloadingStoreConnector(KVStoreConnector):
                 plan.num_preemptions,
                 [target_end // g.tokens_per_chunk for g in self._groups],
             )
-        else:
-            self._save_cursors.pop(request_id, None)
 
         blocks_by_gid = {g.group_id: g for g in gpu_blocks.groups}
         selected_groups: list[GroupBlocks] = []
@@ -351,9 +307,9 @@ class OffloadingStoreConnector(KVStoreConnector):
         with self._manager.lock:
             if trimmed:
                 committed = self._manager.commit_hits(keys, positions, plan.ctx)
-                if committed is None or not committed.readable:
-                    self._manager.commit_hits((), (), plan.ctx)
+                if committed is None:
                     return []
+                assert committed.readable
             cpu_spec = self._manager.prepare_load(keys, positions, plan.ctx)
         assert isinstance(cpu_spec, CPULoadStoreSpec)
 
@@ -448,7 +404,6 @@ class OffloadingStoreConnector(KVStoreConnector):
 
         ctx = _make_req_context(request)
         with self._manager.lock:
-            self._report_request_keys(request, block_hashes, ctx)
             out = self._manager.prepare_store(
                 candidates,
                 candidate_positions,
@@ -460,33 +415,23 @@ class OffloadingStoreConnector(KVStoreConnector):
         if out is None:
             return []
 
-        retry_min: dict[int, int] = {}
         for retry_key in out.keys_to_retry:
-            if (meta := key_meta.get(retry_key)) is not None:
-                g_pos, c_idx, _ = meta
-                prev = retry_min.get(g_pos)
-                if prev is None or c_idx < prev:
-                    retry_min[g_pos] = c_idx
-
-        for g_pos in range(len(self._groups)):
-            if g_pos in retry_min:
-                next_idxs[g_pos] = min(offered_ends[g_pos], retry_min[g_pos])
-            else:
-                next_idxs[g_pos] = offered_ends[g_pos]
+            g_pos, c_idx, _ = key_meta[retry_key]
+            offered_ends[g_pos] = min(offered_ends[g_pos], c_idx)
+        next_idxs[:] = offered_ends
 
         if not out.keys_to_store:
             return []
 
         assert isinstance(out.store_spec, CPULoadStoreSpec)
         cpu_chunk_ids = out.store_spec.block_ids.tolist()
-        assert len(cpu_chunk_ids) == len(out.keys_to_store)
 
         # Group accepted keys into contiguous runs per group so GroupBlocks'
         # logical-contiguity invariant holds even on partial acceptance.
         runs_by_group: list[
             list[tuple[int, list[int], list[int], list[OffloadKey]]]
         ] = [[] for _ in self._groups]
-        for key, cpu_id in zip(out.keys_to_store, cpu_chunk_ids):
+        for key, cpu_id in zip(out.keys_to_store, cpu_chunk_ids, strict=True):
             g_pos, c_idx, bids = key_meta[key]
             g = self._groups[g_pos]
             first_blk = c_idx * g.blocks_per_chunk
@@ -560,8 +505,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         self._save_cursors.pop(req_id, None)
         ctx = _make_req_context(request)
         with self._manager.lock:
-            self._report_request_keys(request, block_hashes, ctx)
-            self._reported_hashes.pop(req_id, None)
             self._manager.on_request_finished(ctx)
         return specs
 
@@ -569,9 +512,7 @@ class OffloadingStoreConnector(KVStoreConnector):
         transfers: list[CompletedTransfer] = []
         for done in finished:
             end = decode_cpu_end(done.job.connector_end.metadata)
-            op = self._in_flight.pop(end.op_id, None)
-            if op is None:
-                continue
+            op = self._in_flight.pop(end.op_id)
             if op.trigger is None:
                 if not done.ok and done.job.request_id is not None:
                     # Failed load may recompute without another lookup; reset
@@ -579,9 +520,9 @@ class OffloadingStoreConnector(KVStoreConnector):
                     self._save_cursors.pop(done.job.request_id, None)
                 if self._chunks_being_loaded is not None:
                     for key in op.keys:
-                        count = self._chunks_being_loaded.get(key, 0)
-                        if count <= 1:
-                            self._chunks_being_loaded.pop(key, None)
+                        count = self._chunks_being_loaded[key]
+                        if count == 1:
+                            del self._chunks_being_loaded[key]
                         else:
                             self._chunks_being_loaded[key] = count - 1
             transfers.append(
@@ -594,8 +535,6 @@ class OffloadingStoreConnector(KVStoreConnector):
                     fatal=False,
                 )
             )
-        if not transfers:
-            return
         with self._manager.lock:
             result = self._manager.on_step_end(StepEndContext(transfers=transfers))
         if result.stats is not None:
@@ -613,7 +552,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         if self._chunks_being_loaded is not None:
             self._chunks_being_loaded.clear()
         self._save_cursors.clear()
-        self._reported_hashes.clear()
         return True
 
     def get_stats(self) -> "KVConnectorStats | None":

@@ -17,7 +17,7 @@ multi-job loads emit exactly one terminal outcome (`finished_loads` or
 later reuse of the same request id.
 """
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -62,19 +62,13 @@ class _Job:
 class KVTransferJobs:
     def __init__(
         self,
-        connector_names: Collection[str],
         block_pools: Sequence["BlockPool"],
         device_pool: "BlockPool | None" = None,
     ):
-        self._connector_names = frozenset(connector_names)
         # By KV cache group id.
         self._block_pools = block_pools
         self._distinct_pools = list({id(p): p for p in block_pools}.values())
-        self._device_pool = (
-            device_pool
-            if device_pool is not None
-            else (block_pools[0] if block_pools else None)
-        )
+        self._device_pool = device_pool or (block_pools[0] if block_pools else None)
         # The number of the last step dispatched to the workers.
         self._step = 0
         self._channel: EngineChannel | None = None
@@ -132,8 +126,6 @@ class KVTransferJobs:
         all_ranks = range(self._channel.num_workers)
         jobs: list[TransferJob] = []
         for spec in specs:
-            if spec.connector not in self._connector_names:
-                raise KeyError(f"Unknown V2 KV connector: {spec.connector!r}")
             is_load = isinstance(spec.dst, GPUBlocks)
             gpu = spec.dst if is_load else spec.src
             assert isinstance(gpu, GPUBlocks)

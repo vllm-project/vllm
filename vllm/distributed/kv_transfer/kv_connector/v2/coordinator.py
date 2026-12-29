@@ -84,9 +84,7 @@ class KVConnectorV2:
             manager.block_pool
             for manager in kv_cache_manager.coordinator.single_type_managers
         ]
-        self.jobs = KVTransferJobs(
-            self._stores.keys(), block_pools, device_pool=kv_cache_manager.block_pool
-        )
+        self.jobs = KVTransferJobs(block_pools, device_pool=kv_cache_manager.block_pool)
 
         # Unconsumed load plan created during this schedule() pass:
         # request_id -> store_name. Popped on prepare_load() or cancelled at
@@ -151,12 +149,7 @@ class KVConnectorV2:
         if num_external_tokens <= 0:
             self.cancel_load_plan(req_id)
             return
-        store_name = self._pending_load_store.pop(req_id, None)
-        if store_name is None:
-            raise RuntimeError(
-                f"No V2 KV load plan for request {req_id} "
-                f"with {num_external_tokens} external tokens"
-            )
+        store_name = self._pending_load_store.pop(req_id)
         gpu_blocks = _gpu_blocks_from_ids(self._kv_cache_manager.get_block_ids(req_id))
         specs = self._stores[store_name].prepare_load(
             req_id, gpu_blocks, num_local_tokens, num_external_tokens
@@ -268,7 +261,6 @@ class KVConnectorV2:
         self.jobs.cancel_loads(request_id)
 
     def clear_load_state(self, request_id: str) -> None:
-        self._pending_load_store.pop(request_id, None)
         self._loaded_groups.pop(request_id, None)
 
     def take_outcomes(self) -> TransferOutcomes | None:
@@ -288,20 +280,11 @@ class KVConnectorV2:
     def has_pending_work(self) -> bool:
         return self.jobs.has_jobs()
 
-    def can_reset_cache(self) -> bool:
-        """Preflight check before mutating GPU or store cache on reset."""
-        return (
-            not self.has_pending_work()
-            and not self._pending_load_jobs
-            and not self._pending_load_store
-        )
-
     def reset_cache(self) -> bool:
         """Synchronously reset every store when idle. Refuses if any transfer
-        job or pending load plan is still active."""
-        if not self.can_reset_cache():
+        job is still active."""
+        if self.has_pending_work():
             return False
-        self._pending_load_store.clear()
         self._loaded_groups.clear()
         ok = True
         for store in self._stores.values():
