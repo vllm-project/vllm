@@ -3,7 +3,7 @@
 """Contract for a copy mechanism used by the CPU offload worker.
 
 A mechanism (torch, plus the NIXL mechanism in `engines/nixl/`) implements
-`CopyEngine` and returns `CopyStream` objects. Neither type exposes
+`CopyEngine` and returns `TransferHandle` objects. Neither type exposes
 stream/event primitives, so a thread- or RDMA-based mechanism fits the same
 contract. Platform details -- memory registration, capabilities, and the
 configuration of a mechanism -- are supplied by the runtime in `platforms/`.
@@ -42,12 +42,14 @@ class CopyBatch:
         return len(self.src_ptrs)
 
 
-class CopyStream(ABC):
+class TransferHandle(ABC):
     """One ordered async transfer on a mechanism's execution context.
 
-    Streams are created by a `CopyEngine`, pooled by the worker, and submitted
-    in order. A mechanism that runs transfers on a single FIFO worker may
-    implement `wait_for` as a no-op.
+    A `CopyEngine` creates one handle per transfer. Each handle tracks that
+    transfer's completion. The engine owns the device stream those transfers
+    run on. Transfers are submitted in order. A
+    mechanism that runs transfers on a single FIFO worker may implement
+    `wait_for` as a no-op.
 
     Error contract: a transfer failure is reported as `RuntimeError`. The
     worker records a failed job and continues. Any other exception -- for
@@ -69,7 +71,7 @@ class CopyStream(ABC):
         """
 
     @abstractmethod
-    def wait_for(self, previous: "CopyStream") -> None:
+    def wait_for(self, previous: "TransferHandle") -> None:
         """Order this transfer after `previous` completes."""
 
     @abstractmethod
@@ -83,7 +85,7 @@ class CopyStream(ABC):
 
     @abstractmethod
     def abort(self) -> None:
-        """Finish a stream whose `submit` raised.
+        """Finish a transfer whose `submit` raised.
 
         Clears any pending device error and makes `done`/`synchronize` usable.
 
@@ -131,8 +133,8 @@ class CopyEngine(ABC):
     device_to_cpu: bool
 
     @abstractmethod
-    def new_stream(self) -> CopyStream:
-        """Return a transfer stream for this engine's direction."""
+    def new_transfer(self) -> TransferHandle:
+        """Return a completion handle for one transfer."""
 
     @abstractmethod
     def new_batch(self, num_ops: int) -> CopyBatch:

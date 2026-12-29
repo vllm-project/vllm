@@ -18,7 +18,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
-    CopyStream,
+    TransferHandle,
 )
 
 
@@ -34,12 +34,12 @@ class TorchEngineConfig:
     enable_timing: bool = True
 
 
-class TorchCopyStream(CopyStream):
-    """A torch stream plus the start/end events of one transfer."""
+class TorchTransfer(TransferHandle):
+    """One transfer's start/end events on its engine's device stream."""
 
     def __init__(self, engine: "TorchCopyEngine"):
         self._engine = engine
-        self._stream = engine.config.device_module.Stream()
+        self._stream = engine.device_stream
         enable_timing = engine.config.enable_timing
         self._start = torch.Event(enable_timing=enable_timing)
         self._end = torch.Event(enable_timing=enable_timing)
@@ -50,8 +50,8 @@ class TorchCopyStream(CopyStream):
     def make_compute_wait(self) -> None:
         torch.accelerator.current_stream().wait_event(self._end)
 
-    def wait_for(self, previous: CopyStream) -> None:
-        assert isinstance(previous, TorchCopyStream)
+    def wait_for(self, previous: TransferHandle) -> None:
+        assert isinstance(previous, TorchTransfer)
         self._stream.wait_event(previous._end)
 
     def submit(self, batch: CopyBatch, num_ops: int) -> None:
@@ -97,9 +97,14 @@ class TorchCopyEngine(CopyEngine):
         self.config = config
         self.device_to_cpu = device_to_cpu
         self.ptr_dtype = config.ptr_dtype
+        # One stream per engine. The worker submits onto it only while the
+        # unfinished copy count stays under the stream queue limit.
+        # Load, store, and expedited load each own an engine, so an expedited
+        # load still runs beside a regular load.
+        self.device_stream = config.device_module.Stream()
 
-    def new_stream(self) -> CopyStream:
-        return TorchCopyStream(self)
+    def new_transfer(self) -> TransferHandle:
+        return TorchTransfer(self)
 
     def new_batch(self, num_ops: int) -> CopyBatch:
         # All three descriptor tensors use the platform pointer dtype: the

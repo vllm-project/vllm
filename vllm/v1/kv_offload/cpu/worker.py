@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
     CopyShutdownError,
-    CopyStream,
+    TransferHandle,
 )
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
@@ -39,6 +39,10 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 
 logger = init_logger(__name__)
+
+# Stay under the H100 point where a full copy queue makes the next submit
+# block the host. One 8192-token Qwen3-4B reload is 18432 descriptors.
+MAX_INFLIGHT_COPY_OPS = 24576
 
 
 def compute_sub_block_ptrs(
@@ -144,10 +148,12 @@ def _canonical_page_ids(
 @dataclass(slots=True)
 class Transfer:
     job_id: int
-    stream: CopyStream
+    handle: TransferHandle
     num_bytes: int
     batch: CopyBatch
+    op_idx: int = 0
     failed: bool = False
+    submitted: bool = False
 
 
 class CopyPlanner:
@@ -411,8 +417,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
     """Handles transfers for a single direction, either CPU->device or
     device->CPU.
     Transfers are guaranteed to be executed in order of their submission.
-    Each transfer uses a unique stream, and its stream will start
-    executing only after the streams of previous transfers have finished.
+    Each transfer keeps its own completion events. A later transfer starts
+    only after the previous transfer has finished.
     """
 
     def __init__(
@@ -452,8 +458,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         self._job_transfers: dict[int, Transfer] = {}
         # queue of transfers
         self._transfers: deque[Transfer] = deque()
-        # streams available for re-use
-        self._stream_pool: list[CopyStream] = []
+        # Copies submitted on this direction's stream and not finished yet.
+        self._inflight_ops = 0
         # descriptor batches available for re-use
         self._buffer_pool: list[CopyBatch] = []
         # A non-RuntimeError from the mechanism is fatal: the transfers it
@@ -494,63 +500,86 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # the sized upper bound
         assert op_idx <= batch.capacity
 
-        stream = (
-            self._stream_pool.pop() if self._stream_pool else self._engine.new_stream()
+        handle = self._engine.new_transfer()
+        transfer = Transfer(
+            job_id=job_id,
+            handle=handle,
+            num_bytes=num_transfer_bytes,
+            batch=batch,
+            op_idx=op_idx,
         )
+        self._job_transfers[job_id] = transfer
+        self._transfers.append(transfer)
+        # Keep the job queued while the stream already holds more unfinished
+        # copies than the queue can accept. A later poll submits it.
+        self._submit_ready()
+        return True
 
+    def _submit_ready(self, force: bool = False) -> None:
+        for transfer in self._transfers:
+            if transfer.submitted or transfer.failed:
+                continue
+            if (
+                not force
+                and self._inflight_ops > 0
+                and self._inflight_ops + transfer.op_idx > MAX_INFLIGHT_COPY_OPS
+            ):
+                return
+            self._launch(transfer)
+
+    def _launch(self, transfer: Transfer) -> None:
+        handle = transfer.handle
         # Stores must wait for the model to finish writing the KV they read.
         # Loads must wait for pending writes (including zeroing) to their
         # destination blocks: the scheduler leaves a block unzeroed only in
         # the step that allocates it for the load and cannot retract zeroing
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
-        stream.wait_for_compute()
-        if self._transfers:
-            last_transfer: Transfer = self._transfers[-1]
+        handle.wait_for_compute()
+        previous = None
+        for candidate in self._transfers:
+            if candidate is transfer:
+                break
+            previous = candidate
+        if previous is not None:
             # assure job will start only after the previous one completes
-            stream.wait_for(last_transfer.stream)
+            handle.wait_for(previous.handle)
 
-        failed = False
         try:
-            stream.submit(batch, op_idx)
+            handle.submit(transfer.batch, transfer.op_idx)
         except RuntimeError:
             logger.exception(
                 "KV offload %s transfer failed for job %d",
                 self._direction_name,
-                job_id,
+                transfer.job_id,
             )
-            stream.abort()
-            failed = True
+            handle.abort()
+            transfer.failed = True
+            transfer.num_bytes = 0
         except Exception as e:
             logger.exception(
                 "KV offload %s direction failed for job %d; disabling it",
                 self._direction_name,
-                job_id,
+                transfer.job_id,
             )
             self._mark_fatal(e)
-            failed = True
-
-        transfer = Transfer(
-            job_id=job_id,
-            stream=stream,
-            num_bytes=0 if failed else num_transfer_bytes,
-            batch=batch,
-            failed=failed,
-        )
-        self._job_transfers[job_id] = transfer
-        self._transfers.append(transfer)
-
-        # success
-        return True
+            transfer.failed = True
+            transfer.num_bytes = 0
+        transfer.submitted = True
+        self._inflight_ops += transfer.op_idx
 
     def get_finished(self) -> list[TransferResult]:
         # A fatal load may still write device blocks. Completing it would let
         # the scheduler reuse them, so the direction is terminal instead.
         if self._fatal is not None and not self.device_to_cpu:
             raise self._fatal
+        if self._fatal is None:
+            self._submit_ready()
         results: list[TransferResult] = []
         while self._transfers:
             transfer = self._transfers[0]
+            if not transfer.submitted:
+                break
             if self._fatal is not None:
                 if not self.device_to_cpu:
                     raise self._fatal
@@ -564,7 +593,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 )
                 continue
             try:
-                if not transfer.stream.done():
+                if not transfer.handle.done():
                     break
             except RuntimeError:
                 logger.exception(
@@ -575,6 +604,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 )
                 self._transfers.popleft()
                 self._job_transfers.pop(transfer.job_id, None)
+                self._inflight_ops = max(0, self._inflight_ops - transfer.op_idx)
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
             except Exception as e:
@@ -589,6 +619,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
 
             self._transfers.popleft()
             self._job_transfers.pop(transfer.job_id, None)
+            self._inflight_ops = max(0, self._inflight_ops - transfer.op_idx)
             if transfer.failed:
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
@@ -596,7 +627,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             # The transfer time only feeds metrics; never fail a transfer on it.
             transfer_time = None
             try:
-                transfer_time = transfer.stream.elapsed_seconds()
+                transfer_time = transfer.handle.elapsed_seconds()
             except RuntimeError:
                 logger.debug("KV offload transfer timing unavailable", exc_info=True)
 
@@ -608,8 +639,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                     transfer_time=transfer_time,
                 )
             )
-            self._stream_pool.append(transfer.stream)
             self._buffer_pool.append(transfer.batch)
+        self._submit_ready()
         return results
 
     def wait(self, job_ids: set[int]):
@@ -623,8 +654,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 transfer.failed = True
                 transfer.num_bytes = 0
                 continue
+            if not transfer.submitted:
+                self._submit_ready(force=True)
             try:
-                transfer.stream.synchronize()
+                transfer.handle.synchronize()
             except RuntimeError:
                 logger.exception(
                     "KV offload %s transfer for job %d failed while waiting "
@@ -668,8 +701,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             return
         for transfer in reversed(self._transfers):
             if transfer.job_id in job_ids:
+                if not transfer.submitted:
+                    self._submit_ready(force=True)
                 try:
-                    transfer.stream.make_compute_wait()
+                    transfer.handle.make_compute_wait()
                 except Exception:
                     logger.exception(
                         "KV offload %s compute wait failed for job %d; "
@@ -685,10 +720,11 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         if self._fatal is not None:
             raise self._fatal
         sync_error: Exception | None = None
+        self._submit_ready(force=True)
         while self._transfers:
             transfer = self._transfers[0]
             try:
-                transfer.stream.synchronize()
+                transfer.handle.synchronize()
             except Exception as e:
                 logger.exception(
                     "Failed to synchronize transfer end event; "
@@ -710,7 +746,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 "copy direction could not be quiesced; keeping its memory"
             ) from sync_error
         self._job_transfers.clear()
-        self._stream_pool.clear()
         self._buffer_pool.clear()
         self._engine.close()
 
@@ -824,6 +859,6 @@ class CPUOffloadingWorker(OffloadingWorker):
         if fatal is not None:
             # A mechanism that gave up on a transfer may still touch host
             # memory, so the endpoint stays alive and the error is not
-            # swallowed (see `CopyStream`'s error contract).
+            # swallowed (see `TransferHandle`'s error contract).
             logger.error("CPU offload shutdown could not quiesce a transfer")
             raise fatal
