@@ -348,7 +348,7 @@ vllm serve Qwen/Qwen2.5-VL-3B-Instruct --ec-transfer-config '{
 - The runner cache and CPU tier can evict independently. When a scheduled chunk uses a runner-cached output that is missing from the CPU tier, the producer saves the existing tensor again without rerunning the encoder. The scheduler pins the step's CPU loads before reserving blocks for these saves. If no blocks are available, the existing missing-entry behavior still applies.
 - If the GPU evicts an embedding while its local CPU save is in flight, the scheduler can process tokens before the image. It retries the image on subsequent steps and reloads the embedding once the worker reports completion. A missing or invalidated CPU entry still allows local encoding.
 - Each batched save/load runs on a pooled CUDA stream; completion is reported to the scheduler once the transfer's end event fires (`ECCPUWorker.build_connector_worker_meta` → `ECCPUScheduler.update_connector_output`), which marks saved entries ready and unpins loaded ones.
-- The region is unlinked from `/dev/shm` in `shutdown()`.
+- The region is unlinked from `/dev/shm` in `shutdown()`. Ray kills workers without calling `shutdown()`, so with Ray the scheduler unlinks the region as soon as it has mapped it. Existing mappings stay valid until the processes exit.
 
 ### Usage With P2P NIXL
 
@@ -518,7 +518,7 @@ See the [protocol](#protocol) for timeout and retry behavior.
 ### Limitations
 
 - A producer can evict an embedding before the consumer requests it. The consumer detects this through `NACK_MISSING`.
-- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually.
+- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually. With Ray, this only happens before the scheduler maps the region, or on nodes that do not run the scheduler.
 - `NixlDataTransport` hardcodes the `UCX` backend.
 - A retried read releases its destination blocks and re-allocates them on the next step, so a producer whose save is slow to land makes the consumer evict ready entries to win the same blocks back, once per engine step.
 - If a remote encoding becomes unavailable after the orchestrator has replaced the media with metadata, the scheduler fails the affected request unless another local input is available.
