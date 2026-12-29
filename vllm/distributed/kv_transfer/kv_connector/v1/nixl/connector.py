@@ -115,6 +115,12 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 "kv_role='kv_producer' for prefill instances and "
                 "kv_role='kv_consumer' for decode instances. "
             )
+            if vllm_config.speculative_config is not None:
+                logger.warning_once(
+                    "kv_role='kv_both' disables prefill-only speculative "
+                    "decoding optimizations with NixlConnector. Set "
+                    "kv_role='kv_producer' on prefill instances."
+                )
 
         reject_mixed_dcp_sizes(vllm_config)
         parallel_config = vllm_config.parallel_config
@@ -176,6 +182,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
     # Class Methods
     ############################################################
+    @classmethod
+    def is_prefill_only_producer(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return kv_transfer_config.kv_role == "kv_producer"
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         # Push producers keep the decoder's KV cache registration across its sleep.

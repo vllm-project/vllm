@@ -37,9 +37,10 @@ MODEL_NAME="${MODEL_NAME:-meta-llama/Llama-3.1-8B-Instruct}"
 SD_METHOD="${SD_METHOD:-eagle3}"
 SD_MODEL="${SD_MODEL:-RedHatAI/Llama-3.1-8B-Instruct-speculator.eagle3}"
 NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-3}"
+PREFILL_NUM_SPEC_TOKENS="${PREFILL_NUM_SPEC_TOKENS:-${NUM_SPEC_TOKENS}}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-16384}"
 
-PREFILL_SPEC_CONFIG="{\"method\":\"${SD_METHOD}\",\"model\":\"${SD_MODEL}\",\"num_speculative_tokens\":1,\"max_model_len\":${MAX_MODEL_LEN}}"
+PREFILL_SPEC_CONFIG="{\"method\":\"${SD_METHOD}\",\"model\":\"${SD_MODEL}\",\"num_speculative_tokens\":${PREFILL_NUM_SPEC_TOKENS},\"max_model_len\":${MAX_MODEL_LEN}}"
 DECODE_SPEC_CONFIG="{\"method\":\"${SD_METHOD}\",\"model\":\"${SD_MODEL}\",\"num_speculative_tokens\":${NUM_SPEC_TOKENS},\"max_model_len\":${MAX_MODEL_LEN}}"
 
 # ── Test matrix ──────────────────────────────────────────────────────────

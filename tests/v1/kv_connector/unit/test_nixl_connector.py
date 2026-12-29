@@ -23,7 +23,6 @@ from unittest.mock import MagicMock, call, patch
 import msgspec
 import numpy as np
 import pytest
-import ray
 import torch
 from huggingface_hub import ResolvedRevision
 from transformers import DeepseekV2Config
@@ -2411,6 +2410,7 @@ def test_abort_timeout_on_prefiller(monkeypatch, distributed_executor_backend):
 
     # Build runtime_env only if we're using Ray
     if distributed_executor_backend == "ray":
+        ray = pytest.importorskip("ray")
         with _make_fake_nixl_pkg() as working_dir:
             runtime_env = {
                 "working_dir": working_dir,  # ship fake nixl package
@@ -5775,3 +5775,660 @@ def test_restored_agent_creates_the_startup_backends(dist_init):
     }
     assert worker.nixl_wrapper.created_backends == [("UCX", ucx_params)]
     assert worker._create_nixl_wrapper().created_backends == [("UCX", ucx_params)]
+
+
+def _write_test_llama_models(tmp_path) -> tuple[str, str, str]:
+    from transformers import LlamaConfig, Qwen3Config
+
+    target_dir = tmp_path / "target-llama"
+    draft_dir = tmp_path / "draft-llama"
+    dflash_dir = tmp_path / "dflash-qwen3"
+
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=128,
+        intermediate_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_hidden_layers=4,
+        vocab_size=1024,
+        max_position_embeddings=2048,
+    ).save_pretrained(target_dir)
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=128,
+        intermediate_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_hidden_layers=1,
+        vocab_size=1024,
+        max_position_embeddings=2048,
+    ).save_pretrained(draft_dir)
+    dflash_cfg = Qwen3Config(
+        architectures=["DFlashDraftModel"],
+        hidden_size=128,
+        intermediate_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_hidden_layers=1,
+        vocab_size=1024,
+        max_position_embeddings=2048,
+    )
+    dflash_cfg.dflash_config = {"target_layer_ids": [0, 1]}
+    dflash_cfg.save_pretrained(dflash_dir)
+    return str(target_dir), str(draft_dir), str(dflash_dir)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("ktc", "expected"),
+    [
+        (KVTransferConfig(), False),
+        (
+            KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
+            True,
+        ),
+        (
+            KVTransferConfig(
+                kv_connector="NixlConnector",
+                kv_role="kv_producer",
+                kv_connector_extra_config={"transfer_mode": "push"},
+            ),
+            True,
+        ),
+        (
+            KVTransferConfig(kv_connector="NixlPullConnector", kv_role="kv_producer"),
+            True,
+        ),
+        (
+            KVTransferConfig(kv_connector="NixlPushConnector", kv_role="kv_producer"),
+            True,
+        ),
+        (
+            KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer"),
+            False,
+        ),
+        (
+            KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_both"),
+            False,
+        ),
+        (
+            KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {
+                            "kv_connector": "NixlPushConnector",
+                            "kv_role": "kv_producer",
+                        },
+                        {
+                            "kv_connector": "OffloadingConnector",
+                            "kv_role": "kv_both",
+                        },
+                    ]
+                },
+            ),
+            True,
+        ),
+        (
+            KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {
+                            "kv_connector": "NixlConnector",
+                            "kv_role": "kv_consumer",
+                        },
+                        {
+                            "kv_connector": "OffloadingConnector",
+                            "kv_role": "kv_both",
+                        },
+                    ]
+                },
+            ),
+            False,
+        ),
+        (
+            KVTransferConfig(kv_connector="OffloadingConnector", kv_role="kv_producer"),
+            False,
+        ),
+        (
+            KVTransferConfig(kv_connector="OffloadingConnector", kv_role="kv_both"),
+            False,
+        ),
+        (
+            KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_producer"),
+            False,
+        ),
+        (
+            KVTransferConfig(
+                kv_connector="UnregisteredSyntheticConnector", kv_role="kv_producer"
+            ),
+            False,
+        ),
+    ],
+)
+def test_is_prefill_only_producer(ktc: KVTransferConfig, expected: bool):
+    assert ktc.is_prefill_only_producer is expected
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_kv_both_with_spec_decode_warns_prefill_opt_disabled(
+    default_vllm_config, dist_init
+):
+    from vllm.logger import _print_warning_once
+
+    _print_warning_once.cache_clear()
+
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(
+        kv_role="kv_both", block_size=block_size, num_speculative_tokens=3
+    )
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector.logger"
+    ) as mock_logger:
+        NixlConnector(
+            vllm_config,
+            KVConnectorRole.WORKER,
+            make_kv_cache_config(block_size=block_size),
+        )
+
+    messages = [c.args[0] for c in mock_logger.warning_once.call_args_list]
+    assert any("deprecated" in msg for msg in messages)
+    assert any(
+        "disables prefill-only speculative decoding optimizations" in msg
+        for msg in messages
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    (
+        "method",
+        "expects_context_kv_only",
+        "expected_p_lookahead",
+        "expected_d_lookahead",
+    ),
+    [
+        ("eagle3", False, 0, 4),
+        ("dflash", True, 0, 5),
+        ("draft_model", False, 1, 4),
+    ],
+)
+def test_symmetric_speculative_config_on_nixl_prefill_vs_decode(
+    tmp_path,
+    method: str,
+    expects_context_kv_only: bool,
+    expected_p_lookahead: int,
+    expected_d_lookahead: int,
+):
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        ModelConfig,
+        SchedulerConfig,
+        SpeculativeConfig,
+    )
+    from vllm.model_executor.layers.mamba.abstract import (
+        get_mamba_num_speculative_blocks,
+    )
+
+    target_dir, draft_dir, dflash_dir = _write_test_llama_models(tmp_path)
+    spec_model_dir = dflash_dir if method == "dflash" else draft_dir
+
+    def build_config(
+        ktc: KVTransferConfig, *, enforce_eager: bool = False
+    ) -> VllmConfig:
+        model_config = ModelConfig(
+            model=target_dir,
+            dtype="float16",
+            max_model_len=512,
+            enforce_eager=enforce_eager,
+        )
+        parallel_config = ParallelConfig()
+        spec_kwargs: dict[str, Any] = {
+            "target_model_config": model_config,
+            "target_parallel_config": parallel_config,
+            "method": method,
+            "model": spec_model_dir,
+            "num_speculative_tokens": 4,
+            "enable_adaptive_verification": True,
+        }
+        if method == "eagle3":
+            spec_kwargs["draft_early_exit"] = True
+        else:
+            spec_kwargs["num_speculative_tokens_per_batch_size"] = [(1, 8, 2)]
+        spec_config = SpeculativeConfig(**spec_kwargs)
+        return VllmConfig(
+            model_config=model_config,
+            parallel_config=parallel_config,
+            cache_config=CacheConfig(block_size=16),
+            scheduler_config=SchedulerConfig(
+                max_num_seqs=16,
+                max_num_batched_tokens=256,
+                max_model_len=512,
+                is_encoder_decoder=False,
+            ),
+            device_config=DeviceConfig("cpu"),
+            speculative_config=spec_config,
+            kv_transfer_config=ktc,
+        )
+
+    for producer_ktc in (
+        KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "NixlPushConnector", "kv_role": "kv_producer"},
+                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                ]
+            },
+        ),
+    ):
+        # Passing enforce_eager=True on P alongside D's
+        # enable_adaptive_verification=True must not raise ValueError because P
+        # auto-disables adaptive verification.
+        p_cfg = build_config(producer_ktc, enforce_eager=True)
+        assert p_cfg.speculative_config is not None
+        assert p_cfg.speculative_config.num_speculative_tokens == 4
+        assert p_cfg.num_speculative_tokens == 4
+        assert p_cfg.speculative_config.prefill_skip_draft_verification is True
+        assert (
+            p_cfg.speculative_config.prefill_context_kv_only is expects_context_kv_only
+        )
+        assert p_cfg.speculative_config.enable_adaptive_verification is False
+        assert not p_cfg.speculative_config.draft_early_exit
+        assert p_cfg.speculative_config.num_speculative_tokens_per_batch_size is None
+        assert p_cfg.num_spec_tokens_for_verification == 0
+        assert p_cfg.num_scheduled_spec_tokens == 0
+        assert get_mamba_num_speculative_blocks(p_cfg) == 0
+        assert p_cfg.num_lookahead_tokens == expected_p_lookahead
+
+    with patch.object(current_platform, "support_static_graph_mode", return_value=True):
+        d_cfg = build_config(
+            KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer"),
+            enforce_eager=False,
+        )
+    assert d_cfg.speculative_config is not None
+    assert d_cfg.num_speculative_tokens == 4
+    assert d_cfg.speculative_config.prefill_skip_draft_verification is False
+    assert d_cfg.speculative_config.prefill_context_kv_only is False
+    assert d_cfg.num_spec_tokens_for_verification == 4
+    assert d_cfg.num_scheduled_spec_tokens == 4
+    assert get_mamba_num_speculative_blocks(d_cfg) == 4
+    assert d_cfg.num_lookahead_tokens == expected_d_lookahead
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_exact_block_boundary_parity_between_prefill_and_decode(tmp_path):
+    """An exact block-boundary prompt (32 tokens, block_size=16) with symmetric
+    speculative config allocates 2 blocks on P (no extra lookahead block) and
+    pairs 1:1 with D's 2 remote-load blocks."""
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        ModelConfig,
+        SchedulerConfig,
+        SpeculativeConfig,
+    )
+
+    block_size = 16
+    num_prompt_tokens = 32
+    target_dir, draft_dir, _ = _write_test_llama_models(tmp_path)
+
+    def make_role_config(kv_role: str) -> VllmConfig:
+        model_config = ModelConfig(
+            model=target_dir,
+            dtype="float16",
+            max_model_len=512,
+            enforce_eager=True,
+            skip_tokenizer_init=True,
+        )
+        parallel_config = ParallelConfig()
+        spec_config = SpeculativeConfig(
+            target_model_config=model_config,
+            target_parallel_config=parallel_config,
+            method="eagle3",
+            model=draft_dir,
+            num_speculative_tokens=4,
+        )
+        return VllmConfig(
+            model_config=model_config,
+            parallel_config=parallel_config,
+            cache_config=CacheConfig(block_size=block_size, enable_prefix_caching=True),
+            scheduler_config=SchedulerConfig(
+                max_num_seqs=16,
+                max_num_batched_tokens=256,
+                max_model_len=512,
+                async_scheduling=False,
+                is_encoder_decoder=False,
+            ),
+            device_config=DeviceConfig("cpu"),
+            speculative_config=spec_config,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="NixlConnector",
+                kv_role=kv_role,
+            ),
+        )
+
+    p_cfg = make_role_config("kv_producer")
+    d_cfg = make_role_config("kv_consumer")
+    p_sched = create_scheduler(p_cfg, num_blocks=64)
+    d_sched = create_scheduler(d_cfg, num_blocks=64)
+    try:
+        p_req = create_request(
+            request_id=101,
+            num_tokens=num_prompt_tokens,
+            block_size=block_size,
+            do_remote_decode=True,
+        )
+        p_sched.add_request(p_req)
+        p_out = p_sched.schedule()
+        assert len(p_out.scheduled_new_reqs) == 1
+        assert len(p_out.scheduled_new_reqs[0].block_ids[0]) == 2
+
+        p_runner_out = create_model_runner_output([p_req])
+        engine_outputs = p_sched.update_from_output(p_out, p_runner_out)
+        finished_out = engine_outputs[0].outputs[0]
+        xfer_params = finished_out.kv_transfer_params
+        assert xfer_params is not None
+        assert len(xfer_params["remote_block_ids"][0]) == 2
+        assert xfer_params["remote_num_tokens"] == num_prompt_tokens
+
+        d_req = create_request(
+            request_id=102,
+            num_tokens=num_prompt_tokens,
+            block_size=block_size,
+            do_remote_prefill=True,
+        )
+        d_req.kv_transfer_params = dict(xfer_params)
+        d_sched.add_request(d_req)
+        d_out = d_sched.schedule()
+        assert d_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        d_meta = d_out.kv_connector_metadata
+        assert isinstance(d_meta, NixlConnectorMetadata)
+        assert d_req.request_id in d_meta.reqs_to_recv
+        assert len(d_meta.reqs_to_recv[d_req.request_id].local_block_ids[0]) == 2
+    finally:
+        assert p_sched.connector is not None
+        assert d_sched.connector is not None
+        p_sched.connector.shutdown()
+        d_sched.connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("chunked", [False, True])
+def test_host_buffer_build_save_meta_clips_unwritten_lookahead_blocks(
+    tmp_path, chunked: bool
+):
+    """Under legacy kv_role='kv_both' (where lookahead blocks are still
+    allocated), host-buffer _build_save_meta must clip unwritten attention
+    lookahead blocks while keeping SSM/Mamba blocks intact."""
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        ModelConfig,
+        SchedulerConfig,
+        SpeculativeConfig,
+    )
+
+    block_size = 16
+    num_prompt_tokens = 32
+    target_dir, draft_dir, _ = _write_test_llama_models(tmp_path)
+    model_config = ModelConfig(
+        model=target_dir,
+        dtype="float16",
+        max_model_len=512,
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+    )
+    parallel_config = ParallelConfig()
+    spec_config = SpeculativeConfig(
+        target_model_config=model_config,
+        target_parallel_config=parallel_config,
+        method="eagle3",
+        model=draft_dir,
+        num_speculative_tokens=4,
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        parallel_config=parallel_config,
+        cache_config=CacheConfig(block_size=block_size, enable_prefix_caching=False),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=16,
+            max_num_batched_tokens=16 if chunked else 128,
+            max_model_len=512,
+            async_scheduling=False,
+            is_encoder_decoder=False,
+        ),
+        device_config=DeviceConfig("cpu"),
+        speculative_config=spec_config,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_both",
+            kv_buffer_device="cpu",
+        ),
+    )
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    assert vllm_config.num_lookahead_tokens == 4
+
+    kv_cache_config = make_kv_cache_config(
+        block_size=block_size,
+        mamba_enabled=True,
+        num_blocks=64,
+        enable_prefix_caching=False,
+    )
+    kv_cache_config.hash_block_size = block_size
+    sched = create_scheduler(
+        vllm_config,
+        num_blocks=64,
+        kv_cache_config=kv_cache_config,
+    )
+    assert isinstance(sched.connector, NixlConnector)
+    assert sched.connector.connector_scheduler is not None
+    # Force host-buffer mode on CPU test platform.
+    sched.connector.connector_scheduler.use_host_buffer = True
+    try:
+        # 33 prompt tokens so Mamba's 1-token prefill backoff truncates P to 32
+        # tokens (an exact 2-block boundary where 4 lookahead tokens allocate a
+        # 3rd unwritten attention block).
+        req = create_request(
+            request_id=201,
+            num_tokens=num_prompt_tokens + 1,
+            block_size=block_size,
+            do_remote_decode=True,
+        )
+        sched.add_request(req)
+        assert req.num_prompt_tokens == num_prompt_tokens
+
+        if not chunked:
+            out = sched.schedule()
+            # Scheduler allocated 3 attention blocks (2 prompt + 1 lookahead).
+            allocated_attn_blocks = out.scheduled_new_reqs[0].block_ids[0]
+            allocated_mamba_blocks = out.scheduled_new_reqs[0].block_ids[1]
+            assert len(allocated_attn_blocks) == 3
+            assert len(allocated_mamba_blocks) >= 1
+
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, NixlConnectorMetadata)
+            saved = meta.reqs_to_save[req.request_id].local_block_ids
+            # Only the 2 written attention blocks are saved; Mamba blocks stay intact.
+            assert saved[0] == allocated_attn_blocks[:2]
+            assert saved[1] == allocated_mamba_blocks
+        else:
+            out1 = sched.schedule()
+            # Chunk 1 schedules 16 tokens + 4 lookahead -> 2 attention blocks allocated.
+            chunk1_attn = out1.scheduled_new_reqs[0].block_ids[0]
+            chunk1_mamba = out1.scheduled_new_reqs[0].block_ids[1]
+            assert len(chunk1_attn) == 2
+            meta1 = out1.kv_connector_metadata
+            assert isinstance(meta1, NixlConnectorMetadata)
+            saved1 = meta1.reqs_to_save[req.request_id].local_block_ids
+            assert saved1[0] == chunk1_attn[:1]
+            assert saved1[1] == chunk1_mamba
+            sched.update_from_output(
+                out1,
+                ModelRunnerOutput(
+                    req_ids=[req.request_id],
+                    sampled_token_ids=[[]],
+                    logprobs=None,
+                    prompt_logprobs_dict={},
+                    pooler_output=None,
+                ),
+            )
+
+            out2 = sched.schedule()
+            meta2 = out2.kv_connector_metadata
+            assert isinstance(meta2, NixlConnectorMetadata)
+            saved2 = meta2.reqs_to_save[req.request_id].local_block_ids
+            # Chunk 2 writes tokens 16..31 into chunk1_attn[1]; block 3 (lookahead)
+            # must NOT be saved, while all Mamba blocks stay intact.
+            assert saved2[0] == [chunk1_attn[1]]
+            assert saved2[1] == sched.kv_cache_manager.get_block_ids(req.request_id)[1]
+    finally:
+        sched.connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_compatibility_hash_draft_model_multi_module_mtp_and_mamba(tmp_path):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        get_nixl_compatibility_factors,
+    )
+    from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.config import (
+        MultiModuleMTPSpeculatorConfig,
+    )
+
+    # 1. Dense/MLA EAGLE3: asymmetric K_P=1 vs K_D=3 matches, and symmetric K=3
+    # with kv_producer (prefill_skip_draft_verification=True) vs kv_consumer matches.
+    p_dense_k1 = create_vllm_config(kv_role="kv_producer")
+    d_dense_k3 = create_vllm_config(kv_role="kv_consumer")
+    _set_test_speculative_config(p_dense_k1, num_speculative_tokens=1)
+    _set_test_speculative_config(d_dense_k3, num_speculative_tokens=3)
+    assert compute_nixl_compatibility_hash(
+        p_dense_k1, "FLASH_ATTN"
+    ) == compute_nixl_compatibility_hash(d_dense_k3, "FLASH_ATTN")
+
+    p_dense_k3 = create_vllm_config(kv_role="kv_producer")
+    _set_test_speculative_config(p_dense_k3, num_speculative_tokens=3)
+    p_dense_k3.speculative_config.prefill_skip_draft_verification = True
+    assert compute_nixl_compatibility_hash(
+        p_dense_k3, "FLASH_ATTN"
+    ) == compute_nixl_compatibility_hash(d_dense_k3, "FLASH_ATTN")
+
+    # 2. Standalone draft_model: hashed even though uses_target_hidden_states is False.
+    no_spec = create_vllm_config(kv_role="kv_producer")
+    p_draft = create_vllm_config(kv_role="kv_producer")
+    d_draft = create_vllm_config(kv_role="kv_consumer")
+    d_other_draft = create_vllm_config(kv_role="kv_consumer")
+    _set_test_speculative_config(
+        p_draft, method="draft_model", model="test/draft-a", num_speculative_tokens=3
+    )
+    _set_test_speculative_config(
+        d_draft, method="draft_model", model="test/draft-a", num_speculative_tokens=3
+    )
+    _set_test_speculative_config(
+        d_other_draft,
+        method="draft_model",
+        model="test/draft-b",
+        num_speculative_tokens=3,
+    )
+    assert not d_draft.speculative_config.uses_target_hidden_states
+    assert compute_nixl_compatibility_hash(
+        no_spec, "FLASH_ATTN"
+    ) != compute_nixl_compatibility_hash(d_draft, "FLASH_ATTN")
+    assert compute_nixl_compatibility_hash(
+        p_draft, "FLASH_ATTN"
+    ) != compute_nixl_compatibility_hash(d_other_draft, "FLASH_ATTN")
+    assert compute_nixl_compatibility_hash(
+        p_draft, "FLASH_ATTN"
+    ) == compute_nixl_compatibility_hash(d_draft, "FLASH_ATTN")
+
+    # 3. Multi-Module MTP (num_reprefillable_tokens > 0): K_P=1 vs K_D=3 mismatches,
+    # while symmetric K=3 on P and D matches.
+    def make_mm_mtp_config(kv_role: str, k: int) -> VllmConfig:
+        cfg = create_vllm_config(kv_role=kv_role)
+        draft_cfg = SimpleNamespace(
+            model="test/mm-mtp",
+            revision=None,
+            code_revision=None,
+            hf_config=SimpleNamespace(eagle_aux_hidden_state_layer_ids=None),
+        )
+        spec_cls = MultiModuleMTPSpeculatorConfig if k > 1 else None
+        cfg.speculative_config = fake_speculative_config(
+            speculator_config_cls=spec_cls,
+            method="mtp",
+            draft_model_config=draft_cfg,
+            num_speculative_tokens=k,
+            parallel_drafting=False,
+            kv_cache_dtype=None,
+            attention_backend=None,
+            prefill_skip_draft_verification=(kv_role == "kv_producer"),
+        )
+        return cfg
+
+    p_mm_k1 = make_mm_mtp_config("kv_producer", 1)
+    p_mm_k2 = make_mm_mtp_config("kv_producer", 2)
+    p_mm_k3 = make_mm_mtp_config("kv_producer", 3)
+    d_mm_k3 = make_mm_mtp_config("kv_consumer", 3)
+    assert p_mm_k1.num_reprefillable_tokens == 0
+    assert p_mm_k2.num_reprefillable_tokens == 1
+    assert p_mm_k3.num_reprefillable_tokens == 2
+    assert d_mm_k3.num_reprefillable_tokens == 2
+    assert compute_nixl_compatibility_hash(
+        p_mm_k1, "FLASH_ATTN"
+    ) != compute_nixl_compatibility_hash(d_mm_k3, "FLASH_ATTN")
+    assert compute_nixl_compatibility_hash(
+        p_mm_k2, "FLASH_ATTN"
+    ) != compute_nixl_compatibility_hash(d_mm_k3, "FLASH_ATTN")
+    assert compute_nixl_compatibility_hash(
+        p_mm_k3, "FLASH_ATTN"
+    ) == compute_nixl_compatibility_hash(d_mm_k3, "FLASH_ATTN")
+
+    # 4. Mamba / GDN (has_inner_state=True): non-speculative omits
+    # mamba_num_speculative_tokens; asymmetric K_P != K_D mismatches; symmetric
+    # K=3 on P and D matches.
+    def make_mamba_config(kv_role: str, k: int | None) -> VllmConfig:
+        cfg = create_vllm_config(kv_role=kv_role)
+        cfg.model_config._model_info = replace(
+            cfg.model_config._model_info, has_inner_state=True
+        )
+        if k is not None:
+            _set_test_speculative_config(cfg, method="mtp", num_speculative_tokens=k)
+            cfg.speculative_config.prefill_skip_draft_verification = (
+                kv_role == "kv_producer"
+            )
+        return cfg
+
+    p_mamba_nospec = make_mamba_config("kv_producer", None)
+    d_mamba_nospec = make_mamba_config("kv_consumer", None)
+    p_mamba_k1 = make_mamba_config("kv_producer", 1)
+    p_mamba_k3 = make_mamba_config("kv_producer", 3)
+    d_mamba_k3 = make_mamba_config("kv_consumer", 3)
+
+    assert "mamba_num_speculative_tokens" not in get_nixl_compatibility_factors(
+        p_mamba_nospec, "FLASH_ATTN"
+    )
+    assert compute_nixl_compatibility_hash(
+        p_mamba_nospec, "FLASH_ATTN"
+    ) == compute_nixl_compatibility_hash(d_mamba_nospec, "FLASH_ATTN")
+    assert compute_nixl_compatibility_hash(
+        p_mamba_nospec, "FLASH_ATTN"
+    ) != compute_nixl_compatibility_hash(d_mamba_k3, "FLASH_ATTN")
+    assert compute_nixl_compatibility_hash(
+        p_mamba_k1, "FLASH_ATTN"
+    ) != compute_nixl_compatibility_hash(d_mamba_k3, "FLASH_ATTN")
+    assert compute_nixl_compatibility_hash(
+        p_mamba_k3, "FLASH_ATTN"
+    ) == compute_nixl_compatibility_hash(d_mamba_k3, "FLASH_ATTN")

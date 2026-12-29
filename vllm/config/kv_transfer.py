@@ -164,6 +164,23 @@ class KVTransferConfig:
     def is_kv_consumer(self) -> bool:
         return any(role in get_args(KVConsumer) for role in self._connector_roles())
 
+    @property
+    def is_prefill_only_producer(self) -> bool:
+        """Whether any configured connector runs as a prefill-only producer."""
+        if self.kv_connector is None:
+            return False
+        from vllm.distributed.kv_transfer.kv_connector.factory import (
+            KVConnectorFactory,
+        )
+
+        if (
+            not self.kv_connector_module_path
+            and self.kv_connector not in KVConnectorFactory._registry
+        ):
+            return False
+        connector_cls = KVConnectorFactory.get_connector_class(self)
+        return connector_cls.is_prefill_only_producer(self)
+
     def _connector_roles(self) -> list[str | None]:
         """The kv_role of each connector. MultiConnector does not pass its own
         kv_role to its connectors, so only theirs count."""

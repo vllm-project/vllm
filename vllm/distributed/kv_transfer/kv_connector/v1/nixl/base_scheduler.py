@@ -34,13 +34,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -131,6 +134,7 @@ class NixlBaseConnectorScheduler:
             ReqId, tuple[Request, BlockIds, tuple[int, ...], bool]
         ] = {}
         self._reqs_need_save: dict[ReqId, Request] = {}
+        self._reqs_saved_tokens: dict[ReqId, int] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
         self._reqs_in_batch: set[ReqId] = set()
@@ -593,42 +597,112 @@ class NixlBaseConnectorScheduler:
             )
             params["_p_side_truncated"] = True
 
+    def _clip_save_blocks(
+        self,
+        block_id_groups: BlockIds,
+        start_tokens: int,
+        end_tokens: int,
+        *,
+        is_full_table: bool,
+    ) -> BlockIds:
+        """Clip attention groups in `block_id_groups` to blocks covering
+        `[start_tokens, end_tokens)`, excluding unwritten lookahead blocks
+        while leaving non-attention (SSM/Mamba) groups intact."""
+        if not block_id_groups:
+            return block_id_groups
+        max_dcp_size = self.vllm_config.parallel_config.max_dcp_size
+        groups = self.kv_cache_config.kv_cache_groups
+        assert len(block_id_groups) == len(groups), (
+            "Number of KV cache groups must match"
+        )
+        clipped: list[list[int]] = []
+        for group, blocks in zip(groups, block_id_groups):
+            is_attention = all(
+                isinstance(spec, AttentionSpec)
+                for spec in group.kv_cache_specs.values()
+            ) and not issubclass(group.manager_cls, CrossAttentionManager)
+            if not is_attention:
+                clipped.append(blocks)
+                continue
+            block_size = group.block_size * (max_dcp_size if group.dcp_sharded else 1)
+            end_blk = cdiv(end_tokens, block_size)
+            if is_full_table:
+                start_blk = start_tokens // block_size
+                clipped.append(blocks[start_blk:end_blk])
+            else:
+                prev_blks = cdiv(start_tokens, block_size)
+                num_new_valid = max(0, end_blk - prev_blks)
+                clipped.append(blocks[:num_new_valid])
+        return tuple(clipped)
+
     def _build_save_meta(
         self,
         meta: NixlConnectorMetadata,
         scheduler_output: SchedulerOutput,
     ) -> None:
         # only called when use_host_buffer is True to build the save metadata
+        if not self._reqs_need_save:
+            return
+        assert scheduler_output.num_scheduled_tokens is not None
+        block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+        kv_cache_manager = getattr(self, "_kv_cache_manager", None)
+        yielded = {
+            req_id: (new_block_id_groups, is_full_table)
+            for req_id, new_block_id_groups, is_full_table in yield_req_data(
+                scheduler_output
+            )
+        }
 
-        # NOTE: For the prefill side, there might be a chance that an early added
-        # request is a chunked prefill, so we need to check if new blocks are added
-        for req_id, new_block_id_groups, _ in yield_req_data(scheduler_output):
-            req_to_save = self._reqs_need_save.get(req_id)
-            if req_to_save is None or new_block_id_groups is None:
+        for req_id in list(self._reqs_need_save):
+            num_scheduled_tokens = scheduler_output.num_scheduled_tokens.get(req_id)
+            if num_scheduled_tokens is None:
                 continue
-            req = req_to_save
-
+            req = self._reqs_need_save[req_id]
             assert req.kv_transfer_params is not None
-            clipped_block_id_groups = self.get_exchange_clipped_blocks(
-                new_block_id_groups, clip_ssm=False
-            )
-            meta.add_new_req_to_save(
-                request_id=req_id,
-                local_block_ids=clipped_block_id_groups,
-                kv_transfer_params=req.kv_transfer_params,
-            )
-            assert scheduler_output.num_scheduled_tokens is not None
-            num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req_id]
-            is_partial = (
-                req.num_computed_tokens + num_scheduled_tokens
-            ) < req.num_prompt_tokens
-            if not is_partial:
-                # For non-partial prefills, once new req_meta is scheduled, it
-                # can be removed from _reqs_need_save.
-                # For partial prefill case, we will retain the request in
-                # _reqs_need_save until all blocks are scheduled with req_meta.
-                # Therefore, only pop if `not is_partial`.
-                self._reqs_need_save.pop(req_id)
+
+            new_block_id_groups, is_full_table = yielded.get(req_id, (None, False))
+            if is_full_table:
+                start_tokens = 0
+                source_blocks = new_block_id_groups
+                source_is_full_table = True
+            else:
+                start_tokens = self._reqs_saved_tokens.get(
+                    req_id, req.num_computed_tokens
+                )
+                if block_state is not None:
+                    source_blocks = block_state.get_block_ids(req_id)
+                    source_is_full_table = True
+                elif kv_cache_manager is not None:
+                    source_blocks = kv_cache_manager.get_block_ids(req_id)
+                    source_is_full_table = True
+                else:
+                    source_blocks = new_block_id_groups
+                    source_is_full_table = False
+
+            end_tokens = req.num_computed_tokens + num_scheduled_tokens
+            if source_blocks is not None:
+                valid_blocks = self._clip_save_blocks(
+                    source_blocks,
+                    start_tokens,
+                    end_tokens,
+                    is_full_table=source_is_full_table,
+                )
+                clipped_block_id_groups = self.get_exchange_clipped_blocks(
+                    valid_blocks, clip_ssm=False
+                )
+                if any(clipped_block_id_groups):
+                    meta.add_new_req_to_save(
+                        request_id=req_id,
+                        local_block_ids=clipped_block_id_groups,
+                        kv_transfer_params=req.kv_transfer_params,
+                    )
+
+            is_partial = end_tokens < req.num_prompt_tokens
+            if is_partial:
+                self._reqs_saved_tokens[req_id] = end_tokens
+            else:
+                self._reqs_need_save.pop(req_id, None)
+                self._reqs_saved_tokens.pop(req_id, None)
 
     def build_connector_meta(
         self,

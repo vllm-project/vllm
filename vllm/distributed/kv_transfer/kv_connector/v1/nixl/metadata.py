@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.logger import init_logger
+from vllm.v1.worker.gpu.spec_decode.speculator_config import DraftModelSpeculatorConfig
 
 logger = init_logger(__name__)
 
@@ -131,17 +132,28 @@ class NixlHandshakePayload(KVConnectorHandshakeMetadata):
 def _get_speculative_compatibility_factors(
     vllm_config: VllmConfig,
 ) -> dict[str, Any] | None:
-    """Return NIXL compatibility factors for hidden-state-based speculators."""
+    """Return NIXL compatibility factors for draft-model speculators."""
     speculative_config = vllm_config.speculative_config
-    if speculative_config is None or not speculative_config.uses_target_hidden_states:
+    if speculative_config is None:
+        return None
+    speculator_config = getattr(speculative_config, "speculator_config", None)
+    is_draft_model_speculator = (
+        isinstance(speculator_config, DraftModelSpeculatorConfig)
+        or getattr(speculative_config, "method", None) == "draft_model"
+    )
+    uses_target_hidden_states = bool(
+        getattr(speculative_config, "uses_target_hidden_states", False)
+    )
+    if not (uses_target_hidden_states or is_draft_model_speculator):
         return None
 
-    draft_model_config = speculative_config.draft_model_config
+    draft_model_config = getattr(speculative_config, "draft_model_config", None)
     assert draft_model_config is not None
-    auxiliary_layer_ids = getattr(
-        draft_model_config.hf_config,
-        "eagle_aux_hidden_state_layer_ids",
-        None,
+    hf_config = getattr(draft_model_config, "hf_config", None)
+    auxiliary_layer_ids = (
+        getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
+        if hf_config is not None
+        else None
     )
 
     # kv_cache_dtype is a user override that defaults to None, meaning "inherit
@@ -149,7 +161,8 @@ def _get_speculative_compatibility_factors(
     # explicit setting on one side and inheritance on the other (same effective
     # dtype) don't spuriously mismatch.
     kv_cache_dtype = (
-        speculative_config.kv_cache_dtype or vllm_config.cache_config.cache_dtype
+        getattr(speculative_config, "kv_cache_dtype", None)
+        or vllm_config.cache_config.cache_dtype
     )
 
     # Note: the draft attention_backend is intentionally not hashed. Its only
@@ -158,17 +171,23 @@ def _get_speculative_compatibility_factors(
     # only sees the raw override here (usually None = auto-select), never the
     # resolved backend, so hashing it would cause false mismatches without
     # catching anything the runtime layout check misses.
-    return {
-        "method": speculative_config.method,
-        "model": draft_model_config.model,
-        "revision": _revision_compat_factor(draft_model_config.revision),
-        "code_revision": draft_model_config.code_revision,
-        "parallel_drafting": speculative_config.parallel_drafting,
+    factors: dict[str, Any] = {
+        "method": getattr(speculative_config, "method", None),
+        "model": getattr(draft_model_config, "model", None),
+        "revision": _revision_compat_factor(
+            getattr(draft_model_config, "revision", None)
+        ),
+        "code_revision": getattr(draft_model_config, "code_revision", None),
+        "parallel_drafting": getattr(speculative_config, "parallel_drafting", None),
         "kv_cache_dtype": str(kv_cache_dtype),
         "auxiliary_layer_ids": (
             tuple(auxiliary_layer_ids) if auxiliary_layer_ids is not None else None
         ),
     }
+    num_reprefillable_tokens = getattr(vllm_config, "num_reprefillable_tokens", 0)
+    if num_reprefillable_tokens > 0:
+        factors["num_reprefillable_tokens"] = num_reprefillable_tokens
+    return factors
 
 
 def _revision_compat_factor(revision: str | None) -> str | None:
@@ -194,7 +213,8 @@ def get_nixl_compatibility_factors(
     - Model architecture (dtype, KV heads, layers)
     - KV cache format (dtype, sliding window)
     - Attention backend
-    - EAGLE/MTP configuration that affects transferred state
+    - Draft-model / EAGLE / MTP configuration that affects transferred state
+    - Recurrent / Mamba `num_speculative_tokens` when inner state is present
     - Transfer mode (push vs pull)
     - Push mode: the Mamba checkpoint backoff, when enabled
 
@@ -241,6 +261,9 @@ def get_nixl_compatibility_factors(
     }
     if per_layer := cache_config.resolved_kv_cache_dtype_per_layer:
         factors["cache_dtype_per_layer"] = per_layer
+    num_speculative_tokens = getattr(vllm_config, "num_speculative_tokens", 0)
+    if getattr(model_config, "has_inner_state", False) and num_speculative_tokens > 0:
+        factors["mamba_num_speculative_tokens"] = num_speculative_tokens
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.

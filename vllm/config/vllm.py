@@ -780,6 +780,11 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if speculative_config is None:
             return 0
+        if (
+            self.kv_transfer_config is not None
+            and self.kv_transfer_config.is_prefill_only_producer
+        ):
+            return speculative_config.max_num_new_slots_for_drafting
         return speculative_config.speculator_config.num_lookahead_tokens
 
     @property
@@ -1837,6 +1842,7 @@ class VllmConfig:
 
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
+        self._configure_prefill_only_speculative_decoding()
 
         if (
             self.model_share_config is not None
@@ -3471,6 +3477,57 @@ class VllmConfig:
                 "An EC producer-only instance requires a multimodal model."
             )
         mm_config.mm_encoder_only = True
+
+    def _configure_prefill_only_speculative_decoding(self) -> None:
+        """Auto-configure speculative decoding on prefill-only KV producers.
+
+        Preserves `num_speculative_tokens` so Mamba conv state shapes,
+        Multi-Module MTP layer counts and prefill backoff, and DSpark block
+        sizes match decode instances, while disabling draft verification and
+        decode-only adaptive/dynamic verification settings.
+        """
+        spec_config = self.speculative_config
+        if (
+            spec_config is None
+            or self.cache_config.kv_offloading_size is not None
+            or self.kv_transfer_config is None
+            or not self.kv_transfer_config.is_prefill_only_producer
+        ):
+            return
+
+        changed = False
+        if not getattr(spec_config, "prefill_skip_draft_verification", False):
+            spec_config.prefill_skip_draft_verification = True
+            changed = True
+        speculator_config = getattr(spec_config, "speculator_config", None)
+        if getattr(speculator_config, "projects_context_kv", False) and not getattr(
+            spec_config, "prefill_context_kv_only", False
+        ):
+            spec_config.prefill_context_kv_only = True
+            changed = True
+        if getattr(spec_config, "enable_adaptive_verification", False):
+            spec_config.enable_adaptive_verification = False
+            changed = True
+        if getattr(spec_config, "draft_early_exit", None):
+            spec_config.draft_early_exit = False
+            changed = True
+        if (
+            getattr(spec_config, "num_speculative_tokens_per_batch_size", None)
+            is not None
+        ):
+            spec_config.num_speculative_tokens_per_batch_size = None
+            changed = True
+
+        if changed:
+            logger.info_once(
+                "Prefill-only KV producer: auto-enabling "
+                "prefill_skip_draft_verification%s while keeping "
+                "num_speculative_tokens=%s.",
+                " and prefill_context_kv_only"
+                if getattr(spec_config, "prefill_context_kv_only", False)
+                else "",
+                getattr(spec_config, "num_speculative_tokens", None),
+            )
 
     def _resolve_mm_processor_device(self) -> None:
         """Settle `--mm-processor-device=auto` now that the EC role is known.

@@ -1626,6 +1626,7 @@ class SpeculativeConfig:
 
         if (self.prefill_context_kv_only or self.prefill_skip_draft_verification) and (
             self.enable_adaptive_verification
+            or self.draft_early_exit
             or self.uses_dynamic_speculative_decoding()
         ):
             logger.warning_once(
@@ -1634,6 +1635,8 @@ class SpeculativeConfig:
                 "verification and dynamic speculative decoding."
             )
             self.enable_adaptive_verification = False
+            if self.draft_early_exit:
+                self.draft_early_exit = False
             self.num_speculative_tokens_per_batch_size = None
 
         if (
