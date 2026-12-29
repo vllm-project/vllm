@@ -12,7 +12,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from vllm.config import KVTransferConfig
+    from vllm.config import KVTransferConfig, VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
 EngineKind = Literal["te", "tent"]
 _EXTRA = "kv_connector_extra_config"
@@ -323,3 +325,28 @@ def resolve_worker_config(
         inactive_keys=r.inactive_keys,
     )
     return cfg, overrides
+
+
+def _validate_layerwise_config(
+    vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig
+) -> None:
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None or transfer.kv_role not in ("kv_producer", "kv_consumer"):
+        raise ValueError(
+            "Layerwise requires a fixed kv_role: kv_producer (P) or "
+            "kv_consumer (D). kv_both and role switching are not supported."
+        )
+
+    if (
+        transfer.is_kv_producer
+        and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    ):
+        raise ValueError(
+            "Layerwise P requires per-layer Python hooks and cannot use FULL "
+            "CUDA graphs. Use PIECEWISE or eager mode on kv_producer."
+        )
+    if kv_cache_config.hisparse_host_num_blocks is not None:
+        raise ValueError("Layerwise does not support HiSparse")
+    parallel = vllm_config.parallel_config
+    if parallel.decode_context_parallel_size != 1:
+        raise ValueError("Layerwise does not support DCP now.")

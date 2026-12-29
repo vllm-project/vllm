@@ -7,7 +7,10 @@ from itertools import pairwise
 
 import msgspec
 
-from vllm.distributed.kv_transfer.kv_connector.utils import SerializedLayerMetaTensors
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    EngineId,
+    SerializedLayerMetaTensors,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     ReqId,
     TransferId,
@@ -155,3 +158,66 @@ class MooncakeLeaseHeartbeat(
     """
 
     lease_transfer_ids: list[TransferId] = msgspec.field(default_factory=list)
+
+
+class MooncakePullRequest(
+    msgspec.Struct,
+    tag="read",
+    tag_field="kind",
+    omit_defaults=True,  # type: ignore[call-arg]
+):
+    """Decoder to prefiller: these requests are about to be read."""
+
+    engine_id: EngineId
+    tp_rank: int
+    tp_size: int
+    pp_rank: int
+    pp_size: int
+    # d_req_id -> (transfer_id, whether this reader needs any bytes)
+    reqs: dict[ReqId, tuple[TransferId, bool]]
+    # The reader asks for the registered regions on its first pull from this
+    # peer and reuses them afterwards.
+    want_regions: bool = False
+
+
+class MooncakePullDone(
+    msgspec.Struct,
+    tag="done",
+    tag_field="kind",
+    omit_defaults=True,  # type: ignore[call-arg]
+):
+    """Decoder to prefiller: these transfers are finished on the reader."""
+
+    engine_id: EngineId
+    tp_rank: int
+    pp_rank: int
+    transfer_ids: list[TransferId]
+
+
+class MooncakePullReading(
+    msgspec.Struct,
+    tag="reading",
+    tag_field="kind",
+    omit_defaults=True,  # type: ignore[call-arg]
+):
+    """Decoder to prefiller: the read of these transfers is still running."""
+
+    engine_id: EngineId
+    tp_rank: int
+    pp_rank: int
+    transfer_ids: list[TransferId]
+
+
+class MooncakePullDoneAck(
+    msgspec.Struct,
+    tag="done_ack",
+    tag_field="kind",
+    omit_defaults=True,  # type: ignore[call-arg]
+):
+    """Prefiller to decoder: confirms which reported transfers still held leases."""
+
+    transfer_ids: list[TransferId]
+    expired_ids: list[TransferId] | None = None
+
+
+PullMessage = MooncakePullRequest | MooncakePullDone | MooncakePullReading

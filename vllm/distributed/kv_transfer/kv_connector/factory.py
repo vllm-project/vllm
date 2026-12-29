@@ -262,12 +262,12 @@ KVConnectorFactory.register_connector(
 
 KVConnectorFactory.register_connector(
     "MooncakeConnector",
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.connector",
     "MooncakeConnector",
 )
 KVConnectorFactory.register_connector(
     "MooncakePullConnector",
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_pull_connector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.connector",
     "MooncakePullConnector",
 )
 KVConnectorFactory.register_connector(
