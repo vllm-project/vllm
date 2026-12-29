@@ -2060,12 +2060,24 @@ def test_same_step_duplicate_encoder_input_stays_cached():
 
     output = scheduler.schedule()
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+    first, duplicate, future = output.scheduled_new_reqs[0].mm_features
+    assert first.data is not None
+    assert duplicate.data is None
+    assert future.data is not None
     _model_output(scheduler, output, [[]])
 
     # The second occurrence is partially consumed; the third is not scheduled.
     cache = scheduler.encoder_cache_manager
     assert cache.get_cached_input_ids(request) == {1}
     assert "image" not in cache.freeable
+
+    # A reset drops the embedding, so the stripped duplicate is sent again.
+    scheduler.reset_encoder_cache()
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs == {request.request_id: [1]}
+    assert output.encoder_input_updates == {
+        request.request_id: {0: None, 1: request.mm_features[1].data}
+    }
 
 
 @pytest.mark.parametrize("warm_encoder_cache", [False, True])
@@ -10379,6 +10391,7 @@ def _create_hybrid_mamba_connector_scheduler(
     block_size: int = 16,
     num_blocks: int = 100,
     supports_divergent_hits: bool = True,
+    hash_block_size: int | None = None,
 ) -> Scheduler:
     """FA + Mamba ("align" cache mode) scheduler with a MockKVConnector."""
     model_config = ModelConfig(
@@ -10397,6 +10410,7 @@ def _create_hybrid_mamba_connector_scheduler(
         cache_config=CacheConfig(
             block_size=block_size,
             enable_prefix_caching=True,
+            prefix_match_unit=hash_block_size,
         ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MockKVConnector",
@@ -10438,7 +10452,7 @@ def _create_hybrid_mamba_connector_scheduler(
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
-        hash_block_size=block_size,
+        hash_block_size=hash_block_size or block_size,
         collect_stats=True,
     )
 
@@ -10468,6 +10482,35 @@ def _seed_hybrid_prefix(
         mamba_ids.append(group_mamba_ids[i])
     manager.free(fill)
     return fa_ids, mamba_ids
+
+
+@pytest.mark.parametrize("matched_tokens", [0, 64])
+def test_external_hit_rejected_by_replay_preserves_local_mamba_state(matched_tokens):
+    scheduler = _create_hybrid_mamba_connector_scheduler(
+        matched_tokens, block_size=64, hash_block_size=16, supports_divergent_hits=False
+    )
+    manager = scheduler.kv_cache_manager
+    scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(manager, 128)
+
+    [seed] = create_requests(num_requests=1, num_tokens=150, same_prompt=True)
+    for end in (144, 150):
+        assert manager.allocate_slots(seed, end - seed.num_computed_tokens) is not None
+        seed.num_computed_tokens = end
+    manager.free(seed)
+
+    [reader] = create_requests(num_requests=1, num_tokens=230, same_prompt=True)
+    assert reader.sampling_params is not None
+    reader.sampling_params.routed_experts_prompt_start = 144
+    scheduler.add_request(reader)
+    [scheduled] = scheduler.schedule().scheduled_new_reqs
+
+    # The local tail has a checkpoint at 144. A host offer from 128 through
+    # 192 needs routing rows beyond 144 and cannot replace that checkpoint.
+    assert scheduled.num_computed_tokens == 144
+    assert (
+        scheduled.block_ids[1][(144 - 1) // 64]
+        != manager.block_pool.null_block.block_id
+    )
 
 
 @pytest.mark.parametrize(
@@ -11965,19 +12008,21 @@ def test_cpu_encoder_input_updates_resume_and_abort(async_scheduling):
     scheduler.update_from_output(second, model_output)
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
     resumed = scheduler.schedule()
-    assert resumed.scheduled_new_reqs[0].mm_features[0].data is not None
+    assert not resumed.scheduled_encoder_inputs
+    assert resumed.scheduled_new_reqs[0].mm_features[0].data is None
+    assert request.mm_features[0].data is not None
     assert resumed.encoder_input_updates == {}
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in scheduler.requests
     assert scheduler.schedule().encoder_input_updates == {}
 
 
-@pytest.mark.parametrize("prefix_hit", [False, True])
-def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
+@pytest.mark.parametrize("cache_hit", [None, "encoder", "prefix"])
+def test_cpu_encoder_input_updates_resend_after_kv_load_failure(cache_hit):
     """A sync KV load failure preempts the request and resends its pixels."""
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
-        enable_prefix_caching=prefix_hit,
+        enable_prefix_caching=cache_hit == "prefix",
     )
     warmup, request = create_requests(
         num_requests=2,
@@ -11986,7 +12031,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
         mm_hashes_list=[["image"], ["image"]],
         mm_positions=[[PlaceholderRange(offset=0, length=8)]] * 2,
     )
-    if prefix_hit:
+    if cache_hit:
         scheduler.add_request(warmup)
         warmup_output = scheduler.schedule()
         scheduler.update_from_output(
@@ -12002,7 +12047,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
         scheduler.finish_requests(warmup.request_id, RequestStatus.FINISHED_ABORTED)
     scheduler.add_request(request)
     first = scheduler.schedule()
-    assert (first.scheduled_new_reqs[0].mm_features[0].data is None) == prefix_hit
+    assert (first.scheduled_new_reqs[0].mm_features[0].data is None) == bool(cache_hit)
     model_output = ModelRunnerOutput(
         req_ids=[request.request_id],
         sampled_token_ids=[[1]],
@@ -12013,7 +12058,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
     scheduler.update_from_output(first, model_output)
     second = scheduler.schedule()
     assert second.encoder_input_updates == (
-        {} if prefix_hit else {request.request_id: {0: None}}
+        {} if cache_hit else {request.request_id: {0: None}}
     )
     # Evict the GPU embedding so the replay must encode, not hit that cache.
     scheduler.reset_encoder_cache()
