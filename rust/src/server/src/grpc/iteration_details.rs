@@ -12,9 +12,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use tracing::warn;
 use vllm_engine_core_client::Error as EngineCoreError;
-use vllm_engine_core_client::iteration_details::IterationDetailsSubscription;
+use vllm_engine_core_client::iteration_details::{IterationDetails, IterationDetailsSubscription};
 use vllm_engine_core_client::protocol::stats::{
-    QueuedWorkload, ScheduledWorkload, SchedulerIterationDetails, SchedulerStats,
+    QueuedWorkload, ScheduledWorkload, SchedulerIterationDetails,
 };
 
 use super::{IterationDetailsServer, pb};
@@ -50,7 +50,6 @@ impl pb::iteration_details_server::IterationDetails for IterationDetailsServiceI
             .map_err(subscribe_status)?;
 
         Ok(Response::new(Box::pin(scheduler_stats_responses(
-            self.state.clone(),
             subscription,
             rank,
             self.shutdown.clone(),
@@ -73,25 +72,20 @@ fn subscribe_status(error: EngineCoreError) -> Status {
 
 #[try_stream]
 async fn scheduler_stats_responses(
-    state: Arc<AppState>,
-    subscription: IterationDetailsSubscription,
+    mut subscription: IterationDetailsSubscription,
     data_parallel_rank: u32,
     shutdown: CancellationToken,
     mut y: TryYielder<pb::SchedulerStats, Status>,
 ) -> Result<(), Status> {
-    let IterationDetailsSubscription {
-        engine_idle,
-        mut live,
-    } = subscription;
-    y.yield_ok(idle_state(engine_idle)).await;
+    y.yield_ok(idle_state(subscription.engine_idle)).await;
 
     loop {
-        let stats = tokio::select! {
+        let details = tokio::select! {
             _ = shutdown.cancelled() => break,
-            stats = live.recv() => stats,
+            details = subscription.live.recv() => details,
         };
-        match stats {
-            Ok(stats) => y.yield_ok(stats_to_proto(&stats)).await,
+        match details {
+            Ok(details) => y.yield_ok(details_to_proto(&details)).await,
             // Unlike KV event batches, scheduler stats have no sequence number
             // to show the gap, in which the engine may have gone idle: skip
             // the rest of what is unread and start again from the idle state.
@@ -100,10 +94,7 @@ async fn scheduler_stats_responses(
                     data_parallel_rank,
                     skipped, "iteration details subscriber lagged"
                 );
-                let subscription = (state.engine_core_client())
-                    .subscribe_iteration_details(data_parallel_rank)
-                    .map_err(subscribe_status)?;
-                live = subscription.live;
+                subscription.skip_ahead();
                 y.yield_ok(idle_state(subscription.engine_idle)).await;
             }
             // The server drops the engine-core client only when shutting down.
@@ -121,11 +112,11 @@ fn idle_state(engine_idle: bool) -> pb::SchedulerStats {
     }
 }
 
-fn stats_to_proto(stats: &SchedulerStats) -> pb::SchedulerStats {
+fn details_to_proto(details: &IterationDetails) -> pb::SchedulerStats {
     pb::SchedulerStats {
-        iteration_records: stats.iteration_records.iter().map(record_to_proto).collect(),
-        queued_workload: stats.queued_workload.as_ref().map(queued_workload_to_proto),
-        engine_idle: stats.engine_idle,
+        iteration_records: details.iteration_records.iter().map(record_to_proto).collect(),
+        queued_workload: details.queued_workload.as_ref().map(queued_workload_to_proto),
+        engine_idle: details.engine_idle,
     }
 }
 

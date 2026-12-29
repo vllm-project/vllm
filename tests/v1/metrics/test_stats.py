@@ -169,6 +169,7 @@ def test_scheduler_iteration_details_serialization():
     assert decoded.scheduler_stats.queued_workload == queued_workload
 
 
+@pytest.mark.cpu_test
 def test_iteration_details_are_the_ones_the_rust_frontend_streams():
     """The Rust frontend decodes the iteration details field by field to
     stream them over gRPC: it does not forward a field it does not know, and
