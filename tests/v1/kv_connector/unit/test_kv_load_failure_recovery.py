@@ -689,10 +689,10 @@ def _multi_group_sync_load_scheduler(policy: str, *requests: Request) -> Schedul
 
 
 def _cached(scheduler: Scheduler, block_ids: tuple[list[int], ...]) -> bool:
-    managers = scheduler.kv_cache_manager.coordinator.single_type_managers
+    manager = scheduler.kv_cache_manager
     return any(
-        managers[group].block_pool.blocks[block_id].block_hash is not None
-        for group, ids in enumerate(block_ids)
+        manager.get_block_hash_info(block_id).block_hash is not None
+        for ids in block_ids
         for block_id in ids
     )
 

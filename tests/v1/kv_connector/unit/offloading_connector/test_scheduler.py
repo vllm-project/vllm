@@ -12014,16 +12014,17 @@ def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
         assert producer.num_preemptions == 1
         assert producer.num_computed_tokens == 107
 
-        sources = pool.get_cached_block(producer.block_hashes[5], [1])
-        assert sources is not None
-        [source] = sources
+        source_id = engine.kv_cache_manager.get_cached_block_id(
+            producer.block_hashes[5], 1
+        )
+        assert source_id is not None
         finish = engine.schedule()
         finish_meta = finish.kv_connector_metadata
         assert isinstance(finish_meta, OffloadingConnectorMetadata)
         jobs = finish_meta.store_jobs
         assert any(
             isinstance(job.src_spec, GPULoadStoreSpec)
-            and job.src_spec.block_ids.tolist() == [source.block_id]
+            and job.src_spec.block_ids.tolist() == [source_id]
             for job in jobs.values()
         )
         _report_jobs(engine, finish, set(jobs))
@@ -12046,10 +12047,9 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
         pool = engine.kv_cache_manager.block_pool
         assert pool.get_num_free_blocks() == 11
         block_hash = producer.block_hashes[5]
-        sources = pool.get_cached_block(block_hash, [1])
-        assert sources is not None
-        [source] = sources
-        assert source.ref_cnt == 0
+        source_id = engine.kv_cache_manager.get_cached_block_id(block_hash, 1)
+        assert source_id is not None
+        assert pool.blocks[source_id].ref_cnt == 0
 
         connector = engine.connector
         assert isinstance(connector, OffloadingConnector)
@@ -12064,7 +12064,7 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
                 job_id
                 for job_id, job in store_meta.store_jobs.items()
                 if isinstance(job.src_spec, GPULoadStoreSpec)
-                and job.src_spec.block_ids.tolist() == [source.block_id]
+                and job.src_spec.block_ids.tolist() == [source_id]
             ]
             assert checkpoint_job not in (store_meta.jobs_to_flush or ())
             _report_jobs(engine, store_step, set())
@@ -12076,7 +12076,7 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
         reuse_step = engine.schedule()
         [scheduled] = reuse_step.scheduled_new_reqs
         assert scheduled.req_id == consumer.request_id
-        assert source.block_id in chain.from_iterable(scheduled.block_ids)
+        assert source_id in chain.from_iterable(scheduled.block_ids)
         meta = reuse_step.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
         if reuse_in_store_step:
@@ -12084,7 +12084,7 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
                 job_id
                 for job_id, job in meta.store_jobs.items()
                 if isinstance(job.src_spec, GPULoadStoreSpec)
-                and job.src_spec.block_ids.tolist() == [source.block_id]
+                and job.src_spec.block_ids.tolist() == [source_id]
                 and job.req_id == producer.request_id
             ]
         assert checkpoint_job in (meta.jobs_to_flush or ())
@@ -12105,10 +12105,8 @@ def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
     try:
         producer = _finish_sparse_mamba_producer(engine)
         block_hash = producer.block_hashes[5]
-        pool = engine.kv_cache_manager.block_pool
-        sources = pool.get_cached_block(block_hash, [1])
-        assert sources is not None
-        [source] = sources
+        source_id = engine.kv_cache_manager.get_cached_block_id(block_hash, 1)
+        assert source_id is not None
         assert engine.reset_prefix_cache(reset_connector=False)
 
         connector = engine.connector
@@ -12121,7 +12119,7 @@ def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
         [job_id] = [
             job_id
             for job_id, job in jobs.items()
-            if job.src_spec.block_ids.tolist() == [source.block_id]
+            if job.src_spec.block_ids.tolist() == [source_id]
         ]
         assert manager.lookup([key], context)[0] is LookupResult.HIT_PENDING
         _report_jobs(engine, output, set(jobs) - {job_id})

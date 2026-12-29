@@ -330,9 +330,8 @@ def test_remote_kv_hit_is_taken_in_whole_blocks():
     hit = 3 * BLOCK_SIZE
     assert new_req.replay_start == hit - WINDOW
     assert new_req.num_computed_tokens == hit - WINDOW
-    swa_manager = scheduler.kv_cache_manager.coordinator.single_type_managers[SWA]
     swa_blocks = scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[SWA]
-    assert swa_blocks[new_req.replay_start // BLOCK_SIZE] is not swa_manager._null_block
+    assert not swa_blocks[new_req.replay_start // BLOCK_SIZE].is_null
 
 
 @pytest.mark.parametrize("is_async", [False, True])

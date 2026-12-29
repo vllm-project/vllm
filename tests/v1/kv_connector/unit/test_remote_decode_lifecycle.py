@@ -68,9 +68,8 @@ def test_basic_lifecycle():
 
     # ... but blocks should not be freed.
     assert len(scheduler.requests) == 1
-    blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_id]
+    blocks = scheduler.kv_cache_manager.get_blocks(request_id).blocks[0]
+    assert blocks
     for block in blocks:
         assert block.ref_cnt == 1
 

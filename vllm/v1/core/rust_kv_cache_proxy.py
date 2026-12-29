@@ -273,7 +273,6 @@ class _GroupDescriptor:
         self.enable_caching = manager.enable_caching
         self.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         self.block_pool = manager.block_pool
-        self._null_block = manager.block_pool.null_block
         self.retains_longer_hit = False
         self.req_to_blocks = _ReqToBlocksProxy(manager, group_id)
         self.num_cached_block = _NumCachedBlockProxy(manager, group_id)

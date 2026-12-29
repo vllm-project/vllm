@@ -323,13 +323,9 @@ def test_basic_interface():
     assert request_id in kv_connector_metadata.reqs_to_recv
     req_meta = kv_connector_metadata.reqs_to_recv[request_id]
 
-    for block_id, block in zip(
-        req_meta.local_block_ids[0],
-        scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks[
-            request_id
-        ],
-    ):
-        assert block_id == block.block_id
+    assert tuple(req_meta.local_block_ids) == scheduler.kv_cache_manager.get_block_ids(
+        request_id
+    )
 
 
 def test_prompt_less_than_block_size():
@@ -2470,9 +2466,7 @@ def _run_abort_timeout_test(llm: LLM, timeout: int):
     assert isinstance(engine_core_client, InprocClient)
     scheduler = engine_core_client.engine_core.scheduler
     assert isinstance(scheduler, Scheduler)
-    req_to_blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks
+    manager = scheduler.kv_cache_manager
 
     id_mapper = RequestIdMapper(llm.llm_engine.output_processor)
 
@@ -2489,19 +2483,19 @@ def _run_abort_timeout_test(llm: LLM, timeout: int):
     )
 
     # Request finished but not freed
-    assert req0_id in scheduler.finished_req_ids and req0_id in req_to_blocks
+    assert req0_id in scheduler.finished_req_ids and any(manager.get_block_ids(req0_id))
     # Some other request, 0 still not freed
     req1_id = req_id(
         llm.generate([f"What is the capital of Italy? {padding}"], sampling_params)
     )
-    assert req0_id in req_to_blocks
-    assert req1_id in scheduler.finished_req_ids and req1_id in req_to_blocks
+    assert any(manager.get_block_ids(req0_id))
+    assert req1_id in scheduler.finished_req_ids and any(manager.get_block_ids(req1_id))
 
     # Wait for timeout and trigger another scheduler loop
     time.sleep(timeout)
     _ = llm.generate([f"What is the capital of France? {padding}"], sampling_params)
     # Request-0 times out and is cleared!
-    assert req0_id not in req_to_blocks
+    assert not any(manager.get_block_ids(req0_id))
     # Need to shutdown the background thread to release NIXL side channel port
     llm.llm_engine.engine_core.shutdown()
 

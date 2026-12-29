@@ -440,15 +440,9 @@ def test_basic_interface():
     assert request_id in kv_connector_metadata.reqs_to_recv["my-engine-id"]
     req_meta = kv_connector_metadata.reqs_to_recv["my-engine-id"][request_id]
 
-    # local_block_ids is list[list[int]] (per-group); flatten for comparison.
-    all_block_ids = [bid for group in req_meta.local_block_ids for bid in group]
-    for block_id, block in zip(
-        all_block_ids,
-        scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks[
-            request_id
-        ],
-    ):
-        assert block_id == block.block_id
+    assert tuple(req_meta.local_block_ids) == scheduler.kv_cache_manager.get_block_ids(
+        request_id
+    )
 
 
 @pytest.mark.parametrize(
@@ -4323,6 +4317,7 @@ def _far_mc_req(rid: int, num_tokens: int):
 
 def test_far_scheduler_and_guards():
     from vllm.distributed.kv_transfer.kv_connector.utils import ForwardAnchoredSends
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
 
     sched = _far_mc_sched()
     r_chunk = _far_mc_req(1, 150)
@@ -4386,21 +4381,28 @@ def test_far_scheduler_and_guards():
     )
     for r in (r_clip, r_chk):
         far.track(r)
-    mgr = SimpleNamespace(
-        block_size=16, get_num_skipped_tokens=lambda n: max(0, n - 63)
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
     )
-    kv = SimpleNamespace(
-        coordinator=SimpleNamespace(single_type_managers=[mgr]),
-        get_block_ids_for_computed_tokens=lambda rid, n: (
-            [10, 11, 12, 13, 14, 15, 16, 17],
-        ),
+    group = make_kv_cache_group(
+        ["swa"], SlidingWindowManager.layer_config(spec, sliding_window=64)
     )
+    kv = KVCacheManager(
+        KVCacheConfig(16, [], [group]),
+        max_model_len=128,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_caching=False,
+    )
+    assert kv.allocate_slots(r_clip, 128) is not None
+    original = kv.get_block_ids(r_clip.request_id)
     o = SimpleNamespace(
         has_sync_kv_loads=False,
         kv_checksum_scheduled=SimpleNamespace(reqs_to_send={r_chk.request_id: None}),
         num_scheduled_tokens={r_clip.request_id: 128, r_chk.request_id: 128},
     )
-    assert far.arm(o, kv) == [(r_clip, ([0, 0, 0, 0, 14, 15, 16, 17],))]
+    assert far.arm(o, kv) == [(r_clip, ([0, 0, 0, 0, *original[0][4:]],))]
+    assert kv.get_block_ids(r_clip.request_id) == original
     assert far.finish(r_clip) and not far.finish(r_chk)
     for o_sync in (
         SimpleNamespace(

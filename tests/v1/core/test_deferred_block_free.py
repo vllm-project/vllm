@@ -245,8 +245,7 @@ def test_preempt_defers_free_and_clears_bookkeeping():
     # cleared immediately so the request can be rescheduled safely.
     assert len(scheduler.deferred_frees) == 1
     assert pool.get_num_free_blocks() == num_free_running
-    for manager in scheduler.kv_cache_manager.coordinator.single_type_managers:
-        assert request.request_id not in manager.req_to_blocks
+    assert not any(scheduler.kv_cache_manager.get_block_ids(request.request_id))
 
     # Outputs of both in-flight steps are processed: blocks return to the
     # pool only after the newest one.
