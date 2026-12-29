@@ -17,6 +17,7 @@ import torch
 from tests.conftest import VllmRunner
 from tests.utils import large_gpu_mark
 from vllm import SamplingParams
+from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.benchmarks.datasets import get_samples
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
@@ -25,7 +26,7 @@ from vllm.v1.attention.selector import AttentionSelectorConfig
 from vllm.v1.metrics.reader import Counter, Vector
 
 
-@dataclass
+@dataclass(slots=True)
 class Eagle3ModelConfig:
     verifier: str
     drafter: str
@@ -70,6 +71,8 @@ EAGLE3_MODEL_CONFIGS = [
         # FLASHINFER incompatible: gpt-oss-20b uses sink attention which
         # FLASHINFER does not support ("sink setting not supported")
         excluded_backends={AttentionBackendEnum.FLASHINFER},
+        # Per-position variance across FLASH_ATTN and TRITON_ATTN on MXFP4 MoE
+        rtol=0.08,
         rocm_expected_acceptance_lengths_per_pos=[0.7040, 0.4820, 0.3350],
     ),
     Eagle3ModelConfig(
@@ -102,6 +105,8 @@ EXCLUDED_BACKENDS = {AttentionBackendEnum.FLEX_ATTENTION}
 
 def get_available_attention_backends() -> list[str]:
     if current_platform.is_rocm():
+        if is_aiter_found_and_supported():
+            return ["auto", "ROCM_AITER_FA"]
         return ["auto"]
 
     # Check if get_valid_backends is actually defined in the platform class
@@ -244,6 +249,8 @@ def test_eagle3_acceptance_length(
 
     with monkeypatch.context() as m:
         m.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        if attention_backend.startswith("ROCM_AITER"):
+            m.setenv("VLLM_ROCM_USE_AITER", "1")
 
         with VllmRunner(
             model_name=model_config.verifier,

@@ -208,10 +208,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         :param is_var_split_kv: Whether to use variable split KV
         :type is_var_split_kv: bool
         :param window_left: Sliding-window span, or -1 for full history. When
-            non-negative, query row ``q_tok`` of the ``seq_len_q`` block sees
-            keys ``[max(0, K - seq_len_q - window_left + q_tok), k_bound)``:
-            the whole block plus ``window_left`` tokens of history, which is
-            the mask a block drafter's ``sliding_attention`` layers declare.
+            non-negative, query row `q_tok` of the `seq_len_q` block sees
+            keys `[max(0, K - seq_len_q - window_left + q_tok), k_bound)`:
+            the whole block plus `window_left` tokens of history, which is
+            the mask a block drafter's `sliding_attention` layers declare.
         :type window_left: int
         :param reducer_d_tiles: Number of disjoint D512 output bands (1, 2 or 4)
         :type reducer_d_tiles: int
@@ -2053,46 +2053,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                         for v in cutlass.range_constexpr(params.vec):
                             rAccO[v] += tPrP[v, split, 0].to(self.acc_dtype) * lse_scale
         return
-
-    @staticmethod
-    def get_split_kv(
-        B: int,
-        S: int,
-        K: int,
-        mma_qk_tiler_mn: tuple,
-        max_active_blocks: int,
-        m_ctas_per_tile: int = 2,
-    ) -> int:
-        """Get the proper split_kv value for the MLA kernel based on parameters.
-
-        :param B: Batch size
-        :type B: int
-        :param S: Sequence length
-        :type S: int
-        :param K: Sequence length
-        :type K: int
-        :param mma_qk_tiler_mn: MLA tiling parameters
-        :type mma_qk_tiler_mn: tuple
-        :param max_active_blocks: Maximum number of active blocks
-        :type max_active_blocks: int
-        :param m_ctas_per_tile: Number of CTAs launched in M for one logical tile
-        :type m_ctas_per_tile: int
-        :return: Split_kv value
-        :rtype: int
-        """
-        max_splits = ceil_div(K, mma_qk_tiler_mn[1])
-        blocks_per_batch = max(1, max_active_blocks // B // (S * m_ctas_per_tile))
-        split_heur = min(max_splits, blocks_per_batch)
-        k_waves = ceil_div(max_splits, split_heur)
-        split_wave_aware = ceil_div(max_splits, k_waves)
-        max_split_kv = 64 if m_ctas_per_tile == 1 else 32
-        return min(split_wave_aware, max_split_kv)
-
-    @staticmethod
-    def get_split_kv_simplified(B: int, S: int, max_active_blocks: int) -> int:
-        blocks_per_batch = max(1, max_active_blocks // B // (S * 2))
-        max_split_kv = 32
-        return min(blocks_per_batch, max_split_kv)
 
     @cute.jit
     def get_k_tile_count(
@@ -4133,6 +4093,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             tCor_for_copy[None, None, None, p_cor_consumer_state.index],
             rCor,
         )
+        cute.arch.fence_view_async_tmem_load()
         row_sum = rCor[0]
         row_max = rCor[1]
         correction_factor = rCor[2]
@@ -4464,7 +4425,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
 
     @cute.jit
     def _store_rows(self, tTR_rAcc, tTR_gO, tTR_cO, scale, store_dtype, H):
-        """Scale the accumulator rows, convert and store them (rows < ``H``).
+        """Scale the accumulator rows, convert and store them (rows < `H`).
 
         Subtiled elementwise + STG: elementwise of subtile N+1 overlaps with STG
         of subtile N via instruction-level parallelism. tTR_rAcc shape:
@@ -4782,101 +4743,3 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             )
             acc_lse = cute.make_tensor(acc_lse_iter, acc_lse_layout)
         return acc_o, acc_lse
-
-    @staticmethod
-    def can_implement(
-        B: int,
-        S: int,
-        K: int,
-        H: int,
-        L: int,
-        R: int,
-        in_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
-        split_kv: int,
-        is_persistent: bool,
-        is_var_seq: bool,
-        is_var_split_kv: bool,
-        page_size: int,
-    ) -> bool:
-        """Check if the MLA kernel can be implemented.
-
-        :param B: The batch size of the output tensor C
-        :type B: int
-        :param S: The sequence length of the output tensor C
-        :type S: int
-        :param K: The width of the output tensor KV
-        :type K: int
-        :param H: The number of heads of the output tensor C
-        :type H: int
-        :param L: The number of latent dimensions of the tensor KV
-        :type L: int
-        :param R: The number of rope dimensions of the tensor C_rope
-        :type R: int
-        :param in_dtype: The data type of the input tensor
-        :type in_dtype: Type[cutlass.Numeric]
-        :param out_dtype: The data type of the output tensor
-        :type out_dtype: Type[cutlass.Numeric]
-        :param acc_dtype: The data type of the accumulator
-        :type acc_dtype: Type[cutlass.Numeric]
-        :param lse_dtype: The data type of the log-sum-exp
-        :type lse_dtype: Type[cutlass.Numeric]
-        :param mma_qk_tiler_mn: The tile shape of the query-key matrix multiplication
-        :type mma_qk_tiler_mn: Tuple[int, int]
-        :param mma_pv_tiler_mn: The tile shape of the probability-value matrix multiplication
-        :type mma_pv_tiler_mn: Tuple[int, int]
-        :param split_kv: The split key-value of the output tensor C
-        :type split_kv: int
-        :param is_persistent: Whether to use persistent kernel optimization
-        :type is_persistent: bool
-        :param is_var_seq: Whether to use variable sequence length
-        :type is_var_seq: bool
-        :param is_var_split_kv: Whether to use variable split_kv
-        :type is_var_split_kv: bool
-        :param page_size: The page size of the page table
-        :type page_size: int
-
-        :return: Whether the MLA kernel can be implemented
-        :rtype: bool
-        """
-        if L != 512 or R != 64:
-            return False
-        if in_dtype not in [cutlass.Float8E4M3FN]:
-            return False
-        if out_dtype not in [cutlass.Float8E4M3FN]:
-            return False
-        if acc_dtype != cutlass.Float32 or lse_dtype != cutlass.Float32:
-            return False
-        # page size equals 1 is prohibited by tma specification, not 128B aligned.
-        if mma_qk_tiler_mn[1] % page_size != 0 or page_size == 1:
-            return False
-        if mma_qk_tiler_mn[0] != mma_pv_tiler_mn[0] or mma_qk_tiler_mn[0] not in (
-            64,
-            128,
-        ):
-            return False
-        if mma_qk_tiler_mn[0] == 64 and (
-            mma_qk_tiler_mn[1] != 128 or mma_pv_tiler_mn[1] not in (128, 256)
-        ):
-            return False
-        if is_var_split_kv and not is_var_seq:
-            return False
-        if H <= 0 or H > mma_qk_tiler_mn[0]:
-            return False
-        # When H < M tile, fold S_q into H to fill the MMA M dimension
-        # H*S can be < M tile (padding with zeros via TMA OOB); it just can't exceed it
-        if (
-            mma_qk_tiler_mn[0] == 64
-            and H < mma_qk_tiler_mn[0]
-            and H * S > mma_qk_tiler_mn[0]
-        ):
-            return False
-        if S < 1:
-            return False
-        if K <= 0:
-            return False
-        return True

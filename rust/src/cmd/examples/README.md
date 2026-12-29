@@ -6,7 +6,6 @@ Start Qwen3 with one managed `vllm-rs serve` command from the repo root:
 HF_HUB_OFFLINE=1 \
 VLLM_CPU_KVCACHE_SPACE=2 \
 VLLM_HOST_IP=127.0.0.1 \
-VLLM_LOOPBACK_IP=127.0.0.1 \
 cargo run --bin vllm-rs -- serve \
   Qwen/Qwen3-0.6B \
   --python ../vllm/.venv/bin/python \
@@ -42,3 +41,25 @@ cargo run --bin vllm-rs -- frontend \
   --handshake-address tcp://127.0.0.1:62100 \
   Qwen/Qwen3-0.6B
 ```
+
+## Embedding the CLI
+
+A Rust application that brings its own engine can take the server flags of `vllm-rs serve` next to
+its own. [`provided_llm.rs`](provided_llm.rs) serves an in-process engine that answers every request
+with `--reply`, and needs only the model's tokenizer and config files:
+
+```bash
+cargo run -p vllm-cmd --example provided_llm -- \
+  Qwen/Qwen3-0.6B \
+  --served-model-name example \
+  --reply "The answer is 42."
+```
+
+Flags that need vLLM's engine core, such as `--lora-modules` and `--stream-interval`, are not part of
+them, so the application can declare its own flags under those names. An option that the server shares
+with the engine keeps its whole value in `ServerArgs`: the server reads only `backend` of
+`--structured-outputs-config`, and the application can read the other fields for its engine.
+
+The flags are plain clap arguments. The Python spellings that `vllm-rs serve` rewrites before clap
+sees them, such as `--structured-outputs-config.backend guidance`, are not accepted; pass nested
+options as JSON, such as `--structured-outputs-config '{"backend": "guidance"}'`.

@@ -15,10 +15,11 @@ from vllm import envs
 from vllm.config import CompilationMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
+from vllm.tracing import startup_timing
 from vllm.utils.cpu_resource_utils import (
     get_allowed_cpu_list,
     get_memory_node_info,
-    get_visible_memory_node,
+    get_worker_memory_nodes,
 )
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_random_seed
@@ -41,7 +42,7 @@ class CPUWorker(Worker):
         # TODO: use numactl for process setup
         # TODO: optimize for `interleaved` policy
         # Bind memory node
-        allowed_memory_nodes = get_visible_memory_node(
+        allowed_memory_nodes = get_worker_memory_nodes(
             vllm_config.parallel_config.assigned_physical_gpu_ids
         )
         allowed_cpu_list = get_allowed_cpu_list()
@@ -151,7 +152,7 @@ class CPUWorker(Worker):
                 StandaloneCPUModelRunner,
             )
 
-            self.model_runner: CPUModelRunner = StandaloneCPUModelRunner(  # type: ignore
+            self.model_runner: CPUModelRunner = StandaloneCPUModelRunner(
                 self.vllm_config, self.device
             )
         else:
@@ -269,6 +270,9 @@ class CPUWorker(Worker):
             else:
                 from vllm.v1.worker.gpu.warmup import warmup_kernels
 
+            # CPU does not run kernel_warmup(), whose GPU-specific autotuning
+            # does not apply, so the registry is driven directly.
+            self.model_runner.jit_warmup_registry.warmup()  # type: ignore[attr-defined]
             warmup_kernels(
                 self.model_runner,
                 self.execute_model,
@@ -279,6 +283,7 @@ class CPUWorker(Worker):
         set_random_seed(
             self.model_config.seed, self.parallel_config.data_parallel_index
         )
+        startup_timing.dump()
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

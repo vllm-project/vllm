@@ -322,8 +322,6 @@ class KimiAudioMultiModalProjector(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        self.whisper_dim = whisper_dim
-        self.llm_dim = llm_dim
 
         # VQ-Adaptor layers (exact checkpoint structure)
         # layers.0: Linear[5120 → 3584]
@@ -424,9 +422,9 @@ class KimiAudioForConditionalGeneration(
 
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
-                vllm_config=vllm_config.with_hf_config(
-                    self.config, architectures=["Qwen2ForCausalLM"]
-                ),
+                vllm_config=vllm_config,
+                hf_config=self.config,
+                architectures=["Qwen2ForCausalLM"],
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
@@ -596,9 +594,12 @@ class KimiAudioForConditionalGeneration(
 
     @classmethod
     def get_generation_prompt(cls, stt_params: SpeechToTextParams) -> PromptType:
+        if stt_params.task_type != "transcribe":
+            raise ValueError(
+                f'Kimi Audio only supports "transcribe", got {stt_params.task_type}'
+            )
         audio = stt_params.audio
         model_config = stt_params.model_config
-        task_type = stt_params.task_type
         request_prompt = stt_params.request_prompt
 
         tokenizer = cached_get_tokenizer(
@@ -608,12 +609,6 @@ class KimiAudioForConditionalGeneration(
             revision=model_config.tokenizer_revision,
             trust_remote_code=model_config.trust_remote_code,
         )
-
-        if task_type not in ("transcribe", "translate"):
-            raise ValueError(
-                f"Unsupported task_type '{task_type}'. "
-                "Supported task types are 'transcribe' and 'translate'."
-            )
 
         # Incorporate request_prompt as context/instruction if provided
         user_content = (
@@ -635,7 +630,7 @@ class KimiAudioForConditionalGeneration(
         )
 
     @classmethod
-    def post_process_output(cls, text: str) -> str:
+    def post_process_output(cls, text: str, model_config: ModelConfig) -> str:
         if not text:
             return ""
         return text.strip()

@@ -9,7 +9,6 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -30,8 +29,6 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from ..common.mtp import fused_mtp_input
 from .linear import KimiDecoderLayer, get_spec_layer_idx_from_weight_name
-
-logger = init_logger(__name__)
 
 
 class SharedHead(nn.Module):
@@ -357,9 +354,9 @@ class KimiK3MTP(nn.Module):
         """Rewrite a checkpoint weight name to this module's parameter path.
 
         Top-level MTP submodules (enorm/hnorm/eh_proj/shared_head) stay under
-        ``model.layers.{spec_layer}.*``; the shared ``embed_tokens`` is hoisted
-        to ``model.*``; everything else is a transformer-block weight and gets
-        ``.mtp_block`` inserted.
+        `model.layers.{spec_layer}.*`; the shared `embed_tokens` is hoisted
+        to `model.*`; everything else is a transformer-block weight and gets
+        `.mtp_block` inserted.
         """
         spec_layer_weight_names = [
             "embed_tokens",

@@ -11,7 +11,9 @@ import torch
 from utils import skip_unsupported
 
 import vllm.model_executor.determinism.batch_invariant as bi
+import vllm.model_executor.determinism.batch_invariant_configs as bi_configs
 from vllm.model_executor.determinism.batch_invariant import (
+    bmm_batch_invariant,
     enable_batch_invariant_mode,
     matmul_batch_invariant,
     matmul_persistent,
@@ -21,6 +23,7 @@ from vllm.model_executor.determinism.batch_invariant_configs import (
     _get_tuned_matmul_arch_family,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 
 DEVICE_TYPE = current_platform.device_type
 
@@ -112,7 +115,8 @@ def test_matmul_batch_invariance(dtype):
 @skip_unsupported
 @pytest.mark.parametrize("m", [8, 32, 256, 2048])
 @pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
-def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b):
+@pytest.mark.parametrize("n,k", [(2048, 2048), (3840, 4096), (8192, 3840)])
+def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
     # Tuned M buckets must preserve each row's K-reduction order.
     capability = (
         current_platform.get_device_capability() if current_platform.is_cuda() else None
@@ -122,7 +126,6 @@ def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b):
         pytest.skip("No tuned persistent matmul config for this architecture")
 
     device = torch.device(DEVICE_TYPE)
-    n = k = 2048
     torch.manual_seed(42)
     a = torch.rand((m, k), dtype=torch.bfloat16, device=device)
     if transpose_b:
@@ -134,6 +137,69 @@ def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b):
     batch_output = matmul_batch_invariant(a, b)
 
     assert torch.equal(single_output[0], batch_output[0])
+
+
+def test_hopper_generic_matmul_config_fallback(monkeypatch):
+    """Untuned Hopper bf16 shapes use generic M buckets; tuned shapes win."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "get_device_capability", lambda: DeviceCapability(9, 0)
+    )
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+
+    default = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 3,
+    }
+    expected_by_m = {
+        1: (16, 64, 5),
+        5: (16, 32, 5),
+        32: (32, 32, 5),
+        100: (64, 128, 4),
+        600: (128, 128, 3),
+        16384: (128, 128, 3),
+    }
+    for m, (block_m, block_n, stages) in expected_by_m.items():
+        result = bi_configs._get_matmul_config(m, 12345, 6789, torch.bfloat16, default)
+        assert result == {
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": stages,
+        }
+
+    tuned = bi_configs._get_matmul_config(1, 12288, 2048, torch.bfloat16, default)
+    assert (
+        tuned["BLOCK_SIZE_K"]
+        == _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["hopper"][(12288, 2048)].block_k
+    )
+
+
+def test_hopper_generic_matmul_config_is_bf16_only_and_hopper_only(monkeypatch):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "get_device_capability", lambda: DeviceCapability(8, 9)
+    )
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+    default = {"BLOCK_SIZE_M": 128}
+
+    assert (
+        bi_configs._get_matmul_config(1, 12345, 6789, torch.bfloat16, default)
+        is default
+    )
+    assert (
+        bi_configs._get_matmul_config(1, 12345, 6789, torch.float16, default) is default
+    )
 
 
 @pytest.fixture
@@ -151,8 +217,8 @@ def batch_invariant_mode():
 @pytest.mark.usefixtures("batch_invariant_mode")
 @pytest.mark.parametrize("op", ["mm", "addmm", "bmm"])
 def test_compiled_matmul_reaches_batch_invariant_out_overloads(op):
-    """Inductor lowers mm/addmm/bmm to ``extern_kernels.<op>(..., out=buf)``,
-    i.e. the ``.out`` overload, which eager never dispatches."""
+    """Inductor lowers mm/addmm/bmm to `extern_kernels.<op>(..., out=buf)`,
+    i.e. the `.out` overload, which eager never dispatches."""
     if (
         op != "bmm"
         and current_platform.is_cuda()
@@ -222,3 +288,116 @@ def test_mm_out_dtype_keeps_aten_dtype_checks():
     out = torch.empty((4, 32), dtype=torch.bfloat16, device=DEVICE_TYPE)
     with pytest.raises(RuntimeError, match="dtype of the provided out tensor"):
         torch.mm(a, b, out_dtype=torch.float32, out=out)
+
+
+@skip_unsupported
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "b,k,n",
+    [(16, 128, 512), (16, 512, 128), (3, 513, 129), (3, 2048, 1)],
+)
+def test_bmm_row_is_bitwise_invariant_across_tiles(dtype, b, k, n):
+    """The same row must stay identical across M/N tile sizes and positions."""
+    torch.manual_seed(4327)
+    weights = torch.randn(b, n, k, device=DEVICE_TYPE, dtype=dtype).transpose(1, 2)
+    rows = torch.randn(b, 513, k * 2, device=DEVICE_TYPE, dtype=dtype)[..., ::2]
+    needle = rows[:, 0].clone()
+    expected = bmm_batch_invariant(rows, weights)[:, 0].clone()
+    bit_dtype = torch.int32 if dtype == torch.float32 else torch.int16
+    expected_bits = expected.contiguous().view(bit_dtype)
+    for m in (1, 16, 17, 32, 33, 64, 65, 129):
+        for position in {0, m // 2, m - 1}:
+            storage = torch.empty(b, m, k * 2, device=DEVICE_TYPE, dtype=dtype)
+            x = storage[..., ::2]
+            x.copy_(rows[:, :m])
+            x[:, position] = needle
+            out = torch.empty(b, n, m, device=DEVICE_TYPE, dtype=dtype).transpose(1, 2)
+            assert bmm_batch_invariant(x, weights, out=out) is out
+            assert torch.equal(
+                out[:, position].contiguous().view(bit_dtype), expected_bits
+            )
+
+
+@skip_unsupported
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_bmm_graph_replay_preserves_tile_invariance(dtype):
+    """Graphs captured across adaptive M/N tiles preserve the same row's bits."""
+    if not current_platform.is_cuda():
+        pytest.skip("CUDA graph validation requires CUDA")
+    torch.manual_seed(4607)
+    rows = torch.randn(16, 513, 512, device=DEVICE_TYPE, dtype=dtype)
+    weights = torch.randn(16, 512, 128, device=DEVICE_TYPE, dtype=dtype)
+    needle = rows[:, 0].clone()
+    expected = bmm_batch_invariant(rows, weights)[:, 0].clone()
+    bit_dtype = torch.int32 if dtype == torch.float32 else torch.int16
+    for m in (8, 17, 33, 65, 129):
+        x = rows[:, :m].clone()
+        x[:, -1] = needle
+        out = torch.empty(16, m, 128, device=DEVICE_TYPE, dtype=dtype)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                bmm_batch_invariant(x, weights, out=out)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            bmm_batch_invariant(x, weights, out=out)
+        graph.replay()
+        assert torch.equal(
+            out[:, -1].contiguous().view(bit_dtype),
+            expected.contiguous().view(bit_dtype),
+        )
+        x.mul_(0.5)
+        graph.replay()
+        actual = out.clone()
+        eager = bmm_batch_invariant(x, weights)
+        assert torch.equal(actual.contiguous().view(bit_dtype), eager.view(bit_dtype))
+
+
+_SPLIT_K_SHAPES = [
+    pytest.param(family, n, k, id=f"{family}-{n}x{k}")
+    for family, table in _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS.items()
+    for (n, k), config in table.items()
+    if config.split_k > 1
+]
+
+
+@skip_unsupported
+@pytest.mark.parametrize("family,n,k", _SPLIT_K_SHAPES)
+def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
+    # M <= m_split takes the two-pass kernels, larger M the segmented persistent one.
+    capability = (
+        current_platform.get_device_capability() if current_platform.is_cuda() else None
+    )
+    if _get_tuned_matmul_arch_family(capability) != family:
+        pytest.skip(f"{family} table entry")
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
+    torch.manual_seed(0)
+    x = torch.randn(8192, k, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    w = torch.randn(n, k, dtype=torch.bfloat16, device=DEVICE_TYPE) * 0.02
+    bias = torch.randn(n, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    ms = (1, 2, 3, 7, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 2048)
+    for b in (None, bias):
+        full = bi.linear_batch_invariant(x, w, b)
+        ref = x.float() @ w.float().t() + (0 if b is None else b.float())
+        torch.testing.assert_close(full.float(), ref, rtol=2e-2, atol=2e-2)
+        for m in ms:
+            assert torch.equal(bi.linear_batch_invariant(x[:m], w, b), full[:m]), m
+        for pos in (0, 64, 299):
+            xs = x[:300].clone()
+            xs[pos] = x[5]
+            assert torch.equal(bi.linear_batch_invariant(xs, w, b)[pos], full[5])
+    if current_platform.is_cuda():
+        xs, graph = x[:16].clone(), torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = bi.linear_batch_invariant(xs, w, bias)
+        for rows in (slice(0, 16), slice(16, 32)):
+            xs.copy_(x[rows])
+            graph.replay()
+            assert torch.equal(out, full[rows])
+    # Split-K must change the bits, or the checks above could not fail.
+    table = bi_configs._TUNED_MATMUL_CONFIGS_FOR_DEVICE
+    assert table is not None
+    monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
+    assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])

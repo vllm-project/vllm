@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi K3 specialized decode: a CuTe decode executor over the stock backbone, enabled
-by ``additional_config={"decode_backend": "latency_specialized"}``."""
+by default where the deployment supports it; `decode_backend=stock` disables it and
+`decode_backend=latency_specialized` requires it."""
 
 from dataclasses import dataclass
 
@@ -12,7 +13,7 @@ logger = init_logger(__name__)
 SPECIALIZED = "latency_specialized"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecodeConfig:
     max_context: int
     dcp: int
@@ -30,15 +31,22 @@ class DecodeConfig:
 
 def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     """The deployment's specialized decode settings, None for the stock decode.
-    Raises when the specialized decode is requested for an unsupported deployment."""
+    Auto falls back for an unsupported deployment; latency_specialized raises."""
     extra = vllm_config.additional_config
     backend = extra.get("decode_backend", "auto") if isinstance(extra, dict) else "auto"
-    if backend == "auto":
+    if backend == "stock":
         return None
-    if backend != "latency_specialized":
-        raise ValueError("Supported decode_backend values are auto/latency_specialized")
+    if backend not in ("auto", SPECIALIZED):
+        raise ValueError(
+            "Supported decode_backend values are auto/stock/latency_specialized"
+        )
     reason = unsupported(vllm_config)
     if reason is not None:
+        if backend == "auto":
+            logger.info_once(
+                "Kimi K3 specialized decode off: no support for %s", reason
+            )
+            return None
         raise ValueError(f"Kimi K3 specialized decode does not support {reason}")
     spec = vllm_config.speculative_config
     if spec is not None:
@@ -76,8 +84,13 @@ def dsa_fi_kernels(vllm_config) -> tuple[str, ...]:
 def prims_ts_rows(vllm_config) -> tuple[int, ...]:
     """The prims_ts plans' row capacities: the deployment's CUDA graph sizes and the
     powers of two up to its widest call (FLASHINFER_MLA_SPARSE's buckets)."""
-    # FLASHINFER_MLA_SPARSE does not run prims_ts yet.
-    return ()
+    if not dsa_fi_kernels(vllm_config):
+        return ()
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+        _prims_ts_row_buckets,
+    )
+
+    return _prims_ts_row_buckets(vllm_config)
 
 
 def kda_dtypes(vllm_config):
@@ -125,6 +138,15 @@ def unsupported(vllm_config) -> str | None:
     ep = parallel.enable_expert_parallel
     checks = (
         (not current_platform.is_device_capability_family(100), "this GPU (SM100/103)"),
+        (
+            vllm_config.model_config.dtype != torch.bfloat16,
+            "activation dtypes but BF16",
+        ),
+        # The routed-expert kernels read the native MXFP4 checkpoint's weights.
+        (
+            vllm_config.model_config.quantization != "mxfp4",
+            "checkpoints other than the native MXFP4 one",
+        ),
         (
             moe != ("situ", 4.0, 25.0, 896, 16, 1, 1, "sigmoid"),
             "MoE configs but the one-group sigmoid top-16 SiTU MoE of Kimi K3",
@@ -176,6 +198,18 @@ def unsupported(vllm_config) -> str | None:
         (
             spec is not None and spec.method != "dspark",
             "speculative methods but DSpark",
+        ),
+        # DraftDcp compiles each exact (n, k) at the eager warmup before capture.
+        (
+            spec is not None
+            and spec.method == "dspark"
+            and parallel.decode_context_parallel_size > 1
+            and envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME,
+            (
+                "DSpark with decode context parallelism without an eager warm-up "
+                "before every CUDA graph capture "
+                "(VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME unset)"
+            ),
         ),
         (
             spec is not None and spec.enable_adaptive_verification,
@@ -239,7 +273,15 @@ def dsa_unsupported(vllm_config) -> str | None:
         return "DSA indexer keys normalized other than by LayerNorm"
     dtype = vllm_config.cache_config.cache_dtype
     if dtype in FI_CACHE_DTYPES:
-        return f"DSA layers on a {dtype} cache without FlashInfer prims_ts"
+        from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+            _prims_ts_unsupported_reason,
+        )
+
+        reason = _prims_ts_unsupported_reason(vllm_config, dtype)
+        if reason is not None:
+            return (
+                f"DSA layers on a {dtype} cache without FlashInfer prims_ts: {reason}"
+            )
     return None
 
 
