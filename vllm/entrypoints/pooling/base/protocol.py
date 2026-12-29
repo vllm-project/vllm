@@ -8,8 +8,7 @@ from pydantic import Field, model_validator
 from vllm import envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
-    AddGenerationPromptParam,
-    ContinueFinalMessageParam,
+    ChatGenerationFlagsMixin,
     validate_cache_salt,
 )
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
@@ -273,10 +272,8 @@ class CompletionRequestMixin(OpenAIBaseModel):
         return data
 
 
-class ChatRequestOptionsMixin(OpenAIBaseModel):
+class ChatRequestOptionsMixin(ChatGenerationFlagsMixin):
     # --8<-- [start:chat-extra-params]
-    add_generation_prompt: AddGenerationPromptParam = None
-    continue_final_message: ContinueFinalMessageParam = None
     add_special_tokens: bool | None = Field(
         default=None,
         description=(
@@ -305,18 +302,6 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
         ),
     )
     # --8<-- [end:chat-extra-params]
-
-    @model_validator(mode="before")
-    @classmethod
-    def check_generation_prompt(cls, data):
-        if not isinstance(data, dict):
-            return data
-        if data.get("continue_final_message") and data.get("add_generation_prompt"):
-            raise VLLMValidationError(
-                "Cannot set both `continue_final_message` and "
-                "`add_generation_prompt` to True.",
-            )
-        return data
 
     @model_validator(mode="after")
     def set_default_add_special_tokens(self):

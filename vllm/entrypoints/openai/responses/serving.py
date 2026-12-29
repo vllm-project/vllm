@@ -428,7 +428,9 @@ class OpenAIServingResponses(GenerateBaseServing):
                 and context.response_parser.reasoning_parser is not None
             ):
                 reasoning_parser_kwargs = {
-                    "chat_template_kwargs": chat_params.chat_template_kwargs,
+                    "chat_template_kwargs": self.online_renderer.parser_kwargs(
+                        chat_params
+                    ),
                 }
                 if (
                     isinstance(

@@ -136,17 +136,6 @@ class OnlineDerenderer:
             generate_response, chat_request, prompt_token_ids
         )
 
-    def _chat_role_and_kwargs(
-        self, request: ChatCompletionRequest | None
-    ) -> tuple[str, dict[str, Any]]:
-        if request is None or (not request.messages and self.parser is None):
-            return self.response_role, {}
-        params = self.online_renderer.parser_chat_params(request)
-        role = self.renderer.get_chat_response_role(
-            request.messages, self.response_role, params
-        )
-        return role, params.chat_template_kwargs
-
     def _echo_content(self, request: ChatCompletionRequest | None, role: str) -> str:
         if request is None or not request.echo:
             return ""
@@ -293,7 +282,15 @@ class OnlineDerenderer:
             skip_special_tokens=skip_special,
         )
 
-        role, chat_template_kwargs = self._chat_role_and_kwargs(chat_request)
+        chat_params = (
+            self.online_renderer.effective_chat_params(chat_request)
+            if has_parser and chat_request is not None
+            else None
+        )
+        role = self.online_renderer.get_chat_response_role(
+            chat_request, self.response_role, chat_params
+        )
+        chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
 
         # Like the coupled chat endpoint, hide per-token metadata (logprobs,
         # token ids) when a parser is configured and reasoning is hidden:
@@ -420,9 +417,9 @@ class OnlineDerenderer:
         prompt_token_ids: list[int] | None,
     ) -> tuple[list[tuple[ChatMessage, str]], CompletionTokenUsageInfo | None]:
         results: list[tuple[ChatMessage, str]] = []
-        role = self.response_role
-        if chat_request is not None and chat_request.messages:
-            role, _ = self._chat_role_and_kwargs(chat_request)
+        role = self.online_renderer.get_chat_response_role(
+            chat_request, self.response_role
+        )
         reasoning_tokens = 0
         for output in outputs:
             if self.parser is None or chat_request is None:
@@ -782,7 +779,9 @@ class OnlineDerenderer:
 
             role: str | None = None
             if include_role:
-                role, _ = self._chat_role_and_kwargs(chat_request)
+                role = self.online_renderer.get_chat_response_role(
+                    chat_request, self.response_role
+                )
                 new_text = self._echo_content(chat_request, role) + new_text
             delta = DeltaMessage(
                 role=role,
@@ -981,8 +980,8 @@ class OnlineDerenderer:
                         last_tool_call_ids.append(tc.id)
 
             if not role_sent:
-                delta_message.role = self.renderer.get_chat_response_role(
-                    chat_request.messages, self.response_role, chat_params
+                delta_message.role = self.online_renderer.get_chat_response_role(
+                    chat_request, self.response_role, chat_params
                 )
                 if echo := self._echo_content(chat_request, delta_message.role):
                     delta_message.content = echo + (delta_message.content or "")

@@ -81,11 +81,7 @@ from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.renderers import (
-    RawChatParams,
-    TokenizeParams,
-    merge_kwargs,
-)
+from vllm.renderers import RawChatParams, TokenizeParams
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.sampling_params import (
     RequestOutputKind,
@@ -749,16 +745,10 @@ class ResponsesRequest(OpenAIBaseModel):
         continue_final = should_continue_final_message(self.input)
         reasoning = self.reasoning
 
-        extra_kwargs: dict[str, Any] = dict(
+        return RawChatParams(
+            chat_template_kwargs=self.chat_template_kwargs,
             add_generation_prompt=not continue_final,
             continue_final_message=continue_final,
-        )
-
-        return RawChatParams(
-            chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
-                extra_kwargs,
-            ),
             tools=tools,
             media_io_kwargs=self.media_io_kwargs,
             mm_processor_kwargs=self.mm_processor_kwargs,

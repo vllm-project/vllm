@@ -284,21 +284,46 @@ class OnlineRenderer:
             return None
         return request.tools
 
+    def get_chat_response_role(
+        self,
+        request: ChatCompletionRequest | None,
+        response_role: str,
+        chat_params: ChatParams | None = None,
+    ) -> str:
+        """Use the last message's role when continuing an existing message."""
+        if request is None or not request.messages:
+            return response_role
+
+        # Harmony bypasses the chat template and always starts a new assistant turn.
+        if self.use_harmony:
+            return response_role
+
+        if chat_params is None:
+            chat_params = self.effective_chat_params(request)
+        if self.renderer.continues_chat_message(request.messages, chat_params):
+            return request.messages[-1]["role"]
+        return response_role
+
+    def parser_kwargs(self, chat_params: ChatParams | None) -> dict[str, Any]:
+        """Harmony renders messages without applying a chat template."""
+        if self.use_harmony or chat_params is None:
+            return {}
+        return chat_params.chat_template_kwargs
+
     def parser_chat_params(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> ChatParams:
-        """Harmony parsers do not use chat template parameters."""
+        """Harmony validates the flags during rendering and ignores template kwargs."""
         return ChatParams() if self.use_harmony else self.effective_chat_params(request)
 
     def prepare_parser(
         self, request: ChatCompletionRequest | ResponsesRequest
-    ) -> tuple[Parser | None, ChatParams]:
-        """Return chat parameters for role selection even without a parser."""
-        chat_params = self.parser_chat_params(request)
+    ) -> tuple[Parser | None, ChatParams | None]:
+        """Return the parser and the resolved chat parameters used to build it."""
         if self.parser is None:
-            return None, chat_params
-        parser = self.make_parser(request, chat_params.chat_template_kwargs)
-        return parser, chat_params
+            return None, None
+        chat_params = self.parser_chat_params(request)
+        return self.make_parser(request, chat_params.chat_template_kwargs), chat_params
 
     def make_parser(
         self,

@@ -31,7 +31,6 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.outputs import RequestOutput
-from vllm.renderers import ChatParams
 from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
@@ -186,12 +185,11 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(single_request, raw_request)
+            parser = chat_params = None
             if parser_cls is not None and parser_cls.reasoning_parser_cls is not None:
                 parser, chat_params = self.online_renderer.prepare_parser(
                     single_request
                 )
-            else:
-                parser, chat_params = None, ChatParams()
             generators.append(
                 self.engine_client.generate(
                     engine_prompt,
@@ -310,8 +308,8 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     reasoning = None
                     content = output.text
 
-                role = self.renderer.get_chat_response_role(
-                    request.messages, self.response_role, chat_params
+                role = self.online_renderer.get_chat_response_role(
+                    request, self.response_role, chat_params
                 )
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 

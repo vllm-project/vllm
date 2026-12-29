@@ -32,7 +32,6 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     _apply_post_tokenization_to_token_type_ids,
 )
 from vllm.entrypoints.pooling.scoring.protocol import (
-    RerankRequest,
     ScoreDataRequest,
     ScoreQueriesDocumentsRequest,
 )
@@ -295,11 +294,7 @@ def test_online_scoring_uses_trusted_template(llm_reranker_processor):
 
 @pytest.mark.parametrize(
     "request_kwargs,expected",
-    [
-        (None, "a a bc"),
-        ({"instruction": "bc"}, "bc a bc"),
-        ({"instruction": "auto"}, "auto a bc"),
-    ],
+    [(None, "a a bc"), ({"instruction": "bc"}, "bc a bc")],
 )
 def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     llm_reranker_processor, request_kwargs, expected
@@ -318,49 +313,6 @@ def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     )
 
     assert text == expected
-
-
-@pytest.mark.parametrize(
-    "instruction, kwargs, expected",
-    [
-        (None, None, "default"),
-        (None, {"instruction": None}, "default"),
-        (None, {"instruction": "nested"}, "nested"),
-        ("", {"instruction": "nested"}, ""),
-        ("auto", {"instruction": "nested"}, "auto"),
-    ],
-)
-def test_jina_ranking_instruction(
-    llm_reranker_processor, instruction, kwargs, expected
-):
-    config = ChatTemplateConfig(default_chat_template_kwargs={"instruction": "default"})
-    processor = JinaRankingIOProcessor(
-        llm_reranker_processor.vllm_config, llm_reranker_processor.renderer, config
-    )
-    request = RerankRequest(
-        query="a",
-        documents=["bc"],
-        instruction=instruction,
-        chat_template_kwargs=kwargs,
-    )
-    ctx = PoolingServeContext(
-        request=request,
-        model_name="test-model",
-        request_id="test",
-        pooling_params=processor.create_pooling_params(request),
-        lora_request=None,
-        priorities=None,
-        prompt_extras=None,
-    )
-    (params,) = processor.get_request_factory_online(ctx)
-    prompt = cast(EncodeCMPLRenderParams, params)["prompts"]
-    assert isinstance(prompt, dict) and "prompt" in prompt
-    text = prompt["prompt"]
-    assert isinstance(text, str)
-    if expected:
-        assert f"<instruct>\n{expected}\n</instruct>" in text
-    else:
-        assert "<instruct>" not in text
 
 
 @pytest.mark.parametrize(
@@ -552,9 +504,7 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
         tmp_path
     )
     scoring_tokenizer.chat_template = (
-        "{{ instruction }}:"
-        + _BLOCK_TEMPLATE
-        + "{% if add_generation_prompt %}assistant:{% endif %}"
+        _BLOCK_TEMPLATE + "{% if add_generation_prompt %}assistant:{% endif %}"
     )
     scoring_tokenizer.save_pretrained(tmp_path)
     for filename, data in {
@@ -565,9 +515,7 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
         "sentence_bert_config.json": {
             "transformer_task": "sequence-classification",
             "modality_config": {"message": {"format": "flat"}},
-            "processing_kwargs": {
-                "chat_template": {"add_generation_prompt": True, "instruction": "saved"}
-            },
+            "processing_kwargs": {"chat_template": {"add_generation_prompt": True}},
         },
     }.items():
         (tmp_path / filename).write_text(json.dumps(data))
@@ -769,6 +717,9 @@ def test_scoring_auto_uses_configured_content_format(llm_reranker_processor):
 def test_scoring_generation_prompt_precedence(multimodal_reranker_processor):
     processor = multimodal_reranker_processor
     # The saved template requests a generation prompt unless overridden.
+    processor.chat_template_config.default_chat_template_kwargs = {
+        "add_generation_prompt": None
+    }
     with pytest.raises(VLLMValidationError, match="Cannot set both"):
         processor.get_score_prompt(
             "a", "bc", {}, chat_template_kwargs={"continue_final_message": True}
@@ -779,11 +730,11 @@ def test_scoring_generation_prompt_precedence(multimodal_reranker_processor):
     prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_kwargs={"add_generation_prompt": None}
     )
-    assert prompt == "saved:query:adocument:bc"
+    assert prompt == "query:adocument:bc"
     prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_kwargs={"add_generation_prompt": True}
     )
-    assert prompt == "saved:query:adocument:bcassistant:"
+    assert prompt == "query:adocument:bcassistant:"
 
 
 @pytest.mark.parametrize("flag", ["add_generation_prompt", "continue_final_message"])
@@ -792,6 +743,16 @@ def test_scoring_rejects_auto_generation_flags(multimodal_reranker_processor, fl
     processor.chat_template_config.default_chat_template_kwargs = {flag: "auto"}
     with pytest.raises(VLLMValidationError, match=flag):
         processor.get_score_prompt("a", "bc", {})
+
+
+@pytest.mark.parametrize("template", [None, "", "auto"])
+def test_scoring_unset_nested_template_uses_saved_defaults(
+    multimodal_reranker_processor, template
+):
+    prompt, _ = multimodal_reranker_processor.get_score_prompt(
+        "a", "bc", {}, chat_template_kwargs={"chat_template": template}
+    )
+    assert prompt == "query:adocument:bcassistant:"
 
 
 def test_scoring_nested_template_ignores_saved_defaults(multimodal_reranker_processor):
@@ -804,22 +765,6 @@ def test_scoring_nested_template_ignores_saved_defaults(multimodal_reranker_proc
     assert prompt == "query"
 
 
-@pytest.mark.parametrize(
-    "kwargs, expected",
-    [(None, "auto"), ({"instruction": None}, "auto"), ({"instruction": "a"}, "a")],
-)
-def test_scoring_instruction_precedence(
-    multimodal_reranker_processor, kwargs, expected
-):
-    processor = multimodal_reranker_processor
-    processor.chat_template_config.default_chat_template_kwargs = {
-        "instruction": "auto",
-        "add_generation_prompt": None,
-    }
-    prompt, _ = processor.get_score_prompt("a", "bc", {}, chat_template_kwargs=kwargs)
-    assert prompt == f"{expected}:query:adocument:bcassistant:"
-
-
 def test_scoring_detects_structured_content_with_saved_template(
     multimodal_reranker_processor,
 ):
@@ -828,7 +773,7 @@ def test_scoring_detects_structured_content_with_saved_template(
     prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_content_format="auto"
     )
-    assert prompt == "saved:query:adocument:bcassistant:"
+    assert prompt == "query:adocument:bcassistant:"
 
     document = "bc"
     max_chars = 2 * processor.model_config.max_model_len

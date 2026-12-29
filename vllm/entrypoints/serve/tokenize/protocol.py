@@ -8,16 +8,14 @@ from pydantic import ConfigDict, Field, model_validator
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
-    AddGenerationPromptParam,
     AnyResponseFormat,
-    ContinueFinalMessageParam,
+    ChatGenerationFlagsMixin,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
-from vllm.exceptions import VLLMValidationError
 from vllm.renderers import (
     RawChatParams,
     ReasoningEffort,
@@ -53,18 +51,16 @@ class TokenizeCompletionRequest(OpenAIBaseModel):
         )
 
 
-class TokenizeChatRequest(OpenAIBaseModel):
+class TokenizeChatRequest(ChatGenerationFlagsMixin):
     model: str | None = None
     messages: list[ChatCompletionMessageParam]
 
-    add_generation_prompt: AddGenerationPromptParam = None
     return_token_strs: bool | None = Field(
         default=False,
         description=(
             "If true, also return the token strings corresponding to the token ids."
         ),
     )
-    continue_final_message: ContinueFinalMessageParam = None
     add_special_tokens: bool = Field(
         default=False,
         description=(
@@ -126,18 +122,6 @@ class TokenizeChatRequest(OpenAIBaseModel):
         default=None,
         description="A list of tools the model may call.",
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def check_generation_prompt(cls, data):
-        if not isinstance(data, dict):
-            return data
-        if data.get("continue_final_message") and data.get("add_generation_prompt"):
-            raise VLLMValidationError(
-                "Cannot set both `continue_final_message` and "
-                "`add_generation_prompt` to True.",
-            )
-        return data
 
     @model_validator(mode="before")
     @classmethod

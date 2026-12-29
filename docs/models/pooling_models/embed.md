@@ -261,6 +261,7 @@ these extra parameters are supported instead:
     ```python
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:pooling-common-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:multimodal-extra-params"
+    --8<-- "vllm/entrypoints/generate/base/protocol.py:chat-generation-flags"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:chat-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:encoding-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:embed-extra-params"

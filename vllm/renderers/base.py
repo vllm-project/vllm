@@ -809,17 +809,6 @@ class BaseRenderer(ABC, Generic[_T]):
         """Whether the response should reuse the last message's role."""
         return not params.add_generation_prompt
 
-    def get_chat_response_role(
-        self,
-        messages: list["ChatCompletionMessageParam"],
-        response_role: str,
-        chat_params: ChatParams,
-    ) -> str:
-        """Use the last message's role when continuing an existing message."""
-        if messages and self.continues_chat_message(messages, chat_params):
-            return messages[-1]["role"]
-        return response_role
-
     @abstractmethod
     def render_messages(
         self,

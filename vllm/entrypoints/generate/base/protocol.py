@@ -12,6 +12,7 @@ from pydantic import (
     Field,
     StrictBool,
     model_serializer,
+    model_validator,
 )
 
 import vllm.envs as envs
@@ -19,6 +20,7 @@ from vllm.config.utils import replace
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import make_tool_call_id
+from vllm.renderers.params import validate_generation_flags
 from vllm.sampling_params import StructuredOutputsParams
 
 StopParam: TypeAlias = (
@@ -39,31 +41,6 @@ TopLogprobsParam: TypeAlias = Annotated[
     BeforeValidator(lambda v: 0 if v is None else v, json_schema_input_type=int | None),
 ]
 
-# Keep request flags separate from template defaults until the renderer merges them.
-AddGenerationPromptParam: TypeAlias = Annotated[
-    StrictBool | None,
-    Field(
-        description=(
-            "If true, add a generation prompt to start a new assistant message. "
-            "If omitted or null, inherit the template setting. "
-            "Defaults to false for pooling and true for generation unless "
-            "continuing the final message."
-        ),
-    ),
-]
-
-ContinueFinalMessageParam: TypeAlias = Annotated[
-    StrictBool | None,
-    Field(
-        description=(
-            "If true, leave the final message open without an EOS token, "
-            "allowing the model to continue a prefilled response. "
-            "If omitted or null, inherit the template setting. "
-            "Defaults to false. Cannot be true when `add_generation_prompt` is true."
-        ),
-    ),
-]
-
 MMPayload: TypeAlias = Literal["tensors", "metadata", "none"]
 
 # Range of a request priority, in the body or the `X-Vllm-Priority` header:
@@ -73,6 +50,36 @@ PRIORITY_MAX = 2**31 - 1
 
 _CACHE_SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
 _MAX_CACHE_SALT_LENGTH = 128
+
+
+class ChatGenerationFlagsMixin(OpenAIBaseModel):
+    # --8<-- [start:chat-generation-flags]
+    add_generation_prompt: StrictBool | None = Field(
+        default=None,
+        description=(
+            "If true, add a generation prompt to start a new assistant message. "
+            "If omitted or null, inherit the template setting. "
+            "Defaults to false for pooling and true for generation unless "
+            "continuing the final message."
+        ),
+    )
+    continue_final_message: StrictBool | None = Field(
+        default=None,
+        description=(
+            "If true, leave the final message open without an EOS token, "
+            "allowing the model to continue a prefilled response. "
+            "If omitted or null, inherit the template setting. "
+            "Defaults to false. Cannot be true when `add_generation_prompt` is true."
+        ),
+    )
+    # --8<-- [end:chat-generation-flags]
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_generation_prompt(cls, data):
+        if isinstance(data, dict):
+            validate_generation_flags(data)
+        return data
 
 
 def validate_cache_salt(cache_salt: object) -> None:

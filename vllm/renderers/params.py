@@ -82,6 +82,17 @@ def map_reasoning_effort(
     return effort_map.get(effort, effort)
 
 
+def validate_generation_flags(kwargs: dict[str, Any]) -> None:
+    if (
+        kwargs.get("continue_final_message") is True
+        and kwargs.get("add_generation_prompt") is True
+    ):
+        raise VLLMValidationError(
+            "Cannot set both `continue_final_message` and "
+            "`add_generation_prompt` to True."
+        )
+
+
 def validate_chat_template_type(chat_template: object) -> None:
     if chat_template is not None and not isinstance(chat_template, (Path, str)):
         raise VLLMValidationError(
@@ -193,12 +204,8 @@ class RawChatParams(_BaseChatParams):
                     f"{name} must be a boolean or null.", parameter=name
                 )
 
+        validate_generation_flags(kwargs)
         continue_final = kwargs.setdefault("continue_final_message", False)
-        if continue_final and kwargs.get("add_generation_prompt"):
-            raise VLLMValidationError(
-                "Cannot set both `continue_final_message` and "
-                "`add_generation_prompt` to True."
-            )
         kwargs.setdefault(
             "add_generation_prompt",
             default_add_generation_prompt and not continue_final,

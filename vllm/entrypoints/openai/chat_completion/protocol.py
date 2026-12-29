@@ -24,10 +24,9 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
     PRIORITY_MIN,
-    AddGenerationPromptParam,
     AnyResponseFormat,
     BadWordsParam,
-    ContinueFinalMessageParam,
+    ChatGenerationFlagsMixin,
     DeltaMessage,
     FunctionCall,
     FunctionDefinition,
@@ -261,7 +260,7 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
-class ChatCompletionRequest(OpenAIBaseModel):
+class ChatCompletionRequest(ChatGenerationFlagsMixin):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
     messages: list[ChatCompletionMessageParam]
@@ -361,8 +360,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "if they belong to the same role."
         ),
     )
-    add_generation_prompt: AddGenerationPromptParam = None
-    continue_final_message: ContinueFinalMessageParam = None
     add_special_tokens: bool = Field(
         default=False,
         description=(
@@ -1041,18 +1038,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def check_generation_prompt(cls, data):
-        if not isinstance(data, dict):
-            return data
-        if data.get("continue_final_message") and data.get("add_generation_prompt"):
-            raise VLLMValidationError(
-                "Cannot set both `continue_final_message` and "
-                "`add_generation_prompt` to True.",
-            )
-        return data
-
-    @model_validator(mode="before")
-    @classmethod
     def drop_prompt_token_ids_with_media(cls, data):
         # The forwarded ids would drop media in ``messages``, so ignore them. Runs
         # before validation, which can turn content into a one-shot iterator.
@@ -1121,7 +1106,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         return data
 
 
-class BatchChatCompletionRequest(OpenAIBaseModel):
+class BatchChatCompletionRequest(ChatGenerationFlagsMixin):
     """Request model for the /v1/chat/completions/batch endpoint.
 
     Accepts the same fields as ChatCompletionRequest except that `messages`
@@ -1179,8 +1164,6 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     early_stopping: bool = False
     structured_outputs: StructuredOutputsParams | None = None
     request_id: str | None = None
-    add_generation_prompt: AddGenerationPromptParam = None
-    continue_final_message: ContinueFinalMessageParam = None
     chat_template: str | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     media_io_kwargs: dict[str, dict[str, Any]] | None = None

@@ -212,10 +212,9 @@ def _build_minimal_metrics_serving_chat(
 ) -> OpenAIServingChat:
     serving = OpenAIServingChat.__new__(OpenAIServingChat)
     config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
-    serving.renderer = HfRenderer(config, tokenizer=MagicMock())
     serving.online_renderer = OnlineRenderer(
         config.model_config,
-        serving.renderer,
+        HfRenderer(config, tokenizer=MagicMock()),
         request_logger=None,
     )
     serving.response_role = "assistant"
@@ -269,7 +268,7 @@ async def _stream_request_outputs(
 async def _collect_metrics_stream_chunks(
     serving: OpenAIServingChat,
     request: ChatCompletionRequest,
-    chat_params: ChatParams,
+    chat_params: ChatParams | None = None,
 ) -> list[dict[str, Any]]:
     chunks: list[dict[str, Any]] = []
     async for line in serving.chat_completion_stream_generator(
@@ -317,7 +316,6 @@ async def test_streaming_chunks_keep_usage_and_metadata(raw):
             conversation=[],
             tokenizer=MagicMock(),
             request_metadata=metadata,
-            chat_params=ChatParams(),
         )
     ]
     if raw:
@@ -373,7 +371,6 @@ async def test_streaming_serialization_failure_emits_error_and_done():
             conversation=[],
             tokenizer=MagicMock(),
             request_metadata=RequestResponseMetadata(request_id="chatcmpl-test"),
-            chat_params=ChatParams(),
         )
     ]
     assert frames[-1] == "data: [DONE]\n\n"
@@ -422,7 +419,6 @@ async def test_streaming_errors_preserve_envelope(raw, failure):
             conversation=[],
             tokenizer=MagicMock(),
             request_metadata=RequestResponseMetadata(request_id="chatcmpl-test"),
-            chat_params=ChatParams(),
         )
     ]
     if raw:
@@ -480,7 +476,6 @@ async def test_chat_per_request_metrics_follow_server_flag():
         conversation=[{"role": "user", "content": "Test"}],
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
-        chat_params=ChatParams(),
     )
     assert not isinstance(disabled_response, ErrorResponse)
     assert disabled_response.metrics is None
@@ -498,7 +493,6 @@ async def test_chat_per_request_metrics_follow_server_flag():
         conversation=[{"role": "user", "content": "Test"}],
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
-        chat_params=ChatParams(),
     )
     assert not isinstance(enabled_response, ErrorResponse)
     assert enabled_response.metrics is not None
@@ -523,7 +517,6 @@ async def test_chat_per_request_metrics_suppressed_for_n_greater_than_one():
         conversation=[{"role": "user", "content": "Test"}],
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
-        chat_params=ChatParams(),
     )
     assert not isinstance(response, ErrorResponse)
     assert response.metrics is None
@@ -648,7 +641,6 @@ async def test_chat_full_generator_parse_runs_off_event_loop():
             conversation=[{"role": "user", "content": "Test"}],
             tokenizer=MagicMock(),
             request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
-            chat_params=ChatParams(),
             parser=parser,
         )
     )
@@ -676,7 +668,6 @@ async def test_chat_streaming_metrics_ride_on_usage_chunk():
             stream=True,
             stream_options={"include_usage": True},
         ),
-        chat_params=ChatParams(),
     )
 
     usage_chunks = [chunk for chunk in chunks if chunk.get("usage")]
@@ -986,7 +977,6 @@ async def test_streaming_reasoning_usage_lifecycle_edges(
         conversation=[{"role": "user", "content": "Test"}],
         tokenizer=MagicMock(),
         request_metadata=metadata,
-        chat_params=ChatParams(),
     )
     chunks: list[object] = []
     outcome = "exhausted"
@@ -1102,7 +1092,6 @@ async def test_streaming_logprobs_kept_when_parser_suppresses_delta(
         conversation=[{"role": "user", "content": "Test"}],
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
-        chat_params=ChatParams(),
     ):
         payload = line.removeprefix("data: ").strip()
         if payload != "[DONE]":
@@ -1224,7 +1213,6 @@ async def test_streaming_first_chunk_reports_prompt_tokens_details():
         conversation=[{"role": "user", "content": "Test"}],
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-details"),
-        chat_params=ChatParams(),
     ):
         raw = line.removeprefix("data: ").strip()
         if raw != "[DONE]" and json.loads(raw).get("usage"):
@@ -2064,7 +2052,7 @@ class TestServingChatWithHarmony:
         )
 
         parser, chat_params = serving_chat.online_renderer.prepare_parser(req)
-        assert chat_params == ChatParams()
+        assert serving_chat.online_renderer.parser_kwargs(chat_params) == {}
 
         result = generator_func(
             request=req,
@@ -2756,7 +2744,6 @@ async def test_streaming_n_gt1_independent_tool_parsers(
         request_metadata=RequestResponseMetadata(
             request_id="test-req",
         ),
-        chat_params=serving_chat.online_renderer.parser_chat_params(request),
     ):
         if not chunk_str.strip() or "data: [DONE]" in chunk_str:
             continue
@@ -3405,7 +3392,7 @@ async def test_non_streaming_finish_reason_matches_tool_calls(
         tools=_TOOL_FINISH_REASON_TOOLS,
         tool_choice=tool_choice,
     )
-    parser, chat_params = online_renderer.prepare_parser(request)
+    parser, _ = online_renderer.prepare_parser(request)
     assert parser is not None
     request_output = RequestOutput(
         request_id="test-req",
@@ -3433,7 +3420,6 @@ async def test_non_streaming_finish_reason_matches_tool_calls(
         conversation=[],
         tokenizer=tokenizer,
         request_metadata=RequestResponseMetadata(request_id="test-req"),
-        chat_params=chat_params,
         parser=parser,
     )
 

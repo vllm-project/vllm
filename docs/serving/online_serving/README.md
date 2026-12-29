@@ -317,8 +317,10 @@ The Rust frontend does not yet support these precedence rules.
 
 #### Argument precedence
 
-For each chat template argument, vLLM generally uses the first non-null value
-in the following order.
+`add_generation_prompt` and `continue_final_message` each accept `true`, `false`,
+or `null`. Omitting a flag or setting it to `null` inherits the next setting.
+An explicit `false` overrides lower-priority values. For each flag, vLLM uses
+the first non-null value in the following order.
 
 1. Top-level request field or offline chat argument, where supported
 2. Request `chat_template_kwargs`

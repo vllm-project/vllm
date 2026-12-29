@@ -39,8 +39,7 @@ def _call_response_role(online: OnlineRenderer, **kwargs) -> str:
         ],
         **kwargs,
     )
-    params = online.parser_chat_params(chat)
-    return online.renderer.get_chat_response_role(chat.messages, "bot", params)
+    return online.get_chat_response_role(chat, "bot")
 
 
 class TestChatResponseRole:
@@ -60,22 +59,11 @@ class TestChatResponseRole:
         online = make_online_renderer("ergo")
         assert _call_response_role(online, **kwargs) == expected
 
-    def test_harmony_always_uses_configured_role(self, make_online_renderer):
+    def test_harmony_without_generation_prompt_uses_configured_role(
+        self, make_online_renderer
+    ):
         online = make_online_renderer(model_type="gpt_oss")
         assert _call_response_role(online, add_generation_prompt=False) == "bot"
-        assert _call_response_role(online, continue_final_message=True) == "bot"
-
-    def test_continuation_without_parser_preserves_role(self, make_online_renderer):
-        online = make_online_renderer("ergo")
-        chat = ChatCompletionRequest(
-            messages=[{"role": "assistant", "content": "prefix"}],
-            continue_final_message=True,
-        )
-        parser, params = online.prepare_parser(chat)
-        assert parser is None
-        assert params.continue_final_message
-        role = online.renderer.get_chat_response_role(chat.messages, "bot", params)
-        assert role == "assistant"
 
     def test_conflicting_prompt_flags_raise(self):
         with pytest.raises(
@@ -118,9 +106,9 @@ class TestEffectiveChatTools:
     ):
         online = make_online_renderer(exclude_tools_when_tool_choice_none=exclude)
         chat = _make_tool_request(tools=_WEATHER_TOOLS, tool_choice=tool_choice)
-        params = online.parser_chat_params(chat)
+        params = online.effective_chat_params(chat)
         assert params.has_tools is has_tools
-        assert "tools" not in params.chat_template_kwargs
+        assert "tools" not in online.parser_kwargs(params)
 
     @pytest.mark.parametrize(
         "tools, exclude, defaults, overrides, has_tools",
@@ -145,10 +133,10 @@ class TestEffectiveChatTools:
             tool_choice="none",
             chat_template_kwargs={"tools": overrides},
         )
-        params = online.parser_chat_params(chat)
+        params = online.effective_chat_params(chat)
         assert params.has_tools is has_tools
         expected = defaults if overrides is None else overrides
-        assert params.chat_template_kwargs["tools"] == expected
+        assert online.parser_kwargs(params)["tools"] == expected
 
     @pytest.mark.asyncio
     async def test_empty_tools_reach_chat_template(self, make_online_renderer):

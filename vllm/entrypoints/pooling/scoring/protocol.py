@@ -40,8 +40,8 @@ class ScoringRequestMixin(PoolingBasicRequestMixin, ClassifyRequestMixin):
         default=None,
         description=(
             "Task instruction prepended to each scored pair via the chat "
-            "template. A non-null value overrides the instruction in "
-            "`chat_template_kwargs`."
+            "template. Equivalent to passing "
+            "chat_template_kwargs={'instruction': ...}."
         ),
     )
     add_special_tokens: bool | None = Field(
@@ -59,9 +59,9 @@ class ScoringRequestMixin(PoolingBasicRequestMixin, ClassifyRequestMixin):
         default=None,
         description=(
             "Additional keyword args to pass to the chat template renderer. "
-            "Request values override server defaults, which override the saved "
-            "model template settings. Both `add_generation_prompt` and "
-            "`continue_final_message` default to false and cannot both be true."
+            "For `add_generation_prompt` and `continue_final_message`, null "
+            "inherits the server or saved template setting. Both flags default "
+            "to false and cannot both be true."
         ),
     )
     # --8<-- [end:scoring-common-params]
@@ -94,11 +94,16 @@ class ScoringRequestMixin(PoolingBasicRequestMixin, ClassifyRequestMixin):
 
     @model_validator(mode="after")
     def _merge_instruction_into_kwargs(self) -> "ScoringRequestMixin":
+        """Fold the top-level `instruction` field into `chat_template_kwargs`.
+
+        This allows callers to use either the convenience field or the generic
+        dict.  Explicit keys inside `chat_template_kwargs` take precedence over
+        the top-level `instruction` field.
+        """
         if self.instruction is not None:
-            self.chat_template_kwargs = {
-                **(self.chat_template_kwargs or {}),
-                "instruction": self.instruction,
-            }
+            merged = dict(self.chat_template_kwargs or {})
+            merged.setdefault("instruction", self.instruction)
+            self.chat_template_kwargs = merged
         return self
 
     def build_tok_params(

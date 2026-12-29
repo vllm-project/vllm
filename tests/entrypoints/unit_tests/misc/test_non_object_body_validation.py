@@ -74,38 +74,34 @@ def test_completion_request_still_validates_dict_bodies():
         CompletionRequest.model_validate({"model": "qwen", "prompt": ""})
 
 
-def test_tokenize_chat_request_still_validates_dict_bodies():
-    with pytest.raises(VLLMValidationError, match="add_generation_prompt"):
-        TokenizeChatRequest.model_validate(
-            {
-                "model": "qwen",
-                "messages": [{"role": "user", "content": "hello"}],
-                "continue_final_message": True,
-                "add_generation_prompt": True,
-            }
+_MESSAGES = [{"role": "user", "content": "hello"}]
+GENERATION_FLAG_MODELS = [
+    (ChatCompletionRequest, {"messages": _MESSAGES}),
+    (BatchChatCompletionRequest, {"messages": [_MESSAGES]}),
+    (TokenizeChatRequest, {"messages": _MESSAGES}),
+    (EmbeddingChatRequest, {"messages": _MESSAGES}),
+    (CohereEmbedRequest, {"texts": ["hello"]}),
+]
+
+
+@pytest.mark.parametrize("request_model,payload", GENERATION_FLAG_MODELS)
+def test_request_models_reject_conflicting_generation_flags(request_model, payload):
+    with pytest.raises(VLLMValidationError, match="Cannot set both"):
+        request_model.model_validate(
+            {**payload, "continue_final_message": True, "add_generation_prompt": True}
         )
 
 
-_MESSAGES = [{"role": "user", "content": "hello"}]
-
-
-@pytest.mark.parametrize(
-    "request_model,payload",
-    [
-        (ChatCompletionRequest, {"messages": _MESSAGES}),
-        (BatchChatCompletionRequest, {"messages": [_MESSAGES]}),
-        (TokenizeChatRequest, {"messages": _MESSAGES}),
-        (EmbeddingChatRequest, {"messages": _MESSAGES}),
-        (CohereEmbedRequest, {"texts": ["hello"]}),
-    ],
-)
+@pytest.mark.parametrize("request_model,payload", GENERATION_FLAG_MODELS)
 @pytest.mark.parametrize("flag", ["add_generation_prompt", "continue_final_message"])
 @pytest.mark.parametrize("value", [0, 1, "false", "true"])
 def test_request_models_reject_coerced_generation_flags(
     request_model, payload, flag, value
 ):
+    flags = {"add_generation_prompt": True, "continue_final_message": True}
+    flags[flag] = value
     with pytest.raises(ValidationError, match=flag):
-        request_model.model_validate({**payload, flag: value})
+        request_model.model_validate({**payload, **flags})
 
 
 @pytest.mark.parametrize(

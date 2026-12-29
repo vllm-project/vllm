@@ -164,6 +164,22 @@ def hf_model(hf_runner):
         yield hf_model
 
 
+def test_tokenize_reports_invalid_flag_before_conflict(server: RemoteOpenAIServer):
+    response = requests.post(
+        server.url_for("tokenize"),
+        json={
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "add_generation_prompt": True,
+            "continue_final_message": "false",
+        },
+        timeout=10,
+    )
+    assert response.status_code == 400, response.text
+    message = response.json()["error"]["message"]
+    assert "continue_final_message" in message and "bool_type" in message
+
+
 def test_cohere_rejects_string_generation_flag(server: RemoteOpenAIServer):
     response = requests.post(
         server.url_for("v2/embed"),

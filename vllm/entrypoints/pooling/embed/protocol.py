@@ -23,10 +23,7 @@ from pydantic import (
 )
 
 from vllm import PoolingParams
-from vllm.entrypoints.generate.base.protocol import (
-    AddGenerationPromptParam,
-    ContinueFinalMessageParam,
-)
+from vllm.entrypoints.generate.base.protocol import ChatGenerationFlagsMixin
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.outputs import PoolingRequestOutput
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
@@ -263,7 +260,7 @@ class CohereEmbedInput(BaseModel):
     content: list[CohereEmbedContent]
 
 
-class CohereEmbedRequest(MultimodalRequestMixin):
+class CohereEmbedRequest(MultimodalRequestMixin, ChatGenerationFlagsMixin):
     model: str | None = None
     user: str | None = None
     request_id: str = Field(
@@ -293,8 +290,6 @@ class CohereEmbedRequest(MultimodalRequestMixin):
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"
     max_tokens: int | None = None
-    add_generation_prompt: AddGenerationPromptParam = None
-    continue_final_message: ContinueFinalMessageParam = None
 
     @model_validator(mode="after")
     def validate_input_fields(self):
@@ -304,11 +299,6 @@ class CohereEmbedRequest(MultimodalRequestMixin):
             raise ValueError(
                 "Exactly one of texts, images, or inputs must be provided, "
                 "and it must be non-empty"
-            )
-        if self.continue_final_message and self.add_generation_prompt:
-            raise ValueError(
-                "Cannot set both `continue_final_message` and "
-                "`add_generation_prompt` to True."
             )
         return self
 
