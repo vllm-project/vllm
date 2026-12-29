@@ -151,6 +151,8 @@ ARG COMMON_WORKDIR
 # (rustc spawns enough concurrent processes to hit RLIMIT_NOFILE otherwise).
 ENV CARGO_BUILD_JOBS=4
 ENV CARGO_NET_RETRY=10
+# Setting this explicitly also applies it to git dependencies, which otherwise have no stall timeout.
+ENV CARGO_HTTP_TIMEOUT=60
 ENV RUSTUP_MAX_RETRIES=10
 
 RUN --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \

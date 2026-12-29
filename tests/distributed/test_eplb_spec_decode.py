@@ -58,7 +58,7 @@ class FakeEplbState:
     instances: list[FakeEplbState] = []
 
     def __init__(self, parallel_config, device: torch.device):
-        self.add_model_calls: list[tuple[object, object, str | None]] = []
+        self.add_model_calls: list[tuple[object, object, str | None, bool]] = []
         FakeEplbState.instances.append(self)
 
     def add_model(
@@ -67,8 +67,9 @@ class FakeEplbState:
         model_config: object,
         *,
         model_name: str | None = None,
+        is_draft: bool = False,
     ) -> None:
-        self.add_model_calls.append((model, model_config, model_name))
+        self.add_model_calls.append((model, model_config, model_name, is_draft))
 
 
 @pytest.fixture
@@ -195,6 +196,7 @@ def test_eplb_registers_dspark_draft_when_supported(
             draft,
             dspark_vllm_config.speculative_config.draft_model_config,
             "dspark (draft)",
+            True,
         )
     ]
     assert speculator.eplb_state is controller.state
