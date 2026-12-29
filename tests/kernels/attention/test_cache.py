@@ -161,6 +161,9 @@ def test_fused_context_kv_cache_update_preserves_backend_fallback(
         fused_kv_cache_update,
     )
 
+    if not FlashAttentionBackend.supports_kv_cache_dtype(cache_dtype):
+        pytest.skip(f"FlashAttention does not support {cache_dtype} KV cache here")
+
     attn = Attention(
         2,
         128,
