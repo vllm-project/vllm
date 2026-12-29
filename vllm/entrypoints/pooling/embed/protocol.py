@@ -23,7 +23,10 @@ from pydantic import (
 )
 
 from vllm import PoolingParams
-from vllm.entrypoints.generate.base.protocol import ContinueFinalMessageParam
+from vllm.entrypoints.generate.base.protocol import (
+    AddGenerationPromptParam,
+    ContinueFinalMessageParam,
+)
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.outputs import PoolingRequestOutput
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
@@ -36,7 +39,6 @@ from ..base.protocol import (
     EmbeddingTokenizeParamsMixin,
     EmbedRequestMixin,
     MultimodalRequestMixin,
-    PoolingAddGenerationPromptParam,
     PoolingBasicRequestMixin,
     reject_removed_pooling_parameters,
 )
@@ -291,7 +293,7 @@ class CohereEmbedRequest(MultimodalRequestMixin):
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"
     max_tokens: int | None = None
-    add_generation_prompt: PoolingAddGenerationPromptParam = None
+    add_generation_prompt: AddGenerationPromptParam = None
     continue_final_message: ContinueFinalMessageParam = None
 
     @model_validator(mode="after")

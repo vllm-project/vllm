@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, model_validator
 
 from vllm import envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
+    AddGenerationPromptParam,
     ContinueFinalMessageParam,
     validate_cache_salt,
 )
@@ -272,22 +273,9 @@ class CompletionRequestMixin(OpenAIBaseModel):
         return data
 
 
-PoolingAddGenerationPromptParam: TypeAlias = Annotated[
-    bool | None,
-    Field(
-        description=(
-            "If true, add a generation prompt to start a new assistant message. "
-            "If omitted or null, inherit the template setting. "
-            "Defaults to false for pooling and true for generation unless "
-            "continuing the final message."
-        ),
-    ),
-]
-
-
 class ChatRequestOptionsMixin(OpenAIBaseModel):
     # --8<-- [start:chat-extra-params]
-    add_generation_prompt: PoolingAddGenerationPromptParam = None
+    add_generation_prompt: AddGenerationPromptParam = None
     continue_final_message: ContinueFinalMessageParam = None
     add_special_tokens: bool | None = Field(
         default=None,
@@ -346,7 +334,6 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
             chat_template_kwargs=self.chat_template_kwargs,
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
-            default_add_generation_prompt=False,
         )
 
 

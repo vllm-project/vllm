@@ -45,7 +45,8 @@ AddGenerationPromptParam: TypeAlias = Annotated[
         description=(
             "If true, add a generation prompt to start a new assistant message. "
             "If omitted or null, inherit the template setting. "
-            "Defaults to true unless continuing the final message."
+            "Defaults to false for pooling and true for generation unless "
+            "continuing the final message."
         ),
     ),
 ]

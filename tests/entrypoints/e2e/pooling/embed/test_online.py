@@ -447,6 +447,18 @@ async def test_chat_request(
     chat_response.raise_for_status()
     chat_embeddings = EmbeddingResponse.model_validate(chat_response.json())
 
+    def tokenize_count(**flags):
+        response = requests.post(
+            server.url_for("tokenize"),
+            json={"model": model_name, "messages": messages, **flags},
+        )
+        response.raise_for_status()
+        return response.json()["count"]
+
+    default_count = chat_embeddings.usage.prompt_tokens
+    assert tokenize_count() == default_count
+    assert tokenize_count(add_generation_prompt=None) == default_count
+
     tokenizer = get_tokenizer(tokenizer_name=model_name)
     prompt = tokenizer.apply_chat_template(
         messages,
@@ -492,7 +504,14 @@ async def test_chat_request(
     assert output.object == "list"
     assert len(output.data) == 1
     assert output.model == MODEL_NAME
-    assert output.usage.prompt_tokens == len(
+    prompt_count = output.usage.prompt_tokens
+    assert prompt_count > default_count
+    assert tokenize_count(add_generation_prompt=True) == prompt_count
+    assert (
+        tokenize_count(chat_template_kwargs={"add_generation_prompt": True})
+        == prompt_count
+    )
+    assert prompt_count == len(
         tokenizer.apply_chat_template(
             messages,
             chat_template=DUMMY_CHAT_TEMPLATE,

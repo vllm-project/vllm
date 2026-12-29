@@ -4,6 +4,7 @@
 import numpy as np
 import pytest
 
+from tests.config_utils import create_test_vllm_config
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
@@ -183,9 +184,22 @@ class TestResolveChatParamsContentFormat:
 
 
 class TestResolveChatParamsGenerationFlags:
-    def test_task_default_must_be_boolean(self) -> None:
-        with pytest.raises(TypeError, match="default_add_generation_prompt"):
-            RawChatParams(default_add_generation_prompt=None)  # type: ignore[arg-type]
+    @pytest.mark.parametrize(
+        "runner, default", [("generate", True), ("pooling", False)]
+    )
+    def test_generation_prompt_follows_runner(self, runner, default, request) -> None:
+        config = create_test_vllm_config(model_config_kwargs={"runner": runner})
+        renderer = HfRenderer(config, tokenizer=None)
+        request.addfinalizer(renderer.shutdown)
+        params = renderer.resolve_chat_params(RawChatParams())
+        assert params.add_generation_prompt is default
+        assert params.continue_final_message is False
+
+        override = RawChatParams(
+            chat_template_kwargs={"add_generation_prompt": not default}
+        )
+        params = renderer.resolve_chat_params(override)
+        assert params.add_generation_prompt is (not default)
 
     def test_implicit_generation_prompt(self) -> None:
         resolved = RawChatParams().resolve(ChatTemplateConfig())
@@ -216,15 +230,6 @@ class TestResolveChatParamsGenerationFlags:
     @pytest.mark.parametrize(
         ("request_flags", "expected"),
         [
-            ({"default_add_generation_prompt": False}, (False, False)),
-            ({"default_add_generation_prompt": True}, (True, False)),
-            (
-                {
-                    "default_add_generation_prompt": False,
-                    "chat_template_kwargs": {"add_generation_prompt": True},
-                },
-                (True, False),
-            ),
             ({"continue_final_message": True}, (False, True)),
             ({"chat_template_kwargs": {"continue_final_message": True}}, (False, True)),
             (

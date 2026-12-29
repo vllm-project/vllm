@@ -868,7 +868,6 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 chat_template=chat_template,
                 chat_template_content_format=chat_template_content_format or "auto",
                 chat_template_kwargs=chat_template_kwargs,
-                default_add_generation_prompt=False,
             ),
             template_config=template_config,
         )
