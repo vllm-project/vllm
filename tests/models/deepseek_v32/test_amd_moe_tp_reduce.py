@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The ROCm DeepSeek-V3.2 decoder leaves its MoE output to the TP all-reduce of
 the next fused norm, so the outputs of the TP ranks must add up to the MoE output
-exactly once, with and without sequence-parallel MoE. The aux hidden states
-for EAGLE3-style drafts hold that full state on every TP rank."""
+exactly once, with and without sequence-parallel MoE. With sequence
+parallelism each TP rank keeps only its own rows, with no all-gather, for any
+token count. The aux hidden states for EAGLE3-style drafts hold that full state
+on every TP rank."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -75,7 +77,11 @@ class _Experts(nn.Module):
         return output.chunk(world_size)[dist.get_rank()]
 
 
-def _run_decoder(rank: int, dp_size: int, port: int) -> None:
+def _no_all_gather(*args, **kwargs):
+    raise AssertionError("the decoder keeps its own rows without an all-gather")
+
+
+def _run_decoder(rank: int, dp_size: int, num_tokens: int, port: int) -> None:
     world_size = TP * dp_size
     dist.init_process_group(
         "gloo",
@@ -132,6 +138,10 @@ def _run_decoder(rank: int, dp_size: int, port: int) -> None:
         patch.object(
             deepseek_v2, "sequence_parallel_chunk", sequence_parallel_chunk_impl
         ),
+        patch.object(
+            amd_model, "sequence_parallel_chunk", sequence_parallel_chunk_impl
+        ),
+        patch.object(deepseek_v2, "tensor_model_parallel_all_gather", _no_all_gather),
     ):
         layer = amd_model.DeepseekV32DecoderLayer(
             SimpleNamespace(quant_config=None, parallel_config=None),
@@ -141,7 +151,6 @@ def _run_decoder(rank: int, dp_size: int, port: int) -> None:
 
         # Each DP rank runs its own batch; its TP ranks hold the same rows.
         torch.manual_seed(rank // TP)
-        num_tokens = 5  # not a multiple of TP, so sequence parallelism pads
         x = torch.randn(num_tokens, HIDDEN)
         hidden_states, residual = layer(torch.arange(num_tokens), x, None)
 
@@ -162,6 +171,12 @@ def _run_decoder(rank: int, dp_size: int, port: int) -> None:
     dist.destroy_process_group()
 
 
+# 1 token: the last rank's rows are padding only; 5: not a multiple of TP.
+@pytest.mark.parametrize("num_tokens", [1, 5, 6])
 @pytest.mark.parametrize("dp_size", [1, 2], ids=["tp2", "tp2-dp2-ep4"])
-def test_moe_output_is_counted_once(dp_size: int) -> None:
-    mp.spawn(_run_decoder, args=(dp_size, get_open_port()), nprocs=TP * dp_size)
+def test_moe_output_is_counted_once(dp_size: int, num_tokens: int) -> None:
+    mp.spawn(
+        _run_decoder,
+        args=(dp_size, num_tokens, get_open_port()),
+        nprocs=TP * dp_size,
+    )
