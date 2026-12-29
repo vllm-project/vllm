@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -446,3 +447,56 @@ def test_count_warmup_iterations_counts_each_fp8_einsum_shape_once(
     model = SimpleNamespace(modules=lambda: iter(layers))
 
     assert deep_gemm_warmup._count_warmup_iterations(model, 3) == 3
+
+
+def test_precompile_reserves_cpu_for_each_tp_worker():
+    from vllm.model_executor.warmup.deep_gemm_precompile import precompile_threads
+
+    assert precompile_threads(requested=0, available=16, tp_size=1) == 0
+    assert precompile_threads(requested=16, available=3, tp_size=2) == 0
+    assert precompile_threads(requested=16, available=4, tp_size=2) == 2
+    assert precompile_threads(requested=4, available=16, tp_size=1) == 4
+
+
+def test_precompile_hint_tracks_plan_and_cache_changes(tmp_path):
+    from vllm.model_executor.warmup.deep_gemm_precompile import (
+        needs_precompile,
+        precompile_hint,
+    )
+
+    plan = "fp8-2048"
+    assert needs_precompile(tmp_path, plan)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "unrelated").mkdir()
+    assert needs_precompile(tmp_path, plan)
+    hint = precompile_hint(tmp_path, plan)
+    assert hint is not None
+    (tmp_path / ".vllm_precompile").write_text(hint)
+    assert not needs_precompile(tmp_path, plan)
+    assert needs_precompile(tmp_path, "fp8-4096")
+    (cache / "unrelated").rmdir()
+    cache.rmdir()
+    assert needs_precompile(tmp_path, plan)
+
+
+@pytest.mark.parametrize("timeout", [0, 10])
+def test_failed_or_timed_out_precompile_is_reaped(timeout):
+    from vllm.model_executor.warmup.deep_gemm_precompile import wait_for_precompile
+
+    code = "import time; time.sleep(30)" if timeout == 0 else "import sys; sys.exit(1)"
+    proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+    with wait_for_precompile(proc, timeout=timeout):
+        pass
+    assert proc.returncode is not None and proc.returncode != 0
+
+
+def test_loading_error_propagates_after_stopping_precompile():
+    from vllm.model_executor.warmup.deep_gemm_precompile import wait_for_precompile
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    with pytest.raises(RuntimeError, match="load failed"), wait_for_precompile(proc):
+        raise RuntimeError("load failed")
+    assert proc.returncode is not None

@@ -226,6 +226,7 @@ if TYPE_CHECKING:
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
+    VLLM_DEEP_GEMM_PRECOMPILE_THREADS: int = 0
     VLLM_DEEP_GEMM_WARMUP: Literal[
         "skip",
         "full",
@@ -1829,6 +1830,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "relax",
         ],
     ),
+    # Opt in to a separate dry-run compiler for single-node SM90
+    # block FP8 deployments. Zero keeps the normal warmup path.
+    "VLLM_DEEP_GEMM_PRECOMPILE_THREADS": lambda: int(
+        os.getenv("VLLM_DEEP_GEMM_PRECOMPILE_THREADS", "0")
+    ),
     # Whether to use fused grouped_topk used for MoE expert selection.
     "VLLM_USE_FUSED_MOE_GROUPED_TOPK": lambda: bool(
         int(os.getenv("VLLM_USE_FUSED_MOE_GROUPED_TOPK", "1"))
@@ -2648,6 +2654,7 @@ def compile_factors() -> dict[str, object]:
         "MAX_JOBS",
         "VLLM_PP_TRANSPORT",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
+        "VLLM_DEEP_GEMM_PRECOMPILE_THREADS",
         # Capture warmup frequency does not change the compiled model.
         "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME",
         "VLLM_RPC_BASE_PATH",
