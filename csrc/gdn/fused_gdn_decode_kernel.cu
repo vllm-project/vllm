@@ -118,6 +118,17 @@ constexpr int kChunkV = 32;
 constexpr int kNumChunks = kDimV / kChunkV;
 constexpr int kRowsPerWarp = kChunkV / kWarps;
 constexpr int kTokenPasses = (kMaxMtpTokens + kWarps - 1) / kWarps;
+// Deferred spec state, in the layout of the Triton spec decode kernel
+// (fused_sigmoid_gating.py) so either kernel can continue the other's step:
+// slot 0 holds the state after the first token, and slot 1 holds one record
+// per later token and (value head, block of kStashBlockV V rows): the raw k,
+// the raw v of the block, and the raw a and b.
+constexpr int kStashBlockV = 16;
+constexpr int kStashBlocks = kDimV / kStashBlockV;
+constexpr int kStashWidth = kDimK + kStashBlockV + 2;
+// One state slot has room for the records of kMaxDeferTokens - 1 tokens.
+constexpr int kMaxDeferTokens =
+    1 + kDimV * kDimK / (kStashBlocks * kStashWidth);
 
 // Dynamic shared memory holds one per token of the launch's window.
 struct alignas(16) TokenSmem {
@@ -128,6 +139,17 @@ struct alignas(16) TokenSmem {
   float decay;
   float beta;
   float sum_square;
+};
+
+// One replayed record of the deferred spec state, prepared once per CTA: the
+// normalized k, the record's v for the CTA's SliceV rows, and the decay and
+// beta of the token.
+template <int SliceV>
+struct alignas(16) ReplaySmem {
+  float k[kDimK];
+  float v[SliceV];
+  float decay;
+  float beta;
 };
 
 __device__ __forceinline__ float sigmoid_fast(float x) {
@@ -175,11 +197,39 @@ __device__ __forceinline__ Sum2 warp_reduce_sum_pair(float x, float y) {
   return {x, y};
 }
 
+// Reduces four per-lane partial sums (one per V row of a warp) over the warp
+// in 6 shuffles instead of 20. Each value takes the same xor 16/8/4/2/1 tree
+// as warp_reduce_sum, so the sums are bit-identical. Afterwards lane l holds
+// the sum of value 2 * ((l >> 4) & 1) + ((l >> 3) & 1); see reduce4_owner.
+__device__ __forceinline__ float warp_transpose_reduce4(float v0, float v1,
+                                                        float v2, float v3,
+                                                        int lane) {
+  const bool upper16 = lane & 16;
+  float pair0 = upper16 ? v2 : v0;
+  float pair1 = upper16 ? v3 : v1;
+  pair0 += __shfl_xor_sync(0xffffffffu, upper16 ? v0 : v2, 16);
+  pair1 += __shfl_xor_sync(0xffffffffu, upper16 ? v1 : v3, 16);
+  const bool upper8 = lane & 8;
+  float sum = upper8 ? pair1 : pair0;
+  sum += __shfl_xor_sync(0xffffffffu, upper8 ? pair0 : pair1, 8);
+  sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+  sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+  sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+  return sum;
+}
+
+// First lane that holds the sum of value `row` after warp_transpose_reduce4.
+__device__ __forceinline__ int reduce4_owner(int row) {
+  return (row >> 1) * 16 + (row & 1) * 8;
+}
+
 // SplitV > 1 splits the V rows of one (request, value head) over a cluster of
 // SplitV CTAs along blockIdx.z, so small batches fill more SMs. The gated
 // RMSNorm over V then needs the partial sums of the other CTAs (via DSMEM).
+// Deferred selects the deferred spec state stores (FP32 state only); the
+// per-token stores keep their own instantiation.
 template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate,
-          int SplitV>
+          int SplitV, bool Deferred>
 __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     const __nv_bfloat16* __restrict__ mixed_qkv,
     const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
@@ -216,10 +266,12 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   }
 
   const int accepted = num_accepted_tokens[request];
-  const int source_slot =
-      accepted > 0 && accepted <= state_indices_width
-          ? state_indices[request * state_indices_width + accepted - 1]
-          : 0;
+  const int* row_slots = state_indices + request * state_indices_width;
+  // The host only allows deferral for an FP32 state with at least two slots.
+  constexpr bool defer = std::is_same_v<StateT, float> && Deferred;
+  const int source_slot = accepted > 0 && accepted <= state_indices_width
+                              ? row_slots[defer ? 0 : accepted - 1]
+                              : 0;
   if (source_slot <= 0 || num_tokens > state_indices_width) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     cudaGridDependencySynchronize();
@@ -241,6 +293,17 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   StateT* source_state =
       state + static_cast<int64_t>(source_slot) * strides.state_slot +
       value_head * kDimV * kDimK;
+  float* stash = nullptr;
+  int64_t stash_stride = 0;
+  int num_replay = 0;
+  if (defer) {
+    stash =
+        reinterpret_cast<float*>(state + static_cast<int64_t>(row_slots[1]) *
+                                             strides.state_slot) +
+        value_head * kStashBlocks * kStashWidth;
+    stash_stride = static_cast<int64_t>(HV) * kStashBlocks * kStashWidth;
+    num_replay = accepted - 1;
+  }
   copy_state_chunk<StateT, kChunkV, kDimK, 2>(
       &shared_state[0][0][0], source_state, first_chunk, tid, kThreads);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -249,6 +312,50 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   // cudaLaunchAttributeProgrammaticStreamSerialization.
   cudaGridDependencySynchronize();
 #endif
+
+  // Deferral only: prepare each accepted record once, one warp per record,
+  // with the same arithmetic the replay used to repeat for every chunk. Every
+  // V block of a record holds the same raw k, a and b, so the first block of
+  // the slice serves the whole CTA. The token setup below overwrites these
+  // records, hence the barrier.
+  ReplaySmem<kSliceV>* replay =
+      reinterpret_cast<ReplaySmem<kSliceV>*>(tokens + state_indices_width);
+  if constexpr (defer) {
+    for (int r = warp; r < num_replay; r += kWarps) {
+      const float* records = stash + r * stash_stride;
+      const float* record =
+          records + (slice_begin / kStashBlockV) * kStashWidth;
+      float k_raw[4];
+      float k_square = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        k_raw[i] = record[lane + i * 32];
+        k_square += k_raw[i] * k_raw[i];
+      }
+      k_square = warp_reduce_sum(k_square);
+      const float k_scale = __shfl_sync(
+          0xffffffffu, lane == 0 ? rsqrtf(k_square + 1.0e-6f) : 0.0f, 0);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        replay[r].k[lane + i * 32] = k_raw[i] * k_scale;
+      }
+      for (int value = slice_begin + lane; value < slice_begin + kSliceV;
+           value += 32) {
+        replay[r].v[value - slice_begin] =
+            records[(value / kStashBlockV) * kStashWidth + kDimK +
+                    value % kStashBlockV];
+      }
+      if (lane == 0) {
+        const float g =
+            -__expf(a_log[value_head]) *
+            softplus_fast(record[kDimK + kStashBlockV] +
+                          load_dt_bias(dt_bias, value_head, dt_bias_type));
+        replay[r].decay = __expf(g);
+        replay[r].beta = sigmoid_fast(record[kDimK + kStashBlockV + 1]);
+      }
+    }
+    __syncthreads();
+  }
 
   // One warp per token. kMaxMtpTokens exceeds kWarps, so warps stride.
   // kTokenPasses bounds the trip count, so the compiler unrolls the passes.
@@ -259,6 +366,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     const int64_t mixed_base = static_cast<int64_t>(token) * strides.mixed_row;
     float q_values[4];
     float k_values[4];
+    __nv_bfloat16 v_values[4];
     float q_square = 0.0f;
     float k_square = 0.0f;
 #pragma unroll
@@ -268,10 +376,33 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
           __bfloat162float(mixed_qkv[mixed_base + key_head * kDimK + dim]);
       k_values[i] = __bfloat162float(
           mixed_qkv[mixed_base + H * kDimK + key_head * kDimK + dim]);
-      tokens[t].v[dim] =
+      v_values[i] =
           mixed_qkv[mixed_base + 2 * H * kDimK + value_head * kDimV + dim];
+      tokens[t].v[dim] = v_values[i];
       q_square += q_values[i] * q_values[i];
       k_square += k_values[i] * k_values[i];
+    }
+    // Record each later token for the next step: its raw k, the raw v of the
+    // block and its raw a and b, in every V block of this CTA's slice. CTAs of
+    // a split write disjoint blocks.
+    if (defer && t > 0) {
+      float* record = stash + (t - 1) * stash_stride;
+#pragma unroll
+      for (int j = 0; j < kSliceV / kStashBlockV; ++j) {
+        const int block = slice_begin / kStashBlockV + j;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          record[block * kStashWidth + lane + i * 32] = k_values[i];
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int dim = lane + i * 32;
+        if (dim >= slice_begin && dim < slice_begin + kSliceV) {
+          record[(dim / kStashBlockV) * kStashWidth + kDimK +
+                 dim % kStashBlockV] = __bfloat162float(v_values[i]);
+        }
+      }
     }
     const Sum2 qk_sums = warp_reduce_sum_pair(q_square, k_square);
     const float q_scale = __shfl_sync(
@@ -294,6 +425,15 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
                                                            dt_bias_type));
       tokens[t].decay = __expf(g);
       tokens[t].beta = sigmoid_fast(b_value);
+      if (defer && t > 0) {
+        float* record = stash + (t - 1) * stash_stride;
+#pragma unroll
+        for (int j = 0; j < kSliceV / kStashBlockV; ++j) {
+          const int block = slice_begin / kStashBlockV + j;
+          record[block * kStashWidth + kDimK + kStashBlockV] = a_value;
+          record[block * kStashWidth + kDimK + kStashBlockV + 1] = b_value;
+        }
+      }
     }
   }
   __syncthreads();
@@ -326,6 +466,43 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       h[row][3] = state_value.w;
     }
 
+    // Replay the accepted records with the same arithmetic as the token loop
+    // below (and as the token setup for k, decay and beta), so the state is
+    // bit-identical to the one a per-token store would have kept.
+    for (int r = 0; r < num_replay; ++r) {
+      const float4 k4 = *reinterpret_cast<const float4*>(&replay[r].k[k_base]);
+      const float k_values[4] = {k4.x, k4.y, k4.z, k4.w};
+      const float decay = replay[r].decay;
+      const float beta = replay[r].beta;
+
+      float dot_hk[kRowsPerWarp] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int row = 0; row < kRowsPerWarp; ++row) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          h[row][i] *= decay;
+          dot_hk[row] += h[row][i] * k_values[i];
+        }
+      }
+      const float hk = warp_transpose_reduce4(dot_hk[0], dot_hk[1], dot_hk[2],
+                                              dot_hk[3], lane);
+      float reduced_hk[kRowsPerWarp];
+#pragma unroll
+      for (int row = 0; row < kRowsPerWarp; ++row) {
+        reduced_hk[row] = __shfl_sync(0xffffffffu, hk, reduce4_owner(row));
+      }
+#pragma unroll
+      for (int row = 0; row < kRowsPerWarp; ++row) {
+        const int value = chunk * kChunkV + rows[row];
+        const float v_value = replay[r].v[value - slice_begin];
+        const float delta = (v_value - reduced_hk[row]) * beta;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          h[row][i] += k_values[i] * delta;
+        }
+      }
+    }
+
     for (int t = 0; t < num_tokens; ++t) {
       const float4 q4 = *reinterpret_cast<const float4*>(&tokens[t].q[k_base]);
       const float4 k4 = *reinterpret_cast<const float4*>(&tokens[t].k[k_base]);
@@ -341,10 +518,22 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
           dot_hk[row] += h[row][i] * k_values[i];
         }
       }
-      const Sum2 dot_hk_01 = warp_reduce_sum_pair(dot_hk[0], dot_hk[1]);
-      const Sum2 dot_hk_23 = warp_reduce_sum_pair(dot_hk[2], dot_hk[3]);
-      const float reduced_hk[kRowsPerWarp] = {dot_hk_01.x, dot_hk_01.y,
-                                              dot_hk_23.x, dot_hk_23.y};
+      float reduced_hk[kRowsPerWarp];
+      if constexpr (defer) {
+        const float hk = warp_transpose_reduce4(dot_hk[0], dot_hk[1], dot_hk[2],
+                                                dot_hk[3], lane);
+#pragma unroll
+        for (int row = 0; row < kRowsPerWarp; ++row) {
+          reduced_hk[row] = __shfl_sync(0xffffffffu, hk, reduce4_owner(row));
+        }
+      } else {
+        const Sum2 dot_hk_01 = warp_reduce_sum_pair(dot_hk[0], dot_hk[1]);
+        const Sum2 dot_hk_23 = warp_reduce_sum_pair(dot_hk[2], dot_hk[3]);
+        reduced_hk[0] = dot_hk_01.x;
+        reduced_hk[1] = dot_hk_01.y;
+        reduced_hk[2] = dot_hk_23.x;
+        reduced_hk[3] = dot_hk_23.y;
+      }
 
       float dot_hq[kRowsPerWarp] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -359,21 +548,31 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
           dot_hq[row] += h[row][i] * q_values[i];
         }
       }
-      const Sum2 dot_hq_01 = warp_reduce_sum_pair(dot_hq[0], dot_hq[1]);
-      const Sum2 dot_hq_23 = warp_reduce_sum_pair(dot_hq[2], dot_hq[3]);
-      if (lane == 0) {
-        tokens[t].out[chunk * kChunkV + rows[0]] =
-            __float2bfloat16(dot_hq_01.x);
-        tokens[t].out[chunk * kChunkV + rows[1]] =
-            __float2bfloat16(dot_hq_01.y);
-        tokens[t].out[chunk * kChunkV + rows[2]] =
-            __float2bfloat16(dot_hq_23.x);
-        tokens[t].out[chunk * kChunkV + rows[3]] =
-            __float2bfloat16(dot_hq_23.y);
+      if constexpr (defer) {
+        const float hq = warp_transpose_reduce4(dot_hq[0], dot_hq[1], dot_hq[2],
+                                                dot_hq[3], lane);
+        if ((lane & 7) == 0) {
+          const int row = 2 * ((lane >> 4) & 1) + ((lane >> 3) & 1);
+          tokens[t].out[chunk * kChunkV + warp + row * kWarps] =
+              __float2bfloat16(hq);
+        }
+      } else {
+        const Sum2 dot_hq_01 = warp_reduce_sum_pair(dot_hq[0], dot_hq[1]);
+        const Sum2 dot_hq_23 = warp_reduce_sum_pair(dot_hq[2], dot_hq[3]);
+        if (lane == 0) {
+          tokens[t].out[chunk * kChunkV + rows[0]] =
+              __float2bfloat16(dot_hq_01.x);
+          tokens[t].out[chunk * kChunkV + rows[1]] =
+              __float2bfloat16(dot_hq_01.y);
+          tokens[t].out[chunk * kChunkV + rows[2]] =
+              __float2bfloat16(dot_hq_23.x);
+          tokens[t].out[chunk * kChunkV + rows[3]] =
+              __float2bfloat16(dot_hq_23.y);
+        }
       }
 
       const int destination_slot =
-          state_indices[request * state_indices_width + t];
+          defer ? (t == 0 ? row_slots[0] : 0) : row_slots[t];
       if (destination_slot > 0) {
         StateT* destination_state =
             state +
@@ -471,17 +670,21 @@ int choose_split_v(int num_blocks, int cta_smem_bytes, int major, int num_sms,
 }
 
 template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate,
-          int SplitV, typename... Args>
+          int SplitV, bool Deferred, typename... Args>
 cudaError_t launch_split(dim3 grid, cudaStream_t stream, int token_smem_bytes,
-                         bool launch_pdl, Args... args) {
+                         bool launch_pdl, int num_replay_slots, Args... args) {
   const auto kernel =
       gdn_decode_post_conv_mtp_kernel<StateT, ValueHeadsPerKeyHead, SigmoidGate,
-                                      SplitV>;
+                                      SplitV, Deferred>;
+  // Deferral prepares up to kMaxDeferTokens - 1 records after the tokens.
+  constexpr int kReplayBytes = sizeof(ReplaySmem<kDimV / SplitV>);
+  constexpr int kMaxReplayBytes =
+      Deferred ? (kMaxDeferTokens - 1) * kReplayBytes : 0;
   // With the state chunks, a full window exceeds the default 48 KB per CTA.
   const cudaError_t error =
       cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           kMaxMtpTokens * sizeof(TokenSmem));
+                           kMaxMtpTokens * sizeof(TokenSmem) + kMaxReplayBytes);
   if (error != cudaSuccess) {
     return error;
   }
@@ -501,7 +704,8 @@ cudaError_t launch_split(dim3 grid, cudaStream_t stream, int token_smem_bytes,
   cudaLaunchConfig_t config{};
   config.gridDim = grid;
   config.blockDim = dim3(kThreads);
-  config.dynamicSmemBytes = token_smem_bytes;
+  config.dynamicSmemBytes =
+      token_smem_bytes + (Deferred ? num_replay_slots * kReplayBytes : 0);
   config.stream = stream;
   config.attrs = num_attrs > 0 ? attributes : nullptr;
   config.numAttrs = num_attrs;
@@ -518,7 +722,8 @@ void launch_gdn_decode_post_conv_mtp(
     torch::stable::Tensor& state, torch::stable::Tensor const& norm_weight,
     torch::stable::Tensor& out, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const __nv_bfloat16* output_gate, int num_key_heads, int num_value_heads,
-    double scale, double norm_eps, GdnDecodeStrides strides, bool enable_pdl) {
+    double scale, double norm_eps, GdnDecodeStrides strides, bool enable_pdl,
+    bool defer_spec_state) {
   using torch::headeronly::ScalarType;
 
   const auto dt_bias_scalar_type = dt_bias.scalar_type();
@@ -534,6 +739,9 @@ void launch_gdn_decode_post_conv_mtp(
   const int num_requests = static_cast<int>(state_indices.size(0));
   const int token_smem_bytes =
       static_cast<int>(state_indices.size(1) * sizeof(TokenSmem));
+  // At most S - 1 records are replayed. The V split is chosen without them,
+  // so it stays the one the per-token stores use.
+  const int num_replay_slots = static_cast<int>(state_indices.size(1)) - 1;
   constexpr int kStateSmemBytes = 2 * kChunkV * kDimK * sizeof(StateT);
   int major = 0, num_sms = 0;
   cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
@@ -569,11 +777,13 @@ void launch_gdn_decode_post_conv_mtp(
       return;
     }
   }
-  const auto launch = [&]<int SplitV>() {
-    return launch_split<StateT, ValueHeadsPerKeyHead, SigmoidGate, SplitV>(
+  const auto launch = [&]<int SplitV, bool Deferred>() {
+    return launch_split<StateT, ValueHeadsPerKeyHead, SigmoidGate, SplitV,
+                        Deferred>(
         dim3(num_requests, num_value_heads, SplitV), stream, token_smem_bytes,
-        launch_pdl, static_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()), a,
-        b, static_cast<const float*>(a_log.data_ptr()), dt_bias.data_ptr(),
+        launch_pdl, num_replay_slots,
+        static_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()), a, b,
+        static_cast<const float*>(a_log.data_ptr()), dt_bias.data_ptr(),
         static_cast<const int*>(state_indices.data_ptr()),
         static_cast<const int*>(cu_seqlens.data_ptr()),
         static_cast<const int*>(num_accepted_tokens.data_ptr()),
@@ -583,9 +793,19 @@ void launch_gdn_decode_post_conv_mtp(
         dt_bias_type, norm_weight.scalar_type() == ScalarType::BFloat16,
         static_cast<float>(scale), static_cast<float>(norm_eps), strides);
   };
-  const cudaError_t error = split_v == 4   ? launch.template operator()<4>()
-                            : split_v == 2 ? launch.template operator()<2>()
-                                           : launch.template operator()<1>();
+  // The host only allows deferral for an FP32 state.
+  const auto launch_mode = [&]<int SplitV>() {
+    if constexpr (std::is_same_v<StateT, float>) {
+      if (defer_spec_state) {
+        return launch.template operator()<SplitV, true>();
+      }
+    }
+    return launch.template operator()<SplitV, false>();
+  };
+  const cudaError_t error = split_v == 4 ? launch_mode.template operator()<4>()
+                            : split_v == 2
+                                ? launch_mode.template operator()<2>()
+                                : launch_mode.template operator()<1>();
   STD_TORCH_CHECK(error == cudaSuccess,
                   "GDN decode MTP post-conv kernel launch failed: ",
                   cudaGetErrorString(error));
@@ -603,7 +823,7 @@ void fused_gdn_decode_post_conv_mtp(
     torch::stable::Tensor& state, torch::stable::Tensor const& output_gate,
     torch::stable::Tensor const& norm_weight, torch::stable::Tensor& out,
     double scale, double norm_eps, const std::string& output_gate_activation,
-    bool enable_pdl) {
+    bool enable_pdl, bool defer_spec_state) {
   using torch::headeronly::ScalarType;
 
   STD_TORCH_CHECK(
@@ -722,6 +942,12 @@ void fused_gdn_decode_post_conv_mtp(
                   "output_gate head rows must be contiguous");
   STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
   STD_TORCH_CHECK(norm_eps >= 0.0, "norm_eps must be non-negative");
+  STD_TORCH_CHECK(
+      !defer_spec_state || (state_scalar_type == ScalarType::Float &&
+                            state_indices.size(1) > 1 &&
+                            state_indices.size(1) <= kMaxDeferTokens),
+      "deferred spec state needs an FP32 state and 2 <= S <= ",
+      kMaxDeferTokens);
 
   const GdnDecodeStrides strides{mixed_qkv.stride(0), a.stride(0), b.stride(0),
                                  output_gate.stride(0), state.stride(0)};
@@ -735,7 +961,7 @@ void fused_gdn_decode_post_conv_mtp(
         mixed_qkv, a_log, dt_bias, state_indices, cu_seqlens,
         num_accepted_tokens, state, norm_weight, out, a_ptr, b_ptr,
         output_gate_ptr, num_key_heads, num_value_heads, scale, norm_eps,
-        strides, enable_pdl);
+        strides, enable_pdl, defer_spec_state);
   };
   const auto dispatch_state_type = [&]<int ValueHeadsPerKeyHead>() {
     if (state_scalar_type == ScalarType::Float) {
