@@ -1234,6 +1234,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         state_dtype, ring_dtype = state.dtype, d_ring.dtype
         num_v_heads, head_v_dim, head_k_dim = state.shape[1:]
         num_k_heads, ring_buffer_len = k_ring.size(1), d_ring.size(2)
+        logical_window = self.replayssm_buffer_len
+        assert logical_window is not None
 
         def materialize(num_reqs: int) -> None:
             gdn_replayssm_materialize(
@@ -1247,6 +1249,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 head_k_dim=head_k_dim,
                 head_v_dim=head_v_dim,
                 ring_buffer_len=ring_buffer_len,
+                logical_window=logical_window,
             )
 
         return materialize

@@ -215,6 +215,7 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
         head_k_dim=K,
         head_v_dim=V,
         ring_buffer_len=ring_len,
+        logical_window=WINDOW,
     )
     untouched = [s for s in range(num_slots) if s not in dst_slots]
     assert state[untouched].equal(before[untouched])
