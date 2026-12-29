@@ -27,7 +27,7 @@ class PCPGlobalContext:
     local_padding: torch.Tensor
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
-    # Contiguous verification prefix in global request order.
+    # Decode prefix (query_len <= next_n) in global request order.
     num_decodes: int = 0
     num_decode_tokens: int = 0
     max_decode_len: int = 0

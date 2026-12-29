@@ -756,8 +756,6 @@ class DeepseekV32IndexerMetadata:
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
     pcp: PCPGlobalContext | None = None
-    # Ranges in the prefill suffix that need the previous Kpool tail.
-    kpool_tail_updates: list[slice] | None = None
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -848,7 +846,7 @@ def compute_kpool_tail_slot_mapping(
 
 
 class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
-    """Map the tail ring and identify pools that continue across prefill chunks."""
+    """Build only the circular slot mapping needed by the storage-only tail."""
 
     _cudagraph_support = AttentionCGSupport.ALWAYS
     supports_update_block_table = False
@@ -904,29 +902,6 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
                 self.kv_cache_spec.block_size,
                 out=slot_mapping_buffer,
             )
-        tail_updates = None
-        if pcp is not None and num_prefills:
-            # Global writes follow the original batch order. A clipped verify
-            # row can follow a prompt with the full verification width.
-            assert common_attn_metadata.is_prefilling is not None
-            assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
-            suffix = slice(num_decodes, common_attn_metadata.num_reqs)
-            starts = common_attn_metadata.query_start_loc_cpu[
-                num_decodes : common_attn_metadata.num_reqs + 1
-            ].numpy()
-            lengths = np.diff(starts)
-            prefill = common_attn_metadata.is_prefilling[suffix].numpy()
-            context = (
-                common_attn_metadata.seq_lens_cpu_upper_bound[suffix].numpy() - lengths
-            )
-            # Only prompt lengths are exact on the host. Verify from device
-            # positions and slots, including after speculative rejection.
-            pool_size = self.vllm_config.model_config.hf_text_config.index_kpool
-            count = np.where(prefill, -context % pool_size, lengths)
-            tail_updates = [
-                slice(int(starts[i]), int(starts[i] + count[i]))
-                for i in np.flatnonzero((count > 0) & (count <= lengths))
-            ]
         return DeepseekV32IndexerMetadata(
             seq_lens=common_attn_metadata.seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
@@ -936,7 +911,6 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
             positions=positions,
-            kpool_tail_updates=tail_updates,
             pcp_partitioned=common_attn_metadata.pcp_partitioned,
         )
 

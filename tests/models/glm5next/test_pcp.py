@@ -258,7 +258,7 @@ def test_pcp_prompt_tail_uses_rollback_states(state, prefix_hit):
         assert kda.non_spec_query_start_loc.tolist() == [0, 1]
         assert kda.non_spec_state_indices_tensor.tolist() == [8]
         assert kda.prefill_has_initial_state.tolist() == [False]
-        assert ctx.num_decode_tokens == 4
+        assert ctx.num_decode_tokens == 5
 
 
 def _slot_gather(monkeypatch, rank, slots):
@@ -349,37 +349,34 @@ def kpool_writes(monkeypatch):
 
 @pytest.mark.parametrize("hybrid_config", [(1, 8)], indirect=True)
 @pytest.mark.parametrize(
-    "order,start,chunks,decode_tokens",
+    "state,order,start,chunks,decode_tokens",
     [
-        ("PD", 0, [0], 0),
-        ("PSD", 0, [0], 0),
-        ("DP", 0, [0], 1),
-        ("TDP", 0, [0], 3),
-        ("DC", 255, [5], 1),
-        ("DC", 256, [4], 1),
-        ("PC", 255, [5], 0),
-        ("PC", 253, [7], 0),
-        ("PC", 249, [3], 0),
-        ("C", 249, [2, 2], 0),
+        (3, "PD", 0, [0], 5),
+        (3, "PSD", 0, [0], 6),
+        (0, "DP", 0, [0], 1),
+        (1, "TDP", 0, [0], 3),
+        (0, "DC", 256, [4], 1),
+        (3, "PC", 256, [7], 4),
     ],
+    indirect=["state"],
 )
 def test_kpool_writes_on_idle_rank(
     hybrid_config, state, monkeypatch, kpool_writes, order, start, chunks, decode_tokens
 ):
     # D is a clipped decode, T a padded prompt tail, C a chunked continuation.
     requests = {"D": (15, 15, 1), "P": (0, 4, 4), "S": (0, 1, 1), "T": (14, 15, 2)}
-    requests["C"] = (start, 260, 0)
+    requests["C"] = (start, 263, 0)
     cache = torch.full(((len(order) + 1) * 8, 2), -1)
     for i, r in enumerate(order):
         pos = requests[r][0]
         for t in range(max(0, pos - 4), pos):
             cache[(i + 1) * 8 + t % 8, 0] = i * 1000 + t
     for count in chunks:
-        requests["C"] = (start, 260, count)
+        requests["C"] = (start, 263, count)
         batch = _hybrid_batch(
             {r: requests[r] for r in order},
             drafts={"T": [-1]} if "T" in order else None,
-            decode_query_len=requests[order[0]][2],
+            decode_query_len=state.num_speculative_tokens + 1,
         )
         if "D" in order:
             # Async scheduling has yet to account for three rejected drafts.
