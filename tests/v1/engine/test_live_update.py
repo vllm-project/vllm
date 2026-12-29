@@ -15,8 +15,8 @@ from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.engine.async_llm import AsyncLLM
-from vllm.v1.reconfigure.coordinator import ConflictError, Reconfiguration
-from vllm.v1.reconfigure.plan import (
+from vllm.v1.live_update.coordinator import ConflictError, LiveUpdateCoordinator
+from vllm.v1.live_update.plan import (
     WORKER_EXTENSION,
     CodeChange,
     CodePlan,
@@ -24,12 +24,12 @@ from vllm.v1.reconfigure.plan import (
     _check_ranks,
     plan_code_change,
 )
-from vllm.v1.reconfigure.worker import ReconfigureWorkerExtension, _check_loaded_source
+from vllm.v1.live_update.worker import LiveUpdateWorkerExtension, _check_loaded_source
 from vllm.v1.worker import worker_base
 from vllm.v1.worker.gpu.sample import min_p, sampler
 
 
-class Worker(worker_base.WorkerBase, ReconfigureWorkerExtension):
+class Worker(worker_base.WorkerBase, LiveUpdateWorkerExtension):
     pass
 
 
@@ -238,7 +238,7 @@ async def test_plan_through_engine_rpc():
             ranks=(0,),
         )
         assert await generate("after") == before
-        control = Reconfiguration(engine)
+        control = LiveUpdateCoordinator(engine)
         unused = CodeChange(
             kind="python",
             target=f"{worker_base.__name__}:WorkerBase.get_model_inspection",
@@ -250,7 +250,7 @@ async def test_plan_through_engine_rpc():
         )
 
         async def update(op):
-            return await control.reconfigure(
+            return await control.update(
                 unused,
                 expected_instance_id=control.instance_id,
                 expected_revision=0,

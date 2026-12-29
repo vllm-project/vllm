@@ -48,7 +48,7 @@ def _candidate(root: Path) -> dict:
     }
 
 
-@pytest.mark.skip_rust_frontend("Reconfiguration requires one Python frontend")
+@pytest.mark.skip_rust_frontend("Live Update requires one Python frontend")
 def test_live_sampler_restore_and_failed_verification():
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -59,7 +59,7 @@ def test_live_sampler_restore_and_failed_verification():
         args = [
             "--uds",
             str(root / "engine.sock"),
-            "--reconfigure-root",
+            "--live-update-root",
             tmp,
             "--enforce-eager",
             "--no-enable-prefix-caching",

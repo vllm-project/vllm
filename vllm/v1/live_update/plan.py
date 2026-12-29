@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 Level = Literal["L0", "L1"]
 Kind = Literal["python", "triton"]
-WORKER_EXTENSION = "vllm.v1.reconfigure.worker.ReconfigureWorkerExtension"
+WORKER_EXTENSION = "vllm.v1.live_update.worker.LiveUpdateWorkerExtension"
 _MAX_SOURCE_BYTES = 256 * 1024
 
 
@@ -36,7 +36,7 @@ def _split_target(target: str) -> tuple[str, list[str]]:
 
 
 def _function_code(source: str | ast.Module, names: list[str]) -> CodeType:
-    code = compile(source, "<reconfigure>", "exec", dont_inherit=True)
+    code = compile(source, "<live-update>", "exec", dont_inherit=True)
     for name in names:
         matches = [
             c for c in code.co_consts if isinstance(c, CodeType) and c.co_name == name
@@ -140,7 +140,7 @@ def _check_engine(config: "VllmConfig") -> int:
     from vllm import envs
 
     if envs.VLLM_SERVER_DEV_MODE:
-        raise ValueError("Reconfiguration cannot be combined with server dev mode")
+        raise ValueError("Live Update cannot be combined with server dev mode")
     parallel = config.parallel_config
     if parallel.worker_extension_cls != WORKER_EXTENSION:
         raise ValueError(f"Set worker_extension_cls={WORKER_EXTENSION!r} at launch")

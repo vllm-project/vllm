@@ -9,7 +9,7 @@ from pathlib import Path
 from types import CodeType, FunctionType
 from typing import TYPE_CHECKING
 
-from vllm.v1.reconfigure.plan import (
+from vllm.v1.live_update.plan import (
     _MAX_SOURCE_BYTES,
     CodeChange,
     Kind,
@@ -142,7 +142,7 @@ class _Update:
         self.verified = True
 
 
-class ReconfigureWorkerExtension:
+class LiveUpdateWorkerExtension:
     """One local transaction per worker. Changes only run between drained steps."""
 
     rank: int

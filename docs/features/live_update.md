@@ -1,6 +1,6 @@
-# Live Python worker updates (experimental)
+# Live Update for Python workers (experimental)
 
-Use `--reconfigure-root` to try one reviewed change to a worker function on a
+Use `--live-update-root` to try one reviewed change to a worker function on a
 running generation server. The server exposes `GET` and `PUT /v1/admin/engine`
 only when this option is set. A restart always loads the original code.
 
@@ -22,7 +22,7 @@ umask 077
 export RUN_DIR=$(mktemp -d)
 python -c 'import secrets; print(secrets.token_hex(32))' > "$RUN_DIR/admin.key"
 vllm serve Qwen/Qwen3-0.6B --enforce-eager \
-    --uds "$RUN_DIR/engine.sock" --reconfigure-root "$RUN_DIR" &
+    --uds "$RUN_DIR/engine.sock" --live-update-root "$RUN_DIR" &
 ```
 
 Wait for the server to start. Both inference and administration use this socket.

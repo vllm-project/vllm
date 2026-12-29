@@ -6,9 +6,9 @@ import secrets
 import pytest
 
 from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
-from vllm.entrypoints.serve.reconfigure.api_router import _read_private_file
+from vllm.entrypoints.serve.live_update.api_router import _read_private_file
 from vllm.utils.argparse_utils import FlexibleArgumentParser
-from vllm.v1.reconfigure.plan import WORKER_EXTENSION
+from vllm.v1.live_update.plan import WORKER_EXTENSION
 
 
 @pytest.fixture
@@ -21,13 +21,13 @@ def serve_args(tmp_path):
             "--enforce-eager",
             "--uds",
             str(tmp_path / "engine.sock"),
-            "--reconfigure-root",
+            "--live-update-root",
             str(tmp_path),
         ]
     )
 
 
-def test_opt_in_installs_only_the_reconfigure_worker(serve_args):
+def test_opt_in_installs_only_the_live_update_worker(serve_args):
     assert not serve_args.worker_extension_cls
     validate_parsed_serve_args(serve_args)
     assert serve_args.worker_extension_cls == WORKER_EXTENSION
@@ -48,7 +48,7 @@ def test_opt_in_installs_only_the_reconfigure_worker(serve_args):
 )
 def test_refuse_incompatible_launch(serve_args, field, value):
     setattr(serve_args, field, value)
-    with pytest.raises(ValueError, match="reconfigure-root"):
+    with pytest.raises(ValueError, match="live-update-root"):
         validate_parsed_serve_args(serve_args)
 
 

@@ -19,8 +19,8 @@ def register_api_routers(
 
     register_vllm_serve_api_routers(app)
 
-    if getattr(args, "reconfigure_root", None) is not None:
-        from vllm.entrypoints.serve.reconfigure.api_router import attach_router
+    if getattr(args, "live_update_root", None) is not None:
+        from vllm.entrypoints.serve.live_update.api_router import attach_router
 
         attach_router(app, args, supported_tasks)
 

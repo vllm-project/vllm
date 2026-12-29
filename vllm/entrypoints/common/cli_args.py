@@ -343,8 +343,8 @@ class FrontendArgs(BaseFrontendArgs):
     probe is declared failed in multi-port external LB mode."""
     uds: str | None = None
     """Unix domain socket path. If set, host and port arguments are ignored."""
-    reconfigure_root: str | None = None
-    """Enable experimental worker code updates on a private Unix socket.
+    live_update_root: str | None = None
+    """Enable experimental Live Update for Python workers on a private Unix socket.
     This owner-only directory must contain the socket, an independent
     `admin.key` and trusted Python artifacts. Requires eager execution."""
     uvicorn_log_level: Literal[
@@ -624,10 +624,10 @@ def validate_parsed_serve_args(args: argparse.Namespace):
         )
 
     validate_grpc_port_arg(args)
-    if getattr(args, "reconfigure_root", None) is not None:
-        from vllm.entrypoints.serve.reconfigure.api_router import validate_reconfigure
+    if getattr(args, "live_update_root", None) is not None:
+        from vllm.entrypoints.serve.live_update.api_router import validate_live_update
 
-        validate_reconfigure(args)
+        validate_live_update(args)
     validate_reasoning_effort_map(getattr(args, "reasoning_effort_map", None))
 
     # Enable auto tool needs a tool call parser to be valid

@@ -6,7 +6,7 @@
 
 ## Serving
 
-- [Live Python worker updates (experimental)](reconfiguration.md)
+- [Live Update for Python workers (experimental)](live_update.md)
 
 ## Compatibility Matrix
 

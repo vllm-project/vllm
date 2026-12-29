@@ -19,13 +19,13 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from vllm import envs
 from vllm.tasks import SupportedTask
-from vllm.v1.reconfigure.coordinator import (
+from vllm.v1.live_update.coordinator import (
     ConflictError,
+    LiveUpdateCoordinator,
     Probe,
-    Reconfiguration,
     UnavailableError,
 )
-from vllm.v1.reconfigure.plan import (
+from vllm.v1.live_update.plan import (
     _MAX_SOURCE_BYTES,
     WORKER_EXTENSION,
     CodeChange,
@@ -110,9 +110,9 @@ def _read_private_file(path: Path, limit: int) -> bytes:
         return data
 
 
-def validate_reconfigure(args: Namespace) -> bytes:
+def validate_live_update(args: Namespace) -> bytes:
     if (
-        not args.reconfigure_root
+        not args.live_update_root
         or not args.uds
         or not args.enforce_eager
         or getattr(args, "api_server_count", None) not in (None, 1)
@@ -128,11 +128,11 @@ def validate_reconfigure(args: Namespace) -> bytes:
         or args.worker_extension_cls not in ("", WORKER_EXTENSION)
     ):
         raise ValueError(
-            "--reconfigure-root requires one eager Python frontend with --uds, "
+            "--live-update-root requires one eager Python frontend with --uds, "
             "tensor parallelism only, and no other worker extension, gRPC, "
             "fault tolerance or server dev mode"
         )
-    root = Path(args.reconfigure_root).resolve(strict=True)
+    root = Path(args.live_update_root).resolve(strict=True)
     info = root.stat()
     if (
         not root.is_dir()
@@ -140,7 +140,7 @@ def validate_reconfigure(args: Namespace) -> bytes:
         or info.st_mode & 0o077
         or Path(args.uds).parent.resolve() != root
     ):
-        raise ValueError("--uds must be in an owner-only --reconfigure-root")
+        raise ValueError("--uds must be in an owner-only --live-update-root")
     key = _read_private_file(root / "admin.key", 256).strip()
     if (
         len(key) < 32
@@ -166,7 +166,7 @@ class _Admission:
         ):
             await self.app(scope, receive, send)
             return
-        control: Reconfiguration = scope["app"].state.reconfiguration
+        control: LiveUpdateCoordinator = scope["app"].state.live_update
         try:
             async with control.admit():
                 await self.app(scope, receive, send)
@@ -183,16 +183,16 @@ def attach_router(
     app: FastAPI, args: Namespace, supported_tasks: tuple[SupportedTask, ...]
 ):
     if "generate" not in supported_tasks:
-        raise ValueError("Reconfiguration requires a generation engine")
-    key = validate_reconfigure(args)
-    root = Path(args.reconfigure_root).resolve()
+        raise ValueError("Live Update requires a generation engine")
+    key = validate_live_update(args)
+    root = Path(args.live_update_root).resolve()
     app.add_middleware(_Admission)
 
-    def authorize(request: Request) -> Reconfiguration:
+    def authorize(request: Request) -> LiveUpdateCoordinator:
         supplied = request.headers.get("X-vLLM-Admin-Key", "").encode()
         if not secrets.compare_digest(supplied, key):
             raise HTTPException(403, "Admin credential required")
-        return request.app.state.reconfiguration
+        return request.app.state.live_update
 
     @app.get(_ENDPOINT)
     async def status(request: Request):
@@ -211,7 +211,7 @@ def attach_router(
             change = None
             if req.spec.code:
                 change = await asyncio.to_thread(req.spec.code[0].resolve, root)
-            return await control.reconfigure(
+            return await control.update(
                 change,
                 expected_instance_id=req.expected_instance_id,
                 expected_revision=req.expected_revision,

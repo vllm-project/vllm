@@ -12,7 +12,7 @@ from vllm.exceptions import GenerationError, GracefulHTTPError, VLLMClientError
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.exceptions import EngineGenerateError
-from vllm.v1.reconfigure.plan import (
+from vllm.v1.live_update.plan import (
     CodeChange,
     CodePlan,
     Level,
@@ -45,7 +45,7 @@ class _Active:
     restore_probe: Probe
 
 
-class Reconfiguration:
+class LiveUpdateCoordinator:
     """Owns admission, transaction ordering and the published revision."""
 
     def __init__(self, engine: EngineClient):
@@ -102,7 +102,7 @@ class Reconfiguration:
             "last_result": self.last_result,
         }
 
-    async def reconfigure(
+    async def update(
         self,
         change: CodeChange | None,
         *,
@@ -213,7 +213,7 @@ class Reconfiguration:
         async for output in self.engine.generate(
             prompt={"prompt_token_ids": list(probe.prompt_token_ids)},
             sampling_params=params,
-            request_id=f"reconfigure-{uuid4().hex}",
+            request_id=f"live-update-{uuid4().hex}",
         ):
             if output.finished and output.outputs and output.outputs[0].token_ids:
                 return output.outputs[0].token_ids[0]
