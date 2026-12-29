@@ -7,7 +7,7 @@ meta:
     A 0.9B vision-language model for recognizing text, tables, formulas, charts
     and seals in document regions. Pair it with PP-DocLayoutV4 for full pages.
   date_added: 2026-12-03
-  date_updated: 2026-12-28
+  date_updated: 2026-12-29
   tasks:
     - multimodal
   related_recipes:
@@ -50,9 +50,20 @@ features:
       PaddleOCR client. Keep this disabled on public endpoints.
     args:
       - "--trust-request-mm-kwargs"
+  spec_decoding:
+    label: "Suffix speculative decoding"
+    description: >-
+      Training-free suffix speculative decoding (5 draft tokens per step)
+      using `--speculative-config`. Best for structured tables, formulas, and
+      repetitive long documents at low-to-moderate concurrency; keep disabled
+      when serving short unstructured crops at high concurrency.
+    args:
+      - "--speculative-config"
+      - '{"method":"suffix","num_speculative_tokens":5}'
 
 opt_in_features:
   - paddleocr_pipeline
+  - spec_decoding
 
 variants:
   default:
@@ -176,6 +187,23 @@ guide: |
   finally:
       pipeline.close()
   ```
+
+  ## Optional: Suffix speculative decoding
+
+  Document recognition outputs often repeat structural patterns such as HTML
+  table markup (`<fcel>`, `<lcel>`, `<nl>`), LaTeX tokens, and recurring form
+  fields. Enabling the optional **Suffix speculative decoding** feature adds:
+
+  ```bash
+  --speculative-config '{"method":"suffix","num_speculative_tokens":5}'
+  ```
+
+  Suffix decoding requires no separate draft checkpoint or extra weight memory.
+  In single-GPU NVIDIA A10 benchmarks on mixed document OCR regions, it reduces
+  long-tail end-to-end latency and increases throughput on repetitive tables
+  and long documents, while adding small per-step verification overhead on
+  short unstructured text crops. Keep it disabled if your workload is dominated
+  by short non-repetitive regions at high concurrency.
 
   ## References
 
