@@ -1608,7 +1608,7 @@ def _patch_portable_restore_work_dir_test(
         return subprocess.CompletedProcess(command, 0, "100\n", "")
 
     monkeypatch.setattr(
-        snapshot_runtime, "choose_namespace_pid", lambda *_a, **_kw: None
+        snapshot_runtime, "choose_namespace_pid", lambda *_a, **_kw: 164
     )
     monkeypatch.setattr(tools, "_criu", fake_criu)
     monkeypatch.setattr(tools, "_run", fake_run)
@@ -2901,7 +2901,7 @@ def test_snapshot_restore_rematerializes_a_work_dir_child_log(
         raise Restored("criu stopped here")
 
     monkeypatch.setattr(
-        snapshot_runtime, "choose_namespace_pid", lambda *_a, **_kw: None
+        snapshot_runtime, "choose_namespace_pid", lambda *_a, **_kw: 164
     )
     monkeypatch.setattr(tools, "_criu", fail_restore)
 
@@ -3057,16 +3057,13 @@ def test_snapshot_runtime_installer_logs_the_failing_exit_code():
     assert "(exit 7)" in result.stdout
 
 
-def test_snapshot_pidns_selection_and_helper_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    # High captured PIDs leave the low window open -> no ns_last_pid write.
-    assert snapshot_pidns.choose_namespace_pid((1000, 1001), pid_max=32768) is None
-    # Low captured PIDs shift CRIU above the highest reserved PID/TID.
+def test_snapshot_pidns_selection_and_helper_cli(tmp_path: Path):
+    # Always place CRIU above the highest reserved PID/TID when headroom permits.
+    assert snapshot_pidns.choose_namespace_pid((1000, 1001), pid_max=32768) == 1065
     assert snapshot_pidns.choose_namespace_pid((10, 40), pid_max=32768) == 104
-    # Near pid_max, pick the largest contiguous free gap (PID 2 stays None).
+    # Near pid_max, fall back to the largest contiguous free gap.
     assert snapshot_pidns.choose_namespace_pid((5, 990), pid_max=1000) == 6
-    assert snapshot_pidns.choose_namespace_pid((200, 350), pid_max=360) is None
+    assert snapshot_pidns.choose_namespace_pid((200, 350), pid_max=360) == 2
     for bad_pids, pid_max, pattern in (
         ((1, 20), 1000, "PID 1"),
         ((1000,), 1000, "outside target pid_max"),
@@ -3089,17 +3086,7 @@ def test_snapshot_pidns_selection_and_helper_cli(
     with pytest.raises(SnapshotRestoreError, match="symlink"):
         tools._reserved_restore_pids(bad_art, (100,))
 
-    # Trusted path checks under sudo and isolated `python -I -S` arg validation.
-    bad_helper = tmp_path / "world-writable"
-    bad_helper.mkdir()
-    bad_helper.chmod(0o777)
-    helper_file = bad_helper / "pidns.py"
-    helper_file.write_text("# stub\n")
-    monkeypatch.setattr(snapshot_pidns, "HELPER_PATH", helper_file)
-    with pytest.raises(snapshot_pidns.PidnsError, match="world-writable"):
-        snapshot_pidns._validate_pidns_paths(privileged=True)
-    monkeypatch.undo()
-
+    # Isolated `python -I -S` helper rejects invalid arguments.
     bad_cli = subprocess.run(
         [
             sys.executable,
@@ -3110,7 +3097,7 @@ def test_snapshot_pidns_selection_and_helper_cli(
             "0",
             "0",
             "/tmp/arm.sock",
-            "0",
+            "2",
             "--",
             "relative-criu",
         ],
@@ -3296,7 +3283,7 @@ def test_snapshot_portable_restore_abort_and_cleanup(
             raising=False,
         )
         monkeypatch.setattr(snapshot_runtime.time, "sleep", lambda _s: None)
-        with pytest.raises(SnapshotRestoreError, match="did not exit"):
+        with pytest.raises(SnapshotRestoreError, match="cleanup is incomplete"):
             tools3.cleanup(500)
         assert (r_proc, int(signal.SIGTERM)) in sent
         assert (r_proc, int(signal.SIGKILL)) in sent

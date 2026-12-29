@@ -58,7 +58,6 @@ from vllm.snapshot.manifest import (
     write_manifest_atomic,
 )
 from vllm.snapshot.pidns import (
-    _STUB_EXIT_TIMEOUT_S,
     PidnsError,
     PortablePidns,
     choose_namespace_pid,
@@ -212,8 +211,7 @@ def _validate_tcp_connections(
 
 
 def _resolve_command_path(command: str) -> str:
-    resolved = shutil.which(command)
-    if resolved is not None:
+    if resolved := shutil.which(command):
         return os.path.abspath(resolved)
     return os.path.abspath(command) if os.sep in command else command
 
@@ -542,28 +540,16 @@ class LocalSnapshotTools:
         arguments: list[str],
         work_dir: Path,
         *,
-        isolate_pidns: bool = False,
         ns_last_pid: int | None = None,
     ) -> PortablePidns | None:
         if self.plugin_dir is None:
             raise RuntimeError("CRIU_CUDA_PLUGIN_DIR is required")
+        cuda_checkpoint_dir = Path(_resolve_command_path(self.cuda_checkpoint)).parent
         base_path = os.environ.get("PATH", "")
-        if isolate_pidns:
-            cuda_checkpoint_bin = _resolve_command_path(self.cuda_checkpoint)
-            if not os.path.isabs(cuda_checkpoint_bin):
-                raise SnapshotRestoreError(
-                    f"snapshot dependency not found: {self.cuda_checkpoint}"
-                )
-            cuda_checkpoint_dir = Path(cuda_checkpoint_bin).parent
-            criu_bin = _resolve_command_path(self.criu)
-            plugin_dir = os.path.abspath(self.plugin_dir)
-            fd_map = str(artifact.absolute() / "ignored-nvidia-fds.tsv")
-        else:
-            cuda_checkpoint_dir = Path(self.cuda_checkpoint).parent
-            criu_bin = self.criu
-            plugin_dir = str(self.plugin_dir)
-            fd_map = str(artifact / "ignored-nvidia-fds.tsv")
-        env_assignments = [
+        fd_map = str(artifact.absolute() / "ignored-nvidia-fds.tsv")
+        env_args = [
+            "-u",
+            "CUDA_VISIBLE_DEVICES",
             f"PATH={cuda_checkpoint_dir}:{base_path}"
             if base_path
             else f"PATH={cuda_checkpoint_dir}",
@@ -572,22 +558,22 @@ class LocalSnapshotTools:
         ]
         privileged = self._privileged()
         criu_command = [
-            criu_bin,
+            _resolve_command_path(self.criu),
             action,
             "-L",
-            plugin_dir,
+            os.path.abspath(self.plugin_dir),
             *arguments,
         ]
         try:
-            if isolate_pidns:
+            if ns_last_pid is not None:
                 return PortablePidns.restore(
                     criu_command,
-                    env_assignments=env_assignments,
+                    env_args=env_args,
                     privileged=privileged,
                     ns_last_pid=ns_last_pid,
                     timeout_s=self.timeout_s,
                 )
-            self._run([*privileged, "env", *env_assignments, *criu_command])
+            self._run([*privileged, "env", *env_args, *criu_command])
             return None
         except PidnsError as error:
             raise SnapshotRestoreError(str(error)) from error
@@ -1079,17 +1065,16 @@ class LocalSnapshotTools:
         reserved = set(process_tree)
         if not images_dir.exists():
             return reserved
-        if not images_dir.is_dir():
-            raise SnapshotRestoreError(
-                f"snapshot images path is not a directory: {images_dir}"
-            )
         try:
             for entry in images_dir.iterdir():
                 name = entry.name
-                if name.startswith("core-") and name.endswith(".img"):
-                    tid_str = name[len("core-") : -len(".img")]
-                    if tid_str.isascii() and tid_str.isdigit():
-                        reserved.add(int(tid_str))
+                if (
+                    name.startswith("core-")
+                    and name.endswith(".img")
+                    and (tid := name[5:-4]).isascii()
+                    and tid.isdigit()
+                ):
+                    reserved.add(int(tid))
         except OSError as error:
             raise SnapshotRestoreError(
                 f"could not read snapshot images directory: {error}"
@@ -1119,10 +1104,7 @@ class LocalSnapshotTools:
         root_pid = process_tree[0]
         expected_pids = set(process_tree)
         expected_cuda_holders = set(cuda_holders)
-        if (
-            root_pid in self._restored_processes
-            or root_pid in self._restored_namespaces
-        ):
+        if root_pid in self._restored_processes:
             raise SnapshotRestoreError("restored PID already has a pinned transaction")
         handles: list[tuple[int, int]] = []
         try:
@@ -1231,17 +1213,14 @@ class LocalSnapshotTools:
         primary: BaseException,
         *,
         pidns: PortablePidns | None = None,
-        unlink_pidfile: bool = False,
-        write_abort_marker: bool = True,
     ) -> NoReturn:
         secondary: list[str] = []
-        if write_abort_marker:
-            try:
-                _write_json_atomic(
-                    work_dir / "release.json", {"release": False}, overwrite=True
-                )
-            except BaseException as error:
-                secondary.append(f"abort marker failed: {_error_detail(error)}")
+        try:
+            _write_json_atomic(
+                work_dir / "release.json", {"release": False}, overwrite=True
+            )
+        except BaseException as error:
+            secondary.append(f"abort marker failed: {_error_detail(error)}")
         # The marker above is only a request. Terminate and wait for the tree we
         # own, before releasing the shared state it may still be using. A tree
         # that could not be pinned is not ours to signal unless it lives in our
@@ -1258,7 +1237,7 @@ class LocalSnapshotTools:
                 secondary.append(
                     f"restore PID namespace cleanup failed: {_error_detail(error)}"
                 )
-        if unlink_pidfile:
+        if pidns is not None:
             with suppress(OSError):
                 (work_dir / "restored.pid").unlink(missing_ok=True)
         try:
@@ -1366,7 +1345,7 @@ class LocalSnapshotTools:
                 ns_last_pid = choose_namespace_pid(
                     self._reserved_restore_pids(artifact, manifest.process_tree)
                 )
-            except ValueError as error:
+            except (OSError, ValueError) as error:
                 raise SnapshotRestoreError(str(error)) from error
         (work_dir / "release.json").unlink(missing_ok=True)
         (work_dir / "restored.pid").unlink(missing_ok=True)
@@ -1389,16 +1368,12 @@ class LocalSnapshotTools:
             raise
         pidns: PortablePidns | None = None
         pinned_root_pid: int | None = None
-        criu_started = False
         try:
             (work_dir / "restore.log").unlink(missing_ok=True)
             staged_remaps = self._restore_link_remaps(artifact)
-            images_dir = (artifact.absolute() if manifest.portable else artifact) / (
-                "images"
-            )
             restore_args = [
                 "--images-dir",
-                str(images_dir),
+                str(artifact.absolute() / "images"),
                 "--work-dir",
                 str(work_dir),
                 "--log-file",
@@ -1408,27 +1383,23 @@ class LocalSnapshotTools:
                 "--pidfile",
                 str(pidfile),
             ]
-            criu_started = True
-            if manifest.portable:
-                pidns = self._criu(
-                    "restore",
-                    artifact,
-                    restore_args,
-                    work_dir,
-                    isolate_pidns=True,
-                    ns_last_pid=ns_last_pid,
+            pidns = (
+                self._criu(
+                    "restore", artifact, restore_args, work_dir, ns_last_pid=ns_last_pid
                 )
-                if pidns is None:
-                    raise SnapshotRestoreError(
-                        "portable restore did not create a PID namespace"
-                    )
+                if ns_last_pid is not None
+                else self._criu("restore", artifact, restore_args, work_dir)
+            )
+            if manifest.portable and pidns is None:
+                raise SnapshotRestoreError(
+                    "portable restore did not create a PID namespace"
+                )
+            # Pin before reading the PID file so a failure cannot orphan the tree.
+            if pidns is not None:
                 pinned_root_pid = self._pin_restored_tree(
                     work_dir, manifest.process_tree, manifest.cuda_holders, pidns=pidns
                 )
             else:
-                self._criu("restore", artifact, restore_args, work_dir)
-                # Pin before reading the PID file so that a failure between
-                # restore and the read cannot orphan the tree.
                 self._pin_restored_tree(
                     work_dir, manifest.process_tree, manifest.cuda_holders
                 )
@@ -1437,7 +1408,7 @@ class LocalSnapshotTools:
                 raise SnapshotRestoreError(
                     "restored PID does not match the captured process tree"
                 )
-            if manifest.portable:
+            if pidns is not None:
                 _write_bytes_atomic(
                     pidfile, f"{pinned_root_pid}\n".encode(), overwrite=True
                 )
@@ -1450,8 +1421,6 @@ class LocalSnapshotTools:
                 materialized,
                 error,
                 pidns=pidns,
-                unlink_pidfile=manifest.portable,
-                write_abort_marker=criu_started,
             )
         return restored_pid
 
@@ -1553,12 +1522,12 @@ class LocalSnapshotTools:
             time.sleep(min(0.5, self.timeout_s))
             if pidns is not None:
                 pidns.close_arm_channel()
-            for _pid, pidfd in handles:
+            for pidfd in (
+                *(fd for _pid, fd in handles),
+                *((pidns.stub_pidfd,) if pidns is not None else ()),
+            ):
                 with suppress(ProcessLookupError):
                     pidfd_send_signal(pidfd, signal.SIGKILL, None, 0)
-            if pidns is not None:
-                with suppress(ProcessLookupError):
-                    pidfd_send_signal(pidns.stub_pidfd, signal.SIGKILL, None, 0)
         except BaseException as error:
             if pidns is not None:
                 pidns.close_arm_channel()
@@ -1571,9 +1540,11 @@ class LocalSnapshotTools:
             ) from error
 
         poller = select.poll()
-        for _pid, pidfd in handles:
-            poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
         pending = {pidfd for _pid, pidfd in handles}
+        if pidns is not None:
+            pending.add(pidns.stub_pidfd)
+        for pidfd in pending:
+            poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
         deadline = time.monotonic() + self.timeout_s
         while pending:
             remaining = deadline - time.monotonic()
@@ -1585,13 +1556,6 @@ class LocalSnapshotTools:
                 pending.discard(pidfd)
                 with suppress(KeyError, OSError):
                     poller.unregister(pidfd)
-        if pidns is not None:
-            try:
-                pidns.wait_exit(min(self.timeout_s, _STUB_EXIT_TIMEOUT_S))
-            except PidnsError as error:
-                raise SnapshotRestoreError(
-                    f"restored process cleanup is incomplete: {error}"
-                ) from error
         self._restored_processes.pop(root_pid)
         self._restored_namespaces.pop(root_pid, None)
         _close_pidfds(handles)
