@@ -4418,8 +4418,9 @@ class Scheduler(SchedulerInterface):
         preempted_early = set(failed) - affected
         async_affected: set[str] = set()
         blocks_to_evict = [set(ids) for ids in bad_block_ids]
-        # A reader may share only a later checkpoint, not the failed block.
-        # Revisit earlier readers whenever a dependent suffix adds blocks.
+        # A failed KV load can invalidate subsequent blocks shared by other
+        # requests. Rescan requests that were checked before those blocks
+        # were marked invalid.
         while True:
             num_blocks_before = sum(map(len, blocks_to_evict))
             for request in self.requests.values():
