@@ -419,9 +419,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             )
 
             # Only MLAAttention layers set use_shardq.
-            assert isinstance(attention_layer, MLAAttention)
+            assert all(isinstance(layer, MLAAttention) for layer in layers)
             self.dcp_shardq = make_dcp_shardq_planner(
-                kv_cache_spec, attention_layer, self.device
+                kv_cache_spec, layers, self.device
             )
             self.use_shardq = self.dcp_shardq is not None
         self.use_q_proj_pcp = (
@@ -1047,6 +1047,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     # exchanges need symmetric memory.
                     and parallel_config.cp_kv_cache_interleave_size == 1
                     and not parallel_config.use_ubatching
+                    # The workspace is sized for one MLA cache dtype.
+                    and not vllm_config.cache_config.kv_cache_dtype_per_layer
                     and current_platform.is_device_capability_family(100)
                     and has_cutedsl()
                     and direct_cp_enabled(get_dcp_group(), torch.uint8, None)

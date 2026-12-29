@@ -1384,6 +1384,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         Separately planned prefills attend complete KV and need no DCP merge.
         """
         shardq: ShardQMetadata | None = getattr(metadata, "shardq", None)
+        if getattr(metadata, "dcp_gathered_context", None) and not self.use_shardq:
+            # An MTP layer gets the target's metadata, but its indexer writes
+            # top-k in batch order, not in ShardQ's compact order.
+            shardq = None
         dcp = self.dcp_manager
         use_fused_v_up_proj = (
             self.W_UV_dcp is not None
@@ -1443,18 +1447,27 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
         if shardq is not None:
             if (context := shardq.gathered_context) is not None:
-                # The indexer gathered the prior context. Each rank has all new KV.
-                assert kv_c is not None and k_pe is not None
+                # The indexer gathered the prior context. Each rank has all new
+                # KV; a layer reading another layer's cache gathers it instead.
+                if not self.shardq_index_entry_bytes:
+                    # Without one, the layer gathers its own.
+                    context.gather_without_index(
+                        kv_cache,
+                        metadata.block_table,  # ty: ignore[missing-attribute]
+                        mla_new_tokens=not self.writes_kv_cache,
+                    )
                 n = context.num_decode_tokens
                 kv_cache = context.mla_view(kv_cache)
-                self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-                    kv_c[n:],
-                    k_pe[n:],
-                    kv_cache,
-                    context.slot_mapping,
-                    self.kv_cache_dtype,
-                    self._k_scale,
-                )
+                if self.writes_kv_cache:
+                    assert kv_c is not None and k_pe is not None
+                    self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                        kv_c[n:],
+                        k_pe[n:],
+                        kv_cache,
+                        context.slot_mapping,
+                        self.kv_cache_dtype,
+                        self._k_scale,
+                    )
             # Last: the output may be a view of the backend's workspace.
             prefill_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
                 q, kv_cache, shardq.attn_metadata, self
