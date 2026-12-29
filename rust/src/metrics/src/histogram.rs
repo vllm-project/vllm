@@ -25,7 +25,7 @@ pub struct Histogram {
 
 #[derive(Debug)]
 struct Inner {
-    /// Upper bounds, ending with `f64::MAX`, which is encoded as `+Inf`.
+    /// Upper bounds, ending with `f64::INFINITY`, which is encoded as `+Inf`.
     upper_bounds: Box<[f64]>,
     /// Non-cumulative observation count of each bucket.
     bucket_counts: Box<[AtomicU64]>,
@@ -36,7 +36,7 @@ struct Inner {
 impl Histogram {
     /// Create a histogram with the given finite bucket upper bounds, in ascending order.
     pub fn new(buckets: impl IntoIterator<Item = f64>) -> Self {
-        let upper_bounds: Box<[f64]> = buckets.into_iter().chain(once(f64::MAX)).collect();
+        let upper_bounds: Box<[f64]> = buckets.into_iter().chain(once(f64::INFINITY)).collect();
         let bucket_counts = upper_bounds.iter().map(|_| AtomicU64::new(0)).collect();
         Self {
             inner: Arc::new(Inner {
@@ -49,8 +49,7 @@ impl Histogram {
 
     pub fn observe(&self, value: f64) {
         let inner = &*self.inner;
-        // Unlike `prometheus_client`, which counts `+inf` and NaN in `_count` but in no bucket,
-        // put them in the `+Inf` bucket as the Go client does.
+        // NaN is above no bound; put it in the `+Inf` bucket as the Go client does.
         let index = inner
             .upper_bounds
             .iter()

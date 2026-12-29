@@ -268,9 +268,8 @@ def test_basic_lifecycle():
     BLOCK_SIZE = vllm_config.cache_config.block_size
     NUM_EXTERNAL_FULL_BLOCKS = 2
     NUM_TOKENS = int(BLOCK_SIZE * (NUM_EXTERNAL_FULL_BLOCKS + 0.5))
-    START_FREE_BLOCK_QUEUE_SIZE = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
+    manager = scheduler.kv_cache_manager
+    initial_free = manager.get_num_free_blocks()
 
     request = create_request(
         request_id=1,
@@ -302,14 +301,11 @@ def test_basic_lifecycle():
     assert request.num_computed_tokens == NUM_TOKENS
 
     # ... but should have (uncached) blocks allocated to it.
-    block_pool = scheduler.kv_cache_manager.block_pool
-    assert block_pool.free_block_queue.num_free_blocks < START_FREE_BLOCK_QUEUE_SIZE
-    assert len(block_pool.cached_block_hash_to_block) == 0
-    blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_id]
-    for block in blocks:
-        assert block.block_hash is None
+    assert manager.get_num_free_blocks() == initial_free - NUM_EXTERNAL_FULL_BLOCKS - 1
+    assert not any(manager.has_cached_block(h, 0) for h in request.block_hashes)
+    blocks = manager.get_blocks(request_id)
+    assert blocks.get_block_ids()[0]
+    assert blocks.get_num_hashed_blocks_per_group() == (0,)
 
     # (1b): forward()
     model_runner_output = EMPTY_MODEL_RUNNER_OUTPUT
@@ -346,15 +342,11 @@ def test_basic_lifecycle():
     assert len(scheduler.running) == 1
     assert _kv_fetch_stages(scheduler) == (0, 0, 0)
 
-    # Confirm the block are actually allocated.
-    num_hashed_blocks = 0
-    blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_id]
-    for block in blocks:
-        assert block.ref_cnt == 1
-        num_hashed_blocks += 1 if block.block_hash is not None else 0
-    assert num_hashed_blocks == NUM_EXTERNAL_FULL_BLOCKS
+    blocks = manager.get_blocks(request_id)
+    assert blocks.get_num_hashed_blocks_per_group() == (NUM_EXTERNAL_FULL_BLOCKS,)
+    assert all(
+        manager.get_block_ref_count(bid) == 1 for bid in blocks.get_block_ids()[0]
+    )
 
     # Confirm the rest of the prompt is scheduled in this step.
     scheduled_req = scheduler_output.scheduled_new_reqs[0]
@@ -574,24 +566,14 @@ def test_no_spurious_prefix_caching():
     assert len(scheduler.running) == 1
     assert _num_waiting_requests(scheduler) == 1
 
-    local_blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_local.request_id]
-    remote_blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_remote.request_id]
-
-    # Local should have cached blocks (but not all due to preallocate).
-    num_hashed_blocks = 0
-    for block in local_blocks:
-        assert block.ref_cnt == 1
-        num_hashed_blocks += 1 if block.block_hash is not None else 0
-    assert num_hashed_blocks > 0
-
-    # Remote blocks should not be cached.
-    for block in remote_blocks:
-        assert block.ref_cnt == 1
-        assert block.block_hash is None
+    manager = scheduler.kv_cache_manager
+    local = manager.get_blocks(request_local.request_id)
+    remote = manager.get_blocks(request_remote.request_id)
+    assert local.get_num_hashed_blocks_per_group()[0] > 0
+    assert remote.get_num_hashed_blocks_per_group() == (0,)
+    for blocks in (local, remote):
+        ids = blocks.get_block_ids()[0]
+        assert ids and all(manager.get_block_ref_count(bid) == 1 for bid in ids)
 
 
 def test_full_block_prompt():
@@ -617,11 +599,7 @@ def test_full_block_prompt():
     # STEP (1): Initialize a recv.
     scheduler_output = scheduler.schedule()
     # All blocks should be allocated.
-    num_blocks = len(
-        scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks[
-            request_id
-        ]
-    )
+    num_blocks = len(scheduler.kv_cache_manager.get_block_ids(request_id)[0])
     assert num_blocks == NUM_EXTERNAL_FULL_BLOCKS
     model_runner_output = EMPTY_MODEL_RUNNER_OUTPUT
     scheduler.update_from_output(scheduler_output, model_runner_output)
@@ -641,11 +619,7 @@ def test_full_block_prompt():
 
     # We need to recompute the final token of the prompt to generate
     # the first new token, so we should not have a new block.
-    num_blocks = len(
-        scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks[
-            request_id
-        ]
-    )
+    num_blocks = len(scheduler.kv_cache_manager.get_block_ids(request_id)[0])
     assert num_blocks == NUM_EXTERNAL_FULL_BLOCKS
     assert scheduler_output.scheduled_new_reqs[0].num_computed_tokens == NUM_TOKENS - 1
     assert scheduler_output.num_scheduled_tokens[request_id] == 1
@@ -992,11 +966,11 @@ def test_async_load_reserves_blocks_for_inflight():
     assert req_a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert req_b.status == RequestStatus.WAITING
 
-    req_to_blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks
-    assert req_a.request_id in req_to_blocks
-    assert req_b.request_id not in req_to_blocks
+    manager = scheduler.kv_cache_manager
+    (loaded,) = manager.get_block_ids(req_a.request_id)
+    assert len(loaded) == 1
+    assert not any(manager.get_block_ids(req_b.request_id))
+    assert manager.get_num_free_blocks() == 6
 
 
 def test_async_loads_both_admitted_when_pool_fits():

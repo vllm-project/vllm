@@ -193,12 +193,13 @@ def _warm_gated_rms_norm_kernel(
         warmup_layer_norm_fwd,
     )
 
-    # _rms_norm_gated_cuda: a row per token; RMSNormGated: a row per head.
-    fused = config.fused_spec_decode
+    # Keep this layout in sync with _fla_rms_norm_gated: CUDA Qwen GDN and the
+    # packed path use one row per token with one group per head.
+    row_per_token = current_platform.is_cuda() or config.fused_spec_decode
     warmup_layer_norm_fwd(
         max_num_tokens=max_num_tokens,
-        rows_per_token=1 if fused else config.hv,
-        groups_per_row=config.hv if fused else 1,
+        rows_per_token=1 if row_per_token else config.hv,
+        groups_per_row=config.hv if row_per_token else 1,
         group_size=config.v,
         x_dtype=x_dtype,
         weight_dtype=config.norm_weight_dtype,

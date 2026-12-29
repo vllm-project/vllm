@@ -68,6 +68,125 @@ def test_uva_offloader_skips_meta_weights():
     assert layer.weight.is_meta and offloader.cpu_offload_bytes == 0
 
 
+def test_prefetch_skips_host_only_modules():
+    layer = nn.Linear(4, 4, device="cpu")
+    offloader = PrefetchOffloader(group_size=1, num_in_group=1, prefetch_step=1)
+    offloader.wrap_modules(iter([layer]))
+    assert not offloader.module_offloaders
+
+
+@pytest.mark.skipif(current_platform.is_cpu(), reason="requires an accelerator")
+@pytest.mark.parametrize("params", [set(), {"table", "weight"}])
+def test_prefetch_keeps_host_parameters_on_cpu(params):
+    device = current_platform.device_type
+
+    class Layer(nn.Module):
+        def __init__(self, value):
+            super().__init__()
+            self.table = nn.Parameter(torch.zeros(4, device="cpu"))
+            self.weight = nn.Parameter(torch.full((4,), value, device=device))
+
+        def forward(self, x):
+            return x * self.weight
+
+    def build_layers():
+        first = Layer(2.0)
+        yield first
+        # The next layer may only fit once this weight is offloaded.
+        assert first.weight.device.type == "cpu"
+        yield Layer(3.0)
+
+    offloader = PrefetchOffloader(1, 1, 1, offload_params=params)
+    original = get_offloader()
+    try:
+        set_offloader(offloader)
+        layers = offloader.wrap_modules(build_layers())
+        offloader.post_init()
+        assert offloader.total_offloaded_bytes == sum(m.weight.nbytes for m in layers)
+        assert all(m.table.device.type == "cpu" for m in layers)
+        x = torch.ones(4, device=device)
+        for _ in range(2):
+            y = layers[0](x)
+            z = layers[1](y)
+            torch.testing.assert_close(y, x * 2)
+            torch.testing.assert_close(z, x * 6)
+        offloader.sync_prev_onload()
+    finally:
+        set_offloader(original)
+
+
+@pytest.mark.skipif(current_platform.is_cpu(), reason="requires an accelerator")
+@pytest.mark.parametrize("group_size", [1, 2])
+def test_prefetch_rejects_shared_weights(group_size):
+    layers = [nn.Linear(4, 4, device=current_platform.device_type) for _ in range(2)]
+    layers[1].weight = layers[0].weight
+    offloader = PrefetchOffloader(group_size, 1, 1)
+    with pytest.raises(ValueError, match="shared"):
+        offloader.wrap_modules(iter(layers))
+
+
+@pytest.fixture
+def uva_fallback(monkeypatch):
+    with monkeypatch.context() as env:
+        env.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+        envs.disable_envs_cache()
+        offloader = UVAOffloader(cpu_offload_max_bytes=16)
+    envs.disable_envs_cache()
+    return offloader
+
+
+@pytest.mark.skipif(current_platform.is_cpu(), reason="requires an accelerator")
+@pytest.mark.parametrize("host_first", [True, False])
+def test_uva_fallback_keeps_host_parameters_on_cpu(uva_fallback, host_first):
+    device = current_platform.device_type
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            table = nn.Parameter(torch.zeros(4, device="cpu"))
+            if host_first:
+                self.table = table
+            self.weight = nn.Parameter(torch.ones(4, device=device))
+            self.alias = self.weight
+            if not host_first:
+                self.table = table
+            self.register_buffer("bias", torch.ones(4, device="cpu"))
+            self.register_buffer(
+                "scratch", torch.zeros(4, device="cpu"), persistent=False
+            )
+
+        def forward(self):
+            return self.weight, self.alias, self.table, self.bias, self.scratch
+
+    layer = Layer()
+    table = layer.table
+    uva_fallback.wrap_modules(iter([layer]))
+    assert uva_fallback.cpu_offload_bytes == layer.weight.nbytes
+    # Simulate post-load replacement with the alias now registered first.
+    del layer.weight
+    layer.weight = layer.alias = nn.Parameter(torch.full((4,), 2.0, device="cpu"))
+    weight, alias, host, bias, scratch = layer()
+    assert host is table and scratch is layer.scratch
+    assert weight is alias and weight.device.type == bias.device.type == device
+    torch.testing.assert_close(weight + bias, torch.full_like(weight, 3))
+    assert layer.weight.device.type == "cpu"
+
+
+@pytest.mark.skipif(current_platform.is_cpu(), reason="requires an accelerator")
+def test_uva_fallback_stages_shared_weights(uva_fallback):
+    layers = [
+        nn.Linear(2, 2, bias=False, device=current_platform.device_type)
+        for _ in range(2)
+    ]
+    layers[1].weight = layers[0].weight
+    x = torch.ones(1, 2, device=current_platform.device_type)
+    expected = layers[0](x)
+    uva_fallback.wrap_modules(iter(layers))
+    assert uva_fallback.cpu_offload_bytes == layers[0].weight.nbytes
+    for layer in layers:
+        torch.testing.assert_close(layer(x), expected)
+
+
 @pytest.mark.parametrize(
     ("offload_kwargs", "offloader_type"),
     [
