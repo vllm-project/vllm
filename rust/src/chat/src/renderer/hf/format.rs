@@ -372,9 +372,10 @@ pub(super) fn renders_tool_references(
 }
 
 /// The effort to use for `none` if the template cannot turn reasoning off with
-/// it, as Python resolves Anthropic disabled thinking: `low` if a user turn in
-/// `content_format` fails to render with `none` or renders as with a thinking
-/// effort (GLM-5.3 renders unknown efforts as `max`).
+/// it: a user turn in `content_format` fails to render with `none` or renders as
+/// with a thinking effort (GLM-5.3 renders unknown efforts as `max`). That is
+/// `no_think` for templates that validate efforts and spell it so (e.g. Tencent
+/// HY), else `low`.
 pub(super) fn none_effort_fallback(
     render: &impl Fn(TemplateContext<'_>) -> Result<String, TemplateError>,
     ctx: &ProbeContext<'_>,
@@ -403,14 +404,21 @@ pub(super) fn none_effort_fallback(
         })
         .ok()
     };
-    let none = render_with("none");
-    let keeps_reasoning = none.is_none()
-        || ["low", "medium", "high", "xhigh", "max"]
-            .into_iter()
-            .any(|effort| render_with(effort) == none);
-    keeps_reasoning.then(|| {
+    let thinks = |rendered: &Option<String>| {
+        rendered.is_none()
+            || ["low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .any(|effort| render_with(effort) == *rendered)
+    };
+    thinks(&render_with("none")).then(|| {
         debug!("chat template does not turn reasoning off with reasoning_effort=none");
-        "low"
+        // A template that accepts a made-up effort does not validate efforts,
+        // so it may not know `no_think` either.
+        if render_with("unknown_effort").is_none() && !thinks(&render_with("no_think")) {
+            "no_think"
+        } else {
+            "low"
+        }
     })
 }
 

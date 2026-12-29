@@ -564,6 +564,11 @@ mod tests {
         // Like GLM-5.3, any effort but low and high renders as max.
         const NONE_AS_MAX: &str =
             "Reasoning: {{ reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' }}";
+        // Like Tencent HY, `no_think` is the effort that turns reasoning off.
+        const SPELLS_NO_THINK: &str = "{% if reasoning_effort is defined \
+            and reasoning_effort not in ['no_think', 'high'] %}\
+            {{ raise_exception('should be no_think/high') }}{% endif %}\
+            Reasoning: {{ reasoning_effort }}";
         let hf = |template| (r#"{"model_type":"llama"}"#, Some(template));
         let harmony = (r#"{"model_type":"gpt_oss"}"#, None);
 
@@ -573,6 +578,7 @@ mod tests {
             ("honors none", hf(HONORS_NONE), None),
             ("rejects none", hf(REJECTS_NONE), None),
             ("none as max", hf(NONE_AS_MAX), None),
+            ("spells no_think", hf(SPELLS_NO_THINK), None),
             ("harmony", harmony, None),
             ("harmony", harmony, Some("auto")),
             ("harmony", harmony, Some("none")),
@@ -609,6 +615,7 @@ mod tests {
             honors none, none -> -: Reasoning: off
             rejects none, none -> -: Reasoning: low
             none as max, none -> -: Reasoning: low
+            spells no_think, none -> -: Reasoning: no_think
             harmony, none -> -: Reasoning: low
             harmony, none -> auto: Reasoning: low
             harmony, none -> none: error: reasoning_effort="none" is not supported by Harmony. Supported values are: low, medium, high.

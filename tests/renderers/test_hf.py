@@ -1073,6 +1073,55 @@ class TestApplyChatTemplateEffortTolerant:
         )
         assert result == "user: Hello\n"
 
+    def test_none_effort_retries_as_no_think(self, model_config, tokenizer):
+        # Tencent HY templates reject `none` and spell it `no_think`.
+        template = (
+            "{% if reasoning_effort not in ['no_think', 'high'] %}"
+            "{{ raise_exception('should be no_think/high') }}{% endif %}"
+            "effort={{ reasoning_effort }}"
+        )
+        result = safe_apply_chat_template(
+            model_config,
+            tokenizer,
+            [{"role": "user", "content": "Hello"}],
+            chat_template=template,
+            tokenize=False,
+            reasoning_effort="none",
+        )
+        assert result == "effort=no_think"
+
+    def test_none_effort_keeps_original_error(self, model_config, tokenizer):
+        with pytest.raises(
+            VLLMValidationError, match="Unexpected reasoning effort none"
+        ):
+            safe_apply_chat_template(
+                model_config,
+                tokenizer,
+                [{"role": "user", "content": "Hello"}],
+                chat_template=EFFORT_VALIDATING_TEMPLATE,
+                tokenize=False,
+                reasoning_effort="none",
+            )
+
+    def test_none_effort_not_retried_without_effort_validation(
+        self, model_config, tokenizer
+    ):
+        # Rejects only `none`, so it may print `no_think` without knowing it.
+        template = (
+            "{% if reasoning_effort == 'none' %}"
+            "{{ raise_exception('no none') }}{% endif %}"
+            "effort={{ reasoning_effort }}"
+        )
+        with pytest.raises(VLLMValidationError, match="no none"):
+            safe_apply_chat_template(
+                model_config,
+                tokenizer,
+                [{"role": "user", "content": "Hello"}],
+                chat_template=template,
+                tokenize=False,
+                reasoning_effort="none",
+            )
+
     def test_non_effort_template_error_is_bad_request(self, model_config, tokenizer):
         conversation: list[ConversationMessage] = [{"role": "user", "content": "Hello"}]
         with pytest.raises(VLLMValidationError, match="unrelated reason"):

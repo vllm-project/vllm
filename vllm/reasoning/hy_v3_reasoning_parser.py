@@ -46,7 +46,7 @@ class HYV3ReasoningParser(BaseThinkingReasoningParser):
         logger.debug("reasoning_effort for choosing parser: %s", reasoning_effort)
 
         self._identity_parser: IdentityReasoningParser | None
-        if reasoning_effort == "no_think":
+        if reasoning_effort in ("no_think", "none"):
             self._identity_parser = IdentityReasoningParser(tokenizer, *args, **kwargs)
         else:
             self._identity_parser = None
