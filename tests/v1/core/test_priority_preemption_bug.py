@@ -157,13 +157,14 @@ def test_priority_scheduler_preempt_skipped_request():
     assert C.status == RequestStatus.RUNNING
 
 
-def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
+@pytest.mark.parametrize("preempt", [False, True])
+def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(preempt):
     """Same-step PRIORITY preemption of an already-scheduled Mamba prefill
     request rolls back its detached checkpoint: it is omitted from
     SchedulerOutput, evicted from prefix cache, and returned to BlockPool."""
     hash_block_size = 16
     mamba_block_size = 64
-    num_blocks = 26  # 25 usable + 1 null block
+    num_blocks = 26 if preempt else 30
 
     model_config = ModelConfig(
         model="facebook/opt-350m",
@@ -251,7 +252,7 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
         )
 
     tokens_a = [10 + i for i in range(248)]
-    tokens_b = [1000 + i for i in range(192)]
+    tokens_b = [1000 + i for i in range(76)]
     req_a = _req("A", tokens_a, priority=9, arrival=1.0)
     req_b = _req("B", tokens_b, priority=0, arrival=2.0)
 
@@ -261,31 +262,25 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     scheduler.update_from_output(out1, mock_output(out1))
 
     # Step 2: advance A [128, 192) (13 blocks) and admit B [0, 64) (5 blocks).
-    # running = [A, B], 18 blocks pinned, 7 free.
+    # running = [A, B], 18 blocks pinned.
     scheduler.add_request(req_b)
     out2 = scheduler.schedule()
     scheduler.update_from_output(out2, mock_output(out2))
     assert [r.request_id for r in scheduler.running] == ["A", "B"]
 
-    allocated_offsets: list[int] = []
-    mamba_mgr = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
-    assert isinstance(mamba_mgr, MambaManager)
-    orig_prepare = mamba_mgr.prepare_prefill_checkpoint
-
-    def _spy_prepare(*args, **kwargs):
-        ckpt = orig_prepare(*args, **kwargs)
-        if ckpt is not None:
-            allocated_offsets.append(ckpt[0])
-        return ckpt
-
-    monkeypatch.setattr(mamba_mgr, "prepare_prefill_checkpoint", _spy_prepare)
-
-    # Step 3: A [192, 248) schedules first and allocates a detached checkpoint
-    # at 240 (offset 48), leaving 1 free block; B [64, 128) needs 5 blocks and
-    # preempts A in the same schedule() call, rolling back A's checkpoint.
+    # A [192, 248) needs six blocks, including a checkpoint at 240.
+    # B needs two more blocks to finish prefill. With seven free, only the checkpoint
+    # tips the step over capacity and forces B to preempt A.
     out3 = scheduler.schedule()
+    manager = scheduler.kv_cache_manager
+    ckpt_hash_240 = req_a.block_hashes[240 // hash_block_size - 1]
+    if not preempt:
+        assert out3.mamba_prefill_checkpoints is not None
+        offset, block_id = out3.mamba_prefill_checkpoints[1]["A"]
+        assert offset == 48
+        assert manager.get_cached_block_id(ckpt_hash_240, 1) == block_id
+        return
 
-    assert allocated_offsets == [48]
     assert req_a.status == RequestStatus.PREEMPTED
     assert "A" not in out3.num_scheduled_tokens
     assert "B" in out3.num_scheduled_tokens
@@ -294,24 +289,19 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     # Uncomputed checkpoint hash@240 and FullAttention group 0 hashes past
     # 192 (pos=208, pos=224) must have been evicted so later requests cannot
     # hit uninitialized GPU memory.
-    ckpt_hash_240 = req_a.block_hashes[240 // hash_block_size - 1]
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_cached_block(ckpt_hash_240, [1])
-        is None
-    )
+    assert not manager.has_cached_block(ckpt_hash_240, 1)
     for pos in (208, 224):
         attn_hash = req_a.block_hashes[pos // hash_block_size - 1]
-        assert (
-            scheduler.kv_cache_manager.block_pool.get_cached_block(attn_hash, [0])
-            is None
-        ), f"FullAttention group 0 still poisoned at pos={pos}"
+        assert not manager.has_cached_block(attn_hash, 0), (
+            f"FullAttention group 0 still poisoned at pos={pos}"
+        )
     probe = _req("C", tokens_a, priority=0, arrival=3.0)
-    _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
+    _, hit_tokens, _ = manager.get_computed_blocks(probe)
     assert hit_tokens <= 192
 
     scheduler.update_from_output(out3, mock_output(out3))
-    scheduler.kv_cache_manager.free(req_b)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+    manager.free(req_b)
+    assert manager.get_num_free_blocks() == num_blocks - 1
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
@@ -362,16 +352,14 @@ def test_priority_preemption_evicts_uncomputed_cached_blocks(
 
     # Block [96, 112) was never computed on GPU and must not remain cached.
     hash_at_112 = req_a.block_hashes[112 // BLOCK_SIZE - 1]
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_112, [0]) is None
-    )
+    assert not scheduler.kv_cache_manager.has_cached_block(hash_at_112, 0)
     probe = make_request("C", len(tokens_a), 0, 3.0, prompt_token_ids=tokens_a)
     _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
     assert hit_tokens <= 96
 
     scheduler.update_from_output(out3, mock_output(out3))
     scheduler.kv_cache_manager.free(req_b)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == num_blocks - 1
 
 
 def test_priority_preemption_evicts_partial_block_completed_in_same_step():
@@ -421,16 +409,14 @@ def test_priority_preemption_evicts_partial_block_completed_in_same_step():
     assert "B" in out3.num_scheduled_tokens
 
     hash_at_96 = req_a.block_hashes[96 // BLOCK_SIZE - 1]
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_96, [0]) is None
-    )
+    assert not scheduler.kv_cache_manager.has_cached_block(hash_at_96, 0)
     probe = make_request("C", len(tokens_a), 0, 3.0, prompt_token_ids=tokens_a)
     _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
     assert hit_tokens <= 80
 
     scheduler.update_from_output(out3, mock_output(out3))
     scheduler.kv_cache_manager.free(req_b)
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == num_blocks - 1
 
 
 def test_priority_preemption_preserves_materialized_blocks_under_swa_replay():
@@ -536,10 +522,9 @@ def test_priority_preemption_preserves_materialized_blocks_under_swa_replay():
     # Materialized FullAttention block covering [96, 112) was committed by W in
     # Step 1 and must NOT be evicted when A is preempted during replay.
     hash_at_112 = req_a.block_hashes[112 // block_size - 1]
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_112, [0])
-        is not None
-    ), "Materialized FullAttention prefix block at pos=112 was falsely evicted"
+    assert scheduler.kv_cache_manager.has_cached_block(hash_at_112, 0), (
+        "Materialized FullAttention prefix block at pos=112 was falsely evicted"
+    )
 
     probe = make_request(
         "C", len(tokens_shared), 0, 4.0, prompt_token_ids=tokens_shared
