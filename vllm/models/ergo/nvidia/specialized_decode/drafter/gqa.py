@@ -26,7 +26,7 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.model import (
     _prepared_embedding,
 )
 
-from . import comm, markov
+from . import attention, comm, markov
 
 __all__ = ["DRAFT_ARCH", "ErgoQwen3DSparkForCausalLM"]
 
@@ -206,6 +206,8 @@ class ErgoQwen3DSparkForCausalLM(SpecializedQwen3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._vllm_config = vllm_config
+        # Before the KV cache groups pick their metadata builders.
+        self._split_attention_layers = attention.install(self.model, vllm_config)
 
     def sample_sequential(self, speculator, num_reqs, head_hidden) -> bool:
         return markov.sample_sequential(speculator, self, num_reqs, head_hidden)
@@ -246,16 +248,17 @@ class ErgoQwen3DSparkForCausalLM(SpecializedQwen3DSparkForCausalLM):
                 if not prefill_only and SwigluGemm.supports(gate_up)
                 else None
             )
-            attention, block_size = layer.self_attn, cfg.cache_config.block_size
-            attention.fused_qkv = (
-                FusedQkv(attention, rows)
-                if not prefill_only and FusedQkv.supports(attention, block_size)
+            attn, block_size = layer.self_attn, cfg.cache_config.block_size
+            attn.fused_qkv = (
+                FusedQkv(attn, rows)
+                if not prefill_only and FusedQkv.supports(attn, block_size)
                 else None
             )
         init_logger(__name__).info_once(
             "Ergo GQA DSpark drafter: %d linears on DraftGemm, %d fused QKV, "
-            "collectives %s",
+            "%d on split-KV attention, collectives %s",
             n,
             sum(layer.self_attn.fused_qkv is not None for layer in backbone.layers),
+            self._split_attention_layers,
             "mailbox" if drafter_comm is not None else "stock",
         )

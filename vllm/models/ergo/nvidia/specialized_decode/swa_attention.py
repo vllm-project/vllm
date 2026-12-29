@@ -9,6 +9,9 @@ Two register-clean CuTeDSL kernels, dispatched by the number of requests:
     TILE=64, 1x BF16 TMA read, zero cluster sync, zero merge kernel), switching
     from 1-CTA/SM (512 TMEM cols, double-buffered S/P) to 2-CTA/SM (256 TMEM
     cols) above one SM wave (`num_reqs > num_sms`).
+
+The drafter's layers use `ErgoSplitSwaKernel` instead: the global attention's
+split of all requests' keys over one CTA per SM, on a BF16 cache.
 """
 
 from functools import cache
@@ -23,6 +26,7 @@ from cutlass import (
     Float32,
     Int32,
     Int64,
+    Uint8,
     Uint32,
     Uint64,
     const_expr,
@@ -1283,6 +1287,559 @@ def compile_swa_tcgen05(window: int, page_slots: int, query_rows: int, two_cta: 
         make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi --ptxas-options=-O2",
     )
+
+
+SPLIT_K_STAGES = 3
+SPLIT_V_STAGES = 2
+SPLIT_TILE_BYTES = 2 * ga.HALF_BYTES  # 128 keys x 128 BF16 dims x 2 B (32 KB)
+
+
+def unsupported_split_cache(kv_cache: torch.Tensor, window: int | None) -> str | None:
+    if (reason := unsupported_cache(kv_cache, window)) is not None:
+        return reason
+    if not ga.supported_page_slots(kv_cache.shape[2]):
+        return f"page_slots={kv_cache.shape[2]} unsupported for split-KV SWA"
+    return None
+
+
+class ErgoSplitSwaKernel(ga._SplitKvAttnBase):
+    """Persistent 1-CTA/SM split-KV tcgen05 BF16 sliding-window decode kernel."""
+
+    # Draft V can exceed the FP16 maximum before the merge.
+    partial_dtype = BFloat16
+
+    def __init__(
+        self,
+        num_ctas: int,
+        q_tokens: int,
+        window: int,
+        ld_red: bool,
+        single_req: bool,
+        page_slots: int = 64,
+    ) -> None:
+        assert window > 0
+        super().__init__(
+            num_ctas,
+            q_tokens,
+            ld_red,
+            single_req,
+            page_slots,
+            window=window,
+            k_stages=SPLIT_K_STAGES,
+            v_stages=SPLIT_V_STAGES,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        q: cute.Tensor,
+        kv: cute.Tensor,
+        block_table: cute.Tensor,
+        seq_lens: cute.Tensor,
+        out: cute.Tensor,
+        workspace: cute.Tensor,
+        plan: cute.Tensor,
+        scale_log2: Float32,
+        stream: cuda.CUstream,
+    ) -> None:
+        assert q.shape[1] == HEADS * HEAD_DIM
+        assert (
+            kv.shape[1] == 1
+            and kv.shape[2] == self.page_slots
+            and kv.shape[3] == 2 * HEAD_DIM
+        )
+        page_rows = Int32(kv.layout.stride[0] // (2 * HEAD_DIM))
+        tma_rows = (kv.shape[0] - Int32(1)) * page_rows + Int32(self.page_slots)
+        kv_tmap = create_tensor_map_tiled(
+            kv.iterator.toint(),
+            BFloat16,
+            [2 * HEAD_DIM, tma_rows],
+            [2 * HEAD_DIM // 8],
+            [64, self.page_slots],
+            swizzle=TensorMapSwizzle.s128b,
+            oob_fill=TensorMapFloatOOBFill.none,
+        )
+        self.main_kernel(
+            kv_tmap,
+            page_rows,
+            q,
+            block_table,
+            seq_lens,
+            workspace,
+            plan,
+            scale_log2,
+        ).launch(
+            grid=(self.num_ctas, 1, 1),
+            block=(TC_THREADS, 1, 1),
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+        )
+        grid = self.num_ctas
+        if const_expr(not self.single_req):
+            grid = ga.MERGE_UNITS * seq_lens.shape[0] + self.num_ctas - 1
+        self.merge_kernel(seq_lens, out, workspace, plan, Float32(1.0)).launch(
+            grid=(grid, 1, 1),
+            block=(32 * ga.MERGE_WARPS, 1, 1),
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.kernel
+    def main_kernel(
+        self,
+        kv_tmap: cutlass.GridConstant[TensorMap],
+        page_rows: Int32,
+        q,
+        block_table,
+        seq_lens,
+        workspace,
+        plan,
+        scale_log2: Float32,
+    ) -> None:
+        cta_idx, _, _ = cute.arch.block_idx()
+        warp = cute.arch.warp_idx()
+        lane = cute.arch.lane_idx()
+
+        if const_expr(self.single_req):
+            total = ga._req_tiles(seq_lens[0], self.window, self.q_tokens)
+            base, extra = total // Int32(self.num_ctas), total % Int32(self.num_ctas)
+            req0, tile0 = Int32(0), cta_idx * base + cutlass.min(cta_idx, extra)
+            num_tiles = base + Int32(cta_idx < extra)
+        else:
+            req0, tile0, num_tiles = (plan[cta_idx, k] for k in range(3))
+        if num_tiles == Int32(0):
+            nvvm.exit()
+
+        alloc = cutlass.memory.SmemAllocator()
+        tile_elems = ga.TILE * HEAD_DIM
+        k_smem = alloc.allocate_tensor(
+            BFloat16,
+            cute.make_layout((tile_elems, self.k_stages)),
+            byte_alignment=1024,
+        )
+        v_smem = alloc.allocate_tensor(
+            BFloat16,
+            cute.make_layout((tile_elems, self.v_stages)),
+            byte_alignment=1024,
+        )
+        stage = alloc.allocate_tensor(
+            Float32, cute.make_layout((ga.SLOT_F, self.q_rows)), byte_alignment=16
+        )
+        s_tmem_base = alloc.allocate_tensor(
+            Int32, cute.make_layout(1), byte_alignment=8
+        )
+        k_full_mbar = alloc.allocate_array(Int64, self.k_stages, byte_alignment=8)
+        k_empty_mbar = alloc.allocate_array(Int64, self.k_stages, byte_alignment=8)
+        v_tma_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
+        v_full_mbar = alloc.allocate_array(Int64, self.v_stages, byte_alignment=8)
+        v_empty_mbar = alloc.allocate_array(Int64, self.v_stages, byte_alignment=8)
+        s_full_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
+        p_lo_full_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
+        p_hi_full_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
+        o_done_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
+        q_full_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
+        o_read_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
+
+        softmax_threads = self.softmax_warps * 32
+        if warp == Int32(TC_IDLE_WARP):
+            with cute.arch.elect_one():
+                nvvm.prefetch(kv_tmap.get_ptr().ir_value(), tensormap=True)
+        if warp == Int32(TC_TMA_V_WARP):
+            with cute.arch.elect_one():
+                for s in cutlass.range_constexpr(self.k_stages):
+                    cute.arch.mbarrier_init(k_full_mbar + s, 1)
+                    cute.arch.mbarrier_init(k_empty_mbar + s, 1)
+                cute.arch.mbarrier_init(v_tma_mbar, 1)
+                for s in cutlass.range_constexpr(self.v_stages):
+                    cute.arch.mbarrier_init(v_full_mbar + s, 1)
+                    cute.arch.mbarrier_init(v_empty_mbar + s, 1)
+                for b in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_init(s_full_mbar + b, 1)
+                    cute.arch.mbarrier_init(p_lo_full_mbar + b, softmax_threads)
+                    cute.arch.mbarrier_init(p_hi_full_mbar + b, softmax_threads)
+                    cute.arch.mbarrier_init(o_done_mbar + b, 1)
+                cute.arch.mbarrier_init(q_full_mbar, softmax_threads)
+                cute.arch.mbarrier_init(o_read_mbar, softmax_threads)
+                cute.arch.mbarrier_init_fence()
+        cute.arch.barrier()
+
+        tmem_bar_threads = 32 * (self.softmax_warps + 1)
+        walk = (seq_lens, num_tiles, req0, tile0)
+        if warp == Int32(TC_TMA_K_WARP):
+            self._tma_k_loop(
+                k_smem,
+                kv_tmap,
+                page_rows,
+                block_table,
+                *walk,
+                k_full_mbar,
+                k_empty_mbar,
+            )
+        elif warp == Int32(TC_TMA_V_WARP):
+            self._tma_v_loop(
+                v_smem,
+                kv_tmap,
+                page_rows,
+                block_table,
+                *walk,
+                lane,
+                v_tma_mbar,
+                v_full_mbar,
+                v_empty_mbar,
+            )
+        elif warp == Int32(TC_MMA_WARP):
+            cute.arch.griddepcontrol_wait()
+            tcgen05.alloc(s_tmem_base.iterator)
+            cute.arch.relinquish_tmem_alloc_permit()
+            tcgen05.fence_before_thread_sync()
+            cute.arch.barrier_arrive(
+                barrier_id=ga.BAR_TMEM, number_of_threads=tmem_bar_threads
+            )
+            tbase = s_tmem_base[0]
+            qk_mbars = (k_full_mbar, k_empty_mbar, s_full_mbar)
+            pv_mbars = (
+                v_full_mbar,
+                v_empty_mbar,
+                p_lo_full_mbar,
+                p_hi_full_mbar,
+                o_done_mbar,
+            )
+            seg = Int32(0)
+            start = Int32(0)
+            req, tile = req0, tile0
+            while start < num_tiles:
+                end = self._segment_end(start, tile, seq_lens[req], num_tiles)
+                cute.arch.mbarrier_wait(q_full_mbar, seg & 1)
+                tcgen05.fence_after_thread_sync()
+                self._issue_qk(k_smem, tbase, start, *qk_mbars)
+                for i in cutlass.range(start, end - 1, unroll=1):
+                    self._issue_qk(k_smem, tbase, i + 1, *qk_mbars)
+                    self._issue_pv(v_smem, tbase, i, i == start, *pv_mbars)
+                last = end - 1
+                self._issue_pv(v_smem, tbase, last, last == start, *pv_mbars)
+                cute.arch.mbarrier_wait(o_read_mbar, seg & 1)
+                seg += 1
+                req = self._next_request(seq_lens, req, end, num_tiles)
+                start, tile = end, Int32(0)
+            tcgen05.fence_after_thread_sync()
+            tcgen05.dealloc(tbase)
+        elif warp < Int32(self.softmax_warps):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.barrier(
+                barrier_id=ga.BAR_TMEM, number_of_threads=tmem_bar_threads
+            )
+            tcgen05.fence_after_thread_sync()
+            softmax_mbars = (
+                q_full_mbar,
+                s_full_mbar,
+                p_lo_full_mbar,
+                p_hi_full_mbar,
+                o_done_mbar,
+                o_read_mbar,
+            )
+            self._softmax(
+                stage,
+                workspace,
+                s_tmem_base[0],
+                q,
+                warp,
+                lane,
+                (*walk, cta_idx),
+                scale_log2,
+                softmax_mbars,
+            )
+
+        cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _load_tile_tma(
+        self,
+        dst_base,
+        tmap_addr,
+        page_rows,
+        block_table,
+        req,
+        abs_tile,
+        last_page,
+        mbar_addr,
+        kv_col: int,
+    ) -> None:
+        for p in cutlass.range_constexpr(self.pages_per_tile):
+            page_idx = abs_tile * Int32(self.pages_per_tile) + Int32(p)
+            if const_expr(p > 0):
+                page_idx = cutlass.min(page_idx, last_page)
+            page = block_table[req, page_idx]
+            row = page * page_rows
+            row_off = Int32(p * self.page_slots * 128)
+            tma_load_2d(dst_base + row_off, tmap_addr, Int32(kv_col), row, mbar_addr)
+            tma_load_2d(
+                dst_base + Int32(ga.HALF_BYTES) + row_off,
+                tmap_addr,
+                Int32(kv_col + 64),
+                row,
+                mbar_addr,
+            )
+
+    @cute.jit
+    def _tma_k_loop(
+        self,
+        k_smem,
+        kv_tmap,
+        page_rows,
+        block_table,
+        seq_lens,
+        num_tiles,
+        req0,
+        tile0,
+        k_full_mbar,
+        k_empty_mbar,
+    ) -> None:
+        tmap_addr = kv_tmap.get_ptr().toint()
+        waited = Int32(0)
+        r, rel_tile = req0, tile0
+        start = Int32(0)
+        while start < num_tiles:
+            sl = seq_lens[r]
+            first_tile = ga._first_tile(sl, self.window, self.q_tokens)
+            end = self._segment_end(start, rel_tile, sl, num_tiles)
+            last_page = (
+                (sl - Int32(1)) // Int32(self.page_slots)
+                if const_expr(self.pages_per_tile > 1)
+                else Int32(0)
+            )
+            for i in cutlass.range(start, end, unroll=1):
+                abs_tile = first_tile + rel_tile
+                if waited == Int32(0) and (abs_tile + Int32(1)) * Int32(
+                    ga.TILE
+                ) > sl - Int32(self.q_tokens):
+                    cute.arch.griddepcontrol_wait()
+                    waited = Int32(1)
+                s = i % self.k_stages
+                if i >= self.k_stages:
+                    cute.arch.mbarrier_wait(
+                        k_empty_mbar + s, ((i // self.k_stages) - 1) & 1
+                    )
+                mbar = k_full_mbar + s
+                dst_base = Int32(k_smem[None, s].iterator.toint())
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive_and_expect_tx(mbar, SPLIT_TILE_BYTES)
+                    self._load_tile_tma(
+                        dst_base,
+                        tmap_addr,
+                        page_rows,
+                        block_table,
+                        r,
+                        abs_tile,
+                        last_page,
+                        mbar.toint(),
+                        0,
+                    )
+                rel_tile += 1
+            r = self._next_request(seq_lens, r, end, num_tiles)
+            start, rel_tile = end, Int32(0)
+
+    @cute.jit
+    def _tma_v_loop(
+        self,
+        v_smem,
+        kv_tmap,
+        page_rows,
+        block_table,
+        seq_lens,
+        num_tiles,
+        req0,
+        tile0,
+        lane,
+        v_tma_mbar,
+        v_full_mbar,
+        v_empty_mbar,
+    ) -> None:
+        tmap_addr = kv_tmap.get_ptr().toint()
+        v_u32 = cute.make_tensor(
+            cute.recast_ptr(v_smem.iterator, dtype=Uint32),
+            cute.make_layout(
+                (32, ga.TILE, 2, self.v_stages),
+                stride=(1, 32, 32 * ga.TILE, 64 * ga.TILE),
+            ),
+        )
+        waited = Int32(0)
+        tail_phase = Int32(0)
+        r, rel_tile = req0, tile0
+        start = Int32(0)
+        while start < num_tiles:
+            sl = seq_lens[r]
+            first_tile = ga._first_tile(sl, self.window, self.q_tokens)
+            end = self._segment_end(start, rel_tile, sl, num_tiles)
+            last_page = (
+                (sl - Int32(1)) // Int32(self.page_slots)
+                if const_expr(self.pages_per_tile > 1)
+                else Int32(0)
+            )
+            for i in cutlass.range(start, end, unroll=1):
+                abs_tile = first_tile + rel_tile
+                if waited == Int32(0) and (abs_tile + Int32(1)) * Int32(
+                    ga.TILE
+                ) > sl - Int32(self.q_tokens):
+                    cute.arch.griddepcontrol_wait()
+                    waited = Int32(1)
+                s = i % self.v_stages
+                if i >= self.v_stages:
+                    cute.arch.mbarrier_wait(
+                        v_empty_mbar + s, ((i // self.v_stages) - 1) & 1
+                    )
+                dst_base = Int32(v_smem[None, s].iterator.toint())
+                is_full = (abs_tile + Int32(1)) * Int32(ga.TILE) <= sl
+                mbar = (v_full_mbar + s) if is_full else v_tma_mbar
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive_and_expect_tx(mbar, SPLIT_TILE_BYTES)
+                    self._load_tile_tma(
+                        dst_base,
+                        tmap_addr,
+                        page_rows,
+                        block_table,
+                        r,
+                        abs_tile,
+                        last_page,
+                        mbar.toint(),
+                        HEAD_DIM,
+                    )
+                if not is_full:
+                    cute.arch.mbarrier_wait(v_tma_mbar, tail_phase)
+                    tail_phase ^= Int32(1)
+                    valid = sl - abs_tile * Int32(ga.TILE)
+                    for k in cutlass.range(valid, ga.TILE, unroll=1):
+                        v_u32[lane, k, 0, s] = Uint32(0)
+                        v_u32[lane, k, 1, s] = Uint32(0)
+                    cute.arch.sync_warp()
+                    cute.arch.fence_view_async_shared()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(v_full_mbar + s)
+                rel_tile += 1
+            r = self._next_request(seq_lens, r, end, num_tiles)
+            start, rel_tile = end, Int32(0)
+
+
+@cache
+def _compile_split_swa(
+    q_tokens: int,
+    window: int,
+    single_req: bool,
+    page_slots: int,
+    num_ctas: int,
+    device: int,
+):
+    assert_not_capturing("Ergo split-KV SWA attention")
+    width = HEADS * HEAD_DIM
+    reqs = 1 if single_req else cute.sym_int32()
+    tokens = q_tokens if single_req else cute.sym_int32()
+    token_stride = cute.sym_int64(divisibility=16)
+    q = make_fake_tensor(BFloat16, (tokens, width), (token_stride, 1), assumed_align=32)
+    out = make_fake_tensor(BFloat16, (tokens, width), (width, 1), assumed_align=32)
+    row_elems = 2 * HEAD_DIM
+    kv = make_fake_tensor(
+        BFloat16,
+        (cute.sym_int32(), 1, page_slots, row_elems),
+        (
+            cute.sym_int64(divisibility=page_slots * row_elems),
+            page_slots * row_elems,
+            row_elems,
+            1,
+        ),
+        assumed_align=32,
+    )
+    ld_red = torch.cuda.get_device_capability() >= (10, 3)
+    return cute.compile(
+        ErgoSplitSwaKernel(
+            num_ctas,
+            q_tokens,
+            window,
+            ld_red,
+            single_req,
+            page_slots,
+        ),
+        q,
+        kv,
+        make_fake_tensor(Int32, (reqs, cute.sym_int32()), (cute.sym_int64(), 1)),
+        make_fake_tensor(Int32, (reqs,), (cute.sym_int64(),)),
+        out,
+        make_fake_tensor(Uint8, (cute.sym_int32(),), (1,), assumed_align=16),
+        make_fake_tensor(Int32, (cute.sym_int32(), ga.PLAN_COLS), (ga.PLAN_COLS, 1)),
+        Float32(1.0),
+        make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi --ptxas-options=-O2",
+    )
+
+
+def compile_split_swa(
+    q_tokens: int,
+    window: int,
+    single_req: bool,
+    page_slots: int = 64,
+    num_ctas: int | None = None,
+):
+    device = torch.accelerator.current_device_index()
+    num_ctas = num_ctas or ga.default_num_ctas(device)
+    if not single_req:
+        ga._compile_plan(num_ctas, device, window=window, q_tokens=q_tokens)
+    return _compile_split_swa(
+        q_tokens, window, single_req, page_slots, num_ctas, device
+    )
+
+
+class SplitSwaAttentionJit(VllmJitKernel[tuple[int, int, bool, int]]):
+    def get_warmup_keys(
+        self, q_len: int, window: int, page_slots: int = 64
+    ) -> list[tuple[int, int, bool, int]]:
+        return [
+            (q_len, window, True, page_slots),
+            (q_len, window, False, page_slots),
+        ]
+
+    def compile(self, compile_key: tuple[int, int, bool, int]) -> None:
+        compile_split_swa(*compile_key)
+
+
+SPLIT_SWA_JIT = SplitSwaAttentionJit()
+
+
+def ergo_split_swa(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out: torch.Tensor,
+    scale: float,
+    window: int,
+    num_ctas: int | None = None,
+    plan: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """`ga.ergo_global_attn` for a BF16 cache and a sliding window; plan is
+    `ga.ergo_global_attn_plan` with this window and q_tokens."""
+    page_slots = kv_cache.shape[2]
+    num_ctas = num_ctas or ga.default_num_ctas(q.device.index)
+    reqs = seq_lens.shape[0]
+    assert reqs >= 1 and q.shape[0] % reqs == 0
+    q_tokens = q.shape[0] // reqs
+    assert (plan is None) == (reqs == 1)
+    assert plan is None or plan.shape == (ga.plan_rows(num_ctas, reqs), ga.PLAN_COLS)
+    kernel = _compile_split_swa(
+        q_tokens, window, reqs == 1, page_slots, num_ctas, q.device.index
+    )
+    slots = reqs + num_ctas - 1
+    assert slots * q_tokens * HEADS * ga.SLOT_BYTES < 2**31
+    workspace = q.new_empty(slots * q_tokens * HEADS * ga.SLOT_BYTES, dtype=torch.uint8)
+    kernel(
+        q,
+        kv_cache,
+        block_table,
+        seq_lens,
+        out,
+        workspace,
+        seq_lens.new_empty((1, ga.PLAN_COLS)) if plan is None else plan,
+        float(scale * LOG2E),
+    )
+    return out
 
 
 class SwaAttentionJit(VllmJitKernel[tuple[str, int, int, int, bool]]):

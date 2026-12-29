@@ -523,6 +523,68 @@ def test_swa_attention(requests, m, page):
         )
 
 
+@pytest.mark.parametrize(
+    "seq_lens,m,page",
+    [
+        ((1,), 8, 64),
+        ((40000,), 9, 128),
+        # Around the window, a tile and a page, with empty (padding) requests.
+        ((0, 7, 127, 128, 129, 513, 32767, 32768, 32769, 32904, 0, 40000), 9, 64),
+        ((0, 0, 0), 8, 128),
+        # Several requests per CTA.
+        (tuple(128 + (i * 257) % 1024 for i in range(160)), 8, 128),
+    ],
+)
+def test_split_swa_attention(seq_lens, m, page):
+    """The drafter's kernel vs FP32, replayed as the lengths change in place."""
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+    from vllm.models.ergo.nvidia.specialized_decode import swa_attention as swa
+
+    scale, window = 128.0**-0.5, 32768
+    q, kv, bt, kv_seq = _swa_batch(m, seq_lens, page, 300 + m)
+    lens = torch.tensor(seq_lens, dtype=torch.int32, device=q.device)
+    out = torch.empty_like(q).contiguous()
+
+    def run():
+        plan = None
+        if len(seq_lens) > 1:
+            plan = ga.ergo_global_attn_plan(lens, bt, window=window, q_tokens=m)
+        swa.ergo_split_swa(q, kv, bt, lens, out, scale, window, plan=plan)
+
+    # Warmup alone must cover the capture, which can't compile.
+    for key in swa.SPLIT_SWA_JIT.get_warmup_keys(m, window, page):
+        swa.SPLIT_SWA_JIT.compile(key)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for cut in (0, 1, 200):
+        now = [max(n - cut, min(n, 1)) for n in seq_lens]
+        lens.copy_(torch.tensor(now, dtype=torch.int32))
+        out.fill_(float("nan"))
+        graph.replay()
+        for r, n in enumerate(now):
+            rows = out[r * m : (r + 1) * m]
+            if n == 0:
+                assert not rows.any()
+                continue
+            k, v = kv_seq[r, 0].bfloat16().split(128, dim=-1)
+            ref = _fp32_decode_attn_ref(q[r * m : (r + 1) * m], k, v, n, scale, window)
+            _check_global(rows, ref.nan_to_num(), n)
+
+
+def test_split_swa_large_values():
+    """The drafter's V goes past the FP16 range."""
+    from vllm.models.ergo.nvidia.specialized_decode import swa_attention as swa
+
+    q, kv, bt, _ = _swa_batch(8, [256], 64, 42)
+    q.zero_()
+    kv[..., 128:] = 73728
+    lens = torch.tensor([256], dtype=torch.int32, device=q.device)
+    out = torch.empty_like(q).contiguous()
+    swa.ergo_split_swa(q, kv, bt, lens, out, 128**-0.5, 32768)
+    torch.testing.assert_close(out, torch.full_like(out, 73728), rtol=5e-3, atol=0)
+
+
 def _global_case(m, seq_len, seed, page=128):
     """q, a page-shuffled FP8 cache whose unwritten slots hold FP8 NaN (0x7F),
     its block table, and the cache's K|V rows in sequence order."""

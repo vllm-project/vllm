@@ -139,6 +139,21 @@ def _fence_smem_reads(*, loc=None, ip=None):
     )
 
 
+def _first_tile(seq_len, window: int, q_tokens: int):
+    """The first tile any of the request's query tokens sees."""
+    if window == 0:
+        return Int32(0)
+    return cutlass.max(Int32(0), seq_len - Int32(q_tokens + window - 1)) // Int32(TILE)
+
+
+def _req_tiles(seq_len, window: int, q_tokens: int):
+    """Tiles of a request's keys, from `_first_tile` on."""
+    end = cute.ceil_div(seq_len, TILE)
+    if window == 0:
+        return end
+    return end - _first_tile(seq_len, window, q_tokens)
+
+
 class _SplitKvAttnBase:
     """Persistent split-KV decode attention on tcgen05, one CTA per SM."""
 
@@ -153,7 +168,12 @@ class _SplitKvAttnBase:
         ld_red: bool,
         single_req: bool,
         page_slots: int = TILE,
+        *,
+        window: int = 0,
+        k_stages: int = K_STAGES,
+        v_stages: int = V_STAGES,
     ):
+        """window: keys each token sees, 0 for all."""
         assert 1 <= q_tokens <= MAX_QT
         assert num_ctas >= MERGE_UNITS  # the single-request merge grid is num_ctas
         assert supported_page_slots(page_slots)
@@ -163,6 +183,9 @@ class _SplitKvAttnBase:
         self.single_req = single_req
         self.page_slots = page_slots
         self.pages_per_tile = TILE // page_slots
+        self.window = window
+        self.k_stages = k_stages
+        self.v_stages = v_stages
         self.q_rows = q_tokens * HEADS
         # Partial loads per merge warp, all issued at once (see merge_kernel),
         # over partial counts n; unit 0 has the most rows, so the fewest warps
@@ -175,13 +198,20 @@ class _SplitKvAttnBase:
         )
         self.softmax_warps = cute.ceil_div(self.q_rows, 32)
 
+    def _mask_key(self, score, key, row_from, row_lim):
+        visible = key <= row_lim
+        if self.window > 0:
+            visible = visible & (key >= row_from)
+        return cutlass.select_(visible, score, Float32(NEG_INF))
+
     @cute.jit
     def _segment_end(self, start, tile, seq_len, num_tiles):
         # Pipeline phases use CTA-local indices across request boundaries.
         if const_expr(self.single_req):
             return num_tiles
         else:
-            return cutlass.min(num_tiles, start + cute.ceil_div(seq_len, TILE) - tile)
+            tiles = _req_tiles(seq_len, self.window, self.q_tokens)
+            return cutlass.min(num_tiles, start + tiles - tile)
 
     @cute.jit
     def _next_request(self, seq_lens, req, end, num_tiles):
@@ -197,9 +227,9 @@ class _SplitKvAttnBase:
     def _issue_qk(
         self, k_smem, tbase, i, k_full_mbar, k_empty_mbar, s_full_mbar
     ) -> None:
-        ks = i % K_STAGES
+        ks = i % self.k_stages
         b = i % 2
-        cute.arch.mbarrier_wait(k_full_mbar + ks, (i // K_STAGES) & 1)
+        cute.arch.mbarrier_wait(k_full_mbar + ks, (i // self.k_stages) & 1)
         tcgen05.fence_after_thread_sync()
         # K and V share one SMEM layout: [key, 64-dim half] SW128 rows. K is
         # read K-major here, V MN-major in PV.
@@ -235,11 +265,11 @@ class _SplitKvAttnBase:
     ) -> None:
         """PV over keys [0, 64) as soon as softmax has stored them, then [64, 128).
         A segment's first PV overwrites O, once softmax has read the last one."""
-        vs = i % V_STAGES
+        vs = i % self.v_stages
         b = i % 2
         phase_p = (i // 2) & 1
         cute.arch.mbarrier_wait(p_lo_full_mbar + b, phase_p)
-        cute.arch.mbarrier_wait(v_full_mbar + vs, (i // V_STAGES) & 1)
+        cute.arch.mbarrier_wait(v_full_mbar + vs, (i // self.v_stages) & 1)
         tcgen05.fence_after_thread_sync()
         idesc = tcgen05.make_bf16_idesc(TILE, TILE, transpose_A=False, transpose_B=True)
         v_stage = Int32(v_smem[None, vs].iterator.toint())
@@ -283,17 +313,21 @@ class _SplitKvAttnBase:
             seq_len = seq_lens[req]
             end = self._segment_end(start, tile, seq_len, num_tiles)
             self._load_q(q, req, tbase, tmem_lane0, r, valid_row, q_full_mbar)
+            first_tile = _first_tile(seq_len, self.window, self.q_tokens)
             neg_max = Float32(-NEG_BIG)
             row_sum = Float32(0.0)
             new_from = seq_len - Int32(self.q_tokens)
             row_lim = new_from + token
+            # The window's first key for the request's last token and for this row.
+            all_from = seq_len - Int32(self.window)
+            row_from = row_lim - Int32(self.window - 1)
             for i in cutlass.range(start, end, unroll=1):
                 starts = i == start
                 b = i % 2
                 s_col = tbase + TMEM_S + b * TILE
                 cute.arch.mbarrier_wait(s_full_mbar + b, (i // 2) & 1)
                 tcgen05.fence_after_thread_sync()
-                tile_start = (tile + i - start) * TILE
+                tile_start = (first_tile + tile + i - start) * TILE
 
                 if const_expr(self.ld_red):  # SM103: the load also reduces
                     v0, m0 = tcgen05.ld_red_max(tmem_lane0, s_col, 64)
@@ -310,7 +344,10 @@ class _SplitKvAttnBase:
                             raw_max = cute.arch.fmax(raw_max, v[k])
                 vs = [v0, v1]
 
-                if tile_start + TILE > new_from:
+                needs_mask = tile_start + TILE > new_from
+                if const_expr(self.window > 0):
+                    needs_mask = needs_mask | (tile_start < all_from)
+                if needs_mask:
                     tmax = Float32(NEG_INF)
                     for c in cutlass.range_constexpr(4):
                         for e in cutlass.range_constexpr(0, 32, 2):
@@ -321,8 +358,8 @@ class _SplitKvAttnBase:
                             )
                             k0 = tile_start + k
                             k1 = k0 + Int32(1)
-                            x0 = cutlass.select_(k0 <= row_lim, x0, Float32(NEG_INF))
-                            x1 = cutlass.select_(k1 <= row_lim, x1, Float32(NEG_INF))
+                            x0 = self._mask_key(x0, k0, row_from, row_lim)
+                            x1 = self._mask_key(x1, k1, row_from, row_lim)
                             s[k] = x0
                             s[k + 1] = x1
                             tmax = cute.arch.fmax(tmax, cute.arch.fmax(x0, x1))
@@ -565,7 +602,10 @@ class _SplitKvAttnBase:
         cute.arch.griddepcontrol_launch_dependents()
         if const_expr(self.single_req):
             req, k, first = Int32(0), idx, Int32(0)
-            n = cutlass.min(Int32(self.num_ctas), cute.ceil_div(seq_lens[0], TILE))
+            n = cutlass.min(
+                Int32(self.num_ctas),
+                _req_tiles(seq_lens[0], self.window, self.q_tokens),
+            )
         else:
             req, k, n, first = (plan[self.num_ctas + idx, c] for c in range(4))
         units = cutlass.max(n, Int32(MERGE_UNITS))
@@ -1035,6 +1075,8 @@ def _plan_kernel(
     seq_lens,
     plan,
     num_ctas: cutlass.Constexpr,
+    window: cutlass.Constexpr,
+    q_tokens: cutlass.Constexpr,
 ):
     """The work partition, the same for every layer of a step: rows
     [0, num_ctas) are each CTA's (request, tile within it, tile count), then
@@ -1048,9 +1090,9 @@ def _plan_kernel(
     lane = cute.arch.lane_idx()
     reqs = seq_lens.shape[0]
 
-    def tiles_weight(r, seq_lens=seq_lens, reqs=reqs):
+    def tiles_weight(r, seq_lens=seq_lens, reqs=reqs, window=window, q_tokens=q_tokens):
         sl = seq_lens[cutlass.min(r, reqs - 1)]
-        req_t = cute.ceil_div(sl, TILE)
+        req_t = _req_tiles(sl, window, q_tokens)
         tiles = cutlass.select_(r < reqs, req_t, Int32(0))
         seg = cutlass.select_(tiles > Int32(0), Int32(SEG_TILES), Int32(0))
         return tiles, tiles + seg
@@ -1138,9 +1180,11 @@ def _plan(
     seq_lens,
     plan,
     num_ctas: cutlass.Constexpr,
+    window: cutlass.Constexpr,
+    q_tokens: cutlass.Constexpr,
     stream: cuda.CUstream,
 ):
-    _plan_kernel(seq_lens, plan, num_ctas).launch(
+    _plan_kernel(seq_lens, plan, num_ctas, window, q_tokens).launch(
         grid=(num_ctas, 1, 1), block=(32, 1, 1), stream=stream
     )
 
@@ -1206,18 +1250,20 @@ def compile_global_attn(
     device = torch.accelerator.current_device_index()
     num_ctas = num_ctas or default_num_ctas(device)
     if not single_req:
-        _compile_plan(num_ctas, device)
+        _compile_plan(num_ctas, device, window=0, q_tokens=0)
     return _compile(q_tokens, single_req, page_slots, num_ctas, device)
 
 
 @cache
-def _compile_plan(num_ctas: int, device: int):
+def _compile_plan(num_ctas: int, device: int, *, window: int, q_tokens: int):
     assert_not_capturing("Ergo global attention plan")
     return cute.compile(
         _plan,
         make_fake_tensor(Int32, (cute.sym_int32(),), (cute.sym_int64(),)),
         make_fake_tensor(Int32, (cute.sym_int32(), PLAN_COLS), (PLAN_COLS, 1)),
         num_ctas,
+        window,
+        q_tokens,
         make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
@@ -1227,13 +1273,21 @@ def ergo_global_attn_plan(
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
     num_ctas: int | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    window: int = 0,
+    q_tokens: int = 0,
 ) -> torch.Tensor:
     """The work partition of the split-KV attention for these seq_lens, valid
-    for every call with the same lengths."""
+    for every call with the same lengths. Written to out's leading rows if
+    given. A windowed kernel's plan also depends on its window and q_tokens."""
     assert seq_lens.shape[0] * (block_table.shape[1] + SEG_TILES) < 2**31
     num_ctas = num_ctas or default_num_ctas(seq_lens.device.index)
-    plan = seq_lens.new_empty((plan_rows(num_ctas, seq_lens.shape[0]), PLAN_COLS))
-    _compile_plan(num_ctas, seq_lens.device.index)(seq_lens, plan)
+    rows = plan_rows(num_ctas, seq_lens.shape[0])
+    plan = seq_lens.new_empty((rows, PLAN_COLS)) if out is None else out[:rows]
+    assert plan.shape == (rows, PLAN_COLS)
+    device = seq_lens.device.index
+    _compile_plan(num_ctas, device, window=window, q_tokens=q_tokens)(seq_lens, plan)
     return plan
 
 
