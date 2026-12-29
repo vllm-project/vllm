@@ -115,7 +115,8 @@ def test_prefetch_checkpoint_sends_the_ranges(tmp_path, monkeypatch):
     assert sent == [(0, 5000)]
 
 
-def test_read_matches_safe_open(tmp_path):
+def test_read_matches_safe_open(monkeypatch, tmp_path):
+    monkeypatch.setattr(weight_utils, "_prefetch_all_checkpoints", lambda *a, **k: None)
     tensors = {
         "embed.weight": torch.randn(7, 5, dtype=torch.bfloat16),
         "layers.0.mlp.experts.0.down_proj.weight": torch.randint(-9, 9, (4, 3)).char(),
@@ -125,7 +126,9 @@ def test_read_matches_safe_open(tmp_path):
     }
     path = str(tmp_path / "model.safetensors")
     save_file(tensors, path)
-    loaded = dict(weight_utils.safetensors_weights_iterator([path], False, None, {0}))
+    loaded = dict(
+        weight_utils.safetensors_weights_iterator([path], False, "prefetch", {0})
+    )
     expected = {
         k: v for k, v in load_file(path).items() if not should_skip_weight(k, {0})
     }
@@ -136,20 +139,24 @@ def test_read_matches_safe_open(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "strategy,whole,reads",
+    "strategy,fs_type,whole,reads",
     [
-        ("prefetch", True, True),
-        ("prefetch", False, False),
-        (None, False, True),
-        ("lazy", True, False),
+        ("prefetch", "ext4", True, True),
+        ("prefetch", "ext4", False, False),
+        (None, "nfs", False, True),
+        (None, "ext4", True, False),
+        ("lazy", "nfs", True, False),
     ],
 )
 def test_read_whole_tensors_when_the_rank_uses_them(
-    monkeypatch, tmp_path, strategy, whole, reads
+    monkeypatch, tmp_path, strategy, fs_type, whole, reads
 ):
     path = str(tmp_path / "model.safetensors")
     save_file({"a": torch.randn(64, 8)}, path)
     monkeypatch.setattr(weight_utils, "_rank_reads_whole_tensors", lambda: whole)
+    monkeypatch.setattr(weight_utils, "_get_fs_type", lambda files: fs_type)
+    # Too large to auto-prefetch.
+    monkeypatch.setattr(weight_utils, "get_available_memory", lambda: 0)
     monkeypatch.setattr(weight_utils, "_prefetch_all_checkpoints", lambda *a, **k: None)
     calls = []
     read = weight_utils._read_safetensors_file
@@ -161,8 +168,8 @@ def test_read_whole_tensors_when_the_rank_uses_them(
     monkeypatch.setattr(weight_utils, "_read_safetensors_file", record)
     dict(weight_utils.safetensors_weights_iterator([path], False, strategy))
     # Under TP/PP with prefetch, the loader copies its slices from the cached
-    # mapping; without prefetch, reading whole tensors beats cold faults.
-    # Explicit lazy always keeps the mapping.
+    # mapping; unprefetched network files are read whole, as that beats cold
+    # faults. Local disks and explicit lazy keep the mapping.
     assert bool(calls) == reads
 
 

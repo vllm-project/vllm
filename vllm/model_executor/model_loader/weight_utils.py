@@ -1346,6 +1346,7 @@ def safetensors_weights_iterator(
             safetensors_load_strategy,
             local_expert_ids,
             should_prefetch,
+            is_net_fs,
             safetensors_prefetch_num_threads,
             window,
         )
@@ -1362,6 +1363,7 @@ def _safetensors_files_iterator(
     safetensors_load_strategy: str | None,
     local_expert_ids: set[int] | None,
     should_prefetch: bool,
+    is_net_fs: bool,
     safetensors_prefetch_num_threads: int,
     window: _PrefetchWindow | None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
@@ -1413,13 +1415,15 @@ def _safetensors_files_iterator(
                 )
             yield from unflattened_state_dict.items()
         elif safetensors_load_strategy != "lazy" and (
-            not should_prefetch or _rank_reads_whole_tensors()
+            _rank_reads_whole_tensors() if should_prefetch else is_net_fs
         ):
-            # Without prefetch, faulting cold pages of the mapping is slower
-            # than reading whole tensors even when the rank keeps only slices.
-            # Explicit "lazy" keeps the mapping: a model that holds the
-            # weights it is given then shares the page cache across ranks
-            # instead of holding a private copy each.
+            # Under TP/PP with prefetch, the loader copies its slices from the
+            # cached mapping. On a network filesystem without prefetch,
+            # faulting cold pages is slower than reading whole tensors even
+            # when the rank keeps only slices. Local disks and explicit "lazy"
+            # keep the mapping: a model that holds the weights it is given
+            # then shares the page cache across ranks instead of holding a
+            # private copy each.
             yield from _read_safetensors_file(
                 st_file, local_expert_ids, safetensors_prefetch_num_threads
             )
