@@ -1104,6 +1104,15 @@ def test_mla_config_parser():
     assert result.hidden_size == 7168
 
 
+def test_mla_metrics_skip_per_layer_dims():
+    """The formulas take one set of dims, so the component is skipped."""
+    hf_config = DeepseekV3Config(
+        num_hidden_layers=2, per_layer_config={1: {"kv_lora_rank": 256}}
+    )
+    with pytest.raises(InvalidComponent, match="differ between layers"):
+        MLAAttentionMetrics.from_vllm_config(create_mock_vllm_config(hf_config))
+
+
 def test_mla_attention_metrics_decode():
     """Test MLA decode metrics use compressed KV cache, not standard head_dim."""
     hf_config = DeepseekV3Config(

@@ -476,6 +476,8 @@ def test_select_kernel():
     config.model_config.hf_text_config.qk_rope_head_dim = 0
     with pytest.raises(ValueError, match="qk_rope_head_dim"):
         fims.use_prims_ts(config, "nvfp4_ds_mla")
+    # The layer's own dims win over the model config's.
+    assert fims.use_prims_ts(config, "nvfp4_ds_mla", (512, 64))
 
 
 def _f_pad_query_heads(query, heads):
