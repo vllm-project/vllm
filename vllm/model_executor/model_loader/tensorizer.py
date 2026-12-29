@@ -7,6 +7,7 @@ import contextvars
 import dataclasses
 import json
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -618,39 +619,54 @@ def serialize_extra_artifacts(
     served_model_name: str | list[str] | None,
     revision: str | None = None,
 ) -> None:
-    if not isinstance(served_model_name, str):
+    """Copy extra files from a local model directory or a Hub repository.
+
+    `served_model_name` identifies the source and retains its name for keyword callers.
+    """
+    model_ref = served_model_name
+    if not isinstance(model_ref, str):
         raise ValueError(
-            f"served_model_name must be a str for serialize_extra_artifacts, "
-            f"not {type(served_model_name)}."
+            f"Expected a model path or repo ID as a str, got {type(model_ref)}."
         )
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        hf_api().snapshot_download(
-            served_model_name,
-            revision=revision,
-            local_dir=tmpdir,
-            ignore_patterns=[
-                "*.pt",
-                "*.safetensors",
-                "*.bin",
-                "*.cache",
-                "*.gitattributes",
-                "*.md",
-            ],
-        )
-        for artifact in os.scandir(tmpdir):
-            if not artifact.is_file():
+    ignored_suffixes = (
+        ".pt",
+        ".safetensors",
+        ".bin",
+        ".cache",
+        ".gitattributes",
+        ".md",
+        ".tensors",
+    )
+    output_dir = tensorizer_args.tensorizer_dir or "."
+    with contextlib.ExitStack() as stack:
+        if os.path.isdir(model_ref):
+            # Opening the source files with wb+ would truncate them.
+            if os.path.isdir(output_dir) and os.path.samefile(model_ref, output_dir):
+                return
+            source_dir = model_ref
+        else:
+            source_dir = stack.enter_context(tempfile.TemporaryDirectory())
+            hf_api().snapshot_download(
+                model_ref,
+                revision=revision,
+                local_dir=source_dir,
+                ignore_patterns=[f"*{suffix}" for suffix in ignored_suffixes],
+            )
+
+        for artifact in os.scandir(source_dir):
+            if artifact.name.endswith(ignored_suffixes) or not artifact.is_file():
                 continue
             with (
                 open(artifact.path, "rb") as f,
                 open_stream(
-                    f"{tensorizer_args.tensorizer_dir}/{artifact.name}",
+                    f"{output_dir}/{artifact.name}",
                     mode="wb+",
                     **tensorizer_args.stream_kwargs,
                 ) as stream,
             ):
                 logger.info("Writing artifact %s", artifact.name)
-                stream.write(f.read())
+                shutil.copyfileobj(f, stream)
 
 
 def serialize_vllm_model(
@@ -691,7 +707,7 @@ def serialize_vllm_model(
 
     serialize_extra_artifacts(
         tensorizer_args,
-        model_config.served_model_name,
+        model_config.model,
         revision=model_config.revision,
     )
 
