@@ -728,7 +728,7 @@ class BlockPool:
                     self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
-                    self.metrics_collector.on_block_allocated(block)
+                    self.metrics_collector.on_block_allocated(block.block_id)
             else:
                 for block in ret:
                     # Most blocks were never cached, so skip the call when possible.
@@ -741,7 +741,7 @@ class BlockPool:
                 assert block.ref_cnt == 0
                 block.ref_cnt = 1
                 if self.metrics_collector:
-                    self.metrics_collector.on_block_allocated(block)
+                    self.metrics_collector.on_block_allocated(block.block_id)
         # Return blocks in ascending block_id order so P/D KV transfers
         # coalesce contiguous (+1, +1) ranges without changing evicted victims.
         if len(ret) > 1:
@@ -803,7 +803,7 @@ class BlockPool:
         """
         # Clean up metrics tracking first to prevent leaks
         if self.metrics_collector:
-            self.metrics_collector.on_block_evicted(block)
+            self.metrics_collector.on_block_evicted(block.block_id)
 
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
@@ -831,7 +831,7 @@ class BlockPool:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
-                self.metrics_collector.on_block_accessed(block)
+                self.metrics_collector.on_block_accessed(block.block_id)
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""
