@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import os
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 from pydantic import Field
@@ -31,6 +32,25 @@ class VerifyAndUpdateConfig:
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         return
+
+
+class BailingModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        text = model_config.hf_text_config
+        if getattr(text, "layer_types", None) is None:
+            from vllm.transformers_utils.configs.bailing_moe_v3_vl import (
+                _build_layer_types,
+            )
+
+            text.layer_types = _build_layer_types(
+                text.num_hidden_layers, text.layer_group_size
+            )
+
+        ratio = getattr(text, "index_compress_ratio", None)
+        if getattr(text, "index_topk", None) is not None and ratio and ratio > 1:
+            # Sparse MLA uses the pool size to count the unfinished tail.
+            text.index_kpool = ratio
 
 
 class AliceAIForCausalLMConfig(VerifyAndUpdateConfig):
@@ -122,6 +142,14 @@ class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
         _set_deepseek_indexer_logits_dtype(vllm_config)
 
 
+class MiniCPMO5_5Config(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Keep media placeholders between the surrounding text parts.
+        if model_config.multimodal_config is not None:
+            model_config.multimodal_config.interleave_mm_strings = True
+
+
 class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -202,10 +230,58 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
             logger.info_once("Using fp8 kv-cache for GlmMoeDsaForCausalLM on SM10x")
 
         # For Glm-Moe-DSA, qrep + a2a is better than the default all-gather + ag-rs
-        # in most cases.
+        # in most cases. The ROCm implementation does not replicate the query.
         vllm_config.parallel_config.set_dcp_defaults(
-            comm_backend="a2a", q_replicate=True
+            comm_backend="a2a", q_replicate=not current_platform.is_rocm()
         )
+
+        if current_platform.is_rocm():
+            _maybe_enable_glm_mxfp4_fused_shared_experts(vllm_config)
+
+
+def _maybe_enable_glm_mxfp4_fused_shared_experts(vllm_config: "VllmConfig") -> None:
+    """Default AITER fused shared experts on for GLM-5.x MXFP4 on gfx950.
+
+    AITER tunes this model's MXFP4 (W4A4) fused MoE only for the fused
+    shared-expert shape (257 experts, top-9), so the unfused 256/top-8 MoE runs
+    untuned kernels. Limited to TP4/TP8 without data, prefill context or expert
+    parallelism, where the per-rank shape has tuned rows. An explicit
+    VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS always wins.
+    """
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx950
+
+    name = "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"
+    parallel_config = vllm_config.parallel_config
+    if (
+        envs.is_set(name)
+        or not on_gfx950()
+        or not rocm_aiter_ops.is_fused_moe_enabled()
+        or vllm_config.kernel_config.moe_backend not in ("auto", "aiter")
+        or parallel_config.tensor_parallel_size not in (4, 8)
+        or parallel_config.data_parallel_size != 1
+        or parallel_config.prefill_context_parallel_size != 1
+        or parallel_config.enable_expert_parallel
+    ):
+        return
+    quant_config = getattr(
+        vllm_config.model_config.hf_config, "quantization_config", None
+    )
+    if (
+        not isinstance(quant_config, dict)
+        or quant_config.get("quant_method") != "quark"
+    ):
+        return
+    global_config = quant_config.get("global_quant_config") or {}
+    specs = (global_config.get("weight"), global_config.get("input_tensors"))
+    if not all(isinstance(spec, dict) and spec.get("dtype") == "fp4" for spec in specs):
+        return
+
+    os.environ[name] = "1"
+    rocm_aiter_ops.refresh_env_variables()
+    logger.info_once(
+        "Auto-enabling %s=1 for GLM-5.x MXFP4. Set %s=0 to opt out.", name, name
+    )
 
 
 class Glm5NextModelConfig(VerifyAndUpdateConfig):
@@ -268,20 +344,6 @@ class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
             and not attention_config.backend_per_kind
         ):
             attention_config.backend = AttentionBackendEnum.ROCM_AITER_FA
-
-        if rocm_aiter_ops.is_enabled() and (
-            attention_config.backend == AttentionBackendEnum.ROCM_AITER_FA
-            or AttentionBackendEnum.ROCM_AITER_FA
-            in attention_config.backend_per_kind.values()
-        ):
-            # Keep QK norm, RoPE and the KV write in one Inductor graph.
-            compilation_config = vllm_config.compilation_config
-            compilation_config.use_inductor_graph_partition = True
-            if (
-                "-rotary_embedding" not in compilation_config.custom_ops
-                and "+rotary_embedding" not in compilation_config.custom_ops
-            ):
-                compilation_config.custom_ops.append("+rotary_embedding")
 
 
 class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
@@ -1097,6 +1159,25 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             configure_dense_draft(vllm_config.speculative_config, hf_text_config)
 
 
+class EkaV1ForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attention_config = vllm_config.attention_config
+        if (
+            (current_platform.is_cuda() or current_platform.is_rocm())
+            and attention_config.backend is None
+            and not attention_config.backend_per_kind
+        ):
+            # MLACommonBackend.get_supported_head_sizes() includes 320, which
+            # FlashMLA, FlashInferMLA, CutlassMLA (D_latent=512), and
+            # ROCM_AITER_MLA inherit even though their decode kernels assume
+            # kv_lora_rank=512 (head_size=576). Eka uses 256 + 64 = 320, which
+            # TRITON_MLA supports directly.
+            attention_config.backend = AttentionBackendEnum.TRITON_MLA
+
+
 class Inkling2Config(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1889,6 +1970,22 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
             pooler_config.use_activation = False
 
 
+class JevForAudioDecisionConfig(Qwen3_5ForCausalLMConfig):
+    """Qwen-Audio-Jev reads its decision heads as one classifier."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        hf_config = model_config.hf_config
+        # The choice, noul and score heads, stacked in that order.
+        hf_config.num_labels = hf_config.num_decision_logits
+        # A question's probabilities are taken over its own rows of the heads,
+        # so the classifier returns raw logits unless activation is requested.
+        pooler_config = model_config.pooler_config
+        assert pooler_config is not None
+        if pooler_config.use_activation is None:
+            pooler_config.use_activation = False
+
+
 def _verify_slot_overrides(
     model_config: "ModelConfig", key: str, causal_layer: str, trained_len: int
 ) -> None:
@@ -2283,6 +2380,9 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
 
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
+    "BailingMoeV3ForCausalLM": BailingModelConfig,
+    "BailingMoeV3VLForConditionalGeneration": BailingModelConfig,
+    "ClefFlashForJointSchema": Qwen3_5ForConditionalGenerationConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
     "D3ForSequenceClassification": D3ForSequenceClassificationConfig,
@@ -2291,6 +2391,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
+    "EkaV1ForCausalLM": EkaV1ForCausalLMConfig,
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
     "ErgoForCausalLM": ErgoForCausalLMConfig,
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
@@ -2310,6 +2411,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
     "GteNewModel": GteNewModelConfig,
+    "JevForAudioDecision": JevForAudioDecisionConfig,
     "JinaForRanking": JinaForRankingConfig,
     "JinaVLForRanking": JinaVLForSequenceClassificationConfig,
     "KananaVDecideModel": KananaVDecideModelConfig,
@@ -2321,6 +2423,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
     "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,
     "LlamaNemotronVLModel": LlamaNemotronVLConfig,
+    "MiniCPMO5_5": MiniCPMO5_5Config,
     "MiniMaxM3SparseForCausalLM": MiniMaxM3SparseConfig,
     "Mamba2ForCausalLM": MambaModelConfig,
     "MiniMaxM3SparseForConditionalGeneration": (
