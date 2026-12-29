@@ -130,8 +130,9 @@ For a single node, remove the worker loop, keep `--nodes=1`, and set
 - If the model fits on one node, prefer one node per vLLM instance and use
   data parallelism or a fronting router for scale-out; multi-node TP has more
   communication overhead.
-- `--distributed-executor-backend ray` is required; the default `mp` executor
-  only spans one node.
+- `--distributed-executor-backend ray` selects Ray for this example.
+  vLLM also supports multi-node inference with the
+  [`mp` backend](../serving/parallelism_scaling.md#running-vllm-with-multiprocessing).
 
 ## Networking checklist
 
