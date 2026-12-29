@@ -1104,9 +1104,9 @@ def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
         reset_cache(self, flushed_keys)
         held.set()
 
-    def record_flushed(self, *, fatal: bool = False) -> None:
+    def record_flushed(self, fatal_keys=()) -> None:
         released.set()
-        on_reset_flushed(self, fatal=fatal)
+        on_reset_flushed(self, fatal_keys)
 
     monkeypatch.setattr(TieringOffloadingManager, "reset_cache", record_reset)
     monkeypatch.setattr(TieringOffloadingManager, "on_reset_flushed", record_flushed)

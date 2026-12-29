@@ -668,17 +668,14 @@ class OffloadingManager(ABC):
         """Evict all tracked blocks and reset internal state.
 
         `flushed_keys` are the keys of transfers still in flight at the reset;
-        their chunks stay off the free list until `on_reset_flushed()`.
+        their chunks stay reserved until `on_reset_flushed()`.
         """
         return
 
-    def on_reset_flushed(self, *, fatal: bool = False) -> None:
-        """Called once workers have reported every job in flight at the last
-        reset_cache().
+    def on_reset_flushed(self, fatal_keys: Collection[OffloadKey] = ()) -> None:
+        """Release reserved chunks once workers have reported every flushed job.
 
-        When `fatal` is False, chunks held for `flushed_keys` may return to the
-        free pool. When `fatal` is True, a flushed job failed fatally and every
-        chunk held by the reset fence stays permanently out of the pool.
+        Reserved chunks for `fatal_keys` remain permanently unavailable.
         """
         return
 

@@ -4387,21 +4387,29 @@ def test_cache_reset_quarantines_fatal_chunks_without_poisoning_later_resets(
         scheduler.shutdown()
 
 
-def test_cache_reset_overlapping_resets_hold_both_sets_until_all_report():
+@pytest.mark.parametrize("first_fatal", [False, True])
+def test_cache_reset_overlapping_resets_hold_both_sets_until_all_report(
+    first_fatal: bool,
+):
     """A second reset while the first fence is open adds its flushed chunks
     to the held set; completing the second job first must not release either
-    set until the first job also reports."""
+    set until the first job also reports, and a fatal first job quarantines
+    only its own keys."""
     scheduler, manager = _make_tiering_engine_scheduler(
         [],
         cpu_bytes_to_use=8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
     )
     try:
-        jobs_a = _pending_store_jobs(scheduler, request_id=1, common_prefix_len=16)
+        prefix_len = 0 if first_fatal else 16
+        jobs_a = _pending_store_jobs(
+            scheduler, request_id=1, common_prefix_len=prefix_len
+        )
         ids_a = set(_cpu_chunk_ids(jobs_a, is_load=False))
         assert scheduler.reset_prefix_cache(reset_connector=True)
 
-        # Same prompt allocates into the 4 unheld slots before A reports.
-        jobs_b = _pending_store_jobs(scheduler, request_id=2, common_prefix_len=16)
+        jobs_b = _pending_store_jobs(
+            scheduler, request_id=2, common_prefix_len=prefix_len
+        )
         ids_b = set(_cpu_chunk_ids(jobs_b, is_load=False))
         assert len(ids_b) == 4 and ids_b.isdisjoint(ids_a)
         assert scheduler.reset_prefix_cache(reset_connector=True)
@@ -4412,10 +4420,15 @@ def test_cache_reset_overlapping_resets_hold_both_sets_until_all_report():
         assert scheduler.has_requests()
         assert manager.primary_tier.get_num_available_chunks() == 0
 
-        # Once A also reports, all 8 chunks return to the free pool.
-        _report_jobs(scheduler, scheduler.schedule(), set(jobs_a))
+        # Once A also reports, healthy chunks return while fatal ones stay out.
+        _report_jobs(scheduler, scheduler.schedule(), set(jobs_a), fatal=first_fatal)
         assert not scheduler.has_requests()
-        assert manager.primary_tier.get_num_available_chunks() == 8
+        expected_free = 4 if first_fatal else 8
+        assert manager.primary_tier.get_num_available_chunks() == expected_free
+        if first_fatal:
+            jobs_c = _pending_store_jobs(scheduler, request_id=3)
+            assert set(_cpu_chunk_ids(jobs_c, is_load=False)) == ids_b
+            _report_jobs(scheduler, scheduler.schedule(), set(jobs_c))
     finally:
         scheduler.shutdown()
 

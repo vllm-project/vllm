@@ -2399,8 +2399,8 @@ class TieringOffloadingManager(OffloadingManager):
                 tier.bp_detector.reset()
 
     @override
-    def on_reset_flushed(self, *, fatal: bool = False) -> None:
-        self.primary_tier.on_reset_flushed(fatal=fatal)
+    def on_reset_flushed(self, fatal_keys: Collection[OffloadKey] = ()) -> None:
+        self.primary_tier.on_reset_flushed(fatal_keys)
 
     def get_stats(self) -> OffloadingStats | None:
         stats = self.primary_tier.get_stats()
