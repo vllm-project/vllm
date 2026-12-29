@@ -826,8 +826,11 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         self.quant_method = quant_method
         self.is_checkpoint_nvfp4_serialized = is_checkpoint_nvfp4_serialized
         moe_spec = quantization_args.moe if quantization_args is not None else None
-        # The user's quantization_config.moe spec, if any. It keeps whether the
-        # activation was set, which an explicit `activation: null` (W4A16) needs.
+        if moe_spec is not None and moe_spec.weight is not None:
+            moe_spec = None
+        # The user's quantization_config.moe activation-only spec, if any. It
+        # keeps whether activation was set, which explicit `activation: null`
+        # (W4A16) needs.
         self.moe_spec = moe_spec
         if weight_scale_encoding is not None and (
             weight_scale_encoding not in CSF_SCALE_ENCODINGS
@@ -858,7 +861,9 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         `ModelOptNvFp4FusedMoE` resolves the scheme from `moe_spec`; this
         accessor is for callers that only check for an override or set one.
         """
-        return self.moe_spec.activation if self.moe_spec is not None else None
+        if self.moe_spec is None or self.moe_spec.weight is not None:
+            return None
+        return self.moe_spec.activation
 
     @moe_activation_override.setter
     def moe_activation_override(self, key: QuantKey | None) -> None:

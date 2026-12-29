@@ -209,6 +209,8 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
                 )
             online_config = quant_config.online_quantization_config
             moe_spec = online_config.args.moe if online_config is not None else None
+            if moe_spec is not None and moe_spec.weight is not None:
+                moe_spec = None
             return CompressedTensorsW4A4Nvfp4MoEMethod(
                 layer.moe_config,
                 layer_name,

@@ -201,16 +201,60 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
     )
 
 
+def _nvfp4_moe_activation_override(
+    moe_spec: QuantSpec | None = None,
+) -> tuple[QuantKey | None, bool]:
+    """Return `(activation, is_set)` for an NVFP4 checkpoint MoE layer.
+
+    Requantization sources ignore overrides so an online target's weight and
+    activation never reach the checkpoint dequantization method. Otherwise a
+    per-layer `targets` override wins over the global `moe_spec`, and any
+    `QuantSpec` carrying `weight` (an online target) is ignored.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.config.quantization import user_activation_override
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        is_requantization_source,
+    )
+
+    if is_requantization_source():
+        return None, False
+    target_override, target_is_set = user_activation_override("moe", None)
+    if target_is_set:
+        return target_override, True
+    if moe_spec is not None:
+        if moe_spec.weight is not None:
+            return None, False
+        if "activation" in moe_spec.fields_set:
+            return moe_spec.activation, True
+        return None, False
+    cfg = get_current_vllm_config_or_none()
+    model_cfg = cfg.model_config if cfg is not None else None
+    args = model_cfg.quantization_config if model_cfg is not None else None
+    cfg_moe = getattr(args, "moe", None)
+    if isinstance(cfg_moe, QuantSpec) and cfg_moe.weight is not None:
+        return None, False
+    return user_activation_override("moe", cfg)
+
+
+def has_nvfp4_moe_activation_override(
+    moe_spec: QuantSpec | None = None,
+) -> bool:
+    """Whether an explicit NVFP4 MoE activation override (incl. null) applies."""
+    return _nvfp4_moe_activation_override(moe_spec)[1]
+
+
 def resolve_nvfp4_moe_activation_key(
     checkpoint_activation_key: QuantKey | None,
-    moe_spec: QuantSpec | None,
+    moe_spec: QuantSpec | None = None,
 ) -> QuantKey | None:
     """FC1 input scheme of an NVFP4 MoE layer: the checkpoint's, unless
-    quantization_config.moe.activation overrides it. None runs W4A16, which an
-    explicit `activation: null` requests."""
-    if moe_spec is None or "activation" not in moe_spec.fields_set:
+    quantization_config.moe.activation (or a matching per-layer target)
+    overrides it. None runs W4A16, which an explicit `activation: null`
+    requests."""
+    override, override_is_set = _nvfp4_moe_activation_override(moe_spec)
+    if not override_is_set:
         return checkpoint_activation_key
-    override = moe_spec.activation
     if override is None:
         return None
     if checkpoint_activation_key is None:
