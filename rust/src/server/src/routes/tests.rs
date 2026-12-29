@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use std::{fmt, fs};
+use std::{assert_matches, fmt, fs};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -51,9 +51,7 @@ use vllm_engine_core_client::protocol::stats::{
     PrefillStats, QueuedWorkload, SchedulerIterationDetails, SchedulerStats,
 };
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_engine_core_client::protocol::utility::{
-    EngineCoreUtilityRequest, UtilityOutput, UtilityResultEnvelope,
-};
+use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task,
     spawn_mock_engine_task_with_ready,
@@ -224,11 +222,13 @@ fn assert_shared_openai_stream_envelope(payloads: &[serde_json::Value], object: 
 
 type TestFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-fn boxed_test_future<'a>(future: impl Future<Output = ()> + Send + 'a) -> TestFuture<'a> {
+pub(super) fn boxed_test_future<'a>(
+    future: impl Future<Output = ()> + Send + 'a,
+) -> TestFuture<'a> {
     Box::pin(future)
 }
 
-struct MockEngineTask {
+pub(super) struct MockEngineTask {
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -256,7 +256,7 @@ impl MockEngineTask {
         }
     }
 
-    async fn abort_and_join(mut self) {
+    pub(super) async fn abort_and_join(mut self) {
         if let Some(join_handle) = self.join_handle.take() {
             join_handle.abort();
             let _ = join_handle.await;
@@ -431,18 +431,18 @@ fn prompt_logprobs_for_tokens(token_ids: &[u32]) -> Logprobs {
     }
 }
 
-fn utility_result_value<T>(value: T) -> UtilityResultEnvelope
+pub(super) fn utility_result_value<T>(value: T) -> UtilityResultEnvelope
 where
     T: serde::Serialize,
 {
     UtilityResultEnvelope::without_type_info(rmpv::ext::to_value(value).expect("encode result"))
 }
 
-fn utility_none_result() -> UtilityResultEnvelope {
+pub(super) fn utility_none_result() -> UtilityResultEnvelope {
     UtilityResultEnvelope::without_type_info(Value::Nil)
 }
 
-fn utility_outputs(call_id: u64, result: UtilityResultEnvelope) -> EngineCoreOutputs {
+pub(super) fn utility_outputs(call_id: u64, result: UtilityResultEnvelope) -> EngineCoreOutputs {
     UtilityCallOutput {
         output: UtilityOutput {
             call_id: call_id.into(),
@@ -454,7 +454,7 @@ fn utility_outputs(call_id: u64, result: UtilityResultEnvelope) -> EngineCoreOut
     .into()
 }
 
-async fn send_outputs(push: &mut PushSocket, outputs: EngineCoreOutputs) {
+pub(super) async fn send_outputs(push: &mut PushSocket, outputs: EngineCoreOutputs) {
     push.send(ZmqMessage::from(
         rmp_serde::to_vec_named(&outputs).expect("encode outputs"),
     ))
@@ -462,7 +462,7 @@ async fn send_outputs(push: &mut PushSocket, outputs: EngineCoreOutputs) {
     .expect("send outputs");
 }
 
-async fn recv_engine_message(dealer: &mut DealerSocket) -> Vec<Bytes> {
+pub(super) async fn recv_engine_message(dealer: &mut DealerSocket) -> Vec<Bytes> {
     dealer.recv().await.expect("recv engine message").into_vec()
 }
 
@@ -918,7 +918,7 @@ async fn test_chat_with_engine_outputs(
     .await
 }
 
-async fn test_app() -> (axum::Router, MockEngineTask) {
+pub(super) async fn test_app() -> (axum::Router, MockEngineTask) {
     test_app_with_dev_mode(false).await
 }
 
@@ -1376,7 +1376,7 @@ async fn dev_routes_follow_api_server_options() {
     for (server_dev_mode, expected) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
         let (chat, engine_task) = test_chat_with_engine_handle().await;
         let app = build_router(Arc::new(
-            (AppState::new(vec!["model".to_string()], chat).with_engine_core_client())
+            (AppState::new(vec!["model".to_string()], chat).with_test_engine_core(|_| {}))
                 .with_api_server_options(ApiServerOptions {
                     server_dev_mode,
                     ..Default::default()
@@ -1403,10 +1403,10 @@ async fn dev_routes_follow_api_server_options() {
 }
 
 /// `VLLM_ALLOW_RUNTIME_LORA_UPDATING` reaches the router through
-/// `ApiServerOptions`.
+/// `EngineCoreConfig`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn lora_routes_follow_api_server_options() {
+async fn lora_routes_follow_engine_core_config() {
     // A registered POST-only route answers GET with 405.
     for (allow_runtime_lora_updating, expected) in [
         (false, StatusCode::NOT_FOUND),
@@ -1414,11 +1414,9 @@ async fn lora_routes_follow_api_server_options() {
     ] {
         let (chat, engine_task) = test_chat_with_engine_handle().await;
         let app = build_router(Arc::new(
-            (AppState::new(vec!["model".to_string()], chat).with_engine_core_client())
-                .with_api_server_options(ApiServerOptions {
-                    allow_runtime_lora_updating,
-                    ..Default::default()
-                }),
+            AppState::new(vec!["model".to_string()], chat).with_test_engine_core(|config| {
+                config.allow_runtime_lora_updating = allow_runtime_lora_updating;
+            }),
         ));
 
         for uri in ["/v1/load_lora_adapter", "/v1/unload_lora_adapter"] {
@@ -2097,7 +2095,7 @@ async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
 /// Build a dev-mode router backed by a mock engine using a custom ready
 /// response, returning the router and the engine task handle so the engine
 /// stays alive for the duration of the test.
-async fn test_dev_mode_app_with_ready(
+pub(super) async fn test_dev_mode_app_with_ready(
     ready_response: vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse,
 ) -> (axum::Router, MockEngineTask) {
     let ipc = IpcNamespace::new().expect("create ipc namespace");
@@ -2138,7 +2136,7 @@ async fn test_dev_mode_app_with_ready(
     let app = build_router_with_gates(
         Arc::new(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                .with_engine_core_client(),
+                .with_test_engine_core(|_| {}),
         ),
         RouteGates {
             dev_mode: true,
@@ -2246,7 +2244,9 @@ where
     (build_router(state.clone()), state, engine_task)
 }
 
-async fn test_admin_app_with_engine_script<F>(script: F) -> (axum::Router, MockEngineTask)
+pub(super) async fn test_admin_app_with_engine_script<F>(
+    script: F,
+) -> (axum::Router, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
@@ -2371,7 +2371,7 @@ where
     (
         Arc::new(configure(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                .with_engine_core_client(),
+                .with_test_engine_core(|_| {}),
         )),
         engine_task,
     )
@@ -2716,7 +2716,7 @@ async fn static_lora_module_requires_lora_enabled_engine() {
         is_3d_lora_weight: false,
     };
     let error = state.load_static_lora(&module).await.expect_err("engine has no lora");
-    assert!(matches!(error, LoadLoraError::Disabled(_)), "{error:?}");
+    assert_matches!(error, LoadLoraError::Disabled(_), "{error:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2735,10 +2735,7 @@ async fn static_lora_module_fails_when_engine_rejects_it() {
         is_3d_lora_weight: false,
     };
     let error = state.load_static_lora(&module).await.expect_err("engine rejected");
-    assert!(
-        matches!(error, LoadLoraError::NotLoaded { .. }),
-        "{error:?}"
-    );
+    assert_matches!(error, LoadLoraError::NotLoaded { .. }, "{error:?}");
     assert!(state.served_loras().await.is_empty());
 }
 
@@ -2764,10 +2761,7 @@ async fn static_lora_module_rejects_empty_name_or_path() {
             is_3d_lora_weight: false,
         };
         let error = state.load_static_lora(&module).await.expect_err("empty field");
-        assert!(
-            matches!(error, LoadLoraError::InvalidAdapter { .. }),
-            "{error:?}"
-        );
+        assert_matches!(error, LoadLoraError::InvalidAdapter { .. }, "{error:?}");
     }
 }
 
@@ -3148,7 +3142,7 @@ async fn health_response(app: &axum::Router, request_id: Option<&str>) -> axum::
 /// like PromQL `sum(metric{labels})`. Tests share the global registry, so a
 /// partial selector can match series that other tests created, such as other
 /// engine indexes of the same model.
-fn metric_value(rendered: &str, metric: &str, labels: Option<&str>) -> Option<f64> {
+pub(super) fn metric_value(rendered: &str, metric: &str, labels: Option<&str>) -> Option<f64> {
     let values = rendered.lines().filter_map(|line| {
         let rest = line.strip_prefix(metric)?;
 
@@ -3171,7 +3165,7 @@ fn metric_value(rendered: &str, metric: &str, labels: Option<&str>) -> Option<f6
     values.reduce(|sum, value| sum + value)
 }
 
-fn metric_delta(
+pub(super) fn metric_delta(
     rendered_before: &str,
     rendered_after: &str,
     metric: &str,
@@ -4887,6 +4881,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 publisher: "zmq".to_string(),
                 endpoint: "tcp://10.0.0.2:41233".to_string(),
                 replay_endpoint: None,
+                snapshot_endpoint: Some("tcp://10.0.0.2:41235".to_string()),
                 buffer_steps: 10_000,
                 hwm: 100_000,
                 max_queue_size: 100_000,
@@ -4918,6 +4913,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 "publisher": "zmq",
                 "endpoint": "tcp://10.0.0.2:41233",
                 "replay_endpoint": null,
+                "snapshot_endpoint": "tcp://10.0.0.2:41235",
                 "buffer_steps": 10000,
                 "hwm": 100000,
                 "max_queue_size": 100000,
@@ -5201,23 +5197,6 @@ async fn load_lora_adapter_registers_model_and_forwards_lora_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn server_info_endpoint_returns_not_found_without_snapshot() {
-    let (mut app, _engine_task) = test_app_with_dev_mode(true).await;
-    let response = app
-        .call(
-            Request::builder()
-                .uri("/server_info")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn unload_lora_adapter_succeeds_when_engine_already_evicted_it() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
@@ -5407,6 +5386,7 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
                 let lora: LoraRequest =
                     rmpv::ext::from_value(Value::Array(lora.to_vec())).expect("decode lora");
                 assert!(lora.load_inplace, "the reload itself carries load_inplace");
+                assert_eq!(lora.lora_version.as_deref(), Some("step-1"));
             })(dealer, push)
             .await;
 
@@ -5422,10 +5402,12 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
             .await;
 
             assert_adapter_a_lora_request(&request);
+            let lora = request.lora_request.as_ref().expect("lora request");
             assert!(
-                !request.lora_request.as_ref().expect("lora request").load_inplace,
+                !lora.load_inplace,
                 "a generate request must not make the engine reload the adapter"
             );
+            assert_eq!(lora.lora_version.as_deref(), Some("step-1"));
         })
     })
     .await;
@@ -5440,7 +5422,8 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
                     json!({
                         "lora_name": "adapter-a",
                         "lora_path": "org/adapter-a",
-                        "load_inplace": true
+                        "load_inplace": true,
+                        "lora_version": "step-1"
                     })
                     .to_string(),
                 ))
@@ -9180,19 +9163,19 @@ async fn non_stream_chat_image_url_reaches_engine_step5_vl_mm_features() {
             let pixel_values = tensor("pixel_values");
             assert_eq!(pixel_values.dtype, TensorDtype::F32);
             assert_eq!(pixel_values.shape, vec![3, 728, 728]);
-            assert!(matches!(data["pixel_values"].field, MmField::Batched(_)));
+            assert_matches!(data["pixel_values"].field, MmField::Batched(_));
 
             // No patches for a 1x1 image: the flat patch tensors are empty
             // but still carry the step3_vl patch_size layout.
             let patch_pixel_values = tensor("patch_pixel_values");
             assert_eq!(patch_pixel_values.dtype, TensorDtype::F32);
             assert_eq!(patch_pixel_values.shape, vec![0, 3, 504, 504]);
-            assert!(matches!(data["patch_pixel_values"].field, MmField::Flat(_)));
+            assert_matches!(data["patch_pixel_values"].field, MmField::Flat(_));
 
             let patch_newline_mask = tensor("patch_newline_mask");
             assert_eq!(patch_newline_mask.dtype, TensorDtype::U32);
             assert_eq!(patch_newline_mask.shape, vec![0]);
-            assert!(matches!(data["patch_newline_mask"].field, MmField::Flat(_)));
+            assert_matches!(data["patch_newline_mask"].field, MmField::Flat(_));
 
             // Batched fields drop the batch axis, leaving the scalar count.
             let num_patches = tensor("num_patches");
@@ -9202,7 +9185,7 @@ async fn non_stream_chat_image_url_reaches_engine_step5_vl_mm_features() {
                 num_patches.data.as_raw_view().expect("inline num_patches").as_ref(),
                 0_i64.to_ne_bytes()
             );
-            assert!(matches!(data["num_patches"].field, MmField::Batched(_)));
+            assert_matches!(data["num_patches"].field, MmField::Batched(_));
         },
     )
     .await;
@@ -9999,10 +9982,10 @@ async fn health_endpoint_returns_503_after_engine_core_dead_sentinel() {
     let (status, body) = health_status(&app).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(body.is_empty(), "expected empty body, got {:?}", body);
-    assert!(matches!(
+    assert_matches!(
         state.engine_core_client().health_error().as_deref(),
         Some(vllm_engine_core_client::Error::EngineCoreDead)
-    ));
+    );
 
     engine_task.await.expect("mock engine task");
 }
@@ -12630,7 +12613,7 @@ async fn openai_non_stream_responses_report_orca_load_metrics() {
                 ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
             let mut state = AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat);
             if case.engine_core_client {
-                state = state.with_engine_core_client();
+                state = state.with_test_engine_core(|_| {});
             }
             let mut app = build_router(Arc::new(state));
 
@@ -15020,172 +15003,37 @@ async fn collective_rpc_route_sends_expected_utility_call_and_returns_results() 
     );
 }
 
-async fn admin_app_with_utility_replies(
-    calls: Vec<(serde_json::Value, serde_json::Value)>,
-) -> (axum::Router, MockEngineTask) {
-    test_admin_app_with_engine_script(move |dealer, push| {
+/// Python passes a null `kwargs` on, and the engine reads it as no arguments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn collective_rpc_route_takes_null_kwargs_as_no_arguments() {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
-            for (args, reply) in calls {
-                let frames = recv_engine_message(dealer).await;
-                let request: EngineCoreUtilityRequest =
-                    rmp_serde::from_slice(&frames[1]).expect("decode utility request");
-                assert_eq!(request.method_name, "collective_rpc");
-                assert_eq!(request.args, rmpv::ext::to_value(args).unwrap());
-                let call_id = request.call_id.as_u64().expect("call id");
-                send_outputs(push, utility_outputs(call_id, utility_result_value(reply))).await;
-            }
-        })
-    })
-    .await
-}
+            let utility = recv_engine_message(dealer).await;
+            let payload = decode_value(&utility[1]).expect("decode utility payload");
+            let array = payload.as_array().expect("utility payload array");
+            let call_id = array[1].as_u64().expect("call id");
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn weight_checker_route_merges_worker_checksums_and_compares() {
-    let conflict = "Weight checker requires a resident speculative draft model.";
-    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
-        (
-            json!(["compute_weight_checksums", null, ["target"], {}]),
-            json!([{"tp0:a": "1"}, {"tp1:a": "2"}]),
-        ),
-        (
-            json!(["weight_checker_conflict", null, ["both", false], {}]),
-            json!([null, null]),
-        ),
-        (
-            json!(["compute_weight_checksums", null, ["both"], {}]),
-            json!([{"tp0:a": "1", "draft:tp0:a": "2"}]),
-        ),
-        (
-            json!(["reset_weights", null, ["target"], {}]),
-            json!([null]),
-        ),
-        (
-            json!(["weight_checker_conflict", null, ["draft", true], {}]),
-            json!([null]),
-        ),
-        (json!(["reset_weights", null, ["draft"], {}]), json!([null])),
-        (
-            json!(["weight_checker_conflict", null, ["both", true], {}]),
-            json!([null, conflict]),
-        ),
-    ])
-    .await;
-
-    let (status, body) =
-        post_json(&mut app, "/weight_checker", json!({"action": "checksum"})).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"checksums": {"tp0:a": "1", "tp1:a": "2"}}));
-
-    let baseline = json!({"tp0:a": "1", "draft:tp0:a": "9", "draft:tp2:a": "3"});
-    let (status, body) = post_json(
-        &mut app,
-        "/weight_checker",
-        json!({"action": "compare", "model": "both", "baseline": baseline}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body,
-        json!({"match": false, "mismatches": ["draft:tp0:a", "draft:tp2:a"]})
-    );
-
-    for model in ["target", "draft"] {
-        let request = json!({"action": "reset", "model": model});
-        let (status, body) = post_json(&mut app, "/weight_checker", request).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({"status": "reset"}));
-    }
-
-    let request = json!({"action": "reset", "model": "both"});
-    let (status, body) = post_json(&mut app, "/weight_checker", request).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"]["message"], conflict);
-    engine_task.abort_and_join().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn finish_weight_update_compares_weights_against_baseline() {
-    let conflict = "Weight checker requires a resident speculative draft model.";
-    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
-        (json!(["finish_weight_update", null, [], {}]), json!([null])),
-        (
-            json!(["compute_weight_checksums", null, ["target"], {}]),
-            json!([{"tp0:a": "1"}]),
-        ),
-        (
-            json!(["weight_checker_conflict", null, ["draft", false], {}]),
-            json!([null]),
-        ),
-        (json!(["finish_weight_update", null, [], {}]), json!([null])),
-        (
-            json!(["compute_weight_checksums", null, ["draft"], {}]),
-            json!([{"draft:tp0:a": "2"}]),
-        ),
-        (
-            json!(["weight_checker_conflict", null, ["both", false], {}]),
-            json!([null, conflict]),
-        ),
-    ])
-    .await;
-
-    let (status, body) = post_json(
-        &mut app,
-        "/finish_weight_update",
-        json!({"baseline": {"tp0:a": "9"}}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body,
-        json!({"message": "Weight update finished", "match": false, "mismatches": ["tp0:a"]})
-    );
-
-    let (status, body) = post_json(
-        &mut app,
-        "/finish_weight_update",
-        json!({"model": "draft", "baseline": {"draft:tp0:a": "2"}}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body,
-        json!({"message": "Weight update finished", "match": true, "mismatches": []})
-    );
-
-    let (status, body) = post_json(
-        &mut app,
-        "/finish_weight_update",
-        json!({"model": "both", "baseline": {"tp0:a": "1"}}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"]["message"], conflict);
-    engine_task.abort_and_join().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, _push| {
-        boxed_test_future(async move {
-            let message = recv_engine_message(dealer).await;
-            panic!("invalid request reached engine: {message:?}");
+            assert_eq!(array[2], Value::from("collective_rpc"));
+            assert_eq!(
+                array[3],
+                Value::Array(vec![
+                    Value::from("check"),
+                    Value::Nil,
+                    Value::Array(vec![]),
+                    Value::Map(vec![]),
+                ])
+            );
+            send_outputs(push, utility_outputs(call_id, utility_result_value(((),)))).await;
         })
     })
     .await;
-    for body in [
-        json!({}),
-        json!({"action": "frobnicate"}),
-        json!({"action": "compare"}),
-        json!({"action": "compare", "baseline": {"k": 1}}),
-        json!({"action": "checksum", "model": "invalid"}),
-    ] {
-        let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    }
-    engine_task.abort_and_join().await;
+
+    let body = json!({"method": "check", "kwargs": null});
+    let (status, response) = post_json(&mut app, "/collective_rpc", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(response, json!({"results": [null]}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15740,312 +15588,13 @@ async fn is_sleeping_route_returns_json_payload() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn pause_route_uses_python_compatible_default_query_values() {
-    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
-        boxed_test_future(async move {
-            let utility = recv_engine_message(dealer).await;
-            assert_eq!(utility[0].as_ref(), &[0x03]);
-
-            let payload = decode_value(&utility[1]).expect("decode utility payload");
-            let array = payload.as_array().expect("utility payload array");
-            let call_id = array[1].as_u64().expect("call id");
-
-            assert_eq!(array[2], Value::from("pause_generation"));
-            assert_eq!(
-                array[3],
-                Value::Array(vec![Value::from("abort"), Value::from(true)])
-            );
-
-            send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
-        })
-    })
-    .await;
-
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/pause")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    engine_task.await.expect("mock engine task");
-
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
-        json!({ "status": "paused" })
-    );
-}
-
-/// `requests` encodes Python's `False` as `False`; the RL test helpers send it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn pause_route_accepts_python_spelled_bool_query_value() {
-    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
-        boxed_test_future(async move {
-            let utility = recv_engine_message(dealer).await;
-            let payload = decode_value(&utility[1]).expect("decode utility payload");
-            let array = payload.as_array().expect("utility payload array");
-            let call_id = array[1].as_u64().expect("call id");
-
-            assert_eq!(array[2], Value::from("pause_generation"));
-            assert_eq!(
-                array[3],
-                Value::Array(vec![Value::from("abort"), Value::from(false)])
-            );
-
-            send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
-        })
-    })
-    .await;
-
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/pause?mode=abort&clear_cache=False")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    engine_task.await.expect("mock engine task");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn pause_route_rejects_invalid_mode() {
-    let (app, engine_task) =
-        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
-
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/pause?mode=banana")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-    assert_eq!(json["error"]["type"], "Bad Request");
-    assert_eq!(json["error"]["param"], "query.mode");
-    engine_task.abort_and_join().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn resume_route_sends_no_args() {
-    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
-        boxed_test_future(async move {
-            let utility = recv_engine_message(dealer).await;
-            assert_eq!(utility[0].as_ref(), &[0x03]);
-
-            let payload = decode_value(&utility[1]).expect("decode utility payload");
-            let array = payload.as_array().expect("utility payload array");
-            let call_id = array[1].as_u64().expect("call id");
-
-            assert_eq!(array[2], Value::from("resume_scheduler"));
-            assert_eq!(array[3], Value::Array(Vec::new()));
-
-            send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
-        })
-    })
-    .await;
-
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/resume")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    engine_task.await.expect("mock engine task");
-
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
-        json!({ "status": "resumed" })
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn is_paused_route_returns_json_payload() {
-    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
-        boxed_test_future(async move {
-            let utility = recv_engine_message(dealer).await;
-            assert_eq!(utility[0].as_ref(), &[0x03]);
-
-            let payload = decode_value(&utility[1]).expect("decode utility payload");
-            let array = payload.as_array().expect("utility payload array");
-            let call_id = array[1].as_u64().expect("call id");
-
-            assert_eq!(array[2], Value::from("is_scheduler_paused"));
-            assert_eq!(array[3], Value::Array(Vec::new()));
-
-            send_outputs(push, utility_outputs(call_id, utility_result_value(true))).await;
-        })
-    })
-    .await;
-
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("GET")
-                .uri("/is_paused")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    engine_task.await.expect("mock engine task");
-
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
-        json!({ "is_paused": true })
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn abort_requests_route_returns_ok_for_well_formed_body() {
-    let (app, engine_task) =
-        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
-
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/abort_requests")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"request_ids":["req-1","req-2"]}"#))
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    let status = response.status();
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(body.is_empty());
-    engine_task.abort_and_join().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn abort_requests_route_aborts_all_when_request_ids_missing() {
-    let (app, engine_task) =
-        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
-
-    // Missing `request_ids` means "abort all in-flight requests"; with no
-    // in-flight requests this is a no-op that still succeeds.
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/abort_requests")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{}"#))
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    let status = response.status();
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(body.is_empty());
-    engine_task.abort_and_join().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn abort_requests_route_rejects_malformed_json() {
-    let (app, engine_task) =
-        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
-
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/abort_requests")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"request_ids": "#))
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-    assert_eq!(json["error"]["type"], "Bad Request");
-    engine_task.abort_and_join().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn abort_requests_route_accepts_empty_id_list() {
-    let (app, engine_task) =
-        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
-
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/abort_requests")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"request_ids":[]}"#))
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    let status = response.status();
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(body.is_empty());
-    engine_task.abort_and_join().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn admin_routes_are_hidden_when_dev_mode_is_disabled() {
     let (chat, engine_task) = test_chat_with_engine_handle().await;
     let app = build_router_with_gates(
-        Arc::new(AppState::new(
-            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-            chat,
-        )),
+        Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_test_engine_core(|_| {}),
+        ),
         RouteGates::default(),
     );
 
@@ -16064,6 +15613,7 @@ async fn admin_routes_are_hidden_when_dev_mode_is_disabled() {
         ("POST", "/reset_encoder_cache"),
         ("POST", "/init_weight_transfer_engine"),
         ("POST", "/shutdown_weight_transfer_engine"),
+        ("POST", "/stage_weights"),
         ("POST", "/start_weight_update"),
         ("POST", "/start_draft_weight_update"),
         ("POST", "/update_weights"),
@@ -16146,8 +15696,8 @@ impl Llm for UnavailableLlm {
         })
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -16234,8 +15784,8 @@ impl Llm for StreamErrorLlm {
             .collect())
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -16372,6 +15922,7 @@ async fn llm_without_engine_core_serves_generation_routes_only() {
         ("POST", "/reset_prefix_cache"),
         ("POST", "/v1/load_lora_adapter"),
         ("GET", "/kv_event_sources"),
+        ("GET", "/server_info"),
     ] {
         let response = app
             .clone()
@@ -16457,303 +16008,30 @@ async fn provided_engine_core_llm_is_opaque() {
         Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
         RouteGates {
             dev_mode: true,
+            runtime_lora_updating: true,
             ..RouteGates::default()
         },
     );
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/reset_prefix_cache")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-    engine_task.abort_and_join().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn weight_transfer_routes_support_the_http_training_lifecycle() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
-        boxed_test_future(async move {
-            let mut calls = Vec::new();
-            for _ in 0..11 {
-                let utility = recv_engine_message(dealer).await;
-                assert_eq!(utility[0].as_ref(), &[0x03]);
-                let payload = decode_value(&utility[1]).expect("decode utility");
-                let array = payload.as_array().expect("utility array");
-                let call_id = array[1].as_u64().expect("call id");
-                let args: serde_json::Value =
-                    rmpv::ext::from_value(array[3].clone()).expect("decode args");
-                calls.push(format!("{} {args}", array[2].as_str().expect("method")));
-                let result = if array[2] == Value::from("get_weight_version") {
-                    utility_result_value("step-2")
-                } else if array[2] == Value::from("collective_rpc") {
-                    utility_result_value(vec![(), ()])
-                } else {
-                    utility_none_result()
-                };
-                send_outputs(push, utility_outputs(call_id, result)).await;
-            }
-            expect_test::expect![[r#"
-                [
-                    "collective_rpc [\"init_weight_transfer_engine\",null,[],{\"init_info\":{\"master_address\":\"127.0.0.1\",\"master_port\":29500,\"rank_offset\":1,\"world_size\":3}}]",
-                    "collective_rpc [\"start_weight_update\",null,[],{}]",
-                    "collective_rpc [\"update_weights\",null,[],{\"update_info\":{\"names\":[\"model.embed_tokens.weight\"],\"dtype_names\":[\"bfloat16\"],\"shapes\":[[32,16]],\"is_checkpoint_format\":true}}]",
-                    "collective_rpc [\"update_weights\",null,[],{\"update_info\":[{\"rank\":0,\"ipc_handles_pickled\":\"opaque-handle-0\"},{\"rank\":1,\"ipc_handles_pickled\":\"opaque-handle-1\"}]}]",
-                    "collective_rpc [\"finish_weight_update\",null,[],{}]",
-                    "set_weight_version [\"step-1\"]",
-                    "collective_rpc [\"start_draft_weight_update\",null,[],{}]",
-                    "collective_rpc [\"finish_weight_update\",null,[],{}]",
-                    "set_weight_version [\"step-2\"]",
-                    "get_weight_version []",
-                    "collective_rpc [\"shutdown_weight_transfer_engine\",null,[],{}]",
-                ]
-            "#]].assert_debug_eq(&calls);
-        })
-    })
-    .await;
-    let metrics_before = METRICS.render().unwrap();
-
-    let mut responses = Vec::new();
-    for (method, path, body) in [
-        (
-            "POST",
-            "/init_weight_transfer_engine",
-            Some(json!({
-                "init_info": {"master_address": "127.0.0.1", "master_port": 29500,
-                    "rank_offset": 1, "world_size": 3}
-            })),
-        ),
-        ("POST", "/start_weight_update", None),
-        (
-            "POST",
-            "/update_weights",
-            Some(json!({
-                "update_info": {"names": ["model.embed_tokens.weight"],
-                    "dtype_names": ["bfloat16"], "shapes": [[32, 16]],
-                    "is_checkpoint_format": true}
-            })),
-        ),
-        (
-            "POST",
-            "/update_weights",
-            Some(json!({
-                "update_info": [{"rank": 0, "ipc_handles_pickled": "opaque-handle-0"},
-                    {"rank": 1, "ipc_handles_pickled": "opaque-handle-1"}]
-            })),
-        ),
-        (
-            "POST",
-            "/finish_weight_update",
-            Some(json!({"weight_version": "step-1"})),
-        ),
-        ("POST", "/start_draft_weight_update", None),
-        ("POST", "/finish_weight_update", None),
-        (
-            "POST",
-            "/update_weight_version",
-            Some(json!({"new_version": "step-2"})),
-        ),
-        ("GET", "/weight_info", None),
-        ("POST", "/shutdown_weight_transfer_engine", None),
-    ] {
-        let mut request = Request::builder().method(method).uri(path);
-        let body = match body {
-            Some(body) => {
-                request = request.header("content-type", "application/json");
-                Body::from(body.to_string())
-            }
-            None => Body::empty(),
-        };
-        let response =
-            app.call(request.body(body).expect("build request")).await.expect("call app");
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-        responses.push(
-            serde_json::from_slice::<serde_json::Value>(&body)
-                .expect("decode json")
-                .to_string(),
-        );
-    }
-    engine_task.await.expect("mock engine task");
-    let metrics_after = METRICS.render().unwrap();
-    for (operation, count) in [("update", 2.0), ("finish", 2.0), ("shutdown", 1.0)] {
-        assert_eq!(
-            metric_delta(
-                &metrics_before,
-                &metrics_after,
-                "vllm:rl_weight_update_operation_duration_seconds_count",
-                Some(&format!("operation=\"{operation}\"")),
-            ),
-            count
-        );
-        assert_eq!(
-            metric_value(
-                &metrics_after,
-                "vllm:rl_weight_update_operations_in_flight",
-                Some(&format!("operation=\"{operation}\"")),
-            ),
-            Some(0.0)
-        );
-    }
-    expect_test::expect![[r#"
-        [
-            "{\"message\":\"Weight transfer initialized\"}",
-            "{\"message\":\"Weight update started\"}",
-            "{\"message\":\"Weights updated\"}",
-            "{\"message\":\"Weights updated\"}",
-            "{\"message\":\"Weight update finished\"}",
-            "{\"message\":\"Draft weight update started\"}",
-            "{\"message\":\"Weight update finished\"}",
-            "{\"success\":true,\"new_version\":\"step-2\"}",
-            "{\"weight_version\":\"step-2\"}",
-            "{\"message\":\"Weight transfer shut down\"}",
-        ]
-    "#]]
-    .assert_debug_eq(&responses);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, _push| {
-        boxed_test_future(async move {
-            let message = recv_engine_message(dealer).await;
-            panic!("invalid payload reached engine: {message:?}");
-        })
-    })
-    .await;
-    let metrics_before = METRICS.render().unwrap();
-
-    for (path, body) in [
-        ("/init_weight_transfer_engine", "{"),
-        ("/init_weight_transfer_engine", "{}"),
-        ("/init_weight_transfer_engine", r#"{"init_info":null}"#),
-        ("/init_weight_transfer_engine", r#"{"init_info":[]}"#),
-        ("/update_weights", "{"),
-        ("/update_weights", "{}"),
-        ("/update_weights", r#"{"update_info":null}"#),
-        ("/update_weights", r#"{"update_info":1}"#),
-        ("/update_weights", r#"{"update_info":[{},null]}"#),
-        ("/finish_weight_update", "{"),
-        ("/finish_weight_update", r#"{"weight_version":1}"#),
-        ("/finish_weight_update", r#"{"model":"invalid"}"#),
-        ("/finish_weight_update", r#"{"model":null}"#),
-        ("/update_weight_version", "{}"),
-        ("/update_weight_version", r#"{"new_version":null}"#),
+    for uri in [
+        "/reset_prefix_cache",
+        "/v1/load_lora_adapter",
+        "/start_profile",
     ] {
         let response = app
-            .call(
+            .clone()
+            .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri(path)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
+                    .uri(uri)
+                    .body(Body::empty())
                     .expect("build request"),
             )
             .await
             .expect("call app");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
     }
-    let metrics_after = METRICS.render().unwrap();
-    for operation in ["init", "update", "finish"] {
-        assert_eq!(
-            metric_delta(
-                &metrics_before,
-                &metrics_after,
-                "vllm:rl_weight_update_operation_duration_seconds_count",
-                Some(&format!("operation=\"{operation}\"")),
-            ),
-            0.0
-        );
-    }
+
     engine_task.abort_and_join().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn weight_transfer_routes_do_not_commit_version_when_finish_fails() {
-    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
-        boxed_test_future(async move {
-            let utility = recv_engine_message(dealer).await;
-            let payload = decode_value(&utility[1]).expect("decode utility");
-            let array = payload.as_array().expect("utility array");
-            assert_eq!(array[2], Value::from("collective_rpc"));
-            assert_eq!(
-                array[3].as_array().expect("args")[0],
-                Value::from("finish_weight_update")
-            );
-            send_outputs(
-                push,
-                UtilityCallOutput {
-                    output: UtilityOutput {
-                        call_id: array[1].as_u64().expect("call id").into(),
-                        failure_message: Some("weight reload failed".to_string()),
-                        result: None,
-                    },
-                    ..Default::default()
-                }
-                .into(),
-            )
-            .await;
-            let utility = recv_engine_message(dealer).await;
-            let payload = decode_value(&utility[1]).expect("decode utility");
-            let array = payload.as_array().expect("utility array");
-            assert_eq!(array[2], Value::from("get_weight_version"));
-            send_outputs(
-                push,
-                utility_outputs(
-                    array[1].as_u64().expect("call id"),
-                    utility_result_value("step-0"),
-                ),
-            )
-            .await;
-        })
-    })
-    .await;
-
-    let response = app
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/finish_weight_update")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"weight_version":"step-1"}"#))
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    let error: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-    assert!(
-        error["error"]["message"]
-            .as_str()
-            .expect("error message")
-            .contains("weight reload failed")
-    );
-
-    let response = app
-        .call(
-            Request::builder()
-                .uri("/weight_info")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
-        json!({"weight_version": "step-0"})
-    );
-    engine_task.await.expect("mock engine task");
 }
 
 // ========================= Stop string tests =========================
@@ -17088,7 +16366,7 @@ async fn completions_empty_stop_string_returns_validation_error() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
-async fn post_json(
+pub(super) async fn post_json(
     app: &mut axum::Router,
     uri: &str,
     body: serde_json::Value,
@@ -17785,49 +17063,6 @@ async fn tokenize_chat_replays_assistant_refusal_as_its_text() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn world_size_endpoint_is_dev_mode_only() {
-    let (mut app, _engine_task) = test_app().await;
-    let response = app
-        .call(
-            Request::builder()
-                .uri("/get_world_size")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn world_size_route_accepts_python_spelled_bool_query_value() {
-    let ready = EngineCoreReadyResponse {
-        world_size: 6,
-        ..default_ready_response()
-    };
-    let (mut app, _engine_task) = test_dev_mode_app_with_ready(ready).await;
-    let response = app
-        .call(
-            Request::builder()
-                .uri("/get_world_size?include_dp=False")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
-        json!({ "world_size": 6 })
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn dev_routes_reject_invalid_query_with_json_error() {
     let ready = EngineCoreReadyResponse {
         enable_sleep_mode: true,
@@ -17905,7 +17140,7 @@ where
     (
         build_router(Arc::new(
             AppState::new(vec!["test-model".to_string()], chat)
-                .with_profiler(Some("torch".to_string())),
+                .with_test_engine_core(|config| config.profiler = Some("torch".to_string())),
         )),
         engine_task,
     )
@@ -17916,7 +17151,11 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn start_profile_route_sends_expected_utility_call() {
-    for content_type in [None, Some("application/json")] {
+    for (content_type, request_body) in [
+        (None, ""),
+        (Some("application/json"), ""),
+        (Some("application/json"), "null"),
+    ] {
         let (app, engine_task) = test_profiling_app_with_engine_script(|dealer, push| {
             boxed_test_future(async move {
                 let start = profile_start_without_overrides();
@@ -17932,7 +17171,7 @@ async fn start_profile_route_sends_expected_utility_call() {
         }
         let response = app
             .clone()
-            .call(request.body(Body::empty()).expect("build request"))
+            .call(request.body(Body::from(request_body)).expect("build request"))
             .await
             .expect("call app");
 
@@ -17941,7 +17180,7 @@ async fn start_profile_route_sends_expected_utility_call() {
         assert_eq!(
             status,
             StatusCode::OK,
-            "{content_type:?}: {}",
+            "{content_type:?} {request_body:?}: {}",
             String::from_utf8_lossy(&body)
         );
         assert!(body.is_empty());
@@ -20782,7 +20021,7 @@ mod beam_search {
             Llm::generate_n(&self.llm, request, n).await
         }
 
-        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<()> {
+        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<usize> {
             if self.fail_abort {
                 return Err(vllm_llm::Error::Unavailable {
                     message: "engine abort failed".to_string(),

@@ -25,6 +25,7 @@ use vllm_tokenizer::parse_checkpoint_json;
 
 use super::developer::DeveloperRole;
 use super::error::TemplateError;
+use super::float;
 use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, ContentCapabilities, ProbeContext,
     none_effort_fallback, renders_tool_references,
@@ -78,6 +79,8 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.add_template_owned("chat".to_owned(), template)?;
 
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.set_formatter(float::format_value);
+    env.add_filter("string", float::string);
     env.add_filter("tojson", hf_tojson_filter);
     env.add_filter("length", length);
     env.add_filter("count", length);
@@ -521,8 +524,8 @@ mod tests {
 
     #[test]
     fn test_raised_or_disabled_fuel_renders_long_conversation() {
-        assert!(render_turns(20_000, Some(5_000_000)).is_ok());
-        assert!(render_turns(20_000, None).is_ok());
+        render_turns(20_000, Some(5_000_000)).unwrap();
+        render_turns(20_000, None).unwrap();
     }
 
     #[test]
