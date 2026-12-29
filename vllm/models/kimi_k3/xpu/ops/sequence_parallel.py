@@ -27,6 +27,7 @@ def _common_guards(vllm_config: VllmConfig) -> bool:
         parallel_config.enable_hc_sp
         and parallel_config.tensor_parallel_size > 1
         and parallel_config.pipeline_parallel_size == 1
+        and not parallel_config.use_sequence_parallel_moe
         and parallel_config.prefill_context_parallel_size == 1
         and parallel_config.decode_context_parallel_size == 1
         # LoRA wrappers bypass the projections the SP flow calls directly.
