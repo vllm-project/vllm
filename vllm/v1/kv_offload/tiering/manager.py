@@ -1058,13 +1058,21 @@ class TieringOffloadingManager(OffloadingManager):
                 unresolved.append(idx)
 
         if unresolved:
+            failed = req_context.req_id in self._promotion_failed_requests
             self._lookup_secondary(
                 keys,
                 req_context,
                 exclude_tier_idx,
                 unresolved,
                 results,
-                record_sync=record_sync,
+                probe=lambda i, batch: self._lookup_tier(
+                    self.secondary_tiers[i],
+                    self._metrics.tier_label(i),
+                    batch,
+                    req_context,
+                    record_sync=record_sync,
+                ),
+                hit_result=LookupResult.MISS if failed else LookupResult.HIT_PENDING,
             )
         return results
 
@@ -1100,36 +1108,23 @@ class TieringOffloadingManager(OffloadingManager):
         unresolved: list[int],
         results: list[LookupResult],
         *,
+        probe: Callable[[int, Sequence[OffloadKey]], Sequence[LookupResult]],
+        hit_result: LookupResult,
         sources: list[int | None] | None = None,
-        record_sync: bool = True,
     ) -> None:
-        """Discovery records metrics. Rechecks record promotion sources instead."""
-        failed = (
-            sources is None and req_context.req_id in self._promotion_failed_requests
-        )
+        """Probe only unresolved keys until each has its first eligible hit."""
         for i, tier in enumerate(self.secondary_tiers):
             if i == exclude_tier_idx or not tier.access_mode.can_read:
                 continue
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
             tier_keys = [keys[idx] for idx in unresolved]
-            if sources is None:
-                tier_results = self._lookup_tier(
-                    tier,
-                    self._metrics.tier_label(i),
-                    tier_keys,
-                    req_context,
-                    record_sync=record_sync,
-                )
-            else:
-                tier_results = tier.lookup(tier_keys, req_context)
+            tier_results = probe(i, tier_keys)
 
             remaining: list[int] = []
             for idx, result in zip(unresolved, tier_results, strict=True):
                 if result is LookupResult.HIT:
-                    results[idx] = (
-                        LookupResult.MISS if failed else LookupResult.HIT_PENDING
-                    )
+                    results[idx] = hit_result
                     if sources is not None:
                         sources[idx] = i
                 else:
@@ -1248,7 +1243,7 @@ class TieringOffloadingManager(OffloadingManager):
         ]
         self._pin_hits(state, to_pin)
 
-    def _pin_hits(self, state: RequestState, to_pin: list[OffloadKey]) -> None:
+    def _pin_hits(self, state: RequestState, to_pin: Collection[OffloadKey]) -> None:
         """Pin fresh primary hits while the manager lock keeps them readable."""
         if not to_pin:
             return
@@ -1535,15 +1530,16 @@ class TieringOffloadingManager(OffloadingManager):
         """
         if len(state.plan_sources) == len(state.commit_pins):
             return False
-        for key in state.plan_sources:
-            if key in state.commit_pins:
-                continue
-            result = self.primary_tier.lookup([key], state.req_context)[0]
-            if result is LookupResult.HIT_PENDING or (
-                result is LookupResult.MISS and key in self._inflight_promotion_keys
-            ):
-                return True
-        return False
+
+        def has_pending(keys: list[OffloadKey]) -> bool:
+            return any(
+                result is LookupResult.HIT_PENDING
+                for _, result, _ in self._locate(keys, state.req_context, promote=False)
+            )
+
+        # A waiting plan often stops at the first unpinned key.
+        unpinned = (k for k in state.plan_sources if k not in state.commit_pins)
+        return has_pending([next(unpinned)]) or has_pending(list(unpinned))
 
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
@@ -1578,7 +1574,7 @@ class TieringOffloadingManager(OffloadingManager):
         A pending key needs a promotion only if a source tier is returned.
         """
         if not keys:
-            return ()
+            return zip((), (), (), strict=True)
         results = list(self.primary_tier.lookup(keys, req_context))
         sources: list[int | None] = [None] * len(keys)
         unresolved: list[int] = []
@@ -1597,6 +1593,10 @@ class TieringOffloadingManager(OffloadingManager):
                 exclude_tier_idx,
                 unresolved,
                 results,
+                probe=lambda i, batch: self.secondary_tiers[i].lookup(
+                    batch, req_context
+                ),
+                hit_result=LookupResult.HIT_PENDING,
                 sources=sources,
             )
         return zip(keys, results, sources, strict=True)

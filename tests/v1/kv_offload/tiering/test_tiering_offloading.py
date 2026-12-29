@@ -479,10 +479,10 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
 
 
 @pytest.fixture
-def recording_tiers(manager_lock):
+def recording_tiers(manager_lock, request):
     class RecordingPrimary(CPUPrimaryTierOffloadingManager):
         def __init__(self):
-            super().__init__(num_chunks=3, mmap_region=None)
+            super().__init__(num_chunks=getattr(request, "param", 3), mmap_region=None)
             self.batches: list[list[OffloadKey]] = []
             self.eviction_checks: list[OffloadKey] = []
 
@@ -610,6 +610,27 @@ def test_unscheduled_plan_stops_at_first_pending_key(recording_tiers):
 
     assert primary.batches == [[a]]
     assert primary.is_evictable(resident) is False
+    assert not first.batches
+
+
+@pytest.mark.parametrize("recording_tiers", [4], indirect=True)
+def test_unscheduled_plan_batches_remaining_unpinned_keys(recording_tiers):
+    manager, primary, first, _, _ = recording_tiers
+    resident, *writing = to_keys(range(4))
+    manager.on_new_request(_CTX)
+    assert primary.prepare_write([resident], {}, _CTX)
+    primary.complete_write([resident], {}, _CTX)
+    assert primary.prepare_write(writing, {}, _CTX)
+    keys = [resident, *writing]
+    plan = manager.commit_hits(keys, positions_for(keys), _CTX)
+    assert plan is not None and not plan.readable
+    primary.complete_write(writing, {}, _CTX)
+    primary.batches.clear()
+
+    manager.on_schedule_end(ScheduleEndContext((), (), ()))
+
+    assert primary.batches == [writing[:1], writing[1:]]
+    assert primary.is_evictable(resident) is True
     assert not first.batches
 
 
