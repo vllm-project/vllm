@@ -43,6 +43,9 @@ The sizing example splits a fixed GPU budget between encoders (E) and combined
 prefill/decode workers (PD), with one GPU per worker. It does not size a
 three-way E/P/D deployment. It can measure saturation rates during a replay
 or predict them from a frozen model and a sample of completed requests.
+For measurement, `epd_capacity.measure` reuses one seed across concurrency
+levels. Repeat the full sweep with another `--seed` to check sensitivity.
+Repeated images can hit the encoder cache between levels.
 For prediction, include each PD worker's effective sequence limit
 (`pd.max_num_seqs`) in the calibration alongside the KV and token budgets.
 

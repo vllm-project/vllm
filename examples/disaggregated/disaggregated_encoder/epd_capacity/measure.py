@@ -167,6 +167,9 @@ def probe(benchmark_args, concurrency, urls, output, seed):
     completed = result["completed"]
     if result["failed"] or len(arrivals) != completed or not arrivals:
         raise ValueError("benchmark must complete every replay request")
+    lengths = result["input_lens"], result["output_lens"]
+    if any(not isinstance(seq, list) or len(seq) != completed for seq in lengths):
+        raise ValueError("expected input and output lengths for every replay request")
     finished = [
         completion_delta(previous[1], current[1])
         for previous, current in zip(before, after, strict=True)
@@ -183,11 +186,12 @@ def probe(benchmark_args, concurrency, urls, output, seed):
         summarize_window(series, first + 0.2 * span, first + 0.8 * span)
         for series in samples
     ]
-    return {
+    measurement = {
         "concurrency": concurrency,
         "target": measurements[0],
         "peers": measurements[1:],
     }
+    return measurement, lengths
 
 
 def isolated(probe_result):
@@ -211,7 +215,12 @@ def main():
     parser.add_argument(
         "--concurrency-levels", nargs="+", type=int, default=[8, 16, 32, 64, 128]
     )
-    parser.add_argument("--seed", type=int, default=117)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=117,
+        help="Seed shared by all concurrency levels (default: %(default)s).",
+    )
     arguments = sys.argv[1:]
     separator = arguments.index("--") if "--" in arguments else len(arguments)
     args = parser.parse_args(arguments[:separator])
@@ -271,6 +280,8 @@ def main():
         known_replay_options if replay.dataset_name == "random-mm" else REPLAY_OPTIONS
     )
     benchmark.append(f"--dataset-name={replay.dataset_name}")
+    if "--ignore-eos" not in options:
+        benchmark.append("--ignore-eos")
     benchmark.extend(
         f"{key}={value if isinstance(value, str) else json.dumps(value)}"
         for key, value in replay_options.items()
@@ -284,6 +295,7 @@ def main():
 
     try:
         attempts = []
+        first_lengths = None
         with TemporaryDirectory() as temp:
             dataset_path = replay.dataset_path
             if replay.dataset_name == "custom_image":
@@ -294,14 +306,21 @@ def main():
                 dataset_path = verified_path
             if dataset_path is not None:
                 benchmark.extend(("--dataset-path", str(dataset_path)))
-            for index, concurrency in enumerate(levels):
-                result = probe(
+            for concurrency in levels:
+                result, lengths = probe(
                     benchmark,
                     concurrency,
                     urls,
-                    Path(temp) / f"bench-{index}.json",
-                    args.seed + index,
+                    Path(temp) / f"bench-{concurrency}.json",
+                    args.seed,
                 )
+                if first_lengths is None:
+                    first_lengths = lengths
+                elif lengths != first_lengths:
+                    raise ValueError(
+                        f"request lengths at concurrency {concurrency} differ from "
+                        f"the first probe (seed {args.seed})"
+                    )
                 previous = attempts[-1] if attempts else None
                 attempts.append(result)
                 print(json.dumps(result), flush=True)
@@ -313,6 +332,7 @@ def main():
                             json.dumps(
                                 {
                                     "stage": args.stage,
+                                    "seed": args.seed,
                                     "saturation_rps": mean_rate,
                                     "probes": attempts,
                                 },

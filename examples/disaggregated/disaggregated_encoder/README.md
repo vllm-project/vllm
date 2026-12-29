@@ -49,8 +49,7 @@ Run two benchmark passes through the E+PD proxy on an isolated deployment.
 For the E pass, use one encoder and enough PD workers to keep up. For the PD
 pass, use one PD worker and enough encoders to keep it supplied. Pass all worker
 metrics URLs for the active topology. Use the same model, workload distribution,
-batching, connector, and cache policy in both passes. For a cold-cache replay,
-disable prefix caching and use fresh image inputs and encoder caches.
+batching, connector, and cache policy in both passes.
 
 Start the proxy with `--decode-retries 0` for both passes. The measurement tool
 uses one image per user request. The default `random-mm` replay supports mixed
@@ -61,12 +60,25 @@ Before accepting a probe, it also checks that the completion count from each
 pool equals the benchmark's completed user requests. Run any warmup separately
 before measuring.
 
+Each concurrency level replays the same sample with one `--seed` (default
+`117`). The tool passes `--ignore-eos` to generate the requested output lengths.
+It rejects a probe if its ordered input or output lengths differ from the
+first probe. Keep image files and URLs unchanged throughout the sweep.
+To check seed sensitivity, repeat the entire sweep with a different `--seed`
+before `--` and a separate output file. Each result records its seed.
+
+Replaying images can warm the encoder cache. The tool counts completions,
+including cache hits, and does not reset caches between levels. For a cold
+measurement, disable prefix caching and isolate encoder caches for each
+probe in your benchmark harness. Verify that repeated images within a probe
+also trigger encoding before interpreting the rate as cold capacity.
+
 From `examples/disaggregated/disaggregated_encoder/`, run the E pass. Adjust
 the port numbers to match your deployment and pass representative work to
 `vllm bench serve` after `--`. This example uses synthetic images.
 
 ```bash
-python -m epd_capacity.measure --stage encoder --output encoder-rates.json \
+python -m epd_capacity.measure --stage encoder --seed 117 --output encoder-rates.json \
     --target-metrics http://localhost:8101/metrics \
     --peer-metrics http://localhost:8102/metrics \
     --peer-metrics http://localhost:8103/metrics -- \
