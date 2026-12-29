@@ -1380,16 +1380,33 @@ class Scheduler(SchedulerInterface):
                             load_kv_async &= num_external_computed_tokens > 0
 
                         if hit_diverged and num_external_computed_tokens == 0:
-                            # No external tokens back the deeper local hit, so its
-                            # resume boundary would have no valid Mamba state.
-                            # Reconcile to the boundary every group agrees on.
-                            (
-                                new_computed_blocks,
-                                num_new_local_computed_tokens,
-                                request.shared_prefix_boundary,
-                            ) = self.kv_cache_manager.get_computed_blocks(
+                            # Resume on the boundary every group agrees on,
+                            # unless the connector backs a deeper one.
+                            reconciled = self.kv_cache_manager.get_computed_blocks(
                                 request, max_cache_hit_length
                             )
+                            backfill = self.connector.get_hybrid_backfill_tokens(
+                                request, block_aligned_local, reconciled[1]
+                            )
+                            if backfill is None:
+                                skip_request(request_queue)
+                                continue
+                            num_local, num_ext = backfill
+                            if num_ext:
+                                new_computed_blocks = (
+                                    self.kv_cache_manager.truncate_computed_blocks(
+                                        new_computed_blocks, num_local
+                                    )
+                                )
+                                num_new_local_computed_tokens = num_local
+                                num_external_computed_tokens = num_ext
+                                load_kv_async = True
+                            else:
+                                (
+                                    new_computed_blocks,
+                                    num_new_local_computed_tokens,
+                                    request.shared_prefix_boundary,
+                                ) = reconciled
 
                         connector_prefix_cache_queries = (
                             request.num_tokens - num_new_local_computed_tokens
