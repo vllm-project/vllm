@@ -326,6 +326,106 @@ def test_a_read_that_never_ends_fails_after_the_stall_time(startup, monkeypatch)
         api.get([pull], [arena[:32]])
 
 
+@pytest.mark.parametrize("leave", ["unpin", "connect"])
+@pytest.mark.parametrize("ends_later", [True, False])
+def test_the_arena_outlives_a_read_that_stalled(
+    startup, monkeypatch, ends_later, leave
+):
+    """A stalled read can still write, so no pull may start and the arena may
+    not be freed until it ends."""
+    server, api, info = startup
+    monkeypatch.setattr(sharded_nixl_engine, "_stuck", [])
+    api.connect(info, 3)
+    arena = torch.zeros(64, dtype=torch.uint8)
+    api.pin(arena)
+    api.register([[[("w", ((0, 8),))]]])
+    server.begin_sync([3], 0)
+    pull = api.issue(_bucket(), 0, arena[:32])
+    server._publish(0, {"w": torch.arange(8, dtype=torch.float32)})
+    assert api.wait([pull]) == [pull]
+    api._stall_s = 0.3
+    check = _Wrapper.check_xfer_state
+    monkeypatch.setattr(_Wrapper, "check_xfer_state", lambda self, handle: "PROC")
+    with pytest.raises(RuntimeError, match="stall: 1 read"):
+        api.get([pull], [arena[:32]])
+    with pytest.raises(RuntimeError, match="still writing"):
+        api.issue(_bucket(), 1, arena[:32])
+    if ends_later:
+        monkeypatch.setattr(_Wrapper, "check_xfer_state", check)
+    worker = _Wrapper.agents[api._agent._agent.name]
+    if leave == "unpin":
+        api.unpin(arena)
+    else:  # a new init connects again before it drops the old plan
+        api.connect(info, 3)
+        api.unpin(arena)
+    # deregistered only if the read ended; otherwise kept for good. A new
+    # connection drops the old agent, so there the registration goes with it
+    if leave == "unpin" or not ends_later:
+        assert bool(worker.pinned) is not ends_later
+    assert [kept for _, kept, _ in sharded_nixl_engine._stuck] == (
+        [] if ends_later else [arena]
+    )
+    assert not api._reads
+
+
+class _NixlError(Exception):
+    """Like NIXL's own errors, not a RuntimeError."""
+
+
+def _raise(self, handle):
+    raise _NixlError("peer disconnected")
+
+
+@pytest.mark.parametrize(
+    "fail", [_raise, lambda self, handle: "ERR"], ids=["raises", "err_state"]
+)
+def test_a_failed_read_does_not_block_the_next_pull_or_unpin(
+    startup, monkeypatch, fail
+):
+    server, api, info = startup
+    monkeypatch.setattr(sharded_nixl_engine, "_stuck", [])
+    api.connect(info, 3)
+    arena = torch.zeros(64, dtype=torch.uint8)
+    api.pin(arena)
+    api.register([[[("w", ((0, 8),))]]])
+    server.begin_sync([3], 0)
+    pull = api.issue(_bucket(), 0, arena[:32])
+    server._publish(0, {"w": torch.arange(8, dtype=torch.float32)})
+    assert api.wait([pull]) == [pull]
+    monkeypatch.setattr(_Wrapper, "check_xfer_state", fail)
+    with pytest.raises(Exception, match="peer disconnected|a read failed"):
+        api.get([pull], [arena[:32]])
+    assert not api._reads
+    server.begin_sync([3], 1)
+    pull = api.issue(_bucket(), 1, arena[:32])
+    server._publish(0, {"w": torch.arange(8, dtype=torch.float32)})
+    assert api.wait([pull]) == [pull]
+    api.unpin(arena)
+    assert not sharded_nixl_engine._stuck
+
+
+def test_a_refused_read_keeps_the_reads_already_started(startup, monkeypatch):
+    server, api, info = startup
+    monkeypatch.setattr(sharded_nixl_engine, "_stuck", [])
+    api.connect(info, 3)
+    arena = torch.zeros(64, dtype=torch.uint8)
+    api.pin(arena)
+    api.register([[[("w", ((0, 8),))]]])
+    server.begin_sync([3], 0)
+    pull = api.issue(_bucket(), 0, arena[:32])
+    server._publish(0, {"w": torch.arange(8, dtype=torch.float32)})
+    assert api.wait([pull]) == [pull]
+    states = iter(["PROC", "ERR"])  # the first read starts, the second does not
+    monkeypatch.setattr(_Wrapper, "transfer", lambda self, handle: next(states))
+    monkeypatch.setattr(_Wrapper, "check_xfer_state", lambda self, handle: "PROC")
+    with pytest.raises(RuntimeError, match="a read from trainer failed"):
+        api.get([pull, pull], [arena[:32], arena[32:]])
+    assert len(api._reads) == 1
+    api._stall_s = 0.1
+    api.unpin(arena)
+    assert [kept for _, kept, _ in sharded_nixl_engine._stuck] == [arena]
+
+
 def test_a_pull_lands_in_its_slot_and_its_read_frees_the_block(startup):
     server, api, info = startup
     api.connect(info, 3)
