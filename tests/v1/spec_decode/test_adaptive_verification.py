@@ -698,3 +698,25 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("num_reqs", [255, 256, 257, 513])
+def test_draft_budget_zero_survival_at_block_boundaries(num_reqs):
+    """Zero-score drafts outrank masked slots, including across partial blocks."""
+    # Use a padded row stride and reversed slots. Only the last request has
+    # positive survival, so it must win before earlier zero-score ties.
+    probs = torch.zeros((num_reqs, 8), device="cuda")[:, :4]
+    probs[0] = 1.0
+    slots = torch.arange(num_reqs - 1, -1, -1, device="cuda")
+    scheduled = [i % 5 for i in range(num_reqs - 1)] + [4]
+    scratch = torch.empty(num_reqs * 4, dtype=torch.int32, device="cuda")
+    for budget in (1, 4, sum(scheduled) - 1):
+        capacities = torch.tensor(scheduled, dtype=torch.int32, device="cuda")
+        assign_draft_token_budget(probs, slots, capacities, budget, scratch)
+        remaining = max(0, budget - 4)
+        expected = []
+        for limit in scheduled[:-1]:
+            expected.append(min(limit, remaining))
+            remaining -= expected[-1]
+        assert capacities.tolist() == expected + [min(4, budget)]

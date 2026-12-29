@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from vllm.v1.worker.adaptive_verification_profile_cache import (
     PROFILE_CACHE_SCHEMA_VERSION,
@@ -136,6 +137,10 @@ def test_profile_sentinel_rejects_one_bad_replay(field, value):
 
 @pytest.fixture
 def profile_runner(tmp_path, monkeypatch):
+    return _make_profile_runner(tmp_path, monkeypatch)
+
+
+def _make_profile_runner(tmp_path, monkeypatch, tp=None):
     from contextlib import contextmanager
 
     from vllm.distributed import parallel_state
@@ -159,7 +164,7 @@ def profile_runner(tmp_path, monkeypatch):
             get_device_total_memory=lambda: 1024,
         ),
     )
-    tp = SimpleNamespace(
+    tp = tp or SimpleNamespace(
         world_size=1,
         rank_in_group=0,
         broadcast_object=lambda obj, src: obj,
@@ -199,7 +204,7 @@ def profile_runner(tmp_path, monkeypatch):
     )
     runner = SimpleNamespace(
         adaptive_verification=manager,
-        device="cpu",
+        device=getattr(tp, "device", "cpu"),
         _dummy_run=dummy_run,
         step_timing=SimpleNamespace(collect=collect),
         attn_groups=[[group]],
@@ -220,7 +225,7 @@ def profile_runner(tmp_path, monkeypatch):
             kernel_config=SimpleNamespace(moe_backend="auto", linear_backend="auto"),
         ),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
+            tensor_parallel_size=tp.world_size,
             pipeline_parallel_size=1,
             data_parallel_size=1,
             decode_context_parallel_size=1,
@@ -323,3 +328,58 @@ def test_stale_timing_triggers_recalibration_and_replacement(tmp_path, profile_r
     assert profile() == 52
     assert load_profile_cache(factors, str(tmp_path)) == original
     assert profile() == 2
+
+
+def _cuda_cache_worker(rank, world_size, tmp_path):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from vllm.distributed.parallel_state import GroupCoordinator
+
+    torch.accelerator.set_device_index(rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=f"file://{tmp_path / 'store'}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    tp = GroupCoordinator(
+        group_ranks=[list(range(world_size))],
+        local_rank=rank,
+        torch_distributed_backend="nccl",
+        use_device_communicator=True,
+        group_name="profile_cache",
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            case = _make_profile_runner(tmp_path, patch, tp)
+            assert case.profile() == 50
+            assert case.profile() == 2
+
+            # Only one rank sees a stale timing. Every rank must recalibrate.
+            run = case.runner._dummy_run
+
+            def slow_probe(**kwargs):
+                run(**kwargs)
+                if rank == world_size - 1 and len(case.samples) == 1:
+                    case.samples[-1] = replace(case.samples[-1], drafter_ms=100.0)
+
+            case.runner._dummy_run = slow_probe
+            assert case.profile() == 52
+            case.runner._dummy_run = run
+            assert case.profile() == 2
+    finally:
+        tp.destroy()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_cuda_profile_cache_rejects_one_rank_outlier(tmp_path, world_size):
+    if not torch.cuda.is_available() or torch.accelerator.device_count() < world_size:
+        pytest.skip(f"requires {world_size} CUDA GPUs")
+    torch.multiprocessing.spawn(
+        _cuda_cache_worker, args=(world_size, tmp_path), nprocs=world_size
+    )
