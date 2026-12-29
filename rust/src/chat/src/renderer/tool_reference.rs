@@ -15,8 +15,8 @@ use std::borrow::Cow;
 use itertools::Itertools as _;
 use serde::Serialize;
 use serde_json::Value;
-use serde_json_fmt::JsonFormat;
 
+use super::python_json;
 use crate::request::{ChatContent, ChatContentPart, ChatTool, ResolvedToolContext};
 
 /// A tool as Python's Responses `FunctionTool` dumps it with `exclude_none`,
@@ -98,14 +98,7 @@ fn schema_line(tool: &ChatTool) -> String {
         tool_type: "function",
         description: tool.description.as_deref(),
     };
-    JsonFormat::new()
-        .comma(", ")
-        .expect("literal comma separator is valid JSON")
-        .colon(": ")
-        .expect("literal colon separator is valid JSON")
-        .ascii(false)
-        .format_to_string(&schema)
-        .expect("JSON serialization cannot fail")
+    python_json::dumps(&schema)
 }
 
 #[cfg(test)]

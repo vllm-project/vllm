@@ -657,7 +657,7 @@ async fn chat_completion_chunk_stream(
                     }
                     Err(error) => {
                         error!(
-                            error = %error.to_error_response().error.message,
+                            error = %error.to_unsanitized_error_response().error.message,
                             "invalid terminal finish reason"
                         );
                         return Err(error);
@@ -1088,16 +1088,14 @@ mod tests {
 
     #[test]
     fn final_chunk_rejects_error_finish_reason() {
-        assert!(
-            final_chunk(
-                &stream_envelope(),
-                FinishReason::Error(None),
-                false,
-                None,
-                None
-            )
-            .is_err()
-        );
+        final_chunk(
+            &stream_envelope(),
+            FinishReason::Error(None),
+            false,
+            None,
+            None,
+        )
+        .unwrap_err();
     }
 
     #[test]
