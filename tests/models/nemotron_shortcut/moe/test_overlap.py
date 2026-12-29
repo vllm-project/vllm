@@ -3,6 +3,7 @@
 """The staged MoE overlaps the DP all-gather and reduce-scatter with the mixer
 and the shared experts, without changing the results."""
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -21,8 +22,10 @@ from vllm.models.nemotron_shortcut.nvidia.moe import (
     NemotronShortcutMoE,
     NemotronShortcutMoERunner,
 )
+from vllm.models.nemotron_shortcut.nvidia.mtp import NemotronShortcutMultiTokenPredictor
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
 from ..utils import build as _build
 from ..utils import make_config as _config
@@ -172,27 +175,42 @@ def test_full_graph_replays_the_overlap(group, dtype, early):
 
 def test_mtp_routing_follows_rejections_on_replay(group):
     moe = _moe(torch.bfloat16)
-    logits = torch.randn(12, moe.n_routed_experts, device="cuda", dtype=torch.float32)
+    logits = torch.randn(304, moe.n_routed_experts, device="cuda", dtype=torch.float32)
 
     def route(x):
         return moe.route_logit_space(x, x, moe.top_k, True)
 
     weights, ids = route(logits)
-    rows = torch.tensor([2, 5, 8, 11], device="cuda")
-    moe.prefill_rows = rows
+    draft = object.__new__(NemotronShortcutMultiTokenPredictor)
+    torch.nn.Module.__init__(draft)
+    draft.mask_unread = True
+    draft.layers = {"0": SimpleNamespace(block=SimpleNamespace(moe=moe))}
+    speculator = object.__new__(MTPSpeculator)
+    speculator.model = SimpleNamespace(model=draft)
+    rows = torch.zeros(300, device="cuda", dtype=torch.long)
+    speculator.last_token_indices = rows
+    speculator.on_prefill_begin(300)
     route(logits)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         masked_weights, masked_ids = route(logits)
+    speculator.on_prefill_end(300)
+
+    # Decode pads 300 requests to 304 rows. No prefill mask may survive.
+    decode = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(decode):
+        replay_weights, replay_ids = route(logits)
 
     # Reject 0, 1, 2 and 0 tokens from four three-token queries.
-    rows.copy_(torch.tensor([2, 4, 6, 11], device="cuda"))
+    rows[:4].copy_(torch.tensor([2, 4, 6, 11], device="cuda"))
     graph.replay()
-    unread = torch.ones(12, device="cuda", dtype=torch.bool)
+    unread = torch.ones(304, device="cuda", dtype=torch.bool)
     unread[rows] = False
     assert torch.equal(masked_weights, weights.masked_fill(unread[:, None], 0))
     assert torch.equal(masked_ids, ids.masked_fill(unread[:, None], -1))
-    assert torch.equal(route(logits[:4])[1], ids[:4])
+    decode.replay()
+    assert torch.equal(replay_weights, weights)
+    assert torch.equal(replay_ids, ids)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

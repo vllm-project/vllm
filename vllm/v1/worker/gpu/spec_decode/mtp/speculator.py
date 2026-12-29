@@ -49,12 +49,16 @@ class MTPSpeculator(TargetDependentARSpeculator):
         return draft_model
 
     def on_prefill_begin(self, num_reqs: int) -> None:
+        if hasattr(self.model.model, "set_draft_prefill"):
+            self.model.model.set_draft_prefill(self.last_token_indices)
         # Step 0 computes its own top-k. Unconditional, so a step that died
         # midway cannot leave reuse mode on.
         if self.share_mtp_topk_indices:
             self.model.model.set_skip_topk(False)
 
     def on_prefill_end(self, num_reqs: int) -> None:
+        if hasattr(self.model.model, "set_draft_prefill"):
+            self.model.model.set_draft_prefill(None)
         # Step 0 (prefill) wrote topk indices for every query token in the
         # multi-token batch. Compact them down to each request's last token so
         # steps 1+ can reuse them from the shared buffer.

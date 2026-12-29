@@ -524,17 +524,23 @@ class ShortcutMoELayer(nn.Module):
         return self.moe_residual_connection.write(streams, moe_output)
 
 
-def _supports_expert_overlap(parallel: ParallelConfig | None) -> bool:
+def _supports_expert_overlap(
+    parallel: ParallelConfig | None, *, draft_mask: bool = False
+) -> bool:
     if parallel is None or not parallel.enable_expert_parallel:
         return False
-    capability = {2: 100, 4: 103}.get(parallel.data_parallel_size)
+    dp = parallel.data_parallel_size
+    # The larger GB200 runs tested overlap with draft masking disabled.
+    sm100_dp = (2,) if draft_mask else (2, 4, 8)
     return (
         parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and not (parallel.use_ubatching or parallel.enable_eplb)
-        and capability is not None
-        and current_platform.is_device_capability(capability)
+        and (
+            (dp in sm100_dp and current_platform.is_device_capability(100))
+            or (dp == 4 and current_platform.is_device_capability(103))
+        )
     )
 
 

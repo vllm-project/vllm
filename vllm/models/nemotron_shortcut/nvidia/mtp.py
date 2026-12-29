@@ -151,7 +151,7 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
         share_indices = bool(getattr(config, "index_share_for_mtp_iteration", False))
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         self.mask_unread = num_blocks == 1 and _supports_expert_overlap(
-            vllm_config.parallel_config
+            vllm_config.parallel_config, draft_mask=True
         )
         if share_indices and dcp_size > 1:
             raise ValueError(
@@ -198,8 +198,8 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
             for attention in self._sparse_attentions:
                 attention.enable_mtp_index_sharing()
 
-    def set_prefill_rows(self, rows: torch.Tensor) -> None:
-        """Bind the speculator's persistent, rejection-adjusted row indices."""
+    def set_draft_prefill(self, rows: torch.Tensor | None) -> None:
+        """Only draft prefill may skip expert work on unsampled rows."""
         if self.mask_unread:
             self.layers["0"].block.moe.prefill_rows = rows
 

@@ -210,8 +210,7 @@ class NemotronShortcutMoE(nn.Module):
         num_tokens = gating_output.shape[0]
         pad = get_moe_padding_mask(num_tokens)
         rows = self.prefill_rows
-        # A draft decode has at most one row per request. Only larger batches
-        # are unambiguously prefill. Padded request indices also keep row zero.
+        # Skip masking small prefills where padding can dominate the index list.
         if (
             rows is not None
             and num_tokens > rows.numel()
