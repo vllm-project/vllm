@@ -45,6 +45,8 @@ def _apply_b12x_mxfp8_packed_linear(
 class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
     """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path."""
 
+    backend = "b12x"
+
     @classmethod
     def is_supported(
         cls,

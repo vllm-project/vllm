@@ -1533,9 +1533,10 @@ class AsyncMPClient(MPClient):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
-        return await self.call_utility_async(
+        per_engine = await self.call_utility_all_async(
             "collective_rpc", method, timeout, args, kwargs
         )
+        return [result for workers in per_engine for result in workers]
 
     async def stage_weights_async(self, update_info: Any) -> None:
         # Every engine, as the status poll checks every engine.
@@ -1550,8 +1551,12 @@ class AsyncMPClient(MPClient):
         )
         return [status for workers in per_engine for status in workers]
 
-    async def compute_weight_checksums_async(self) -> list[dict[str, str]]:
-        per_engine = await self.call_utility_all_async("compute_weight_checksums")
+    async def compute_weight_checksums_async(
+        self, model: str = "target"
+    ) -> list[dict[str, str]]:
+        per_engine = await self.call_utility_all_async(
+            "compute_weight_checksums", model
+        )
         return [worker for workers in per_engine for worker in workers]
 
     async def handle_fault(

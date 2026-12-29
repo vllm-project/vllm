@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -59,6 +59,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    CommittedHits,
     DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -164,6 +165,9 @@ class MockLoadStoreSpec(LoadStoreSpec):
     def __init__(self, offload_keys: Iterable[OffloadKey]):
         self.offload_keys: list[OffloadKey] = list(offload_keys)
 
+    def select_chunks(self, indices: Sequence[int]) -> "MockLoadStoreSpec":
+        return MockLoadStoreSpec([self.offload_keys[i] for i in indices])
+
     def __repr__(self) -> str:
         return repr(self.offload_keys)
 
@@ -238,6 +242,7 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
         else:
             manager.complete_store(
                 transfer.keys,
+                transfer.positions,
                 transfer.req_context,
                 trigger=transfer.trigger,
                 success=transfer.success,
@@ -257,9 +262,13 @@ class MockOffloadingSpec(OffloadingSpec):
         self.async_init = bool(self.extra_config.get("async_init", False))
 
         self.manager = MagicMock(spec=OffloadingManager)
-        self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
-        self.manager.lookup.return_value = LookupResult.MISS
-        self.manager.commit_hits.return_value = {}
+        self.manager.prepare_load = lambda keys, positions, req_context: (
+            MockLoadStoreSpec(keys)
+        )
+        self.manager.lookup.side_effect = lambda keys, req_context, **_: (
+            [LookupResult.MISS] * len(keys)
+        )
+        self.manager.commit_hits.return_value = CommittedHits({}, readable=True)
         self.manager.prepare_store.return_value.keys_to_retry = []
         self.manager.on_schedule_end.return_value = False
         self.manager.complete_load = MagicMock()
@@ -695,6 +704,7 @@ class RequestRunner:
                 reqs=self.scheduler.running,
                 finished_sending=transfer_results.finished_sending,
                 finished_recving=transfer_results.finished_recving,
+                invalid_block_ids=self.worker_connector.get_block_ids_with_load_errors(),
                 token_id=token_id or 0,
                 kv_connector_worker_meta=worker_meta,
                 failed_recving=transfer_results.failed_recving,

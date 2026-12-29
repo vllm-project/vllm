@@ -27,6 +27,8 @@ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
 
 class MarlinLinearKernel(MPLinearKernel):
+    backend = "marlin"
+
     @classmethod
     def get_min_capability(cls) -> int:
         return 75

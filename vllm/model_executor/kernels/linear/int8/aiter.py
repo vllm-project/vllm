@@ -20,6 +20,8 @@ from .base import (
 
 
 class AiterInt8LinearKernel(Int8LinearKernel):
+    backend = "aiter"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

@@ -690,6 +690,8 @@ def test_aiter_fused_rope_kv_cache_decode_query_matches_unfused_ops(
         "fp8",
         k_scale_t,
     )
+    # This AITER path excludes DCP and leaves padding queries unrotated.
+    ref_q_pe = torch.where((slot_mapping < 0)[:, None, None], q_pe, ref_q_pe)
     ref = _unfused_padded_decode_query(q_nope, w_uk_t, ref_q_pe, q_scale)
     out = rocm_aiter_ops.fused_bf16_bmm_rope_cat_quant_pad_cache_mla(
         q_nope,

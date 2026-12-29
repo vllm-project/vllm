@@ -9,6 +9,7 @@ import torch
 from typing_extensions import TypeVar
 
 from vllm.config import VllmConfig
+from vllm.config.parallel import ParallelGroup
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
@@ -29,6 +30,8 @@ class AttentionLayerBase(ABC, Generic[_ImplT]):
 
     impl: _ImplT
     supports_dcp: bool = True
+    # The parallelism group whose sizes this layer runs at, if not the model's.
+    parallel_group: ParallelGroup | None = None
     # Set by the speculator on its draft model's layers.
     is_draft_layer: bool = False
     # Name of the layer whose KV cache this layer reads instead of owning one.

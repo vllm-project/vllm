@@ -331,11 +331,12 @@ class AsyncLLM(EngineClient):
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
 
-        if renderer := getattr(self, "renderer", None):
-            renderer.shutdown()
-
         if engine_core := getattr(self, "engine_core", None):
             engine_core.shutdown(timeout=timeout)
+
+        # Requests use the renderer until the drain in engine_core.shutdown() ends.
+        if renderer := getattr(self, "renderer", None):
+            renderer.shutdown()
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:
@@ -1385,8 +1386,10 @@ class AsyncLLM(EngineClient):
     async def is_sleeping(self) -> bool:
         return await self.engine_core.is_sleeping_async()
 
-    async def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return await self.engine_core.compute_weight_checksums_async()
+    async def compute_weight_checksums(
+        self, model: str = "target"
+    ) -> list[dict[str, str]]:
+        return await self.engine_core.compute_weight_checksums_async(model)
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
