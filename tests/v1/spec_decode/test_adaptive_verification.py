@@ -5077,3 +5077,20 @@ def test_b1_cold_row_no_ema_pollution_and_bounded_pending_resets():
     for _ in range(1024):
         mgr.add_request(0)
     assert len(mgr._pending_resets[0]) == 1
+
+
+def test_batches_to_profile_clamps_decode_width_when_max_model_len_tight():
+    """Tight `max_model_len < 1 + K` still emits FULL-graph decode probes."""
+    mgr = make_manager(np.ones((4, 8), dtype=np.float32), np.ones(64))
+    mgr.req_states.max_num_reqs = 4
+    mgr.req_states.max_num_batched_tokens = 64
+    mgr.req_states.max_model_len = 8
+    batches = list(
+        mgr.batches_to_profile([1, 2, 4, 8, 16, 32], max_probe_reqs=2, max_model_len=8)
+    )
+    assert batches
+    assert {b["num_reqs"] for b in batches}.issuperset({1, 2})
+    for b in batches:
+        assert (
+            int(b["context_len"]) + -(-int(b["num_tokens"]) // int(b["num_reqs"])) <= 8
+        )

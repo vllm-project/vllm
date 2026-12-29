@@ -502,6 +502,8 @@ def plan_2d_profile_batches(
     eff_max_len = int(
         max_model_len if max_model_len is not None else req_states.max_model_len
     )
+    if eff_max_len > 0:
+        decode_width = max(1, min(decode_width, eff_max_len))
     bounds = _ProbeBounds(
         max_num_tokens=int(req_states.max_num_batched_tokens),
         max_num_reqs=max_num_reqs,
