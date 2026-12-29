@@ -422,8 +422,18 @@ def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
     mp(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", True)
     mp(bi.envs, "VLLM_BATCH_INVARIANT", True)
     mp(bi.current_platform, "is_cuda", lambda: True)
+    mp(bi.current_platform, "is_rocm", lambda: False)
+    mp(bi.current_platform, "is_device_capability_family", lambda fam: False)
     mp(bi, "num_compute_units", lambda _=0: 132)
     mp(torch.accelerator, "current_device_index", lambda: 0)
+    reg_sm90 = JitWarmupRegistry(cfg)
+    with vcfg.set_current_vllm_config(cfg), reg_sm90.activate(), torch.device("meta"):
+        lm = ParallelLMHead(151936, 4096, bias=False, params_dtype=bf16)
+        bi.register_batch_invariant_matmul_warmup(lm)
+    kern, gm = bi._MATMUL_PERSISTENT_KERNEL, bi_configs._get_matmul_config
+    sm90_dts = {a[1] for a, _ in reg_sm90._registrations[kern]}
+    assert sm90_dts == {(bf16, bf16, None)}
+    mp(bi.current_platform, "is_device_capability_family", lambda fam: fam == 80)
     reg = JitWarmupRegistry(cfg)
     with vcfg.set_current_vllm_config(cfg), reg.activate(), torch.device("meta"):
         assert LogitsProcessor(151936).head_dtype == torch.float32
@@ -434,14 +444,13 @@ def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
         rep = ReplicatedLinear(4096, 6144, bias=True, params_dtype=bf16)
         sk = ReplicatedLinear(6144, 2048, bias=False, params_dtype=bf16)
         gemma = ReplicatedLinear(8192, 3840, bias=True, params_dtype=bf16)
-        lm = ParallelLMHead(151936, 4096, bias=False, params_dtype=bf16)
         for layer in (rep, row, sk, gemma, lm, bad):
             bi.register_batch_invariant_matmul_warmup(layer)
-    kern, gm = bi._MATMUL_PERSISTENT_KERNEL, bi_configs._get_matmul_config
     keys = {k for a, _ in reg._registrations[kern] for k in kern.get_warmup_keys(*a)}
     c1 = ((6144, 4096, bf16, bf16), (4096, 12288, bf16, None), (1024, 512, bf16, None))
     c2 = ((151936, 4096, bf16, None), (151936, 4096, torch.float32, None))
     c3 = ((2048, 6144, bf16, None), (3840, 8192, bf16, bf16))
+    sk_has_a = "A_LARGE" in kern._params["split_k"]
     for n, k, out_dt, b_dt in (*c1, *c2, *c3):
         dcfg = bi._default_matmul_config(bf16, n)
         for m in (*range(1, 2050), 8192, 14134, 14135, 14144, 16384):
@@ -449,11 +458,13 @@ def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
             ct = tuple(gm(m, n, k, bf16, dcfg).items())
             vs = (m, n, k, 1, k, 1)
             dims = tuple(1 if v == 1 else 16 if v % 16 == 0 else 2 for v in vs)
-            lg = (m * k > 2**31, k * n > 2**31, m * n > 2**31)
+            a_l, b_l = bi._is_large_2d(m, k, k, 1), bi._is_large_2d(k, n, 1, k)
+            lg = (a_l, b_l, bi._is_large_2d(m, n, n, 1))
             if not two_pass:
                 assert ((bf16, out_dt, b_dt), dims, lg, ct, 132, split_k) in keys
             else:
-                assert ("split_k", bf16, dims[:5], k * n > 2**31, split_k, ct) in keys
+                sk_a = a_l if sk_has_a else False
+                assert ("split_k", bf16, dims[:5], sk_a, b_l, split_k, ct) in keys
                 rd_d = (dims[0], dims[1], dims[5])
                 assert ("reduce", (out_dt, b_dt), rd_d, split_k) in keys
     sk_p = [k for k in keys if not isinstance(k[0], str) and k[-1] == 4]
@@ -465,12 +476,26 @@ def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
     assert list(kern.warmup_inputs(sk_tp[0]))[-2:] == ["num_warps", "num_stages"]
     assert {r["HAS_BIAS"] for r in rd_in} == {False, True}
     assert all(r["BLOCK_SIZE_N"] == 1024 for r in rd_in)
+    compiled: list[str] = []
+
+    def _stub(tag: str):
+        def _w(**_kw):
+            if not compiled:
+                compiled.append("fail")
+                raise RuntimeError("boom")
+            compiled.append(tag)
+
+        return type("K", (), {"__name__": tag, "warmup": staticmethod(_w)})()
+
+    mp(bi.VllmTritonJitKernel, "supports_parallel_compile", property(lambda _: True))
     mp(bi, "compile_triton_warmup", lambda *_: 1 / 0)
-    bad_k = type("K", (), {"warmup": staticmethod(lambda **_: 1 / 0)})()
-    mp(kern, "_kernels", {k: bad_k for k in kern._kernels})
+    mp(kern, "_kernels", {k: _stub(k) for k in kern._kernels})
     with caplog.at_level("WARNING"):
         reg.warmup()
-    assert "Skipping batch-invariant matmul warmup" in caplog.text
+    assert "Async batch-invariant matmul warmup failed" in caplog.text
+    assert "Batch-invariant matmul warmup failed for" in caplog.text
+    assert "boom" in caplog.text
+    assert len(compiled) == len(keys)
 
 
 @skip_if_not_cuda
