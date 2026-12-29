@@ -26,12 +26,14 @@
 # ///
 """Replay the grammar cases exported by the roundtrip tests through XGrammar.
 
-Each file holds one model's distinct output grammars, each with the generations
-of the fixture variants that build it. Every grammar is compiled against the
-model tokenizer the same way as `vllm/v1/structured_output/backend_xgrammar.py`.
-The generations of token-zero grammars are then replayed from the first
-generated token: each token must be allowed by the bitmask and accepted by the
-matcher, and the final stop token must terminate it.
+Each JSON Lines file holds one model: its first line gives the model's tokenizer
+and stop tokens, and each further line holds one of its distinct output grammars,
+with the generations of the fixture variants that build it. Every grammar is
+compiled against the model tokenizer the same way as
+`vllm/v1/structured_output/backend_xgrammar.py`. The generations of token-zero
+grammars are then replayed from the first generated token: each token must be
+allowed by the bitmask and accepted by the matcher, and the final stop token
+must terminate it.
 """
 
 import json
@@ -106,9 +108,10 @@ def replay(
 
 def check_model(path: Path) -> tuple[list[str], list[str]]:
     """Check every grammar of one model file and return its stdout and stderr lines."""
-    model = json.loads(path.read_text())
+    with path.open() as lines:
+        model, *cases = map(json.loads, lines)
     out, err = [], []
-    for case in model["grammars"]:
+    for case in cases:
         grammar = case["grammar"]
         coverage = grammar["coverage"]
         try:
@@ -128,7 +131,7 @@ def check_model(path: Path) -> tuple[list[str], list[str]]:
 
 
 def main() -> int:
-    paths = sorted(CASES_DIR.glob("*.json"))
+    paths = sorted(CASES_DIR.glob("*.jsonl"))
     if not paths:
         print(f"no grammar replay cases in {CASES_DIR}", file=sys.stderr)
         return 1

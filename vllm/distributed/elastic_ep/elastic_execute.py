@@ -161,6 +161,16 @@ class ElasticEPScalingExecutor:
             if param.data_ptr() not in expert_weights_set:
                 all_params.append(param.data)
 
+        draft = self.worker.model_runner.get_draft_model()
+        if draft is not None:
+            target_ptrs = {param.data_ptr() for param in state_dict.values()}
+            # The dense draft is separate from the target except for shared weights.
+            all_params.extend(
+                param.data
+                for param in draft.state_dict().values()
+                if param.data_ptr() not in target_ptrs
+            )
+
         assert len(all_params) > 0
         p2p_ops = []
         for param in all_params:
@@ -362,14 +372,22 @@ class ElasticEPScalingExecutor:
 
         ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
 
-        model = self.worker.model_runner.get_model()
+        # EPLB may register only the language model of a multimodal target.
+        # Use its expert_weights to filter the full target's state_dict.
+        model_runner = self.worker.model_runner
+        model = model_runner.get_model()
+        eplb_state = model_runner.eplb_state
+        assert eplb_state is not None
+        model_state = eplb_state.model_states[
+            hash_config_cached(model_runner.model_config)
+        ]
         for new_worker_rank in sorted(ranks_to_send):
             self._transfer_non_expert_weights(
                 model=model,
                 is_sender=True,
                 peer_rank=new_worker_rank,
                 dp_group=standby_dp_group,
-                expert_weights=model.expert_weights,
+                expert_weights=model_state.model.expert_weights,
             )
         torch.accelerator.synchronize()
 
@@ -568,8 +586,7 @@ class ElasticEPScalingExecutor:
         )
         eplb_state.reconfigure_physical_expert_slots(model_config, num_physical_experts)
 
-        model = self.worker.model_runner.get_model()
-        model.expert_weights = []
+        model = eplb_model_state.model
         with set_current_vllm_config(self.worker.vllm_config):
             model.set_eplb_state(
                 eplb_model_state.expert_load_pass_buffer,
