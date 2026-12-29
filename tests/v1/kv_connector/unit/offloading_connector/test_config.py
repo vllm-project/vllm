@@ -547,6 +547,65 @@ def test_invalid_sync_load_budget_is_rejected(budget, match):
         )
 
 
+@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
+@pytest.mark.parametrize(
+    "cpu_bytes_to_use,expected",
+    [
+        (1 << 30, 1 << 24),
+        (64 << 30, 1 << 30),
+        (2 << 40, 16 << 30),
+    ],
+)
+def test_sync_load_budget_defaults_for_local_cpu_tiers(
+    spec_name, cpu_bytes_to_use, expected
+):
+    kv_cache_config = _make_kv_cache_config()
+    config = _make_vllm_config(
+        extra_config={"spec_name": spec_name, "cpu_bytes_to_use": cpu_bytes_to_use}
+    )
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    spec_cls = (
+        CPUOffloadingSpec if spec_name == "CPUOffloadingSpec" else TieringOffloadingSpec
+    )
+    spec = spec_cls(offloading_config)
+
+    scheduler_config = SchedulerOffloadConfig.from_spec(spec, config, kv_cache_config)
+
+    assert scheduler_config.sync_load_budget_bytes == expected
+
+
+@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
+def test_sync_load_budget_explicit_zero_disables_local_cpu_default(spec_name):
+    kv_cache_config = _make_kv_cache_config()
+    config = _make_vllm_config(
+        extra_config={
+            "spec_name": spec_name,
+            "cpu_bytes_to_use": 1 << 40,
+            "sync_load_budget_bytes": 0,
+        }
+    )
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    spec_cls = (
+        CPUOffloadingSpec if spec_name == "CPUOffloadingSpec" else TieringOffloadingSpec
+    )
+    spec = spec_cls(offloading_config)
+
+    scheduler_config = SchedulerOffloadConfig.from_spec(spec, config, kv_cache_config)
+
+    assert scheduler_config.sync_load_budget_bytes == 0
+
+
+def test_sync_load_budget_defaults_to_zero_for_non_cpu_specs():
+    kv_cache_config = _make_kv_cache_config()
+    config = _make_vllm_config()
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    spec = MockOffloadingSpec(offloading_config)
+
+    scheduler_config = SchedulerOffloadConfig.from_spec(spec, config, kv_cache_config)
+
+    assert scheduler_config.sync_load_budget_bytes == 0
+
+
 @pytest.mark.parametrize("auto_total_host_mem_gib,expected", [(64, 10), (None, None)])
 def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     auto_total_host_mem_gib, expected

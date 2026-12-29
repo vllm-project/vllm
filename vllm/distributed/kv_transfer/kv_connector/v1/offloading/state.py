@@ -48,6 +48,10 @@ logger = init_logger(__name__)
 KV_LOAD_TIERS_KEY = "kv_load_tiers"
 MATCHER_MEDIUM_KEY = "medium"
 MATCHER_LOCALITY_KEY = "locality"
+# Local CPU/shmem tiers default to a bounded per-step sync-load budget so warm
+# prefixes load before prefill recomputes them. Explicit 0 disables it.
+_SYNC_LOAD_BUDGET_DEFAULT_DIVISOR = 64
+_SYNC_LOAD_BUDGET_DEFAULT_MAX_BYTES = 16 << 30
 
 
 class GroupOffloadConfig(NamedTuple):
@@ -298,9 +302,21 @@ class SchedulerOffloadConfig(NamedTuple):
                     )
 
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
-        sync_load_budget_bytes = get_int_option(
-            spec.extra_config, "sync_load_budget_bytes", 0
-        )
+        if "sync_load_budget_bytes" in spec.extra_config:
+            sync_load_budget_bytes = get_int_option(
+                spec.extra_config, "sync_load_budget_bytes", 0
+            )
+        else:
+            from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+            if isinstance(spec, CPUOffloadingSpec):
+                cpu_bytes_to_use = int(spec.extra_config.get("cpu_bytes_to_use") or 0)
+                sync_load_budget_bytes = min(
+                    cpu_bytes_to_use // _SYNC_LOAD_BUDGET_DEFAULT_DIVISOR,
+                    _SYNC_LOAD_BUDGET_DEFAULT_MAX_BYTES,
+                )
+            else:
+                sync_load_budget_bytes = 0
         if sync_load_budget_bytes < 0:
             raise ValueError(
                 f"sync_load_budget_bytes "
