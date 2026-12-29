@@ -6,6 +6,7 @@ import ast
 import contextlib
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -385,6 +386,30 @@ def test_empty_output_directory_is_allowed(tmp_path):
         git(repo, "worktree", "remove", "--force", str(output / "checkout"))
 
 
+@pytest.mark.parametrize("marker_type", ["content", "directory", "symlink"])
+def test_invalid_output_marker_preserves_existing_files(tmp_path, marker_type):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    output = tmp_path / "review"
+    output.mkdir()
+    victim = output / "victim.txt"
+    victim.write_bytes(b"independent review output\n")
+    marker = output / ".vllm-review-output"
+    if marker_type == "content":
+        marker.write_text("forged marker\n")
+    elif marker_type == "directory":
+        marker.mkdir()
+    else:
+        marker.symlink_to(victim.name)
+    try:
+        with pytest.raises(ValueError, match="not empty"):
+            review_pr.prepare_checkout(repo, output, "HEAD", [], cleanup=False)
+        assert victim.read_bytes() == b"independent review output\n"
+    finally:
+        if (output / "checkout").exists():
+            git(repo, "worktree", "remove", "--force", str(output / "checkout"))
+
+
 def test_reusing_marked_output_unregisters_previous_worktree(tmp_path):
     repo = tmp_path / "repo"
     make_repo(repo)
@@ -636,6 +661,23 @@ def test_invalid_review_schema_is_rejected():
     bad["findings"][0]["unexpected"] = True
     with pytest.raises(ValueError, match="fields"):
         review_pr.validate_review(bad)
+
+
+@pytest.mark.parametrize(
+    "path", ["/absolute/kernel.py", "../kernel.py", "nested/../../kernel.py", " \t"]
+)
+def test_invalid_finding_paths_are_rejected(path):
+    review = json.loads(json.dumps(REVIEW))
+    review["findings"][0]["path"] = path
+    with pytest.raises(ValueError, match="relative or empty"):
+        review_pr.validate_review(review)
+
+
+@pytest.mark.parametrize("path", ["", "kernel.py", "nested/kernel.py"])
+def test_relative_or_empty_finding_paths_are_retained(path):
+    review = json.loads(json.dumps(REVIEW))
+    review["findings"][0]["path"] = path
+    assert review_pr.validate_review(review)["findings"][0]["path"] == path
 
 
 @pytest.mark.parametrize(
@@ -956,6 +998,49 @@ def test_source_drift_detects_new_ignored_source_files(tmp_path):
         git(repo, "worktree", "remove", "--force", str(output / "checkout"))
 
 
+@pytest.mark.parametrize("copied_kind", ["include", "runtime"])
+def test_source_drift_detects_copied_file_symlink_substitution(tmp_path, copied_kind):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    if copied_kind == "include":
+        relative = Path("include.py")
+        includes = [str(relative)]
+    else:
+        relative = Path("vllm/extension.abi3.so")
+        includes = []
+    source = repo / relative
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(b"original contents\n")
+    output = tmp_path / "review"
+    info = review_pr.prepare_checkout(repo, output, "HEAD", includes, cleanup=False)
+    try:
+        copied = output / "checkout" / relative
+        copied.unlink()
+        copied.symlink_to(source)
+        assert copied.read_bytes() == source.read_bytes()
+        assert review_pr.source_drifted(info, output)
+    finally:
+        git(repo, "worktree", "remove", "--force", str(output / "checkout"))
+
+
+@pytest.mark.parametrize("damage", ["git", "checkout"])
+def test_source_drift_treats_damaged_checkout_as_drift(tmp_path, damage):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    output = tmp_path / "review"
+    info = review_pr.prepare_checkout(repo, output, "HEAD", [], cleanup=False)
+    checkout = output / "checkout"
+    try:
+        if damage == "git":
+            (checkout / ".git").unlink()
+        else:
+            shutil.rmtree(checkout)
+        assert review_pr.source_drifted(info, output)
+    finally:
+        shutil.rmtree(checkout, ignore_errors=True)
+        git(repo, "worktree", "prune")
+
+
 def test_source_drift_detects_include_mode_changes(tmp_path):
     repo = tmp_path / "repo"
     make_repo(repo)
@@ -1198,6 +1283,78 @@ def run_args(repo, output, **overrides):
     for name, value in overrides.items():
         setattr(args, name, value)
     return args
+
+
+@pytest.mark.parametrize("option", ["pytest", "reviewer_cmd"])
+def test_blank_commands_are_rejected_before_checkout(tmp_path, option):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    output = tmp_path / "review"
+    overrides = {option: [" \t"] if option == "pytest" else " \t"}
+    if option == "reviewer_cmd":
+        overrides["no_agent"] = False
+    args = run_args(repo, output, **overrides)
+    try:
+        with pytest.raises(ValueError, match=f"--{option.replace('_', '-')}.*empty"):
+            review_pr.run(args)
+        assert not output.exists()
+    finally:
+        if (output / "checkout").exists():
+            git(repo, "worktree", "remove", "--force", str(output / "checkout"))
+
+
+def test_malformed_pytest_quoting_cleans_up_and_preserves_output(tmp_path):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    output = tmp_path / "review"
+    checkout = output / "checkout"
+    args = run_args(repo, output, pytest=["test_ok.py '"])
+    try:
+        with pytest.raises(ValueError, match="quotation"):
+            review_pr.run(args)
+        assert not checkout.exists()
+        assert (
+            str(checkout)
+            not in git(repo, "worktree", "list", "--porcelain").stdout.decode()
+        )
+        assert (output / "changes.patch").is_file()
+        assert (output / "source.json").is_file()
+        assert (output / "reviewer_agent.md").is_file()
+    finally:
+        if checkout.exists():
+            git(repo, "worktree", "remove", "--force", str(checkout))
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_damaged_checkout_preserves_source_drift_report(tmp_path, cleanup):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('.git').unlink()\n"
+        f"print(json.dumps({REVIEW!r}))\n"
+    )
+    output = tmp_path / "review"
+    checkout = output / "checkout"
+    args = run_args(
+        repo,
+        output,
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {reviewer}",
+        cleanup=cleanup,
+    )
+    try:
+        assert review_pr.run(args) == 1
+        report = json.loads((output / "report.json").read_text())
+        assert report["status"] == "source_drift"
+        assert report["reviewer"]["status"] == "parsed"
+        assert (output / "reviewer.stdout.txt").is_file()
+        assert (output / "review_report.md").is_file()
+    finally:
+        shutil.rmtree(checkout, ignore_errors=True)
+        git(repo, "worktree", "prune")
 
 
 def test_failed_test_returns_nonzero_without_agent(tmp_path):

@@ -34,7 +34,7 @@ Useful options:
 - `--agent-timeout 1200`: set the reviewer's timeout in seconds.
 - `--reviewer-cmd 'kimi -m MODEL_ALIAS'`: add options to the reviewer command. The runner appends its custom agent file and the review prompt with `-p`.
 - `--no-agent`: produce the isolated checkout and evidence packet without invoking a model.
-- `--cleanup`: remove the isolated checkout after writing the report.
+- `--cleanup`: remove the isolated checkout after the run or a post-preparation failure, while preserving other output evidence.
 
 `--pytest` may be repeated. Each invocation has its own log. Unless skipped for missing native provenance, tests run whether they pass or fail, because failure evidence is part of the review. On cancellation or unexpected process I/O failure, the runner makes a best-effort attempt to kill the scope or process group, waits for the direct child, closes its pipes, and re-raises the original exception.
 

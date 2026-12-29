@@ -23,6 +23,7 @@ from pathlib import Path
 import regex as re
 
 SCHEMA_VERSION = 1
+OUTPUT_MARKER = b"independent review output\n"
 MAX_REVIEWER_OUTPUT_BYTES = 1024 * 1024
 SENSITIVE_PARTS = {
     ".git",
@@ -494,38 +495,45 @@ def generated_runtime_file(path):
 
 def source_drifted(source_info, output):
     checkout = Path(source_info["checkout"])
-    if (
-        git(checkout, "diff", "--binary", source_info["base_commit"])
-        != (output / "changes.patch").read_bytes()
-    ):
+    try:
+        if (
+            git(checkout, "diff", "--binary", source_info["base_commit"])
+            != (output / "changes.patch").read_bytes()
+        ):
+            return True
+        for include, expected in source_info["include_hashes"].items():
+            path = checkout / include
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or sha256_file(path) != expected
+                or stat.S_IMODE(path.stat().st_mode)
+                != source_info["include_modes"][include]
+            ):
+                return True
+        for artifact in source_info["runtime_artifacts"]:
+            path = checkout / artifact["path"]
+            if (
+                artifact["source_sha256"] != artifact["checkout_sha256"]
+                or path.is_symlink()
+                or not path.is_file()
+                or sha256_file(path) != artifact["checkout_sha256"]
+                or stat.S_IMODE(path.stat().st_mode) != artifact["mode"]
+            ):
+                return True
+        untracked = {
+            path
+            for path in untracked_files(checkout)
+            if not generated_runtime_file(path)
+        }
+        initial = {
+            path
+            for path in source_info["initial_untracked_files"]
+            if not generated_runtime_file(path)
+        }
+        return untracked != initial
+    except (OSError, subprocess.CalledProcessError):
         return True
-    for include, expected in source_info["include_hashes"].items():
-        path = checkout / include
-        if (
-            not path.is_file()
-            or sha256_file(path) != expected
-            or stat.S_IMODE(path.stat().st_mode)
-            != source_info["include_modes"][include]
-        ):
-            return True
-    for artifact in source_info["runtime_artifacts"]:
-        path = checkout / artifact["path"]
-        if (
-            artifact["source_sha256"] != artifact["checkout_sha256"]
-            or not path.is_file()
-            or sha256_file(path) != artifact["checkout_sha256"]
-            or stat.S_IMODE(path.stat().st_mode) != artifact["mode"]
-        ):
-            return True
-    untracked = {
-        path for path in untracked_files(checkout) if not generated_runtime_file(path)
-    }
-    initial = {
-        path
-        for path in source_info["initial_untracked_files"]
-        if not generated_runtime_file(path)
-    }
-    return untracked != initial
 
 
 def prepare_checkout(source, output, base, includes, cleanup):
@@ -540,7 +548,11 @@ def prepare_checkout(source, output, base, includes, cleanup):
         )
     if output.exists() and any(output.iterdir()):
         marker = output / ".vllm-review-output"
-        if not marker.exists():
+        if (
+            marker.is_symlink()
+            or not marker.is_file()
+            or marker.read_bytes() != OUTPUT_MARKER
+        ):
             raise ValueError(
                 f"Output directory is not empty: {output}. "
                 "Choose an empty directory or create a new one."
@@ -563,7 +575,7 @@ def prepare_checkout(source, output, base, includes, cleanup):
             git(previous_source, "worktree", "prune")
         shutil.rmtree(output)
     output.mkdir(parents=True, exist_ok=True)
-    (output / ".vllm-review-output").write_text("independent review output\n")
+    (output / ".vllm-review-output").write_bytes(OUTPUT_MARKER)
 
     base_commit = git(source_root, "merge-base", "HEAD", base).decode().strip()
     diff = git(source_root, "diff", "--binary", base_commit)
@@ -773,8 +785,14 @@ def validate_review(review):
         for key in ("title", "evidence", "recommendation"):
             if not isinstance(finding[key], str) or not finding[key].strip():
                 raise ValueError(f"Finding has invalid {key}")
-        if not isinstance(finding["path"], str):
+        finding_path = finding["path"]
+        if not isinstance(finding_path, str):
             raise ValueError("Finding path must be a string")
+        path = Path(finding_path)
+        if finding_path and (
+            not finding_path.strip() or path.is_absolute() or ".." in path.parts
+        ):
+            raise ValueError("Finding path must be relative or empty")
         if (
             isinstance(finding["line"], bool)
             or not isinstance(finding["line"], int)
@@ -1024,101 +1042,124 @@ def markdown_report(report):
 
 
 def run(args):
+    if any(not pytest_args.strip() for pytest_args in args.pytest):
+        raise ValueError("--pytest arguments must not be empty")
+    if not args.no_agent and not args.reviewer_cmd.strip():
+        raise ValueError("--reviewer-cmd must not be empty")
     extra_env = parse_env_assignments(args.env)
     output = Path(args.output).resolve()
     source_info = prepare_checkout(
         Path(args.source), output, args.base, args.include, args.cleanup
     )
-    native_evidence = {
-        "required": bool(source_info["native_source_files"] and args.pytest),
-        "build_command": (args.native_build_command or "").strip() or None,
-    }
-    native_unverified = (
-        native_evidence["required"] and native_evidence["build_command"] is None
-    )
-    python = args.python
-    if python is None:
-        candidate = Path(args.source).resolve() / ".venv" / "bin" / "python"
-        python = str(candidate) if candidate.exists() else sys.executable
-    env = test_environment(source_info["checkout"], extra_env)
-    test_results = []
-    pytest_commands = [] if native_unverified else args.pytest
-    for pytest_args in pytest_commands:
-        test_results.append(
-            run_pytest(
+    try:
+        native_evidence = {
+            "required": bool(source_info["native_source_files"] and args.pytest),
+            "build_command": (args.native_build_command or "").strip() or None,
+        }
+        native_unverified = (
+            native_evidence["required"] and native_evidence["build_command"] is None
+        )
+        python = args.python
+        if python is None:
+            candidate = Path(args.source).resolve() / ".venv" / "bin" / "python"
+            python = str(candidate) if candidate.exists() else sys.executable
+        env = test_environment(source_info["checkout"], extra_env)
+        test_results = []
+        pytest_commands = [] if native_unverified else args.pytest
+        for pytest_args in pytest_commands:
+            test_results.append(
+                run_pytest(
+                    source_info["checkout"],
+                    python,
+                    shlex.split(pytest_args),
+                    env,
+                    args.test_timeout,
+                    args.memory_max,
+                    args.no_scope,
+                    output,
+                )
+            )
+        prompt = build_prompt(
+            source_info,
+            test_results,
+            native_evidence,
+            args.pytest if native_unverified else [],
+        )
+        (output / "REVIEW_PROMPT.md").write_text(prompt)
+        if args.no_agent:
+            reviewer = {
+                "status": "no_agent",
+                "review": None,
+                "stdout": "",
+                "stderr": "",
+                "cleanup_incomplete": False,
+            }
+        else:
+            reviewer = run_reviewer(
+                shlex.split(args.reviewer_cmd),
                 source_info["checkout"],
-                python,
-                shlex.split(pytest_args),
-                env,
-                args.test_timeout,
-                args.memory_max,
-                args.no_scope,
                 output,
+                prompt,
+                env,
+                args.agent_timeout,
+            )
+        drifted = source_drifted(source_info, output)
+        cleanup_incomplete = any(
+            result["cleanup_incomplete"] for result in test_results
+        ) or reviewer.get("cleanup_incomplete", False)
+        status = (
+            "source_drift"
+            if drifted
+            else "cleanup_incomplete"
+            if cleanup_incomplete
+            else "native_evidence_unverified"
+            if native_unverified
+            else (
+                "packet_ready"
+                if args.no_agent
+                else "completed"
+                if reviewer["status"] == "parsed"
+                and all(result["exit_code"] == 0 for result in test_results)
+                else "tests_failed"
+                if reviewer["status"] == "parsed"
+                else reviewer["status"]
             )
         )
-    prompt = build_prompt(
-        source_info,
-        test_results,
-        native_evidence,
-        args.pytest if native_unverified else [],
-    )
-    (output / "REVIEW_PROMPT.md").write_text(prompt)
-    if args.no_agent:
-        reviewer = {
-            "status": "no_agent",
-            "review": None,
-            "stdout": "",
-            "stderr": "",
-            "cleanup_incomplete": False,
+        report = {
+            "schema_version": SCHEMA_VERSION,
+            "status": status,
+            "source": source_info,
+            "native_evidence": native_evidence,
+            "tests": test_results,
+            "skipped_tests": args.pytest if native_unverified else [],
+            "reviewer": reviewer,
         }
-    else:
-        reviewer = run_reviewer(
-            shlex.split(args.reviewer_cmd),
-            source_info["checkout"],
-            output,
-            prompt,
-            env,
-            args.agent_timeout,
-        )
-    drifted = source_drifted(source_info, output)
-    cleanup_incomplete = any(
-        result["cleanup_incomplete"] for result in test_results
-    ) or reviewer.get("cleanup_incomplete", False)
-    status = (
-        "source_drift"
-        if drifted
-        else "cleanup_incomplete"
-        if cleanup_incomplete
-        else "native_evidence_unverified"
-        if native_unverified
-        else (
-            "packet_ready"
-            if args.no_agent
-            else "completed"
-            if reviewer["status"] == "parsed"
-            and all(result["exit_code"] == 0 for result in test_results)
-            else "tests_failed"
-            if reviewer["status"] == "parsed"
-            else reviewer["status"]
-        )
-    )
-    report = {
-        "schema_version": SCHEMA_VERSION,
-        "status": status,
-        "source": source_info,
-        "native_evidence": native_evidence,
-        "tests": test_results,
-        "skipped_tests": args.pytest if native_unverified else [],
-        "reviewer": reviewer,
-    }
-    (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    (output / "review_report.md").write_text(markdown_report(report))
-    if args.cleanup:
-        git(args.source, "worktree", "remove", "--force", source_info["checkout"])
+        (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        (output / "review_report.md").write_text(markdown_report(report))
+        if any(result["exit_code"] != 0 for result in test_results):
+            exit_code = 1
+        else:
+            exit_code = (
+                0 if status in {"completed", "tests_failed", "packet_ready"} else 1
+            )
+    finally:
+        if args.cleanup:
+            try:
+                git(
+                    args.source,
+                    "worktree",
+                    "remove",
+                    "--force",
+                    source_info["checkout"],
+                )
+            except (OSError, subprocess.CalledProcessError):
+                if sys.exc_info()[0] is None and status in {
+                    "completed",
+                    "packet_ready",
+                }:
+                    raise
     print(f"{status}: {output / 'review_report.md'}")
-    if any(result["exit_code"] != 0 for result in test_results):
-        return 1
-    return 0 if status in {"completed", "tests_failed", "packet_ready"} else 1
+    return exit_code
 
 
 def main():
