@@ -94,7 +94,7 @@ export MOONCAKE_GLOBAL_SEGMENT_SIZE=80GB
 When an override is unset, the JSON value or its existing default is used. These
 settings are read when loading the configuration. They also apply to the Store
 client used by `ECMooncakeConnector` with
-[`cross_encoder_cache`](cross_encoder_cache.md) enabled.
+[`cross_encoder_cache`](disagg_encoder.md#cross-encoder-output-reuse) enabled.
 
 ## Usage
 
