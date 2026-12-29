@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::TryFrom;
 use std::io::Cursor;
@@ -42,6 +43,7 @@ use crate::protocol::output::{
 use crate::protocol::request::{BlockHash, EngineCoreRequest, EngineCoreRequestType};
 use crate::protocol::sampling::EngineCoreSamplingParams;
 use crate::protocol::stats::{KvConnectorStats, SchedulerStats};
+use crate::protocol::task::{EngineTask, GenerationTask, PoolingTask};
 use crate::protocol::tensor::{WireArrayData, WireTensor};
 use crate::protocol::utility::{PauseMode, SleepLevel, UtilityOutput, UtilityResultEnvelope};
 use crate::test_utils::{
@@ -49,7 +51,7 @@ use crate::test_utils::{
     setup_hybrid_mock_engine_sockets, setup_mock_engine_sockets, setup_mock_engine_with_init,
     spawn_mock_engine_task, spawn_mock_engine_task_with_ready,
 };
-use crate::transport::ConnectedEngine;
+use crate::transport::{ConnectedEngine, connect_handshake};
 use crate::{
     CoordinatorMode, ENGINE_CORE_DEAD_SENTINEL, EngineCoreClient, EngineCoreClientConfig, EngineId,
     Error, TransportMode,
@@ -331,7 +333,7 @@ fn handshake_test_config(
             engine_start_index: 0,
             engine_count,
             data_parallel_size: engine_count,
-            ready_timeout,
+            ready_timeout: Some(ready_timeout),
             local_input_address: None,
             local_output_address: None,
         },
@@ -365,7 +367,7 @@ fn bootstrapped_test_config(
             engine_start_index: 0,
             engine_count,
             data_parallel_size: engine_count,
-            ready_timeout,
+            ready_timeout: Some(ready_timeout),
         },
         coordinator_mode,
         model_name: "test-model".to_string(),
@@ -419,7 +421,7 @@ fn client_config_validates_bootstrapped_dp_range() {
             engine_start_index: 1,
             engine_count: 2,
             data_parallel_size: 3,
-            ready_timeout: Duration::from_secs(1),
+            ready_timeout: Some(Duration::from_secs(1)),
         },
         coordinator_mode: None,
         model_name: "test-model".to_string(),
@@ -809,14 +811,12 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
             let replay = recv_start_dp_wave(&mut coordinator.input_sub).await;
             assert_eq!(replay, (0, None));
 
-            assert!(
-                timeout(
-                    Duration::from_millis(200),
-                    recv_start_dp_wave(&mut coordinator.input_sub)
-                )
-                .await
-                .is_err()
-            );
+            timeout(
+                Duration::from_millis(200),
+                recv_start_dp_wave(&mut coordinator.input_sub),
+            )
+            .await
+            .unwrap_err();
 
             send_outputs(
                 &mut data_socket.push,
@@ -893,14 +893,12 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
             assert_eq!(request.request_id, "req-2");
             assert_eq!(request.current_wave, 0);
 
-            assert!(
-                timeout(
-                    Duration::from_millis(200),
-                    recv_start_dp_wave(&mut coordinator.input_sub)
-                )
-                .await
-                .is_err()
-            );
+            timeout(
+                Duration::from_millis(200),
+                recv_start_dp_wave(&mut coordinator.input_sub),
+            )
+            .await
+            .unwrap_err();
 
             send_outputs(
                 &mut data_socket.push,
@@ -921,14 +919,12 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
             let (wave, exclude_engine) = recv_start_dp_wave(&mut coordinator.input_sub).await;
             assert_eq!((wave, exclude_engine), (1, Some(0)));
 
-            assert!(
-                timeout(
-                    Duration::from_millis(200),
-                    recv_engine_message(&mut data_socket.dealer)
-                )
-                .await
-                .is_err()
-            );
+            timeout(
+                Duration::from_millis(200),
+                recv_engine_message(&mut data_socket.dealer),
+            )
+            .await
+            .unwrap_err();
 
             let _ = shutdown1_rx.await;
         }
@@ -1621,10 +1617,10 @@ async fn client_fail_closes_when_main_output_path_receives_dp_control() {
         .unwrap_err();
     assert!(is_unexpected_dispatcher_output(&error_1));
 
-    assert!(matches!(
+    assert_matches!(
         client.health_error().as_deref(),
         Some(error) if is_unexpected_dispatcher_output(error)
-    ));
+    );
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -1648,7 +1644,7 @@ async fn duplicate_request_ids_are_rejected_without_sending_a_second_add() {
                 let request_1: EngineCoreRequest = rmp_serde::from_slice(&add_1[1]).unwrap();
                 assert_eq!(request_1.request_id, "req-1");
 
-                assert!(timeout(Duration::from_millis(200), dealer.recv()).await.is_err());
+                timeout(Duration::from_millis(200), dealer.recv()).await.unwrap_err();
 
                 send_outputs(
                     push,
@@ -1686,10 +1682,10 @@ async fn duplicate_request_ids_are_rejected_without_sending_a_second_add() {
         Ok(_) => panic!("expected duplicate request error"),
         Err(error) => error,
     };
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::DuplicateRequestId { request_id } if request_id == "req-1"
-    ));
+    );
 
     let final_output =
         timeout(Duration::from_secs(1), stream.next()).await.unwrap().unwrap().unwrap();
@@ -1729,7 +1725,7 @@ async fn finished_requests_without_final_output_is_treated_as_unexpected_close()
                 )
                 .await;
 
-                assert!(timeout(Duration::from_millis(200), dealer.recv()).await.is_err());
+                timeout(Duration::from_millis(200), dealer.recv()).await.unwrap_err();
                 let _ = push;
             })
         },
@@ -1754,10 +1750,10 @@ async fn finished_requests_without_final_output_is_treated_as_unexpected_close()
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::RequestStreamClosed { request_id } if request_id == "req-1"
-    ));
+    );
     assert!(timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
 
     let _ = shutdown_tx.send(());
@@ -1870,9 +1866,9 @@ async fn dropping_multiple_live_streams_aborts_all_in_a_burst() {
                     ])
                 );
                 // No spurious extra aborts.
-                assert!(
-                    timeout(Duration::from_millis(100), recv_engine_message(dealer)).await.is_err()
-                );
+                timeout(Duration::from_millis(100), recv_engine_message(dealer))
+                    .await
+                    .unwrap_err();
             })
         },
     );
@@ -2134,14 +2130,14 @@ async fn call_utility_waits_for_all_engines_before_returning_error() {
 
     let _ = release_second_tx.send(());
     let error = call.await.unwrap().unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::UtilityCallFailed {
             method,
             message,
             ..
         } if method == "test_mutation" && message == "boom"
-    ));
+    );
 
     let _ = shutdown_tx_0.send(());
     let _ = shutdown_tx_1.send(());
@@ -2271,24 +2267,21 @@ async fn dispatcher_failure_propagates_to_waiting_utility_calls() {
     client.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Runs the handshake on the test's own single-threaded runtime, where the clock
+// can be paused; `EngineCoreClient::connect` would run it on the ZMQ runtime.
+#[tokio::test]
 async fn connect_times_out_without_ready_message() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
-    let engine_handshake = handshake_address.clone();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    // The engine sends HELLO as soon as the handshake socket accepts
-    // connections, so the client reaches the READY stage well within its
-    // timeout. It never sends READY and keeps its socket open until the client
-    // has given up, without depending on receiving INIT before then.
-    let engine_task = tokio::spawn(async move {
-        wait_for_endpoint(&engine_handshake, Duration::from_secs(5)).await.unwrap();
+
+    let engine = async {
+        wait_for_endpoint(&handshake_address, Duration::from_secs(5)).await.unwrap();
 
         let mut options = SocketOptions::default();
         options.peer_identity(PeerIdentity::try_from(b"engine-timeout".to_vec()).unwrap());
         let mut handshake = DealerSocket::with_options(options);
-        handshake.connect(&engine_handshake).await.unwrap();
+        handshake.connect(&handshake_address).await.unwrap();
         handshake
             .send(ZmqMessage::from(
                 rmp_serde::to_vec_named(&ready_message("HELLO")).unwrap(),
@@ -2296,21 +2289,31 @@ async fn connect_times_out_without_ready_message() {
             .await
             .unwrap();
 
-        let _ = shutdown_rx.await;
-    });
+        // INIT means the client is past the HELLO stage. From here on only the
+        // READY timeout is pending, so the paused clock jumps straight to it.
+        let _ = handshake.recv().await.unwrap();
+        tokio::time::pause();
+        // Keep the socket open until the client has given up.
+        std::future::pending::<()>().await;
+    };
 
-    let result = EngineCoreClient::connect(
-        handshake_test_config(
-            handshake_address,
-            1,
-            "test-model",
-            Duration::from_millis(100),
-            0,
-            None,
-        )
-        .with_local_input_output_addresses(Some(ipc.input_endpoint()), Some(ipc.output_endpoint())),
-    )
-    .await;
+    let (input_address, output_address) = (ipc.input_endpoint(), ipc.output_endpoint());
+    let client = connect_handshake(
+        &handshake_address,
+        0,
+        1,
+        1,
+        "127.0.0.1",
+        Some(&input_address),
+        Some(&output_address),
+        false,
+        false,
+        Some(Duration::from_secs(10)),
+    );
+    let result = tokio::select! {
+        result = client => result,
+        () = engine => unreachable!("the engine never finishes"),
+    };
 
     let error = match result {
         Ok(_) => panic!("expected ready timeout"),
@@ -2320,8 +2323,6 @@ async fn connect_times_out_without_ready_message() {
     let message = error.to_report_string();
     assert!(message.contains("timed out"), "{message}");
     assert!(message.contains("READY"), "{message}");
-    let _ = shutdown_tx.send(());
-    engine_task.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2363,20 +2364,20 @@ async fn engine_core_dead_sentinel_marks_client_unhealthy_and_sticks() {
     .expect("wait for unhealthy client");
 
     assert!(!client.is_healthy());
-    assert!(matches!(
+    assert_matches!(
         client.health_error().as_deref(),
         Some(Error::EngineCoreDead)
-    ));
+    );
 
     let error = client.call_utility::<bool, _>("is_sleeping", ()).await.unwrap_err();
     assert!(
         is_dispatcher_closed(&error) || is_engine_core_dead(&error),
         "unexpected error: {error:?}"
     );
-    assert!(matches!(
+    assert_matches!(
         client.health_error().as_deref(),
         Some(Error::EngineCoreDead)
-    ));
+    );
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -2440,10 +2441,10 @@ async fn engine_disconnect_fails_in_flight_requests_and_marks_client_unhealthy()
         "unexpected error: {error:?}"
     );
     assert!(!client.is_healthy());
-    assert!(matches!(
+    assert_matches!(
         client.health_error().as_deref(),
         Some(Error::EngineDisconnected { .. })
-    ));
+    );
 
     let error = client
         .call(sample_request_with_id("req-after-disconnect"))
@@ -2744,7 +2745,7 @@ async fn client_sends_prompt_block_hashes_for_engine_prefix_hash_config() {
 
     let outputs = client.call(request).await.unwrap().into_outputs().collect::<Vec<_>>().await;
     assert_eq!(outputs.len(), 1);
-    assert!(outputs[0].is_ok());
+    outputs[0].as_ref().unwrap();
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -2824,7 +2825,7 @@ async fn client_sends_large_multimodal_tensor_as_aux_frame() {
 
     let outputs = client.call(request).await.unwrap().into_outputs().collect::<Vec<_>>().await;
     assert_eq!(outputs.len(), 1);
-    assert!(outputs[0].is_ok());
+    outputs[0].as_ref().unwrap();
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -3292,13 +3293,17 @@ async fn serve_readiness_engine(
                 paused = false;
                 utility_result_value(())
             }
-            "collective_rpc" => {
-                match array[3][0].as_str().expect("worker method") {
-                    "start_weight_update" => updating_weights = true,
-                    "finish_weight_update" => updating_weights = false,
-                    method => panic!("unexpected worker method {method}"),
+            "collective_rpc" => match array[3][0].as_str().expect("worker method") {
+                "staging_status" => utility_result_value([(true, None::<String>)]),
+                "start_weight_update" => {
+                    updating_weights = true;
+                    utility_result_value([()])
                 }
-                utility_result_value([()])
+                method => panic!("unexpected worker method {method}"),
+            },
+            "finish_weight_update" => {
+                updating_weights = false;
+                utility_result_value(())
             }
             method => panic!("unexpected utility call {method}"),
         };
@@ -3399,13 +3404,80 @@ async fn readiness_follows_engine_answers_around_weight_update() {
 
     client.start_weight_update().await.unwrap();
     assert!(!*readiness.borrow());
-    client.finish_weight_update().await.unwrap();
+    client.finish_weight_update(None).await.unwrap();
     wait_until_ready(&mut readiness).await;
 
     shutdown_readiness_engine(client, stop, engine_task).await;
 }
 
-/// Receive the next utility call, which must be `method`, and return its id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finish_weight_update_commits_no_version_when_one_engine_fails() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let mut engines = Vec::new();
+    for (index, failure) in [(0u16, None), (1, Some("weight reload failed"))] {
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+            handshake_address.clone(),
+            EngineId::from_engine_index(index).into_frame().to_vec(),
+            move |dealer, push| {
+                Box::pin(async move {
+                    let call_id = recv_utility_call(dealer, "finish_weight_update").await;
+                    send_outputs(
+                        push,
+                        UtilityCallOutput {
+                            engine_index: index.into(),
+                            timestamp: 0.0,
+                            output: UtilityOutput {
+                                call_id: call_id.into(),
+                                failure_message: failure.map(str::to_owned),
+                                result: failure.is_none().then(|| utility_result_value(())),
+                            },
+                        }
+                        .into(),
+                    )
+                    .await;
+                    tokio::select! {
+                        biased;
+                        utility = recv_engine_message(dealer) => {
+                            panic!("engine {index} got a call after a failed finish: {utility:?}")
+                        }
+                        _ = &mut stop_rx => {}
+                    }
+                })
+            },
+        );
+        engines.push(([stop_tx, shutdown_tx], engine_task));
+    }
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            2,
+            "test-model",
+            Duration::from_secs(2),
+            0,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    let error = client.finish_weight_update(Some("step-1")).await.unwrap_err();
+    assert!(
+        error.to_string().contains("weight reload failed"),
+        "{error}"
+    );
+
+    for (stop, engine_task) in engines {
+        for tx in stop {
+            let _ = tx.send(());
+        }
+        engine_task.await.unwrap();
+    }
+    client.shutdown().await.unwrap();
+}
+
 async fn recv_utility_call(dealer: &mut DealerSocket, method: &str) -> u64 {
     let utility = recv_engine_message(dealer).await;
     assert_eq!(utility[0].as_ref(), &[0x03]);
@@ -3894,12 +3966,10 @@ async fn is_sleeping_returns_error_when_engines_disagree() {
     .await;
 
     let error = client.is_sleeping().await.unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            Error::InconsistentUtilityResults { method, .. } if method == "is_sleeping"
-        ),
-        "expected InconsistentUtilityResults, got {error:?}",
+    assert_matches!(
+        &error,
+        Error::InconsistentUtilityResults { method, .. } if method == "is_sleeping",
+        "expected InconsistentUtilityResults, got {error:?}"
     );
 
     let _ = shutdown_tx_0.send(());
@@ -4073,6 +4143,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let umbp_stats_hex = lines.next().expect("missing UMBP stats fixture line");
     let multi_connector_stats_hex =
         lines.next().expect("missing MultiConnector stats fixture line");
+    let multipart_pooling_frames =
+        lines.next().expect("missing multipart pooling output fixture line");
     let ready_response_hex = lines.next().expect("missing ready response fixture line");
     let extended_outputs_hex = lines.next().expect("missing extended outputs fixture line");
     let lora_request_hex = lines.next().expect("missing LoRA request fixture line");
@@ -4082,6 +4154,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         lines.next().expect("missing SimpleCPUOffload stats fixture line");
     let kv_offload_stats_hex = lines.next().expect("missing kv offload stats fixture line");
     let hisparse_stats_hex = lines.next().expect("missing HiSparse stats fixture line");
+    let hf3fs_stats_hex = lines.next().expect("missing HF3FS stats fixture line");
     let inline_packed_logprobs_frames =
         lines.next().expect("missing inline packed logprobs fixture line");
     let multipart_packed_logprobs_frames =
@@ -4253,6 +4326,9 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                                 },
                             ],
                         ),
+                        remaining_prefill_tokens: Some(
+                            4,
+                        ),
                     },
                 ],
                 scheduler_stats: None,
@@ -4336,36 +4412,43 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
 
     let nixl_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(nixl_stats_hex).unwrap()).unwrap();
-    assert!(matches!(nixl_stats, KvConnectorStats::Nixl(_)));
+    assert_matches!(nixl_stats, KvConnectorStats::Nixl(_));
 
     let mooncake_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(mooncake_stats_hex).unwrap()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         mooncake_stats,
         KvConnectorStats::Mooncake(stats)
             if stats.0.contains_key("load_get") && stats.0.contains_key("lookup_lease")
-    ));
+    );
 
     let mooncake_transfer_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(mooncake_transfer_stats_hex).unwrap()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         mooncake_transfer_stats,
         KvConnectorStats::MooncakeTransfer(stats) if stats.num_failed_transfers == [1]
-    ));
+    );
 
     let umbp_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(umbp_stats_hex).unwrap()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         umbp_stats,
         KvConnectorStats::Umbp(stats) if stats.0["store"].num_bytes == 4096
-    ));
+    );
 
     let hisparse_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(hisparse_stats_hex).unwrap()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         hisparse_stats,
         KvConnectorStats::HiSparse(stats) if stats.host_to_device_bytes == [8192, 4096]
-    ));
+    );
+
+    let hf3fs_stats: KvConnectorStats =
+        rmp_serde::from_slice(&hex::decode(hf3fs_stats_hex).unwrap()).unwrap();
+    assert_matches!(
+        hf3fs_stats,
+        KvConnectorStats::Hf3fs(stats) if stats.num_failed_load == 2
+    );
 
     let multi_connector_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(multi_connector_stats_hex).unwrap()).unwrap();
@@ -4379,6 +4462,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(multi_connector_stats.simple_cpu_offload.is_some());
     assert!(multi_connector_stats.offloading.is_some());
     assert!(multi_connector_stats.hisparse.is_some());
+    assert!(multi_connector_stats.hf3fs.is_some());
     assert!(multi_connector_stats.other.contains_key("UnsupportedConnector"));
     let nixl_stats = multi_connector_stats.nixl.as_ref().expect("NIXL stats decode");
     assert_eq!(nixl_stats.num_failed_handshakes, [1]);
@@ -4451,6 +4535,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         "vllm:hisparse_host_block_reuse_gap_seconds_count{model_name=\"test-model\",\
          engine=\"0\"} 2"
     ));
+    assert!(rendered_metrics.contains(
+        "vllm:hf3fs_save_duration_seconds_count{model_name=\"test-model\",engine=\"0\"} 2"
+    ));
+    assert!(
+        rendered_metrics
+            .contains("vllm:hf3fs_num_failed_load_total{model_name=\"test-model\",engine=\"0\"} 2")
+    );
 
     let simple_cpu_offload_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(simple_cpu_offload_stats_hex).unwrap()).unwrap();
@@ -4535,6 +4626,14 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         }
     "#]]
     .assert_debug_eq(&kv_offload_stats);
+    let multipart_pooling =
+        EngineCoreOutputs::from_frames(&decode_frames(multipart_pooling_frames)).unwrap();
+    let pooling_tensor = multipart_pooling.as_request_batch().unwrap().outputs[0]
+        .pooling_output
+        .as_ref()
+        .expect("multipart pooling output decoded");
+    assert_eq!(pooling_tensor.shape, vec![2]);
+    assert_eq!(pooling_tensor.to_f32_vec().unwrap(), vec![0.25, -0.5]);
 
     let map_keys = |bytes: &[u8]| -> BTreeSet<String> {
         match decode_value(bytes) {
@@ -4565,6 +4664,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("device_type");
     legacy_ready.as_object_mut().unwrap().remove("kv_connectors");
     legacy_ready.as_object_mut().unwrap().remove("kv_cache_metrics");
+    legacy_ready.as_object_mut().unwrap().remove("supported_tasks");
+    legacy_ready.as_object_mut().unwrap().remove("pooling_task");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
@@ -4577,6 +4678,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.kv_connectors.is_empty());
     assert!(!legacy_ready.kv_cache_metrics);
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
+    assert!(legacy_ready.supported_tasks.is_empty());
+    assert!(legacy_ready.pooling_task.is_none());
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
     assert_eq!(
@@ -4605,6 +4708,14 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         ..ready_response.clone()
     };
     assert_eq!(cuda_ready.kv_cache_device(), "GPU");
+    assert_eq!(
+        ready_response.supported_tasks,
+        [
+            EngineTask::Generation(GenerationTask::Generate),
+            EngineTask::Pooling(PoolingTask::Embed),
+        ]
+    );
+    assert_eq!(ready_response.pooling_task, Some(PoolingTask::Embed));
     assert_eq!(
         ready_response.cache_config_info,
         Some(BTreeMap::from([
@@ -4642,6 +4753,10 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert_eq!(kv_events_config.buffer_steps, 10_000);
     assert_eq!(kv_events_config.hwm, 100_000);
     assert_eq!(kv_events_config.max_queue_size, 100_000);
+    assert_eq!(
+        kv_events_config.snapshot_endpoint.as_deref(),
+        Some("tcp://127.0.0.1:5559")
+    );
 
     let lora_request_bytes = hex::decode(lora_request_hex).unwrap();
     let expected_lora_request = LoraRequest {
@@ -4651,6 +4766,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         base_model_name: Some("base-model".to_string()),
         load_inplace: true,
         is_3d_lora_weight: true,
+        lora_version: Some("step-1".to_string()),
     };
     let decoded_lora_request: EngineCoreRequest =
         rmp_serde::from_slice(&lora_request_bytes).unwrap();
@@ -4678,6 +4794,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             base_model_name: None,
             load_inplace: true,
             is_3d_lora_weight: false,
+            lora_version: None,
         },
     );
 }
@@ -4844,6 +4961,51 @@ async fn bootstrapped_rejects_unexpected_engine_id_for_start_index() {
     );
 }
 
+/// The startup error of a handshake-owning client whose sockets bind the given
+/// endpoints, with the `held` TCP address replaced by `<held>`.
+async fn handshake_bind_error(
+    handshake: &str,
+    input: Option<&str>,
+    output: Option<&str>,
+    held: &str,
+) -> String {
+    let config = EngineCoreClientConfig::new_single(handshake)
+        .with_local_input_output_addresses(input.map(Into::into), output.map(Into::into));
+    let Err(error) = EngineCoreClient::connect(config).await else {
+        panic!("connect should fail to bind");
+    };
+    error.to_report_string().replace(held, "<held>").replace(
+        &std::io::Error::from_raw_os_error(libc::EADDRINUSE).to_string(),
+        "<EADDRINUSE>",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_bind_failure_names_socket_and_endpoint() {
+    init_tracing();
+    let missing = "ipc:///nonexistent-vllm-test-dir/socket";
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let held = format!("tcp://{}", listener.local_addr().unwrap());
+    let free = "tcp://127.0.0.1:0";
+
+    expect_test::expect![[r#"
+        failed to bind input socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind output socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind handshake socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind input socket at <held>: Network Error: <EADDRINUSE>
+    "#]]
+    .assert_eq(
+        &[
+            handshake_bind_error(free, Some(missing), None, &held).await,
+            handshake_bind_error(free, None, Some(missing), &held).await,
+            handshake_bind_error(missing, None, None, &held).await,
+            handshake_bind_error(free, Some(&held), None, &held).await,
+        ]
+        .map(|error| error + "\n")
+        .concat(),
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrapped_connect_times_out_without_registration() {
     init_tracing();
@@ -4862,7 +5024,7 @@ async fn bootstrapped_connect_times_out_without_registration() {
         Ok(_) => panic!("bootstrapped connect should time out"),
         Err(error) => error,
     };
-    assert!(matches!(error, Error::InputRegistrationTimeout { .. }));
+    assert_matches!(error, Error::InputRegistrationTimeout { .. });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4953,14 +5115,12 @@ async fn bootstrapped_external_coordinator_updates_wave_ignores_counts_and_sends
     let mut stream = client.call(sample_request()).await.unwrap().into_outputs();
 
     // The engine that receives the request starts the wave, not the frontend.
-    assert!(
-        timeout(
-            Duration::from_millis(200),
-            recv_xpub_message(&mut stats_socket)
-        )
-        .await
-        .is_err()
-    );
+    timeout(
+        Duration::from_millis(200),
+        recv_xpub_message(&mut stats_socket),
+    )
+    .await
+    .unwrap_err();
 
     let add = recv_engine_message(&mut dealer).await;
     assert_eq!(add[0].as_ref(), &[0x00]);

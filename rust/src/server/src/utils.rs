@@ -27,9 +27,11 @@ use crate::error::{ApiError, bail_invalid_request};
 mod instrument;
 pub(crate) mod json;
 mod npy;
+mod tool_declarations;
 pub(crate) use instrument::InstrumentStreamExt;
 pub(crate) use json::Json;
 pub(crate) use npy::npy_base64;
+pub(crate) use tool_declarations::ToolDeclarations;
 
 /// The header line Claude Code puts at the start of system text.
 const BILLING_HEADER: &str = "x-anthropic-billing-header:";
@@ -332,7 +334,7 @@ mod tests {
 
     use axum::extract::Query;
     use axum::http::{HeaderName, HeaderValue, Uri};
-    use futures::{StreamExt as _, stream};
+    use futures::stream;
     use tokio::time::{Instant, sleep};
 
     use super::*;

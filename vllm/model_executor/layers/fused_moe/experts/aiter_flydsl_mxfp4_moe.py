@@ -78,6 +78,10 @@ class AiterFlydslMxfp4Experts(AiterExperts):
         return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,

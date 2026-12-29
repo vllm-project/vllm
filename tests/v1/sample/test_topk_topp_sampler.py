@@ -9,9 +9,9 @@ from torch import Generator
 from tests.utils import large_gpu_mark
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
-from vllm.v1.sample.ops.topk_topp_sampler import (
+from vllm.v1.worker.cpu.topk_topp_sampler import apply_top_k_top_p_cpu
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
     apply_top_k_top_p,
-    apply_top_k_top_p_cpu,
     apply_top_k_top_p_pytorch,
 )
 
@@ -97,7 +97,7 @@ def test_flashinfer_sampler_fallback_when_jit_cannot_target_gpu(monkeypatch):
     import flashinfer.jit.core
     from flashinfer.compilation_context import CompilationContext
 
-    from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sampler_supported
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import flashinfer_sampler_supported
 
     def fake_check_cuda_arch():
         raise RuntimeError("FlashInfer requires GPUs with sm75 or higher")
@@ -124,7 +124,7 @@ def test_flashinfer_sampler_fallback_when_jit_cannot_target_gpu(monkeypatch):
 def test_flashinfer_sampler_fallback_when_flashinfer_disabled(monkeypatch):
     """Without flashinfer-cubin, nvcc or ninja, FlashInfer cannot build its
     sampling kernels, so the sampler must fall back to native sampling."""
-    from vllm.v1.sample.ops import topk_topp_sampler
+    from vllm.v1.worker.gpu.sample import topk_topp_sampler
 
     monkeypatch.setattr(topk_topp_sampler, "has_flashinfer", lambda: False)
 
@@ -144,7 +144,7 @@ def test_flashinfer_sampler_fallback_when_flashinfer_disabled(monkeypatch):
 def _triton_kernel_available() -> bool:
     if not HAS_TRITON:
         return False
-    from vllm.v1.sample.ops.topk_topp_triton import _supported_device
+    from vllm.v1.worker.gpu.sample.topk_topp_triton import _supported_device
 
     return _supported_device()
 
@@ -181,7 +181,7 @@ class TestTritonTopkTopp:
         For top-p (with or without top-k), we allow small differences due to
         floating-point precision in probability sum calculations.
         """
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         # Clone logits for both implementations
         logits_pytorch = logits.clone()
@@ -297,7 +297,7 @@ class TestTritonTopkTopp:
 
     def test_both_disabled(self):
         """Test when both k and p are None (should be no-op)."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         logits = torch.randn(32, 1024, generator=self.generator, dtype=torch.float32)
         logits_clone = logits.clone()
@@ -367,7 +367,7 @@ class TestTritonTopkTopp:
         logits as row 0: an overflow there would read a different row and change
         the kept set.
         """
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         if not current_platform.is_cuda_alike():
             pytest.skip("int32 row-offset overflow is a CUDA kernel issue")
@@ -400,7 +400,7 @@ class TestTritonTopkTopp:
     )
     def test_noncontiguous_logits_match_contiguous(self, mode: str):
         """Non-contiguous logits views should behave like contiguous inputs."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         device = torch.device(DEVICE_TYPE)
         batch_size, vocab_size, pad = 16, 4096, 8
@@ -456,7 +456,7 @@ class TestTritonTopkTopp:
         can happen when structured-output grammar masks are applied before
         sampling.
         """
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size = 32, 128256
         logits = torch.randn(
@@ -485,7 +485,7 @@ class TestTritonTopkTopp:
     @pytest.mark.parametrize("inf_fraction", [0.5, 0.9, 0.99])
     def test_topp_with_neginf_logits(self, inf_fraction: float):
         """Top-p with many -inf logits."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size = 32, 128256
         logits = torch.randn(
@@ -512,7 +512,7 @@ class TestTritonTopkTopp:
     @pytest.mark.parametrize("inf_fraction", [0.5, 0.9, 0.99])
     def test_topk_topp_with_neginf_logits(self, inf_fraction: float):
         """Combined top-k + top-p with many -inf logits."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size = 32, 128256
         logits = torch.randn(
@@ -541,7 +541,7 @@ class TestTritonTopkTopp:
 
     def test_all_neginf_logits(self):
         """All logits are -inf (fully masked). Kernel should be a no-op."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size = 16, 128256
         logits = torch.full(
@@ -570,7 +570,7 @@ class TestTritonTopkTopp:
 
     def test_few_valid_tokens_with_neginf(self):
         """Only a handful of tokens are finite per row (strict grammar)."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size = 32, 128256
         logits = torch.full(
@@ -622,7 +622,7 @@ class TestTritonTopkTopp:
         causing the strict `>` keep_mask to exclude everything.
         Regression test for the `final_pivot >= max_logit` guard.
         """
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size = 32, 128256
         logits = torch.full(
@@ -661,7 +661,7 @@ class TestTritonTopkTopp:
         Ensures the kernel handles near-degenerate probability
         distributions where the ternary search range collapses.
         """
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size = 32, 128256
         logits = torch.full(
@@ -689,7 +689,7 @@ class TestTritonTopkTopp:
 
     def test_mixed_neginf_and_normal_rows(self):
         """Batch with a mix of normal rows and heavily-masked rows."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size = 32, 32000
         logits = torch.randn(
@@ -742,7 +742,7 @@ class TestTritonTopkTopp:
         self._compare_results(logits, k, p)
 
         # Top-p must actually trim the grammar rows beyond the (no-op) top-k.
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         kept_topk_only = (
             apply_top_k_top_p_triton(logits.clone(), k, None)[:3] != float("-inf")
@@ -762,7 +762,7 @@ class TestTritonTopkTopp:
         cross-program atomic order, so which copies of a tied boundary value
         survived could vary between identical calls.
         """
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size = 4, 128256
         # 1000 tied top tokens; the p=0.5 boundary lands inside the tie
@@ -802,7 +802,7 @@ class TestTritonTopkTopp:
         space as log(pivot) + log(Z) + M, which fp32 rounds to M at that
         magnitude, so every token was masked and sampling produced token 0.
         """
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         vocab_size, forced_token = 131072, 13
         logits = torch.randn(
@@ -827,7 +827,7 @@ class TestTritonTopkTopp:
         boundary-value copies at every 8192-entry block, so each block of a
         slice could keep up to `numkeep` copies of its own.
         """
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch_size, vocab_size, num_ties = 64, 151936, 4096
         # 4096 tied tokens spread over many blocks, between 64 tokens above
@@ -888,7 +888,7 @@ class TestTritonTopkTopp:
         ],
     )
     def test_exact_selection(self, kind, batch, vocab, k, p):
-        from vllm.v1.sample.ops.topk_topp_triton import (
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import (
             apply_top_k_top_p_triton,
         )
 
@@ -902,7 +902,7 @@ class TestTritonTopkTopp:
     @pytest.mark.parametrize("use_p", [True, False])
     def test_exact_hazards_at_the_cut(self, max_k, use_p):
         """Exact cut with ties, signed zeros, underflow, -inf or NaN at the cut."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         vocab = 151936
         source = torch.randn(12, vocab, generator=self.generator) * 4
@@ -938,7 +938,7 @@ class TestTritonTopkTopp:
     @pytest.mark.parametrize("k_below_finite", [-40, 0, 1, 10])
     def test_exact_nan_with_large_k(self, k_below_finite):
         """NaN orders as -inf, also when the k cut is among the lowest finite logits."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         vocab = 32000
         source = torch.randn(8, vocab, generator=self.generator) * 10
@@ -955,7 +955,7 @@ class TestTritonTopkTopp:
         supergroup of 256), each with a runner-up in another group. The tier refines
         the crowded bin of maxima, so only its best 64 logits are complete, and it
         used to keep 56 runners-up in place of better maxima."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         vocab, n = 131072, 300
         source = torch.full((1, vocab), -10.0)
@@ -968,7 +968,7 @@ class TestTritonTopkTopp:
 
     def test_cuda_graph_replay(self):
         """Device k/p are read at replay time, and the grid barrier resets."""
-        from vllm.v1.sample.ops.topk_topp_triton import (
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import (
             apply_top_k_top_p_triton,
         )
 
@@ -991,7 +991,7 @@ class TestTritonTopkTopp:
     def test_warmup_covers_runtime_launch(self):
         """The startup warmup compiles the variant that every call launches, so
         no request pays a compile."""
-        import vllm.v1.sample.ops.topk_topp_triton as tt
+        import vllm.v1.worker.gpu.sample.topk_topp_triton as tt
 
         kernels = (tt._levels_kernel, tt._filter_kernel)
         for kernel in kernels:
@@ -1018,7 +1018,7 @@ class TestTritonTopkTopp:
         row max) is refined in further rounds by all programs. It used to fall back to
         one program's radix select per row, 50x to 100x slower than a nucleus inside
         the span (p = 0.999 on real rows took 7 ms to 39 ms)."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch = 64
         source = _make_logits("tail", batch, 131072, self.generator)
@@ -1031,7 +1031,7 @@ class TestTritonTopkTopp:
 
     def test_empty_batch(self):
         """Steps with no rows to filter (e.g. no drafts to verify) return as is."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         logits = torch.empty(0, 32000)
         k = torch.empty(0, dtype=torch.int32)
@@ -1040,7 +1040,7 @@ class TestTritonTopkTopp:
     def test_reserved_workspace_covers_the_call(self):
         """Memory profiling reserves the workspace, so a call within the reserved
         rows allocates nothing after the KV cache is sized."""
-        import vllm.v1.sample.ops.topk_topp_triton as tt
+        import vllm.v1.worker.gpu.sample.topk_topp_triton as tt
 
         tt.reset_buffer_cache()
         batch, vocab = 40, 65536
@@ -1056,7 +1056,7 @@ class TestTritonTopkTopp:
     ):
         """More rows than MAX_ROWS are filtered MAX_ROWS at a time, in the workspace
         reserved for MAX_ROWS rows (it took 117 KB per row at vocab 248k)."""
-        import vllm.v1.sample.ops.topk_topp_triton as tt
+        import vllm.v1.worker.gpu.sample.topk_topp_triton as tt
 
         monkeypatch.setattr(tt, "MAX_ROWS", 4)
         tt.reset_buffer_cache()
@@ -1073,7 +1073,7 @@ class TestTritonTopkTopp:
 
     def test_strided_k_and_p(self):
         """Strided k and p views (`.to()` keeps the strides of an int32 k)."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch, vocab = 8, 32000
         source = torch.randn(batch, vocab, generator=self.generator)
@@ -1090,7 +1090,7 @@ class TestTritonTopkTopp:
         logit far below the max (a biased or forced token) is cut by the histogram
         rounds of all programs. It used to fall back to one program's radix select
         per row, 10x to 50x slower."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch, vocab = 64, 151936
         k = torch.full((batch,), 1000, dtype=torch.int32)
@@ -1105,7 +1105,7 @@ class TestTritonTopkTopp:
         """Triton specializes pointers on 16-byte alignment, so logits 4 bytes off
         it must not run the variant of an aligned call of the same shape (it failed
         with `CUDA error: misaligned address`)."""
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
         batch, vocab = 8, 65536
         k = torch.full((batch,), 20, dtype=torch.int32)
@@ -1131,7 +1131,7 @@ class TestTritonTopkTopp:
     ):
         """Logits that the kernel cannot take (here: too large a vocab) go to the
         PyTorch implementation."""
-        import vllm.v1.sample.ops.topk_topp_triton as tt
+        import vllm.v1.worker.gpu.sample.topk_topp_triton as tt
 
         calls = []
         real = tt.apply_top_k_top_p_triton
@@ -1355,7 +1355,7 @@ class TestFlashInferTopkToppRobustness:
         Direct call into `flashinfer_sample` — exactly the code path the
         sampler takes when FI is enabled.
         """
-        from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sample
+        from vllm.v1.worker.gpu.sample.topk_topp_sampler import flashinfer_sample
 
         logits = self._make_logits(pattern)
         k = (
@@ -1429,7 +1429,7 @@ class TestFlashInferDistributionMatch:
     def test_distribution_matches_theoretical(self, topk, topp):
         from scipy.stats import chisquare
 
-        from vllm.v1.sample.ops.topk_topp_sampler import (
+        from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
             apply_top_k_top_p,
             flashinfer_sample,
         )
@@ -1558,9 +1558,7 @@ class TestCpuTopkTopp:
         logits_pytorch = logits.clone()
         logits_cpu = logits.clone().to(torch.float32)
 
-        result_pytorch = apply_top_k_top_p_pytorch(
-            logits_pytorch, k, p, allow_cpu_sync=True
-        )
+        result_pytorch = apply_top_k_top_p_pytorch(logits_pytorch, k, p)
         k_i32 = k.to(torch.int32) if k is not None else None
         p_f32 = p.to(torch.float32) if p is not None else None
         result_cpu = apply_top_k_top_p_cpu(logits_cpu, k_i32, p_f32)
