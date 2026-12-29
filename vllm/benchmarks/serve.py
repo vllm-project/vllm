@@ -1531,9 +1531,11 @@ async def benchmark(
         result["spec_decode_per_position_acceptance_rates"] = spec_decode_stats.get(
             "per_position_acceptance_rates", []
         )
-        result["spec_decode_per_position_verified_acceptance_rates"] = (
-            spec_decode_stats.get("per_position_verified_acceptance_rates", [])
-        )
+        # NaN (no draft verified at this position) is not valid JSON
+        result["spec_decode_per_position_verified_acceptance_rates"] = [
+            None if math.isnan(rate) else rate
+            for rate in spec_decode_stats["per_position_verified_acceptance_rates"]
+        ]
 
     if diffusion_stats is not None:
         result["diffusion_committed_throughput"] = diffusion_stats[
