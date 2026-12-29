@@ -63,7 +63,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
-from .utils import MAMBA_LAYERS, mamba_rank_pages
+from .utils import MAMBA_LAYERS, gdn_replayssm_spec, mamba_rank_pages
 
 # KV checksums are computed by a Triton kernel, on CUDA, ROCm or XPU.
 _NEEDS_TRITON = pytest.mark.skipif(
@@ -1036,6 +1036,17 @@ def test_mamba_fingerprint_identifies_the_global_states():
     assert fingerprint(shapes=((4, 8), (2, 8), (6,))) != fingerprint()
     assert fingerprint(tp_size=2) != fingerprint()
     assert fingerprint(2, tp_replicated=True) == fingerprint(tp_replicated=True)
+
+
+@pytest.mark.cpu_test
+def test_gdn_replayssm_fingerprint_across_tp():
+    """The slot tracker counts once regardless of the number of TP replicas."""
+
+    def fingerprint(tp):
+        spec = gdn_replayssm_spec(BLOCK_SIZE, tp, num_spec=3)
+        return _group_fingerprint(_group(spec, _mamba_name(2)), tp)
+
+    assert fingerprint(1) == fingerprint(2)
 
 
 @_NEEDS_TRITON

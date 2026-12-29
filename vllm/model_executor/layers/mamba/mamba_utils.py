@@ -407,11 +407,11 @@ def create_conv_temporal_state_spec(
     conv_parts: dict[str, int],
     dim_first: bool | None = None,
     conv_part_max_tp_shards: dict[str, int] | None = None,
+    *,
+    replay_rings: tuple[str, ...] = (),
 ) -> MambaSpec:
-    """`spec`, the spec of a (conv, temporal) page, with its states named as
-    components that are each sharded across TP: the conv state by the
-    channels of each of `conv_parts` (e.g. Q, K and V), the temporal state by
-    its first dim. A page every TP rank holds whole is left as it is.
+    """Shard conv by the channels of each part and temporal by its first dim.
+    ReplaySSM appends rings sharded by their own heads and a replicated tracker.
 
     The page, for conv parts Q, K and V and two conv states (n0, n1):
 
@@ -429,7 +429,7 @@ def create_conv_temporal_state_spec(
         return spec
     if dim_first is None:
         dim_first = is_conv_state_dim_first()
-    conv, temporal = spec.shapes
+    conv, temporal = spec.shapes[:2]
     dim, state_len = conv if dim_first else conv[::-1]
     assert sum(conv_parts.values()) == dim, f"{conv_parts} do not fill {conv}"
     conv_spec = ConvComponentSpec(
@@ -445,8 +445,35 @@ def create_conv_temporal_state_spec(
         num_heads=temporal[0],
         state_content_bytes=math.prod(temporal[1:]) * spec.dtypes[1].itemsize,
     )
+    if not replay_rings:
+        assert len(spec.shapes) == 2
+        return replace(
+            spec, component_specs=(("conv", conv_spec), ("temporal", temporal_spec))
+        )
+
+    rings = []
+    for name, shape, dtype in zip(
+        replay_rings, spec.shapes[2:-1], spec.dtypes[2:-1], strict=True
+    ):
+        ring = ComponentSpec(
+            block_size=spec.block_size,
+            num_heads=shape[0],
+            state_content_bytes=math.prod(shape[1:]) * dtype.itemsize,
+        )
+        rings.append((name, ring))
+    tracker = ComponentSpec(
+        block_size=spec.block_size,
+        state_content_bytes=math.prod(spec.shapes[-1]) * spec.dtypes[-1].itemsize,
+        max_tp_shards=1,
+    )
     return replace(
-        spec, component_specs=(("conv", conv_spec), ("temporal", temporal_spec))
+        spec,
+        component_specs=(
+            ("conv", conv_spec),
+            ("checkpoint", temporal_spec),
+            *rings,
+            ("tracker", tracker),
+        ),
     )
 
 

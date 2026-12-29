@@ -86,6 +86,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     expand_strided_descs,
+    gdn_replayssm_spec,
     gdn_spec,
     make_kv_cache_group,
     pair_groups,
@@ -2459,6 +2460,12 @@ def _mamba(shapes, mamba_type):
     return make
 
 
+def _gdn_replayssm_mtp3(block_size, mamba_page):
+    return MambaManager.layer_config(
+        gdn_replayssm_spec(block_size, tp=1, num_spec=3, page_size_padded=mamba_page)
+    )
+
+
 def _layers(n, make):
     return [entry for i in range(n) for entry in make(i)]
 
@@ -2541,6 +2548,17 @@ _REAL_MODELS = {
                     f"model.layers.{i}.linear_attn",
                     _mamba(((8192, 3), (32, 128, 128)), _GDN),
                 )
+            ],
+        ),
+    ),
+    "Qwen3.5-0.8B-ReplaySSM-MTP3": (
+        768,
+        _layers(
+            4,
+            lambda i: [
+                (f"model.layers.{i}.self_attn.attn", _attn(2, 256))
+                if i == 3
+                else (f"model.layers.{i}.linear_attn", _gdn_replayssm_mtp3)
             ],
         ),
     ),
