@@ -31,7 +31,7 @@ Example:
         - startup_fill (bool): Fill the whole KV cache once at startup instead
           of filling each new request's blocks in the step that schedules it
           (default: False). Circular-buffer caches are still zeroed per
-          request, and attention caches whose new blocks the engine zeroes
+          request, and caches whose new blocks the engine zeroes
           before use (hybrid Mamba or mixed-precision KV caches) are still
           filled per request. The fill is not redone after sleep mode
           discards the KV cache.
@@ -104,9 +104,9 @@ def _get_fp8_dtype(spec: KVCacheSpec, cache_dtype: str) -> torch.dtype | None:
 def _get_startup_fill_group_ids(kv_cache_config: "KVCacheConfig") -> set[int]:
     """KV cache groups that startup fill covers.
 
-    Circular buffers are zero-filled per request. Attention groups whose new
-    blocks the engine zeroes before use are filled per request, since the
-    zeroing would wipe the startup fill.
+    Circular buffers are zero-filled per request. Groups whose new blocks the
+    engine zeroes before use are filled per request, since the zeroing would
+    wipe the startup fill.
     """
     group_ids = set()
     for group_idx, group in enumerate(kv_cache_config.kv_cache_groups):
