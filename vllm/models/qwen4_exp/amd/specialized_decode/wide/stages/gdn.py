@@ -818,19 +818,30 @@ def _permlane16(x, y):
     return a.bitcast(fx.Float32), b.bitcast(fx.Float32)
 
 
+def _of_live(live, v):
+    return v if live is None else live.select(v, fx.Float32(0.0))
+
+
 @traced
-def head(g, b, nw, h, hb, at, q, k, lds, i_head, row, vh, rp, kq, eps, tag=None):
+def head(
+    g, b, nw, h, hb, at, q, k, lds, i_head, row, vh, rp, kq, eps, tag=None, live=None
+):
     """One value head of one row: the delta rule on the state (`h`, this
     thread's 16 rows of 4 keys, loaded), stored back in place; then the gated
     RMSNorm of the head's output into `core`. `k . h` of each row is
     reduced by halving (`_halve`) and broadcast to the row's lanes through
-    the wave's LDS words (`b_at`); `q . h` stays in the lanes that hold it."""
+    the wave's LDS words (`b_at`); `q . h` stays in the lanes that hold it.
+    With `live`, `h` is decayed already, and where it is false the head stores
+    no state and zeros in `core`, without a branch."""
     sh = g.sh
     beta = lds_ld(lds + G_AT + i_head)
     decay = lds_ld(lds + G_AT + sh.HEADS_PER_K + i_head)
     vl, zl, nl = lds + V_AT + i_head * GDN_DV, lds + Z_AT + i_head * GDN_DV, lds + N_AT
     bl = lds + b_at(sh) + g.wave * 32 + rp * 16  # this half-wave's 16 rows
-    x = [[h[i][e] * decay for e in range(4)] for i in range(ROWS_PER_THREAD)]
+    x = list(h)
+    if const_expr(live is None):
+        x = [[h[i][e] * decay for e in range(4)] for i in range(ROWS_PER_THREAD)]
+    extent = None if live is None else live.select(fx.Int64(HEAD_BYTES), fx.Int64(0))
     kv = _halve(
         [
             x[i][0] * k[0] + x[i][1] * k[1] + x[i][2] * k[2] + x[i][3] * k[3]
@@ -847,7 +858,7 @@ def head(g, b, nw, h, hb, at, q, k, lds, i_head, row, vh, rp, kq, eps, tag=None)
         v = 8 * i + g.wave * 2 + rp
         dv = (lds_ld(vl + v) - rows_kv[i // 4][i % 4]) * beta
         x[i] = [x[i][e] + dv * k[e] for e in range(4)]
-        st(hb, at[i], fx.Vector.from_elements(x[i], fx.Float32), cm=CM_NT)
+        st(hb, at[i], fx.Vector.from_elements(x[i], fx.Float32), CM_NT, extent)
         outs.append(x[i][0] * q[0] + x[i][1] * q[1] + x[i][2] * q[2] + x[i][3] * q[3])
     o = bf16_round(
         _halve(outs, g.lane)
@@ -864,7 +875,7 @@ def head(g, b, nw, h, hb, at, q, k, lds, i_head, row, vh, rp, kq, eps, tag=None)
     v = 8 * mine + g.wave * 2 + rp
     if const_expr(tag is None):
         if kq % 2 == 0:
-            y = o * rr * nw * sigmoid(lds_ld(zl + v))
+            y = _of_live(live, o * rr * nw * sigmoid(lds_ld(zl + v)))
             st(
                 b.core,
                 row * b.VALUE_DIM + vh * GDN_DV + v,

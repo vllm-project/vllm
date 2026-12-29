@@ -972,7 +972,8 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
                 gemm,
                 weights,
                 source,
-                part,
+                # the resident widths have no grid barrier behind the projection's
+                part + fx.Int64(4 * gdn.proj_plan(sh).partial_words(rows)),
                 ex.GroupTile(sm.tile.ptr, rows),
                 xch,
                 sh.VALUE_DIM,
@@ -1108,10 +1109,8 @@ def _check_gated_delta_net(harness, sh, rows, pads, out):
     ba = torch.zeros(ba_words, device="cuda")
     core = torch.zeros(core_words, dtype=torch.int32, device="cuda")
     part = torch.zeros(
-        max(
-            gdn.proj_plan(sh).partial_words(rows),
-            gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows),
-        ),
+        gdn.proj_plan(sh).partial_words(rows)
+        + gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows),
         device="cuda",
     )
     harness.mbox_t.zero_()
@@ -3135,10 +3134,8 @@ def _two_sided_gdn(harness, sh) -> dict:
     ba = torch.zeros(ba_words, device="cuda")
     core = torch.zeros(core_words, dtype=torch.int32, device="cuda")
     part = torch.zeros(
-        max(
-            gdn.proj_plan(sh).partial_words(rows),
-            gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows),
-        ),
+        gdn.proj_plan(sh).partial_words(rows)
+        + gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows),
         device="cuda",
     )
     harness.mbox_t.zero_()

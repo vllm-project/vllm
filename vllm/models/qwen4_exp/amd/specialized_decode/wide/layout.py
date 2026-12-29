@@ -102,6 +102,7 @@ class Model(NamedTuple):
 
 
 FLASH_NEXT = "Qwen3.8-Flash-Next"
+QWEN4_35B = "Qwen4-35B-A3B"  # served by `one`
 MODELS = {
     FLASH_NEXT: Model(
         HIDDEN=2560,
@@ -112,6 +113,16 @@ MODELS = {
         TOPK=10,
         MOE_INTER=640,
         MAX_TOKENS=_MAX_TOKENS,
+    ),
+    QWEN4_35B: Model(
+        HIDDEN=2048,
+        LOWRANK=256,
+        GDN_NV=32,
+        QSA_HEADS=16,
+        EXPERTS=256,
+        TOPK=8,
+        MOE_INTER=512,
+        MAX_TOKENS={1: 128},
     ),
 }
 

@@ -23,8 +23,9 @@ once and the launch runs to its end. The host reads FAILED after the step.
 from __future__ import annotations
 
 import flydsl.expr as fx
+from flydsl._mlir import ir
 from flydsl.expr import const_expr, rocdl
-from flydsl.expr.typing import T
+from flydsl.expr.typing import T, as_ir_value
 
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
     FAILED,
@@ -42,6 +43,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import (
     st,
     traced,
     uniform,
+    unlikely,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, WAVES
 
@@ -82,7 +84,8 @@ class Grid(TraceInvariant):
     health words; `alarm`: this rank's flag word on the output rank (0:
     none); `scratch`: an LDS word the CTA's threads share verdicts in;
     `layer` and `launch` (`abi.launch_id`, a trace-time int) go into a
-    record; `sh`: the build's sizes (`layout.Shard`)."""
+    record; `sh`: the build's sizes (`layout.Shard`); `far_give_up`: a grid
+    barrier's give-up code goes behind the rest of the launch's."""
 
     def __init__(
         self,
@@ -97,8 +100,9 @@ class Grid(TraceInvariant):
         layer=0,
         launch=0,
         sh=None,
+        far_give_up=False,
     ):
-        self.sh = sh
+        self.sh, self.far_give_up = sh, far_give_up
         self.tid = fx.Int32(tid)
         self.bid = fx.Int32(bid)
         self.lane = self.tid % fx.Int32(64)
@@ -111,7 +115,9 @@ class Grid(TraceInvariant):
         self.scratch = scratch
         self.layer = fx.Int32(layer)
         self.launch = launch
-        self.barriers = 0  # trace-time count of the launch's grid barriers
+        # the launch's grid barriers so far: `base` (`at`) and a trace-time count
+        self.base, self.barriers = None, 0
+        self.claims: list = []  # what the folds since the last one hold (`claim`)
         # the arrival stripe: the XCD the CTA runs on (CTAs are dispatched
         # round-robin over the 8 XCDs), then its rank there
         self.stripe = (self.bid % fx.Int32(8)) * fx.Int32(8) + (
@@ -127,6 +133,32 @@ class Grid(TraceInvariant):
         self.mirror = (fx.Int32(WAVES - 1) - self.wave) * fx.Int32(BLOCKS) + (
             fx.Int32(BLOCKS - 1) - self.bid
         )
+
+    def at(self, base, barriers: int = 0):
+        """The code from here on runs behind `base` (Int32) + `barriers` grid
+        barriers: a piece of code that runs behind different numbers of them."""
+        self.base, self.barriers = base, barriers
+        self.claims.clear()
+
+    def claim(self, what, first: int, count: int):
+        """A fold holds `count` words from `first` of `what` (its counters, or its
+        partials' address) until the next grid barrier. A second fold could reach
+        them before the first is done: its arrivals would count as the first's, its
+        partials overwrite them. The build fails instead."""
+        address = not isinstance(what, str)
+        what = as_ir_value(what) if address else what
+        for other, lo, hi in self.claims:
+            if isinstance(other, str) == address:
+                continue
+            # a FlyDSL value's own `==` is an instruction
+            same = ir.Value.__eq__(other, what) if address else other == what
+            if same and first < hi and lo < first + count:
+                raise ValueError(
+                    f"two folds of one phase share words {max(first, lo)} to "
+                    f"{min(first + count, hi) - 1} of "
+                    f"{'their partials' if address else what}"
+                )
+        self.claims.append((what, first, first + count))
 
 
 @traced
@@ -178,7 +210,9 @@ def _poll_stripes(g, target):
         behind = fx.Int64(rocdl.ballot(T.i64, (seen < target).ir_value()))
         late = memrealtime() - t0 > fx.Int64(WAIT_TICKS)
         why = late.select(fx.Int32(1), fx.Int32(0))
-    if (why == 1) & (g.lane == 0):
+    late = (why == 1) & (g.lane == 0)
+    late = unlikely(late) if g.far_give_up else late
+    if late:
         give_up(g, SITE_GRID, seen, target, behind)
 
 
@@ -192,18 +226,28 @@ def grid_sync(g, between=None):
     result is returned. Wave 0's poll waits for its loads (`vmcnt` counts
     in issue order)."""
     g.barriers += 1
-    _arrive(g)
+    arrive(g)
     out = None if between is None else between()
-    _wait(g, fx.Int32(g.barriers * PER_STRIPE))
+    wait(g)
     return out
 
 
 @traced
-def _arrive(g):
+def arrive(g):
+    """`grid_sync`'s first half."""
+    g.claims.clear()
     drain_stores()
     fx.barrier()
     if g.tid == 0:
         atomic_add(g.sync + fx.Int64(g.stripe * (STRIPE_WORDS * 4)), 1)
+
+
+def wait(g):
+    """`grid_sync`'s second half."""
+    if g.base is None:
+        _wait(g, fx.Int32(g.barriers * PER_STRIPE))
+    else:
+        _wait(g, (g.base + fx.Int32(g.barriers)) * fx.Int32(PER_STRIPE))
 
 
 @traced

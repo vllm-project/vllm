@@ -23,7 +23,7 @@ RECORD_FIELDS = (
     "target",  # the count or tag waited for (a grid barrier: barrier * 4)
     "cta",
     "clock",  # s_memrealtime, low 31 bits
-    "layer",
+    "layer",  # UNKNOWN_LAYER from a launch that does not say
     "launch",  # launch_id(kind, rows) of the build
     "behind_lo",  # a grid barrier: the stripes still behind (bit s: stripe s)
     "behind_hi",
@@ -43,8 +43,9 @@ SITE_NAMES = {
     SITE_FOLD: "fold",
 }
 
-LAUNCH_KINDS = ("gdn", "qsa_front", "qsa_back")
+LAUNCH_KINDS = ("gdn", "qsa_front", "qsa_back", "one")
 LAUNCH_ROWS = 256  # above any build's rows
+UNKNOWN_LAYER = -1
 
 
 def health_words(ctas: int) -> int:
@@ -74,7 +75,7 @@ def decode_records(words: list[int]) -> list[dict[str, Any]]:
                 "target": w["target"],
                 "cta": w["cta"],
                 "clock": w["clock"],
-                "layer": w["layer"],
+                "layer": "unknown" if w["layer"] == UNKNOWN_LAYER else w["layer"],
                 "launch": (
                     f"{LAUNCH_KINDS[kind]} s{rows}" if kind < len(LAUNCH_KINDS) else "?"
                 ),

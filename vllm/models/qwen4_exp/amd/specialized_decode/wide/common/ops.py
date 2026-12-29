@@ -51,10 +51,11 @@ def rsrc(addr, nbytes=None):
     return bo.create_buffer_resource_from_addr(fx.Int64(addr), num_records_bytes=nbytes)
 
 
-def ld(addr, i, dtype=fx.Int32, n=1, cm=0, nbytes=None, mask=None):
+def ld(addr, i, dtype=fx.Int32, n=1, cm=0, nbytes=None, mask=None, base=None):
     """`n` (1, 2, 4) elements of `dtype` at element `i` of address `addr`.
     With `mask` (and the descriptor bounded by `nbytes`), a lane whose mask
-    is false reads zeros without a memory request."""
+    is false reads zeros without a memory request. `base`: a wave-uniform byte
+    offset that the instruction adds."""
     v = bo.buffer_load(
         rsrc(addr, nbytes),
         fx.Int32(i),
@@ -62,6 +63,7 @@ def ld(addr, i, dtype=fx.Int32, n=1, cm=0, nbytes=None, mask=None):
         dtype=dtype,
         cache_modifier=cm,
         mask=mask,
+        soffset_bytes=base,
     )
     return fx.Vector(v) if n > 1 else dtype(v)
 
@@ -404,6 +406,22 @@ def mfma_f4(a, b, acc, sa, sb, opsel_a=0):
             ],
         )
     )
+
+
+def fresh(v, lane=False):
+    """`v` in a scalar register (`lane`: a vector one) as a value the compiler
+    cannot trace back, so what a loop's body computes from it stays in the body. No
+    instruction."""
+    asm, out = as_ir_value(v), "=v,0" if lane else "=s,0"
+    return type(v)(llvm.inline_asm(asm.type, [asm], "", out, has_side_effects=True))
+
+
+def sld64(addr, i: int):
+    """The i64 at entry `i` of a table at the wave-uniform address `addr`, which
+    nothing writes during the launch: a scalar load."""
+    at = as_ir_value(fx.Int64(addr) + fx.Int64(8 * i))
+    ptr = llvm.inttoptr(ir.Type.parse("!llvm.ptr<4>"), at)
+    return fx.Int64(llvm.load(ir.IntegerType.get_signless(64), ptr))
 
 
 def sched_barrier():

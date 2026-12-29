@@ -713,6 +713,8 @@ def fold(g, gemm, plan, part, counter0, finish, done=None, other=None, begin=Non
     arriver instead. Returns the (epilogue, after) pair of `gemm_units`;
     `counter0` is the first of the plan's `groups` fold counters."""
     assert other is None or plan.splits == 2, plan.splits
+    g.claim("fold counters", counter0, plan.groups)
+    g.claim(part, 0, plan.partial_words(gemm.batch))
     epilogue = partial_epilogue(gemm, plan, part)
 
     @traced

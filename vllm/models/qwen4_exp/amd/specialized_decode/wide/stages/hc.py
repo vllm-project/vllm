@@ -417,17 +417,21 @@ class UpLoads(TraceInvariant):
             )
             for tk in self.tokens
         ]
-        self.rrms = [
-            ld(
-                rrms,
-                tk * HC + g.wave,
-                fx.Float32,
-                cm=CM_DEV,
-                nbytes=rows * HC * 4,
-                mask=live,
-            )
-            for tk in self.tokens
-        ]
+        self.rrms = [self.rms_loads(g, rrms, tk, live, rows) for tk in self.tokens]
+
+    def rms_loads(self, g, rrms, token, live, rows: int):
+        return ld(
+            rrms,
+            token * HC + g.wave,
+            fx.Float32,
+            cm=CM_DEV,
+            nbytes=rows * HC * 4,
+            mask=live,
+        )
+
+    def rms(self):
+        """Each token tile's reciprocal RMS."""
+        return self.rrms
 
 
 @traced
@@ -505,7 +509,7 @@ def _up_unit(
         ]
         rs = [ld(rrms, tk * HC + g.wave, fx.Float32, cm=CM_DEV) for tk in tks]
     else:
-        tks, ww, xws, rs = pre.tokens, pre.norm, pre.state, pre.rrms  # ty: ignore[missing-union-attribute]
+        tks, ww, xws, rs = pre.tokens, pre.norm, pre.state, pre.rms()  # ty: ignore[missing-union-attribute]
         pending = pre.weights  # ty: ignore[missing-union-attribute]
     acc = gemm.run(source, weights, rows_w, i32(0), up_chunks(sh), pending)[0]
     ws = [

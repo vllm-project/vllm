@@ -68,7 +68,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import (
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa as qsa_
 
-KINDS = LAUNCH_KINDS
+KINDS = tuple(k for k in LAUNCH_KINDS if k != "one")
 ATTN, MLP = 0, 1  # a layer's two exchanges
 
 
@@ -233,6 +233,12 @@ def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
         "mixp": hc.mix_words(sh, rows)[0] * 4,
         "mixd": hc.mix_words(sh, rows)[1] * 4,
     }
+    return place(sizes)
+
+
+def place(sizes: dict[str, int]) -> dict[str, tuple[int, int]]:
+    """Name -> (byte offset, bytes) of buffers behind each other, 256-byte
+    aligned."""
     out, off = {}, 0
     for name, n in sizes.items():
         out[name] = (off, n)
