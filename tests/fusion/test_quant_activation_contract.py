@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Contract tests for the QuantizedActivation linear-kernel integration."""
 
+import sys
 from dataclasses import replace
 
 import pytest
@@ -83,8 +84,15 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     as_quantized_activation,
     expose_input_quant_key,
     get_input_quant_key,
+    get_input_scale_layout,
+)
+from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_linear import (
+    INCMxfp8LinearScheme,
 )
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
+from vllm.model_executor.layers.quantization.online.mxfp8 import (
+    Mxfp8OnlineLinearMethod,
+)
 from vllm.model_executor.layers.quantization.utils.humming.act_quant import (
     maybe_humming_act_quant,
 )
@@ -540,6 +548,31 @@ def test_bridge_marks_supporting_and_skips_others():
     layer = torch.nn.Module()
     expose_input_quant_key(layer, unsupported)
     assert get_input_quant_key(layer) is None
+
+
+@pytest.mark.parametrize("pre_processed", [False, True])
+@pytest.mark.parametrize("cls", [XPUMxFp8LinearKernel, TorchMxFp8LinearKernel])
+@pytest.mark.parametrize("method_cls", [Mxfp8OnlineLinearMethod, INCMxfp8LinearScheme])
+def test_mxfp8_linear_methods_expose_input_quant_key(
+    monkeypatch, method_cls, cls, pre_processed
+):
+    monkeypatch.setattr(cls, "process_weights_after_loading", lambda *_: None)
+    monkeypatch.setattr(cls, "supports_pre_processed_weights", True, raising=False)
+    monkeypatch.setattr(
+        sys.modules[method_cls.__module__],
+        "is_weights_pre_processed",
+        lambda: pre_processed,
+    )
+    method = method_cls.__new__(method_cls)
+    method.requantization_source = None
+    method.requantization_source_parameters = {}
+    method.kernel = _probe(cls)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(torch.randn(16, 64), requires_grad=False)
+    method.process_weights_after_loading(layer)
+    assert get_input_quant_key(layer) == method.kernel.input_quant_key()
+    if method.kernel.input_quant_key() is not None:
+        assert get_input_scale_layout(layer) == method.kernel.input_scale_layout()
 
 
 def test_as_quantized_activation_validates_key():
