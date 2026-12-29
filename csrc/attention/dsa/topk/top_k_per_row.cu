@@ -1300,11 +1300,9 @@ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode512DeviceLengthAware
 #endif  // USE_ROCM
 
 // Row bitmap of the deterministic kernels (see emitBitmap): the widest row, in
-// columns rounded up to 32, that gets one, and the dynamic shared memory to
-// launch with. Rows wider than that take the extra read of emitOrdered. The
-// caps keep static plus dynamic shared memory under 48 KiB.
-// Columns covered by the row bitmap; longer rows keep emitOrdered. The default
-// cap keeps every kernel under 48 KB of shared memory.
+// columns rounded up to 32, that gets one. Rows wider than that take the extra
+// read of emitOrdered. The default caps keep static plus dynamic shared memory
+// under 48 KiB.
 static inline int bitmapColsFor(int64_t numCols, int numThreads,
                                 int64_t maxBytes = 0) {
   if (maxBytes == 0) maxBytes = numThreads > 512 ? 8 * 1024 : 24 * 1024;
@@ -1312,9 +1310,10 @@ static inline int bitmapColsFor(int64_t numCols, int numThreads,
   return static_cast<int>(words * 32);
 }
 
-static inline int dynamicSmemBytes(int64_t baseBytes, int bitmapCols) {
-  return static_cast<int>(std::max<int64_t>(baseBytes, bitmapCols / 8));
-}
+// Dynamic shared memory of topKPerRowPrefill and topKPerRowDecode: the row
+// bitmap only. They are deterministic, so the topK-sized output buffer of the
+// sorting path (smemOutput) is never written; it is not reserved either.
+static inline int dynamicSmemBytes(int bitmapCols) { return bitmapCols / 8; }
 
 }  // namespace vllm
 
@@ -1414,8 +1413,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
 
   if (numColumns < kSplitWorkThreshold) {
     const int bitmapCols = vllm::bitmapColsFor(numColumns, kNumThreadsPerBlock);
-    const int smemBytes =
-        vllm::dynamicSmemBytes(topK * sizeof(int32_t), bitmapCols);
+    const int smemBytes = vllm::dynamicSmemBytes(bitmapCols);
     if (numColumns < kSortingAlgorithmThreshold) {
       STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
           (vllm::topKPerRowDecode<kNumThreadsPerBlock, false>), smemBytes));
@@ -1512,8 +1510,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
           vllm::bitmapColsFor(splitCols, kNumThreadsPerSplitBlock);
       vllm::topKPerRowDecode<kNumThreadsPerSplitBlock, true, true>
           <<<dim3(numRows, multipleBlocksPerRowConfig),
-             kNumThreadsPerSplitBlock,
-             vllm::dynamicSmemBytes(2 * topK * sizeof(int32_t), bitmapCols),
+             kNumThreadsPerSplitBlock, vllm::dynamicSmemBytes(bitmapCols),
              stream>>>(logits.const_data_ptr<float>(),
                        seqLens.const_data_ptr<int>(),
                        outIndicesAux.mutable_data_ptr<int>(),
@@ -1524,8 +1521,17 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
     } else {
       const int bitmapCols =
           vllm::bitmapColsFor(splitCols, kNumThreadsPerBlock);
+      // Split blocks read long chunks and run faster at two blocks per SM
+      // than at three. On CUDA, 16 KiB of dynamic shared memory per block
+      // keeps them at two on GB10 (128 x 262144, k = 2048: 0.93 -> 0.83 ms);
+      // the blocks use only the row bitmap of it.
+#ifndef USE_ROCM
+      constexpr int kSplitMinSmemBytes = 16 * 1024;
+#else
+      constexpr int kSplitMinSmemBytes = 0;
+#endif
       const int splitSmemBytes =
-          vllm::dynamicSmemBytes(2 * topK * sizeof(int32_t), bitmapCols);
+          std::max(vllm::dynamicSmemBytes(bitmapCols), kSplitMinSmemBytes);
       STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
           (vllm::topKPerRowDecode<kNumThreadsPerBlock, true, true>),
           splitSmemBytes));
@@ -1543,8 +1549,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
     constexpr int kNumThreadsPerBlockMerge = 1024;
     const int mergeBitmapCols = vllm::bitmapColsFor(
         multipleBlocksPerRowConfig * topK, kNumThreadsPerBlockMerge);
-    const int mergeSmemBytes =
-        vllm::dynamicSmemBytes(topK * sizeof(int32_t), mergeBitmapCols);
+    const int mergeSmemBytes = vllm::dynamicSmemBytes(mergeBitmapCols);
     STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
         (vllm::topKPerRowDecode<kNumThreadsPerBlockMerge, true, false, true>),
         mergeSmemBytes));
@@ -1640,8 +1645,7 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
 #endif
   const int bitmapCols =
       vllm::bitmapColsFor(logits.size(1), kNumThreadsPerBlock, bitmapBytes);
-  const int smemBytes =
-      vllm::dynamicSmemBytes(topK * sizeof(int32_t), bitmapCols);
+  const int smemBytes = vllm::dynamicSmemBytes(bitmapCols);
   int numInsertionBlocks =
       std::min(static_cast<int>(numRows), kSortingAlgorithmThreshold);
   STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
