@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from typing import Any
@@ -266,7 +267,7 @@ class MiMoVisionAttention(nn.Module):
             output,
             b_start_loc=cu_seqlens[:-1],
             b_seq_len=cu_seqlens[1:] - cu_seqlens[:-1],
-            max_input_len=max_seqlen,
+            max_input_len=int(max_seqlen),
             is_causal=False,
             softmax_scale=self.scale,
             sliding_window_q=w,
@@ -421,6 +422,10 @@ class MiMoVisionBlock(nn.Module):
 
 
 class MiMoVisionTransformer(nn.Module):
+    # Host-side rotary / window metadata is cached per (t, h, w); only the
+    # most recent grids are kept.
+    _ROPE_CACHE_MAX_ENTRIES = 64
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
             "mlp.gate_proj": ("mlp.gate_up_proj", 0),
@@ -447,6 +452,9 @@ class MiMoVisionTransformer(nn.Module):
         self.num_kv_heads = vision_cfg.num_key_value_heads
         self.qk_channels = vision_cfg.qk_channels
         self.kv_channels = vision_cfg.kv_channels
+        self._rope_by_thw_cache: OrderedDict[
+            tuple[int, int, int], tuple[torch.Tensor, ...]
+        ] = OrderedDict()
 
         self.patch_embed = MiMoVisionPatchEmbed(
             patch_size=vision_cfg.patch_size,
@@ -586,52 +594,114 @@ class MiMoVisionTransformer(nn.Module):
 
         return torch.cat(cos_list, dim=0), torch.cat(sin_list, dim=0)
 
-    def forward(self, x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def invert_permutation(perm: torch.Tensor) -> torch.Tensor:
+        inv = torch.empty_like(perm)
+        inv[perm] = torch.arange(perm.numel(), device=perm.device, dtype=perm.dtype)
+        return inv
+
+    def _rope_window_by_thw(
+        self, t: int, h: int, w: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per-item row-order 2D rotary cos/sin and the col-order window index
+        (no batch offset).
+
+        Same math as the former rot_pos_emb() / get_window_index_1d(col=True),
+        cached per (t, h, w).
+        """
+        key = (t, h, w)
+        hit = self._rope_by_thw_cache.get(key)
+        if hit is not None:
+            self._rope_by_thw_cache.move_to_end(key)
+            return hit
+        m = self.spatial_merge_size
+        cos, sin = self.rotary_pos_emb.get_cos_sin(max(h, w))
+        dev = cos.device
+        hpos = torch.arange(h, device=dev).unsqueeze(1).expand(-1, w)
+        hpos = hpos.reshape(h // m, m, w // m, m).permute(0, 2, 1, 3).flatten()
+        wpos = torch.arange(w, device=dev).unsqueeze(0).expand(h, -1)
+        wpos = wpos.reshape(h // m, m, w // m, m).permute(0, 2, 1, 3).flatten()
+        pos_ids = torch.stack([hpos, wpos], dim=-1).repeat(t, 1)
+        cos_img = cos[pos_ids].flatten(1)
+        sin_img = sin[pos_ids].flatten(1)
+        llm_h, llm_w = h // m, w // m
+        index = torch.arange(t * llm_h * llm_w, device=dev).reshape(t, llm_h, llm_w)
+        col_index = index.transpose(1, 2).reshape(-1)
+        result = (cos_img, sin_img, col_index)
+        self._rope_by_thw_cache[key] = result
+        if len(self._rope_by_thw_cache) > self._ROPE_CACHE_MAX_ENTRIES:
+            self._rope_by_thw_cache.popitem(last=False)
+        return result
+
+    def _prepare_metadata(
+        self, grid_thw: Sequence[Sequence[int]]
+    ) -> dict[str, torch.Tensor]:
+        """Rotary, window-index and cu_seqlens metadata for one forward.
+
+        Everything is derived from the (t, h, w) grids as Python ints, so building it
+        needs no GPU->CPU synchronization (the previous code reduced device tensors
+        with argsort / max on every forward).
+        """
+        device = self.device
+        merge = self.spatial_merge_size
+        cos_l: list[torch.Tensor] = []
+        sin_l: list[torch.Tensor] = []
+        widx_l: list[torch.Tensor] = []
+        seqlens: list[int] = []
+        offset = 0
+        for t, h, w in grid_thw:
+            t, h, w = int(t), int(h), int(w)
+            cos_i, sin_i, col_i = self._rope_window_by_thw(t, h, w)
+            cos_l.append(cos_i)
+            sin_l.append(sin_i)
+            widx_l.append(col_i + offset)
+            offset += t * (h // merge) * (w // merge)
+            seqlens.extend([h * w] * t)
+        cos = torch.cat(cos_l)
+        sin = torch.cat(sin_l)
+        window_index = torch.cat(widx_l)
+        cu = [0]
+        for n in seqlens:
+            cu.append(cu[-1] + n)
+        return {
+            "rotary_pos_emb_cos": cos,
+            "rotary_pos_emb_sin": sin,
+            "col_cos": self.apply_index(cos, window_index),
+            "col_sin": self.apply_index(sin, window_index),
+            "window_index": window_index,
+            "reverse_indices": self.invert_permutation(window_index),
+            "cu_seqlens": torch.tensor(cu, dtype=torch.int32, device="cpu").to(
+                device=device, non_blocking=True
+            ),
+            # CPU scalar (explicit device: a CUDA default device would make int() sync)
+            "max_seqlen": torch.tensor(max(seqlens), dtype=torch.int32, device="cpu"),
+        }
+
+    def forward(self, x: torch.Tensor, grid_thw: Any) -> torch.Tensor:
         """Args:
             x: [total_tokens, C] pre-flattened patches
-            grid_thw: [num_images, 3] tensor of (t, h, w) for each image/video
+            grid_thw: [num_images, 3] (t, h, w) for each image/video
+                (tensor or sequence)
+
         Returns:
             [merged_tokens, out_hidden_size]
 
         """
-        # Ensure grid_thw is a tensor
-        if not isinstance(grid_thw, torch.Tensor):
-            grid_thw = torch.tensor(grid_thw, dtype=torch.long)
-
-        # Move to visual model device/dtype
         x = x.to(device=self.device, dtype=self.dtype)
-
         # Patch embedding: [total_tokens, hidden_size]
         x = self.patch_embed(x)
 
-        # Compute 2D rotary positional embeddings
-        # cos, sin: [total_tokens, qk_channels // 2]
-        rotary_cos, rotary_sin = self.rot_pos_emb(grid_thw)
-        rotary_cos = rotary_cos.to(device=x.device)
-        rotary_sin = rotary_sin.to(device=x.device)
-
-        # Compute cu_seqlens for flash_attn (per-image/video sequence lengths)
-        seqlens = torch.repeat_interleave(
-            grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]
-        )
-        cu_seqlens = torch.cat(
-            [
-                torch.tensor([0], device=x.device, dtype=torch.int32),
-                seqlens.cumsum(dim=0).to(device=x.device, dtype=torch.int32),
-            ]
-        )
-        max_seqlen = seqlens.max()
-
-        # Precompute col-based window index for type=1 (col SWA) layers
-        window_index_1d_col = self.get_window_index_1d(grid_thw, col=True).to(
-            device=x.device
-        )
-        reverse_window_index_1d_col = torch.argsort(window_index_1d_col)
-
-        # Col-based rotary embeddings (reordered at spatial_merge_unit granularity).
-        # apply_index reorders groups of spatial_merge_unit tokens, just like x.
-        col_cos = self.apply_index(rotary_cos, window_index_1d_col)
-        col_sin = self.apply_index(rotary_sin, window_index_1d_col)
+        if isinstance(grid_thw, torch.Tensor):
+            grid_thw = grid_thw.tolist()
+        md = self._prepare_metadata(grid_thw)
+        rotary_cos = md["rotary_pos_emb_cos"]
+        rotary_sin = md["rotary_pos_emb_sin"]
+        col_cos = md["col_cos"]
+        col_sin = md["col_sin"]
+        window_index_1d_col = md["window_index"]
+        reverse_window_index_1d_col = md["reverse_indices"]
+        cu_seqlens = md["cu_seqlens"]
+        max_seqlen = md["max_seqlen"]
 
         # Add batch dimension: [total_tokens, 1, hidden_size]
         x = x.unsqueeze(1)

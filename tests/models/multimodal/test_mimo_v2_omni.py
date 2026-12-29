@@ -177,3 +177,109 @@ def test_model_advertises_encoder_tp_data():
     from vllm.model_executor.models.mimo_v2_omni import MiMoV2OmniForCausalLM
 
     assert supports_multimodal_encoder_tp_data(MiMoV2OmniForCausalLM)
+
+
+def _vision_tower(dist_init):
+    from vllm.model_executor.models.mimo_v2_omni import MiMoVisionTransformer
+    from vllm.transformers_utils.configs.mimo_v2_omni import Mimo_VLVisionConfig
+
+    cfg = Mimo_VLVisionConfig(
+        depth=2,
+        hidden_size=128,
+        intermediate_size=256,
+        num_heads=4,
+        num_key_value_heads=2,
+        qk_channels=32,
+        kv_channels=32,
+        out_hidden_size=64,
+        fullatt_block_indexes=[1],
+        vit_window_attn_types=[1, 0],
+        visual_token_window_size=8,
+        use_sink=True,
+    )
+    torch.manual_seed(0)
+    return MiMoVisionTransformer(cfg).cuda().eval()
+
+
+def _metadata_reference(vit, grid_thw):
+    """Rotary / window / cu_seqlens metadata the way the vision tower derived
+    it from device tensors before ``_prepare_metadata`` (host-side ints)."""
+    grid = torch.tensor(grid_thw, dtype=torch.long)
+    cos, sin = vit.rot_pos_emb(grid)
+    cos, sin = cos.to(vit.device), sin.to(vit.device)
+    seqlens = torch.repeat_interleave(grid[:, 1] * grid[:, 2], grid[:, 0])
+    cu_seqlens = torch.cat(
+        [
+            torch.tensor([0], device=vit.device, dtype=torch.int32),
+            seqlens.cumsum(dim=0).to(device=vit.device, dtype=torch.int32),
+        ]
+    )
+    window_index = vit.get_window_index_1d(grid, col=True).to(vit.device)
+    return {
+        "rotary_pos_emb_cos": cos,
+        "rotary_pos_emb_sin": sin,
+        "col_cos": vit.apply_index(cos, window_index),
+        "col_sin": vit.apply_index(sin, window_index),
+        "window_index": window_index,
+        "reverse_indices": torch.argsort(window_index),
+        "cu_seqlens": cu_seqlens,
+        "max_seqlen": int(seqlens.max()),
+    }
+
+
+# Single image, two images of different size, a video-like grid (t=2) and an
+# image + video batch.
+_GRIDS = [
+    [[1, 12, 12]],
+    [[1, 12, 12], [1, 18, 24]],
+    [[1, 6, 8], [1, 12, 12], [1, 8, 14]],
+    [[2, 12, 12]],
+    [[1, 12, 12], [2, 8, 8]],
+]
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("grid_thw", _GRIDS)
+def test_vision_metadata_matches_device_derivation(dist_init, grid_thw):
+    vit = _vision_tower(dist_init)
+    ref = _metadata_reference(vit, grid_thw)
+    # Twice: the second call is served from the per-grid cache.
+    for _ in range(2):
+        md = vit._prepare_metadata(grid_thw)
+        for key, expected in ref.items():
+            if key == "max_seqlen":
+                assert int(md[key]) == expected
+            else:
+                torch.testing.assert_close(md[key], expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
+)
+def test_vision_metadata_needs_no_gpu_to_cpu_sync(dist_init):
+    vit = _vision_tower(dist_init)
+    grid_thw = [[1, 12, 12], [1, 18, 24]]
+    vit._prepare_metadata(grid_thw)  # warm up lazily created state
+    torch.accelerator.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        vit._prepare_metadata(grid_thw)
+        vit._prepare_metadata([[1, 6, 8]])  # a grid that is not cached yet
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
+)
+def test_vision_metadata_cache_is_bounded(dist_init):
+    vit = _vision_tower(dist_init)
+    limit = vit._ROPE_CACHE_MAX_ENTRIES
+    for i in range(limit + 8):
+        grid_thw = [[1, 2 * (i % 7 + 2), 2 * (i // 7 + 2)]]
+        md = vit._prepare_metadata(grid_thw)
+        ref = _metadata_reference(vit, grid_thw)
+        torch.testing.assert_close(md["col_cos"], ref["col_cos"], rtol=0, atol=0)
+    assert len(vit._rope_by_thw_cache) <= limit
