@@ -116,15 +116,9 @@ fn pack_slices_to_pybytes<'py>(
     let total_elems: usize = lens.iter().sum();
     let total_bytes = total_elems * std::mem::size_of::<u32>();
     let raw = PyBytes::new_with(py, total_bytes, |buf| {
-        let mut byte_offset = 0;
-        for slice in slices {
-            let group_bytes = std::mem::size_of_val(*slice);
-            for (dst, &block_id) in
-                buf[byte_offset..byte_offset + group_bytes].chunks_exact_mut(4).zip(*slice)
-            {
-                dst.copy_from_slice(&block_id.to_ne_bytes());
-            }
-            byte_offset += group_bytes;
+        let (slots, _) = buf.as_chunks_mut::<4>();
+        for (dst, &block_id) in slots.iter_mut().zip(slices.iter().copied().flatten()) {
+            *dst = block_id.to_ne_bytes();
         }
         Ok(())
     })?;

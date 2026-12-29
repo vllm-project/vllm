@@ -906,8 +906,7 @@ impl KVCacheCoordinator {
                 continue;
             }
             let group_bs = self.managers[group].block_size();
-            for i in table.first_live..table.blocks.len() {
-                let bid = table.blocks[i];
+            for (i, &bid) in table.blocks.iter().enumerate().skip(table.first_live) {
                 if bid != 0 {
                     inserts.push(((i + 1) * group_bs, bid));
                 }
