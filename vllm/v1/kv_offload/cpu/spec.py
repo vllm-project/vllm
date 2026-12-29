@@ -402,11 +402,15 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
-        if not self.replicated_layout:
+        if (self.SHARED_REGION_PER_RANK and not self.replicated_layout) or (
+            self._num_kv_copies() != 1
+        ):
             return None
         local_size = min(
             self.config.parallel.local_world_size, self._workers_per_engine
         )
+        if local_size <= 1:
+            return None
         return self.worker_rank % local_size, local_size
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
