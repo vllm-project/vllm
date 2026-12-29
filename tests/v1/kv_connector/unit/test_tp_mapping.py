@@ -235,11 +235,14 @@ def test_gqa_draft_under_mla_target_reads_its_heads(
 
 
 def _dcp_unsharded_draft_worker(
-    tp_rank: int, tp_size: int, dcp_size: int
+    tp_rank: int, tp_size: int, dcp_size: int, draft_kv_heads: int = 8
 ) -> NixlConnectorWorker:
     """A GQA draft at DCP 1 under an MLA target at `dcp_size`: every DCP rank
     holds the draft's blocks whole, its heads sharded by TP."""
-    layers = {"model.layers.0.self_attn": None, "draft_model.layers.0": 8}
+    layers = {
+        "model.layers.0.self_attn": None,
+        "draft_model.layers.0": draft_kv_heads,
+    }
     worker = _worker(tp_rank, tp_size, layers, dcp_size=dcp_size)
     draft = worker._layer_specs["draft_model.layers.0"]
     worker._layer_specs["draft_model.layers.0"] = replace(draft, dcp_sharded=False)
@@ -256,6 +259,16 @@ def test_dcp_unsharded_draft_reads_its_heads_from_one_rank(dcp_size, remote_dcp_
         _map(worker, 8, remote_dcp_size)
         _, draft_ranges = remote_stage(worker, _ENGINE).byte_ranges
         assert draft_ranges == {tp_rank: [(0, 0, worker.block_len_per_layer[1])]}
+
+
+def test_dcp_unsharded_draft_reads_a_replicated_head_from_the_handshake():
+    """A one-head draft every P rank holds: D TP2/DCP2 rank 1 handshakes with
+    P TP4/DCP4 ranks 1 and 3, and reads the head from 3 rather than 2."""
+    for tp_rank, expected in enumerate((0, 3)):
+        worker = _dcp_unsharded_draft_worker(tp_rank, 2, 2, draft_kv_heads=1)
+        _map(worker, 4, remote_dcp_size=4)
+        _, draft_ranges = remote_stage(worker, _ENGINE).byte_ranges
+        assert draft_ranges == {expected: [(0, 0, worker.block_len_per_layer[1])]}
 
 
 def test_dcp_unsharded_draft_beyond_the_handshake_is_refused():
