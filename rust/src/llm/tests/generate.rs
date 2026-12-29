@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Once};
@@ -742,14 +743,14 @@ async fn collect_output_rejects_partial_sampling_mask() {
     };
 
     let error = futures::stream::iter([Ok(output)]).collect_output().await.unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::SamplingMaskTokenCountMismatch {
             token_count: 2,
             row_count: 1,
             ..
         }
-    ));
+    );
 }
 
 /// Prefiller reuse controls response usage while decoder metrics retain KV work.
@@ -893,12 +894,12 @@ async fn generate_propagates_unexpected_close_errors() {
     let internal_id = stream.request_id().to_string();
 
     let error = stream.next().await.unwrap().unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::EngineCoreClient(vllm_engine_core_client::Error::RequestStreamClosed {
             request_id
         }) if request_id == internal_id
-    ));
+    );
     assert!(stream.next().await.is_none());
 
     let _ = shutdown_tx.send(());
@@ -975,14 +976,12 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
         .await
         .map(|_| ())
         .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::MmEmbedsExceedEncoderCache {
-                num_embeds: 1200,
-                max_embeds: 1000
-            }
-        ),
+    assert_matches!(
+        error,
+        Error::MmEmbedsExceedEncoderCache {
+            num_embeds: 1200,
+            max_embeds: 1000
+        },
         "{error:?}"
     );
 
@@ -1052,11 +1051,9 @@ async fn prompt_logprobs_rejected_when_engine_lacks_them() {
         (prompt_logprob_token_ids, "prompt_logprob_token_ids"),
     ] {
         let error = llm.generate(request).await.map(|_| ()).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                Error::PromptLogprobsUnsupported { parameter } if parameter == expected
-            ),
+        assert_matches!(
+            error,
+            Error::PromptLogprobsUnsupported { parameter } if parameter == expected,
             "{error:?}"
         );
     }
@@ -1734,6 +1731,7 @@ async fn generate_without_engine_stats_exports_only_frontend_observed_metrics() 
         base_model_name: None,
         load_inplace: false,
         is_3d_lora_weight: false,
+        lora_version: None,
     });
     let mut stream = llm.generate(request).await.unwrap();
 
@@ -1925,7 +1923,7 @@ async fn queue_limits_follow_engine_outputs_not_stream_reads() {
     let error = (llm.generate(sample_generate_request("req-b", 2)).await)
         .map(|_| ())
         .unwrap_err();
-    assert!(matches!(error, Error::PrefillBacklogFull), "{error:?}");
+    assert_matches!(error, Error::PrefillBacklogFull, "{error:?}");
     let progress = batch(&[(first.request_id(), false), (barrier.request_id(), false)]);
     outputs_tx.send(progress).unwrap();
     barrier.next().await.unwrap().unwrap();
@@ -1936,7 +1934,7 @@ async fn queue_limits_follow_engine_outputs_not_stream_reads() {
     let error = (llm.generate(sample_generate_request("req-c", 2)).await)
         .map(|_| ())
         .unwrap_err();
-    assert!(matches!(error, Error::QueueFull), "{error:?}");
+    assert_matches!(error, Error::QueueFull, "{error:?}");
     let finish = batch(&[
         (first.request_id(), true),
         (second.request_id(), false),

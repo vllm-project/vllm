@@ -4598,10 +4598,28 @@ async def test_far_worker_cancel_and_error_settlement():
 
 
 @pytest.mark.cpu_test
-def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
-    cfg = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
-    cfg.scheduler_config.async_scheduling = False
+@pytest.mark.parametrize(
+    ("enable_prefix_caching", "mamba_bs_mult", "checkpoint_backoff"),
+    [(True, 1, False), (True, 4, True), (False, 0, False)],
+    ids=[
+        "prefix-cache-aligned",
+        "coarser-mamba-checkpoint-backoff",
+        "no-prefix-cache",
+    ],
+)
+def test_far_hybrid_mamba_arms_and_settles(
+    enable_prefix_caching: bool, mamba_bs_mult: int, checkpoint_backoff: bool
+):
+    extra = {"mamba_checkpoint_backoff": True} if checkpoint_backoff else None
+    cfg = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config=extra,
+    )
+    cfg.cache_config.enable_prefix_caching = enable_prefix_caching
+    cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
     bs = cfg.cache_config.block_size
+    mamba_bs = bs * mamba_bs_mult if mamba_bs_mult else cfg.model_config.max_model_len
     kv_cfg = KVCacheConfig(
         num_blocks=10000,
         kv_cache_tensors=[],
@@ -4617,9 +4635,11 @@ def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
                 MambaSpec(
                     shapes=((4, 3), (2, 8, 8)),
                     dtypes=(torch.float16, torch.float32),
-                    block_size=bs,
+                    block_size=mamba_bs,
                 ),
-                manager_config=MambaManager.config(enable_prefix_caching=True),
+                manager_config=MambaManager.config(
+                    enable_prefix_caching=enable_prefix_caching
+                ),
             ),
         ],
         hash_block_size=bs,
@@ -4627,27 +4647,58 @@ def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
     cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
     with patch.object(mooncake_connector, "current_platform", cuda):
         sched = create_scheduler(
-            cfg, num_blocks=10000, kv_cache_config=kv_cfg, hash_block_size=bs
+            cfg,
+            num_blocks=10000,
+            kv_cache_config=kv_cfg,
+            hash_block_size=bs,
+            scheduler_block_size=mamba_bs,
         )
     assert isinstance(sched.connector, MooncakeConnector)
     assert sched.connector.connector_scheduler is not None
-    assert not sched.connector.connector_scheduler.far.enabled
+    assert sched.connector.connector_scheduler.far.enabled
+
     req = _far_mc_req(4, 150)
     sched.add_request(req)
-    assert req.num_prompt_tokens == 149
+    expected_prompt = (
+        sched.kv_cache_manager.get_state_checkpoint_tokens(150)
+        if checkpoint_backoff
+        else 149
+    )
+    assert req.num_prompt_tokens == expected_prompt
+
     metas: list[MooncakeConnectorMetadata] = []
-    while True:
+    for _ in range(10):
         out = sched.schedule()
         assert isinstance(out.kv_connector_metadata, MooncakeConnectorMetadata)
         metas.append(out.kv_connector_metadata)
-        assert out.kv_connector_metadata.reqs_to_arm == {}
         if req.num_computed_tokens >= req.num_prompt_tokens:
             break
-    assert len(metas) >= 3 and metas[0].reqs_to_send == {"id-4": ("xfer-4", [])}
-    expected = [list(b) for b in sched.kv_cache_manager.get_block_ids(req.request_id)]
+        assert out.kv_connector_metadata.reqs_to_arm == {}
+        mro = create_model_runner_output([req])
+        mro.sampled_token_ids = [[]]
+        sched.update_from_output(out, mro)
+    else:
+        pytest.fail("Request did not finish prefill within bounded steps")
+
+    assert len(metas) >= 2 and metas[0].reqs_to_send == {"id-4": ("xfer-4", [])}
+    armed_xfer_id, armed_blocks = metas[-1].reqs_to_arm[req.request_id]
+    assert armed_xfer_id == "xfer-4"
+    mamba_armed = armed_blocks[1]
+    assert mamba_armed[-1] != 0
+    if enable_prefix_caching:
+        assert mamba_armed[:-1] == [0] * (len(mamba_armed) - 1)
+    else:
+        assert len(mamba_armed) == 1
+
     sched.update_from_output(out, create_model_runner_output([req]))
+    post_finish_blocks = [
+        list(b)
+        for b in sched.kv_cache_manager.get_block_ids_for_computed_tokens(
+            req.request_id, req.num_prompt_tokens
+        )
+    ]
+    assert armed_blocks == post_finish_blocks
+
     meta = sched.schedule().kv_connector_metadata
     assert isinstance(meta, MooncakeConnectorMetadata)
-    assert (
-        meta.reqs_to_send == {"id-4": ("xfer-4", expected)} and not meta.reqs_to_commit
-    )
+    assert meta.reqs_to_commit == {"xfer-4"} and meta.reqs_to_send == {}
