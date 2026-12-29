@@ -150,6 +150,7 @@ from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
     Medium,
+    NoSpace,
     OffloadingEvent,
     OffloadingKVEventsConfig,
     OffloadingManager,
@@ -258,9 +259,11 @@ def test_req_context_round_trips_as_plain_data():
         message_id="m",
         actions=[KvHintAction("a", "cpu.retain", "1", {"ttl_s": 5})],
     )
-    ctx = scheduler._req_status["req"].make_req_context(
-        TierFilter(matchers=(TierMatcher(Medium.CPU, Locality.LOCAL),))
+    req_status = scheduler._req_status["req"]
+    req_status.load_tier_filter = TierFilter(
+        matchers=(TierMatcher(Medium.CPU, Locality.LOCAL),)
     )
+    ctx = req_status.make_req_context()
     encoded = msgspec.msgpack.encode(ctx)
     assert msgspec.msgpack.decode(encoded, type=ReqContext) == ctx
 
@@ -2697,9 +2700,8 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("commit_readable_hits", [True, False])
 def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
-    """A commit the manager refuses, for lack of room to promote its
-    secondary-tier chunks, falls back to the primary-tier hit when no larger
-    boundary commits."""
+    """A commit refused for lack of space to promote its secondary-tier chunks
+    falls back to the hit below the first of them."""
     scheduler = _make_partial_tail_scheduler()
     request, req_status = _make_anchored_partial_tail_request(
         scheduler, {}, num_tokens=46
@@ -2710,15 +2712,18 @@ def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
     def lookup(key, req_context):
         if resident(key, req_context) is LookupResult.HIT:
             return LookupResult.HIT
-        if not req_context.load_tier_filter.allows(None, None):
-            return LookupResult.MISS
         if secondary(key, req_context) is LookupResult.HIT:
             return LookupResult.HIT_PENDING
         return LookupResult.MISS
 
     def commit_hits(keys, positions, req_context):
-        if any(resident(key, req_context) is not LookupResult.HIT for key in keys):
-            return None
+        absent = [
+            position
+            for position, key in zip(positions, keys)
+            if resident(key, req_context) is not LookupResult.HIT
+        ]
+        if absent:
+            return NoSpace(min(absent) - 1, None)
         return CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
 
     manager = scheduler.manager
@@ -2732,17 +2737,17 @@ def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
     assert hit[0] == 28
     calls = commit.call_args_list
     if not commit_readable_hits:
-        assert all(commit_hits(*call.args) is None for call in calls)
+        assert [commit_hits(*call.args) for call in calls] == [NoSpace(31, None)]
         return
-    assert len(calls) >= 3, "expected a refusal, the floor and a bisection probe"
+    refused, committed = calls
     for attempt in calls:
         keys, positions, _ = attempt.args
         assert positions == [_end_token(scheduler, request, key) for key in keys]
-    refused, floor, final = calls[0], calls[1], calls[-1]
-    assert refused.args[2].load_tier_filter is TierFilter.ALL
-    assert floor.args[2].load_tier_filter == TierFilter(matchers=())
-    assert final.args[0] == floor.args[0]
-    assert set(req_status.load_sources) == set(final.args[0])
+    assert set(req_status.load_sources) == set(committed.args[0])
+    # The second walk asks only for keys that the first one did not.
+    lookups = _as_mock(manager.lookup).call_args_list
+    asked = [key for call in lookups for key in call.args[0]]
+    assert len(asked) == len(set(asked))
 
 
 @pytest.mark.cpu_test
@@ -4190,7 +4195,7 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         assert scheduler.has_requests()
         # All 4 primary chunks are held for the flushed stores, so promoting
         # from the secondary tier cannot allocate a primary slot yet.
-        assert manager.commit_hits([key], [4], ctx) is None
+        assert not manager.commit_hits([key], [4], ctx)
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
@@ -4198,7 +4203,7 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         _report_jobs(scheduler, output, flushed)
 
         assert not scheduler.has_requests()
-        promoted = manager.commit_hits([key], [4], ctx) is not None
+        promoted = bool(manager.commit_hits([key], [4], ctx))
         assert promoted is promotes
         manager.on_request_finished(ctx)
     finally:
@@ -4232,10 +4237,10 @@ def test_cache_reset_quarantines_fatal_chunks_from_promotions(
         _report_jobs(scheduler, scheduler.schedule(), flushed)
 
         assert not scheduler.has_requests()
-        assert manager.commit_hits([key], [4], ctx) is None
+        assert not manager.commit_hits([key], [4], ctx)
         assert scheduler.reset_prefix_cache(reset_connector=True)
         assert not scheduler.has_requests()
-        assert manager.commit_hits([key], [4], ctx) is None
+        assert not manager.commit_hits([key], [4], ctx)
         manager.on_request_finished(ctx)
     finally:
         scheduler.shutdown()
