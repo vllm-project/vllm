@@ -66,7 +66,6 @@ if TYPE_CHECKING:
         PromMetricT,
     )
     from vllm.forward_context import ForwardContext
-    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
@@ -618,25 +617,11 @@ class KVConnectorBase_V1(ABC):
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         """Bind the scheduler's cache manager after it has been constructed."""
         self._kv_cache_manager = kv_cache_manager
-        if self.requires_gpu_block_pool:
-            self.bind_gpu_block_pool(kv_cache_manager.block_pool)
 
     @property
     def requires_gpu_block_pool(self) -> bool:
-        """Whether the connector needs the legacy Python pool binding."""
-        return (
-            type(self).bind_gpu_block_pool is not KVConnectorBase_V1.bind_gpu_block_pool
-        )
-
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
-        """Bind the GPU block pool to the connector for per-GPU block status tracking.
-        For example, inc/dec ref counts, or iterate over the prefix cache blocks.
-
-        Args:
-            gpu_block_pool: the GPU block pool.
-
-        """
-        return
+        """Whether this connector needs the Python GPU block pool."""
+        return False
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         """KV cache groups restored by this connector's load for `request`.

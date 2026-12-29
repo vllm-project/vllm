@@ -188,11 +188,10 @@ chunked-local, circular-buffer, cross-attention, and Mamba policies) and
 rejects unsupported configurations (such as host-resident / HiSparse groups)
 rather than guessing a default.
 
-A connector that implements the legacy `bind_gpu_block_pool()` hook needs
-the Python pool. LMCache MP lazy offload has the same requirement.
-`MultiConnector` checks each child. In `auto` mode the scheduler chooses
-Python for these configurations. Forcing Rust reports the incompatibility
-before binding the connector.
+`bind_kv_cache_manager()` gives connectors the selected manager. Connectors
+that need the Python pool, such as LMCache MP with lazy offload enabled,
+declare this through `requires_gpu_block_pool`. It defaults to `False`.
+`MultiConnector` checks each child before the scheduler selects a backend.
 
 ## Scheduling Step Flow
 

@@ -32,6 +32,9 @@ from tests.v1.core.utils import (
 )
 from tests.v1.kv_connector.unit.utils import occupy_free_blocks
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
+    ExampleConnector,
+)
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.utils.hashing import sha256
@@ -3044,23 +3047,35 @@ def test_rust_kv_cache_manager_env_modes(monkeypatch):
     assert isinstance(sched_forced.kv_cache_manager, RustKVCacheManager)
 
 
-def test_legacy_pool_connector_requires_python_manager(monkeypatch):
-    from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
-        ExampleConnector,
-    )
+class _PoolConnector(ExampleConnector):
+    @property
+    def requires_gpu_block_pool(self) -> bool:
+        return True
 
-    pools = []
-    monkeypatch.setattr(
-        ExampleConnector, "bind_gpu_block_pool", lambda self, pool: pools.append(pool)
+
+def test_multi_connector_requires_python_pool_for_child(monkeypatch):
+    from tests.v1.kv_connector.unit import utils
+
+    config = utils.create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+                {
+                    "kv_connector": "_PoolConnector",
+                    "kv_connector_module_path": __name__,
+                    "kv_role": "kv_both",
+                },
+            ],
+        },
     )
     monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "auto")
-    scheduler = create_scheduler(use_kv_connector=True)
+    scheduler = utils.create_scheduler(config)
     assert type(scheduler.kv_cache_manager) is KVCacheManager
-    assert pools == [scheduler.kv_cache_manager.block_pool]
 
     monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "1")
     with pytest.raises(ValueError, match="requires a Python BlockPool"):
-        create_scheduler(use_kv_connector=True)
+        utils.create_scheduler(config)
 
 
 def test_rust_scheduler_output_packed_array_contract_with_connectors(monkeypatch):
