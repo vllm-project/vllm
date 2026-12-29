@@ -313,7 +313,12 @@ class FfnLayer(_Layer):
         asm = am._asm_dcp_verify_configured(
             self.runner.dcp, self.runner.interleave, True
         )
-        if not asm or self.runner.num_spec + 1 < am._MIN_CPRR_QLEN:
+        qlen = self.runner.num_spec + 1
+        if not asm or qlen < am._MIN_CPRR_QLEN:
+            return 0
+        # same decision as AiterMLAMetadataBuilder, so warm-up builds the step's M1a
+        kv_dtype = self.wrapper.mla_attn.kv_cache_dtype
+        if am._aiter_native_fp8_cprr(n, kv_dtype, qlen, self.runner.dcp):
             return 0
         heads = am._asm_dcp_verify_heads(n)
         return heads if heads > n else 0

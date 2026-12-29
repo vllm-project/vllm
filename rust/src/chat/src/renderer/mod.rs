@@ -22,6 +22,7 @@ pub mod hf;
 mod inkling;
 mod kimi_k3;
 mod prompt_writer;
+mod python_json;
 mod qwen4;
 mod selection;
 #[cfg(test)]
