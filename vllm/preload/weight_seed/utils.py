@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Helpers for weight shard seeding (manifest format, fingerprint, launcher logic)."""
+"""Helpers for weight shard seeding (manifest format and fingerprint)."""
 
-import socket
 from collections.abc import Mapping
 from dataclasses import fields
 from typing import Any, TypedDict, cast
@@ -10,16 +9,8 @@ from typing import Any, TypedDict, cast
 import torch
 from pydantic import TypeAdapter
 
-from vllm.platforms import current_platform
 from vllm.preload.ipc_backends.base import TensorKind
-from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
-from vllm.preload.protocol import (
-    WeightCacheKey,
-    parse_seed_address,
-    verify_socket_owner,
-)
-
-_CONNECT_TIMEOUT_S = 5.0
+from vllm.preload.protocol import WeightCacheKey
 
 
 class WeightsSeedPayload(TypedDict):
@@ -41,6 +32,7 @@ def build_manifest(
 ) -> tuple[dict[str, Any], list[torch.UntypedStorage]]:
     """Describe `tensors` as views over their unique storages."""
     storages: list[torch.UntypedStorage] = []
+    pinned: list[bool] = []
     index_by_storage: dict[tuple[torch.device, int], int] = {}
     views: dict[str, dict[str, Any]] = {}
     for name, tensor in tensors.items():
@@ -50,6 +42,7 @@ def build_manifest(
         )
         if index == len(storages):
             storages.append(storage)
+            pinned.append(tensor.device.type == "cpu" and tensor.is_pinned())
         views[name] = {
             "storage": index,
             "offset": tensor.storage_offset(),
@@ -61,8 +54,12 @@ def build_manifest(
         }
     manifest = {
         "storages": [
-            {"nbytes": storage.nbytes(), "device": storage.device.type}
-            for storage in storages
+            {
+                "nbytes": storage.nbytes(),
+                "device": storage.device.type,
+                **({"pinned": True} if is_pinned else {}),
+            }
+            for storage, is_pinned in zip(storages, pinned, strict=True)
         ],
         "tensors": views,
     }
@@ -115,8 +112,14 @@ def rebuild_tensors(
 
 def allocate_storage(storage: Mapping[str, Any], device: torch.device) -> torch.Tensor:
     """A fresh byte buffer for one manifest storage, on the source's device type."""
-    target = torch.device("cpu") if storage["device"] == "cpu" else device
-    return torch.empty(storage["nbytes"], dtype=torch.uint8, device=target)
+    if storage["device"] == "cpu":
+        return torch.empty(
+            storage["nbytes"],
+            dtype=torch.uint8,
+            device="cpu",
+            pin_memory=storage.get("pinned", False),
+        )
+    return torch.empty(storage["nbytes"], dtype=torch.uint8, device=device)
 
 
 def seed_mismatches(
@@ -130,81 +133,6 @@ def seed_mismatches(
     if "checkpoint" in mismatched and local.checkpoint == model == source_model:
         mismatched.remove("checkpoint")
     return mismatched
-
-
-SeedAddress = str | tuple[str, int]
-
-
-def parse_seed_addresses(value: str | None) -> list[SeedAddress]:
-    return [
-        parse_seed_address(address)
-        for address in (value or "").split(",")
-        if address.strip()
-    ]
-
-
-def seed_address(
-    addresses: list[SeedAddress],
-    local_rank: int,
-    global_rank: int,
-    port_offset: int = 0,
-    *,
-    node_rank: int = 0,
-    is_draft: bool = False,
-) -> SeedAddress | None:
-    """Resolve one daemon's rank-matched source socket or remote endpoint."""
-    if not addresses:
-        return None
-    address = addresses[0]
-    if isinstance(address, str):
-        address = addresses[local_rank]
-        assert isinstance(address, str)
-        if is_draft:
-            return f"{address.removesuffix('.sock')}_draft.sock"
-        return address
-    address = addresses[node_rank]
-    assert not isinstance(address, str)
-    host, port = address
-    return host, port + port_offset + global_rank
-
-
-def mirror_device_indices(addresses: list[SeedAddress], num_local: int) -> list[int]:
-    """A same-host mirror's GPU indices: the free ones past the source's."""
-    source_uuids = set()
-    for path in addresses:
-        # The launcher only calls this for the all-Unix-socket form.
-        assert isinstance(path, str)
-        verify_socket_owner(path, strict_perms=False)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(_CONNECT_TIMEOUT_S)
-            sock.connect(path)
-            send_msg(sock, {"cmd": "get_memory"})
-            response = recv_msg(sock)
-        gpu_uuid = response.get("gpu_uuid") if isinstance(response, dict) else None
-        if not isinstance(gpu_uuid, str):
-            raise ValueError(
-                f"Source daemon at {path} did not report its GPU UUID; "
-                "is it an up-to-date weight cache daemon?"
-            )
-        source_uuids.add(gpu_uuid)
-    device_count = torch.accelerator.device_count()
-    occupied = {
-        index
-        for index in range(device_count)
-        if current_platform.get_device_uuid(index) in source_uuids
-    }
-    if len(occupied) != len(source_uuids):
-        raise ValueError(
-            "A --weight-cache-seed source socket belongs to a GPU that is "
-            "not visible here; a same-host mirror must see every GPU"
-        )
-    free = [index for index in range(device_count) if index not in occupied]
-    if len(free) < num_local:
-        raise ValueError(
-            f"Only {len(free)} GPU(s) are free of the source replica, but "
-            f"{num_local} local daemon(s) each need one"
-        )
-    return free
 
 
 def validate_weights_payload(

@@ -194,7 +194,7 @@ class PatchMerger(nn.Module):
         if self.pre_norm == "layernorm":
             self.ln_q = LayerNorm(context_dim, eps=1e-6)
         elif self.pre_norm == "rmsnorm":
-            self.ln_q = RMSNorm(context_dim, eps=1e-6)
+            self.ln_q = RMSNorm(context_dim, eps=1e-6, enforce_enable=True)
 
         self.mlp = nn.Sequential(
             ColumnParallelLinear(
@@ -361,7 +361,7 @@ class DotsSwiGLUFFN(nn.Module):
             prefix=f"{prefix}.fc2",
             disable_tp=use_data_parallel,
         )
-        self.act_fn = SiluAndMul()
+        self.act_fn = SiluAndMul(enforce_enable=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.fc13(x)
@@ -384,7 +384,9 @@ class DotsPatchEmbed(nn.Module):
             kernel_size=(config.patch_size, config.patch_size),
             stride=(config.patch_size, config.patch_size),
         )
-        self.norm = RMSNorm(config.embed_dim, eps=config.rms_norm_eps)
+        self.norm = RMSNorm(
+            config.embed_dim, eps=config.rms_norm_eps, enforce_enable=True
+        )
 
     def forward(self, x: torch.Tensor, grid_thw=None) -> torch.Tensor:
         x = x.view(
@@ -429,13 +431,17 @@ class DotsVisionBlock(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
-        self.norm1 = RMSNorm(config.embed_dim, eps=config.rms_norm_eps)
+        self.norm1 = RMSNorm(
+            config.embed_dim, eps=config.rms_norm_eps, enforce_enable=True
+        )
         self.mlp = DotsSwiGLUFFN(
             config,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
         )
-        self.norm2 = RMSNorm(config.embed_dim, eps=config.rms_norm_eps)
+        self.norm2 = RMSNorm(
+            config.embed_dim, eps=config.rms_norm_eps, enforce_enable=True
+        )
 
     def forward(
         self,
@@ -445,13 +451,14 @@ class DotsVisionBlock(nn.Module):
         rotary_pos_emb: torch.Tensor,
         max_seqlen: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(
+        attn_out = self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
             rotary_pos_emb=rotary_pos_emb,
             max_seqlen=max_seqlen,
         )
-        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
+        normed, hidden_states = self.norm2(attn_out, residual=hidden_states)
+        hidden_states = hidden_states + self.mlp(normed)
         return hidden_states
 
 
@@ -500,7 +507,9 @@ class DotsVisionTransformer(nn.Module):
             require_post_norm = len(self.blocks) == config.num_hidden_layers
         self.post_trunk_norm: RMSNorm | None
         if require_post_norm and self.config.post_norm:
-            self.post_trunk_norm = RMSNorm(config.embed_dim, eps=config.rms_norm_eps)
+            self.post_trunk_norm = RMSNorm(
+                config.embed_dim, eps=config.rms_norm_eps, enforce_enable=True
+            )
         else:
             self.post_trunk_norm = None
 
