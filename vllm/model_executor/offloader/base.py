@@ -73,8 +73,8 @@ class BaseOffloader(ABC):
         )
 
     def should_offload(self, param_name: str, param: torch.Tensor) -> bool:
-        """Whether to offload `param`: selected, and holding data."""
-        if not self.targets(param_name):
+        """Whether to offload `param`: selected, and in accelerator memory."""
+        if param.device.type == "cpu" or not self.targets(param_name):
             return False
         # Online quantization creates meta weights and replaces them after
         # loading; they have no data to offload.
