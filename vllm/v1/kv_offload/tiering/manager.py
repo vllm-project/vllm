@@ -144,9 +144,14 @@ class PrefetchJob:
     req_context: ReqContext
     keys: tuple[OffloadKey, ...]
     positions: tuple[int, ...]
+    key_set: frozenset[OffloadKey] = field(init=False)
     # Drop the hint if its lookups still answer RETRY at this monotonic time.
     retry_deadline: float
     committed: bool = False
+
+    def __post_init__(self) -> None:
+        self.key_set = frozenset(self.keys)
+
     # Keys still answering RETRY; only these are probed again.
     retry_keys: tuple[OffloadKey, ...] = ()
 
@@ -1287,15 +1292,21 @@ class TieringOffloadingManager(OffloadingManager):
         bounded wait, then commits the hint's whole key set or declines it; it
         never commits a subset. A committed hint is promoted, and its job
         closes once its keys are readable, once its promotion settles, when its
-        lookups stop settling, or on cache reset. The job keeps the carrier's
-        tier restriction but not its hints or p2p session fields, so a hint
-        only promotes from hash-addressable tiers. An open-job cap drops new
-        hints.
+        lookups stop settling, when a live request's admission or a peer claim
+        needs the capacity it holds, or on cache reset. The job keeps the
+        carrier's tier restriction but not its hints or p2p session fields, so
+        a hint only promotes from hash-addressable tiers. Hints over the
+        open-job cap or duplicating an open job's key set are dropped.
         """
         if not keys or not self.secondary_tiers:
             self._metrics.on_prefetch_hint_ignored()
             return
         assert len(keys) == len(positions)
+        key_set = frozenset(keys)
+        if any(job.key_set == key_set for job in self._prefetch_jobs.values()):
+            logger.debug("Dropping prefetch hint: an open job already holds its keys")
+            self._metrics.on_prefetch_hint_ignored()
+            return
         if len(self._prefetch_jobs) >= _MAX_OPEN_PREFETCH_JOBS:
             logger.debug(
                 "Dropping prefetch hint: %d hint jobs are already open",
@@ -1312,8 +1323,13 @@ class TieringOffloadingManager(OffloadingManager):
             req_id=f"kv-prefetch-{uuid.uuid4().hex}",
             kv_hints=None,
             kv_transfer_params=None,
+            num_computed_tokens=None,
+            num_in_flight_tokens=None,
+            num_prompt_tokens=None,
+            num_tokens=None,
         )
         self.on_new_request(job_context)
+        self.on_request_keys(keys, positions, job_context)
         self._prefetch_jobs[job_context.req_id] = PrefetchJob(
             req_context=job_context,
             keys=tuple(keys),
@@ -1324,6 +1340,8 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _advance_prefetch_jobs(self) -> None:
         """Converge, commit, promote, and close every open hint's job."""
+        if not self._prefetch_jobs:
+            return
         for req_id, job in list(self._prefetch_jobs.items()):
             if not job.committed:
                 self._resolve_prefetch_job(req_id, job)
@@ -1542,9 +1560,6 @@ class TieringOffloadingManager(OffloadingManager):
     def _close_prefetch_jobs(self) -> None:
         for req_id in list(self._prefetch_jobs):
             self._close_prefetch_job(req_id)
-
-    def _has_open_prefetch_jobs(self) -> bool:
-        return bool(self._prefetch_jobs)
 
     def _count_pending_evictable_residents(
         self,
@@ -2493,12 +2508,12 @@ class TieringOffloadingManager(OffloadingManager):
                 return True
             # Promotions emit stored events; see StepResult.pending.
             return (
-                self._has_open_prefetch_jobs()
+                bool(self._prefetch_jobs)
                 or any(state.pending_cascade_keys for state in self._req_state.values())
                 or any(job.transfer_job.is_promotion for job in self._jobs.values())
             )
         return (
-            self._has_open_prefetch_jobs()
+            bool(self._prefetch_jobs)
             or bool(self._jobs)
             or bool(self._deferred_releases)
             or any(state.pending_cascade_keys for state in self._req_state.values())

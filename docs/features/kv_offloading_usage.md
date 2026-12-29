@@ -103,7 +103,8 @@ a DFlash group is skipped because its anchor depends on the full request length,
 which a hint does not carry. Only the first four `cpu.prefetch` actions in a
 request are considered, an action naming more than 1024 block hashes is cut to
 its first 1024, and at most 32 hint jobs stay open at once; further hints are
-dropped until earlier jobs settle. A connector that does not read offloaded KV ignores
+dropped until earlier jobs settle. A hint whose key set is already held by an
+open job is also dropped. A connector that does not read offloaded KV ignores
 prefetch hints, and only a tiering manager
 promotes: a CPU-only, filesystem-direct, or write-only connector has nothing to
 promote and does not count the hint as applied. The manager's `prefetch()` owns
@@ -112,11 +113,14 @@ into the CPU primary tier ahead of the request. The job keeps the carrier's
 tier restriction and clears its hints, so its retains are not applied a second
 time. It also clears the carrier's p2p routing parameters, so hints only
 promote from hash-addressable tiers such as CPU memory or filesystems; a p2p
-tier's lookups miss without those parameters. A hint that leaves no whole chunk
-opens no job. The job closes once its
-promotions have settled, on cache reset, or when its lookups keep answering
-RETRY past a bounded wait. Nothing is loaded into GPU memory and no GPU block is
-reserved: the request later loads the chunks through the ordinary load path.
+tier's lookups miss without those parameters. The synthetic request clears the
+carrier's token counts and reports the hint's keys to each tier, so key-tracking
+tiers see them and finalize the whole key set when the job closes. A hint that
+leaves no whole chunk opens no job. The job closes once its keys are readable or
+its promotions have settled, on cache reset, when its lookups keep answering
+RETRY past a bounded wait, or when a live request's admission or a peer claim
+needs the capacity the hint holds. Nothing is loaded into GPU memory and no GPU
+block is reserved: the request later loads the chunks through the ordinary load path.
 
 The manager probes each hinted key once and re-probes only keys still answering
 RETRY on each step until the bounded wait, then commits the whole key set once

@@ -5456,6 +5456,47 @@ def test_prefetch_caps_open_hint_jobs(monkeypatch):
     }
 
 
+def test_prefetch_skips_a_key_set_held_by_an_open_job():
+    mgr, sec = _make_hint_tiering(2)
+    keys = to_keys([1, 2])
+
+    mgr.prefetch(keys, [16, 32], _prefetch_ctx())
+    (job,) = mgr._prefetch_jobs.values()
+    mgr.prefetch(list(reversed(keys)), [32, 16], _prefetch_ctx())
+
+    assert list(mgr._prefetch_jobs.values()) == [job]
+    assert job.keys == tuple(keys)
+
+
+def test_prefetch_reports_keys_and_clears_carrier_token_counts(monkeypatch):
+    mgr, sec = _make_hint_tiering(2)
+    calls = []
+    monkeypatch.setattr(
+        sec,
+        "on_request_keys",
+        lambda keys, positions, ctx: calls.append((keys, positions, ctx)),
+    )
+    carrier = ReqContext(
+        "carrier",
+        num_computed_tokens=64,
+        num_in_flight_tokens=8,
+        num_prompt_tokens=64,
+        num_tokens=64,
+    )
+    keys = to_keys([1, 2])
+    positions = [16, 32]
+
+    mgr.prefetch(keys, positions, carrier)
+
+    (job,) = mgr._prefetch_jobs.values()
+    assert calls == [(keys, positions, job.req_context)]
+    assert job.req_context.num_computed_tokens is None
+    assert job.req_context.num_in_flight_tokens is None
+    assert job.req_context.num_prompt_tokens is None
+    assert job.req_context.num_tokens is None
+    assert carrier.num_computed_tokens == 64
+
+
 def test_prefetch_counts_an_empty_plan_as_ignored():
     mgr, sec = _make_hint_tiering(2)
 

@@ -138,13 +138,15 @@ a load ending at the hinted prefix, named by that same chunk-range rule. A
 readable connector hands them to the manager. The tiering manager owns the
 hint's job (lookup, all-or-none commit, promotion, close) under a synthetic
 request id that no client request can mint; the synthetic context keeps the
-carrier's tier restriction and drops its `kv_hints`, so the carrier's retains
-are not applied again to the hint's request. Each tier sees the hint through
-the ordinary `on_new_request` / `on_request_finished` calls; only the tiers
-registered before one whose `on_new_request` raises are finished, and the
-error propagates. The manager probes each key once and re-probes only keys
-still answering RETRY on each step, counting a re-probe as synchronous
-progress. A hint whose lookup keeps answering RETRY is dropped after a bounded
+carrier's tier restriction, drops its `kv_hints`, and clears its token counts.
+The hint's keys are reported through `on_request_keys`, so key-tracking tiers
+see them and finalize the whole set when the job closes; each tier sees the hint
+through the ordinary `on_new_request` / `on_request_finished` calls. Only the
+tiers registered before one whose `on_new_request` raises are finished, and the
+error propagates. Duplicate key sets do not open another job. A live request's
+admission or a peer claim closes open hints when it needs their capacity. The
+manager probes each key once and re-probes only keys still answering RETRY on
+each step, counting a re-probe as synchronous progress. A hint whose lookup keeps answering RETRY is dropped after a bounded
 wait. `applied` is counted at the tiering hand-over, not where hints are parsed;
 a valid hint declined during planning is counted as `ignored`.
 

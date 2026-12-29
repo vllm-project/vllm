@@ -2930,9 +2930,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         tokens_per_hash = self.config.tokens_per_hash
         prefetch_group_configs = [
-            config
-            for config in self.config.kv_group_configs
-            if config.cache_hit_first_chunk(0) is None
+            config for config in self.config.kv_group_configs if not config.is_dflash
         ]
         assert tokens_per_hash > 0
         if not prefetch_group_configs:
