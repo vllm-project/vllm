@@ -998,17 +998,65 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
 
 @pytest.mark.parametrize("retention_interval", [0, None])
 @pytest.mark.parametrize(
-    ("layers", "blocks_per_chunk", "prompt_len", "hit_tokens"),
+    (
+        "layers",
+        "blocks_per_chunk",
+        "prompt_len",
+        "preempt_at",
+        "cpu_chunks",
+        "sparse_hit",
+        "dense_hit",
+    ),
     [
         pytest.param(
-            [_attention(16), _sliding(4, 8)], 1, 28, 16, id="larger_full_block"
+            [_attention(16), _sliding(4, 8)],
+            1,
+            28,
+            (28,),
+            32,
+            16,
+            16,
+            id="larger_full_block",
         ),
         pytest.param(
             [_attention(8), _sliding(16, 32), _sliding(4, 8)],
             1,
             60,
+            (60,),
+            32,
+            48,
             48,
             id="larger_sliding_block",
+        ),
+        # The groups can store 40, 36 and 44 tokens. The 4-token group
+        # needs the tail ending at 32, not the unaligned minimum of 36.
+        pytest.param(
+            [_attention(8), _sliding(12, 12), _sliding(4, 4)],
+            1,
+            44,
+            (44,),
+            32,
+            32,
+            32,
+            id="non_nested_chunks",
+        ),
+        # When the unaligned window is reachable, an extra earlier chunk
+        # would displace a full-attention block from the CPU cache.
+        pytest.param(
+            [_attention(20), _sliding(8, 4)], 1, 20, (20,), 2, 16, 16, id="zero_floor"
+        ),
+        pytest.param(
+            [_attention(8), _sliding(12, 12)], 1, 44, (44,), 6, 36, 36, id="dense_mask"
+        ),
+        pytest.param(
+            [_attention(20), _sliding(8, 4), _sliding(4, 20)],
+            1,
+            20,
+            (20,),
+            6,
+            16,
+            16,
+            id="wide_window",
         ),
         pytest.param(
             [
@@ -1019,8 +1067,23 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             ],
             3,
             34,
+            (34,),
+            32,
+            24,
             24,
             id="chunked_local",
+        ),
+        # The second spill completes the first spill's window at 24.
+        # Dense retention also keeps the window ending at 32 live at 40.
+        pytest.param(
+            [_attention(8), _sliding(16, 32), _sliding(4, 8)],
+            1,
+            20,
+            (24, 40),
+            32,
+            24,
+            32,
+            id="two_preemptions",
         ),
     ],
 )
@@ -1030,10 +1093,12 @@ def test_preemption_spills_the_window_a_resume_reads(
     layers: list[AttentionSpec | KVCacheLayerConfig],
     blocks_per_chunk: int,
     prompt_len: int,
-    hit_tokens: int,
+    preempt_at: tuple[int, ...],
+    cpu_chunks: int,
+    sparse_hit: int,
+    dense_hit: int,
 ):
-    """A resume hits up to the last boundary that every group stored, below the
-    computed tokens, so the spilled window must cover that boundary."""
+    """A resume can load the window at the last hit covered by the spills."""
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=64,
@@ -1045,43 +1110,20 @@ def test_preemption_spills_the_window_a_resume_reads(
         ],
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
-    _attach_cpu_manager(runner)
+    _attach_cpu_manager(runner, num_chunks=cpu_chunks)
     sched = runner.scheduler
-    runner.new_request([1] * 4, req_id="req0")
+    # Make req0 need a new block on the first decode step in every layout.
+    first_block = min(sched.kv_cache_manager.group_block_sizes)
+    runner.new_request([1] * first_block, req_id="req0")
     runner.new_request([2] * prompt_len, req_id="victim")
-    _preempt_victim(sched, prompt_len)
+    for num_computed_tokens in preempt_at:
+        _preempt_victim(sched, num_computed_tokens)
 
     sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
     assert sched.reset_prefix_cache()
     hit = sched.connector.get_num_new_matched_tokens(sched.requests["victim"], 0)
-    assert hit == (hit_tokens, True)
-
-
-def test_two_preemptions_complete_a_window(request_runner):
-    """The first spill stores the 4-token window ending at 24, where the 16-token
-    group has no block yet. The second adds that block, so a resume hits 24."""
-    layers = [_attention(8), _sliding(16, 32), _sliding(4, 8)]
-    runner = request_runner(
-        block_size=4,
-        num_gpu_blocks=64,
-        async_scheduling=False,
-        retention_interval=0,
-        kv_cache_groups=[
-            make_kv_cache_group([f"layer{i}"], layer) for i, layer in enumerate(layers)
-        ],
-        extra_config_overrides={"store_trigger": "on_preemption"},
-    )
-    _attach_cpu_manager(runner)
-    sched = runner.scheduler
-    runner.new_request([1] * 4, req_id="req0")
-    runner.new_request([2] * 20, req_id="victim")
-    _preempt_victim(sched, 24)
-    _preempt_victim(sched, 40)
-
-    sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
-    assert sched.reset_prefix_cache()
-    hit = sched.connector.get_num_new_matched_tokens(sched.requests["victim"], 0)
-    assert hit == (24, True)
+    expected_hit = dense_hit if retention_interval is None else sparse_hit
+    assert hit == (expected_hit, True)
 
 
 def test_preemption_split_keeps_multiblock_chunk_atomic(request_runner):

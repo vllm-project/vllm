@@ -28,9 +28,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
     add_store_job,
     iter_store_chunks,
     store_boundaries,
+    window_is_masked,
 )
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -167,41 +168,44 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 sink,
             )
 
-        # A resume can hit no later than the last chunk that every group can
-        # store, and reads the local attention windows back from there.
-        hit_tokens = min(
-            (
-                req_status.storable_chunks(group_config, group_state, num_offloadable)
-                * group_config.tokens_per_chunk
-                for group_config, group_state in zip(
-                    self._config.kv_group_configs, req_status.group_states
-                )
-                if not group_config.requires_cow_source
-            ),
+        groups = self._config.kv_group_configs
+        storable_chunks = [
+            (i, req_status.storable_chunks(group, state, num_offloadable))
+            for i, (group, state) in enumerate(zip(groups, req_status.group_states))
+            if not group.requires_cow_source
+        ]
+        window_anchor = min(
+            (count * groups[i].tokens_per_chunk for i, count in storable_chunks),
             default=0,
         )
-        # Also store the windows past that boundary, and chunks whose window is
-        # partly gone: with the chunks of another spill they can complete a hit.
-        boundaries = (
-            *store_boundaries(
-                self._config, req_status.req, resume_tokens=num_offloadable
-            ),
-            hit_tokens,
+        boundaries = store_boundaries(
+            self._config, req_status.req, resume_tokens=num_offloadable
         )
+        if self._config.retention_interval is not None:
+            # Only sparse retention needs this explicit resume point mid-prefill.
+            boundaries += (window_anchor,)
+
+        # Fall back to the aligned tail only if a group masks the unaligned
+        # window. Otherwise older chunks can crowd out the hit at capacity.
+        alignment = self._config.alignment_tokens
+        if alignment is not None and window_anchor % alignment:
+            for i, count in storable_chunks:
+                if window_is_masked(
+                    self._config, groups[i], window_anchor, count, boundaries
+                ):
+                    window_anchor = round_down(window_anchor, alignment)
+                    break
+
         candidate_keys: list[OffloadKey] = []
         positions: list[int] = []
         key_chunks: list[KeyChunk] = []
-        for group_idx, (group_config, group_state) in enumerate(
-            zip(self._config.kv_group_configs, req_status.group_states)
-        ):
-            if group_config.requires_cow_source:
-                continue
-            num_chunks = req_status.storable_chunks(
-                group_config, group_state, num_offloadable
-            )
-            window = group_config.load_window_size_in_chunks(hit_tokens)
-            hit_chunks = cdiv(hit_tokens, group_config.tokens_per_chunk)
-            start_chunk = 0 if window is None else max(0, hit_chunks - window)
+        for group_idx, num_chunks in storable_chunks:
+            group_config = groups[group_idx]
+            group_state = req_status.group_states[group_idx]
+            window = group_config.load_window_size_in_chunks(window_anchor)
+            anchor_chunks = cdiv(window_anchor, group_config.tokens_per_chunk)
+            start_chunk = 0 if window is None else max(0, anchor_chunks - window)
+            # Later spills can complete reachable windows past the anchor.
             for chunk_idx in iter_store_chunks(
                 self._config,
                 group_config,
