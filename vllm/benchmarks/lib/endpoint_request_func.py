@@ -795,6 +795,11 @@ async def async_request_openai_audio(
                                 if error := data.get("error"):
                                     stream_error = json.dumps(error)
                                 elif choices := data.get("choices"):
+                                    reason = choices[0].get("finish_reason")
+                                    if reason in ("abort", "error"):
+                                        stream_error = stream_error or (
+                                            f"Audio segment ended with {reason}"
+                                        )
                                     content = choices[0]["delta"].get("content")
                                     # First token
                                     if not first_chunk_received:
