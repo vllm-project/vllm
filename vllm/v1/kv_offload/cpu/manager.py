@@ -370,11 +370,18 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         record_sync: bool = True,
     ) -> Sequence[LookupResult]:
+        return self._lookup_chunks(keys, stop_on_miss=False)
+
+    def _lookup_chunks(
+        self, keys: Sequence[OffloadKey], *, stop_on_miss: bool
+    ) -> list[LookupResult]:
         results: list[LookupResult] = []
         for key in keys:
             chunk = self._get_hit_chunk(key)
             if chunk is None:
                 results.append(LookupResult.MISS)
+                if stop_on_miss:
+                    break
             elif chunk.is_ready:
                 results.append(LookupResult.HIT)
             else:

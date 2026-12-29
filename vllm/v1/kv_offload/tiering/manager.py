@@ -295,6 +295,10 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             else memoryview(b"")
         )
 
+    def lookup_for_commit(self, keys: Sequence[OffloadKey]) -> list[LookupResult]:
+        """Probe the CPU prefix through the first miss, inclusive."""
+        return self._lookup_chunks(keys, stop_on_miss=True)
+
     def prepare_write(
         self,
         keys: Collection[OffloadKey],
@@ -1211,7 +1215,7 @@ class TieringOffloadingManager(OffloadingManager):
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
         to_pin: list[OffloadKey] = []
-        for key, result, source_tier in self._locate_plan(list(wanted), state):
+        for key, result, source_tier in self._locate_plan(list(wanted), req_context):
             if result is LookupResult.HIT:
                 if key not in state.commit_pins:
                     to_pin.append(key)
@@ -1573,16 +1577,22 @@ class TieringOffloadingManager(OffloadingManager):
     def _lookup_primary(
         self, keys: Sequence[OffloadKey], req_context: ReqContext
     ) -> list[LookupResult]:
-        """Look up `keys` in the primary tier. A queued promotion claims its
-        primary slot when it materializes, so its key is a pending hit."""
-        return [
-            LookupResult.HIT_PENDING
-            if result is LookupResult.MISS and key in self._inflight_promotion_keys
-            else result
-            for key, result in zip(
-                keys, self.primary_tier.lookup(keys, req_context), strict=True
-            )
-        ]
+        results = list(self.primary_tier.lookup(keys, req_context))
+        self._mark_inflight(keys, results)
+        return results
+
+    def _mark_inflight(
+        self, keys: Sequence[OffloadKey], results: list[LookupResult]
+    ) -> None:
+        """Queued promotions count as pending before they take a primary slot."""
+        assert len(keys) == len(results)
+        if self._inflight_promotion_keys:
+            for idx, result in enumerate(results):
+                if (
+                    result is LookupResult.MISS
+                    and keys[idx] in self._inflight_promotion_keys
+                ):
+                    results[idx] = LookupResult.HIT_PENDING
 
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
@@ -1590,19 +1600,18 @@ class TieringOffloadingManager(OffloadingManager):
             self._pin_readable(state, plan_keys)
 
     def _locate_plan(
-        self, keys: list[OffloadKey], state: RequestState
+        self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[tuple[OffloadKey, LookupResult, int | None]]:
-        # A waiting plan can lose its prefix after releasing its pins. Let a
-        # failed first key stop the re-commit before probing the remaining keys.
-        if (
-            len(keys) > 1
-            and keys[0] in state.plan_sources
-            and keys[0] not in state.commit_pins
-            and keys[0] not in self._inflight_promotion_keys
-        ):
-            yield from self._locate(keys[:1], state.req_context)
-            keys = keys[1:]
-        yield from self._locate(keys, state.req_context)
+        results = self.primary_tier.lookup_for_commit(keys)
+        end = len(results)
+        prefix = keys if end == len(keys) else keys[:end]
+        self._mark_inflight(prefix, results)
+        located = self._resolve(prefix, results, req_context)
+
+        # Only probe the suffix if the first CPU miss can be served.
+        if end == len(keys) or results[-1] is not LookupResult.HIT_PENDING:
+            return located
+        return chain(located, self._locate(keys[end:], req_context))
 
     def _locate(
         self,
@@ -1619,6 +1628,20 @@ class TieringOffloadingManager(OffloadingManager):
         if not keys:
             return zip((), (), (), strict=True)
         results = self._lookup_primary(keys, req_context)
+        return self._resolve(
+            keys, results, req_context, exclude_tier_idx, promote=promote
+        )
+
+    def _resolve(
+        self,
+        keys: Sequence[OffloadKey],
+        results: list[LookupResult],
+        req_context: ReqContext,
+        exclude_tier_idx: int | None = None,
+        *,
+        promote: bool = True,
+    ) -> Iterable[tuple[OffloadKey, LookupResult, int | None]]:
+        """Resolve secondary hits in place and pair each result with its source."""
         sources: list[int | None] = [None] * len(keys)
         if promote and not self._promotions_held and LookupResult.MISS in results:
             unresolved = [
