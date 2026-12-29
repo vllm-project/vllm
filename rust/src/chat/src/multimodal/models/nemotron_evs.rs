@@ -5,23 +5,9 @@
 
 use llm_multimodal::{PlaceholderRange, PromptReplacement, TokenId};
 
-use crate::multimodal::video_pruning::VideoPruningPolicy;
-use crate::multimodal::{MultimodalRegistry, VideoPruningMethod, VideoPruningRate};
+use crate::multimodal::VideoPruningRate;
 
-pub(super) fn register(registry: &mut MultimodalRegistry) {
-    for spec in ["nemotron_vl", "nemotron_vl_tiled"] {
-        registry.register_video_pruning(
-            spec,
-            VideoPruningMethod::Evs,
-            VideoPruningPolicy {
-                replace: reserve_video_tokens,
-                embed_all_tokens: true,
-            },
-        );
-    }
-}
-
-fn reserve_video_tokens(
+pub(super) fn reserve_video_tokens(
     replacement: &mut PromptReplacement,
     embed_token: u32,
     rate: VideoPruningRate,
@@ -70,7 +56,7 @@ mod tests {
     use super::*;
     use crate::backend::ChatBackend as _;
     use crate::multimodal::{
-        PreparedMedia, VideoPruningConfig, expand::expand_prompt_token_ids,
+        PreparedMedia, VideoPruningConfig, VideoPruningMethod, expand::expand_prompt_token_ids,
         tests::nemotron_omni_info,
     };
 
@@ -191,7 +177,6 @@ mod tests {
             let unpruned = {
                 let mut original = info.clone();
                 original.video_pruning = None;
-                original.video.as_mut().unwrap().placeholder.embed_all_tokens = false;
                 let (_, item) = original
                     .preprocess_video_item(
                         original.video.as_ref().unwrap(),

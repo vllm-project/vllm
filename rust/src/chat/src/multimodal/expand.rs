@@ -19,7 +19,6 @@ struct ExpansionLane<'a> {
     modality: Modality,
     marker_token_ids: &'a [u32],
     embed_token_id: u32,
-    embed_all_tokens: bool,
     placeholder_token: &'a str,
     replacements: VecDeque<&'a PromptReplacement>,
 }
@@ -34,7 +33,6 @@ impl<'a> ExpansionLane<'a> {
             modality: media.modality,
             marker_token_ids: &media.placeholder.marker_token_ids,
             embed_token_id: media.placeholder.embed_token_id,
-            embed_all_tokens: media.placeholder.embed_all_tokens,
             placeholder_token: &media.placeholder.token,
             replacements: media.replacements.iter().map(AsRef::as_ref).collect(),
         })
@@ -112,13 +110,22 @@ pub(super) fn expand_prompt_token_ids(
         let range_len = structural_prefix + replacement_len;
         let is_embed = {
             let mut mask = Vec::with_capacity(range_len);
-            mask.extend(std::iter::repeat_n(false, structural_prefix));
-            mask.extend(
-                replacement
-                    .tokens
-                    .iter()
-                    .map(|&token| lane.embed_all_tokens || token as u32 == lane.embed_token_id),
-            );
+            if let Some(features) = &replacement.feature_ranges {
+                mask.resize(range_len, false);
+                for feature in features {
+                    let end = feature.offset.saturating_add(feature.length);
+                    let Some(span) = mask[structural_prefix..].get_mut(feature.offset..end) else {
+                        bail_multimodal!(
+                            "feature range {}..{end} exceeds replacement length {replacement_len}",
+                            feature.offset
+                        );
+                    };
+                    span.fill(true);
+                }
+            } else {
+                mask.resize(structural_prefix, false);
+                mask.extend(replacement.tokens.iter().map(|&id| id as u32 == lane.embed_token_id));
+            }
             WireTensor::from_bool(vec![range_len], mask).map_err(Error::Multimodal)?
         };
 
@@ -178,7 +185,6 @@ mod tests {
                 token: placeholder_token.to_string(),
                 marker_token_ids: vec![marker_token_id],
                 embed_token_id,
-                embed_all_tokens: false,
             },
             replacements,
             Vec::new(),
@@ -199,7 +205,6 @@ mod tests {
                 token: "<image-placeholder>".to_string(),
                 marker_token_ids: marker_token_ids.clone(),
                 embed_token_id: QWEN3_IMAGE_PAD_ID,
-                embed_all_tokens: false,
             },
             replacements: vec![replacement.into()],
             items: Vec::new(),
@@ -510,6 +515,37 @@ mod tests {
         assert_bool_mask(range, &[false, true, true, true]);
     }
 
+    #[test]
+    fn explicit_feature_ranges_override_token_ids_after_the_structural_prefix() {
+        let replacement = PromptReplacement {
+            structural_prefix: 1,
+            ..PromptReplacement::sequence(
+                Modality::Video,
+                "<|video_pad|>",
+                vec![7, QWEN3_VIDEO_PAD_ID as TokenId, 8, 9],
+            )
+            .with_feature_ranges(vec![
+                llm_multimodal::PlaceholderRange {
+                    offset: 0,
+                    length: 1,
+                },
+                llm_multimodal::PlaceholderRange {
+                    offset: 2,
+                    length: 2,
+                },
+            ])
+        };
+        let prepared = [qwen3_video_prepared(vec![replacement])];
+        let mut tokens = vec![1, QWEN3_VIDEO_PAD_ID];
+
+        let ranges = expand_prompt_token_ids(&mut tokens, &prepared).unwrap();
+
+        assert_bool_mask(
+            &ranges[&Modality::Video][0],
+            &[false, true, false, true, true],
+        );
+    }
+
     const QWEN3_AUDIO_PAD_ID: u32 = 151_676;
     fn qwen3_audio_prepared(replacements: Vec<PromptReplacement>) -> PreparedMedia {
         prepared_media(
@@ -670,7 +706,6 @@ mod tests {
                 token: placeholder_token.to_string(),
                 marker_token_ids: vec![start, embed, end],
                 embed_token_id: embed,
-                embed_all_tokens: false,
             },
             replacements,
             Vec::new(),

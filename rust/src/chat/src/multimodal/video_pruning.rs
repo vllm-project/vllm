@@ -50,33 +50,25 @@ impl fmt::Display for VideoPruningRate {
 
 /// The operator-selected engine algorithm; a model must register its matching
 /// prompt replacement policy before the Rust frontend can use it.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::Display,
+)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
 pub enum VideoPruningMethod {
     #[default]
     Evs,
     Vidcom2,
-}
-
-impl FromStr for VideoPruningMethod {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value {
-            "evs" => Ok(Self::Evs),
-            "vidcom2" => Ok(Self::Vidcom2),
-            _ => Err("expected evs or vidcom2"),
-        }
-    }
-}
-
-impl fmt::Display for VideoPruningMethod {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Evs => "evs",
-            Self::Vidcom2 => "vidcom2",
-        })
-    }
 }
 
 /// Engine options that affect frontend video prompt reservations.
@@ -94,15 +86,11 @@ impl VideoPruningConfig {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct VideoPruningPolicy {
-    pub replace: fn(&mut PromptReplacement, u32, VideoPruningRate),
-    pub embed_all_tokens: bool,
-}
+pub(super) type VideoPruningPolicy = fn(&mut PromptReplacement, u32, VideoPruningRate);
 
 #[derive(Clone, Copy)]
 pub(super) struct ResolvedVideoPruning {
-    pub replace: fn(&mut PromptReplacement, u32, VideoPruningRate),
+    pub replace: VideoPruningPolicy,
     pub rate: VideoPruningRate,
 }
 
@@ -115,10 +103,10 @@ impl MultimodalModelInfo {
         let Some(rate) = config.active_rate() else {
             return Ok(());
         };
-        let Some(video) = self.video.as_mut() else {
+        let Some(video) = &self.video else {
             bail_multimodal!("--video-pruning-rate requires a supported video processor");
         };
-        let policy = registry
+        let replace = registry
             .video_pruning_policy(video.spec.raw.name(), config.method)
             .ok_or_else(|| {
                 multimodal!(
@@ -128,11 +116,7 @@ impl MultimodalModelInfo {
                     config.method
                 )
             })?;
-        video.placeholder.embed_all_tokens = policy.embed_all_tokens;
-        self.video_pruning = Some(ResolvedVideoPruning {
-            replace: policy.replace,
-            rate,
-        });
+        self.video_pruning = Some(ResolvedVideoPruning { replace, rate });
         Ok(())
     }
 }
@@ -161,7 +145,6 @@ mod tests {
             };
             info.configure_video_pruning(off, &registry).unwrap();
             assert!(info.video_pruning.is_none());
-            assert!(!info.video.as_ref().unwrap().placeholder.embed_all_tokens);
         }
     }
 }

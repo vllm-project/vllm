@@ -367,9 +367,8 @@ struct ResolvedPlaceholder {
     token: String,
     /// The token IDs emitted for `token` in the rendered prompt.
     marker_token_ids: Vec<u32>,
-    /// The model-declared embed token ID marked in `is_embed` masks.
+    /// Embed token ID used when the replacement declares no feature ranges.
     embed_token_id: u32,
-    embed_all_tokens: bool,
 }
 
 impl ResolvedPlaceholder {
@@ -396,7 +395,6 @@ impl ResolvedPlaceholder {
             token,
             marker_token_ids,
             embed_token_id,
-            embed_all_tokens: false,
         })
     }
 }
