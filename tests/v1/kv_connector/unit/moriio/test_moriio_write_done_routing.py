@@ -979,7 +979,7 @@ def write_producer(monkeypatch, producer_role):
         scheduler=scheduler,
         connector=scheduler.connector.connector_scheduler,
         worker=worker,
-        free_blocks=scheduler.kv_cache_manager.block_pool.get_num_free_blocks,
+        free_blocks=scheduler.kv_cache_manager.get_num_free_blocks,
     )
 
 

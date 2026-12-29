@@ -861,6 +861,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config.mamba_config,
             self.kv_cache_config,
             use_replayssm=self.cache_config.use_replayssm,
+            device=self.device,
+            target_layer_names=target_attn_layer_names,
         )
         piecewise_capture_available = bool(
             is_breakable_cudagraph_enabled(self.vllm_config.compilation_config)

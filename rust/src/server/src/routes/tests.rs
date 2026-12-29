@@ -9908,6 +9908,37 @@ async fn http_metrics_exclude_metrics_route() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn metrics_route_defaults_to_prometheus_text() {
+    let (mut app, _engine_task) = test_app().await;
+    // The `Accept` header that the Prometheus server sends.
+    let prometheus = "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.5,\
+                      application/openmetrics-text;version=0.0.1;q=0.4,\
+                      text/plain;version=1.0.0;escaping=allow-utf-8;q=0.3,\
+                      text/plain;version=0.0.4;q=0.2,*/*;q=0.1";
+    let mut get = async |uri: &str, accept: &str| {
+        let request = Request::builder().uri(uri).header("accept", accept);
+        let response = app.call(request.body(Body::empty()).unwrap()).await.unwrap();
+        let content_type = response.headers()["content-type"].to_str().unwrap().to_owned();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (content_type, String::from_utf8(body.to_vec()).unwrap())
+    };
+    // Give the `http_requests` counter a series; `/metrics` itself is not counted.
+    get("/v1/models", "*/*").await;
+
+    let (content_type, body) = get("/metrics", "*/*").await;
+    assert_eq!(content_type, "text/plain; version=0.0.4; charset=utf-8");
+    assert!(body.contains("# TYPE http_requests_total counter\n"));
+
+    let (content_type, body) = get("/metrics", prometheus).await;
+    assert_eq!(
+        content_type,
+        "application/openmetrics-text; version=1.0.0; charset=utf-8"
+    );
+    assert!(body.contains("# TYPE http_requests counter\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn http_metrics_group_error_statuses() {
     let (mut app, _engine_task) = test_app().await;
     let before = METRICS.render().unwrap();
