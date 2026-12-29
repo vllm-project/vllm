@@ -142,12 +142,22 @@ class MambaStateDtypeCalculator:
         mamba_ssm_cache_dtype: MambaSSMDType = "auto",
         use_replayssm: bool = False,
     ) -> tuple[torch.dtype, ...]:
-        """`(conv, ssm)`, plus the ReplaySSM `(d, k, g)` rings and the int32
-        ring trackers when enabled.
-
-        The state is rebuilt from the `d`/`k` rings, so they use the SSM state
-        dtype; `g` is float32.
+        """`(conv, ssm)`, optional per-row FP32 scale for 8-bit SSM state, or the
+        ReplaySSM `(d, k, g)` rings and int32 trackers when enabled.
         """
+        if mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES:
+            if mamba_ssm_cache_dtype != "int8":
+                raise ValueError(
+                    f"--mamba-ssm-cache-dtype {mamba_ssm_cache_dtype} is not "
+                    "supported for GatedDeltaNet layers (use 'int8')"
+                )
+            if use_replayssm:
+                raise ValueError(
+                    f"--mamba-ssm-cache-dtype {mamba_ssm_cache_dtype} is not "
+                    "supported together with ReplaySSM"
+                )
+            conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
+            return (conv_state_dtype, torch.int8, torch.float32)
         base_dtypes = cls._mamba_state_dtype(
             model_dtype, mamba_cache_dtype, mamba_ssm_cache_dtype
         )
@@ -302,10 +312,10 @@ class MambaStateShapeCalculator:
         conv_kernel_size: int,
         num_spec: int = 0,
         replayssm_buffer_len: int | None = None,
+        mamba_ssm_cache_dtype: MambaSSMDType = "auto",
     ):
-        """Append the ReplaySSM `(d, k, g)` rings of length
-        `replayssm_buffer_len` and the per-slot ring trackers
-        `(ring_start, num_committed)` when it is set."""
+        """Return `(conv, ssm)`, plus per-row `(v_heads, head_v_dim)` scale page for
+        8-bit SSM state or ReplaySSM rings when enabled."""
         conv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads
         conv_state_shape = cls._orient_conv_shape(
             divide(conv_dim, tp_world_size),
@@ -314,6 +324,18 @@ class MambaStateShapeCalculator:
 
         local_v_heads = divide(num_v_heads, tp_world_size)
         temporal_state_shape = (local_v_heads, head_v_dim, head_k_dim)
+        if mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES:
+            if mamba_ssm_cache_dtype != "int8":
+                raise ValueError(
+                    f"--mamba-ssm-cache-dtype {mamba_ssm_cache_dtype} is not "
+                    "supported for GatedDeltaNet layers (use 'int8')"
+                )
+            if replayssm_buffer_len is not None:
+                raise ValueError(
+                    f"--mamba-ssm-cache-dtype {mamba_ssm_cache_dtype} is not "
+                    "supported together with ReplaySSM"
+                )
+            return conv_state_shape, temporal_state_shape, temporal_state_shape[:2]
         if replayssm_buffer_len is None:
             return conv_state_shape, temporal_state_shape
         if num_spec > 0:
@@ -429,7 +451,7 @@ def create_conv_temporal_state_spec(
         return spec
     if dim_first is None:
         dim_first = is_conv_state_dim_first()
-    conv, temporal = spec.shapes
+    conv, temporal = spec.shapes[:2]
     dim, state_len = conv if dim_first else conv[::-1]
     assert sum(conv_parts.values()) == dim, f"{conv_parts} do not fill {conv}"
     conv_spec = ConvComponentSpec(
@@ -445,9 +467,22 @@ def create_conv_temporal_state_spec(
         num_heads=temporal[0],
         state_content_bytes=math.prod(temporal[1:]) * spec.dtypes[1].itemsize,
     )
-    return replace(
-        spec, component_specs=(("conv", conv_spec), ("temporal", temporal_spec))
-    )
+    components = (("conv", conv_spec), ("temporal", temporal_spec))
+    if len(spec.shapes) == 3:
+        if (
+            spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN
+            or spec.dtypes[1:] != (torch.int8, torch.float32)
+            or spec.shapes[2] != temporal[:2]
+        ):
+            raise ValueError("invalid GDN temporal scale page")
+        # Strides are page based. Each TP rank owns its local heads' scales.
+        scale_spec = ComponentSpec(
+            block_size=spec.block_size,
+            num_heads=temporal[0],
+            state_content_bytes=temporal[1] * spec.dtypes[2].itemsize,
+        )
+        components += (("scale", scale_spec),)
+    return replace(spec, component_specs=components)
 
 
 @dataclass(slots=True)

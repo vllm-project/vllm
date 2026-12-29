@@ -717,14 +717,16 @@ def validate_mamba_state_copy_funcs(
 
 
 def _mamba2_ssm_scale_pages(spec: MambaSpec) -> int:
-    """Return 1 when a Mamba2 spec stores 8-bit SSM state with its scale page.
+    """Return 1 when a Mamba2 or GatedDeltaNet spec stores 8-bit SSM state with its scale page.
 
     The FP32 `(heads, head_dim)` scale page directly follows the SSM state and
-    must move with it.
+    must move with it on prefix reuse, fork, reorder, and rollback.
     """
     return int(
-        spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
-        and spec.dtypes[1] in (torch.int8, torch.float8_e4m3fn)
+        (spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
+         and spec.dtypes[1] in (torch.int8, torch.float8_e4m3fn))
+        or (spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+            and spec.dtypes[1:] == (torch.int8, torch.float32))
     )
 
 
