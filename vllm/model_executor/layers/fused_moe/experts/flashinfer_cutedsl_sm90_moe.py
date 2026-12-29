@@ -67,7 +67,10 @@ class FlashInferCuteDSLSm90Experts(mk.FusedMoEExpertsModular):
         )
         self.topk = moe_config.experts_per_token
         self.local_num_experts = moe_config.num_local_experts
-        self.local_expert_offset = 0
+        experts_per_rank, remainder = divmod(moe_config.num_experts, moe_config.ep_size)
+        self.local_expert_offset = moe_config.ep_rank * experts_per_rank + min(
+            moe_config.ep_rank, remainder
+        )
 
     @staticmethod
     def is_supported_config(
@@ -84,8 +87,6 @@ class FlashInferCuteDSLSm90Experts(mk.FusedMoEExpertsModular):
             return False, reason
         if moe_config.in_dtype not in (torch.bfloat16, torch.float16):
             return False, f"kernel does not support {moe_config.in_dtype} activations"
-        if moe_config.has_bias:
-            return False, "kernel does not support expert biases"
         vllm_config = get_current_vllm_config_or_none()
         if (
             moe_config.moe_parallel_config.use_ep

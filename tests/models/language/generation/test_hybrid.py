@@ -2,16 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import shutil
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 
 import pytest
+import torch
 
 from tests.models.registry import HF_EXAMPLE_MODELS
 from tests.utils import multi_gpu_test
 from vllm import LLM
 from vllm.config import CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+from vllm.models.zaya.nvidia.cca_ops import cca_update_state
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 
@@ -27,8 +31,8 @@ pytestmark = pytest.mark.hybrid_model
 APC_MULTIPLY_BY = 300
 
 SSM_MODELS = [
-    "vllm-project/mamba2-130m-hf",
-    "vllm-project/mamba2-codestral-v0.1-tiny-random",
+    "vllm/mamba2-130m-hf",
+    "vllm/mamba2-codestral-v0.1-tiny-random",
 ]
 
 HYBRID_MODELS = [
@@ -45,7 +49,7 @@ FULL_CUDA_GRAPH_MODELS = [
 ]
 
 FP32_STATE_MODELS = [
-    "vllm-project/mamba2-130m-hf",
+    "vllm/mamba2-130m-hf",
     "Zyphra/Zamba2-1.2B-instruct",
 ]
 
@@ -494,11 +498,14 @@ def test_fp32_cache_state(
             example_prompts, max_tokens, num_logprobs
         )
 
+    # Tolerate near-ties at the top-k boundary: HF runs with bf16 cache/lm_head
+    # while vLLM uses fp32 cache state, which can reorder tied bf16 candidates.
     check_logprobs_close(
         outputs_0_lst=hf_outputs,
         outputs_1_lst=vllm_outputs,
         name_0="hf",
         name_1="vllm",
+        near_tie_tol=0.1,
     )
 
 
@@ -580,7 +587,7 @@ def test_apc_single_prompt(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts.
@@ -644,7 +651,7 @@ def test_apc_single_prompt_block_align_alignment(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts. This custom prompt is used, as it causes the most issues
@@ -725,7 +732,7 @@ def test_apc_multiple_prompts_all_cached_outputs(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts.
@@ -794,7 +801,7 @@ def test_apc_multiple_prompts_block_align_alignment(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts. This custom prompt is used, as it causes the most issues
@@ -879,7 +886,7 @@ def test_apc_multiple_prompts_partial_cached_outputs(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts.
@@ -992,7 +999,7 @@ def test_same_mamba_output_apc_on_vs_off(
 
 # we have to use a real large model to get reasonable results
 # the model can't be a hybrid model as we need block_size 16
-@pytest.mark.parametrize("model", ["vllm-project/mamba2-1.3b-hf"])
+@pytest.mark.parametrize("model", ["vllm/mamba2-1.3b-hf"])
 def test_apc_common_prefix_same_batch(
     model: str,
     monkeypatch,
@@ -1104,75 +1111,61 @@ def test_zaya_cca_state(
             )
 
 
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton state writes")
 def test_zaya_cca_exports_state_at_checkpoint() -> None:
     """A checkpoint holds the CCA state of the prefill stopped at its offset.
 
     A decode leads the batch, so the prefills' tokens start after its token.
-    Nothing else in the cache changes.
+    Nothing else in the cache changes, the null block of a prefill without a
+    checkpoint included.
     """
-    import torch
-    from torch import nn
-
-    from vllm.model_executor.layers.mamba.checkpoint import (
-        MambaPrefillCheckpointMetadata,
-    )
-    from vllm.model_executor.models.zaya import ZayaCCA
-    from vllm.v1.attention.backends.short_conv_attn import (
-        ShortConvAttentionMetadata,
-    )
-
-    channels, groups, delayed_dim, num_slots = 12, 3, 4, 8
-    cca = object.__new__(ZayaCCA)
-    nn.Module.__init__(cca)
-    cca.history_len = 2
-    cca.conv_qk_depthwise = nn.Conv1d(channels, channels, 2, groups=channels)
-    cca.conv_qk_grouped = nn.Conv1d(channels, channels, 2, groups=groups)
+    channels, delayed_dim, num_slots, num_spec = 12, 4, 8, 3
+    # Projection rows: [q | k, v_current, v_delayed]
+    delayed_offset = channels + delayed_dim
     torch.manual_seed(0)
+    # Rings by position (two inputs and one delayed value, plus one of each per
+    # speculative token), every slot starting from the same values
     initial = (
-        torch.randn(num_slots, channels, cca.history_len),
-        torch.randn(num_slots, delayed_dim),
+        torch.randn(2 + num_spec, channels, device="cuda").repeat(num_slots, 1, 1),
+        torch.randn(1 + num_spec, delayed_dim, device="cuda").repeat(num_slots, 1, 1),
     )
 
-    def run(qk, delayed, num_decodes, prefill_lens, slots, checkpoint=None):
-        cca.kv_cache = tuple(t.clone() for t in initial)
-        query_start_loc = torch.tensor([0, *prefill_lens]).cumsum(0)
-        metadata = ShortConvAttentionMetadata(
-            num_prefills=len(prefill_lens),
-            num_prefill_tokens=sum(prefill_lens),
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decodes,
-            num_reqs=num_decodes + len(prefill_lens),
-            query_start_loc_p=query_start_loc,
-            has_initial_states_p=torch.zeros(len(prefill_lens), dtype=torch.bool),
-            state_indices_tensor_p=torch.tensor(slots[num_decodes:]),
-            state_indices_tensor_d=torch.tensor(slots[:num_decodes]).view(-1, 1),
-            query_start_loc_d=None,
-            num_accepted_tokens=None,
-            seq_lens=torch.tensor([1] * num_decodes + prefill_lens),
+    def run(proj, num_decodes, prefill_lens, slots, checkpoint=None):
+        # The decode continues from position 9; the prefills start cold
+        positions = torch.cat(
+            [torch.full((num_decodes,), 9), *map(torch.arange, prefill_lens)]
+        ).cuda()
+        state = (initial[0].clone(), initial[1].clone())
+        query_start_loc_p = torch.tensor([0, *prefill_lens]).cumsum(0).int().cuda()
+        slots = torch.tensor(slots, dtype=torch.int32, device="cuda")
+        args = (proj, positions, state[0], state[1], channels, delayed_offset)
+        cca_update_state(
+            *args,
+            False,
+            num_decodes,
+            num_decodes,
+            slots[:num_decodes],
+            None,
+            slots[num_decodes:],
+            None,
+            query_start_loc_p,
             checkpoint=checkpoint,
         )
-        with torch.no_grad():
-            cca._mix_with_state(metadata, qk, delayed, torch.zeros(delayed_dim))
-        return cca.kv_cache
+        return state
 
-    prefill_lens, offsets, checkpoint_slots = [40, 24], [32, 16], [5, 6]
-    num_tokens = 1 + sum(prefill_lens)
-    qk, delayed = (
-        torch.randn(num_tokens, channels),
-        torch.randn(num_tokens, delayed_dim),
-    )
+    # The second prefill has no checkpoint
+    prefill_lens = [40, 8, 24]
+    proj = torch.randn(1 + sum(prefill_lens), delayed_offset + delayed_dim).cuda()
     checkpoint = MambaPrefillCheckpointMetadata(
-        checkpoint_offsets=torch.tensor(offsets),
-        state_indices=torch.tensor(checkpoint_slots),
-        offsets=offsets,
+        checkpoint_offsets=torch.tensor([32, 0, 16], dtype=torch.int32).cuda(),
+        state_indices=torch.tensor([5, 0, 6], dtype=torch.int32).cuda(),
     )
-    without_checkpoint = run(qk, delayed, 1, prefill_lens, [1, 2, 3])
-    with_checkpoint = run(qk, delayed, 1, prefill_lens, [1, 2, 3], checkpoint)
+    without_checkpoint = run(proj, 1, prefill_lens, [1, 2, 3, 4])
+    with_checkpoint = run(proj, 1, prefill_lens, [1, 2, 3, 4], checkpoint)
 
-    starts = [1, 1 + prefill_lens[0]]
-    for start, offset, slot in zip(starts, offsets, checkpoint_slots):
-        rows = slice(start, start + offset)
-        stopped = run(qk[rows], delayed[rows], 0, [offset], [7])
+    # Each checkpoint's prefill start, offset and slot
+    for start, offset, slot in [(1, 32, 5), (49, 16, 6)]:
+        stopped = run(proj[start : start + offset], 0, [offset], [7])
         for state, stopped_state, plain in zip(
             with_checkpoint, stopped, without_checkpoint
         ):
@@ -1180,3 +1173,106 @@ def test_zaya_cca_exports_state_at_checkpoint() -> None:
             state[slot] = plain[slot]
     for state, plain in zip(with_checkpoint, without_checkpoint):
         torch.testing.assert_close(state, plain, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("diffusion", [False, True])
+def test_zaya_serving_defaults_for_diffusion_checkpoints_only(
+    zaya_tiny_random, tmp_path, diffusion
+) -> None:
+    """The ZAYA1.5 diffusion serving defaults (FP8 experts, their MoE backend,
+    the CuTeDSL linears) leave earlier ZAYA1 checkpoints on vLLM's defaults."""
+    model = zaya_tiny_random
+    if diffusion:
+        model = shutil.copytree(zaya_tiny_random, tmp_path / "diffusion")
+        config_path = model / "config.json"
+        config = json.loads(config_path.read_text())
+        config["single_forward"] = {"block_size": 4, "mask_token_id": 4}
+        config_path.write_text(json.dumps(config))
+    config = EngineArgs(str(model), dtype="bfloat16").create_engine_config()
+    defaults = (
+        diffusion
+        and current_platform.is_cuda()
+        and current_platform.has_device_capability(90)
+    )
+    assert (config.model_config.quantization == "online") == defaults
+    if not diffusion:
+        assert config.kernel_config.moe_backend == "auto"
+        assert config.kernel_config.linear_backend == "auto"
+
+
+@pytest.fixture(scope="module")
+def lara_mini_tiny_random(tmp_path_factory) -> str:
+    """A random tiny Lara Mini with every token mixer and a 16-token window."""
+    HF_EXAMPLE_MODELS.get_hf_info("LaraMiniForCausalLM").check_transformers_version(
+        on_fail="skip"
+    )
+    import torch
+    from transformers import AutoTokenizer, LaraMiniConfig, LaraMiniForCausalLM
+
+    config = LaraMiniConfig(
+        num_hidden_layers=5,
+        layer_types=[
+            "linear_attention",
+            "sliding_attention",
+            "linear_attention",
+            "full_attention",
+            "sliding_attention",
+        ],
+        hidden_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        num_experts=8,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        sliding_window=16,
+        initializer_range=0.2,
+    )
+    torch.manual_seed(0)
+    model = LaraMiniForCausalLM(config).to(torch.bfloat16)
+    path = tmp_path_factory.mktemp("lara_mini_tiny_random")
+    model.save_pretrained(path)
+    # Lara Mini shares the Qwen3 vocabulary; its own repo is gated
+    AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B").save_pretrained(path)
+    return str(path)
+
+
+def test_lara_mini(
+    hf_runner,
+    vllm_runner,
+    example_prompts,
+    lara_mini_tiny_random,
+) -> None:
+    """Lara Mini interleaves Gated DeltaNet, sliding-window RoPE and global NoPE
+    attention. Prompts past the window, prefilled in chunks and then served from
+    the prefix cache, must match Transformers."""
+    max_tokens, num_logprobs = 32, 5
+    # Hybrid models enlarge the cache block to fit the GDN state, so prompts must
+    # span whole blocks to be cached
+    prompts = [prompt * 20 for prompt in example_prompts]
+    with hf_runner(lara_mini_tiny_random) as hf_model:
+        hf_outputs = hf_model.generate_greedy_logprobs_limit(
+            prompts, max_tokens, num_logprobs
+        )
+
+    with vllm_runner(
+        lara_mini_tiny_random,
+        max_num_seqs=MAX_NUM_SEQS,
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=32,
+        enable_prefix_caching=True,
+    ) as vllm_model:
+        # The first pass prefills cold, the second hits the prefix cache
+        for _ in range(2):
+            vllm_outputs = vllm_model.generate_greedy_logprobs(
+                prompts, max_tokens, num_logprobs
+            )
+            check_logprobs_close(
+                outputs_0_lst=hf_outputs,
+                outputs_1_lst=vllm_outputs,
+                name_0="hf",
+                name_1="vllm",
+            )
+        probe = vllm_model.llm.generate(prompts, SamplingParams(max_tokens=1))
+        assert all(output.num_cached_tokens > 0 for output in probe)

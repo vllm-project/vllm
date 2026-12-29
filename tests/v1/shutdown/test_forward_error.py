@@ -19,12 +19,14 @@ from vllm.platforms import current_platform
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.exceptions import EngineDeadError
 
-MODELS = ["vllm-project/tiny-random-LlamaForCausalLM"]
+MODELS = ["vllm/tiny-random-LlamaForCausalLM"]
 
 
 def evil_forward(self, *args, **kwargs):
-    """Evil forward method that raise an exception after 10 calls."""
-    NUMBER_OF_GOOD_PASSES = 10
+    """Evil forward method that raise an exception after 15 calls."""
+    # Must exceed the forward passes at startup (11 now), so the error
+    # comes from generate.
+    NUMBER_OF_GOOD_PASSES = 15
 
     if not hasattr(self, "num_calls"):
         self.num_calls = 0

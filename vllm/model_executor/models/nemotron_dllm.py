@@ -38,7 +38,6 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.utils.torch_version import is_torch_equal_or_newer
 from vllm.v1.outputs import LogprobsTensors
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -50,6 +49,7 @@ from vllm.v1.worker.gpu.sample.logprob import (
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.penalties import use_penalty
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.states import RequestState
 
 from .interfaces import SupportsPP, SupportsQuant
@@ -1011,8 +1011,8 @@ class MaskedDiffusionSampler:
             token_slots = decode_slots.repeat_interleave(
                 valid_canvas_len, output_size=int(valid_canvas_len_np.sum())
             )
-            top_k, top_p, _ = self.sampling_states.get_top_k_top_p(
-                token_slots, decode_slots_np, logits.shape[-1]
+            top_k, top_p = self.sampling_states.get_top_k_top_p(
+                token_slots, decode_slots_np
             )
             if top_k is not None or top_p is not None:
                 logits = _filter_sampling_logits(

@@ -451,6 +451,8 @@ _ENGRAM_PRIMES = {
 
 
 def _engram_config(**overrides):
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
     config = dict(
         engram_layer_ids=list(_ENGRAM_LAYERS),
         engram_max_ngram_size=3,
@@ -463,9 +465,14 @@ def _engram_config(**overrides):
         vocab_size=_ENGRAM_VOCAB,
         hidden_size=96,
         hc_mult=4,
+        enable_ihc=True,
+        num_hidden_layers=max(_ENGRAM_LAYERS),
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
     )
     config.update(overrides)
-    return SimpleNamespace(**config)
+    return HYV4FlashConfig(**config)
 
 
 def _hash_state():
@@ -473,7 +480,7 @@ def _hash_state():
 
     with torch.device("cuda"):
         state = FlashNgramHashState(_engram_config())
-    # A short map: ids past it keep their own id, as for added tokens.
+    # A short map: ids past it hash as the pad id.
     state.load_lookup(torch.randint(0, 40, (_ENGRAM_VOCAB - 4,), dtype=torch.int32))
     state.visual_token_ids = (11, 12)
     return state
@@ -559,6 +566,20 @@ def test_engram_head_range_partitions_heads(sizes, tp):
     assert ranges[0][0] == 0 and ranges[-1][1] == len(sizes)
     assert all(lo < hi for lo, hi in ranges)
     assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
+
+
+def test_engram_lookup_hashes_ids_past_the_map_as_pad():
+    """Ids past the frozen map read as the pad id, as in the reference."""
+    from vllm.models.hy_v4_flash.common.engram import FlashEngramLayout
+
+    layout = FlashEngramLayout(_engram_config())
+    lookup = torch.arange(_ENGRAM_VOCAB - 4)
+    assert layout.load_lookup(lookup)
+
+    pad = layout.token_map[layout.pad_token_id]
+    assert layout.token_map == lookup.tolist() + [pad] * 4
+    bound = torch.iinfo(torch.int64).max
+    assert max(layout.token_map) * int(layout.multipliers.max()) <= bound
 
 
 def _engram_checkpoint(config, sizes, head_dim, fp8):
@@ -651,30 +672,39 @@ def _engram_reference(weights, hidden, hashes, hc, head_dim):
     ids=["fp8", "bf16", "fp8-uva"],
 )
 def test_engram_layer_matches_reference(
-    num_tokens, fp8, cpu_offload, dist_init, default_vllm_config
+    num_tokens, fp8, cpu_offload, dist_init, tmp_path
 ):
     """A checkpoint-loaded Engram layer matches the eager math, passes
     rows without live buckets through bit-exactly, and zeroes dead heads."""
+    from vllm.config import (
+        EngramConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
     from vllm.models.hy_v4_flash.common.engram import FlashEngram, FlashEngramLayout
     from vllm.utils.platform_utils import is_uva_available
 
     if cpu_offload and not is_uva_available():
         pytest.skip("Engram CPU offload requires UVA")
-    config = _engram_config(engram_fp8_embedding=fp8)
+    checkpoint_config = _engram_config(engram_fp8_embedding=fp8)
+    checkpoint_config.architectures = ["HYV4FlashForCausalLM"]
+    checkpoint_config.save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        engram_config=EngramConfig(cpu_offload=cpu_offload),
+    )
+    config = vllm_config.model_config.hf_text_config
     layout = FlashEngramLayout(config)
     layer_id = _ENGRAM_LAYERS[1]
     sizes = [p for order in _ENGRAM_PRIMES[str(layer_id)] for p in order]
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=config),
-        engram_config=SimpleNamespace(
-            disk_offload=False,
-            embedding_across_dp=False,
-            dp_shared_memory=False,
-            cpu_offload=cpu_offload,
-        ),
-        load_config=SimpleNamespace(load_format="auto"),
-    )
-    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
         layer = FlashEngram(vllm_config, layout, layer_id, "engram")
     weights = _engram_checkpoint(config, sizes, layout.head_dim, fp8)
     for name, value in weights.items():
@@ -853,6 +883,112 @@ def test_amd_select_groups_matches_per_row_topk(width, budget):
     assert out.dtype == torch.int32
     assert torch.equal(out.cpu(), expected)
     assert select_groups(logits[:0], upper[:0], budget).shape == (0, budget)
+
+
+def _select_reference(logits, upper, budget):
+    """Per row: the `budget` highest scores below the bound, equal scores by
+    lowest column, never -inf; columns ascending, then -1."""
+    rows, width = logits.shape
+    expected = torch.full((rows, budget), -1, dtype=torch.int32)
+    for row in range(rows):
+        bound = min(max(int(upper[row]), 0), width)
+        scores = logits[row, :bound].cpu().double()
+        order = scores.sort(descending=True, stable=True).indices[:budget]
+        chosen = order[scores[order] != -torch.inf].sort().values
+        expected[row, : chosen.numel()] = chosen.int()
+    return expected
+
+
+def _select_scores(kind, rows, width):
+    scores = torch.randn(rows, width, device="cuda")
+    if kind == "relu":
+        return scores.clamp_min(0) * torch.rand_like(scores)
+    if kind == "ties":
+        return torch.randint(0, 5, (rows, width), device="cuda").float()
+    if kind == "neg_inf":
+        return scores.masked_fill(torch.rand_like(scores) < 0.3, -torch.inf)
+    if kind == "few_finite":
+        return scores.masked_fill(torch.rand_like(scores) < 0.99, -torch.inf)
+    return scores
+
+
+def _select_bounds(rows, width, budget):
+    upper = torch.randint(0, width + 50, (rows,), device="cuda").int()
+    edges = [width, 0, 1, budget - 1, budget, budget + 1, width + 50, width // 2]
+    upper[: len(edges)] = torch.tensor(edges)
+    return upper
+
+
+@requires_rocm
+@pytest.mark.parametrize(
+    "width,budget",
+    [(200, 511), (6144, 511), (32768, 511), (262144, 511), (32768, 7)],
+)
+@pytest.mark.parametrize("kind", ["distinct", "relu", "ties", "neg_inf", "few_finite"])
+def test_amd_select_groups_triton_matches_per_row_reference(width, budget, kind):
+    """Rows keep their highest-scoring groups below the bound in ascending
+    order, equal scores by lowest column and never -inf, over one to three
+    ranking passes."""
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import select_groups_triton
+
+    rows = 12
+    upper = _select_bounds(rows, width, budget)
+    logits = _select_scores(kind, rows, width)
+    columns = torch.arange(width, device="cuda")
+    # The paged logits kernel leaves arbitrary scores past each row's bound.
+    logits.masked_fill_(columns[None] >= upper[:, None], 1e30)
+    scores, bounds = logits.clone(), upper.clone()
+
+    out = select_groups_triton(logits, upper, budget)
+
+    assert out.dtype == torch.int32 and out.shape == (rows, budget)
+    assert torch.equal(out.cpu(), _select_reference(scores, bounds, budget))
+    assert torch.equal(logits, scores) and torch.equal(upper, bounds)
+    assert torch.equal(out, select_groups_triton(logits, upper, budget))
+
+
+@requires_rocm
+def test_amd_select_groups_triton_handles_empty_inputs():
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import select_groups_triton
+
+    logits = torch.randn(3, 6144, device="cuda")
+    upper = torch.full((3,), 6144, dtype=torch.int32, device="cuda")
+    assert select_groups_triton(logits[:0], upper[:0], 511).shape == (0, 511)
+    assert torch.all(select_groups_triton(logits[:, :0], upper, 511) == -1)
+    nowhere = select_groups_triton(logits, torch.zeros_like(upper), 511)
+    assert nowhere.shape == (3, 511) and torch.all(nowhere == -1)
+
+
+@requires_rocm
+@pytest.mark.parametrize("width", [6144, 32768])
+def test_amd_select_groups_triton_replays_under_cuda_graph(width):
+    """A captured selection replays new scores and bounds like eager execution."""
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import select_groups_triton
+
+    rows, budget = 32, 511
+
+    def inputs(kind):
+        return {
+            "logits": _select_scores(kind, rows, width),
+            "upper": _select_bounds(rows, width, budget),
+        }
+
+    static = inputs("distinct")
+    select_groups_triton(static["logits"], static["upper"], budget)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = select_groups_triton(static["logits"], static["upper"], budget)
+    for kind in ("relu", "neg_inf"):
+        fresh = inputs(kind)
+        for name, tensor in fresh.items():
+            static[name].copy_(tensor)
+        graph.replay()
+        assert torch.equal(
+            out, select_groups_triton(fresh["logits"], fresh["upper"], budget)
+        )
+        expected = _select_reference(fresh["logits"], fresh["upper"], budget)
+        assert torch.equal(out.cpu(), expected)
 
 
 @requires_rocm

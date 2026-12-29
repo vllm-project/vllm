@@ -86,7 +86,7 @@ downloads only that subfolder of the target:
 
 ```python
 llm = LLM(
-    model="ibm-granite/granite-for-docling-2b",
+    model="<org>/<model-with-eagle3-subfolder>",
     speculative_config={
         "method": "eagle3",
         "subfolder": "eagle3",

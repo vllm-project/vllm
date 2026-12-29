@@ -345,7 +345,7 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
 
     group = MagicMock(world_size=2)
     monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
-    direct_a2a = MagicMock(max_num_tokens=16)
+    direct_a2a = MagicMock(max_num_tokens=16, cutedsl_counters=None)
     direct_query = MagicMock(max_num_tokens=16)
     direct_kv = MagicMock()
     monkeypatch.setattr(
@@ -533,9 +533,7 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
-        sparse_mla,
-        "get_dcp_group",
-        lambda: MagicMock(world_size=2),
+        "vllm.distributed.parallel_state._DCP", MagicMock(world_size=2, rank_in_group=0)
     )
     monkeypatch.setattr(
         sparse_mla,
@@ -544,7 +542,8 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     )
 
     manager = object.__new__(dcp.MLADCPManager)
-    manager.init_kv_gather = MagicMock()
+    init_kv_gather = MagicMock()
+    monkeypatch.setattr(manager, "init_kv_gather", init_kv_gather)
     layer = MagicMock(dcp_manager=manager, use_shardq=False)
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
@@ -558,6 +557,7 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     config.parallel_config.cp_kv_cache_interleave_size = 1
     config.compilation_config.static_forward_context = {"layer": layer}
 
+    builder: sparse_mla.SparseMLACommonMetadataBuilder
     builder = sparse_mla.SparseMLACommonMetadataBuilder(
         MagicMock(),
         ["layer"],
@@ -566,7 +566,7 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     )
 
     assert builder.dcp_manager is manager
-    manager.init_kv_gather.assert_called_once_with(
+    init_kv_gather.assert_called_once_with(
         builder.chunked_prefill_workspace,
         builder.chunked_prefill_workspace_size,
     )
