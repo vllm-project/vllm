@@ -39,6 +39,7 @@ from vllm.model_executor.models.deepseek_v2 import (
 from vllm.model_executor.models.utils import (
     compute_skip_topk_layers,
     extract_layer_index,
+    pp_splits_layer_sharing,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
@@ -202,6 +203,21 @@ class DeepseekV32Attention(MLAAttention):
             )
 
         parallel_config = vllm_config.parallel_config
+        # Under DCP, layers sharing top-k must all read ShardQ's compact per-rank
+        # rows, but PP transports send top-k as equal on every TP rank, and a
+        # layer without a quantized KV cache does not run DCP ShardQ.
+        keeps_dcp_path = (
+            parallel_config.decode_context_parallel_size > 1
+            and bool(skip_topk_layers)
+            and (
+                bool(cache_config.kv_cache_dtype_skip_layers)
+                or pp_splits_layer_sharing(
+                    config.num_hidden_layers,
+                    range(config.num_hidden_layers),
+                    skip_topk_layers,
+                )
+            )
+        )
         super().__init__(
             num_heads=num_local_heads,
             scale=scaling,
@@ -220,13 +236,8 @@ class DeepseekV32Attention(MLAAttention):
             index_group_builder=index_group_builder,
             attn_backend=attn_backend,
             # MTP draft steps reuse each token slot's top-k, which ShardQ's
-            # compact per-rank layout would break. Under DCP only indexer layers
-            # gather their MLA context, so shared-top-k models keep the DCP path.
-            shardq_eligible=not is_mtp_layer
-            and (
-                vllm_config.parallel_config.decode_context_parallel_size == 1
-                or not skip_topk_layers
-            ),
+            # compact per-rank layout would break.
+            shardq_eligible=not is_mtp_layer and not keeps_dcp_path,
         )
 
         self.sequence_parallel_moe = (

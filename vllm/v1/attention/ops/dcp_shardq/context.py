@@ -8,9 +8,10 @@ partials across ranks. When the DCP group is the TP group, it can instead run
 as a TP ShardQ step (vllm.v1.attention.ops.shardq): per layer, the indexer
 pushes every rank's KV shard of the step's prefill requests (MLA and indexer
 pages) into every rank's symmetric-memory workspace, then each rank scores and
-attends its slice of the query tokens with all heads over that context. The
-MLA layer writes the new tokens' MLA KV, which every rank computes, into its
-own workspace.
+attends its slice of the query tokens with all heads over that context. A layer
+without an indexer (reusing an earlier layer's top-k) pushes its MLA pages
+itself. The MLA layer writes the new tokens' MLA KV, which every rank computes,
+into its own workspace.
 
 The step's leading decodes keep the DCP path. A step whose prefill requests do
 not fit the workspace (`max_model_len` tokens plus a page per request) takes
@@ -58,13 +59,14 @@ DcpShardQPlanner = Callable[
 
 def _token_bytes(spec: KVCacheSpec, mla_layer: "MLAAttention") -> tuple[int, int]:
     """(MLA, indexer) cache bytes per token of a layer DCP ShardQ can gather,
-    or (0, 0): one-byte MLA entries in blocks of whole pages, and an indexer."""
+    or (0, 0): one-byte MLA entries in blocks of whole pages. A layer reusing
+    another layer's top-k has no indexer bytes."""
     index_bytes = mla_layer.shardq_index_entry_bytes
     if (
         not isinstance(spec, MLAAttentionSpec)
         or get_dtype_size(spec.dtype) != 1
         or spec.block_size % PAGE_TOKENS
-        or index_bytes % 16 != INDEX_SCALE_BYTES
+        or (index_bytes and index_bytes % 16 != INDEX_SCALE_BYTES)
     ):
         return 0, 0
     return spec.state_content_size_bytes, index_bytes
@@ -124,7 +126,8 @@ def reserve_dcp_shardq(mla_layer: "MLAAttention", device: torch.device) -> None:
     mla_bytes, index_bytes = _token_bytes(
         mla_layer.get_kv_cache_config(vllm_config).spec, mla_layer
     )
-    if not mla_bytes:
+    if not index_bytes:
+        # The layer whose top-k this one reuses allocates the workspace.
         return
     _workspace(
         workspace_pages(vllm_config) * PAGE_TOKENS * (mla_bytes + index_bytes), device
@@ -219,12 +222,13 @@ class DcpShardQContext:
         self,
         mla_cache: torch.Tensor,
         mla_block_table: torch.Tensor,
-        index_cache: torch.Tensor,
-        index_block_table: torch.Tensor,
+        index_cache: torch.Tensor | None,
+        index_block_table: torch.Tensor | None,
         dst_addrs: torch.Tensor,
     ) -> None:
         """Copy this rank's KV shard of the prefill requests from one layer's
-        DCP-local caches into the workspaces at `dst_addrs`."""
+        DCP-local caches (the MLA cache alone without `index_cache`) into the
+        workspaces at `dst_addrs`."""
         if self.max_local_pages:
             # gather imports cutlass, so import it only on the SM100 path.
             from vllm.v1.attention.ops.dcp_shardq.gather import (
@@ -236,7 +240,9 @@ class DcpShardQContext:
                 mla_cache=mla_cache,
                 mla_block_table=mla_block_table[first:],
                 index_cache=index_cache,
-                index_block_table=index_block_table[first:],
+                index_block_table=(
+                    None if index_block_table is None else index_block_table[first:]
+                ),
                 seq_lens=self.seq_lens,
                 query_start_loc=self.query_start_loc,
                 dst_block_table=self.block_table[first:],
@@ -256,6 +262,22 @@ class DcpShardQContext:
         """Push this rank's KV shard of one layer into every rank's workspace
         and return the workspace's indexer view once every shard landed."""
         index_view = self.index_view(index_cache)
+        self._exchange(mla_cache, mla_block_table, index_cache, index_block_table)
+        return index_view
+
+    def gather_without_index(
+        self, mla_cache: torch.Tensor, mla_block_table: torch.Tensor
+    ) -> None:
+        """`gather` for a layer without an indexer: its MLA pages alone."""
+        self._exchange(mla_cache, mla_block_table, None, None)
+
+    def _exchange(
+        self,
+        mla_cache: torch.Tensor,
+        mla_block_table: torch.Tensor,
+        index_cache: torch.Tensor | None,
+        index_block_table: torch.Tensor | None,
+    ) -> None:
         buffer = _workspace_buffer
         assert buffer is not None
         # Peers may still read the previous layer from their workspaces.
@@ -264,7 +286,6 @@ class DcpShardQContext:
             mla_cache, mla_block_table, index_cache, index_block_table, buffer.peer_ptrs
         )
         buffer.handle.barrier()
-        return index_view
 
 
 def build_dcp_shardq_context(
