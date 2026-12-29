@@ -41,6 +41,7 @@ from vllm.models.nemotron_shortcut.nvidia.moe.runner import (
     NemotronShortcutMoERunner,
     StagedDispatch,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import SdsaPagesMetadata
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
@@ -113,7 +114,7 @@ class NemotronShortcutMoE(nn.Module):
     ) -> None:
         super().__init__()
         self.routed_scaling_factor = config.routed_scaling_factor
-        self.mask_unread = False
+        self.draft_prefill: tuple[str, torch.Tensor] | None = None
         self.top_k = config.num_experts_per_tok
         # route_logit_space as one kernel (bitwise equal); the batch-invariant
         # mode's sorted ids keep the torch ops.
@@ -210,18 +211,24 @@ class NemotronShortcutMoE(nn.Module):
         other routers give them (`VLLM_MOE_SKIP_PADDING`)."""
         num_tokens = gating_output.shape[0]
         pad = get_moe_padding_mask(num_tokens)
-        rows = get_forward_context().draft_prefill_rows if self.mask_unread else None
-        # Skip masking small prefills where padding can dominate the index list.
         if (
-            rows is not None
-            and num_tokens > rows.numel()
+            self.draft_prefill is not None
             and envs.VLLM_MOE_SKIP_PADDING
             and self.runner.overlaps_transport
             and not self.runner.do_naive_dispatch_combine
         ):
-            unread = rows.new_ones((num_tokens,), dtype=torch.bool)
-            unread.index_fill_(0, rows, False)
-            pad = unread if pad is None else pad | unread
+            name, rows = self.draft_prefill
+            metadata = get_forward_context().attn_metadata
+            layer = metadata.get(name) if isinstance(metadata, dict) else None
+            # Draft decode has one query token per request, even with graph padding.
+            if (
+                isinstance(layer, SdsaPagesMetadata)
+                and layer.max_query_len > 1
+                and num_tokens > rows.numel()
+            ):
+                unread = rows.new_ones((num_tokens,), dtype=torch.bool)
+                unread.index_fill_(0, rows, False)
+                pad = unread if pad is None else pad | unread
         if pad is not None:
             logger.info_once(
                 "Nemotron Shortcut MoE: CUDA graph and DP padding rows are routed "
