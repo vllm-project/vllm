@@ -550,12 +550,19 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
     assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
 
 
-def test_sync_load_budget_must_not_be_negative():
+@pytest.mark.parametrize(
+    "budget,match",
+    [
+        (-1, r"sync_load_budget_bytes \(-1\)"),
+        ("1GiB", "sync_load_budget_bytes must be an integer, got '1GiB'"),
+    ],
+)
+def test_invalid_sync_load_budget_is_rejected(budget, match):
     kv_cache_config = as_single_stage(_make_kv_cache_config())
-    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": -1})
+    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": budget})
     offloading_config = build_offloading_config(config, kv_cache_config)
 
-    with pytest.raises(ValueError, match=r"sync_load_budget_bytes \(-1\)"):
+    with pytest.raises(ValueError, match=match):
         SchedulerOffloadConfig.from_spec(
             MockOffloadingSpec(offloading_config), config, kv_cache_config
         )
@@ -1289,6 +1296,59 @@ def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroup]):
             [_uniform_group(_mla_spec(head_size=576), _mla_spec(tokens_per_state=2))],
             False,
             id="uniform-uncertifiable-inner",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    num_head_slots=2,
+                    state_content_bytes=4 * 128 * 4,
+                )
+            ),
+            False,
+            id="split-kv-head-slots",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    num_head_slots=2,
+                )
+            ),
+            False,
+            id="custom-num-head-slots",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    state_content_bytes=2 * 128 * 4,
+                )
+            ),
+            False,
+            id="custom-state-content-bytes",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=192,
+                    head_size_v=128,
+                    dtype=torch.float32,
+                )
+            ),
+            False,
+            id="asymmetric-kv-head-size",
         ),
     ],
 )

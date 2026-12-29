@@ -1069,6 +1069,8 @@ fn uses_server_default_temperature(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use clap::Parser;
 
     use super::*;
@@ -1160,7 +1162,7 @@ mod tests {
     fn test_self_timed_allows_concurrency_sweep_over_full_trace() {
         let mut args = base_timed_trace_args();
         args.extend(["--sweep-max-concurrency", "8,16"]);
-        assert!(BenchConfig::from_args(&parse_args(args)).is_ok());
+        BenchConfig::from_args(&parse_args(args)).unwrap();
     }
 
     fn ramp_up_args(start: &'static str, end: &'static str) -> Vec<&'static str> {
@@ -1321,10 +1323,10 @@ mod tests {
             "--speed-bench-dataset-subset",
             "throughput_8k",
         ]);
-        assert!(matches!(
+        assert_matches!(
             args.speed_bench_config,
             crate::cli::SpeedBenchConfig::Throughput8k
-        ));
+        );
         assert_eq!(args.speed_bench_output_len, 4096);
     }
 
@@ -1337,7 +1339,7 @@ mod tests {
         };
         assert!(with(&["--dataset-name", "random"]).unwrap().prompt_token_ids);
         assert!(with(&["--dataset-name", "speed-bench"]).unwrap().prompt_token_ids);
-        assert!(with(&["--dataset-name", "random", "--backend", "openai-embeddings"]).is_ok());
+        with(&["--dataset-name", "random", "--backend", "openai-embeddings"]).unwrap();
 
         let rejects = |extra: &[&'static str], needle: &str| match with(extra) {
             Err(BenchError::Config(msg)) => assert!(msg.contains(needle), "{msg}"),
@@ -1427,7 +1429,7 @@ mod tests {
             "0.6",
         ]);
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1440,7 +1442,7 @@ mod tests {
             "0.5",
         ]);
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1448,7 +1450,7 @@ mod tests {
         let mut args = base_multi_turn_args();
         args.extend(["--multi-turn-prefix-global-ratio", "1.5"]);
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1466,7 +1468,7 @@ mod tests {
             "0.1",
         ];
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1607,7 +1609,7 @@ mod tests {
         let mut args = base_multi_turn_args();
         args.extend(["--sweep-summary-percentiles", "101"]);
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1644,7 +1646,7 @@ mod tests {
         ];
         let args = parse_args(args);
 
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1696,7 +1698,7 @@ mod tests {
             "--dataset-path",
             "workload.jsonl",
         ]);
-        assert!(BenchConfig::from_args(&args).is_ok());
+        BenchConfig::from_args(&args).unwrap();
     }
 
     #[test]
@@ -1772,9 +1774,9 @@ mod tests {
     fn test_range_ratio_rejects_old_default_with_hint() {
         let err = RangeRatio::parse("1.0").unwrap_err().to_string();
         assert!(err.contains("semantics now match Python"), "got: {err}");
-        assert!(RangeRatio::parse("-0.1").is_err());
-        assert!(RangeRatio::parse("{\"input\": 0.1}").is_err());
-        assert!(RangeRatio::parse("abc").is_err());
+        RangeRatio::parse("-0.1").unwrap_err();
+        RangeRatio::parse("{\"input\": 0.1}").unwrap_err();
+        RangeRatio::parse("abc").unwrap_err();
     }
 
     #[test]
@@ -1804,6 +1806,6 @@ mod tests {
                 with_uuid: true
             })
         );
-        assert!(parse("vllm-bench --model m --random-mm-share-image-uuid").is_err());
+        parse("vllm-bench --model m --random-mm-share-image-uuid").unwrap_err();
     }
 }
