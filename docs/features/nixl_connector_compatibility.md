@@ -79,9 +79,10 @@ TP2 D is rejected, while TP2 P → TP1 D is accepted.
 
 Models with circular buffers require matching P/D block sizes
 and ring capacities. If the defaults differ, set the same `--block-size` on
-both instances. For Qwen3.8-Flash-Next, the ring capacity also depends on
-`num_speculative_tokens`. For Step5, it also depends on `--tensor-parallel-size`,
-so P and D may need the same TP size.
+both instances. For Qwen3.8-Flash-Next, Ling (Bailing V3), GLM5Next, HY V4 Flash
+and DeepSeek V4.1, the ring capacity also depends on `num_speculative_tokens`.
+For Step5, it also depends on `--tensor-parallel-size`, so P and D may need the
+same TP size.
 
 ## Configuration Notes
 
@@ -111,7 +112,9 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - `block-size` (heterogeneous block size, subject to restrictions above)
 - Number of KV cache blocks (determined by available memory on each instance)
 - `num_speculative_tokens` (draft depths may differ only if the resulting
-  cache layouts, including ring capacities, are compatible)
+  cache layouts, including ring capacities, are compatible, and both sides
+  recompute the same number of prompt tokens; for multi-module MTP models that
+  number depends on the depth, so use the same depth on P and D)
 - Draft-model `attention_backend` (each instance auto-selects independently; the
   resulting KV block layout is validated at handshake time rather than via the
   compatibility hash)

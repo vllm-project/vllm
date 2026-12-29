@@ -598,6 +598,108 @@ def test_compare_group_handles_huge_producer_block_size(sent_value, expected_bad
     assert sched._compare_group(pending, expected, 0, skipped=False) == expected_bad
 
 
+def _compare_load(
+    config: KVCacheConfig,
+    sent: int,
+    loaded: int,
+    sent_group: tuple[int, int, list[int]],
+    values: list[int],
+) -> tuple[dict[int, list[int]], list[str]]:
+    """Compare a load of `loaded` tokens whose blocks sum to `values` with the
+    block size, start and sums P sent after `sent` tokens. Returns the
+    mismatching block positions and why the group could not be compared."""
+    scheduler = _cpu_scheduler(config)
+    blocks = scheduler._blocks(
+        KVCacheBlocks(([KVCacheBlock(block_id=i + 1) for i in range(len(values))],)),
+        0,
+        loaded,
+        sent,
+    )
+    checksums = {
+        0: KVChecksumGroup(
+            start=blocks.groups[0][0],
+            replica_keys=[(1, 0)],
+            values=np.array(values, dtype=np.uint64)[:, None],
+        )
+    }
+    record = KVChecksumRecord(
+        rank=(0, 0, 0),
+        fingerprints={0: 999},
+        skipped_groups=frozenset(),
+        checksums={"req": checksums},
+    )
+    block_size, start, sent_values = sent_group
+    sums = np.array(sent_values, dtype=np.uint64)
+    pending = _Pending(
+        blocks=blocks,
+        expected=KVChecksumPayload(1, sent, {0: (999, block_size, start, sums)}),
+        reports={record.rank: (checksums, record)},
+    )
+    mismatches, unverified = scheduler._compare(pending)
+    return mismatches, [e.reason for e in unverified]
+
+
+def _ring_config(block_size: int) -> KVCacheConfig:
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    config = _kv_cache_config(HEADS, LAYERS)
+    config.kv_cache_groups = [
+        make_kv_cache_group(
+            LAYERS, spec, manager_config=CircularBufferManager.config(compress_ratio=4)
+        )
+    ]
+    return config
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("p_ring", "d_ring", "sent_start"), [(8, 16, 207), (16, 8, 103)]
+)
+def test_ring_capacity_mismatch_is_reported_unit(p_ring, d_ring, sent_start):
+    """Also when D's last turn starts in the middle of P's larger one."""
+    assert _compare_load(
+        _ring_config(d_ring), 1661, 1661, (p_ring, sent_start, [123]), [123]
+    ) == ({}, ["ring capacities differ"])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("sent", "loaded", "sent_start", "sent_values", "reason"),
+    [
+        # The extra block would hide that D's open group is in turn 207.
+        (1665, 1663, 207, [555, 123], "invalid ring checksum span"),
+        (0, 5, 0, [123], "producer checksums do not cover all loaded blocks"),
+    ],
+)
+def test_ring_payload_fails_closed_unit(sent, loaded, sent_start, sent_values, reason):
+    assert _compare_load(
+        _ring_config(8), sent, loaded, (8, sent_start, sent_values), [123]
+    ) == ({}, [reason])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("last_sum", [6, 99])
+@pytest.mark.parametrize(("sent", "loaded"), [(321, 322), (322, 321)])
+def test_partial_last_block_fails_closed_unit(sent, loaded, last_sum):
+    """With other MTP depths on P and D, the last block can hold other tokens.
+    The five full blocks before it match, but do not verify the load."""
+    assert _compare_load(
+        _kv_cache_config(HEADS, LAYERS, block_size=64),
+        sent,
+        loaded,
+        (64, 0, [1, 2, 3, 4, 5, last_sum]),
+        [1, 2, 3, 4, 5, 6],
+    ) == ({}, ["producer checksums do not cover all loaded blocks"])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("compress_ratio", [0, -1])
+def test_ring_rejects_non_positive_compress_ratio(compress_ratio):
+    with pytest.raises(ValueError, match="compress_ratio must be positive"):
+        CircularBufferManager.config(compress_ratio=compress_ratio)
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     ("values", "start", "block_size", "chunk_size", "num_tokens", "expected"),

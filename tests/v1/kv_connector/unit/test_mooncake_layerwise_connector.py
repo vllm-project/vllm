@@ -31,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     MambaManager,
+    SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
@@ -1192,6 +1193,16 @@ def test_layerwise_rejects_hisparse(role):
     cache.hisparse_host_num_blocks = 64
     with pytest.raises(ValueError, match="HiSparse"):
         MooncakeConnector(config, KVConnectorRole.SCHEDULER, cache)
+
+
+@pytest.mark.parametrize("compress_ratio", [None, 4])
+def test_layerwise_ring_signature_ignores_compress_ratio(compress_ratio):
+    """Peers from before `compress_ratio` sign a ring with empty parameters."""
+    policy = repr(("CircularBufferManager", SingleTypeKVCacheManager.Params()))
+    config = CircularBufferManager.config(compress_ratio=compress_ratio)
+    with _layerwise_copy_worker(manager_config=config, register=False) as worker:
+        signature = worker._spec_signature("model.layers.0.self_attn")
+    assert signature.startswith(policy[:-1])
 
 
 def test_layerwise_validates_kernel_split_on_remapped_remote_group():

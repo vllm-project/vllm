@@ -49,7 +49,12 @@ def validate_csa_linear_push_tp(prefill_tp_size: int, decode_tp_size: int) -> No
     They all register with that rank under one transfer id, but it serves one
     registration per id: its writes can reach a D rank that does not expect
     them yet, and the other registrations are never released (#78559).
+
+    The peer's size comes unchecked from the request's `kv_transfer_params`.
     """
+    for label, size in (("prefill", prefill_tp_size), ("decode", decode_tp_size)):
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ValueError(f"Invalid {label} TP size: {size!r}.")
     if prefill_tp_size < decode_tp_size:
         raise NotImplementedError(
             "NixlPushConnector does not support CSA-linear models with decode "

@@ -1297,6 +1297,24 @@ class NixlBaseConnectorWorker:
                 f"remote: {metadata.kv_cache_layout}."
             )
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        remote_groups = metadata.region_group_ids
+        for remote, layer_names in enumerate(metadata.region_members):
+            for name in layer_names:
+                local_group = group_by_layer.get(name)
+                if local_group is None:
+                    continue
+                remote_group = metadata.layer_group_ids.get(name)
+                if remote_group is None:
+                    remote_group = (
+                        remote_groups[remote] if remote_groups else local_group
+                    )
+                if remote_group != local_group:
+                    # P rejects this too, but only logs it.
+                    raise NotImplementedError(
+                        "NixlPushConnector does not support different producer and "
+                        f"consumer cache-group layouts (layer {name!r}: local group "
+                        f"{local_group}, remote group {remote_group})."
+                    )
         regions = {
             (self._region_by_layer[name], group_by_layer[name])
             for layer_names in metadata.region_members
@@ -1452,8 +1470,8 @@ class NixlBaseConnectorWorker:
         Returns the `Future` if a handshake is pending (or was just
         started), or `None` if the handshake already completed
         successfully.  Callers can attach per-request callbacks to the
-        returned future, which has already failed if the TP sizes do not
-        support this push direction.
+        returned future, which has already failed if the TP sizes are invalid
+        or do not support this push direction.
         Failures to handshake are logged and the request is marked as failed.
         """
         self._evict_stale_engines()
@@ -1462,7 +1480,7 @@ class NixlBaseConnectorWorker:
             try:
                 # A handshake for the other direction does not cover this one.
                 self._validate_push_tp(tp_size, notif_agents_only)
-            except NotImplementedError as e:
+            except (NotImplementedError, ValueError) as e:
                 self._record_failed_handshake(engine_id, e)
                 fut = Future()
                 fut.set_exception(e)

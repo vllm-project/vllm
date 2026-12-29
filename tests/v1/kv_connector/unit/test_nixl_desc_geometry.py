@@ -43,6 +43,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    HeartbeatInfo,
     NixlAgentMetadata,
     NixlConnectorMetadata,
 )
@@ -2409,6 +2410,25 @@ def _make_push_worker(engine_id: str, tp_size: int, tp_rank: int = 0, kv_heads=2
     )
 
 
+def _assert_registration_fails(decoder, port, prefill_tp_size):
+    """D fails a request for "prefiller" without registering it with P."""
+    with patch.object(decoder.nixl_wrapper, "send_notif") as send_notif:
+        decoder._reg_send_inbox.put(
+            (
+                "req",
+                {
+                    "remote_engine_id": "prefiller",
+                    "remote_host": "127.0.0.1",
+                    "remote_port": port,
+                    "remote_tp_size": prefill_tp_size,
+                },
+            )
+        )
+        decoder._push_writer_wake.set()
+        assert decoder._failed_recv_reqs.get(timeout=4) == "req"
+        send_notif.assert_not_called()
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     ("p_tp", "d_tp", "kv_heads"), [(1, 2, 2), (1, 2, 4), (2, 4, 2)]
@@ -2428,22 +2448,8 @@ def test_csa_linear_push_rejects_decode_tp_above_prefill_tp(
         elif handshake == "pending":
             worker._handshake_futures[peer] = Future()
     try:
-        with patch.object(decoder.nixl_wrapper, "send_notif") as send_notif:
-            # Nothing listens on the port: the check comes before any traffic.
-            decoder._reg_send_inbox.put(
-                (
-                    "req",
-                    {
-                        "remote_engine_id": "prefiller",
-                        "remote_host": "127.0.0.1",
-                        "remote_port": get_open_port(),
-                        "remote_tp_size": p_tp,
-                    },
-                )
-            )
-            decoder._push_writer_wake.set()
-            assert decoder._failed_recv_reqs.get(timeout=4) == "req"
-            send_notif.assert_not_called()
+        # Nothing listens on the port: the check comes before any traffic.
+        _assert_registration_fails(decoder, get_open_port(), p_tp)
         future = prefiller._ensure_handshake(
             "decoder", "127.0.0.1", get_open_port(), d_tp
         )
@@ -2453,6 +2459,36 @@ def test_csa_linear_push_rejects_decode_tp_above_prefill_tp(
             assert len(worker.xfer_stats.data["num_failed_handshakes"]) == 1
             assert bool(worker._remote_agents) == (handshake == "done")
             assert not worker.nixl_wrapper.remote_agents
+    finally:
+        decoder.shutdown()
+        prefiller.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("tp_size", ["2", 0, False, None])
+def test_csa_linear_push_rejects_invalid_tp_size(tp_size):
+    """The peer's TP size comes unchecked from the request. A bad one fails
+    that request, not the engine step or the writer thread."""
+    decoder = _make_push_worker("decoder", 1)
+    prefiller = _make_push_worker("prefiller", 1)
+    host, port = "127.0.0.1", get_open_port()
+    heartbeat = NixlConnectorMetadata()
+    heartbeat.heartbeat_by_engine = {
+        "prefiller": HeartbeatInfo({"req"}, host, port, tp_size)
+    }
+    try:
+        decoder._send_heartbeats(heartbeat)
+        assert len(decoder.xfer_stats.data["num_failed_handshakes"]) == 1
+        _assert_registration_fails(decoder, port, tp_size)
+        for worker, peer, side in (
+            (decoder, "prefiller", "prefill"),
+            (prefiller, "decoder", "decode"),
+        ):
+            future = worker._ensure_handshake(
+                peer, host, port, tp_size, notif_agents_only=worker is decoder
+            )
+            with pytest.raises(ValueError, match=f"Invalid {side} TP size"):
+                future.result(timeout=4)
     finally:
         decoder.shutdown()
         prefiller.shutdown()
@@ -2489,41 +2525,38 @@ def test_csa_linear_push_handshakes_with_other_tp_sizes(p_tp, d_tp):
 
 
 @pytest.mark.cpu_test
-def test_push_rejects_another_kv_cache_layout_before_registering():
-    """P cannot write into blocks of another layout, so D must fail the request
-    instead of registering it and waiting."""
+@pytest.mark.parametrize(
+    ("field", "error"),
+    [
+        ("kv_cache_layout", "same KV cache layout"),
+        ("layer_group_ids", "cache-group layouts .*'mamba.ple': local group 3"),
+    ],
+)
+def test_push_rejects_another_cache_plan_before_registering(field, error):
+    """P cannot write into blocks of another layout or of other cache groups,
+    so D must fail the request instead of registering it and waiting."""
     decoder = _make_push_worker("decoder", 1)
     prefiller = _make_push_worker("prefiller", 1)
     payload = prefiller.xfer_handshake_metadata
     metadata = msgspec.msgpack.decode(
         payload.agent_metadata_bytes, type=NixlAgentMetadata
     )
-    assert metadata.kv_cache_layout != "BLHNC"
-    metadata.kv_cache_layout = "BLHNC"
+    # P packs both Mamba layers into one group, D into two.
+    value = {
+        "kv_cache_layout": "BLHNC",
+        "layer_group_ids": {**metadata.layer_group_ids, "mamba.ple": 2},
+    }[field]
+    assert getattr(metadata, field) != value
+    setattr(metadata, field, value)
     payload = replace(payload, agent_metadata_bytes=msgspec.msgpack.encode(metadata))
     encoded = {(0, 0): msgspec.msgpack.encode(payload)}
     try:
-        with pytest.raises(NotImplementedError, match="same KV cache layout"):
+        with pytest.raises(NotImplementedError, match=error):
             decoder._add_notif_only_remote_agent(metadata, 0, 1)
-        with (
-            _handshake_listener(encoded) as port,
-            patch.object(decoder.nixl_wrapper, "send_notif") as send_notif,
-        ):
-            decoder._reg_send_inbox.put(
-                (
-                    "req",
-                    {
-                        "remote_engine_id": "prefiller",
-                        "remote_host": "127.0.0.1",
-                        "remote_port": port,
-                        "remote_tp_size": 1,
-                    },
-                )
-            )
-            decoder._push_writer_wake.set()
-            assert decoder._failed_recv_reqs.get(timeout=4) == "req"
-            send_notif.assert_not_called()
+        with _handshake_listener(encoded) as port:
+            _assert_registration_fails(decoder, port, 1)
         assert not decoder._remote_agents
+        assert not decoder._push_senders
         assert not decoder.nixl_wrapper.remote_agents
     finally:
         decoder.shutdown()

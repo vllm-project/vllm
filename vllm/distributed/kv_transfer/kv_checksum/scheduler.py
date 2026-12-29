@@ -580,10 +580,21 @@ class KVChecksumScheduler:
             )
         start, block_ids = pending.blocks.groups[group_id]
         group, block_size = self._groups[group_id]
-        is_mamba = isinstance(group.manager_config.params, MambaManager.Params)
+        params = group.manager_config.params
+        is_mamba = isinstance(params, MambaManager.Params)
         if is_mamba:
             # One state per block, not per token.
             block_size = sent_block_size = 1
+        if (
+            isinstance(params, CircularBufferManager.Params)
+            and block_size != sent_block_size
+        ):
+            # The capacity decides each token's row.
+            raise _Unverified(
+                "ring capacities differ",
+                f"group {group_id}: {sent_block_size} on the producer, "
+                f"{block_size} on the consumer",
+            )
         chunk_size = max(block_size, sent_block_size)
         if chunk_size % min(block_size, sent_block_size):
             raise _Unverified(
@@ -600,23 +611,30 @@ class KVChecksumScheduler:
             )
         num_tokens = pending.blocks.num_tokens
         sent_num_tokens = expected.num_tokens
-        params = group.manager_config.params
+        if not is_mamba and sent_num_tokens < num_tokens:
+            raise _Unverified(
+                "producer checksums do not cover all loaded blocks",
+                f"group {group_id}: {sent_num_tokens} tokens on the producer, "
+                f"{num_tokens} on the consumer",
+            )
         if isinstance(params, CircularBufferManager.Params):
-            if block_size != sent_block_size:
-                # The capacity decides each token's row.
+            ring_start, ring_sent_tokens = _ring_span(
+                params, block_size, sent_num_tokens
+            )
+            if sent_start != ring_start or len(sent_values) != 1:
                 raise _Unverified(
-                    "ring capacities differ",
-                    f"group {group_id}: {sent_block_size} on the producer, "
-                    f"{block_size} on the consumer",
+                    "invalid ring checksum span",
+                    f"group {group_id}: {len(sent_values)} blocks from "
+                    f"{sent_start}, expected one at {ring_start}",
                 )
-            # D checks the rows P sent. They miss rows D loaded if P sent fewer
-            # tokens, or if D's open group is in an earlier turn than P's last.
+            # D checks the rows P sent. They miss rows D loaded if D's open
+            # group is in an earlier turn than P's last.
             ratio = params.compress_ratio
-            if sent_num_tokens < num_tokens or (
+            if (
                 ratio is not None
                 and block_size % ratio == 0
                 and num_tokens % ratio != 0
-                and num_tokens < sent_start * block_size
+                and num_tokens < ring_start * block_size
             ):
                 raise _Unverified(
                     "producer checksums do not cover all loaded blocks",
@@ -624,7 +642,7 @@ class KVChecksumScheduler:
                     f"the producer, {num_tokens} on the consumer",
                 )
             num_tokens = pending.blocks.ring_num_tokens[group_id]
-            _, sent_num_tokens = _ring_span(params, sent_block_size, sent_num_tokens)
+            sent_num_tokens = ring_sent_tokens
         sent_first, sent_sums = _chunk_sums(
             sent_values, sent_start, sent_block_size, chunk_size, sent_num_tokens
         )
@@ -652,6 +670,13 @@ class KVChecksumScheduler:
         ]
         if not chunks:
             raise _Unverified("a group has no block in common", f"group {group_id}")
+        if len(chunks) != num_chunks:
+            raise _Unverified(
+                "producer checksums do not cover all loaded blocks",
+                f"group {group_id}: the last block differs after "
+                f"{sent_num_tokens} tokens on the producer, {num_tokens} on the "
+                "consumer",
+            )
         index = np.array(chunks)
         bad = np.zeros(len(chunks), dtype=bool)
         for _, sums in checks:
