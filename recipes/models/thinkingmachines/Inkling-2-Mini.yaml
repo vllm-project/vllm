@@ -5,7 +5,7 @@ meta:
   provider: "Thinking Machines Lab"
   description: "Looped multimodal (text and image in, text out) MoE from Thinking Machines Lab with 26B total and 3.5B active parameters and up to 1M context: its 12 middle layers run three passes per token, each with its own KV cache and gated messages from the previous pass. Bundles a DSpark speculator."
   date_added: 2026-11-20
-  date_updated: 2026-12-14
+  date_updated: 2026-12-29
   difficulty: intermediate
   tasks:
     - multimodal
@@ -58,8 +58,7 @@ features:
       - "--speculative-config"
       - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
 
-opt_in_features:
-  - tool_calling
+opt_in_features: []
 
 variants:
   default:
@@ -156,7 +155,7 @@ guide: |
   (e.g., RX 9070 XT) serve text-only at TP2 with `HSA_ENABLE_IPC_MODE_LEGACY=0` and
   `--language-model-only --kv-cache-memory 2684354560`.
 
-  Tool calling uses the `inkling` tool-call parser (opt-in above).
+  Tool calling uses the `inkling` tool-call parser.
 
   ## Client Usage
 

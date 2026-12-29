@@ -234,6 +234,7 @@ mod tests {
 
     use tempfile::tempdir;
     use thiserror_ext::AsReport as _;
+    use vllm_llm::MmInputFormat;
     use vllm_text::Prompt;
     use vllm_text::tokenizer::DynTokenizer;
     use vllm_tokenizer::test_utils::TestTokenizer;
@@ -529,8 +530,9 @@ mod tests {
             r#"{"model_type":"deepseek_v4"}"#,
             "{}",
         );
-        let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
-            .with_reasoning_effort_map([("high".to_string(), "max".to_string())].into());
+        let processor =
+            crate::ChatRequestProcessor::new(Arc::new(backend), MmInputFormat::for_test(), None)
+                .with_reasoning_effort_map([("high".to_string(), "max".to_string())].into());
 
         let mut request = request_with_user_text("hello");
         request.chat_options.reasoning_effort = Some(crate::EffortValue::from("high"));
@@ -578,12 +580,16 @@ mod tests {
         ] {
             let backend =
                 load_backend(RendererSelection::Auto, config, "{}", chat_template).unwrap();
-            let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
-                .with_reasoning_effort_map(
-                    (mapped_none.into_iter())
-                        .map(|effort| ("none".to_string(), effort.to_string()))
-                        .collect(),
-                );
+            let processor = crate::ChatRequestProcessor::new(
+                Arc::new(backend),
+                MmInputFormat::for_test(),
+                None,
+            )
+            .with_reasoning_effort_map(
+                (mapped_none.into_iter())
+                    .map(|effort| ("none".to_string(), effort.to_string()))
+                    .collect(),
+            );
             let mut request = request_with_user_text("hello");
             request.chat_options.reasoning_effort = Some(EffortValue::from("none"));
             let rendered = match processor.prepare_for_tokenization(request).await {
@@ -640,10 +646,11 @@ mod tests {
         .unwrap();
         let mut request = request_with_user_text("hello");
         request.chat_options.template_kwargs = unset_kwargs();
-        let prepared = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
-            .prepare_for_tokenization(request)
-            .await
-            .unwrap();
+        let prepared =
+            crate::ChatRequestProcessor::new(Arc::new(backend), MmInputFormat::for_test(), None)
+                .prepare_for_tokenization(request)
+                .await
+                .unwrap();
         assert_eq!(
             prepared.prompt,
             Prompt::Text("False|auto|False".to_string())
@@ -658,7 +665,7 @@ mod tests {
         );
         let mut request = request_with_user_text("hello");
         request.chat_options.template_kwargs = unset_kwargs();
-        crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+        crate::ChatRequestProcessor::new(Arc::new(backend), MmInputFormat::for_test(), None)
             .prepare_for_tokenization(request)
             .await
             .unwrap();
@@ -683,7 +690,7 @@ mod tests {
             request.chat_options.chat_template = chat_template.map(str::to_string);
             request.chat_options.template_kwargs =
                 HashMap::from([("chat_template".to_string(), kwarg)]);
-            crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+            crate::ChatRequestProcessor::new(Arc::new(backend), MmInputFormat::for_test(), None)
                 .prepare_for_tokenization(request)
                 .await
                 .map(|prepared| prepared.prompt.into_text().unwrap())
@@ -738,7 +745,7 @@ mod tests {
             let backend = backend_for_selection(Auto, config_json, TOKENIZER_CONFIG);
             let mut request = request_with_user_text("hello");
             request.chat_options.chat_template = Some(TEMPLATE.to_string());
-            crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+            crate::ChatRequestProcessor::new(Arc::new(backend), MmInputFormat::for_test(), None)
                 .prepare_for_tokenization(request)
                 .await
                 .unwrap_err()
@@ -1132,7 +1139,8 @@ mod tests {
             r#"{"model_type":"llama"}"#,
             r#"{"chat_template":"{{ messages[0].content }}"}"#,
         );
-        let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None, None);
+        let processor =
+            crate::ChatRequestProcessor::new(Arc::new(backend), MmInputFormat::for_test(), None);
 
         // Include an untrusted per-request template so reaching the renderer
         // would fail with `UntrustedRequestChatTemplate` instead of the shared
