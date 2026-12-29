@@ -41,7 +41,6 @@ class KeyChunk(NamedTuple):
 class StoreCandidates(NamedTuple):
     """The computed chunks of a request that a trigger can store."""
 
-    num_offloadable_tokens: int
     keys: list[OffloadKey]
     positions: list[int]
     # the chunk of each key
@@ -55,7 +54,7 @@ def select_store_candidates(
     scheduler_output: SchedulerOutput,
     req_status: RequestOffloadState,
     start_chunk_idxs: Sequence[int],
-) -> StoreCandidates:
+) -> StoreCandidates | None:
     """Select the computed chunks of a request, from the given chunk of each group.
 
     Args:
@@ -66,22 +65,33 @@ def select_store_candidates(
             not store yet.
 
     Returns:
-        The keys and positions of the reachable chunks, and the chunk range of
-        each group.
+        Return None only for a running request when no group can advance.
+        Otherwise return the reachable chunks and each group's range. A drain
+        needs the ranges to report dropped chunks even when no keys remain.
 
     """
     blocks_per_chunk = config.blocks_per_chunk
     req = req_status.req
+    finished = req.is_finished()
 
     if req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
-    elif req.is_finished():
+    elif finished:
         num_tokens_after_batch = _committed_num_tokens(req)
     else:
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req.request_id]
         num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
 
     num_offloadable_tokens = req_status.num_offloadable_tokens(num_tokens_after_batch)
+    # At finish, a sliding-window group can revisit an earlier tail.
+    if not finished and all(
+        start >= req_status.storable_chunks(group, state, num_offloadable_tokens)
+        for group, state, start in zip(
+            config.kv_group_configs, req_status.group_states, start_chunk_idxs
+        )
+    ):
+        return None
+
     prompt_offloadable_tokens = req_status.num_offloadable_tokens(req.num_prompt_tokens)
 
     # Filter out chunks skipped due to sliding window attention / SSM
@@ -106,14 +116,14 @@ def select_store_candidates(
         )
         final_swa_alignment_blocks = _final_swa_alignment_blocks(config, group_config)
         reconsider_final_swa_tail = (
-            req.is_finished()
+            finished
             and num_chunks != prompt_horizon_chunks
             and config.retention_interval is None
             and final_swa_alignment_blocks is not None
         )
         if config.retention_interval is not None:
             store_horizon_chunks = None
-        elif req.is_finished():
+        elif finished:
             store_horizon_chunks = num_chunks
         elif num_chunks <= prompt_horizon_chunks:
             store_horizon_chunks = prompt_horizon_chunks
@@ -166,7 +176,6 @@ def select_store_candidates(
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
     return StoreCandidates(
-        num_offloadable_tokens,
         new_offload_keys,
         positions,
         new_offload_key_chunks,
@@ -212,15 +221,15 @@ def _emit_store_job(
         req_status.group_states,
         store_chunks,
     ):
-        fence_now = group_config.sliding_window_size_in_chunks is not None
+        fence_now = group_config.frees_running_blocks
         block_ids = group_state.block_ids
         num_group_blocks = 0
         start_gpu_block_idx: int | None = None
         for chunk_idx, offload_key in chunks:
-            events_tracker.record_store(req, group_config, chunk_idx, offload_key)
             gpu_block_idx = chunk_idx * blocks_per_chunk
             if start_gpu_block_idx is None:
                 start_gpu_block_idx = gpu_block_idx
+            live_suffix_start = 0
             for i in range(blocks_per_chunk):
                 block_id = block_ids[gpu_block_idx + i]
                 # Keep null pages inside the chunk as placeholders so
@@ -230,11 +239,15 @@ def _emit_store_job(
                 src_block_ids.append(block_id)
                 num_group_blocks += 1
                 if block_id == 0:
+                    live_suffix_start = i + 1
                     continue
                 if fence_now:
                     fenced_block_ids.append(block_id)
                 else:
                     deferred_fence_block_ids.append(block_id)
+            events_tracker.record_store(
+                req, group_config, chunk_idx, offload_key, live_suffix_start
+            )
 
         group_sizes.append(num_group_blocks)
         block_indices.append(start_gpu_block_idx or 0)
@@ -375,19 +388,20 @@ def iter_store_chunks(
         reachable_boundaries=reachable_boundaries,
     )
 
+    # Leading nulls are safe only outside both the store mask and the reader's suffix.
+    required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):
         start = chunk_idx * blocks_per_chunk
         if block_ids[start + blocks_per_chunk - 1] == 0:
             continue
-        # The mask is relative to the selected range. A null page outside
-        # the reachable window is a placeholder, not a missing KV block.
         offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
         if block_mask is not None and not any(
             block_mask[offset + b] for b in range(blocks_per_chunk)
         ):
             continue
         if any(
-            block_ids[start + b] == 0 and (block_mask is None or block_mask[offset + b])
+            block_ids[start + b] == 0
+            and (block_mask is None or b >= required_from or block_mask[offset + b])
             for b in range(blocks_per_chunk)
         ):
             continue

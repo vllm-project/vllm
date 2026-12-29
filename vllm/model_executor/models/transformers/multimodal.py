@@ -16,6 +16,7 @@
 # limitations under the License.
 """Transformers modeling backend mixin for multi-modal models."""
 
+import copy
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -39,6 +40,7 @@ from vllm.model_executor.models.interfaces import (
     _require_is_multimodal,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.vision import get_vit_attn_backend
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalFieldConfig
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems, MultiModalDataParser
@@ -62,8 +64,11 @@ from vllm.multimodal.utils import get_load_audio_from_video
 from vllm.renderers.hf import resolve_chat_template
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .base import Base
+from .fusers import MMEncoderAttentionFuser
+from .fusers.attention import VLLM_MM_ENCODER_ATTN_IMPL
 
 if TYPE_CHECKING:
     from transformers import BatchFeature, PreTrainedModel
@@ -217,23 +222,16 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return ids[0] if len(ids) == 1 else None
 
     @cached_property
-    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder | None]:
-        """Filled by `_get_template_placeholder`, one modality at a time, because the
-        chat frontend builds a processor for each request and asks for one."""
-        return {}
-
-    def _get_template_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
-        """The text the chat template writes for one `modality` item and the part of
-        it the HF processor replaces. Both can be more than `<modality>_token`:
-        HunYuanVL requires its image start/end markers, and Qwen3-VL replaces the
-        whole `<|vision_start|><|video_pad|><|vision_end|>`."""
-        if modality not in self._template_placeholders:
-            self._template_placeholders[modality] = (
-                self._render_placeholder(modality)
-                if modality in self._get_supported_modalities()
-                else None
-            )
-        return self._template_placeholders[modality]
+    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder]:
+        """For each modality, the text the chat template writes for one item and the
+        part of it the HF processor replaces. Both can be more than
+        `<modality>_token`: HunYuanVL requires its image start/end markers, and
+        Qwen3-VL replaces the whole `<|vision_start|><|video_pad|><|vision_end|>`."""
+        return {
+            modality: placeholder
+            for modality in self._get_supported_modalities()
+            if (placeholder := self._render_placeholder(modality))
+        }
 
     def _render_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
         processor = self.get_hf_processor()
@@ -284,7 +282,7 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return f"{start}{matched}{end}"
 
     def _get_placeholder_text(self, modality: str) -> str:
-        if placeholder := self._get_template_placeholder(modality):
+        if placeholder := self._template_placeholders.get(modality):
             return placeholder.text
         return getattr(self.get_hf_processor(), f"{modality}_token", "")
 
@@ -293,7 +291,7 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return self._get_placeholder_text(modality.removesuffix("_embeds")) or None
 
     def _get_prompt_target(self, modality: str) -> list[int]:
-        if placeholder := self._get_template_placeholder(modality):
+        if placeholder := self._template_placeholders.get(modality):
             tokenizer, target = self.get_tokenizer(), placeholder.target
             return cached_encode(tokenizer, target, add_special_tokens=False)
         return self._get_placeholder_ids(modality)
@@ -1427,6 +1425,32 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 )
                 stack.enter_context(tower)
             yield
+
+    def _create_model(self) -> "PreTrainedModel":
+        """Encoders batching images by `cu_seqlens` are switched to attend to them all
+        in one call, as by default they sync to split them and call once per image."""
+        model = super()._create_model()
+        # When building a model, Transformers imports a flash attention package for any
+        # implementation with "flash" in its name, so set it afterwards, on a copy as
+        # `self.config` may be used to build others
+        # TODO: set it in place once `VLLM_MM_ENCODER_ATTN_IMPL` doesn't need "flash"
+        for module in model.modules():
+            if MMEncoderAttentionFuser.match(None, module) is None:
+                continue
+            config = module.config
+            if config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL:
+                continue
+            # FlashInfer needs a `cu_seqlens` layout only native models precompute
+            backend = get_vit_attn_backend(module.head_dim, torch.get_default_dtype())
+            if backend == AttentionBackendEnum.FLASHINFER:
+                continue
+            packed_config = copy.deepcopy(config)
+            packed_config._attn_implementation = VLLM_MM_ENCODER_ATTN_IMPL
+            # The whole encoder shares it, to compute `max_seqlen` once for all layers
+            for other in model.modules():
+                if getattr(other, "config", None) is config:
+                    other.config = packed_config
+        return model
 
     def get_language_model(self) -> torch.nn.Module:
         """Transformers modeling backend multimodal classes do not contain a separate

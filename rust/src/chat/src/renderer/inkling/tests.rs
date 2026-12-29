@@ -11,7 +11,8 @@ use vllm_text::tokenizer::{AddedTokens, Tokenizer};
 
 use crate::EffortValue;
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureRequestOptions, assert_tool_declaration_lists_tools_up_front, fixture_chat_request,
+    tool_search_request,
 };
 
 use super::{
@@ -423,9 +424,14 @@ fn rejects_continue_final_message() {
 }
 
 #[test]
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render_token_ids);
+}
+
+#[test]
 fn renders_developer_messages_as_system() {
     let request = ChatRequest {
-        messages: vec![ChatMessage::developer("rules", None)],
+        messages: vec![ChatMessage::developer("rules")],
         ..ChatRequest::for_test()
     };
 
@@ -466,6 +472,25 @@ fn coerces_tool_call_arguments_that_are_not_an_object_to_empty() {
         assert_eq!(render_arguments(arguments), empty, "{arguments:?}");
     }
     assert_ne!(render_arguments(r#"{"city":"Paris"}"#), empty);
+}
+
+#[test]
+fn replayed_tool_arguments_spell_floats_like_python() {
+    let request = ChatRequest {
+        messages: vec![ChatMessage::assistant_blocks(vec![
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "call_1".to_string(),
+                name: "tune".to_string(),
+                arguments: r#"{"rate": 1e-05, "count": 6.02e+23}"#.to_string(),
+            }),
+        ])],
+        ..ChatRequest::for_test()
+    };
+    let prompt = render_symbolic_tokens(&render_token_ids(&request));
+    assert!(
+        prompt.contains(r#"{"name":"tune","args":{"count":6.02e+23,"rate":1e-05}}"#),
+        "{prompt}"
+    );
 }
 
 /// Inkling has no form of a tool reference: a tool search result is one text

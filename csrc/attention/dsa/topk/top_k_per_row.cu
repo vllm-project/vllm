@@ -2,6 +2,8 @@
 #include "dispatch_utils.h"
 #include "torch_utils.h"
 
+#include <torch/csrc/stable/macros.h>
+
 #include <cstring>
 
 #ifndef USE_ROCM
@@ -876,6 +878,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
 #endif
 
   if (numColumns < kSortingAlgorithmThreshold) {
+    STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+        (vllm::topKPerRowDecode<kNumThreadsPerBlock, false>),
+        topK * sizeof(int32_t)));
     // Use insertion sort
     vllm::topKPerRowDecode<kNumThreadsPerBlock, false>
         <<<numRows, kNumThreadsPerBlock, topK * sizeof(int32_t), stream>>>(
@@ -884,6 +889,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
             static_cast<int>(stride1), static_cast<int>(topK),
             static_cast<int>(next_n), seqLensIs2D);
   } else if (numColumns < kSplitWorkThreshold) {
+    STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+        (vllm::topKPerRowDecode<kNumThreadsPerBlock, true>),
+        topK * sizeof(int32_t)));
     // From this threshold, use radix sort instead
     vllm::topKPerRowDecode<kNumThreadsPerBlock, true>
         <<<numRows, kNumThreadsPerBlock, topK * sizeof(int32_t), stream>>>(
@@ -967,6 +975,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
               outLogitsAux.mutable_data_ptr<float>(), 0, nullptr,
               indices.mutable_data_ptr<int>());
     } else {
+      STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+          (vllm::topKPerRowDecode<kNumThreadsPerBlock, true, true>),
+          2 * topK * sizeof(int32_t)));
       vllm::topKPerRowDecode<kNumThreadsPerBlock, true, true>
           <<<dim3(numRows, multipleBlocksPerRowConfig), kNumThreadsPerBlock,
              2 * topK * sizeof(int32_t), stream>>>(
@@ -979,6 +990,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
     }
 
     constexpr int kNumThreadsPerBlockMerge = 1024;
+    STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+        (vllm::topKPerRowDecode<kNumThreadsPerBlockMerge, true, false, true>),
+        topK * sizeof(int32_t)));
     vllm::topKPerRowDecode<kNumThreadsPerBlockMerge, true, false, true>
         <<<numRows, kNumThreadsPerBlockMerge, topK * sizeof(int32_t), stream>>>(
             outLogitsAux.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
@@ -1050,6 +1064,9 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
 
   int numInsertionBlocks =
       std::min(static_cast<int>(numRows), kSortingAlgorithmThreshold);
+  STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+      (vllm::topKPerRowPrefill<kNumThreadsPerBlock, false>),
+      topK * sizeof(int32_t)));
   vllm::topKPerRowPrefill<kNumThreadsPerBlock, false>
       <<<numInsertionBlocks, kNumThreadsPerBlock, topK * sizeof(int32_t),
          stream>>>(logits.const_data_ptr<float>(),
@@ -1060,6 +1077,9 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
 
   if (numRows > kSortingAlgorithmThreshold) {
     int numRadixBlocks = numRows - kSortingAlgorithmThreshold;
+    STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+        (vllm::topKPerRowPrefill<kNumThreadsPerBlock, true>),
+        topK * sizeof(int32_t)));
     vllm::topKPerRowPrefill<kNumThreadsPerBlock, true>
         <<<numRadixBlocks, kNumThreadsPerBlock, topK * sizeof(int32_t),
            stream>>>(

@@ -772,9 +772,9 @@ latency stops at the last token event, so `latency - ttft` equals `sum(itl)` and
 TPOT is comparable with the other endpoints. The input and output token counts
 come from the usage block on the terminal event (`response.completed` or
 `response.incomplete`). A stream that ends without a terminal event fails.
-The Python client also counts a request as failed if the terminal event reports
-`response.status` as `cancelled`, even after partial output. Reaching the output
-token limit (`incomplete`) still counts as a success.
+Both the Python and Rust clients count a request as failed if the terminal
+event reports `response.status` as `cancelled`, even after partial output.
+Reaching the output token limit (`incomplete`) still counts as a success.
 
 The backend measures one streamed text-generation request per prompt. Built-in
 tools, MCP, and multi-turn state via `previous_response_id` are out of scope.
@@ -936,6 +936,10 @@ Throughput: 7.15 requests/s, 4647.50 total tokens/s, 1072.50 output tokens/s
 Total num prompt tokens:  5000
 Total num output tokens:  1500
 ```
+
+With `--backend hf`, variable-length prompts are left-padded and the tokenizer's
+attention mask is passed to the model. If the tokenizer has no padding token,
+the benchmark uses its end-of-sequence token for padding.
 
 #### VisionArena Benchmark for Vision Language Models
 
