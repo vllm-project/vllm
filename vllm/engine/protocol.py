@@ -95,6 +95,21 @@ class EngineClient(ABC):
 
         """
 
+    async def get_shared_prefix_logprobs(
+        self,
+        request_id: str,
+        query_token_ids: list[int],
+        item_token_ids: list[list[int]],
+        sampling_params: SamplingParams,
+        cache_salt: str | None,
+        priority: int,
+    ) -> list[list[float]] | None:
+        """Return next-token label logprobs for each item appended to the query.
+
+        Return None before submission if the caller should use individual reads.
+        """
+        return None
+
     @abstractmethod
     def generate(
         self,
