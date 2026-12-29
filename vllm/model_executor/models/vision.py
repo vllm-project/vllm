@@ -28,6 +28,7 @@ logger = init_logger(__name__)
 
 _C = TypeVar("_C", bound=PreTrainedConfig)
 _C_co = TypeVar("_C_co", bound=PreTrainedConfig, covariant=True)
+_Item = TypeVar("_Item")
 
 
 class _RootConfig(Protocol[_C_co]):
@@ -326,8 +327,8 @@ def run_dp_sharded_vision_model(
 
 
 def run_dp_sharded_vision_items(
-    encode: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]],
-    items: list[torch.Tensor],
+    encode: Callable[[list[_Item]], Sequence[torch.Tensor]],
+    items: list[_Item],
     item_num_tokens: list[int],
     hidden_size: int,
     dtype: torch.dtype,
