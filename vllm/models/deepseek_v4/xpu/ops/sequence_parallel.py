@@ -7,6 +7,8 @@ is enabled. The model publishes the decision and unpadded token count in the
 forward context.
 """
 
+from types import ModuleType
+
 import torch
 
 from vllm import envs
@@ -25,7 +27,9 @@ from vllm.models.deepseek_v4.xpu import shardq
 logger = init_logger(__name__)
 
 
-def is_hc_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
+def is_hc_sequence_parallel_enabled(
+    vllm_config: VllmConfig, shardq_module: ModuleType = shardq
+) -> bool:
     parallel_config = vllm_config.parallel_config
     enabled = (
         parallel_config.tensor_parallel_size > 1
@@ -34,10 +38,10 @@ def is_hc_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
         and vllm_config.lora_config is None
         and not envs.VLLM_BATCH_INVARIANT
     )
-    if enabled and shardq.is_enabled(vllm_config):
+    if enabled and shardq_module.is_enabled(vllm_config):
         # ShardQ replicates wo_b and needs every token on every rank.
         logger.warning_once(
-            "SP ShardQ is enabled; disabling DeepSeek-V4 HC sequence parallelism."
+            "SP ShardQ is enabled; disabling DeepSeek-V4/V4.1 HC sequence parallelism."
         )
         return False
     return enabled
