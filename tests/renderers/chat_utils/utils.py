@@ -12,7 +12,7 @@ def media_part(part_type: str, value: object, uuid: str | None = None) -> dict:
 def assert_mm_data_inputs(
     mm_data: MultiModalDataDict, data_count: dict[str, int]
 ) -> None:
-    """Check that `mm_data` has this many items per modality and none is empty."""
+    """Check that `mm_data` has this many items per modality and none is `None`."""
     assert {modality: len(items) for modality, items in mm_data.items()} == data_count
     for items in mm_data.values():
         assert isinstance(items, list)

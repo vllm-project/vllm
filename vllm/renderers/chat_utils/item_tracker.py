@@ -344,7 +344,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
             raise VLLMValidationError(
                 f"`{modality}` inputs need a multi-modal processor, but there is "
                 "none: the model is text-only, all multi-modal limits are 0, or "
-                "the caller passed no `mm_processor`.",
+                "the chat parser was called without `mm_processor`.",
                 parameter=modality,
             )
 

@@ -241,7 +241,7 @@ def test_audio_in_video_metadata_only(
                 "uuid": "image-source",
             },
         )
-    parse_kwargs: Any = {"mm_processor_kwargs": kwargs, "mm_processor": processor}
+    parse_kwargs = {"mm_processor_kwargs": kwargs, "mm_processor": processor}
     if is_async:
         conversation, metadata, remote_uuids = asyncio.run(
             parse_chat_messages_async(
