@@ -252,6 +252,11 @@ Invariants enforced when pairing:
 
 * for push, the remote D must hold every layer of the local P stage; remote
   layers owned by other P stages are skipped;
+* before sending `PUSH_REG`, D checks that the TP ranks it contacts in each
+  P stage advertise the same layers and that every local KV layer belongs to
+  exactly one stage. If the proxy understates P's `pp_size` and a layer is
+  missing, the handshake fails without caching the partial peer. A conflicting
+  `pp_size` cannot reuse a pending or cached handshake;
 * for pull from a PP1 peer, the remote must hold every required local layer;
 * for pull from a PP producer, each remote stage holds a subset of the local
   D's layers. `_add_remote_stage` checks that all stages together hold every
@@ -341,11 +346,12 @@ Two per-request timers are armed on the scheduler:
 
 ## Failure handling
 
-* **D-side handshake failure (P→D handshake before sending PUSH_REG)** —
-  the future's done-callback calls ``_handle_failed_transfer(rid, None)``,
-  which marks D's pre-allocated blocks invalid and enqueues onto
-  ``_failed_recv_reqs`` so the next ``get_finished`` reports the
-  request as a failed recv. Same recv-side accounting as pull mode.
+* **D-side handshake failure (D→P before sending `PUSH_REG`)** —
+  D reports a failed receive through `get_transfer_results`. The scheduler
+  applies `kv_load_failure_policy`. Check that the proxy forwards P's
+  pipeline parallel size in `kv_transfer_params.pp_size` (default 1).
+  For example, use `--prefill-pp-size 2` with the push demo proxy when P
+  runs with two stages.
 * **D-side ``send_notif`` failure when shipping the PUSH_REG to P** —
   identical handling: ``_handle_failed_transfer`` marks the recv as
   failed.
