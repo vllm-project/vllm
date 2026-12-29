@@ -1194,6 +1194,7 @@ def _make_flashinfer_gemm_model(kernel_cls):
 def _make_flashinfer_moe_model(experts_cls):
     from vllm.model_executor.layers.fused_moe import MoERunner
 
+    experts = object.__new__(experts_cls)
     moe = object.__new__(MoERunner)
     object.__setattr__(
         moe,
@@ -1201,7 +1202,8 @@ def _make_flashinfer_moe_model(experts_cls):
         SimpleNamespace(
             quant_method=SimpleNamespace(
                 moe_kernel=SimpleNamespace(
-                    impl=SimpleNamespace(fused_experts=object.__new__(experts_cls))
+                    fused_experts=experts,
+                    impl=SimpleNamespace(fused_experts=experts),
                 )
             )
         ),
@@ -1276,18 +1278,26 @@ def test_below_sm90_autotune_detection_and_enabled(monkeypatch):
 
 @pytest.mark.parametrize("capability", [80, 90])
 @pytest.mark.parametrize(
-    "local_runs,peer_runs",
-    [(False, False), (False, True), (True, False)],
+    "local_has_fi,local_runs,peer_has_fi,peer_runs",
+    [
+        (True, False, True, False),
+        (True, False, True, True),
+        (True, True, True, False),
+        (True, True, True, True),
+        (False, False, True, True),
+        (True, True, False, False),
+        (False, False, True, False),
+    ],
 )
 def test_pp_sync_participates_across_capabilities_and_directions(
-    monkeypatch, capability, local_runs, peer_runs
+    monkeypatch, capability, local_has_fi, local_runs, peer_has_fi, peer_runs
 ):
     from vllm.distributed import parallel_state
     from vllm.model_executor.kernels.linear import FlashInferCutlassNvFp4LinearKernel
     from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
     from vllm.platforms import current_platform
 
-    monkeypatch.setattr("vllm.utils.flashinfer.has_flashinfer", lambda: True)
+    monkeypatch.setattr("vllm.utils.flashinfer.has_flashinfer", lambda: local_has_fi)
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: capability >= cap
     )
@@ -1306,16 +1316,17 @@ def test_pp_sync_participates_across_capabilities_and_directions(
         assert group == "cpu"
         gathered_calls.append(obj)
         out[0] = obj
-        out[1] = peer_runs
+        out[1] = (peer_has_fi, peer_runs)
 
     monkeypatch.setattr("torch.distributed.all_gather_object", fake_all_gather)
     plain = SimpleNamespace(modules=lambda: [])
     gemm_model = _make_flashinfer_gemm_model(FlashInferCutlassNvFp4LinearKernel)
     model = gemm_model if local_runs else plain
     runner = SimpleNamespace(get_model=lambda: model, get_draft_model=lambda: None)
-    expected = (capability >= 90) or local_runs or peer_runs
+    local_effective_runs = local_has_fi and ((capability >= 90) or local_runs)
+    expected = local_has_fi and peer_has_fi and (local_effective_runs or peer_runs)
     assert cache.joins_flashinfer_autotune(runner) is expected
-    assert gathered_calls == [capability >= 90 or local_runs]
+    assert gathered_calls == [(local_has_fi, local_effective_runs)]
 
 
 def test_pp_world_size_one_short_circuits_all_gather(monkeypatch):
@@ -1323,6 +1334,7 @@ def test_pp_world_size_one_short_circuits_all_gather(monkeypatch):
     from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
     from vllm.platforms import current_platform
 
+    monkeypatch.setattr("vllm.utils.flashinfer.has_flashinfer", lambda: True)
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap <= 80
     )
@@ -1386,29 +1398,34 @@ def test_sync_flashinfer_autotune_cache_gate_below_sm90(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "enabled,has_draft_gemm,peer_runs,expected_autotune",
+    "enabled,local_has_fi,has_draft_gemm,peer_has_fi,peer_runs,expected_autotune",
     [
-        (False, True, True, False),
-        (True, False, False, False),
-        (True, True, False, True),
-        (True, False, True, True),
+        (False, True, True, True, True, False),
+        (True, True, False, True, False, False),
+        (True, True, True, True, False, True),
+        (True, True, False, True, True, True),
+        (True, False, False, True, True, False),
+        (True, True, True, False, False, False),
     ],
 )
 def test_kernel_warmup_below_sm90_autotune_gate(
-    monkeypatch, enabled, has_draft_gemm, peer_runs, expected_autotune
+    monkeypatch,
+    enabled,
+    local_has_fi,
+    has_draft_gemm,
+    peer_has_fi,
+    peer_runs,
+    expected_autotune,
 ):
     from vllm.distributed import parallel_state
     from vllm.model_executor.kernels.linear import FlashInferCutlassNvFp4LinearKernel
     from vllm.model_executor.warmup import kernel_warmup as kw
     from vllm.platforms import current_platform
 
-    monkeypatch.setattr(kw, "has_flashinfer", lambda: True)
+    monkeypatch.setattr("vllm.utils.flashinfer.has_flashinfer", lambda: local_has_fi)
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap <= 80
     )
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(kw, "current_platform", current_platform)
     monkeypatch.setattr(
         parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=2)
     )
@@ -1418,19 +1435,16 @@ def test_kernel_warmup_below_sm90_autotune_gate(
         lambda: SimpleNamespace(world_size=2, cpu_group="cpu"),
     )
 
+    gathered_calls = []
+
     def fake_all_gather(out, obj, group):
         assert group == "cpu"
+        gathered_calls.append(obj)
         out[0] = obj
-        out[1] = peer_runs
+        out[1] = (peer_has_fi, peer_runs)
 
     monkeypatch.setattr("torch.distributed.all_gather_object", fake_all_gather)
-    monkeypatch.setattr(kw, "flashinfer_sparse_mla_decode_autotune_warmup", Mock())
-    monkeypatch.setattr(kw, "deepseek_v4_sparse_mla_attention_warmup", Mock())
-    monkeypatch.setattr(kw, "step5_dsa_warmup", Mock())
-    monkeypatch.setattr(kw, "is_deep_gemm_supported", lambda: False)
-    monkeypatch.setattr(kw, "b12x_warmup", Mock())
     monkeypatch.setattr(kw, "flashinfer_autotune", Mock())
-    monkeypatch.setattr(kw, "_warmup_flashinfer_attention", Mock())
     monkeypatch.setattr(
         kw, "_outside_kv_cache_transient_window", lambda _: nullcontext()
     )
@@ -1441,43 +1455,16 @@ def test_kernel_warmup_below_sm90_autotune_gate(
         if has_draft_gemm
         else None
     )
-    runner = SimpleNamespace(
-        get_model=lambda: plain,
-        get_draft_model=lambda: draft,
-        cudagraph_capture_sizes=[],
-    )
-    vllm_config = SimpleNamespace(
-        kernel_config=SimpleNamespace(
-            enable_flashinfer_autotune=enabled,
-            enable_jit_warmup=False,
-            enable_cutedsl_warmup=False,
-            enable_triton_autotune=False,
-        ),
-        model_config=SimpleNamespace(use_mla=False),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        compilation_config=SimpleNamespace(cudagraph_mode=None),
-    )
+    runner = SimpleNamespace(get_model=lambda: plain, get_draft_model=lambda: draft)
     worker = SimpleNamespace(
-        vllm_config=vllm_config,
-        model_runner=runner,
-        get_model=runner.get_model,
-        get_draft_model=runner.get_draft_model,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
-    )
-    monkeypatch.setattr(
-        kw,
-        "envs",
-        SimpleNamespace(
-            VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=False, VLLM_DEEP_GEMM_WARMUP="skip"
+        vllm_config=SimpleNamespace(
+            kernel_config=SimpleNamespace(enable_flashinfer_autotune=enabled)
         ),
+        model_runner=runner,
     )
-    monkeypatch.setattr(kw, "cutedsl_warmup", Mock())
-    monkeypatch.setattr(kw, "triton_autotune", Mock())
-    monkeypatch.setattr(kw, "_warmup_skinny_gemm", Mock())
-    monkeypatch.setattr(kw, "deep_gemm_warmup", Mock())
-    monkeypatch.setattr(kw, "rocm_aiter_gemm_warmup", Mock())
-    kw.kernel_warmup(worker)
+    kw._maybe_run_flashinfer_autotune(worker)
     assert kw.flashinfer_autotune.called is expected_autotune
+    assert bool(gathered_calls) is enabled
 
 
 def test_warmup_cache_below_sm90_checks_model(monkeypatch):

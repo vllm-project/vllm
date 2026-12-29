@@ -272,24 +272,38 @@ def runs_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
     return _models_run_flashinfer_autotune(runner.get_model(), runner.get_draft_model())
 
 
-def _sync_flashinfer_autotune_across_pp(runs: bool) -> bool:
-    """For PP>1 every rank joins the world collective in the same order, so
-    every rank participates once any stage runs autotune (it ends in a world
-    barrier), including heterogeneous SM8x/SM90+ stages."""
+def _sync_flashinfer_autotune_across_pp(has_fi: bool, runs: bool) -> bool:
+    """For PP>1 every rank joins the world collective in the same order before
+    checking local FlashInfer availability, so every rank participates (or skips
+    together) once any stage runs autotune, including heterogeneous SM8x/SM90+
+    stages or asymmetric FlashInfer installs."""
     import torch
 
     from vllm.distributed.parallel_state import get_pp_group, get_world_group
 
     if get_pp_group().world_size == 1:
-        return runs
+        return has_fi and runs
     world = get_world_group()
-    gathered: list[bool | None] = [None] * world.world_size
-    torch.distributed.all_gather_object(gathered, runs, group=world.cpu_group)
-    return any(gathered)
+    gathered: list[tuple[bool, bool] | None] = [None] * world.world_size
+    torch.distributed.all_gather_object(gathered, (has_fi, runs), group=world.cpu_group)
+    entries = [entry for entry in gathered if entry is not None]
+    if not any(stage_runs for _, stage_runs in entries):
+        return False
+    if not all(stage_has_fi for stage_has_fi, _ in entries):
+        logger.warning_once(
+            "Skipping FlashInfer autotune across PP ranks because FlashInfer "
+            "is unavailable on at least one rank."
+        )
+        return False
+    return True
 
 
 def joins_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
-    return _sync_flashinfer_autotune_across_pp(runs_flashinfer_autotune(runner))
+    from vllm.utils.flashinfer import has_flashinfer
+
+    has_fi = has_flashinfer()
+    runs = has_fi and runs_flashinfer_autotune(runner)
+    return _sync_flashinfer_autotune_across_pp(has_fi, runs)
 
 
 def flashinfer_autotune_root() -> Path:
