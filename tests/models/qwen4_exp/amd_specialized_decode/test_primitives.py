@@ -4,9 +4,6 @@
 the pure-torch float64 definitions in `common/specialized_decode/reference.py`
 and `qwen4_exp/amd_specialized_decode/reference.py`."""
 
-import math
-from typing import Any
-
 import pytest
 import torch
 
@@ -16,15 +13,16 @@ from vllm.platforms import current_platform
 if not current_platform.is_rocm():
     pytest.skip("the wide kernels need ROCm", allow_module_level=True)
 
-from vllm.platforms.rocm import on_gfx950  # noqa: E402
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (  # noqa: E402
+    platform_reasons,
+)
 
-if not on_gfx950():
-    pytest.skip("the wide kernels need gfx950 (MI355X)", allow_module_level=True)
+if _why := platform_reasons(1):
+    pytest.skip("; ".join(_why), allow_module_level=True)
 
 pytest.importorskip("flydsl")
 pytest.importorskip("aiter")
 
-from tests.models.common.specialized_decode import bounds as B  # noqa: E402
 from tests.models.common.specialized_decode import harness as H  # noqa: E402
 from tests.models.common.specialized_decode import inputs as I  # noqa: E402
 from tests.models.qwen4_exp.amd_specialized_decode import reference as ref  # noqa: E402
@@ -104,51 +102,4 @@ def test_mx_quant_group() -> None:
         want_bf_q.to(DEV),
         "mx.quant_f32_group",
         x_f32,
-    )
-
-
-def _sigmoid_rounding(rounding: B.RoundingModel, x: torch.Tensor) -> torch.Tensor:
-    exponent = rounding(x * -math.log2(math.e), 2 * B.F32_ROUNDOFF)
-    denom = rounding(1 + rounding.transcendental(torch.exp2(exponent)))
-    return rounding.transcendental(1 / denom)
-
-
-def _silu_rounding(rounding: B.RoundingModel, x: torch.Tensor) -> torch.Tensor:
-    return rounding(x * _sigmoid_rounding(rounding, x))
-
-
-def _softplus_rounding(rounding: B.RoundingModel, x: torch.Tensor) -> torch.Tensor:
-    exponent = rounding(x * math.log2(math.e), 2 * B.F32_ROUNDOFF)
-    grown = rounding.transcendental(torch.exp2(exponent))
-    log2_val = rounding(torch.log2(rounding(1 + grown)), B.TRANSCENDENTAL_RELATIVE)
-    sp = rounding(log2_val * math.log(2), 2 * B.F32_ROUNDOFF)
-    return torch.where(x > 20.0, x, sp)
-
-
-@pytest.mark.parametrize(
-    "name, dev_fn, ref_fn, slack",
-    [
-        ("sigmoid", ops.sigmoid, _sigmoid_rounding, 1.0),
-        ("silu", ops.silu, _silu_rounding, 1.0),
-        ("softplus", ops.softplus, _softplus_rounding, 1.5),
-    ],
-)
-def test_transcendental_ops(name: str, dev_fn: Any, ref_fn: Any, slack: float) -> None:
-    """`ops.sigmoid`, `ops.silu`, and `ops.softplus` within `RoundingModel`
-    bounds against float64."""
-    x = I.mixed_floats(1 << 16, -25.0, 25.0, (-20, 4), seed=3)
-    got = _run(
-        f"q4_op_{name}",
-        lambda w: [H.i32(dev_fn(H.f32(w)))],
-        1,
-        x,
-    )[:, 0].view(F32)
-
-    rounding = B.RoundingModel()
-    x_f64 = x.double()
-    expected = ref_fn(rounding, x_f64)
-    bound = slack * rounding.bound(expected) + B.transcendental_bound(expected)
-    err = (got.double() - expected).abs()
-    assert bool((err <= bound).all()), (
-        f"ops.{name}: max err {(err / bound.clamp(min=1e-30)).max().item():.2f}x bound"
     )

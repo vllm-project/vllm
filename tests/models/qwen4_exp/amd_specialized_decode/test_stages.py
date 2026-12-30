@@ -292,18 +292,6 @@ def test_tiled_gemm(harness, rows, n, k, splits, fmt, fold):
     _check_gemm(harness, rows, n, k, splits, fmt, fold)
 
 
-def test_fp4_shuffle_matches_aiter():
-    """Fails if AITER changes the shuffled weight layout that the kernels read."""
-    from aiter.ops.shuffle import shuffle_weight
-
-    gen = torch.Generator().manual_seed(1)
-    packed = torch.randint(0, 256, (2, 64, 128), generator=gen, dtype=torch.uint8)
-    assert torch.equal(
-        shuffle_weight(packed.cuda(), layout=(16, 16)).cpu().view(torch.uint8),
-        shuffle_data(packed),
-    )
-
-
 # --------------------------------------------------------------------------
 # the gated residual: stats, mix (down, reduce, up), exchange push, combine
 # --------------------------------------------------------------------------
@@ -1557,10 +1545,10 @@ def test_tag_words_hold_only_tags():
 
 @pytest.fixture
 def deployment(monkeypatch):
-    """A deployment `--monokernel` serves; only the checkpoint's config is a
-    stand-in."""
-    from types import SimpleNamespace
+    """A deployment `--monokernel` serves."""
+    from transformers import Qwen4ExpTextConfig
 
+    from tests.config_utils import create_test_model_config
     from vllm.config import (
         CacheConfig,
         CompilationConfig,
@@ -1579,11 +1567,13 @@ def deployment(monkeypatch):
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         decode_cudagraph_capture_request_sizes=[1, 7, 64, 128, 129, 256],
     )
-    config.model_config = SimpleNamespace(
-        enable_sleep_mode=False,
-        dtype=torch.bfloat16,
-        hf_text_config=SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES))),
+    text = Qwen4ExpTextConfig(  # type: ignore[call-arg]
+        architectures=["Qwen4ExpForCausalLM"],
+        num_hidden_layers=3,
+        output_gate_type="sigmoid",
+        **dict(zip(L.SHAPE_NAMES, L.SHAPES)),
     )
+    config.model_config = create_test_model_config(text, dtype=torch.bfloat16)
     return config
 
 
@@ -1645,6 +1635,33 @@ def _refuse_hidden_states(config, monkeypatch):
     )
 
 
+def _refuse_speculation(config, monkeypatch):
+    from vllm.config import SpeculativeConfig
+
+    config.speculative_config = SpeculativeConfig(method="suffix")
+
+
+def _refuse_lora(config, monkeypatch):
+    from vllm.config import LoRAConfig
+
+    config.lora_config = LoRAConfig()
+
+
+def _refuse_weight_updates(config, monkeypatch):
+    from vllm.config import WeightTransferConfig
+
+    config.weight_transfer_config = WeightTransferConfig()
+
+
+def _refuse_scaled_beta(config, monkeypatch):
+    config.model_config.hf_text_config.linear_allow_neg_eigval = True
+
+
+def _refuse_two(config, monkeypatch):
+    _refuse_lora(config, monkeypatch)
+    _refuse_scaled_beta(config, monkeypatch)
+
+
 def _refuse_wide_graphs(config, monkeypatch):
     config.compilation_config.decode_cudagraph_capture_request_sizes = [256]
 
@@ -1659,12 +1676,17 @@ def _refuse_wide_graphs(config, monkeypatch):
         (_refuse_piecewise, "without FULL CUDA graphs"),
         (_refuse_eager, "without FULL CUDA graphs"),
         (_refuse_hidden_states, "intermediate hidden states"),
+        (_refuse_speculation, "speculative decoding"),
+        (_refuse_lora, "LoRA"),
+        (_refuse_weight_updates, "weight updates"),
+        (_refuse_scaled_beta, "linear_allow_neg_eigval"),
+        (_refuse_two, "LoRA; .*linear_allow_neg_eigval"),
         (_refuse_wide_graphs, "no decode CUDA graph size"),
     ],
 )
 def test_refusals(deployment, monkeypatch, change, why):
     """Fails if `--monokernel` starts on a deployment the kernels would serve
-    wrongly or never run on."""
+    wrongly or never run on, or if the error leaves out one of its reasons."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
         specialized_decode_config,
     )

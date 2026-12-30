@@ -41,6 +41,7 @@ CAPTURE_WIDTHS = [1, 5, 8, 16, 48, L.shard(1).MAX_TOKENS]
 # MI355X, <=5.7e-2 on MI350X
 T2_EXACT_RTOL = 7e-2
 T2_TWO_SIDED_SLACK = 1.05  # mono error <= 1.05x stock error vs exact f64
+SLOT_PADDING = 4096  # bytes after a GDN slot's states
 T2_GRAPH_RTOL = 2e-3  # measured ~9e-4 (within 1 bf16 ulp across 3 layers)
 
 
@@ -51,8 +52,7 @@ def _row_rel_l2(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> float
 
 
 def _make_vllm_config(capture_sizes: list[int]):
-    from types import SimpleNamespace
-
+    from tests.config_utils import create_test_model_config
     from vllm.config import (
         CacheConfig,
         CompilationConfig,
@@ -66,8 +66,10 @@ def _make_vllm_config(capture_sizes: list[int]):
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
     )
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 
     text_cfg = Qwen4ExpTextConfig(  # type: ignore[call-arg]
+        architectures=["Qwen4ExpForCausalLM"],
         vocab_size=256,
         eos_token_id=0,
         hidden_size=L.HIDDEN,
@@ -106,11 +108,34 @@ def _make_vllm_config(capture_sizes: list[int]):
         ple_layer_ids=[],
         rms_norm_eps=1e-6,
     )
-    quant_cfg = OnlineQuantizationConfig(
+    # as served: the checkpoint's Quark MXFP4 experts, the GDN projections online
+    mxfp4 = {
+        "dtype": "fp4",
+        "qscheme": "per_group",
+        "ch_axis": -1,
+        "group_size": 32,
+        "symmetric": None,
+        "round_method": "half_even",
+        "scale_type": "float",
+        "scale_format": "e8m0",
+        "scale_calculation_mode": "even",
+    }
+    quant_cfg = QuarkConfig(
+        {
+            "global_quant_config": {
+                "input_tensors": mxfp4 | {"is_dynamic": True},
+                "output_tensors": None,
+                "weight": mxfp4 | {"is_dynamic": False},
+                "bias": None,
+            },
+            "layer_quant_config": {},
+            "layer_type_quant_config": {},
+            "exclude": [r"re:^(?!.*\.mlp\.(experts|shared_expert)(\.|$)).*$"],
+        }
+    )
+    quant_cfg.online_quantization_config = OnlineQuantizationConfig(
         QuantizationConfigArgs(
             targets={
-                "*mlp.experts*": "mxfp4",
-                "*mlp.shared_expert*": "mxfp4",
                 "*in_proj_qkvz*": "mxfp4",
                 "*linear_attn.out_proj*": "mxfp4",
             },
@@ -119,7 +144,7 @@ def _make_vllm_config(capture_sizes: list[int]):
     cfg = VllmConfig(
         parallel_config=ParallelConfig(tensor_parallel_size=1),
         cache_config=CacheConfig(
-            enable_prefix_caching=False,
+            enable_prefix_caching=True,
             mamba_ssm_cache_dtype="float32",
         ),
         compilation_config=CompilationConfig(
@@ -130,36 +155,20 @@ def _make_vllm_config(capture_sizes: list[int]):
         kernel_config=KernelConfig(monokernel=True),
         quant_config=quant_cfg,
     )
-    cfg.model_config = SimpleNamespace(
-        architecture="Qwen4ExpForCausalLM",
-        is_moe=True,
-        sleep_mode_offload_cudagraph=False,
-        enable_sleep_mode=False,
-        multimodal_config=None,
-        disable_cascade_attn=False,
-        max_model_len=32768,
-        use_mla=False,
-        uses_mrope=True,
-        word_embeddings_untied_by_checkpoint=False,
-        quantization="online",
-        quantization_config=None,
-        hf_config=text_cfg,
-        hf_text_config=text_cfg,
-        dtype=torch.bfloat16,
-        head_dtype=torch.bfloat16,
-        compile_factors=lambda: [],
-        using_transformers_backend=lambda: False,
+    cfg.model_config = create_test_model_config(
+        text_cfg, dtype=torch.bfloat16, max_model_len=32768
     )
     cfg.compilation_config.decode_cudagraph_capture_request_sizes = list(capture_sizes)
     return cfg
 
 
-def _init_weights(
-    model: torch.nn.Module, sh: L.Shard, seed: int = 42, rank: int = 0
-) -> None:
+def _init_weights(model: torch.nn.Module, sh: L.Shard, seed: int = 42) -> None:
     """Materialize any meta tensors on CUDA and initialize all parameters
-    deterministically with well-scaled values (distinct per TP rank where
-    sharded, identical on replicated weights); `sh`: the rank's shapes."""
+    deterministically with well-scaled values."""
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        mxfp4_quantize,
+    )
+
     with torch.no_grad():
         for mod in model.modules():
             for pname, p in list(mod._parameters.items()):
@@ -175,62 +184,77 @@ def _init_weights(
                     mod._buffers[bname] = torch.zeros(
                         b.shape, dtype=b.dtype, device="cuda"
                     )
-        sharded_keys = (
-            "in_proj_qkvz",
-            "in_proj_ba",
-            "conv1d",
-            "A_log",
-            "dt_bias",
-            "linear_attn.norm",
-            "linear_attn.out_proj",
-            "qkv_proj",
-            "o_proj",
-            "routed_experts",
-            "shared_experts",
-        )
-        for idx, (name, param) in enumerate(model.named_parameters()):
-            replicated = not any(k in name for k in sharded_keys)
-            g = torch.Generator(device="cpu").manual_seed(
-                seed + idx * 17 + (0 if replicated else rank * 1009)
-            )
-            if param.dtype in (torch.bfloat16, torch.float32):
-                if "embed_tokens" in name:
-                    val = torch.randn(param.shape, generator=g, device="cpu") * 0.5
-                elif "norm" in name or "hc_norm" in name:
-                    val = torch.randn(param.shape, generator=g, device="cpu") * 0.05
-                elif "A_log" in name:
-                    val = torch.randn(param.shape, generator=g, device="cpu") * 0.3
-                elif name.endswith("mlp.gate.weight"):
-                    val = torch.randn(param.shape, generator=g, device="cpu") * 0.20
-                elif name.endswith("routed_experts.w13_weight"):
-                    val = torch.randn(param.shape, generator=g, device="cpu") * 0.02
-                    rip = param.shape[1] // 2
+        params = dict(model.named_parameters())
+        for idx, (name, param) in enumerate(params.items()):
+            g = torch.Generator(device="cpu").manual_seed(seed + idx * 17)
+            if name.endswith(("routed_experts.w13_weight", "routed_experts.w2_weight")):
+                # packed codes and block scales, zero past the unpadded size
+                scale = params[name + "_scale"]
+                experts, out_dim, packed = param.shape
+                val = torch.randn(
+                    experts, out_dim, 2 * packed, generator=g, device="cpu"
+                )
+                val *= 0.02
+                if name.endswith("w13_weight"):
+                    rip = out_dim // 2
                     val[:, sh.RI : rip] = 0.0
                     val[:, rip + sh.RI :] = 0.0
-                elif name.endswith("routed_experts.w2_weight"):
-                    val = torch.randn(param.shape, generator=g, device="cpu") * 0.02
-                    val[:, :, sh.RI :] = 0.0
                 else:
-                    val = torch.randn(param.shape, generator=g, device="cpu") * 0.02
-                param.copy_(val.to(dtype=param.dtype, device=param.device))
-            elif param.dtype == torch.float8_e8m0fnu or "scale" in name:
-                codes = torch.randint(
-                    118, 122, param.shape, generator=g, dtype=torch.uint8
-                )
-                param.view(torch.uint8).copy_(codes.to(device=param.device))
-            elif param.element_size() == 1:
-                raw = torch.randint(0, 256, param.shape, generator=g, dtype=torch.uint8)
-                param.view(torch.uint8).copy_(raw.to(device=param.device))
+                    val[:, :, sh.RI :] = 0.0
+                for e in range(experts):
+                    codes, scales = mxfp4_quantize(
+                        val[e].to(param.device, torch.bfloat16)
+                    )
+                    param[e].copy_(codes.view(torch.uint8))
+                    scale[e].copy_(scales.view(torch.uint8))
+                continue
+            if name.endswith("_weight_scale") and "routed_experts." in name:
+                continue
+            assert param.dtype in (torch.bfloat16, torch.float32), (name, param.dtype)
+            std = 0.02
+            if "embed_tokens" in name:
+                std = 0.5
+            elif "norm" in name:
+                std = 0.05
+            elif "A_log" in name:
+                std = 0.3
+            elif name.endswith("mlp.gate.weight"):
+                std = 0.20
+            val = torch.randn(param.shape, generator=g, device="cpu") * std
+            param.copy_(val.to(dtype=param.dtype, device=param.device))
+
+
+@contextmanager
+def _record_modules(model: torch.nn.Module):
+    """Yield the list of (name, output tensors) of every module call."""
+    calls: list[tuple[str, list[torch.Tensor]]] = []
+
+    def record(name: str, output) -> None:
+        outputs = output if isinstance(output, (tuple, list)) else (output,)
+        tensors = [t.detach().clone() for t in outputs if isinstance(t, torch.Tensor)]
+        calls.append((name, tensors))
+
+    hooks = [
+        module.register_forward_hook(lambda *args, name=name: record(name, args[-1]))
+        for name, module in model.named_modules()
+        if name
+    ]
+    try:
+        yield calls
+    finally:
+        for hook in hooks:
+            hook.remove()
 
 
 def _bind_test_caches(
-    model, sh: L.Shard, max_rows: int, rank: int = 0, page: int = 64, cpage: int = 64
+    model, sh: L.Shard, max_rows: int, page: int = 64, cpage: int = 64
 ):
-    """Allocate and bind GDN conv/recurrent states and QSA main/indexer caches
-    at the rank's shapes `sh`."""
+    """Allocate and bind GDN conv/recurrent states and QSA main/indexer caches. A
+    GDN slot is laid out as with prefix caching: the conv state, the recurrent
+    state, then padding up to the attention page."""
     dev = next(model.parameters()).device
     slots = max_rows + 8
-    g_sharded = torch.Generator(device=dev).manual_seed(777 + rank * 31)
+    g_sharded = torch.Generator(device=dev).manual_seed(777)
     g_rep = torch.Generator(device=dev).manual_seed(888)
     gdn_caches = []
     for layer in model.model.layers:
@@ -256,8 +280,18 @@ def _bind_test_caches(
                 ).to(dev)
                 * 0.02
             )
-            layer.linear_attn.kv_cache = [conv, ssm]
-            gdn_caches.append((conv, ssm))
+            conv_bytes, ssm_bytes = conv[0].numel() * 2, ssm[0].numel() * 4
+            slot = conv_bytes + ssm_bytes + SLOT_PADDING
+            pool = torch.zeros(slots * slot, dtype=torch.uint8, device=dev)
+            views = []
+            for state, offset in ((conv, 0), (ssm, conv_bytes)):
+                size = state.element_size()
+                view = pool.view(state.dtype).as_strided(
+                    state.shape, (slot // size, *state.stride()[1:]), offset // size
+                )
+                views.append(view.copy_(state))
+            layer.linear_attn.kv_cache = views
+            gdn_caches.append(tuple(views))
         else:
             attn = layer.self_attn
             ix = attn.indexer
@@ -807,8 +841,8 @@ def _check_late_workgroups(model, cfg) -> None:
     assert not bad, "; ".join(bad)
 
 
-def _worker(rank: int, port: int, late: bool = False) -> None:
-    from vllm.config import set_current_vllm_config
+def _worker(_index: int, port: int, late: bool = False) -> None:
+    from vllm.config import CUDAGraphMode, set_current_vllm_config
     from vllm.distributed import (
         cleanup_dist_env_and_memory,
         init_distributed_environment,
@@ -833,45 +867,34 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
     os.environ["VLLM_ROCM_USE_AITER_MOE"] = "1"
     os.environ["VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"] = "1"
     os.environ["AITER_BYPASS_TUNE_CONFIG"] = "1"
-    torch.accelerator.set_device_index(rank)
+    torch.accelerator.set_device_index(0)
     sh = L.shard(1)
     cfg = _make_vllm_config(CAPTURE_WIDTHS)
     try:
         with set_current_vllm_config(cfg):
             init_distributed_environment(
                 world_size=1,
-                rank=rank,
+                rank=0,
                 distributed_init_method=f"tcp://127.0.0.1:{port}",
-                local_rank=rank,
+                local_rank=0,
                 backend="nccl",
             )
             initialize_model_parallel(tensor_model_parallel_size=1)
             init_workspace_manager(torch.device("cuda"))
 
-            from vllm.model_executor.layers.fused_moe import utils as moe_utils
-
             prev_default_dtype = torch.get_default_dtype()
             torch.set_default_dtype(torch.bfloat16)
             try:
-                with (
-                    torch.device("cuda"),
-                    patch.object(
-                        moe_utils,
-                        "is_shared_expert_quant_fse_compatible",
-                        return_value=(True, None),
-                    ),
-                ):
+                with torch.device("cuda"):
                     model = Qwen4ExpForCausalLM(vllm_config=cfg)
             finally:
                 torch.set_default_dtype(prev_default_dtype)
             with torch.device("cuda"):
-                _init_weights(model, sh, seed=42, rank=rank)
+                _init_weights(model, sh, seed=42)
                 process_weights_after_loading(
                     model, cfg.model_config, torch.device("cuda")
                 )
-                gdn_caches = _bind_test_caches(
-                    model, sh, max_rows=sh.MAX_TOKENS + 16, rank=rank
-                )
+                gdn_caches = _bind_test_caches(model, sh, max_rows=sh.MAX_TOKENS + 16)
             model.build_specialized_decode()
             decode = model.specialized_decode
             assert decode is not None
@@ -928,12 +951,11 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
             )
             mono_exact_err = _row_rel_l2(mono_out, f64_exact)
             stock_exact_err = _row_rel_l2(stock_out, f64_exact)
-            if rank == 0:
-                print(
-                    f"[T2 width={width}] mono vs exact_f64={mono_exact_err:.4e}, "
-                    f"stock vs exact_f64={stock_exact_err:.4e}",
-                    flush=True,
-                )
+            print(
+                f"[T2 width={width}] mono vs exact_f64={mono_exact_err:.4e}, "
+                f"stock vs exact_f64={stock_exact_err:.4e}",
+                flush=True,
+            )
             assert mono_exact_err < T2_EXACT_RTOL, (
                 f"width={width}: mono vs exact_f64 {mono_exact_err:.4e} >= "
                 f"{T2_EXACT_RTOL}"
@@ -943,19 +965,47 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
                 f"stock vs exact_f64 ({stock_exact_err:.4e})"
             )
 
-        # (b) M = Shard.MAX_TOKENS + 1 and an uncaptured width (M = 7):
-        # clean fallback
-        for fb_rows in (7, sh.MAX_TOKENS + 1):
+        # (b) vLLM's own forward: an uncaptured width (M = 7), M =
+        # Shard.MAX_TOKENS + 1, and a built width in a PIECEWISE graph. The same
+        # modules run in the same order, bit for bit up to the first MoE kernel,
+        # which does not repeat its own output (rel L2 3.0e-2 to 4.5e-2 between
+        # two stock runs of these steps)
+        for fb_rows, mode in (
+            (7, CUDAGraphMode.NONE),
+            (sh.MAX_TOKENS + 1, CUDAGraphMode.NONE),
+            (8, CUDAGraphMode.PIECEWISE),
+        ):
             ids, pos, md = _make_step_inputs(model, fb_rows, seed=500 + fb_rows)
+            snap = _snapshot_caches(model)
             prev_epoch = decode.launch.epoch[0].item()
             prev_calls = run_calls
-            with set_forward_context(md, cfg):
-                assert model.plan_specialized_decode(ids, pos, None) is None
-                fb_out = model(ids, pos)
-            torch.accelerator.synchronize()
-            assert fb_out.shape == (fb_rows, L.HIDDEN)
+            with (
+                _record_modules(model) as fb_trace,
+                set_forward_context(md, cfg, cudagraph_runtime_mode=mode),
+            ):
+                fb_out = model(ids, pos).clone()
             assert decode.launch.epoch[0].item() == prev_epoch
             assert run_calls == prev_calls
+            _restore_caches(model, snap)
+            model.specialized_decode = None
+            with (
+                _record_modules(model) as stock_trace,
+                set_forward_context(md, cfg, cudagraph_runtime_mode=mode),
+            ):
+                stock_out = model(ids, pos)
+            model.specialized_decode = decode
+            step = f"{fb_rows} rows, {mode.name}"
+            names = [name for name, _ in stock_trace]
+            assert [name for name, _ in fb_trace] == names, step
+            first_moe = next(
+                i for i, name in enumerate(names) if name.endswith(".mlp.experts")
+            )
+            assert first_moe > 0
+            for (name, fb), (_, stock) in zip(
+                fb_trace[:first_moe], stock_trace[:first_moe]
+            ):
+                assert all(map(torch.equal, fb, stock)), f"{step}: {name}"
+            assert _row_rel_l2(fb_out, stock_out) < T2_EXACT_RTOL, step
 
         # a captured width with auxiliary hidden states: vLLM's forward, which
         # returns them
@@ -1053,10 +1103,12 @@ def _worker(rank: int, port: int, late: bool = False) -> None:
         assert why.startswith("conv state torch.float32"), why
         attn.kv_cache = [conv, ssm]
 
-        # (g) A wait that gave up stops the engine
+        # (g) A wait that gave up stops the engine within three steps: the first
+        # may read a copy queued before it, the second queues the one the third reads
+        torch.accelerator.synchronize()
         decode.launch.health[0] = 1
         with pytest.raises(RuntimeError, match="gave up an in-kernel wait"):
-            for _ in range(2 * decode.failstop.CHECK_EVERY):
+            for _ in range(3):
                 decode.after_step()
                 torch.accelerator.synchronize()
 
