@@ -8,6 +8,7 @@ import regex as re
 from openai.types.responses import (
     CustomTool,
     FunctionTool,
+    NamespaceTool,
     ToolChoiceCustom,
     ToolChoiceFunction,
     WebSearchTool,
@@ -29,7 +30,6 @@ from vllm.tool_parsers.utils import (
     custom_tool_parameters,
     find_tool_properties,
     get_json_schema_from_tools,
-    iter_response_function_tool_dicts,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -499,19 +499,17 @@ class TestNonFunctionToolsSkipped:
 class TestCustomToolShim:
     """`custom` tools are shown to the model as a single-string function."""
 
-    def test_rendered_as_single_string_function(self):
-        tool = CustomTool(
-            type="custom", name="emit_command", description="Emit a command."
-        )
-        [tool_dict] = iter_response_function_tool_dicts([tool])
-        assert tool_dict["type"] == "function"
-        assert tool_dict["name"] == "emit_command"
-        assert tool_dict["description"] == "Emit a command."
-        assert tool_dict["parameters"] == custom_tool_parameters()
-        assert tool_dict["parameters"]["required"] == ["input"]
+    GRAMMAR = {
+        "type": "grammar",
+        "syntax": "lark",
+        "definition": 'start: "pwd"',
+    }
 
     def test_forced_tool_choice_sees_custom_tool(self):
-        tools = [CustomTool(type="custom", name="emit_command"), FUNCTION_TOOL]
+        tools = [
+            CustomTool(type="custom", name="emit_command", format=self.GRAMMAR),
+            FUNCTION_TOOL,
+        ]
         schema = get_json_schema_from_tools(tools=tools, tool_choice="required")
         assert isinstance(schema, dict)
         names = [e["properties"]["name"]["enum"] for e in schema["items"]["anyOf"]]
@@ -523,6 +521,31 @@ class TestCustomToolShim:
         assert named == custom_tool_parameters()
         assert (
             find_tool_properties(tools, "emit_command")
+            == custom_tool_parameters()["properties"]
+        )
+
+    def test_forced_tool_choice_sees_namespaced_custom_tool(self):
+        tools = [
+            NamespaceTool(
+                type="namespace",
+                name="crm",
+                description="CRM",
+                tools=[
+                    CustomTool(type="custom", name="apply_patch", format=self.GRAMMAR)
+                ],
+            )
+        ]
+        schema = get_json_schema_from_tools(tools=tools, tool_choice="required")
+        assert isinstance(schema, dict)
+        names = [e["properties"]["name"]["enum"] for e in schema["items"]["anyOf"]]
+        assert names == [["crm__apply_patch"]]
+        named = get_json_schema_from_tools(
+            tools=tools,
+            tool_choice=ToolChoiceCustom(type="custom", name="crm__apply_patch"),
+        )
+        assert named == custom_tool_parameters()
+        assert (
+            find_tool_properties(tools, "crm__apply_patch")
             == custom_tool_parameters()["properties"]
         )
 

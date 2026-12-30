@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Helpers shared by the weight cache daemon, the IPC loader and the engine.
+"""Helpers shared by the weight vault, the IPC loader, and the engine.
 
 These live outside `protocol` so callers that only need to know whether a
-draft is cached, or how a daemon group is named, do not have to import the
-wire format.
+draft is cached, or how a role is named, do not have to import the wire format.
 """
 
 from collections.abc import Generator, Iterable
@@ -15,16 +14,14 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
-from vllm.config import SpeculativeConfig, VllmConfig, replace, set_current_vllm_config
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.models.interfaces import SupportsEagleBase
-from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
     from vllm.preload.ipc_backends.base import StorageRecord, TensorKind
     from vllm.preload.protocol import WeightCacheKey
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
 @dataclass(slots=True)
@@ -91,13 +88,8 @@ def is_draft_model_cacheable(speculative_config: SpeculativeConfig | None) -> bo
 
 
 def format_daemon_role(is_draft: bool) -> DaemonRole:
-    """Name of a daemon group: the target model or the draft."""
+    """Name of a weight cache role: the target model or the draft."""
     return "draft" if is_draft else "target"
-
-
-def format_socket_role_suffix(is_draft: bool) -> str:
-    """Socket-name suffix keeping the draft group distinct from the target."""
-    return "_draft" if is_draft else ""
 
 
 def get_engine_dp_placement(vllm_config: VllmConfig, dp_rank: int) -> tuple[int, int]:
@@ -117,13 +109,11 @@ def build_weight_cache_key(
     *,
     is_draft: bool = False,
 ) -> "WeightCacheKey":
-    """Fingerprint this rank's shard exactly as `WeightCacheDaemon` does.
+    """Fingerprint this rank's shard for the weight vault and peer sharing.
 
-    Shared with the daemon so the peer loader requests the shard its own
-    daemon fingerprinted: TP/PP ranks come from the rank the daemon (or
-    engine worker) stamped on `parallel_config.rank`, and the DP placement
-    follows the engine's per-worker view. Draft models always use a single
-    pipeline stage.
+    TP/PP ranks come from `parallel_config.rank`, and the DP placement follows
+    the engine's per-worker view. Draft models always use a single pipeline
+    stage.
     """
     from vllm.preload.protocol import WeightCacheKey
 
@@ -156,29 +146,10 @@ def build_weight_cache_key(
     )
 
 
-def build_warmup_runner(
-    vllm_config: VllmConfig,
-    local_rank: int,
-    *,
-    is_draft: bool,
-    model_config: "ModelConfig",
-) -> "GPUModelRunner":
-    """Create a model runner for the daemon's warmup dummy runs."""
-    if is_draft:
-        vllm_config = replace(
-            vllm_config, model_config=model_config, speculative_config=None
-        )
-    device = torch.device(current_platform.device_type, local_rank)
-    with set_current_vllm_config(vllm_config):
-        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-
-        return GPUModelRunner(vllm_config, device)
-
-
 def collect_tensors(
     model: torch.nn.Module,
 ) -> tuple[dict[str, torch.Tensor], dict[str, "TensorKind"], dict[str, str]]:
-    """Collect a model's tensors, preserving tied-parameter aliases.
+    """Collect a model's materialized tensors, preserving tied-parameter aliases.
 
     `named_parameters`/`named_buffers` are iterated with
     `remove_duplicate=False` so tied weights (e.g. `lm_head.weight` sharing
@@ -186,12 +157,13 @@ def collect_tensors(
     tensor is kept once; every additional name that refers to the same tensor
     object is recorded in the returned alias map so the client can
     re-establish the shared identity instead of allocating uninitialized
-    memory for it.
+    memory for it. Tensors on `meta` are skipped.
 
     Returns:
         A `(tensors, kinds, aliases)` triple: `tensors` maps a canonical
-        name to its tensor, `kinds` maps it to "param" or "buffer", and
-        `aliases` maps each duplicate name to its canonical name.
+        name to its tensor, `kinds` maps it to `"param"`,
+        `"deferrable_param"`, or `"buffer"`, and `aliases` maps each
+        duplicate name to its canonical name.
 
     """
     tensors: dict[str, torch.Tensor] = {}
@@ -200,6 +172,8 @@ def collect_tensors(
     canonical_by_id: dict[int, str] = {}
 
     def _add(name: str, tensor: torch.Tensor, kind: "TensorKind") -> None:
+        if tensor.device.type == "meta":
+            return
         canonical = canonical_by_id.get(id(tensor))
         if canonical is not None:
             aliases[name] = canonical
@@ -208,8 +182,9 @@ def collect_tensors(
         tensors[name] = tensor
         kinds[name] = kind
 
+    deferrable = _deferrable_params(model)
     for name, param in model.named_parameters(remove_duplicate=False):
-        _add(name, param, "param")
+        _add(name, param, "deferrable_param" if id(param) in deferrable else "param")
     # named_buffers includes non-persistent buffers (e.g. rotary embedding
     # caches) that state_dict would miss.
     for name, buffer in model.named_buffers(remove_duplicate=False):
@@ -217,6 +192,25 @@ def collect_tensors(
             continue
         _add(name, buffer, "buffer")
     return tensors, kinds, aliases
+
+
+def _deferrable_params(model: torch.nn.Module) -> set[int]:
+    """Object ids of parameters safe to fill asynchronously after model init."""
+    from vllm.model_executor.layers.attention import is_deferred_attention_layer
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+
+    eligible: set[int] = set()
+    excluded: set[int] = set()
+    for module in model.modules():
+        if is_deferred_attention_layer(module):
+            excluded.update(id(param) for param in module.parameters())
+        elif isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
+            eligible.update(
+                id(param)
+                for param in module.parameters(recurse=False)
+                if getattr(param, "dummy_weight_value", None) is None
+            )
+    return eligible - excluded
 
 
 def exported_weight_bytes(storages: Iterable["StorageRecord"] | None) -> int:

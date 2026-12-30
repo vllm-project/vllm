@@ -13,7 +13,7 @@ from typing import Protocol, runtime_checkable
 import torch
 
 from vllm.config import VllmConfig
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.platforms import current_platform
@@ -84,10 +84,20 @@ class RoutedExpertsCapturer:
     that can represent every logical expert ID.
 
     Invariants:
-        - One instance per worker; shape is fixed at init and covers the
+        - One instance per worker; shape is fixed at init, or by
+          `set_capture_layers` before the first step, and covers the
           worst-case step (`max_num_batched_tokens` tokens).
         - Every routed layer overwrites the current step's token rows.
+        - Under PCP, layers write this PCP rank's padded rows and
+          the AuxOutput connector maps them to the global batch after the
+          forward.
     """
+
+    # Layer id -> row on the layer axis; `None` indexes rows by layer id.
+    layer_slots: dict[int, int] | None = None
+    pcp_size: int = 1
+    pcp_rank: int = 0
+    use_ep: bool = True
 
     def __init__(
         self,
@@ -114,69 +124,113 @@ class RoutedExpertsCapturer:
             dtype=torch.int32,
             device=current_platform.device_type,
         )
-        self.dp_rank = vllm_config.parallel_config.data_parallel_rank
-        self.tp_size = vllm_config.parallel_config.tensor_parallel_size
+        parallel_config = vllm_config.parallel_config
+        self.dp_rank = parallel_config.data_parallel_rank
+        self.tp_size = parallel_config.tensor_parallel_size
+        self.use_ep = parallel_config.enable_expert_parallel
         self.restore_rows: Callable[[torch.Tensor, ForwardContext], torch.Tensor] = (
             self._restore_local_topk_ids
         )
+        self.pcp_size = parallel_config.prefill_context_parallel_size
+        self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+
+    def set_capture_layers(self, layer_ids: list[int]) -> None:
+        """Keep one row per bound layer visit, in layer-visit order."""
+        layers = sorted(set(layer_ids))
+        if len(layers) != len(layer_ids):
+            raise ValueError(
+                "compact_layers needs one routed-experts capture per layer "
+                f"visit, got layer ids {sorted(layer_ids)}"
+            )
+        self.layer_slots = {layer: slot for slot, layer in enumerate(layers)}
+        self.shape_per_token = (len(layers), self.shape_per_token[1])
+        self.device_buffer = self.device_buffer.new_zeros(
+            (self.device_buffer.shape[0], *self.shape_per_token)
+        )
+        logger.info("RoutedExpertsCapturer: capturing layer visits %s", layers)
 
     def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
-        if not 0 <= layer_id < self.device_buffer.shape[1]:
+        slots = self.layer_slots
+        slot = layer_id if slots is None else slots.get(layer_id, -1)
+        if not 0 <= slot < self.device_buffer.shape[1]:
             raise IndexError(
                 f"routed-experts layer {layer_id} exceeds capture buffer "
                 f"layer count {self.device_buffer.shape[1]}"
             )
 
-        ctx = get_forward_context()
-        local_topk_ids = self.restore_rows(topk_ids, ctx)
+        local_topk_ids = self.restore_rows(topk_ids, get_forward_context())
         offset = dbo_current_ubatch_token_offset()
-        self.device_buffer[offset : offset + len(local_topk_ids), layer_id] = (
-            local_topk_ids
-        )
+        self.device_buffer[offset : offset + len(local_topk_ids), slot] = local_topk_ids
 
     def _restore_local_topk_ids(
         self, topk_ids: torch.Tensor, ctx: ForwardContext
     ) -> torch.Tensor:
-        """Restore this DP rank's token rows, trimming trailing SP padding.
+        """Restore this DP/PCP rank's token rows, trimming trailing SP padding.
 
-        Layout priority: cross-DP batch, local batch, gathered DP/TP shards,
-        then a local TP shard. Gathered rows are DP-major/TP-minor; preserve
-        this priority when layout sizes coincide. PCP is unsupported.
-
-        Without DP metadata, use the pre-SP batch descriptor. Unknown counts
-        pass through; known counts must match a full, sharded or padded batch.
-        A full local batch avoids gathering, including zero/one-token batches
-        where only the publishing TP0 rank needs the real rows.
+        Layout priority: cross-DP(/PCP) batch, local batch, PCP-gathered batch,
+        gathered DP/PCP/TP shards, then a local TP shard. Under EP, gathered
+        rows are DP-major, PCP-middle, TP-minor; without EP, DP gathers before
+        PCP (`MoERunner._maybe_dispatch`) so cross-DP+PCP rows are PCP-major.
         """
         n = topk_ids.shape[0]
+        pcp_size = self.pcp_size
+        pcp_rank = self.pcp_rank
         dp_metadata = ctx.dp_metadata
         if dp_metadata is None:
             if ctx.batch_descriptor is None:
+                assert pcp_size == 1, (
+                    "RoutedExpertsCapturer: PCP capture requires "
+                    "batch_descriptor when dp_metadata is None"
+                )
                 return topk_ids
             num_local_tokens = ctx.batch_descriptor.num_tokens
         else:
             num_tokens_dp = dp_metadata.num_tokens_across_dp_cpu
             num_local_tokens = int(num_tokens_dp[self.dp_rank].item())
-            if n == int(num_tokens_dp.sum().item()):
-                end = int(num_tokens_dp[: self.dp_rank + 1].sum().item())
-                return topk_ids[end - num_local_tokens : end]
+            total_dp = int(num_tokens_dp.sum().item())
+            if n == pcp_size * total_dp:
+                dp_start = int(num_tokens_dp[: self.dp_rank].sum().item())
+                start = (
+                    pcp_size * dp_start + pcp_rank * num_local_tokens
+                    if self.use_ep or pcp_size == 1
+                    else pcp_rank * total_dp + dp_start
+                )
+                return topk_ids[start : start + num_local_tokens]
 
         if n == num_local_tokens:
             return topk_ids
 
+        if pcp_size > 1 and n == pcp_size * num_local_tokens:
+            start = pcp_rank * num_local_tokens
+            return topk_ids[start : start + num_local_tokens]
+
         if dp_metadata is not None:
             shard_sizes = dp_metadata.local_sizes
             if shard_sizes is not None and n == sum(shard_sizes):
-                num_dp_ranks = len(num_tokens_dp)
-                if len(shard_sizes) % num_dp_ranks != 0:
+                pcp_in_shards = self.use_ep and pcp_size > 1
+                num_ranks = (
+                    len(num_tokens_dp) * pcp_size
+                    if pcp_in_shards
+                    else len(num_tokens_dp)
+                )
+                if len(shard_sizes) % num_ranks != 0:
+                    rank_label = (
+                        "DP/PCP rank count" if pcp_in_shards else "DP rank count"
+                    )
                     raise ValueError(
                         "RoutedExpertsCapturer: gathered shard count "
-                        f"{len(shard_sizes)} is not divisible by DP rank count "
-                        f"{num_dp_ranks}"
+                        f"{len(shard_sizes)} is not divisible by {rank_label} "
+                        f"{num_ranks}"
                     )
-                shards_per_dp_rank = len(shard_sizes) // num_dp_ranks
-                first_shard = self.dp_rank * shards_per_dp_rank
-                start = sum(shard_sizes[:first_shard])
+                shards_per_rank = len(shard_sizes) // num_ranks
+                rank = (
+                    self.dp_rank * pcp_size + pcp_rank
+                    if pcp_in_shards
+                    else self.dp_rank
+                )
+                start = sum(shard_sizes[: rank * shards_per_rank])
+                if pcp_size > 1 and not self.use_ep:
+                    start += pcp_rank * num_local_tokens
                 return topk_ids[start : start + num_local_tokens]
 
         shard_n = (num_local_tokens + self.tp_size - 1) // self.tp_size
@@ -184,13 +238,14 @@ class RoutedExpertsCapturer:
             return get_tp_group().all_gather(topk_ids.contiguous(), dim=0)[
                 :num_local_tokens
             ]
-        if dp_metadata is None and n == shard_n * self.tp_size:
-            return topk_ids[:num_local_tokens]
+        if dp_metadata is None and n == shard_n * self.tp_size * pcp_size:
+            start = pcp_rank * shard_n * self.tp_size
+            return topk_ids[start : start + num_local_tokens]
 
         raise AssertionError(
             f"RoutedExpertsCapturer: unexpected topk_ids batch dim {n} "
-            f"(local_tokens={num_local_tokens}, "
-            f"dp_rank={self.dp_rank}, tp_size={self.tp_size})"
+            f"(local_tokens={num_local_tokens}, dp_rank={self.dp_rank}, "
+            f"pcp_size={pcp_size}, tp_size={self.tp_size})"
         )
 
     def snapshot_routing_data(self, num_tokens: int) -> torch.Tensor:
@@ -205,8 +260,13 @@ class RoutedExpertsSink:
     def __init__(
         self, moe_config: FusedMoEConfig, capture_fn: Callable[[torch.Tensor], None]
     ) -> None:
-        # Sized for per-rank batches gathered across the DP or EP group.
-        group_size = moe_config.ep_size if moe_config.use_ep else moe_config.dp_size
+        # Sized for per-rank batches gathered across the EP group, or else
+        # across the DP and PCP ranks.
+        group_size = (
+            moe_config.ep_size
+            if moe_config.use_ep
+            else moe_config.dp_size * moe_config.pcp_size
+        )
         self.buffer = torch.empty(
             (moe_config.max_num_tokens * group_size, moe_config.experts_per_token),
             dtype=torch.int16,
@@ -218,25 +278,31 @@ class RoutedExpertsSink:
 def bind_routed_experts_capturer(
     model: torch.nn.Module,
     capturer: RoutedExpertsCapturer,
-) -> None:
-    """Attach capture callbacks to the target model's MoE routers."""
+) -> list[int]:
+    """Attach capture callbacks to the target model's MoE routers and return
+    their layer ids."""
     from vllm.model_executor.layers.fused_moe.layer import MoERunner
     from vllm.model_executor.layers.fused_moe.modular_kernel import (
         FusedMoEExpertsMonolithic,
     )
     from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 
-    num_bound = 0
+    layer_ids: list[int] = []
     restorer_bound = False
     for module in model.modules():
         if not isinstance(module, (MoERunner, RoutedExpertsCaptureSource)):
             continue
         if not restorer_bound and isinstance(module, RoutedExpertsRowRestorer):
+            if capturer.pcp_size > 1:
+                raise ValueError(
+                    "Routed-experts row restorers do not support prefill "
+                    "context parallelism."
+                )
             capturer.restore_rows = module.restore_routed_experts_rows
             restorer_bound = True
         if isinstance(module, RoutedExpertsCaptureSource):
             module.capture_fn = partial(capturer.capture, module.layer_id)
-            num_bound += 1
+            layer_ids.append(module.layer_id)
             continue
         capture_fn = partial(capturer.capture, module.layer_id)
         quant_method = module._quant_method
@@ -255,15 +321,15 @@ def bind_routed_experts_capturer(
             module.routed_experts.routing_sink = RoutedExpertsSink(
                 fused_experts.moe_config, capture_fn
             )
-            num_bound += 1
         elif isinstance(module.router, BaseRouter):
             module.router.set_capture_fn(capture_fn)
-            num_bound += 1
         else:
             raise ValueError(
                 "Routed-experts capture is not supported with router "
                 f"{type(module.router).__name__}."
             )
+        layer_ids.append(module.layer_id)
 
-    if num_bound == 0:
+    if not layer_ids:
         raise ValueError("No supported MoE router found for routed-experts capture.")
+    return layer_ids

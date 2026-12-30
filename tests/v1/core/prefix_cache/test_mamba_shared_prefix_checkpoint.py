@@ -169,10 +169,11 @@ def test_sibling_resumes_from_the_observed_junction():
     )
 
 
-def test_sibling_resumes_below_the_block_grid_when_the_prefix_ends_early():
-    """An early prefix end reuses the latest materialized shared block."""
+@pytest.mark.parametrize(("enabled", "resume"), [(False, 16), (True, 20)])
+def test_sibling_resumes_when_the_prefix_ends_early(enabled, resume):
+    """One token of lookahead rules out the hash at the 24-token fork."""
     block_size, hash_block_size = 16, 4
-    manager = _manager(block_size, hash_block_size)
+    manager = _manager(block_size, hash_block_size, shared_prefix_checkpoint=enabled)
     stub = _stub(manager, block_size, hash_block_size)
 
     shared = 24
@@ -192,9 +193,9 @@ def test_sibling_resumes_below_the_block_grid_when_the_prefix_ends_early():
         sha256,
         num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
     )
-    _prefill(manager, stub, follower)
+    ends = _prefill(manager, stub, follower)
+    assert ends[0] == resume
 
-    resume = shared // block_size * block_size
     hit = _sibling_hit(manager, shared, [-3] * 16, hash_block_size)
     assert hit == resume, f"expected the resume point at {resume}, got {hit}"
 

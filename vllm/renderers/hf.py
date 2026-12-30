@@ -42,8 +42,6 @@ from vllm.multimodal.processing.processor import (
 from vllm.renderers.chat_utils import (
     PROMPT_EMBEDS_PLACEHOLDER_TOKEN,
     load_chat_template,
-    parse_chat_messages,
-    parse_chat_messages_async,
     validate_chat_template,
 )
 from vllm.renderers.chat_utils.content_parser import (
@@ -52,6 +50,8 @@ from vllm.renderers.chat_utils.content_parser import (
 from vllm.tokenizers.hf import (
     HfTokenizer,
     encode_with_special_tokens_mask,
+    get_encoding_added_token_mask,
+    get_encoding_offsets,
 )
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.transformers_utils.chat_templates import (
@@ -1087,25 +1087,36 @@ def tokenize_prompt(
         params.needs_detokenization
         or (params.truncation_side is not None and params.add_special_tokens)
     )
+    text = prompt["prompt"]
+    explicit = want_offsets and params.return_token_offsets
     kwargs = params.get_encode_kwargs()
-    if want_offsets:
+    if explicit:
         kwargs["return_offsets_mapping"] = True
     if want_special_tokens_mask:
         encoding = encode_with_special_tokens_mask(
-            tokenizer, prompt["prompt"], **kwargs
+            tokenizer, text, allow_value_error=want_offsets and not explicit, **kwargs
         )
     else:
-        encoding = tokenizer(prompt["prompt"], **kwargs)
-
+        encoding = tokenizer(text, **kwargs)
+    offsets = (
+        get_encoding_offsets(encoding, tokenizer, text, required=explicit)
+        if want_offsets
+        else None
+    )
     tokenized = cast(
         HfTokensPrompt,
         BaseRenderer._build_tokens_prompt(
-            encoding["input_ids"],
-            prompt,
-            offset_mapping=encoding["offset_mapping"] if want_offsets else None,
+            encoding["input_ids"], prompt, offset_mapping=offsets
         ),
     )
     token_ids = tokenized["prompt_token_ids"]
+    if (
+        want_offsets
+        and params.retain_token_offsets
+        and (added := get_encoding_added_token_mask(encoding))
+        and any(added)
+    ):
+        tokenized["prompt_added_token_mask"] = added
     if (
         want_special_tokens_mask
         and (mask := encoding.get("special_tokens_mask")) is not None
@@ -1176,10 +1187,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self, tools: list[dict[str, Any]] | None = None
     ) -> str | None:
         """Resolve the configured HF template for the given tool definitions."""
-        config = self.chat_template_config
         return resolve_chat_template(
             self.get_tokenizer(),
-            config.chat_template if config is not None else None,
+            self.chat_template_config.chat_template,
             tools,
             model_config=self.model_config,
         )
@@ -1246,6 +1256,22 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         # Only fast tokenizers expose offset_mapping.
         return self.tokenizer is not None and self.tokenizer.is_fast
 
+    def supports_tool_reference(self, params: ChatParams) -> bool:
+        """String content flattens tool references before the template sees them."""
+        if self.tokenizer is None:
+            return False
+        template = resolve_chat_template(
+            self.tokenizer,
+            params.chat_template,
+            params.chat_template_kwargs.get("tools"),
+            model_config=self.model_config,
+        )
+        return (
+            template is not None
+            and "tool_reference" in template
+            and self._resolve_content_format(params) != "string"
+        )
+
     def _resolve_content_format(self, params: ChatParams) -> ChatTemplateContentFormat:
         return resolve_chat_template_content_format(
             chat_template=params.chat_template,
@@ -1269,12 +1295,8 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, params, content_format=self._resolve_content_format(params)
         )
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
@@ -1386,12 +1408,8 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, params, content_format=self._resolve_content_format(params)
         )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None

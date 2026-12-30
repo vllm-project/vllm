@@ -13,6 +13,7 @@ import pytest_asyncio
 from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
 
+import vllm.envs as envs
 from tests.utils import RemoteOpenAIServer
 from vllm.config import ModelConfig
 from vllm.v1.engine.detokenizer import check_stop_strings
@@ -99,6 +100,16 @@ async def client(server: RemoteOpenAIServer):
         headers=headers,
     ) as c:
         yield c
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_rust_frontend("does not serve render_fingerprint")
+async def test_worker_serves_its_render_fingerprint(client):
+    """A worker must report the fingerprint a render server is compared with."""
+    response = await client.get("/inference/v1/render_fingerprint")
+
+    assert response.status_code == 200
+    assert response.json()["render_fingerprint"].startswith("rf1:")
 
 
 @pytest.mark.asyncio
@@ -700,11 +711,18 @@ async def _render_then_generate(client, body) -> tuple[dict, list[int]]:
     return generate_request, generate_resp.json()["choices"][0]["token_ids"]
 
 
+def _render_reasoning_ended() -> bool:
+    """`reasoning_ended` that render reports for these structured requests with
+    thinking on. Python constrains only the answer, so reasoning has not ended
+    yet. The Rust frontend's output grammar also covers the reasoning, so the
+    engine applies it from the first token."""
+    return bool(envs.VLLM_USE_RUST_FRONTEND)
+
+
 # deepseek_v3 reads `enable_thinking` from the template kwargs and uses Qwen3's
 # <think> tokens, so the engine gates structured outputs differently when
 # either reasoning field is dropped between render and generate.
 @pytest.mark.asyncio
-@pytest.mark.skip_rust_frontend("does not forward reasoning fields to the engine")
 @pytest.mark.parametrize(
     "server", [["--reasoning-parser", "deepseek_v3"]], indirect=True
 )
@@ -717,26 +735,46 @@ async def test_render_then_generate_forwards_reasoning_parser_kwargs(client, mes
 
     generate_request, token_ids = await _render_then_generate(client, body)
 
-    assert generate_request["reasoning_ended"] is False
+    assert generate_request["reasoning_ended"] is _render_reasoning_ended()
+    # With `reasoning_ended` true (Rust), the engine skips its reasoning parser,
+    # so the tokens alone would not catch dropped kwargs.
+    kwargs = generate_request["reasoning_parser_kwargs"]
+    assert kwargs["chat_template_kwargs"]["enable_thinking"] is True
     assert token_ids == chat_resp.json()["choices"][0]["token_ids"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.skip_rust_frontend("does not forward reasoning fields to the engine")
 @pytest.mark.parametrize(
     "server", [["--reasoning-parser", "deepseek_v3"]], indirect=True
 )
 async def test_render_then_generate_forwards_reasoning_ended(
     client, tokenizer, messages
 ):
-    """`include_reasoning=false` constrains from the first token on chat, so
-    generate must too, even though the engine's parser expects thinking."""
-    body = _structured_chat_body(messages, include_reasoning=False)
+    """Hiding the reasoning doesn't move where structured outputs start: with
+    thinking on, generate waits for the reasoning to end, as chat does, so it
+    produces the same tokens as a chat run that shows the reasoning."""
+    # Enough budget to finish reasoning and reach the constrained answer, so
+    # the comparison covers the grammar, not just reasoning tokens.
+    max_tokens = 512
+    shown = _structured_chat_body(
+        messages, max_tokens=max_tokens, return_token_ids=True
+    )
+    chat_resp = await client.post("/v1/chat/completions", json=shown)
+    chat_resp.raise_for_status()
+    chat_choice = chat_resp.json()["choices"][0]
+    assert chat_choice["finish_reason"] == "stop"
 
+    body = _structured_chat_body(
+        messages, max_tokens=max_tokens, include_reasoning=False
+    )
     generate_request, token_ids = await _render_then_generate(client, body)
 
-    assert generate_request["reasoning_ended"] is True
-    output = json.loads(tokenizer.decode(token_ids, skip_special_tokens=True))
+    assert generate_request["reasoning_ended"] is _render_reasoning_ended()
+    assert token_ids == chat_choice["token_ids"]
+    think_end = tokenizer.convert_tokens_to_ids("</think>")
+    assert think_end in token_ids, "generation ended before the reasoning did"
+    answer = token_ids[token_ids.index(think_end) + 1 :]
+    output = json.loads(tokenizer.decode(answer, skip_special_tokens=True))
     assert isinstance(output["count"], int)
 
 

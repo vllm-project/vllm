@@ -10,13 +10,6 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.sampling_params import SamplingParams
-from vllm.v1.sample.ops.topk_topp_sampler import (
-    apply_top_k_top_p,
-    flashinfer_sample,
-    flashinfer_sampler_supported,
-    xpu_sample,
-    xpu_sampler_supported,
-)
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
@@ -35,6 +28,13 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
 from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
+    apply_top_k_top_p,
+    flashinfer_sample,
+    flashinfer_sampler_supported,
+    xpu_sample,
+    xpu_sampler_supported,
+)
 from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
 from vllm.v1.worker.gpu.states import RequestState
 
@@ -190,11 +190,12 @@ class Sampler:
         # (seq_len < prefill_len) which aren't done prefilling and produce no
         # output token. num_rejected is always 0 here (one logit per request).
         num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens.new_empty(input_batch.num_reqs),
             input_batch.seq_lens,
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
             self.req_states.prefill_len.gpu,
+            single_token=True,
         )
 
         sampling_mask_tensors = None
@@ -234,22 +235,14 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
     ) -> torch.Tensor:
-        needs_processing = np.any(self.needs_logits_processing[idx_mapping_np])
-        if not needs_processing and not (
-            envs.VLLM_BATCH_INVARIANT and self.logprobs_mode in PROCESSED_LOGPROBS_MODES
-        ):
+        if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits
 
         # Copy logits to a new FP32 tensor. It must be contiguous even for one
-        # row: Triton specializes the sampling kernels on the row stride. Under
-        # batch invariance, processed logprobs take this copy even when nothing
-        # is processed, since the logprob kernel sums FP32 and BF16 inputs in a
-        # different order.
+        # row: Triton specializes the sampling kernels on the row stride.
         logits = torch.empty_like(
             logits, dtype=torch.float32, memory_format=torch.contiguous_format
         ).copy_(logits)
-        if not needs_processing:
-            return logits
 
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,
