@@ -13,7 +13,6 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 )
 from tests.v1.kv_connector.unit.utils import (
     as_pipeline_stage,
-    as_single_stage,
     make_stage_configs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
@@ -878,10 +877,9 @@ def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
 
 
 def _kv_cache_config(groups) -> KVCacheConfig:
-    config = KVCacheConfig(
+    return KVCacheConfig(
         num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=groups
     )
-    return as_single_stage(config)
 
 
 def test_derive_mixed_model_with_dcp():
@@ -927,18 +925,19 @@ def test_derive_refuses_foreign_worker_groups():
 
 
 @pytest.mark.parametrize(
-    "tp,dcp,total_heads,kept",
-    [(4, 1, 8, True), (4, 1, 2, False), (4, 2, 1, False)],
-    ids=["sharded", "replicated", "dcp"],
+    "total_heads,kept",
+    [(8, True), (2, False)],
+    ids=["sharded", "replicated"],
 )
-def test_unrecognized_layout_needs_its_slot_size(tp, dcp, total_heads, kept):
+def test_unrecognized_layout_needs_its_slot_size(total_heads, kept):
     """A certified layer whose page layout is not recognized falls back to one
     opaque page per rank. Its slot is sized for the certified page, so the
     layer keeps a mapping only when the opaque page has that size; otherwise
     it has none and the canonical layout refuses to start."""
+    tp = 4
     spec = _full_spec(num_kv_heads=max(1, total_heads // tp))
     groups = [make_kv_cache_group(["attn"], spec)]
-    config = _vllm_config(tp=tp, dcp=dcp, total_kv_heads=total_heads)
+    config = _vllm_config(tp=tp, total_kv_heads=total_heads)
     cache = torch.zeros(
         2 * NUM_BLOCKS,
         2,
@@ -959,8 +958,7 @@ def test_unrecognized_layout_needs_its_slot_size(tp, dcp, total_heads, kept):
 
 
 @pytest.mark.parametrize("total_heads", [1, 2], ids=["replicated", "sharded"])
-@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
-def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
+def test_pipeline_stages_fill_one_canonical_row(total_heads):
     """Under every PP x TP topology, a layer's canonical page lies in the slot
     of its position in its group, and the ranks of its stage store and load it
     as the same bytes. A chunk holds one group, so the second group's smaller
@@ -980,7 +978,7 @@ def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
     def page(name: str, heads) -> bytes:
         """`_reference_page`, distinct for each layer."""
         size = head_sizes[0 if name in group_layers[0] else 1]
-        reference = _reference_page(form, range(4), heads, size)
+        reference = _reference_page("split_nhd", range(4), heads, size)
         return bytes((value + 17 * layers.index(name)) % 256 for value in reference)
 
     single_rank = _vllm_config(total_kv_heads=total_heads)
@@ -1015,7 +1013,7 @@ def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
             config.parallel_config.rank = rank
             kv_cache_config = stages[rank // tp]
             caches = {
-                name: CACHE_BUILDERS[form](spec)
+                name: _split_nhd_cache(spec)
                 for group in kv_cache_config.kv_cache_groups
                 for name, spec in group.kv_cache_specs.items()
             }

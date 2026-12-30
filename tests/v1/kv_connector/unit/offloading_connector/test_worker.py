@@ -12,7 +12,9 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
-from tests.v1.kv_connector.unit.utils import as_single_stage
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    canonical_row,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
@@ -131,7 +133,7 @@ def _make_worker(
     worker = OffloadingConnectorWorker(
         spec=spec,
         vllm_config=_single_rank_vllm_config(NUM_KV_HEADS),
-        kv_cache_config=as_single_stage(kv_cache_config),
+        kv_cache_config=kv_cache_config,
     )
     worker.worker = MagicMock()
 
@@ -1723,10 +1725,6 @@ def test_canonical_lbnhc_preserves_legacy_aliased_row_offsets(
 
 def test_canonical_lbnhc_disjoint_groups_share_row_slots(tmp_path):
     """A CPU chunk holds one group, so disjoint LBNHC groups share slots."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (  # noqa: E501
-        canonical_row,
-    )
-
     spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=16, dtype=torch.int8)
     page = spec.page_size_bytes
     cfg = KVCacheConfig(

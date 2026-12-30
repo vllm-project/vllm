@@ -245,19 +245,17 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.replicated_layout = config.replicated_layout and self._uses_shared_region()
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
-            # Replicated workers share one row per host. The configured budget
-            # covers every host in the engine, including each row's padding.
-            if self.replicated_layout:
+            shared_row = self.replicated_layout or config.canonical_layout
+            # Shared-row workers keep one region per host. The configured
+            # budget covers every host in the engine, including each row's
+            # padding.
+            if shared_row:
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = int(cpu_bytes_to_use) // region_copies
-            shared_row = self.replicated_layout or config.canonical_layout
             num_copies = 1 if shared_row else world_size
             # A canonical row holds every layer's canonical page once.
             kv_bytes_per_block = (
-                max(
-                    (offset + size for offset, size in config.canonical_slots),
-                    default=0,
-                )
+                max(offset + size for offset, size in config.canonical_slots)
                 if config.canonical_layout
                 else config.worker_kv_bytes_per_block * num_copies
             )

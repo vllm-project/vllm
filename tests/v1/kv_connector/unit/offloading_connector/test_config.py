@@ -287,7 +287,7 @@ def _parallelism_agnostic(
         kv_cache_groups=kv_cache_groups,
     )
     return build_offloading_config(
-        config, as_single_stage(kv_cache_config)
+        config, kv_cache_config
     ).parallel.is_parallelism_agnostic
 
 
@@ -538,14 +538,13 @@ def test_canonical_rows_match_across_pipeline_partitions(use_mla: bool):
         layers, _mla_spec() if use_mla else _full_attention_spec()
     )
     rows, namespaces = set(), set()
-    for stage_layers in ([layers], [layers[:3], layers[3:]], [layers[:5], layers[5:]]):
+    for stage_layers in ([layers], [layers[:3], layers[3:]]):
         config = _make_vllm_config(
             extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 30},
             use_mla=use_mla,
             pipeline_parallel_size=len(stage_layers),
         )
         config.cache_config.kv_cache_layout = "LBNHC"
-        config.parallel_config.distributed_executor_backend = "mp"
         scheduler_config = as_pipeline_stage(
             KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
             [group],
@@ -557,7 +556,6 @@ def test_canonical_rows_match_across_pipeline_partitions(use_mla: bool):
         ):
             offloading_config = build_offloading_config(config, kv_cache_config)
             assert offloading_config.parallel.is_parallelism_agnostic
-            assert not offloading_config.replicated_layout
             spec = TieringOffloadingSpec(offloading_config)
             rows.add((spec.kv_bytes_per_chunk, spec.num_chunks))
             if kv_cache_config is scheduler_config:

@@ -525,13 +525,6 @@ def _canonical_layout_name(vllm_config: "VllmConfig") -> str | None:
     return raw_layout if isinstance(raw_layout, str) else None
 
 
-def _is_packed_canonical_layout(kv_cache_layout: str | None) -> bool:
-    return (
-        kv_cache_layout is not None
-        and _layout_from_name(kv_cache_layout).is_block_outermost
-    )
-
-
 def _canonical_page_size(
     spec: KVCacheSpec,
     manager_cls: type[SingleTypeKVCacheManager],
@@ -574,7 +567,10 @@ def _canonical_row_layout(
     ctx = _rank_context(vllm_config, rank=0)
     kv_cache_layout = _canonical_layout_name(vllm_config)
     layer_slots: dict[str, int] = {}
-    if _is_packed_canonical_layout(kv_cache_layout):
+    if (
+        kv_cache_layout is not None
+        and _layout_from_name(kv_cache_layout).is_block_outermost
+    ):
         slots: list[tuple[int, int]] = []
         for group in kv_cache_groups:
             offset = 0

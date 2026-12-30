@@ -626,19 +626,32 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     @override
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         if self.secondary_tier_configs and self.config.parallel.world_size > 1:
-            _reject_workers_across_nodes()
+            from vllm.distributed.parallel_state import (
+                get_pcp_group,
+                get_pp_group,
+                get_tp_group,
+            )
+
+            _reject_groups_across_nodes(
+                (get_tp_group(), get_pp_group(), get_pcp_group()),
+                "TieringOffloadingSpec secondary tiers are not supported on "
+                "engines whose workers span several nodes.",
+            )
         if self.config.canonical_layout:
             self._validate_canonical_refs(kv_caches)
-            if (
-                not self.secondary_tier_configs
-                and self.config.parallel.tp_size > 1
-                and any(
-                    ref.mapping is not None and ref.mapping.num_writers > 1
-                    for group_refs in kv_caches.group_data_refs
-                    for ref in group_refs
-                )
+            if not self.secondary_tier_configs and any(
+                ref.mapping is not None and ref.mapping.num_writers > 1
+                for group_refs in kv_caches.group_data_refs
+                for ref in group_refs
             ):
-                _reject_tp_across_nodes()
+                from vllm.distributed.parallel_state import get_tp_group
+
+                _reject_groups_across_nodes(
+                    (get_tp_group(),),
+                    "TieringOffloadingSpec canonical_layout with replicated "
+                    "KV pages is not supported when a tensor-parallel group "
+                    "spans several nodes.",
+                )
         runtime = get_device_runtime()
         engine_rank = self.config.parallel.rank % self._workers_per_engine
         rank = (
@@ -721,56 +734,20 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
 
 
-def _any_group_spans_nodes(groups: Sequence[Any]) -> bool:
-    """Whether any process group has ranks on more than one node.
+def _reject_groups_across_nodes(groups: Sequence[Any], message: str) -> None:
+    """Raise if any process group spans nodes; collective over every group.
 
-    Every rank joins every group's collective before returning so peers do not
-    hang when an earlier group spans nodes.
+    Secondary tiers run in the engine core and read only its node's CPU region
+    (#54415), and replicated canonical pages rotate writes across TP peers in
+    node-local /dev/shm while every peer reloads from its own node's mapping.
     """
     from vllm.distributed.parallel_state import in_the_same_node_as
 
-    return any(
-        [
-            group.world_size > 1
-            and not all(in_the_same_node_as(group.cpu_group, source_rank=0))
-            for group in groups
-        ]
-    )
-
-
-def _reject_workers_across_nodes() -> None:
-    """Reject secondary tiers on an engine whose workers span nodes.
-
-    Secondary tiers run in the engine core and read only its node's CPU
-    region, which lacks the slots of workers on other nodes (#54415). An
-    engine's workers form a grid of TP, PP and PCP groups, so they share one
-    node if every such group does. Collective over each group.
-    """
-    from vllm.distributed.parallel_state import (
-        get_pcp_group,
-        get_pp_group,
-        get_tp_group,
-    )
-
-    if _any_group_spans_nodes((get_tp_group(), get_pp_group(), get_pcp_group())):
-        raise NotImplementedError(
-            "TieringOffloadingSpec secondary tiers are not supported on "
-            "engines whose workers span several nodes."
-        )
-
-
-def _reject_tp_across_nodes() -> None:
-    """Reject replicated canonical pages when a TP group spans nodes.
-
-    Replicated canonical pages rotate writes across TP peers in node-local
-    /dev/shm while every peer reloads all blocks from its own node's mapping.
-    Collective over the TP group.
-    """
-    from vllm.distributed.parallel_state import get_tp_group
-
-    if _any_group_spans_nodes((get_tp_group(),)):
-        raise NotImplementedError(
-            "TieringOffloadingSpec canonical_layout with replicated KV pages "
-            "is not supported when a tensor-parallel group spans several "
-            "nodes."
-        )
+    # Every rank must join every collective before any of them raises.
+    spans = [
+        group.world_size > 1
+        and not all(in_the_same_node_as(group.cpu_group, source_rank=0))
+        for group in groups
+    ]
+    if any(spans):
+        raise NotImplementedError(message)
