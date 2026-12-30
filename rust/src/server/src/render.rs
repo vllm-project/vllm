@@ -297,9 +297,7 @@ pub async fn serve_render(
         host: config.host.clone(),
         port: config.port,
     };
-    let listener = Listener::bind(&listener_mode)
-        .await
-        .with_context(|| format!("failed to bind {}:{}", config.host, config.port))?;
+    let listener = Listener::bind("render server", &listener_mode).await?;
     let address = listener.local_addr_display()?;
     let scheme = if server_tls.is_some() {
         "https"

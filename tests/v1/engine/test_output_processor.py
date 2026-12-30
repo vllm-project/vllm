@@ -1851,6 +1851,33 @@ def test_streaming_input_stop_is_chunk_boundary():
     assert req_state.prompt_token_ids[-2:] == [7, 8]
 
 
+def test_streaming_input_prompt_keeps_prior_output_tokens():
+    """Each turn's prompt includes all but the last output token of the prior
+    turns, without changing the prompt of already emitted outputs."""
+    processor = OutputProcessor(None, collect_stats=False)
+    queue = _add_streaming_request_with_queued_chunk(processor, "stream-req")
+    processor.add_request(_make_streaming_input_request("stream-req", [11]), None)
+
+    outputs = []
+    for new_token_ids in ([4, 5], [9, 10], [12]):
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="stream-req",
+                    new_token_ids=new_token_ids,
+                    finish_reason=FinishReason.STOP,
+                )
+            ]
+        )
+        outputs.append(queue.get_nowait())
+
+    assert [output.prompt_token_ids for output in outputs] == [
+        [1, 2, 3],
+        [1, 2, 3, 4, 7, 8],
+        [1, 2, 3, 4, 7, 8, 9, 11],
+    ]
+
+
 @pytest.mark.parametrize("finish_reason", [FinishReason.ABORT, FinishReason.ERROR])
 def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
     """ABORT/ERROR is terminal, not a chunk boundary: finished stays True,

@@ -268,7 +268,31 @@ AnthropicThinkingConfig = Annotated[
 ]
 
 
-class AnthropicMessagesRequest(BaseModel):
+class _AnthropicChatTemplateRequest(BaseModel):
+    chat_template_kwargs: dict[str, Any] | None = Field(
+        default=None,
+        description="Additional arguments for the server's chat template.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_template_override(cls, data: Any) -> Any:
+        from vllm.renderers.chat_utils.chat_template import has_request_chat_template
+
+        if not isinstance(data, dict):
+            return data
+        kwargs = data.get("chat_template_kwargs")
+        if has_request_chat_template(
+            data.get("chat_template"), kwargs if isinstance(kwargs, dict) else None
+        ):
+            raise ValueError(
+                "This endpoint does not support chat_template overrides. "
+                "Configure the server with --chat-template instead."
+            )
+        return data
+
+
+class AnthropicMessagesRequest(_AnthropicChatTemplateRequest):
     """Anthropic Messages API request."""
 
     model: str
@@ -354,13 +378,6 @@ class AnthropicMessagesRequest(BaseModel):
         description=(
             "Additional request parameters with (list of) string or "
             "numeric values, used by custom extensions."
-        ),
-    )
-    chat_template_kwargs: dict[str, Any] | None = Field(
-        default=None,
-        description=(
-            "Additional keyword args to pass to the chat template renderer. "
-            "Will be accessible by the template."
         ),
     )
 
@@ -482,7 +499,7 @@ class AnthropicContextManagement(BaseModel):
     original_input_tokens: int
 
 
-class AnthropicCountTokensRequest(BaseModel):
+class AnthropicCountTokensRequest(_AnthropicChatTemplateRequest):
     """Anthropic messages.count_tokens request."""
 
     model: str
@@ -492,15 +509,6 @@ class AnthropicCountTokensRequest(BaseModel):
     thinking: AnthropicThinkingConfig | None = None
     tool_choice: AnthropicToolChoice | None = None
     tools: list[AnthropicTool] | None = None
-
-    # vLLM-specific fields that are not in Anthropic spec
-    chat_template_kwargs: dict[str, Any] | None = Field(
-        default=None,
-        description=(
-            "Additional keyword args to pass to the chat template renderer. "
-            "Will be accessible by the template."
-        ),
-    )
 
     @field_validator("model")
     @classmethod

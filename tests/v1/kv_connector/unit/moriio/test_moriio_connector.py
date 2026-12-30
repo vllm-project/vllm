@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     MoRIIOAgentMetadata,
     MoRIIOConnectorMetadata,
     MoRIIOConstants,
+    MoRIIOError,
     MoRIIOMode,
     resolve_host_ip,
     set_role,
@@ -1195,8 +1196,7 @@ def _fake_speculative_config(num_speculative_tokens: int = 1) -> SimpleNamespace
 def _spec_vllm_config() -> VllmConfig:
     vllm_config = create_vllm_config(role="kv_producer", read_mode=False)
     vllm_config.speculative_config = _fake_speculative_config()
-    # HMA off => the WRITE+hybrid guard is skipped, so construction reaches the
-    # spec-decode guard (the only path that hits it).
+    # HMA off: the path a uniform sliding-window model takes.
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
     return vllm_config
 
@@ -1242,18 +1242,39 @@ def test_spec_decode_allowed_with_sliding_window_in_read_mode():
     assert connector.connector_scheduler is not None
 
 
-def test_hybrid_write_mode_rejected():
-    """Hybrid KV cache groups are unsupported in WRITE mode and fail closed."""
+def test_hybrid_write_mode_accepts_sliding_window():
+    """WRITE takes a sliding-window group without MLA (Gemma-like)."""
     vllm_config = create_vllm_config(role="kv_producer", read_mode=False)
-    with (
-        set_current_vllm_config(vllm_config),
-        pytest.raises(NotImplementedError),
-    ):
-        MoRIIOConnector(
+    with set_current_vllm_config(vllm_config):
+        connector = MoRIIOConnector(
             vllm_config,
             KVConnectorRole.SCHEDULER,
             _make_hybrid_kv_cache_config(),
         )
+    assert connector.connector_scheduler._is_hma_required
+
+
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_producer"])
+def test_write_sliding_window_stops_one_token_short(role):
+    """D recomputes the last prompt token. With a 47-token prompt, a 32-token
+    window and 16-token blocks, token 46 reads from position 15: loading 47
+    tokens would leave block 0 a null slot. D loads 46 and P transfers 46."""
+    vllm_config = create_vllm_config(role=role, read_mode=False)
+    kv_cache_config = _make_sliding_window_only_kv_cache_config()
+    kv_cache_config.hash_block_size = 16
+    with set_current_vllm_config(vllm_config):
+        connector = MoRIIOConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+        )
+    scheduler = connector.connector_scheduler
+    if role == "kv_producer":
+        request = create_request(num_tokens=47, do_remote_decode=True)
+        scheduler.on_new_request(request)
+        assert request.num_prompt_tokens == 47
+        assert scheduler._write_prompt_tokens(request) == 46
+    else:
+        request = create_request(num_tokens=47, do_remote_prefill=True)
+        assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 46
 
 
 def test_worker_layer_to_group_routing(mock_parallel_groups):
@@ -1369,8 +1390,12 @@ def test_pipeline_parallel_producer_runs_on_one_node():
         )
 
 
-def test_pipeline_stage_rejects_block_outermost_kv_cache_layout(mock_parallel_groups):
-    """A stage's packed block is smaller than the decode's: offsets would drift."""
+def test_pipeline_stage_with_block_outermost_layout_needs_peer_strides(
+    mock_parallel_groups,
+):
+    """A stage's packed block is smaller than the decode's, so it addresses the
+    decode's blocks by the stride the decode advertises, and refuses a peer
+    that does not advertise one."""
     vllm_config = _pp_producer_config(pp_size=2, kv_cache_layout="BLHNC")
     with (
         set_current_vllm_config(vllm_config),
@@ -1379,6 +1404,32 @@ def test_pipeline_stage_rejects_block_outermost_kv_cache_layout(mock_parallel_gr
             "get_pipeline_model_parallel_rank",
             return_value=1,
         ),
-        pytest.raises(NotImplementedError, match="layer-outermost"),
     ):
-        FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+        worker = FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+    assert worker._block_stride_differs_from_peer
+    peer = SimpleNamespace(attention_block_strides={"layer": 4096})
+    assert worker._peer_block_stride("layer", peer) == 4096
+    with pytest.raises(MoRIIOError, match="needs the peer's block stride"):
+        worker._peer_block_stride("other", peer)
+
+
+def test_dcp1_producer_follows_the_peers_dcp_sharding():
+    """A DCP=1 producer cannot tell from its own specs which layers the decode
+    shards: a draft that runs without DCP under a DCP target is replicated
+    there, so it is written as plain blocks and is no non-MLA DCP layer."""
+    mla = SimpleNamespace(dcp_sharded=True)
+    draft = SimpleNamespace(dcp_sharded=True)
+    worker = SimpleNamespace(
+        layer_to_spec={"mla": mla, "draft": draft},
+        kv_caches={"mla": None, "draft": None},
+        _is_mla_cache_layer=lambda name: name == "mla",
+    )
+    worker._peer_shards_layer = lambda name, meta: (
+        MoRIIOConnectorWorker._peer_shards_layer(worker, name, meta)
+    )
+    old_peer = SimpleNamespace(dcp_replicated_layers=[])
+    new_peer = SimpleNamespace(dcp_replicated_layers=["draft"])
+    assert MoRIIOConnectorWorker._non_mla_dcp_layer(worker, old_peer) == "draft"
+    assert MoRIIOConnectorWorker._non_mla_dcp_layer(worker, new_peer) is None
+    assert worker._peer_shards_layer("mla", new_peer)
+    assert not worker._peer_shards_layer("draft", new_peer)

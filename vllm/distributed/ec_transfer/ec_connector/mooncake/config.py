@@ -48,6 +48,19 @@ def _positive_float(name: str, value: object) -> float:
     return result
 
 
+def _non_negative_float(name: str, value: object) -> float:
+    message = f"ECMooncakeConnector requires {name} >= 0."
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(message)
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(message) from error
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(message)
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class MooncakeECConfig:
     """Validated settings shared by the Scheduler and Worker roles.
@@ -69,6 +82,7 @@ class MooncakeECConfig:
     control_timeout_ms: int
     push_wait_timeout_s: float
     pool_size: int
+    reserve_retry_timeout_s: float = 4.0
     cross_encoder_cache: bool = False
     store_max_pending_items: int = 32
     store_max_pending_bytes: int = 2 * 1024**3
@@ -124,6 +138,15 @@ class MooncakeECConfig:
         if not 1 <= control_port <= highest_port <= 65535:
             raise ValueError("ECMooncakeConnector ec_port must be in 1..65535.")
 
+        push_wait_timeout_s = _positive_float(
+            "push_wait_timeout_s", get("push_wait_timeout_s", 60)
+        )
+        default_retry_timeout = min(4.0, push_wait_timeout_s / 2)
+        reserve_retry_timeout_s = _non_negative_float(
+            "reserve_retry_timeout_s",
+            get("reserve_retry_timeout_s", default_retry_timeout),
+        )
+
         return cls(
             is_producer=ec_config.is_ec_producer,
             is_consumer=ec_config.is_ec_consumer,
@@ -139,10 +162,9 @@ class MooncakeECConfig:
                     * 1000
                 ),
             ),
-            push_wait_timeout_s=_positive_float(
-                "push_wait_timeout_s", get("push_wait_timeout_s", 60)
-            ),
+            push_wait_timeout_s=push_wait_timeout_s,
             pool_size=registered_buffer_size,
+            reserve_retry_timeout_s=reserve_retry_timeout_s,
             cross_encoder_cache=shared_reuse,
             store_max_pending_items=_positive_int(
                 "store_max_pending_items", get("store_max_pending_items", 32)

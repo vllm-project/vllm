@@ -26,6 +26,7 @@ from vllm.v1.metrics.buckets import histogram_buckets
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.perf import PerfMetricsLogging, PerfMetricsProm
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.spec_decode import SpecDecodingLogging, SpecDecodingProm
 from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
     CachingMetrics,
@@ -36,7 +37,6 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.metrics.utils import create_metric_per_engine
-from vllm.v1.spec_decode.metrics import SpecDecodingLogging, SpecDecodingProm
 
 logger = init_logger(__name__)
 

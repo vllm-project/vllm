@@ -36,6 +36,7 @@ keeps the three kernels).
 from __future__ import annotations
 
 import functools
+from collections import deque
 
 import torch
 
@@ -59,6 +60,7 @@ if HAS_TRITON:
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
     from triton.experimental.gluon.language.extra import libdevice
+    from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
     @gluon.jit
     def _gdc():
@@ -92,16 +94,25 @@ if HAS_TRITON:
         beta_ptr,
         T,
         row0,
+        rowmap_ptr,
         H: gl.constexpr,
         NBH: gl.constexpr,
         HP: gl.constexpr,
         NBP: gl.constexpr,
         GS: gl.constexpr,
         LG: gl.constexpr,
+        ROWMAP: gl.constexpr,
     ):
         rows = row0 + gl.arange(0, GS, layout=gl.SliceLayout(1, LG))
         r2 = gl.expand_dims(rows, 1).to(gl.int64)
         rm = gl.expand_dims(rows < T, 1)
+        # the output rows: the rows themselves, or their phase-order rows
+        if ROWMAP:
+            w2 = gl.expand_dims(
+                gl.load(rowmap_ptr + rows, mask=rows < T, other=0), 1
+            ).to(gl.int64)
+        else:
+            w2 = r2
         # g = exp(-exp(A_log) * softplus(float(a) + dt_bias)), per element as
         # _gdp_gates_kernel computes it
         h = gl.expand_dims(gl.arange(0, HP, layout=gl.SliceLayout(0, LG)), 0)
@@ -110,13 +121,13 @@ if HAS_TRITON:
         x = libdevice.add_rn(a, gl.load(dtb_ptr + h, mask=m, other=0.0))
         sp = gl.where(x > 20.0, x, libdevice.log1p(libdevice.exp(x)))
         decay = libdevice.mul_rn(gl.load(nea_ptr + h, mask=m, other=0.0), sp)
-        gl.store(g_ptr + r2 * H + h, libdevice.exp(decay), mask=m)
+        gl.store(g_ptr + w2 * H + h, libdevice.exp(decay), mask=m)
         # beta = float(bf16(sigmoid(b)))
         j = gl.expand_dims(gl.arange(0, NBP, layout=gl.SliceLayout(0, LG)), 0)
         mb = rm & (j < NBH)
         bv = gl.load(b_ptr + r2 * s_b + j, mask=mb, other=0.0).to(gl.float32)
         sig = gl.div_rn(1.0, 1.0 + libdevice.exp(-bv))
-        gl.store(beta_ptr + r2 * NBH + j, sig.to(gl.bfloat16).to(gl.float32), mask=mb)
+        gl.store(beta_ptr + w2 * NBH + j, sig.to(gl.bfloat16).to(gl.float32), mask=mb)
 
     @gluon.jit
     def _front_conv(x0, x1, x2, x3, w0, w1, w2, w3):
@@ -129,6 +140,27 @@ if HAS_TRITON:
         return acc.to(gl.bfloat16)
 
     @gluon.jit
+    def _front_weights(w_ptr, c0, cols):
+        wp = w_ptr + (c0 + cols) * 4
+        w0 = gl.expand_dims(gl.load(wp), 0)
+        w1 = gl.expand_dims(gl.load(wp + 1), 0)
+        w2 = gl.expand_dims(gl.load(wp + 2), 0)
+        w3 = gl.expand_dims(gl.load(wp + 3), 0)
+        return w0, w1, w2, w3
+
+    # Slicing off speculative rows changes gate and metadata alignment.
+    # Preserve the alignment hints for the wide convolution and state loads.
+    @gluon.jit(
+        do_not_specialize=["T", "nseq", "s_cidx", "s_a", "s_b"],
+        do_not_specialize_on_alignment=[
+            "a_ptr",
+            "b_ptr",
+            "cidx_ptr",
+            "hinit_ptr",
+            "qsl_ptr",
+            "rowmap_ptr",
+        ],
+    )
     def _front_kernel(
         x_ptr,
         s_x,
@@ -139,6 +171,7 @@ if HAS_TRITON:
         s_cs_tok,
         num_cache_lines,
         cidx_ptr,
+        s_cidx,
         hinit_ptr,
         qsl_ptr,
         nseq,
@@ -155,6 +188,7 @@ if HAS_TRITON:
         beta_ptr,
         T,
         eps,
+        rowmap_ptr,
         NV: gl.constexpr,
         NK: gl.constexpr,
         NQ: gl.constexpr,
@@ -170,7 +204,9 @@ if HAS_TRITON:
         GS: gl.constexpr,
         NULL_ID: gl.constexpr,
         GATES: gl.constexpr,
+        ASYNC_COPY: gl.constexpr,
         PDL: gl.constexpr,
+        ROWMAP: gl.constexpr,
     ):
         if PDL:
             _gdc()
@@ -191,12 +227,14 @@ if HAS_TRITON:
                         beta_ptr,
                         T,
                         pid * BT + gs * GS,
+                        rowmap_ptr,
                         H,
                         NBH,
                         HP,
                         NBP,
                         GS,
                         LG,
+                        ROWMAP,
                     )
         else:
             # (sequence, chunk) of this program: scan of query_start_loc
@@ -214,7 +252,7 @@ if HAS_TRITON:
                 base = base + n
                 lo = hi
             if seq >= 0:
-                coord = gl.load(cidx_ptr + seq).to(gl.int64)
+                coord = gl.load(cidx_ptr + seq * s_cidx).to(gl.int64)
                 if coord != NULL_ID:
                     s_start = gl.load(qsl_ptr + seq)
                     seqlen = gl.load(qsl_ptr + seq + 1) - s_start
@@ -226,6 +264,19 @@ if HAS_TRITON:
                     # rows [BT - 4, BT): tokens t_off - 4 .. t_off - 1 (halo);
                     # rows [BT, 2 BT): tokens t_off .. t_off + BT - 1
                     xs_smem = gl.allocate_shared_memory(gl.bfloat16, [2 * BT, 128], SH)
+                    rm = gl.arange(0, BT, layout=gl.SliceLayout(1, L))
+                    cols = gl.arange(0, 128, layout=gl.SliceLayout(0, L))
+                    c2 = gl.expand_dims(cols, 0)
+                    tok = gl.expand_dims(t_off + rm, 1)
+                    # Overlap the aligned tile load with the halo and weights.
+                    if ASYNC_COPY:
+                        async_copy.async_load(
+                            xs_smem.slice(BT, BT, dim=0),
+                            x_ptr + (s_start + tok).to(gl.int64) * s_x + c0 + c2,
+                            mask=(tok < seqlen) & (c2 < 128),
+                        )
+                        async_copy.commit_group()
+                        w0, w1, w2, w3 = _front_weights(w_ptr, c0, cols)
                     # halo / conv-state tiles: [4, 128] in LH
                     hr = gl.expand_dims(
                         gl.arange(0, 4, layout=gl.SliceLayout(1, LH)), 1
@@ -274,26 +325,24 @@ if HAS_TRITON:
                         )
                         neww = halo
                     xs_smem.slice(BT - 4, 4, dim=0).store(halo)
-                    rm = gl.arange(0, BT, layout=gl.SliceLayout(1, L))
-                    cols = gl.arange(0, 128, layout=gl.SliceLayout(0, L))
-                    c2 = gl.expand_dims(cols, 0)
-                    tok = gl.expand_dims(t_off + rm, 1)
-                    main = gl.load(
-                        x_ptr + (s_start + tok).to(gl.int64) * s_x + c0 + c2,
-                        mask=(tok < seqlen) & (c2 < 128),
-                        other=0.0,
-                    )
-                    xs_smem.slice(BT, BT, dim=0).store(main)
+                    if ASYNC_COPY:
+                        # Each thread waits for its copies. The barrier
+                        # below makes the tile visible to all warps.
+                        async_copy.wait_group(0)
+                    else:
+                        main = gl.load(
+                            x_ptr + (s_start + tok).to(gl.int64) * s_x + c0 + c2,
+                            mask=(tok < seqlen) & (c2 < 128),
+                            other=0.0,
+                        )
+                        xs_smem.slice(BT, BT, dim=0).store(main)
                     gl.barrier()
                     if chunk == 0:
                         gl.store(
                             cs_base + hr * s_cs_tok, neww, mask=(hr < 3) & (hc < 128)
                         )
-                    wp = w_ptr + (c0 + cols) * 4
-                    w0 = gl.expand_dims(gl.load(wp), 0)
-                    w1 = gl.expand_dims(gl.load(wp + 1), 0)
-                    w2 = gl.expand_dims(gl.load(wp + 2), 0)
-                    w3 = gl.expand_dims(gl.load(wp + 3), 0)
+                    if not ASYNC_COPY:
+                        w0, w1, w2, w3 = _front_weights(w_ptr, c0, cols)
                     rs = gl.arange(0, SUB, layout=gl.SliceLayout(1, L))
                     # shifted row windows: smem gathers (16-byte ld.shared; a
                     # slice must start at a multiple of its length)
@@ -319,11 +368,16 @@ if HAS_TRITON:
                                 w3,
                             )
                             tr = gl.expand_dims(t_off + sb * SUB + rs, 1)
+                            if ROWMAP:
+                                vrow = gl.load(
+                                    rowmap_ptr + s_start + tr,
+                                    mask=tr < seqlen,
+                                    other=0,
+                                ).to(gl.int64)
+                            else:
+                                vrow = (s_start + tr).to(gl.int64)
                             gl.store(
-                                v_ptr
-                                + (s_start + tr).to(gl.int64) * (NV * 64)
-                                + c0
-                                + c2,
+                                v_ptr + vrow * (NV * 64) + c0 + c2,
                                 y,
                                 mask=(tr < seqlen) & (c2 < 128),
                             )
@@ -367,7 +421,12 @@ if HAS_TRITON:
                                 pack=1,
                             )
                             yn = (xs * rsq).to(gl.bfloat16)
-                            orow = (s_start + tr).to(gl.int64)
+                            if ROWMAP:
+                                orow = gl.load(
+                                    rowmap_ptr + s_start + tr, mask=xmask, other=0
+                                ).to(gl.int64)
+                            else:
+                                orow = (s_start + tr).to(gl.int64)
                             if is_k:
                                 gl.store(
                                     k_ptr + orow * (NK * 128) + (c0 - NV * 64) + c2,
@@ -403,11 +462,8 @@ def layouts(warps: int, bt: int):
 # ---------------------------------------------------------------------------
 STATS: dict = {}
 _LOG_EVERY = 1 << 16
-_TILES: list = [
-    None,
-    0,
-    0,
-]  # (nums tensor kept alive, BT, tiles): one step's tile count
+# Interleaved KV cache groups have distinct, step-local count tensors.
+_TILES: deque[tuple[torch.Tensor, int, int]] = deque(maxlen=8)
 
 
 def _count(kind: str) -> None:
@@ -419,17 +475,19 @@ def _count(kind: str) -> None:
 def _tiles(nums8: torch.Tensor, bt: int) -> int:
     """Sum over rows of cdiv(len, bt), from the conv metadata's per-row 8-token
     chunk counts (CPU): cdiv(cdiv(len, 8), bt / 8) == cdiv(len, bt)."""
-    if _TILES[0] is not nums8 or _TILES[1] != bt:
-        g = bt // 8
-        _TILES[0], _TILES[1] = nums8, bt
-        _TILES[2] = int(((nums8 + (g - 1)) // g).sum())
-    return _TILES[2]
+    for counts, tile_size, tiles in reversed(_TILES):
+        if counts is nums8 and tile_size == bt:
+            return tiles
+    g = bt // 8
+    tiles = int(((nums8 + (g - 1)) // g).sum())
+    _TILES.append((nums8, bt, tiles))
+    return tiles
 
 
 @functools.cache
 def config():
-    """(BT, warps, L, LH, LG, SUB) of the kernel's tile."""
-    return (BT, WARPS, *layouts(WARPS, BT))
+    """Tile geometry, layouts and main tile load policy."""
+    return BT, WARPS, *layouts(WARPS, BT), current_platform.is_device_capability(100)
 
 
 def front(
@@ -450,11 +508,16 @@ def front(
     num_householder: int,
     eps: float = 1e-6,
     pdl: bool = True,
+    phase_rows: torch.Tensor | None = None,
+    num_phase_rows: int = 0,
 ):
     """(value [T, nv, 64], key [T, nk, 128], query [T, nq, 128], g [T, H],
     beta [T, num_householder, H]) as causal_conv1d_fn (SiLU, conv_state updated
     in place) -> split_heads_l2norm -> gdp_gates produce them, in one launch; or
-    None (nothing launched, state untouched) when the operands do not qualify."""
+    None (nothing launched, state untouched) when the operands do not qualify.
+
+    With `phase_rows`, write each token directly to its row in the two-phase
+    checkpoint layout. The padding between phases stays unwritten."""
     T = x.size(0)
     D = nv * 64 + (nk + nq) * 128
     H = a.size(1) if a.dim() == 2 else -1
@@ -477,7 +540,6 @@ def front(
         and conv_state.size(2) >= 3
         and cache_indices.dtype == torch.int32
         and cache_indices.dim() == 1
-        and cache_indices.is_contiguous()
         and cache_indices.numel() >= nseq
         and has_initial_state.dtype == torch.bool
         and has_initial_state.is_contiguous()
@@ -502,10 +564,20 @@ def front(
         and neg_exp_a.is_contiguous()
         and dt_bias.numel() == H
         and neg_exp_a.numel() == H
+        and (
+            phase_rows is None
+            or (
+                phase_rows.dtype == torch.int32
+                and phase_rows.is_contiguous()
+                and phase_rows.numel() == T
+                and phase_rows.device == x.device
+                and num_phase_rows >= T
+            )
+        )
     ):
         _count("declined")
         return None
-    bt, warps, L, LH, LG, SUB = config()
+    bt, warps, L, LH, LG, SUB, use_async_copy = config()
     tiles = _tiles(nums8, bt)
     if tiles < -(-T // bt):
         _count("declined_tiles")
@@ -515,13 +587,15 @@ def front(
     s_seq, s_dim, s_tok = conv_state.stride()
     ncl = conv_state.size(0)
 
+    rows = T if phase_rows is None else num_phase_rows
+
     def launch():
-        v = x.new_empty((T, nv, 64))
-        k = x.new_empty((T, nk, 128))
-        q = x.new_empty((T, nq, 128))
-        g = torch.empty((T, H), dtype=torch.float32, device=x.device)
+        v = x.new_empty((rows, nv, 64))
+        k = x.new_empty((rows, nk, 128))
+        q = x.new_empty((rows, nq, 128))
+        g = torch.empty((rows, H), dtype=torch.float32, device=x.device)
         beta = torch.empty(
-            (T, num_householder, H), dtype=torch.float32, device=x.device
+            (rows, num_householder, H), dtype=torch.float32, device=x.device
         )
         _front_kernel[(tiles, 1 + D // 128)](
             x,
@@ -533,6 +607,7 @@ def front(
             s_tok,
             ncl,
             cache_indices,
+            cache_indices.stride(0),
             has_initial_state,
             query_start_loc,
             nseq,
@@ -549,6 +624,8 @@ def front(
             beta,
             T,
             eps,
+            # Any int32 pointer where there is no row map: never read.
+            query_start_loc if phase_rows is None else phase_rows,
             NV=nv,
             NK=nk,
             NQ=nq,
@@ -564,7 +641,10 @@ def front(
             GS=8,
             NULL_ID=NULL_BLOCK_ID,
             GATES=True,
+            # Triton can prove cp.async alignment for strides divisible by 16.
+            ASYNC_COPY=use_async_copy and s_x % 16 == 0,
             PDL=pdl,
+            ROWMAP=phase_rows is not None,
             num_warps=warps,
             enable_fp_fusion=True,
             enable_reflect_ftz=False,
@@ -572,7 +652,7 @@ def front(
         )
         return v, k, q, g, beta
 
-    _count("calls")
+    _count("calls" if phase_rows is None else "calls_phase_order")
     # A kernel that does not build here raises (Triton compiles it at its
     # first launch, before anything runs).
     return launch()

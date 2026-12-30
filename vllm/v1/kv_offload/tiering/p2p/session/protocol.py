@@ -233,8 +233,7 @@ class LookupMsg:
     Fields:
         KV_REQUEST_ID: Identifies this lookup transaction.
         KEYS: List of block keys (OffloadKey bytes) to probe.
-        ROUND_SEQ: Lookup round these probes belong to; pinned supply is
-            parked under it for that round's fetch.
+        ROUND_SEQ: Lookup round these probes belong to.
     """
 
     TYPE = "lookup"

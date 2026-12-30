@@ -21,14 +21,16 @@ import lm_eval
 import numpy as np
 import pytest
 import torch
+from transformers import Gemma2Config
 
 import vllm.envs as envs
-from tests.models.utils import check_logprobs_close
+from tests.models.utils import TokensTextLogprobs, check_logprobs_close
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
     large_gpu_mark,
     multi_gpu_marks,
+    multi_gpu_only,
     multi_gpu_test,
 )
 from vllm import SamplingParams, TextPrompt, TokensPrompt
@@ -463,9 +465,11 @@ def test_mooncake_consumer_starts_with_two_pcp_shards(vllm_runner, monkeypatch):
 )
 @multi_gpu_test(num_gpus=2)
 def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, architecture):
-    """Compare generation when an image spans multiple prefill chunks."""
+    """Check chunked image prefill across PCP sizes and prefix reuse for Kimi-VL."""
     model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
-    image = image_assets[0].pil_image.resize((560, 560))
+    use_apc = architecture == "KimiVLForConditionalGeneration"
+    # With Kimi-VL, 500 image tokens and shared text span the 512-token boundary.
+    image = image_assets[0].pil_image.resize((560, 700) if use_apc else (560, 560))
     mm_data: MultiModalDataDict
     model_kwargs = {}
     if architecture == "KimiK25ForConditionalGeneration":
@@ -482,18 +486,25 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
         media_start = "<|media_start|>"
         mm_data = {"image": image}
 
-    prompt = TextPrompt(
-        prompt=(
-            "<|im_user|>user<|im_middle|>"
-            f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
-            "What text is on the sign?"
-            "<|im_end|><|im_assistant|>assistant<|im_middle|>"
-        ),
-        multi_modal_data=mm_data,
+    prefix = (
+        "<|im_user|>user<|im_middle|>"
+        f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
     )
-    sampling = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
+    if use_apc:
+        prefix += "Look closely at the sign in the image. "
+
+    def make_prompt(question: str) -> TextPrompt:
+        return TextPrompt(
+            prompt=f"{prefix}{question}<|im_end|><|im_assistant|>assistant<|im_middle|>",
+            multi_modal_data=mm_data,
+        )
+
+    prompt = make_prompt("What text is on the sign?")
+    sampling = SamplingParams(
+        temperature=0, max_tokens=8, logprobs=5, ignore_eos=use_apc
+    )
     max_num_batched_tokens = 128
-    results = []
+    results: list[list[TokensTextLogprobs]] = []
     for pcp_size in (1, 2):
         with vllm_runner(
             model,
@@ -503,11 +514,17 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
             distributed_executor_backend="mp",
             enforce_eager=True,
             enable_chunked_prefill=True,
-            enable_prefix_caching=False,
+            enable_prefix_caching=use_apc,
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=1,
             **model_kwargs,
         ) as runner:
+            warmup = None
+            if use_apc:
+                warmup = runner.llm.generate(
+                    make_prompt("Which colors are visible?"),
+                    SamplingParams(temperature=0, max_tokens=1),
+                )[0]
             output = runner.llm.generate(prompt, sampling)[0]
             media_token_id = runner.llm.get_tokenizer().convert_tokens_to_ids(
                 "<|media_pad|>"
@@ -519,13 +536,45 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
             )
             completion = output.outputs[0]
             assert completion.token_ids
-            results.append(
-                (list(completion.token_ids), completion.text, completion.logprobs)
+            result: TokensTextLogprobs = (
+                list(completion.token_ids),
+                completion.text,
+                completion.logprobs,
             )
+            pcp_results = [result]
+            results.append(pcp_results)
+            if warmup is None:
+                continue
+
+            assert warmup.prompt_token_ids is not None
+            cached = output.num_cached_tokens
+            assert cached is not None and 0 < cached < len(output.prompt_token_ids)
+            assert output.prompt_token_ids[:cached] == warmup.prompt_token_ids[:cached]
+            assert media_token_id not in output.prompt_token_ids[cached:]
+
+            assert runner.llm.reset_prefix_cache()
+            cold = runner.llm.generate(prompt, sampling)[0]
+            assert cold.num_cached_tokens == 0
+            assert cold.prompt_token_ids == output.prompt_token_ids
+            uncached = cold.outputs[0]
+            assert len(completion.token_ids) == sampling.max_tokens
+            assert len(uncached.token_ids) == sampling.max_tokens
+            cold_result: TokensTextLogprobs = (
+                list(uncached.token_ids),
+                uncached.text,
+                uncached.logprobs,
+            )
+            check_logprobs_close(
+                outputs_0_lst=[cold_result],
+                outputs_1_lst=[result],
+                name_0=f"PCP{pcp_size} cold",
+                name_1=f"PCP{pcp_size} warm",
+            )
+            pcp_results.append(cold_result)
 
     check_logprobs_close(
-        outputs_0_lst=[results[0]],
-        outputs_1_lst=[results[1]],
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
         name_0="PCP1",
         name_1="PCP2",
     )
@@ -539,47 +588,73 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     ),
     reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
 )
+@pytest.mark.parametrize("case", ["diffkv", "helix", "fa2", "draft"])
 @multi_gpu_test(num_gpus=2)
-def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
-    """DCP matches TP for unequal Q/K and V dimensions in prefill and decode."""
-    from transformers import MiMoV2FlashConfig, MiMoV2FlashForCausalLM
+def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
+    """DCP matches TP whether the model uses a separate Q projection group or not."""
+    from transformers import AutoModelForCausalLM, MiMoV2FlashConfig, Qwen3Config
 
-    config = MiMoV2FlashConfig(
+    common = dict(
         vocab_size=256,
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=1,
-        num_attention_heads=4,
-        num_key_value_heads=1,
-        head_dim=192,
-        v_head_dim=128,
+        num_attention_heads=2 if case == "fa2" else 4,
         max_position_embeddings=128,
-        layer_types=["full_attention"],
-        mlp_layer_types=["dense"],
-        hybrid_layer_pattern=[0],
-        moe_layer_freq=[0],
-        layernorm_epsilon=1e-5,
     )
+    backend = "FLASH_ATTN"
+    speculative_config = None
+    if case in ("helix", "fa2"):
+        config = Qwen3Config(**common, num_key_value_heads=2, head_dim=64)
+    elif case == "draft":
+        config = Qwen3Config(**common, num_key_value_heads=1, head_dim=64)
+        speculative_config = {
+            "method": "draft_model",
+            "model": str(tmp_path),
+            "num_speculative_tokens": 2,
+            "draft_decode_context_parallel_size": 1,
+        }
+    else:
+        config = MiMoV2FlashConfig(
+            **common,
+            num_key_value_heads=1,
+            head_dim=192,
+            v_head_dim=128,
+            layer_types=["full_attention"],
+            mlp_layer_types=["dense"],
+            hybrid_layer_pattern=[0],
+            moe_layer_freq=[0],
+            layernorm_epsilon=1e-5,
+        )
+        backend = "FLASH_ATTN_DIFFKV"
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        MiMoV2FlashForCausalLM(config).save_pretrained(tmp_path)
+        AutoModelForCausalLM.from_config(config).save_pretrained(tmp_path)
 
+    # The short prompts start while another request is decoding.
     prompts = [
-        TokensPrompt(prompt_token_ids=list(range(3, 3 + length))) for length in (8, 80)
+        TokensPrompt(prompt_token_ids=list(range(3, 3 + length)))
+        for length in (8, 80, *[4] * 8)
     ]
     sampling_params = SamplingParams(
         temperature=0, max_tokens=4, ignore_eos=True, logprobs=5
     )
     results = []
     for dcp_size in (1, 2):
+        tp_groups = {"q_proj": 1} if case != "diffkv" and dcp_size == 2 else {}
         with vllm_runner(
             str(tmp_path),
             skip_tokenizer_init=True,
             dtype="bfloat16",
             tensor_parallel_size=2,
+            tensor_parallel_group_sizes=tp_groups,
             decode_context_parallel_size=dcp_size,
+            speculative_config=speculative_config,
             distributed_executor_backend="mp",
-            attention_config={"backend": "FLASH_ATTN_DIFFKV"},
+            attention_config={
+                "backend": backend,
+                "flash_attn_version": 2 if case == "fa2" else None,
+            },
             max_model_len=128,
             max_num_seqs=2,
             max_num_batched_tokens=32,
@@ -613,6 +688,59 @@ def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
         name_0="TP",
         name_1="TP+DCP",
     )
+    for (tokens, _, tp_logprobs), (_, _, dcp_logprobs) in zip(*results):
+        expected = tp_logprobs[0][tokens[0]].logprob
+        assert dcp_logprobs[0][tokens[0]].logprob == pytest.approx(expected, abs=0.02)
+
+
+@pytest.mark.parametrize(
+    "error, sizes",
+    [
+        (
+            "-tp.q_proj is not supported by this model",
+            {"tensor_parallel_group_sizes": {"q_proj": 1}},
+        ),
+        (
+            "No layer uses -dcp.indexer 1.",
+            {"decode_context_parallel_group_sizes": {"indexer": 1}},
+        ),
+        # The default has this size too, but may go unused.
+        (
+            "No layer uses -pcp.attention 2.",
+            {"prefill_context_parallel_group_sizes": {"attention": 2}},
+        ),
+    ],
+)
+@multi_gpu_only(num_gpus=2)
+def test_unused_parallel_group_fails(vllm_runner, tmp_path, capfd, error, sizes):
+    """A model without layers in a group rejects a size for it."""
+    Gemma2Config(
+        architectures=["Gemma2ForCausalLM"],
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        layer_types=["full_attention"],
+        max_position_embeddings=128,
+    ).save_pretrained(tmp_path)
+    with (
+        pytest.raises(RuntimeError, match="initialization failed"),
+        vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            load_format="dummy",
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            distributed_executor_backend="mp",
+            max_model_len=128,
+            **sizes,
+        ),
+    ):
+        pass
+    assert error in "".join(capfd.readouterr())
 
 
 def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:

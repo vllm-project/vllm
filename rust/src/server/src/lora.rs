@@ -108,6 +108,7 @@ pub(crate) struct LoadedLora {
     pub lora_path: String,
     pub base_model_name: Option<String>,
     pub is_3d_lora_weight: bool,
+    pub lora_version: Option<String>,
 }
 
 impl LoadedLora {
@@ -120,6 +121,7 @@ impl LoadedLora {
             base_model_name: self.base_model_name.clone(),
             load_inplace: false,
             is_3d_lora_weight: self.is_3d_lora_weight,
+            lora_version: self.lora_version.clone(),
         }
     }
 }
@@ -358,6 +360,7 @@ impl LoraManager {
         base_model_names: &[String],
         mut module: LoraModulePath,
         load_inplace: bool,
+        lora_version: Option<String>,
     ) -> Result<LoadedLora, LoadLoraError> {
         let allowed_prefixes = runtime_lora_allowed_path_prefixes();
         if let Some(canonical_path) =
@@ -365,7 +368,14 @@ impl LoraManager {
         {
             module.path = canonical_path;
         }
-        self.register(engine_core_client, base_model_names, module, load_inplace).await
+        self.register(
+            engine_core_client,
+            base_model_names,
+            module,
+            load_inplace,
+            lora_version,
+        )
+        .await
     }
 
     /// Load an operator-configured adapter (`--lora-modules`). Unlike the
@@ -377,7 +387,14 @@ impl LoraManager {
         base_model_names: &[String],
         module: &LoraModulePath,
     ) -> Result<LoadedLora, LoadLoraError> {
-        self.register(engine_core_client, base_model_names, module.clone(), false).await
+        self.register(
+            engine_core_client,
+            base_model_names,
+            module.clone(),
+            false,
+            None,
+        )
+        .await
     }
 
     async fn register(
@@ -386,6 +403,7 @@ impl LoraManager {
         base_model_names: &[String],
         module: LoraModulePath,
         load_inplace: bool,
+        lora_version: Option<String>,
     ) -> Result<LoadedLora, LoadLoraError> {
         check_lora_module(base_model_names, &module)?;
         let LoraModulePath {
@@ -427,6 +445,7 @@ impl LoraManager {
             lora_path,
             base_model_name,
             is_3d_lora_weight,
+            lora_version,
         };
         drop(adapters);
 
@@ -536,6 +555,7 @@ mod tests {
                 lora_path: "org/adapter-a".to_string(),
                 base_model_name: None,
                 is_3d_lora_weight: false,
+                lora_version: None,
             },
         );
         let base = ServedModelNames::new(vec!["base".to_string()]).with_accept_any(true);
@@ -568,6 +588,7 @@ mod tests {
                     lora_path: format!("org/{lora_name}"),
                     base_model_name: None,
                     is_3d_lora_weight: false,
+                    lora_version: None,
                 },
             );
         }

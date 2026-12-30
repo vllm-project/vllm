@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.v1.kv_connector.umbp_test_utils import _hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
@@ -288,6 +289,14 @@ def mc() -> MultiConnector:
     )
 
     return mc
+
+
+def test_preemption_requires_all_connectors(mc: MultiConnector):
+    first, second = cast(list[MagicMock], mc._connectors)
+    first.can_preempt.return_value = True
+    second.can_preempt.side_effect = lambda rid: rid != "busy"
+    assert not mc.can_preempt("busy")
+    assert mc.can_preempt("idle")
 
 
 @pytest.mark.parametrize("chosen", [0, 1])
@@ -817,8 +826,9 @@ def test_recurrent_load_uses_single_source(multi_layer, range_capable):
 
 
 @pytest.mark.cpu_test
-def test_range_hybrid_block_alignment():
-    cache = _range_cache("swa")
+@pytest.mark.parametrize("kind", ["swa", "mamba"])
+def test_range_hybrid_block_alignment(kind):
+    cache = _hybrid_kv_cache_config() if kind == "mamba" else _range_cache("swa")
     cache.kv_cache_groups[0] = make_kv_cache_group(
         ["full"],
         AttentionSpec(

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
 use thiserror_ext::AsReport as _;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
-use vllm_tokenizer::parse_checkpoint_json;
+use vllm_tokenizer::read_checkpoint_json;
 
 use crate::error::{Error, Result};
 use crate::normalize_top_k;
@@ -184,7 +184,8 @@ pub(super) struct GenerationConfig {
 }
 
 /// Sampling keys of a merged generation config.
-#[derive(Debug, Default, Deserialize)]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct SamplingDefaults {
     pub temperature: Option<f32>,
@@ -196,6 +197,8 @@ pub(super) struct SamplingDefaults {
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
     pub max_new_tokens: Option<u32>,
+    /// vLLM-specific, `--override-generation-config` only.
+    pub default_max_new_tokens: Option<NonZeroU32>,
     pub skip_special_tokens: Option<bool>,
 }
 
@@ -393,20 +396,7 @@ where
     let Some(path) = path else {
         return Ok(T::default());
     };
-    let content = fs::read_to_string(path).map_err(|error| {
-        Error::Tokenizer(format!(
-            "failed to read {}: {}",
-            path.display(),
-            error.as_report()
-        ))
-    })?;
-    parse_checkpoint_json(&content).map_err(|error| {
-        Error::Tokenizer(format!(
-            "failed to parse {}: {}",
-            path.display(),
-            error.as_report()
-        ))
-    })
+    read_checkpoint_json(path).map_err(|error| Error::Tokenizer(error.to_report_string()))
 }
 
 #[cfg(test)]

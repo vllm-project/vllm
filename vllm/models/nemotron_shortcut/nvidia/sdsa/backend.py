@@ -46,6 +46,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
     sdsa_core_cache_dtypes,
 )
 from vllm.platforms.interface import DeviceCapability
+from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -102,8 +103,38 @@ def _compact_nvfp4(kv, scales, *args, **kwargs) -> None:
 SDSA_KV_CACHE_LAYOUTS = (KVCacheLayout.BLHNC,)
 
 
+@triton.jit(do_not_specialize=["num_reqs", "rows"])
+def _uniform_slots_kernel(
+    seq_lens,
+    query_starts,
+    block_table,
+    table_stride,
+    slots,
+    capacity,
+    num_reqs,
+    rows,
+    PAGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Map uniform queries to kernel pages and clear unused slots for graph replay."""
+    token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    request = token // rows
+    # Replay may have fewer requests than capture. Padded rows own no tokens.
+    valid = (request < num_reqs) & (token < tl.load(query_starts + num_reqs))
+    length = tl.load(seq_lens + request, valid, other=0)
+    position = length - rows + token % rows
+    keep = valid & (position >= 0)
+    page = tl.load(
+        block_table + request.to(tl.int64) * table_stride + position // PAGE,
+        keep,
+        other=0,
+    )
+    slot = tl.where(keep, page.to(tl.int64) * PAGE + position % PAGE, -1)
+    tl.store(slots + token, slot, token < capacity)
+
+
 class SdsaIndexerBackend(AttentionBackend):
-    """The indexer's key cache: packed NVFP4 keys and their scales."""
+    """The indexer's key cache: BF16, FP8, or packed NVFP4 keys and scales."""
 
     @staticmethod
     def get_name() -> str:
@@ -183,6 +214,35 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         a token without a position (a padded request's), whose slot would be
         another page's; under DCP, also for the positions other ranks hold."""
         num_tokens = len(common.slot_mapping)
+        rows = common.max_query_len
+        total = common.num_reqs * rows
+        # A batch reaches this upper bound only when all queries are the same
+        # length. Adaptive verification determines query boundaries on the GPU.
+        if (
+            self.dcp_world == 1
+            and 0 < total <= common.num_actual_tokens
+            and common.query_start_loc_cpu[common.num_reqs].item() == total
+            and not getattr(
+                self.vllm_config.speculative_config,
+                "enable_adaptive_verification",
+                False,
+            )
+        ):
+            table = common.block_table_tensor
+            block = 128
+            _uniform_slots_kernel[(triton.cdiv(len(self.slots), block),)](
+                common.seq_lens,
+                common.query_start_loc,
+                table,
+                table.stride(0),
+                self.slots,
+                len(self.slots),
+                common.num_reqs,
+                rows,
+                self.kv_cache_spec.block_size,
+                block,
+            )
+            return self.slots[:num_tokens]
         written = self.written[:num_tokens]
         if not common.num_reqs:
             written.fill_(-1)

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -311,6 +311,11 @@ class EncoderCacheManager:
             self._record_event(ECRemoved([mm_hash], MEDIUM_GPU))
         return num_embeds
 
+    def evict_unreferenced(self, mm_hashes: Iterable[str]) -> None:
+        for mm_hash in mm_hashes:
+            if mm_hash in self.freeable:
+                self._evict(mm_hash, report=True)
+
     @contextmanager
     def plan_evictions(self) -> Generator[list[tuple[str, int]]]:
         """Temporarily hide eviction candidates during encoder input planning."""
@@ -551,6 +556,7 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         self.num_free_slots = cache_size
         self.enable_events = enable_events
         self.events: list[ECCacheEvent] = []
+        self.freeable: OrderedDict[str, int] = OrderedDict()
         self.allocated: list[str] = []
         self.to_free: list[str] = []
 

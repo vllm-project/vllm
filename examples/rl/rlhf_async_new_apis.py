@@ -137,7 +137,7 @@ class TrainModel:
     def broadcast_weights(self, weight_version: str):
         """Push weights to the inference engine (drives start/update/finish)."""
         client = self.engine.client
-        # Commit the label with the weights, before send_weights resumes.
+        # Commit the label with the weights before generation resumes.
         client.finish_weight_update = partial(
             type(client).finish_weight_update, client, weight_version=weight_version
         )
@@ -251,9 +251,10 @@ gen_futures = [
 ]
 
 ray.get(llm.pause_after_n_tokens.remote())
-
-# send_weights labels the new weights and resumes generation.
 ray.get(train_model.broadcast_weights.remote(WEIGHT_VERSION_V2))
+# send_weights preserves a pause requested by the caller.
+ray.get(llm.resume_generation.remote())
+
 results = []
 for output in ray.get(gen_futures):
     completion = output.outputs[0]
