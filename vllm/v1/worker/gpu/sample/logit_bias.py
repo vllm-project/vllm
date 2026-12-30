@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -20,11 +21,38 @@ if TYPE_CHECKING:
 MAX_NUM_ALLOWED_TOKEN_IDS = 1024
 MAX_NUM_LOGIT_BIAS_TOKENS = 1024
 MAX_NUM_STOP_TOKEN_IDS = 128
+_INT32_MAX = (1 << 31) - 1
+
+
+def _validate_token_ids(
+    token_ids: Iterable[int],
+    vocab_size: int,
+    name: str,
+) -> None:
+    for token_id in token_ids:
+        if type(token_id) is int:
+            if 0 <= token_id < vocab_size:
+                continue
+        elif (
+            isinstance(token_id, np.integer)
+            and token_id.dtype.kind in ("i", "u")
+            and 0 <= int(token_id) < vocab_size
+        ):
+            continue
+        raise ValueError(
+            f"{name} contains invalid token ID {token_id!r}; "
+            f"expected integer in [0, {vocab_size})."
+        )
 
 
 class LogitBiasState(LogitsProcessor):
     def __init__(self, vllm_config: "VllmConfig", req_states: LogitsProcRequestState):
         self.prompt_len_np = req_states.prompt_len.np
+        self.vocab_size = req_states.vocab_size
+        if not 0 < self.vocab_size <= _INT32_MAX + 1:
+            raise ValueError(
+                f"Expected vocab_size in [1, {_INT32_MAX + 1}], got {self.vocab_size}."
+            )
         max_num_reqs = req_states.max_num_reqs
         device = req_states.device
 
@@ -56,11 +84,13 @@ class LogitBiasState(LogitsProcessor):
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         prompt_len = int(self.prompt_len_np[req_idx])
-        # Using any logit bias.
-        use_logit_bias = False
-
-        # Allowed token IDs.
         allowed_token_ids = sampling_params.allowed_token_ids
+        logit_bias = sampling_params.logit_bias
+        min_tokens = sampling_params.min_tokens
+        stop_token_ids = sampling_params.all_stop_token_ids
+
+        # Validate all per-request token-ID lists before mutating slot state so
+        # a rejected request leaves no partial staged writes behind.
         if allowed_token_ids:
             num_allowed_token_ids = len(allowed_token_ids)
             if num_allowed_token_ids > MAX_NUM_ALLOWED_TOKEN_IDS:
@@ -68,14 +98,8 @@ class LogitBiasState(LogitsProcessor):
                     f"Too many allowed token IDs: {num_allowed_token_ids}. "
                     f"The max size is {MAX_NUM_ALLOWED_TOKEN_IDS}."
                 )
-            self.num_allowed_token_ids.np[req_idx] = num_allowed_token_ids
-            self.allowed_token_ids.stage_write(req_idx, 0, allowed_token_ids)
-            use_logit_bias = True
-        else:
-            self.num_allowed_token_ids.np[req_idx] = 0
+            _validate_token_ids(allowed_token_ids, self.vocab_size, "allowed_token_ids")
 
-        # Logit bias.
-        logit_bias = sampling_params.logit_bias
         if logit_bias:
             num_logit_bias = len(logit_bias)
             if num_logit_bias > MAX_NUM_LOGIT_BIAS_TOKENS:
@@ -83,18 +107,8 @@ class LogitBiasState(LogitsProcessor):
                     f"Too many logit bias tokens: {num_logit_bias}. "
                     f"The max size is {MAX_NUM_LOGIT_BIAS_TOKENS}."
                 )
-            self.num_logit_bias.np[req_idx] = num_logit_bias
-            self.logit_bias_token_ids.stage_write(req_idx, 0, logit_bias.keys())
-            self.logit_bias.stage_write(req_idx, 0, logit_bias.values())
-            use_logit_bias = True
-        else:
-            self.num_logit_bias.np[req_idx] = 0
+            _validate_token_ids(logit_bias.keys(), self.vocab_size, "logit_bias")
 
-        # Min tokens.
-        min_tokens = sampling_params.min_tokens
-        min_len = prompt_len + min_tokens
-        self.min_lens.np[req_idx] = min_len
-        stop_token_ids = sampling_params.all_stop_token_ids
         if min_tokens > 0 and stop_token_ids:
             num_stop_token_ids = len(stop_token_ids)
             if num_stop_token_ids > MAX_NUM_STOP_TOKEN_IDS:
@@ -102,7 +116,33 @@ class LogitBiasState(LogitsProcessor):
                     f"Too many stop tokens: {num_stop_token_ids}. "
                     f"The max size is {MAX_NUM_STOP_TOKEN_IDS}."
                 )
-            self.num_stop_token_ids.np[req_idx] = num_stop_token_ids
+            _validate_token_ids(stop_token_ids, self.vocab_size, "stop_token_ids")
+
+        # Using any logit bias.
+        use_logit_bias = False
+
+        # Allowed token IDs.
+        if allowed_token_ids:
+            self.num_allowed_token_ids.np[req_idx] = len(allowed_token_ids)
+            self.allowed_token_ids.stage_write(req_idx, 0, allowed_token_ids)
+            use_logit_bias = True
+        else:
+            self.num_allowed_token_ids.np[req_idx] = 0
+
+        # Logit bias.
+        if logit_bias:
+            self.num_logit_bias.np[req_idx] = len(logit_bias)
+            self.logit_bias_token_ids.stage_write(req_idx, 0, logit_bias.keys())
+            self.logit_bias.stage_write(req_idx, 0, logit_bias.values())
+            use_logit_bias = True
+        else:
+            self.num_logit_bias.np[req_idx] = 0
+
+        # Min tokens.
+        min_len = prompt_len + min_tokens
+        self.min_lens.np[req_idx] = min_len
+        if min_tokens > 0 and stop_token_ids:
+            self.num_stop_token_ids.np[req_idx] = len(stop_token_ids)
             self.stop_token_ids.stage_write(req_idx, 0, stop_token_ids)
             self.restore_when_all_masked.np[req_idx] = int(
                 sampling_params.structured_outputs is not None
@@ -178,28 +218,34 @@ def _bias_kernel(
     restore_when_all_masked_ptr,
     stop_token_ids_ptr,
     stop_token_ids_stride,
+    ALLOWED_WIDTH: tl.constexpr,
+    BIAS_WIDTH: tl.constexpr,
+    STOP_WIDTH: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     LOGITS_BLOCK_SIZE: tl.constexpr,
     CHECK_ALL_MASKED_ROWS: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
-    req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
 
     block = tl.arange(0, BLOCK_SIZE)
 
     # Allowed token IDs.
     num_allowed_token_ids = tl.load(num_allowed_token_ids_ptr + req_state_idx)
     if num_allowed_token_ids > 0:
-        block = tl.arange(0, BLOCK_SIZE)
-        mask = block < num_allowed_token_ids
+        mask = (block < num_allowed_token_ids) & (block < ALLOWED_WIDTH)
 
         # Save logits for allowed token IDs.
         allowed_token_ids = tl.load(
             allowed_token_ids_ptr + req_state_idx * allowed_token_ids_stride + block,
             mask=mask,
+            other=0,
         )
+        valid_mask = mask & (allowed_token_ids >= 0) & (allowed_token_ids < vocab_size)
         logits = tl.load(
-            logits_ptr + token_idx * logits_stride + allowed_token_ids, mask=mask
+            logits_ptr + token_idx * logits_stride + allowed_token_ids,
+            mask=valid_mask,
+            other=-float("inf"),
         )
 
         tl.debug_barrier()  # save must read original logits before the -inf overwrite
@@ -219,32 +265,48 @@ def _bias_kernel(
         tl.store(
             logits_ptr + token_idx * logits_stride + allowed_token_ids,
             logits,
-            mask=mask,
+            mask=valid_mask,
         )
 
     # Logit bias.
     num_logit_bias = tl.load(num_logit_bias_ptr + req_state_idx)
     if num_logit_bias > 0:
-        mask = block < num_logit_bias
+        mask = (block < num_logit_bias) & (block < BIAS_WIDTH)
         token_ids = tl.load(
             bias_token_ids_ptr + req_state_idx * bias_token_ids_stride + block,
             mask=mask,
+            other=0,
         )
-        bias = tl.load(bias_ptr + req_state_idx * bias_stride + block, mask=mask)
-        logits = tl.load(logits_ptr + token_idx * logits_stride + token_ids, mask=mask)
+        valid_mask = mask & (token_ids >= 0) & (token_ids < vocab_size)
+        bias = tl.load(
+            bias_ptr + req_state_idx * bias_stride + block,
+            mask=valid_mask,
+            other=0.0,
+        )
+        logits = tl.load(
+            logits_ptr + token_idx * logits_stride + token_ids,
+            mask=valid_mask,
+            other=0.0,
+        )
         logits += bias
-        tl.store(logits_ptr + token_idx * logits_stride + token_ids, logits, mask=mask)
+        tl.store(
+            logits_ptr + token_idx * logits_stride + token_ids,
+            logits,
+            mask=valid_mask,
+        )
 
     # Apply min tokens.
     num_stop_token_ids = tl.load(num_stop_token_ids_ptr + req_state_idx)
     pos = tl.load(pos_ptr + token_idx)
     min_len = tl.load(min_lens_ptr + req_state_idx)
     if num_stop_token_ids > 0 and pos + 1 < min_len:
-        mask = block < num_stop_token_ids
+        mask = (block < num_stop_token_ids) & (block < STOP_WIDTH)
         stop_token_ids = tl.load(
             stop_token_ids_ptr + req_state_idx * stop_token_ids_stride + block,
             mask=mask,
+            other=0,
         )
+        valid_mask = mask & (stop_token_ids >= 0) & (stop_token_ids < vocab_size)
         if CHECK_ALL_MASKED_ROWS:
             should_restore_stop_logits = tl.load(
                 restore_when_all_masked_ptr + req_state_idx
@@ -252,7 +314,7 @@ def _bias_kernel(
             if should_restore_stop_logits:
                 stop_logits = tl.load(
                     logits_ptr + token_idx * logits_stride + stop_token_ids,
-                    mask=mask,
+                    mask=valid_mask,
                     other=-float("inf"),
                 )
 
@@ -262,7 +324,7 @@ def _bias_kernel(
                 tl.store(
                     logits_ptr + token_idx * logits_stride + stop_token_ids,
                     -float("inf"),
-                    mask=mask,
+                    mask=valid_mask,
                 )
 
                 # The -inf overwrite must be visible to the row scan below.
@@ -282,7 +344,7 @@ def _bias_kernel(
                     tl.store(
                         logits_ptr + token_idx * logits_stride + stop_token_ids,
                         stop_logits,
-                        mask=mask
+                        mask=valid_mask
                         & (stop_logits > -float("inf"))
                         & (stop_logits < float("inf")),
                     )
@@ -290,13 +352,13 @@ def _bias_kernel(
                 tl.store(
                     logits_ptr + token_idx * logits_stride + stop_token_ids,
                     -float("inf"),
-                    mask=mask,
+                    mask=valid_mask,
                 )
         else:
             tl.store(
                 logits_ptr + token_idx * logits_stride + stop_token_ids,
                 -float("inf"),
-                mask=mask,
+                mask=valid_mask,
             )
 
 
@@ -316,13 +378,17 @@ def apply_logit_bias(
     check_all_masked_rows: bool = False,
 ) -> None:
     num_tokens, vocab_size = logits.shape
-    BLOCK_SIZE = triton.next_power_of_2(
-        max(
-            allowed_token_ids.shape[-1],
-            logit_bias_token_ids.shape[-1],
-            stop_token_ids.shape[-1],
+    if num_tokens == 0:
+        return
+    if logit_bias_token_ids.shape != logit_bias.shape:
+        raise ValueError(
+            "logit_bias_token_ids and logit_bias must have identical shapes, got "
+            f"{tuple(logit_bias_token_ids.shape)} and {tuple(logit_bias.shape)}."
         )
-    )
+    allowed_width = allowed_token_ids.shape[-1]
+    bias_width = logit_bias_token_ids.shape[-1]
+    stop_width = stop_token_ids.shape[-1]
+    BLOCK_SIZE = triton.next_power_of_2(max(allowed_width, bias_width, stop_width))
     LOGITS_BLOCK_SIZE = 8192
     _bias_kernel[(num_tokens,)](
         logits,
@@ -343,6 +409,9 @@ def apply_logit_bias(
         restore_when_all_masked,
         stop_token_ids,
         stop_token_ids.stride(0),
+        ALLOWED_WIDTH=allowed_width,
+        BIAS_WIDTH=bias_width,
+        STOP_WIDTH=stop_width,
         BLOCK_SIZE=BLOCK_SIZE,
         LOGITS_BLOCK_SIZE=LOGITS_BLOCK_SIZE,
         CHECK_ALL_MASKED_ROWS=check_all_masked_rows,
