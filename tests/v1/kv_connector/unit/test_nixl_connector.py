@@ -3299,6 +3299,49 @@ def test_unregister_waits_for_inflight_handshake(dist_init):
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
+def test_unregister_from_handshake_thread_cancels_queued_handshakes(dist_init):
+    """Unregister on the handshake thread cancels queued handshakes and deregisters."""
+    connector = _sleep_mode_connector()
+    worker = connector.connector_worker
+    assert worker is not None
+    nixl = worker.nixl_wrapper = MagicMock(wraps=worker.nixl_wrapper)
+    descs = list(worker._registered_descs)
+
+    occupied = threading.Event()
+    proceed = threading.Event()
+
+    def occupy_and_unregister():
+        occupied.set()
+        assert proceed.wait(timeout=5)
+        connector.unregister_kv_caches()
+
+    def handshake(*_args, **_kwargs):
+        return {(0, 0): "peer-agent"}, 0.0
+
+    with patch.object(worker, "_nixl_handshake", handshake):
+        drain = worker._handshake_initiation_executor.submit(occupy_and_unregister)
+        assert occupied.wait(timeout=5)
+        queued = [
+            worker._ensure_handshake("peer-a", "localhost", 1234, 1),
+            worker._ensure_handshake("peer-b", "localhost", 1235, 1),
+        ]
+        assert all(fut is not None for fut in queued)
+        proceed.set()
+        drain.result(timeout=5)
+
+    for fut in queued:
+        assert fut is not None and fut.cancelled()
+    assert not worker._handshake_futures
+    assert "peer-a" not in worker._remote_agents
+    assert "peer-b" not in worker._remote_agents
+    assert nixl.deregister_memory.call_args_list == [call(d) for d in descs]
+    connector.shutdown()
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
 def test_late_handshake_callback_does_not_republish_after_unregister(dist_init):
     """A handshake callback that runs after unregister must not restore the peer."""
     connector = _sleep_mode_connector()

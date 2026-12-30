@@ -1788,7 +1788,7 @@ class NixlBaseConnectorWorker:
         """
         if self._on_handshake_thread():
             with self._handshake_lock:
-                for fut in self._handshake_futures.values():
+                for fut in list(self._handshake_futures.values()):
                     fut.cancel()
             return
         with contextlib.suppress(RuntimeError):
