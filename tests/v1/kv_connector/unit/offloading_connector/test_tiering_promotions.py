@@ -30,15 +30,15 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
 )
 from vllm.config import KVTransferConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
-    scheduler as scheduler_module,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    scheduler as scheduler_module,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
