@@ -28,9 +28,19 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
+from vllm.model_executor.layers.quantization.online.nvfp4 import (
+    Nvfp4OnlineMoEMethod,
+    _quantize_moe_weight_to_nvfp4,
+)
+from vllm.model_executor.offloader import UVAOffloader, set_offloader
 from vllm.models.muse_spark.common.layers import (
     MuseSparkRMSNorm,
     MuseSparkRMSNormWithInputScale,
@@ -42,12 +52,14 @@ from vllm.models.muse_spark.nvidia.muse_moe_runner import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.import_utils import has_deep_gemm
 
 if not (
-    current_platform.has_device_capability(100) and has_flashinfer_trtllm_fused_moe()
+    current_platform.is_device_capability_family(100)
+    and has_flashinfer_trtllm_fused_moe()
 ):
     pytest.skip(
-        "Requires the FlashInfer TRT-LLM fused MoE (SM100+)",
+        "Requires the FlashInfer TRT-LLM fused MoE (SM10x)",
         allow_module_level=True,
     )
 
@@ -197,7 +209,8 @@ def test_megamoe_bf16_nvfp4_shared_buffer(
     tokens, default_vllm_config, dist_init, workspace_init, monkeypatch
 ):
     """Alternating formats must preserve BF16 results, also in CUDA graphs."""
-    pytest.importorskip("deep_gemm")
+    if not has_deep_gemm():  # also the vendored copy
+        pytest.skip("Requires DeepGEMM")
     config = VllmConfig(parallel_config=ParallelConfig())
     monkeypatch.setattr(
         "vllm.models.muse_spark.nvidia.mega_moe.get_ep_group", get_tp_group
@@ -388,6 +401,79 @@ def test_muse_spark_nvfp4_moe_numeric(dist_init, workspace_init):
     assert _rel(out, ref_full) < 1.5e-1
 
 
+@pytest.mark.parametrize("cpu_offload", [False, True])
+@torch.inference_mode()
+def test_muse_spark_online_nvfp4_moe_numeric(cpu_offload, dist_init, workspace_init):
+    """Experts an NVFP4 checkpoint leaves in BF16 take nvfp4_per_token online
+    quantization and keep the post-expert norm.
+
+    With CPU offloading the BF16 experts are staged on the CPU.
+    """
+    quant_config = nvfp4_quant_config(exclude_modules=["moe.experts"])
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"*moe.experts*": "nvfp4_per_token"})
+    )
+    ckpt = _bf16_checkpoint()
+    bf16_bytes = sum(w.nbytes for w in ckpt.values())
+    if cpu_offload:
+        set_offloader(UVAOffloader(cpu_offload_max_bytes=0))
+    torch.accelerator.reset_peak_memory_stats()
+    allocated = torch.accelerator.memory_allocated()
+    try:
+        router, routed, norm, vllm_config, runner = build_moe(
+            MuseSparkRMSNorm,
+            {name: w.to("cpu" if cpu_offload else "cuda") for name, w in ckpt.items()},
+            quant_config,
+        )
+    finally:
+        set_offloader(None)
+    method = routed.quant_method
+    assert isinstance(method, Nvfp4OnlineMoEMethod)
+    assert method.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_TRTLLM
+    assert routed.w13_weight.is_cuda and routed.w2_weight.is_cuda
+    if cpu_offload:
+        # Staged experts never hold the whole BF16 layer on the device.
+        assert torch.accelerator.max_memory_allocated() - allocated < bf16_bytes
+
+    x, logits = _inputs(1)
+    out = run_moe(runner, vllm_config, x, logits)
+    assert out.shape == (M, K) and out.dtype == torch.bfloat16
+
+    def quantized(weight: torch.Tensor) -> torch.Tensor:
+        q, sf, s2 = _quantize_moe_weight_to_nvfp4(weight)
+        return torch.stack([_dequant(q[e], sf[e], 1.0 / s2[e]) for e in range(E)])
+
+    # The reference uses the exact weights the experts run.
+    w13, w2 = quantized(ckpt["w13_weight"]), quantized(ckpt["w2_weight"])
+    topk_weights, topk_ids = router._compute_routing(x, logits, None)
+    with set_current_vllm_config(vllm_config):
+        ref = swiglu_moe_ref(x, w13, w2, topk_weights, topk_ids, norm.forward_native)
+        unnormed = swiglu_moe_ref(x, w13, w2, topk_weights, topk_ids, lambda y: y)
+    # Per-token NVFP4 activations are the only error left.
+    assert _rel(out, ref) < 2e-1
+    assert _rel(out, unnormed) > 5e-1
+
+
+def test_muse_spark_rejects_unsupported_online_moe(dist_init, workspace_init):
+    """Experts without the post-GEMM2 hook would silently skip the norm."""
+    quant_config = nvfp4_quant_config(exclude_modules=["moe.experts"])
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"*moe.experts*": "fp8_per_tensor"})
+    )
+    with pytest.raises(NotImplementedError, match="nvfp4_per_token"):
+        build_moe(MuseSparkRMSNorm, _bf16_checkpoint(), quant_config)
+
+
+def test_muse_spark_rejects_online_target_on_nvfp4_experts(dist_init, workspace_init):
+    """A target on checkpoint-NVFP4 experts must not be silently ignored."""
+    quant_config = nvfp4_quant_config()
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"*moe.experts*": "nvfp4_per_token"})
+    )
+    with pytest.raises(NotImplementedError, match="re-quantize"):
+        build_moe(MuseSparkRMSNorm, _nvfp4_checkpoint(), quant_config)
+
+
 @torch.inference_mode()
 def test_muse_spark_bf16_moe_kernel_router_matches_reference(dist_init, workspace_init):
     """The fused router must select on biased scores but weight by unbiased ones."""
@@ -442,16 +528,30 @@ def test_muse_spark_moe_cudagraph(nvfp4, dist_init, workspace_init):
     assert_cudagraph_replays(runner, vllm_config, *_inputs(5), *_inputs(6))
 
 
+@pytest.mark.parametrize("nvfp4", [True, False])
 @torch.inference_mode()
-def test_megamoe_trtllm_weight_layout_matches_native(dist_init, workspace_init):
-    """Shared TRT storage must preserve native MegaMoE outputs and graph replay."""
+def test_megamoe_trtllm_weight_layout_matches_native(
+    nvfp4, dist_init, workspace_init, monkeypatch
+):
+    """Shared TRT storage must preserve native MegaMoE outputs and graph replay,
+    also after direct weight reloads into the captured storage."""
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        record_checkpoint_layout,
+    )
+    from vllm.model_executor.utils import weights_already_processed
     from vllm.models.muse_spark.nvidia.mega_moe import _get_deep_gemm
+    from vllm.models.muse_spark.nvidia.ops.prepare_megamoe_bf16 import (
+        prepare_megamoe_bf16_inputs,
+    )
     from vllm.models.muse_spark.nvidia.ops.prepare_megamoe_nvfp4 import (
         prepare_megamoe_nvfp4_inputs,
     )
 
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     torch.manual_seed(137)
-    ckpt = _nvfp4_checkpoint()
+    checkpoint = _nvfp4_checkpoint if nvfp4 else _bf16_checkpoint
+    ckpt = checkpoint()
     norm = MuseSparkRMSNormWithInputScale(
         hidden_size=K,
         eps=1e-8,
@@ -464,6 +564,7 @@ def test_megamoe_trtllm_weight_layout_matches_native(dist_init, workspace_init):
     for layout, tp_size in (("native", 1), ("trtllm", 4)):
         config = VllmConfig(
             kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"),
+            # BF16 experts take the TRT-LLM layout only in an NVFP4 model.
             quant_config=nvfp4_quant_config(),
             parallel_config=ParallelConfig(
                 tensor_parallel_size=tp_size,
@@ -482,26 +583,36 @@ def test_megamoe_trtllm_weight_layout_matches_native(dist_init, workspace_init):
                 intermediate_size=N,
                 post_expert_norm=norm,
                 num_max_tokens_per_rank=128,
+                is_nvfp4=nvfp4,
                 prefix=f"shared_layout.{layout}",
             ).cuda()
             assert layer.weight_layout == layout
             assert set(layer.load_weights(ckpt.items())) == set(ckpt)
+            record_checkpoint_layout(layer)
             layer.finalize_weights()
             layers.append(layer)
     native, shared = layers
-    for view, parameter in (
-        (shared._transformed_l1[0], shared.w13_weight),
-        (shared._transformed_l1[1], shared.w13_weight_scale),
-        (shared._transformed_l2[0], shared.w2_weight),
-        (shared._transformed_l2[1], shared.w2_weight_scale),
-    ):
-        assert view.data_ptr() == parameter.data_ptr()
-        assert view.untyped_storage().nbytes() == parameter.untyped_storage().nbytes()
-    shared.finalize_weights()  # Must not shuffle the already finalized weights again.
+
+    def addresses() -> list[int]:
+        return [p.data_ptr() for layer in layers for p in layer.parameters()]
+
+    cold_addresses = addresses()
+    # Kernel-format weights must not be repacked again.
+    with weights_already_processed():
+        for layer in layers:
+            before = [p.clone() for p in layer.parameters()]
+            layer.finalize_weights()
+            assert all(map(torch.equal, before, layer.parameters()))
 
     dg = _get_deep_gemm()
     buffer = dg.SymmBuffer(
-        torch.distributed.group.WORLD, E, 128, TOPK, K, N, mma_type="fp4xfp4"
+        torch.distributed.group.WORLD,
+        E,
+        128,
+        TOPK,
+        K,
+        N,
+        mma_type="fp4xfp4" if nvfp4 else "bf16xbf16",
     )
     try:
         for tokens in (1, 8, 32, 64):
@@ -514,16 +625,26 @@ def test_megamoe_trtllm_weight_layout_matches_native(dist_init, workspace_init):
             buffer.topk_weights.zero_()
 
             def stage(x=x, weights=weights, ids=ids, tokens=tokens):
-                prepare_megamoe_nvfp4_inputs(
-                    x,
-                    weights,
-                    ids,
-                    buffer.x[:tokens],
-                    buffer.x_sf[:tokens].view(torch.uint8),
-                    buffer.topk_idx[:tokens],
-                    buffer.topk_weights[:tokens],
-                    None,
-                )
+                if nvfp4:
+                    prepare_megamoe_nvfp4_inputs(
+                        x,
+                        weights,
+                        ids,
+                        buffer.x[:tokens],
+                        buffer.x_sf[:tokens].view(torch.uint8),
+                        buffer.topk_idx[:tokens],
+                        buffer.topk_weights[:tokens],
+                        None,
+                    )
+                else:
+                    prepare_megamoe_bf16_inputs(
+                        x,
+                        weights,
+                        ids,
+                        buffer.x[:tokens],
+                        buffer.topk_idx[:tokens],
+                        buffer.topk_weights[:tokens],
+                    )
 
             stage()
             expected = native.forward_prepared(x, buffer)
@@ -539,6 +660,30 @@ def test_megamoe_trtllm_weight_layout_matches_native(dist_init, workspace_init):
                 expected = native.forward_prepared(x, buffer)
                 graph.replay()
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        cold_gain = norm.weight.clone()
+
+        def reload(state: dict[str, torch.Tensor], gain: torch.Tensor) -> torch.Tensor:
+            norm.weight.copy_(gain)  # refilled into the captured gamma
+            for layer in layers:
+                begin_direct_reload(layer)
+                list(layer.load_weights(state.items()))
+                layer.finalize_weights()
+            stage()
+            graph.replay()
+            expected = native.forward_prepared(x, buffer)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            return expected.clone()
+
+        # B and a new gain must each change the outputs; A again must restore
+        # cold A bitwise.
+        stage()
+        cold = native.forward_prepared(x, buffer).clone()
+        assert not torch.equal(reload(checkpoint(seed=1), cold_gain), cold)
+        assert not torch.equal(reload(ckpt, cold_gain.flip(0)), cold)
+        torch.testing.assert_close(reload(ckpt, cold_gain), cold, rtol=0, atol=0)
+        # Graphs capture these addresses, also for the eager native layer.
+        assert addresses() == cold_addresses
     finally:
         buffer.destroy()
 

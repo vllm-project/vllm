@@ -13,10 +13,19 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.config.mamba import MambaConfig
+from vllm.model_executor.layers.mamba.ops.replayssm import (
+    TrackerReplayState,
+)
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
     replayssm_materialize,
-    selective_state_update_replayssm_spec,
 )
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    Mamba2ReplayBatchMetadata,
+    Mamba2ReplayDecodeContext,
+    TritonSSUBackend,
+)
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.replayssm_utils import _cuda_i64_ptrs, _cuda_i64_slot_strides
@@ -43,11 +52,12 @@ def _step_ref(S, x, dt, A, B, C, D):
     ],
 )
 @pytest.mark.parametrize("num_spec,max_window", [(1, 4), (5, 16), (3, 4)])
+@pytest.mark.parametrize("strided_trackers", [False, True])
 def test_replayssm_spec_decode_matches_recurrence(
-    state_dtype, act_dtype, num_spec, max_window
+    state_dtype, act_dtype, num_spec, max_window, strided_trackers
 ):
     set_random_seed(0)
-    device = "cuda"
+    device = current_platform.device_type
     T = 1 + num_spec
     ring_len = max_window + T
     batch, num_slots, num_steps = 4, 8, 24
@@ -72,9 +82,18 @@ def test_replayssm_spec_decode_matches_recurrence(
     ring_start = torch.randint(0, ring_len, (num_slots,), device=device)
     ring_start = ring_start.to(torch.int32)
     num_committed = torch.zeros(num_slots, device=device, dtype=torch.int32)
+    if strided_trackers:
+        # Like the in-page ring trackers: both live in one buffer with a
+        # non-unit slot stride.
+        trackers = torch.zeros(num_slots, 6, device=device, dtype=torch.int32)
+        trackers[:, 0] = ring_start
+        ring_start, num_committed = trackers[:, 0], trackers[:, 1]
+        assert ring_start.stride(0) == num_committed.stride(0) == 6
     true_state = {s: state[s].float() for s in slots[:batch].tolist()}
     pad_x = torch.randn(NHEADS, HEADDIM, device=device).to(act_dtype)
 
+    backend = TritonSSUBackend(MambaConfig())
+    backend.initialize_replayssm(["layers.0.mixer"], torch.device(device))
     for _ in range(num_steps):
         seqlens = torch.randint(1, T + 1, (batch,)).tolist()
         cu_seqlens = torch.tensor(
@@ -90,22 +109,23 @@ def test_replayssm_spec_decode_matches_recurrence(
         C = torch.randn(total, NGROUPS, DSTATE, device=device).to(act_dtype)
         out = torch.zeros_like(x)
         prev_start, prev_committed = ring_start.clone(), num_committed.clone()
-        selective_state_update_replayssm_spec(
+        backend.replay_update(
             state,
-            x_cache,
-            B_cache,
-            dt_cache,
-            ring_start,
-            num_committed,
             x,
             dt[..., None].expand(-1, -1, HEADDIM),
             A[:, None, None].expand(-1, HEADDIM, DSTATE),
             B,
             C,
-            out,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=T,
-            state_batch_indices=slots,
+            out=out,
+            ctx=Mamba2ReplayDecodeContext(
+                Mamba2ReplayBatchMetadata(slots, cu_seqlens, T, max_window, None, None),
+                x_cache,
+                B_cache,
+                dt_cache,
+                TrackerReplayState(ring_start, num_committed),
+                state_scale=None,
+                layer_name="layers.0.mixer",
+            ),
             D=D[:, None].expand(-1, HEADDIM),
             dt_bias=dt_bias[:, None].expand(-1, HEADDIM),
             dt_softplus=True,

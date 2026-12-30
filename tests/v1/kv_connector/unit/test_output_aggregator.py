@@ -27,7 +27,8 @@ class DummyWorkerMeta(KVConnectorWorkerMetadata):
     def __init__(self, tags: set[str]):
         self.tags = set(tags)
 
-    def aggregate(self, other: "DummyWorkerMeta") -> "DummyWorkerMeta":
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> "DummyWorkerMeta":
+        assert isinstance(other, DummyWorkerMeta)
         return DummyWorkerMeta(self.tags | other.tags)
 
 
@@ -70,6 +71,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         finished_recving: set[str] | None = None,
         invalid_block_ids: set[int] | None = None,
         failed_recving: set[str] | None = None,
+        failed_sync_recving: set[str] | None = None,
         expected_finished_count: int = 0,
         kv_connector_worker_meta: KVConnectorWorkerMetadata | None = None,
         kv_cache_events: KVConnectorKVEvents | None = None,
@@ -79,6 +81,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
             finished_recving=finished_recving,
             invalid_block_ids=invalid_block_ids or set(),
             failed_recving=failed_recving or set(),
+            failed_sync_recving=failed_sync_recving or set(),
             expected_finished_count=expected_finished_count,
             kv_connector_worker_meta=kv_connector_worker_meta,
             kv_cache_events=kv_cache_events,
@@ -154,6 +157,13 @@ def test_aggregate_workers_output():
     aggregated_kv_output = output1.kv_connector_output
     assert aggregated_kv_output.failed_recving == {"req3"}
 
+    # Any worker may report a failed synchronous load.
+    output1 = DummyModelRunnerOutput()
+    output2 = DummyModelRunnerOutput(failed_sync_recving={"req4"})
+    aggregated_output = aggregator.aggregate([output1, output2])
+    assert aggregated_output is output1
+    assert output1.kv_connector_output.failed_sync_recving == {"req4"}
+
 
 def test_aggregate_workers_output_with_expected_finished_count():
     # We create the aggregator expecting to collect from 4 workers
@@ -223,13 +233,16 @@ def test_replay_preserves_get_and_clear_fields():
         finished_recving={"req2", "req3"},
     )
     aggregated = aggregator.aggregate([output0, output1])
+    assert aggregated is not None
     kv = aggregated.kv_connector_output
+    assert kv is not None
 
     assert kv.expected_finished_count == 2
     assert kv.finished_sending == {"req1"}
     assert kv.finished_recving == {"req2", "req3"}
     assert kv.failed_recving == {"req3"}
     assert kv.invalid_block_ids == {7}
+    assert isinstance(kv.kv_connector_worker_meta, DummyWorkerMeta)
     assert kv.kv_connector_worker_meta.tags == {"salvaged", "recovered"}
     assert kv.kv_cache_events is not None
     all_token_ids = sorted(
@@ -255,7 +268,9 @@ def test_replay_completes_finished_recving_votes():
     aggregated = aggregator.aggregate(
         [DummyModelRunnerOutput(), DummyModelRunnerOutput()]
     )
+    assert aggregated is not None
     kv = aggregated.kv_connector_output
+    assert kv is not None
     assert kv.finished_recving == {"req1"}
     assert kv.failed_recving == {"req1"}
 
@@ -273,7 +288,9 @@ def test_salvaged_kv_cache_events_do_not_raise_quorum():
     output0 = DummyModelRunnerOutput(kv_cache_events=make_lmcache_events(5, 6, 7, 8))
     output1 = DummyModelRunnerOutput(kv_cache_events=make_lmcache_events(5, 6, 7, 8))
     aggregated = aggregator.aggregate([output0, output1])
+    assert aggregated is not None
 
+    assert aggregated.kv_connector_output is not None
     events = aggregated.kv_connector_output.kv_cache_events
     assert events is not None
     assert events.get_number_of_workers() == 2
@@ -296,7 +313,9 @@ def test_salvaged_votes_dropped_live_votes_unaffected_lmcache_exact_quorum():
     output0 = DummyModelRunnerOutput()
     output1 = DummyModelRunnerOutput(kv_cache_events=make_lmcache_events(1, 2, 3, 4))
     aggregated = aggregator.aggregate([output0, output1])
+    assert aggregated is not None
 
+    assert aggregated.kv_connector_output is not None
     events = aggregated.kv_connector_output.kv_cache_events
     assert events is not None
     assert len(events.get_all_events()) == 1
@@ -316,9 +335,12 @@ def test_salvaged_votes_dropped_live_votes_unaffected_mooncake_quorum():
     output0 = DummyModelRunnerOutput()
     output1 = DummyModelRunnerOutput(kv_cache_events=make_mooncake_events(1, 2, 3, 4))
     aggregated = aggregator.aggregate([output0, output1])
+    assert aggregated is not None
 
+    assert aggregated.kv_connector_output is not None
     events = aggregated.kv_connector_output.kv_cache_events
     assert events is not None
+    assert isinstance(events, MooncakeStoreKVEvents)
     # Mirror the MooncakeStore consumer (take_events -> pop_common_events).
     published = events.pop_common_events()
     assert [e.token_ids for e in published] == [[1, 2, 3, 4]]
@@ -337,6 +359,8 @@ def test_salvaged_event_votes_are_one_shot():
     aggregated = aggregator.aggregate(
         [DummyModelRunnerOutput(), DummyModelRunnerOutput()]
     )
+    assert aggregated is not None
+    assert aggregated.kv_connector_output is not None
     assert aggregated.kv_connector_output.kv_cache_events is None
 
     # A later step reports a different event: the salvaged votes must not
@@ -344,7 +368,9 @@ def test_salvaged_event_votes_are_one_shot():
     output0 = DummyModelRunnerOutput(kv_cache_events=make_lmcache_events(5, 6, 7, 8))
     output1 = DummyModelRunnerOutput(kv_cache_events=make_lmcache_events(5, 6, 7, 8))
     aggregated = aggregator.aggregate([output0, output1])
+    assert aggregated is not None
 
+    assert aggregated.kv_connector_output is not None
     events = aggregated.kv_connector_output.kv_cache_events
     assert events is not None
     assert [e.token_ids for e in lmcache_published(events)] == [[5, 6, 7, 8]]

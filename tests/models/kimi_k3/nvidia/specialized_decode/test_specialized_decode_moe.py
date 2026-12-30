@@ -329,6 +329,9 @@ def selection_experts(intermediate, real, paired=False):
     key = intermediate, paired
     if key in _WEIGHTS:
         return _WEIGHTS[key]
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+        TrtLlmMxfp4ExpertsModular,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         convert_weight_to_mxfp4_moe_kernel_format,
@@ -362,12 +365,12 @@ def selection_experts(intermediate, real, paired=False):
     expand = lambda t: t.unsqueeze(0).expand(EXPERTS, -1, -1).contiguous()
     weights = convert_weight_to_mxfp4_moe_kernel_format(
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        TrtLlmMxfp4ExpertsModular,
         torch.nn.Module(),
         expand(q13),
         expand(q2),
         expand(s13),
         expand(s2),
-        _cache_permute_indices={},
     )[:4]
     _WEIGHTS.clear()
     _WEIGHTS[key] = weights
