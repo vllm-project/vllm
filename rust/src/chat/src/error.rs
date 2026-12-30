@@ -108,10 +108,6 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
-<<<<<<< HEAD
-    #[error("invalid multimodal options: {0}")]
-    InvalidMediaOptions(#[message] String),
-=======
     #[error(
         "the Rust frontend cannot serve multimodal input for model `{model_id}` \
          (model_type `{model_type}`); pass --language-model-only to serve it as a text-only \
@@ -121,7 +117,6 @@ pub enum Error {
         model_id: String,
         model_type: String,
     },
->>>>>>> origin/main
     #[error("multimodal preprocessing error: {0}")]
     Multimodal(#[message] String),
     #[error(transparent)]
@@ -257,40 +252,6 @@ impl Error {
             | Self::MmUuidReference { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
-<<<<<<< HEAD
-            | Self::InvalidMediaOptions(_)
-            | Self::MmLimitExceeded { .. } => true,
-            // A media host that timed out or failed, and a decoder that failed
-            // on this side, stay server errors, as in Python.
-            Self::Media(error) => error.fault() == llm_multimodal::MediaFault::Client,
-
-            _ => false,
-        }
-    }
-
-    /// The request parameter a validation error refers to, reported as the
-    /// `param` of the OpenAI error object.
-    pub fn param(&self) -> Option<&'static str> {
-        match self {
-            Self::Text(error) => error.param(),
-            Self::UnsupportedRequestChatTemplate => Some("chat_template"),
-            _ => None,
-        }
-    }
-
-    /// Whether the request could not be taken now, so retrying later may
-    /// succeed.
-    pub fn is_unavailable(&self) -> bool {
-        matches!(self, Self::Text(error) if error.is_unavailable())
-    }
-}
-
-impl From<llm_multimodal::MultiModalError> for Error {
-    fn from(error: llm_multimodal::MultiModalError) -> Self {
-        match error {
-            llm_multimodal::MultiModalError::Media(error) => Self::Media(error),
-            error => Self::Multimodal(error.to_report_string()),
-=======
             | Self::MissingEncoderInput { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {
                 ErrorKind::invalid_request()
@@ -320,7 +281,6 @@ impl From<llm_multimodal::MultiModalError> for Error {
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Backend { .. }) => {
                 ErrorKind::Internal
             }
->>>>>>> origin/main
         }
     }
 }

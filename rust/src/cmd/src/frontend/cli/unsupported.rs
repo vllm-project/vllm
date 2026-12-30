@@ -348,8 +348,6 @@ pub struct EngineUnsupportedArgs {
 /// northbound server knobs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Args, Deserialize)]
 pub struct ServerUnsupportedArgs {
-<<<<<<< HEAD:rust/src/cmd/src/cli/unsupported.rs
-=======
     /// Whether to trust per-request multimodal kwargs (`mm_processor_kwargs`
     /// and `media_io_kwargs`). If False, the server rejects non-empty values
     /// because they can change multimodal preprocessing resource usage.
@@ -370,7 +368,6 @@ pub struct ServerUnsupportedArgs {
     )]
     pub enable_prompt_token_ids: Option<Unsupported>,
 
->>>>>>> origin/main:rust/src/cmd/src/frontend/cli/unsupported.rs
     /// The role name to return if `request.add_generation_prompt=true`.
     #[arg(long)]
     pub response_role: Option<Unsupported>,

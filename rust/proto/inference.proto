@@ -69,17 +69,9 @@ message GenerateRequest {
   EngineReasoningGate engine_reasoning_gate = 18;
 
   // Media loading options keyed by modality, as in the HTTP `media_io_kwargs`
-  // request field. Only `video.fps` (frames sampled per second) and
-  // `video.num_frames` (frame budget; requires --trust-request-mm-kwargs) are
-  // supported. They apply to raw `media` only; preprocessed features ignore
-  // them.
+  // request field. Only `video.fps` (frames sampled per second) is supported.
   google.protobuf.Struct media_io_kwargs = 19;
 
-<<<<<<< HEAD
-  // Image/video preprocessor overrides for raw `media`, as in the HTTP
-  // `mm_processor_kwargs` request field. Requires --trust-request-mm-kwargs.
-  google.protobuf.Struct mm_processor_kwargs = 20;
-=======
   // Minimum new tokens per streamed output after the first. Omitted uses the
   // server's stream interval. A positive value can raise that minimum, and
   // the final output flushes any remaining tokens.
@@ -89,7 +81,6 @@ message GenerateRequest {
   // in the request's kv field override the corresponding kv_transfer_params or
   // ec_transfer_params entry in this object.
   optional string extra_args_json = 21;
->>>>>>> origin/main
 }
 
 // Inputs to the engine's reasoning gate, which keeps a structured-output
@@ -308,26 +299,6 @@ message PromptInfo {
   repeated float logprobs = 3;
   repeated uint32 ranks = 4;  // If logprobs were requested
   repeated CandidateTokenInfo candidate_tokens = 5;
-<<<<<<< HEAD
-  // Placeholder ranges after media expansion. Empty for text-only prompts.
-  // The encoder publishes these so a consumer can reuse the expanded token
-  // ids without running the pixel preprocessor.
-  repeated PromptPlaceholder mm_placeholders = 6;
-}
-
-// One expanded multimodal span in the prompt the engine actually ran.
-message PromptPlaceholder {
-  Modality modality = 1;
-  string mm_hash = 2;
-  uint64 offset = 3;
-  uint64 length = 4;
-  // Which positions in the range take embeddings. Empty means all of them.
-  // Video ranges carry per-frame timestamp text and vision delimiters.
-  repeated bool is_embed = 5;
-  // Encoder cache key: the item's uuid when one was given, else `mm_hash`.
-  // `ec_transfer_params` entries are keyed by this.
-  string identifier = 6;
-=======
   // The prefix-cache counts are sent here so a client that ends the stream
   // before FinishInfo (e.g. on a stop-string match) can still report them.
   // Prompt tokens served from the prefix cache.
@@ -340,7 +311,6 @@ message PromptPlaceholder {
   // possibly an empty map. Send them as `media`, with the prompt token IDs,
   // to an EC or KV consumer.
   repeated MediaItem media = 8;
->>>>>>> origin/main
 }
 
 // Finish info, returned in the final response
@@ -470,42 +440,18 @@ message MediaItem {
   }
   string mime_type = 5;
   string uuid = 6;
-  // Per-item preprocessing options, the same knobs the OpenAI content parts
-  // carry. Ignored for preprocessed features.
-  optional string detail = 8;  // image: "auto", "low" or "high"
-  // Video sampling rate. Honored on `url` and `data_uri`. Rejected on
-  // `raw_bytes`; send `data:<mime>;base64,<base64>` instead.
-  optional double fps = 9;
-  // Long-side cap. Honored on `url` and `data_uri`. Rejected on `raw_bytes`.
-  optional uint32 max_long_side_pixel = 10;
-  // Raw item only: prompt position of its single placeholder marker.
-  // Required on every raw item when raw media and features are mixed; the
-  // raw item expands there and later feature offsets shift by its growth.
-  optional uint64 marker_offset = 11;
 }
 
 // Engine-ready multimodal features produced by a version-compatible frontend.
 // `kwargs` is the MessagePack wire representation of one MmKwargsItem.
 message PreprocessedMediaFeatures {
-<<<<<<< HEAD
-  // Inline tensor payload. Omit when `metadata` carries the placeholder
-  // fields and `GenerateRequest.kv.ec_transfer_params` names the embedding.
-=======
   // Required inline payload. Cache-only references are not accepted. A
   // payload without the encoder input, such as the keep_on_cpu fields in
   // `PromptInfo.media` or an empty map, needs an EC or KV consumer engine.
->>>>>>> origin/main
   optional bytes kwargs = 1;
   string identifier = 2;
   uint64 offset = 3;
   uint64 length = 4;
   optional string mm_hash = 5;
   repeated bool is_embed = 6;
-  // Flattened placeholder metadata, the same JSON an HTTP `image_embeds`
-  // body carries (for example `image_grid_thw`). Not pixel tensors.
-  google.protobuf.Struct metadata = 7;
-  // NumPy `.npy` tensors joined to the `metadata` kwargs, for example a
-  // caller-supplied `image_embeds`. A `*_embeds` tensor is flat over the item;
-  // the rest are batched. With tensors, no EC transfer is needed.
-  map<string, bytes> tensors = 8;
 }

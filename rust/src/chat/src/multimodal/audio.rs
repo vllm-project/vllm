@@ -358,11 +358,7 @@ mod tests {
         let info = qwen3_asr_info();
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
         let fetched = info
-<<<<<<< HEAD
-            .fetch_media(
-=======
             .fetch_raw_media(
->>>>>>> origin/main
                 vec![MediaContentPart::AudioData {
                     data: wav,
                     mime_type: Some("audio/wav".to_string()),
@@ -406,11 +402,7 @@ mod tests {
         let info = inkling_info(serde_json::json!(1024));
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
         let fetched = info
-<<<<<<< HEAD
-            .fetch_media(
-=======
             .fetch_raw_media(
->>>>>>> origin/main
                 vec![MediaContentPart::AudioData {
                     data: wav,
                     mime_type: Some("audio/wav".to_string()),

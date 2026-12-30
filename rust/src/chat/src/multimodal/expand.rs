@@ -101,14 +101,6 @@ pub(super) fn expand_prompt_token_ids(
         prompt_index += marker.len();
         let replacement = lane.replacements.pop_front().expect("lane queue is non-empty");
         debug_assert_eq!(replacement.modality, lane.modality);
-<<<<<<< HEAD
-        let range = place_replacement(
-            &mut expanded,
-            replacement,
-            lane.embed_token_id,
-            lane.placeholder_token,
-        )?;
-=======
 
         let structural_prefix = replacement.structural_prefix;
         if structural_prefix > expanded.len() {
@@ -125,7 +117,6 @@ pub(super) fn expand_prompt_token_ids(
             lane.embed_token_id,
         )?;
         expanded.extend(replacement.tokens.iter().map(|&token| token as u32));
->>>>>>> origin/main
         ranges.entry(lane.modality).or_default().push(range);
     }
 
@@ -144,42 +135,6 @@ pub(super) fn expand_prompt_token_ids(
     Ok(ranges)
 }
 
-<<<<<<< HEAD
-/// Append one item's replacement to `expanded`, which ends where its marker
-/// stood, and return the item's placeholder range.
-pub(super) fn place_replacement(
-    expanded: &mut Vec<u32>,
-    replacement: &PromptReplacement,
-    embed_token_id: u32,
-    placeholder_token: &str,
-) -> Result<PlaceholderRange> {
-    if replacement.tokens.is_empty() {
-        bail_multimodal!("placeholder token `{placeholder_token}` expanded to no tokens");
-    }
-    let replacement_len = replacement.tokens.len();
-    let structural_prefix = replacement.structural_prefix;
-    if structural_prefix > expanded.len() {
-        bail_multimodal!(
-            "placeholder token `{}` declares a structural prefix of {} token(s), but only {} token(s) precede it",
-            placeholder_token,
-            structural_prefix,
-            expanded.len()
-        );
-    }
-    let range_len = structural_prefix + replacement_len;
-    let is_embed = {
-        let mut mask = Vec::with_capacity(range_len);
-        mask.extend(std::iter::repeat_n(false, structural_prefix));
-        mask.extend(replacement.tokens.iter().map(|&token| token as u32 == embed_token_id));
-        WireTensor::from_bool(vec![range_len], mask).map_err(Error::Multimodal)?
-    };
-
-    let expanded_offset = expanded.len() - structural_prefix;
-    expanded.extend(replacement.tokens.iter().map(|&token| token as u32));
-    Ok(PlaceholderRange {
-        offset: expanded_offset,
-        length: range_len,
-=======
 /// The placeholder range `replacement` occupies in an expanded prompt whose
 /// range starts at `offset`.
 ///
@@ -209,7 +164,6 @@ pub(super) fn replacement_range(
     Ok(PlaceholderRange {
         offset,
         length,
->>>>>>> origin/main
         is_embed: Some(is_embed),
     })
 }

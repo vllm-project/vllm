@@ -365,13 +365,9 @@ pub fn to_prompt_info(
         logprobs,
         ranks,
         candidate_tokens,
-<<<<<<< HEAD
-        mm_placeholders: Vec::new(),
-=======
         num_cached_tokens: Some(cache_usage.cached_token_count as u32),
         num_cache_creation_tokens: Some(cache_usage.cache_creation_token_count as u32),
         media,
->>>>>>> origin/main
     }
 }
 

@@ -22,13 +22,7 @@ ndarray.workspace = true
 reqwest-0-13.workspace = true
 serde.workspace = true
 serde-json-fmt.workspace = true
-<<<<<<< HEAD
-serde_json.workspace = true
-sha2.workspace = true
-hex.workspace = true
-=======
 serde_json = { workspace = true, features = ["raw_value"] }
->>>>>>> origin/main
 serde_with.workspace = true
 strum.workspace = true
 thiserror.workspace = true

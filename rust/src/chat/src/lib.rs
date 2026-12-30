@@ -215,7 +215,6 @@ impl ChatRequestProcessor {
     async fn prepare_media(
         &self,
         media: multimodal::MultimodalInput,
-        options: &multimodal::MediaOptions,
         token_ids: &mut Vec<u32>,
         mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<Option<MmFeatures>> {
@@ -226,52 +225,6 @@ impl ChatRequestProcessor {
             .backend
             .multimodal_model_info()
             .ok_or(Error::UnsupportedMultimodalRenderer)?;
-<<<<<<< HEAD
-        let features = match media {
-            multimodal::MultimodalInput::Raw(parts) => {
-                let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
-                info.prepare_multimodal_with(
-                    parts,
-                    token_ids,
-                    model_dtype,
-                    self.max_model_len,
-                    options,
-                )
-                .await?
-            }
-            multimodal::MultimodalInput::Preprocessed(features) => {
-                info.prepare_preprocessed(features, token_ids.len())?
-            }
-            multimodal::MultimodalInput::Mixed { raw, features } => {
-                let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
-                info.prepare_mixed(
-                    raw,
-                    features,
-                    token_ids,
-                    model_dtype,
-                    self.max_model_len,
-                    options,
-                )
-                .await?
-            }
-            multimodal::MultimodalInput::Appended { features, raw } => {
-                let mut features = info.prepare_preprocessed(features, token_ids.len())?;
-                if !raw.is_empty() {
-                    let model_dtype =
-                        self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
-                    info.append_multimodal(
-                        &mut features,
-                        raw,
-                        token_ids,
-                        model_dtype,
-                        self.max_model_len,
-                    )
-                    .await?;
-                }
-                features
-            }
-        };
-=======
         let multimodal::MultimodalInput { preprocessed, raw } = media;
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
         if !raw.is_empty() {
@@ -304,7 +257,6 @@ impl ChatRequestProcessor {
                 }
             }
         }
->>>>>>> origin/main
         Ok(Some(features))
     }
 
@@ -626,21 +578,6 @@ impl ChatLlm {
         token_ids: &mut Vec<u32>,
         mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<Option<MmFeatures>> {
-<<<<<<< HEAD
-        self.prepare_media_with_options(media, &multimodal::MediaOptions::default(), token_ids)
-            .await
-    }
-
-    /// [`Self::prepare_media`] with per-request preprocessing options
-    /// (`mm_processor_kwargs`, `media_io_kwargs`).
-    pub async fn prepare_media_with_options(
-        &self,
-        media: impl Into<multimodal::MultimodalInput>,
-        options: &multimodal::MediaOptions,
-        token_ids: &mut Vec<u32>,
-    ) -> Result<Option<MmFeatures>> {
-        self.processor.prepare_media(media.into(), options, token_ids).await
-=======
         let mut media = media.into();
         // A language-model-only server has no multimodal processor, but an
         // engine that accepts missing embeddings (a KV consumer started with
@@ -675,7 +612,6 @@ impl ChatLlm {
             }),
             None => Ok(()),
         }
->>>>>>> origin/main
     }
 
     /// Effective tool-call parser name for this model, if parsing is enabled.

@@ -11,16 +11,9 @@ use thiserror_ext::AsReport as _;
 use tonic::{Request, Response, Status};
 use tracing::{Instrument as _, Span, info, info_span, warn};
 use uuid::Uuid;
-<<<<<<< HEAD
-use vllm_engine_core_client::protocol::multimodal::MmModality;
-use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-use vllm_engine_core_client::protocol::tensor::{WireArrayData, WireTensor};
-use vllm_llm::current_unix_timestamp_secs;
-=======
 use vllm_chat::multimodal::MmCachePins;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_llm::{MmInputs, current_unix_timestamp_secs};
->>>>>>> origin/main
 use vllm_text::{
     DecodedTextEvent, Prompt, SampledDelta, TextOutputStream, TextOutputStreamExt as _, TextRequest,
 };
@@ -90,17 +83,7 @@ impl InferenceServiceImpl {
         let mm_cache = self.state.chat.mm_cache_pins();
         let result = async {
             let media = std::mem::take(&mut proto_request.media);
-            let media_io = super::media::media_io(proto_request.media_io_kwargs.take().as_ref())?;
-            let media_options = super::media::options_from_proto(
-                proto_request.mm_processor_kwargs.take(),
-                &media_io,
-            );
-            if !self.state.api_server_options.trust_request_mm_kwargs && !media_options.is_empty() {
-                return Err(Status::invalid_argument(
-                    "per-request mm_processor_kwargs and media_io_kwargs.video.num_frames are \
-                     disabled; start the server with --trust-request-mm-kwargs",
-                ));
-            }
+            let media_io_kwargs = proto_request.media_io_kwargs.take();
             let mut text_request =
                 convert::to_text_request(proto_request, stream, &self.state.base_model_names())?;
             text_request.arrival_time = Some(arrival_time);
@@ -118,11 +101,7 @@ impl InferenceServiceImpl {
                 })?);
             }
 
-            let media = super::media::from_proto(
-                media,
-                media_io.fps,
-                self.state.llm().info().allow_missing_mm_embeddings,
-            )?;
+            let media = super::media::from_proto(media, media_io_kwargs.as_ref())?;
             if !media.is_empty() {
                 let Prompt::TokenIds(mut token_ids) = text_request.prompt else {
                     return Err(Status::invalid_argument(
@@ -132,21 +111,9 @@ impl InferenceServiceImpl {
                 let mm_features = self
                     .state
                     .chat
-<<<<<<< HEAD
-                    .prepare_media_with_options(media, &media_options, &mut token_ids)
-                    .await
-                    .map_err(|error| {
-                        if error.is_request_validation_error() {
-                            Status::invalid_argument(error.to_report_string())
-                        } else {
-                            Status::internal(error.to_report_string())
-                        }
-                    })?;
-=======
                     .prepare_media(media, &mut token_ids, mm_cache.as_ref())
                     .await
                     .map_err(chat_error_to_status)?;
->>>>>>> origin/main
                 text_request.prompt = Prompt::TokenIds(token_ids);
                 text_request.mm_inputs = mm_features.map(MmInputs::Features);
             }
@@ -183,56 +150,6 @@ impl InferenceServiceImpl {
             request_span,
             started_at,
         })
-    }
-}
-
-fn prompt_placeholders(text_request: &TextRequest) -> Vec<pb::PromptPlaceholder> {
-    text_request
-        .mm_features
-        .iter()
-        .flatten()
-        .map(|feature| pb::PromptPlaceholder {
-            modality: match feature.modality {
-                MmModality::Image => pb::Modality::Image,
-                MmModality::Audio => pb::Modality::Audio,
-                MmModality::Video => pb::Modality::Video,
-            } as i32,
-            mm_hash: feature
-                .mm_hash
-                .clone()
-                .filter(|hash| !hash.is_empty())
-                .unwrap_or_else(|| feature.identifier.clone()),
-            offset: u64::try_from(feature.mm_position.offset).unwrap_or(u64::MAX),
-            length: u64::try_from(feature.mm_position.length).unwrap_or(u64::MAX),
-            is_embed: is_embed_mask(feature.mm_position.is_embed.as_ref()),
-            identifier: feature.identifier.clone(),
-        })
-        .collect()
-}
-
-/// An all-true mask is sent as empty, which the consumer reads as "every
-/// position takes an embedding".
-fn is_embed_mask(mask: Option<&WireTensor>) -> Vec<bool> {
-    let Some(WireArrayData::RawView(bytes)) = mask.map(|mask| &mask.data) else {
-        return Vec::new();
-    };
-    if bytes.iter().all(|&byte| byte != 0) {
-        return Vec::new();
-    }
-    bytes.iter().map(|&byte| byte != 0).collect()
-}
-
-#[cfg(test)]
-mod placeholder_tests {
-    use super::*;
-
-    #[test]
-    fn all_true_masks_are_sent_empty_and_partial_masks_verbatim() {
-        let all = WireTensor::from_bool(vec![2], vec![true, true]).unwrap();
-        assert!(is_embed_mask(Some(&all)).is_empty());
-        let partial = WireTensor::from_bool(vec![3], vec![false, true, false]).unwrap();
-        assert_eq!(is_embed_mask(Some(&partial)), [false, true, false]);
-        assert!(is_embed_mask(None).is_empty());
     }
 }
 
@@ -279,7 +196,6 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             )
             .await?;
 
-        let mm_placeholders = prompt_placeholders(&text_request);
         let stream = self
             .state
             .chat
@@ -296,14 +212,13 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "collection", error))?;
         // Build the single aggregated response.
-        let mut prompt_info = convert::to_prompt_info(
+        let prompt_info = convert::to_prompt_info(
             &collected.prompt_token_ids,
             collected.prompt_logprobs.as_ref(),
             collected.usage.prompt_cache_usage,
             prompt_media,
             &response_opts,
         );
-        prompt_info.mm_placeholders = mm_placeholders;
 
         let finish_info = vllm_text::Finished {
             usage: collected.usage,
@@ -362,7 +277,6 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             )
             .await?;
 
-        let mm_placeholders = prompt_placeholders(&text_request);
         let stream = self
             .state
             .chat
@@ -376,19 +290,11 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         let response_stream = generate_stream_responses(
             stream,
             response_opts,
-<<<<<<< HEAD
-            request_span.clone(),
-            started_at,
-            mm_placeholders,
-        )
-        .instrument(request_span);
-=======
             prompt_media,
             request_span.clone(),
             started_at,
         )
         .instrument_stream(request_span);
->>>>>>> origin/main
         Ok(Response::new(Box::pin(response_stream)))
     }
 }
@@ -404,7 +310,6 @@ async fn generate_stream_responses(
     mut prompt_media: Vec<pb::MediaItem>,
     request_span: Span,
     started_at: Instant,
-    mm_placeholders: Vec<pb::PromptPlaceholder>,
     mut y: TryYielder<pb::GenerateResponse, Status>,
 ) -> Result<(), Status> {
     pin_mut!(stream);
@@ -420,14 +325,13 @@ async fn generate_stream_responses(
                 prompt_logprobs,
                 ..
             }) => {
-                let mut prompt_info = convert::to_prompt_info(
+                let prompt_info = convert::to_prompt_info(
                     &prompt_token_ids,
                     prompt_logprobs.as_ref(),
                     prompt_cache_usage,
                     std::mem::take(&mut prompt_media),
                     &response_opts,
                 );
-                prompt_info.mm_placeholders = mm_placeholders.clone();
                 Ok(pb::GenerateResponse {
                     prompt_info: Some(prompt_info),
                     outputs: None,
@@ -576,7 +480,6 @@ mod tests {
             Vec::new(),
             Span::none(),
             Instant::now(),
-            Vec::new(),
         )
         .map_ok(|response| response.outputs.expect("outputs").sampling_mask)
         .try_collect()
