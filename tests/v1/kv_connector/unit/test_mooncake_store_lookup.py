@@ -55,9 +55,7 @@ def lookup_service(
         try:
             yield client, peer
         finally:
-            client.executor.shutdown(wait=True, cancel_futures=True)
             client.close()
-            client.ctx.term()
             peer.close(linger=0)
             context.term()
 
@@ -246,3 +244,110 @@ def test_cached_hit_does_not_reset_newer_failures(
     finally:
         server.join(10)
     assert not server.is_alive()
+
+
+def test_close_drains_in_flight_lookup_and_terminates_context(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, peer = lookup_service
+    request_received = threading.Event()
+    release_reply = threading.Event()
+    received_count = 0
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        nonlocal received_count
+        try:
+            peer.recv_multipart()
+            received_count += 1
+            request_received.set()
+            assert release_reply.wait(10)
+            peer.send(encode_lookup_response(MooncakeLookupResult(24)))
+        except Exception as exc:
+            errors.append(exc)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    close_done = threading.Event()
+    close_errors: list[Exception] = []
+
+    def do_close() -> None:
+        try:
+            client.close()
+        except Exception as exc:
+            close_errors.append(exc)
+        finally:
+            close_done.set()
+
+    closer = threading.Thread(target=do_close)
+    try:
+        assert client.lookup("in-flight", 128, [], non_block=True) is None
+        in_flight_future = client._lookups["in-flight"].future
+        assert request_received.wait(5)
+
+        # Queue a second lookup behind the in-flight RPC; close() must cancel it.
+        assert client.lookup("queued", 128, [], non_block=True) is None
+        queued_future = client._lookups["queued"].future
+
+        closer.start()
+        # Give close() time to enter executor.shutdown(wait=True); it must not
+        # close the ZMQ socket while the worker thread is still waiting on recv.
+        assert not close_done.wait(0.05)
+        assert not client.socket.closed
+
+        release_reply.set()
+        assert close_done.wait(5)
+        assert not close_errors
+
+        assert in_flight_future.result(timeout=1).hit_length == 24
+        assert queued_future.cancelled()
+        assert received_count == 1
+        assert client.socket.closed
+        assert client.ctx.closed
+
+        # Calling close() again must be an idempotent no-op.
+        client.close()
+    finally:
+        release_reply.set()
+        closer.join(5)
+        server.join(5)
+    assert not closer.is_alive()
+    assert not server.is_alive()
+    assert not errors
+
+
+def test_close_during_timeout_does_not_race_zmq_socket(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, peer = lookup_service
+    request_received = threading.Event()
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            # Receive the request but withhold the reply so the worker stays
+            # inside socket.poll() until lookup_timeout_s elapses.
+            peer.recv_multipart()
+            request_received.set()
+        except Exception as exc:
+            errors.append(exc)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        assert client.lookup("stalled", 128, [], non_block=True) is None
+        in_flight_future = client._lookups["stalled"].future
+        assert request_received.wait(5)
+
+        client.close()
+
+        # The in-flight lookup must fail cleanly with TimeoutError rather than
+        # racing against socket.close() and raising zmq.ZMQError.
+        with pytest.raises(TimeoutError):
+            in_flight_future.result(timeout=1)
+        assert client.socket.closed
+        assert client.ctx.closed
+    finally:
+        server.join(5)
+    assert not server.is_alive()
+    assert not errors
