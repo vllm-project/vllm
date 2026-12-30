@@ -819,6 +819,7 @@ class Scheduler(SchedulerInterface):
         available_step_budget: int | None = None,
         encoder_capped: bool = False,
         full_encoder_budget: bool = False,
+        mamba_mid_block_capped: bool = False,
     ) -> int:
         """Align intermediate prefill chunk ends to KV block boundaries under
         `VLLM_BATCH_INVARIANT=1`.
@@ -860,8 +861,13 @@ class Scheduler(SchedulerInterface):
         # step with the budget remaining after running decode requests (and
         # respecting long_prefill_token_threshold) can make aligned progress or
         # finish prefill in one chunk; otherwise allow unaligned progress to
-        # prevent livelock and decode-induced starvation.
-        if encoder_capped and full_encoder_budget:
+        # prevent livelock and decode-induced starvation. Also allow mandatory
+        # Mamba mid-block stops (partial-cache-hit tail or shared-prefix
+        # junction) when no earlier aligned boundary exists and the chunk was
+        # not further trimmed by a partial encoder budget.
+        if (encoder_capped and full_encoder_budget) or (
+            mamba_mid_block_capped and not encoder_capped
+        ):
             return num_new_tokens
 
         max_prefill_tokens = (
@@ -883,6 +889,14 @@ class Scheduler(SchedulerInterface):
         )
         if next_aligned_valid:
             min_progress = next_aligned - num_computed_tokens
+        elif prefill_end < request.num_tokens and (
+            self.num_prefill_lookahead >= 2 or self.prefill_chunk_alignment > 1
+        ):
+            # `_clip_prefill_chunk_end` forbids leaving a single trailing token
+            # (`end == request.num_tokens - 1 == prefill_end`) on a resumed
+            # request when lookahead >= 2 or prefill_chunk_alignment > 1, so the
+            # minimum reachable completion end is `request.num_tokens`.
+            min_progress = request.num_tokens - num_computed_tokens
         else:
             min_progress = prefill_end - num_computed_tokens
 
@@ -1018,10 +1032,18 @@ class Scheduler(SchedulerInterface):
             )
 
             # Apply Mamba alignment before encoder caps.
+            pre_mamba_tokens = num_new_tokens
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
+            mamba_mid_block_capped = (
+                self.need_mamba_block_aligned_split
+                and num_new_tokens > 0
+                and num_new_tokens < pre_mamba_tokens
+                and (request.num_computed_tokens + num_new_tokens) % self.block_size
+                != 0
+            )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -1058,6 +1080,9 @@ class Scheduler(SchedulerInterface):
                 encoder_compute_cost = (
                     encoder_compute_budget - new_encoder_compute_budget
                 )
+            encoder_capped = (
+                request.has_encoder_inputs and num_new_tokens < pre_encoder_tokens
+            )
 
             num_new_tokens = self._clip_prefill_chunk_end(
                 request, request.num_computed_tokens, num_new_tokens
@@ -1075,11 +1100,9 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens,
                     long_prefill_token_threshold,
                     available_step_budget=available_step_budget,
-                    encoder_capped=(
-                        request.has_encoder_inputs
-                        and num_new_tokens < pre_encoder_tokens
-                    ),
+                    encoder_capped=encoder_capped,
                     full_encoder_budget=full_encoder_budget,
+                    mamba_mid_block_capped=mamba_mid_block_capped,
                 )
 
             if num_new_tokens == 0:
@@ -1679,6 +1702,7 @@ class Scheduler(SchedulerInterface):
                     assert num_new_tokens > 0
 
                     # Apply Mamba alignment before encoder caps.
+                    pre_mamba_tokens = num_new_tokens
                     if self.need_mamba_block_aligned_split:
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
@@ -1700,6 +1724,12 @@ class Scheduler(SchedulerInterface):
                             # so drop the padding instead of shortening it.
                             num_new_tokens = 1
                             pad_spec_decode = False
+                    mamba_mid_block_capped = (
+                        self.need_mamba_block_aligned_split
+                        and num_new_tokens < pre_mamba_tokens
+                        and (num_computed_tokens + num_new_tokens) % self.block_size
+                        != 0
+                    )
 
                     # Schedule encoder inputs.
                     pre_encoder_tokens = num_new_tokens
@@ -1722,6 +1752,10 @@ class Scheduler(SchedulerInterface):
                             shift_computed_tokens=self.num_prefill_lookahead,
                             publication_inputs=publication_inputs,
                         )
+                    encoder_capped = (
+                        request.has_encoder_inputs
+                        and num_new_tokens < pre_encoder_tokens
+                    )
 
                     num_new_tokens = self._clip_prefill_chunk_end(
                         request, num_computed_tokens, num_new_tokens
@@ -1739,11 +1773,9 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             long_prefill_token_threshold,
                             available_step_budget=available_step_budget,
-                            encoder_capped=(
-                                request.has_encoder_inputs
-                                and num_new_tokens < pre_encoder_tokens
-                            ),
+                            encoder_capped=encoder_capped,
                             full_encoder_budget=full_encoder_budget,
+                            mamba_mid_block_capped=mamba_mid_block_capped,
                         )
 
                     if (

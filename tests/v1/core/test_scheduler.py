@@ -12041,6 +12041,7 @@ def test_bi_chunked_prefill_budget_length_sweep_no_decode_starvation():
         dummy.block_size = block_size
         dummy.prefill_chunk_alignment = pca
         dummy.num_prefill_lookahead = lookahead
+        dummy.need_mamba_block_aligned_split = False
         dummy.scheduler_config = SimpleNamespace(disable_chunked_mm_input=False)
         for budget in budgets:
             dummy.max_num_scheduled_tokens = budget
@@ -12199,3 +12200,300 @@ def test_bi_chunked_prefill_with_mamba_and_model_chunk_alignment(monkeypatch):
     for _, end in chunks[:-1]:
         assert end % block_size == 0 and end % 64 == 0, chunks
     assert chunks[-1][1] == 400 and chunks[-1][1] - chunks[-1][0] > 1
+
+
+def test_bi_chunked_prefill_resumed_request_no_deadlock(monkeypatch):
+    """Preempted/resumed requests with output tokens must not deadlock solo when
+    `_clip_prefill_chunk_end` forbids stopping at `prefill_end == num_tokens - 1`."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+
+    # 1) Dense block_size=128, lookahead=2, budget=128, resumed 129-token req.
+    sched_la = create_scheduler(
+        block_size=128,
+        max_num_batched_tokens=128,
+        max_model_len=1024,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+    )
+    sched_la.num_prefill_lookahead = 2
+    (req_la,) = create_requests(
+        num_requests=1,
+        num_tokens=128,
+        max_tokens=4,
+        block_size=128,
+        req_ids=["resumed_la"],
+    )
+    req_la.append_output_token_ids(1)
+    assert req_la.num_prompt_tokens == 128 and req_la.num_tokens == 129
+    target_la = req_la.num_tokens
+    sched_la.add_request(req_la)
+    chunks_la = []
+    for _ in range(10):
+        start = req_la.num_computed_tokens
+        out = sched_la.schedule()
+        n = out.num_scheduled_tokens.get("resumed_la", 0)
+        assert n > 0, f"Deadlocked on resumed lookahead request: {chunks_la}"
+        chunks_la.append((start, start + n))
+        sampled = [[0]] if start + n >= target_la else [[]]
+        sched_la.update_from_output(
+            out, ModelRunnerOutput(req_ids=["resumed_la"], sampled_token_ids=sampled)
+        )
+        if start + n >= target_la:
+            break
+    assert chunks_la == [(0, 127), (127, 129)]
+
+    # 2) Hybrid GDN block_size=576, pca=64, budget=512, resumed 513-token req.
+    mamba_spec = MambaSpec(block_size=576, shapes=((1, 1),), dtypes=(torch.float32,))
+    sched_gdn = create_scheduler(
+        block_size=576,
+        max_num_batched_tokens=512,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        mamba_layer_config=MambaManager.layer_config(
+            mamba_spec,
+            enable_prefix_caching=False,
+            num_prefill_checkpoint_blocks=0,
+            prefill_checkpoint_alignment=64,
+            prefill_chunk_alignment=64,
+        ),
+    )
+    (req_gdn,) = create_requests(
+        num_requests=1,
+        num_tokens=512,
+        max_tokens=4,
+        block_size=576,
+        req_ids=["resumed_gdn"],
+    )
+    req_gdn.append_output_token_ids(1)
+    assert req_gdn.num_prompt_tokens == 512 and req_gdn.num_tokens == 513
+    target_gdn = req_gdn.num_tokens
+    sched_gdn.add_request(req_gdn)
+    chunks_gdn = []
+    for _ in range(10):
+        start = req_gdn.num_computed_tokens
+        out = sched_gdn.schedule()
+        n = out.num_scheduled_tokens.get("resumed_gdn", 0)
+        assert n > 0, f"Deadlocked on resumed GDN request: {chunks_gdn}"
+        chunks_gdn.append((start, start + n))
+        sampled = [[0]] if start + n >= target_gdn else [[]]
+        sched_gdn.update_from_output(
+            out, ModelRunnerOutput(req_ids=["resumed_gdn"], sampled_token_ids=sampled)
+        )
+        if start + n >= target_gdn:
+            break
+    assert chunks_gdn == [(0, 448), (448, 513)]
+
+
+def test_bi_chunked_prefill_mamba_mid_block_stops_no_deadlock(monkeypatch):
+    """Mandatory Mamba mid-block stops (partial cache hit tail or shared-prefix
+    checkpoint) must not deadlock against BI block alignment in either waiting
+    or running phases, while still preserving earlier block-aligned splits."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+
+    block_size = 576
+    mamba_spec = MambaSpec(
+        block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)
+    )
+
+    # 1) mamba_partial_cache_hit: hash_block_size=64 < block_size=576 without
+    # internal checkpoint blocks forces a stop at 192 (waiting) and 640 (running).
+    sched_partial = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=1024,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        mamba_layer_config=MambaManager.layer_config(
+            mamba_spec,
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=0,
+        ),
+    )
+    sched_partial.hash_block_size = 64
+    sched_partial.mamba_partial_cache_hit = True
+    sched_partial.mamba_has_prefill_checkpoint_blocks = False
+
+    (req_wait,) = create_requests(
+        num_requests=1,
+        num_tokens=200,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["mamba_partial_wait"],
+    )
+    chunks_wait = _run_prefill_to_first_token(sched_partial, [req_wait])[
+        "mamba_partial_wait"
+    ]
+    assert chunks_wait == [(0, 192), (192, 200)]
+
+    (req_run,) = create_requests(
+        num_requests=1,
+        num_tokens=700,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["mamba_partial_run"],
+    )
+    chunks_run = _run_prefill_to_first_token(sched_partial, [req_run])[
+        "mamba_partial_run"
+    ]
+    assert chunks_run == [(0, 576), (576, 640), (640, 700)]
+
+    # 2) mamba_shared_prefix_checkpoint: junction strictly inside a block.
+    sched_junc = create_scheduler(
+        block_size=block_size,
+        max_num_batched_tokens=1024,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        mamba_layer_config=MambaManager.layer_config(
+            mamba_spec,
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=0,
+        ),
+    )
+    sched_junc.mamba_shared_prefix_checkpoint = True
+    orig_lookup = sched_junc._get_local_prefix_cache_hit
+    junction_by_req = {"mamba_junc_wait": 192, "mamba_junc_run": 700}
+
+    def _lookup_with_junction(req, max_cache_hit_length=None):
+        blocks, num_local, _, divergent = orig_lookup(req, max_cache_hit_length)
+        return (
+            blocks,
+            num_local,
+            junction_by_req.get(req.request_id, 0),
+            divergent,
+        )
+
+    monkeypatch.setattr(
+        sched_junc, "_get_local_prefix_cache_hit", _lookup_with_junction
+    )
+
+    (req_junc_wait,) = create_requests(
+        num_requests=1,
+        num_tokens=300,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["mamba_junc_wait"],
+    )
+    chunks_jw = _run_prefill_to_first_token(sched_junc, [req_junc_wait])[
+        "mamba_junc_wait"
+    ]
+    assert chunks_jw == [(0, 192), (192, 300)]
+
+    # Junction past first block boundary: chunk 1 still aligns to block_size=576,
+    # then chunk 2 advances to mandatory mid-block junction 700 in running loop.
+    (req_junc_run,) = create_requests(
+        num_requests=1,
+        num_tokens=900,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["mamba_junc_run"],
+    )
+    chunks_jr = _run_prefill_to_first_token(sched_junc, [req_junc_run])[
+        "mamba_junc_run"
+    ]
+    assert chunks_jr == [(0, 576), (576, 700), (700, 900)]
+
+
+def test_bi_chunked_prefill_encoder_capped_not_triggered_by_clip(monkeypatch):
+    """Clipping by `_clip_prefill_chunk_end` on a multimodal prompt whose
+    encoder budget was untouched must not set `encoder_capped=True` and bypass
+    BI block-alignment deferral (both waiting and running loops)."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    block_size = 128
+
+    # 1) Waiting loop: text req A consumes 129 of 256 tokens, leaving 127 tokens
+    # and full encoder budget for multimodal req B (128 tokens, lookahead=2).
+    # `_plan_encoder_inputs` leaves 127 intact; `_clip_prefill_chunk_end` clips
+    # 127 -> 126. BI alignment must defer req B instead of scheduling 126.
+    sched_wait = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=block_size,
+        max_num_batched_tokens=256,
+        max_model_len=1024,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+    )
+    sched_wait.num_prefill_lookahead = 2
+    sched_wait.max_num_encoder_input_tokens = 1024
+    (req_a,) = create_requests(
+        num_requests=1,
+        num_tokens=129,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["txt_a"],
+    )
+    (req_b,) = create_requests(
+        num_requests=1,
+        num_tokens=128,
+        max_tokens=2,
+        block_size=block_size,
+        mm_positions=[[PlaceholderRange(offset=0, length=32)]],
+        req_ids=["mm_b"],
+    )
+    sched_wait.add_request(req_a)
+    sched_wait.add_request(req_b)
+    out1 = sched_wait.schedule()
+    assert out1.num_scheduled_tokens == {"txt_a": 129}
+    sched_wait.update_from_output(
+        out1, ModelRunnerOutput(req_ids=["txt_a"], sampled_token_ids=[[0]])
+    )
+    out2 = sched_wait.schedule()
+    assert out2.num_scheduled_tokens.get("mm_b") == 128
+
+    # 2) Running loop: multimodal req R starts a 256-token prompt (chunk 1: 128
+    # tokens). On step 2, another running request consumes 129 tokens first,
+    # leaving 127 tokens and full encoder budget for req R's remaining 128
+    # tokens; `_clip_prefill_chunk_end` clips 127 -> 126, so BI alignment must
+    # defer req R rather than scheduling an unaligned 128 -> 254 chunk.
+    sched_run = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=block_size,
+        max_num_batched_tokens=256,
+        max_model_len=1024,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+    )
+    sched_run.num_prefill_lookahead = 2
+    sched_run.max_num_encoder_input_tokens = 1024
+    (req_lead,) = create_requests(
+        num_requests=1,
+        num_tokens=257,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["lead"],
+    )
+    (req_mm_run,) = create_requests(
+        num_requests=1,
+        num_tokens=256,
+        max_tokens=2,
+        block_size=block_size,
+        mm_positions=[[PlaceholderRange(offset=0, length=32)]],
+        req_ids=["mm_run"],
+    )
+    # Step 1: lead gets 128, mm_run gets 128 (both enter running).
+    sched_run.add_request(req_lead)
+    sched_run.add_request(req_mm_run)
+    r_out1 = sched_run.schedule()
+    assert r_out1.num_scheduled_tokens == {"lead": 128, "mm_run": 128}
+    sched_run.update_from_output(
+        r_out1,
+        ModelRunnerOutput(req_ids=["lead", "mm_run"], sampled_token_ids=[[], []]),
+    )
+    # Step 2: lead finishes remaining 129 tokens, leaving 127 tokens and full
+    # encoder budget for mm_run (128 remaining). Must defer mm_run to step 3.
+    r_out2 = sched_run.schedule()
+    assert r_out2.num_scheduled_tokens == {"lead": 129}
+    sched_run.update_from_output(
+        r_out2, ModelRunnerOutput(req_ids=["lead"], sampled_token_ids=[[0]])
+    )
+    r_out3 = sched_run.schedule()
+    assert r_out3.num_scheduled_tokens.get("mm_run") == 128
