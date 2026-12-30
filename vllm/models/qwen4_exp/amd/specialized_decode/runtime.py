@@ -4,8 +4,8 @@
 weight views, the launch plan and the forward of a planned step.
 
 A step takes the kernels when it is a pure uniform MTP verify (R requests x
-num_speculative_tokens + 1 rows) or a pure decode step (R x 1) of at most
-`MAX_ROWS` rows, eager or captured as a FULL CUDA graph. Its decoder layers then
+num_speculative_tokens + 1 rows, at most `MAX_ROWS`) or a pure decode step (R x 1, at
+most `MAX_ROWS_PLAIN`), eager or captured as a FULL CUDA graph. Its decoder layers then
 run as persistent launches (`mono`), one per run of consecutive GDN layers. A
 launch also takes the halves of the QSA layers around its run that need no KV
 cache: it opens with the previous QSA layer's output gate, o_proj, combine, MLP
@@ -292,6 +292,8 @@ def moe_format(experts) -> tuple[str | None, str | None]:
 # full mode's launches also beat it at 20 (5 requests under MTP3).
 MAX_ROWS = 16
 MAX_ROWS_FULL = 20
+# Without MTP the launches measured faster at 8 requests, the stock path at 10 to 16.
+MAX_ROWS_PLAIN = 8
 
 
 class MonoDecode:
@@ -367,7 +369,8 @@ class MonoDecode:
                 + "; ".join(reasons or [str(fmts)])
             )
         self.moe_fmt = cast(str, fmts.pop())
-        self.max_reqs = min(self.max_reqs, MAX_ROWS // self.L)
+        max_rows = MAX_ROWS if self.L > 1 else MAX_ROWS_PLAIN
+        self.max_reqs = min(self.max_reqs, max_rows // self.L)
         for i in sorted(self.in_group):
             self.views[i] = _Views.build(layers[i], self.moe_fmt)
         C = mono.config
