@@ -858,6 +858,7 @@ The Rust implementation matches Python `vllm bench serve` in:
   `tests/benchmarks/test_rust_bench_cli_parity.py` in the repo root) with an
   explicit allowlist for the Python-only remainder — so `VLLM_USE_RUST_BENCH=1`
   delegation cannot silently reject documented flags
+- Underscores in long flag names (`--result_filename`), which work like dashes
 - Stream handling: `tests/benchmarks/stream_cases.json` in the repo root holds
   recorded SSE streams and the result both clients must report for each
   (ITL sample count, text and token counts for a successful stream; for a
