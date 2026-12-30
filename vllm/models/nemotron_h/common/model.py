@@ -777,7 +777,7 @@ class NemotronHForCausalLM(
             cache_config.mamba_cache_dtype,
             cache_config.mamba_ssm_cache_dtype,
         )
-        if cache_config.use_replayssm:
+        if cache_config.use_replayssm and not vllm_config.use_request_replay:
             return MambaStateDtypeCalculator.append_replayssm_ring(
                 base_dtype,
                 vllm_config.model_config.dtype,
@@ -817,7 +817,7 @@ class NemotronHForCausalLM(
             num_spec=vllm_config.num_speculative_tokens,
             mamba_ssm_cache_dtype=cache_config.mamba_ssm_cache_dtype,
         )
-        if cache_config.use_replayssm:
+        if cache_config.use_replayssm and not vllm_config.use_request_replay:
             return MambaStateShapeCalculator.append_replayssm_ring(
                 base_shapes=base_shape,
                 n_groups=hf_config.n_groups,

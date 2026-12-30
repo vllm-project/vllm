@@ -339,6 +339,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
     # --8<-- [end:mamba_mixer2]
 
+    packed_replay: bool = False
+
     def __init__(
         self,
         hidden_size: int,
@@ -658,9 +660,19 @@ class MambaMixer2(MambaBase, PluggableLayer):
             raise ValueError(
                 "--use-replayssm requires tensor-parallel heads to divide evenly"
             )
-        # ReplaySSM appends the x/B/dt rings and the int32 ring trackers
-        # (ring_start, num_committed) to (conv_state, ssm_state).
-        _n_state = 6 if self.use_replayssm else 2
+        self.num_spec = vllm_config.num_speculative_tokens
+        if vllm_config.use_request_replay:
+            from vllm.model_executor.layers.mamba.replay_ring import ReplayRing
+
+            self.replay_ring = ReplayRing(
+                vllm_config,
+                prefix,
+                "xbt",
+                self.get_state_shape()[-4:-1],
+                self.get_state_dtype()[-4:-1],
+            )
+            self.packed_replay = True
+        _n_state = 6 if self.use_replayssm and not self.packed_replay else 2
         _n_state += int(self.ssm_state_quantized)
         self.kv_cache = tuple(torch.tensor([]) for _ in range(_n_state))
         # Triton plans each decode step in one layer per cache group.
@@ -670,8 +682,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # holds the whole buffer and refreshes it once per step.
         self._replayssm_rand_seed: torch.Tensor | None = None
         self._replayssm_rand_seeds: torch.Tensor | None = None
-
-        self.num_spec = vllm_config.num_speculative_tokens
 
         # Pre-compute sizes for forward pass
         self.tped_intermediate_size = self.intermediate_size // self.tp_size
@@ -975,8 +985,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             )
             ssm_state = self.kv_cache[1]
             if self.use_replayssm:
-                # The x/B/dt rings precede the ring trackers, the last state.
-                x_cache, B_cache, dt_cache = self.kv_cache[-4:-1]
+                x_cache, B_cache, dt_cache, _ = self.replayssm_buffers
                 ring_start = self._replayssm_ring_start
                 if self.use_replayssm_trackers:
                     prev_num_accepted = self._replayssm_prev_num_accepted
@@ -1155,7 +1164,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     recurrent_state=None if ssm_state_quantized else ssm_state,
                     cu_seqlens=query_start_loc_p,
                     recurrent_rows=checkpoint_chunk_idx,
-                    trackers=self.kv_cache[-1] if self.use_replayssm else None,
+                    trackers=self.kv_cache[-1]
+                    if self.use_replayssm and not self.packed_replay
+                    else None,
                 )
                 if not ssm_state_quantized:
                     ssm_state[state_indices_tensor_p] = final_states
@@ -1288,6 +1299,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
                         dt_bias=dt_bias,
                         dt_softplus=True,
                         state_batch_indices=replayssm_state_indices_d,
+                        replay_indices=self.replay_ring.indices
+                        if self.packed_replay
+                        else None,
                         scratch=attn_metadata.replayssm_scratch,
                         enable_stochastic_rounding=(
                             self.mamba_config.enable_stochastic_rounding
@@ -1404,7 +1418,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
         )
-        if self.use_replayssm:
+        if self.use_replayssm and not self.packed_replay:
             return MambaStateDtypeCalculator.append_replayssm_ring(
                 base_dtype, self.model_config.dtype
             )
@@ -1424,7 +1438,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             num_spec=self.num_spec,
             mamba_ssm_cache_dtype=self.cache_config.mamba_ssm_cache_dtype,
         )
-        if self.use_replayssm:
+        if self.use_replayssm and not self.packed_replay:
             assert self.replayssm_buffer_len is not None
             return MambaStateShapeCalculator.append_replayssm_ring(
                 base_shapes=base_shape,
@@ -1489,7 +1503,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             for layer in layers:
                 for name, state in zip(
                     ("ssm state", "x ring", "B ring"),
-                    (layer.kv_cache[1], *layer.kv_cache[-4:-2]),
+                    (layer.kv_cache[1], *layer.replayssm_buffers[:2]),
                 ):
                     slot_stride = state.stride(0) * state.element_size()
                     if state.data_ptr() % 16 or slot_stride % 16:
@@ -1500,13 +1514,17 @@ class MambaMixer2(MambaBase, PluggableLayer):
                             "bytes: this model's Mamba page layout is not aligned."
                         )
         # Per layer: the SSM state's and the x, B and dt rings' base pointers and
-        # slot strides, then A. The rings precede the ring trackers, the last state.
+        # slot strides, then A.
         tables: list[torch.Tensor] = []
         for idx in (1, -4, -3, -2):
-            states = [layer.kv_cache[idx] for layer in layers]
+            states = [
+                layer.kv_cache[1] if idx == 1 else layer.replayssm_buffers[idx]
+                for layer in layers
+            ]
             tables += [_cuda_i64_ptrs(states), _cuda_i64_slot_strides(states)]
         tables.append(_cuda_i64_ptrs([layer.A for layer in layers]))
-        state, x_ring, B_ring = self.kv_cache[1], self.kv_cache[-4], self.kv_cache[-3]
+        state = self.kv_cache[1]
+        x_ring, B_ring = self.replayssm_buffers[:2]
         state_dtype, input_dtype, A_dtype = state.dtype, x_ring.dtype, self.A.dtype
         num_heads, dim, dstate = state.shape[1:]
         heads_per_group = num_heads // B_ring.size(1)
@@ -1543,6 +1561,12 @@ class MambaMixer2(MambaBase, PluggableLayer):
         max_window = self.replayssm_buffer_len
         assert max_window is not None
 
+        ring_rows = (
+            [layer.replay_ring.indices[2] for layer in layers]
+            if self.packed_replay
+            else []
+        )
+
         def materialize_flashinfer(num_reqs: int) -> None:
             rand_seed = None
             philox_rounds = 0
@@ -1551,9 +1575,13 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     0, 2**32, (1,), device=device, dtype=torch.int64
                 )
                 philox_rounds = mamba_config.stochastic_rounding_philox_rounds or 10
+            slots = plan
+            if ring_rows:
+                src = torch.cat((plan.src_slots, torch.stack(ring_rows)))
+                slots = plan._replace(src_slots=src)
             _load_flashinfer_replayssm_materialize()(
                 *tables,
-                *plan,
+                *slots,
                 state_dtype=state_dtype,
                 input_dtype=input_dtype,
                 matrixA_dtype=A_dtype,

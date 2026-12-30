@@ -764,8 +764,10 @@ def test_replayssm_postprocess_commits_staged_transition(post_step):
         pytest.param([0, 4, 6], (1, 6, 2, 4), (1, 6, 1, 8), 4, id="packed"),
     ],
 )
+@pytest.mark.parametrize("packed", [False, True])
 def test_replayssm_mixer_selects_mtp_layout(
     monkeypatch,
+    packed,
     query_start_loc,
     expected_x_shape,
     expected_B_shape,
@@ -811,6 +813,28 @@ def test_replayssm_mixer_selects_mtp_layout(
         torch.zeros(3, 2, dtype=torch.int32),
     )
 
+    if packed:
+        from tests.config_utils import create_test_vllm_config
+        from vllm.config import DeviceConfig
+        from vllm.model_executor.layers.mamba.replay_ring import ReplayRing
+
+        config = create_test_vllm_config(device_config=DeviceConfig(device="cpu"))
+        components = mixer.kv_cache[2:5]
+        mixer.replay_ring = ReplayRing(
+            config,
+            mixer.prefix,
+            "xbt",
+            tuple(tuple(t.shape[1:]) for t in components),
+            tuple(t.dtype for t in components),
+        )
+        mixer.replay_ring.kv_cache = components
+        mixer.replay_ring.indices = torch.tensor(
+            [[1, 0, -1], [2, 1, 0], [2, 1, 0]], dtype=torch.int32
+        )
+        mixer.request_replay_tracker = mixer.kv_cache[-1]
+        mixer.kv_cache = mixer.kv_cache[:2]
+        mixer.packed_replay = True
+
     num_decode_tokens = query_start_loc[-1]
     query_start_loc_d = torch.tensor(query_start_loc, dtype=torch.int32)
     metadata = Mamba2AttentionMetadata(
@@ -854,6 +878,8 @@ def test_replayssm_mixer_selects_mtp_layout(
         torch.empty(num_decode_tokens, 3), torch.empty(num_decode_tokens, 8)
     )
 
+    expected = [[1, 2, 1], [2, 1, 0]] if packed else [1, 2]
+    assert kernel.call_args.kwargs["state_batch_indices"].tolist() == expected
     args = kernel.call_args.args
     assert args[6].shape == expected_x_shape
     assert args[7].shape == expected_x_shape

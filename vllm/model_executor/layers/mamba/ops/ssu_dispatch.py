@@ -422,6 +422,7 @@ def selective_state_update_replayssm_flashinfer(
     max_seqlen: int | None = None,
     enable_pdl: bool = False,
     state_scale: torch.Tensor | None = None,
+    replay_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run FlashInfer checkpointing SSU with model-owned tracker metadata.
 
@@ -445,6 +446,10 @@ def selective_state_update_replayssm_flashinfer(
     indices = state_batch_indices
     if indices is not None and indices.dim() > 1:
         indices = indices[:, 0]
+    if replay_indices is not None:
+        assert indices is not None
+        requests, rings = replay_indices[:2, : indices.size(0)]
+        indices = torch.stack((indices, rings, requests), dim=1)
 
     cb_scaled = cumAdt_vec = cb_old = None
     if scratch is not None:

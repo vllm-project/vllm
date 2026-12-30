@@ -1,0 +1,188 @@
+--- a/flashinfer/data/csrc/checkpointing_ssu.cu
++++ b/flashinfer/data/csrc/checkpointing_ssu.cu
+@@ -68,0 +69,2 @@
++  bool const split_slots = state_batch_indices.has_value() &&
++                           state_batch_indices.value().ndim() == 2;
+@@ -291 +293 @@
+-  FLASHINFER_CHECK(ring_start.size(0) == state_cache_size,
++  FLASHINFER_CHECK(split_slots || ring_start.size(0) == state_cache_size,
+@@ -302 +304 @@
+-  FLASHINFER_CHECK(prev_num_accepted.size(0) == state_cache_size,
++  FLASHINFER_CHECK(prev_num_accepted.size(0) == ring_start.size(0),
+@@ -362 +364,7 @@
+-    CHECK_DIM(1, sbi);
++    if (split_slots) {
++      FLASHINFER_CHECK(sbi.size(1) == 3 && sbi.dtype().bits == 32 && pad_slot_id == 0 &&
++                       state.dtype().bits == 16 && ring_start.size(0) >= batch,
++                       "split slots require int32 [batch,3], pad=0 and 16-bit state");
++    } else {
++      CHECK_DIM(1, sbi);
++    }
+@@ -486,0 +495 @@
++  p.split_slots = split_slots;
+--- a/flashinfer/data/include/flashinfer/mamba/checkpointing_ssu.cuh
++++ b/flashinfer/data/include/flashinfer/mamba/checkpointing_ssu.cuh
+@@ -25,0 +26,8 @@
++  bool split_slots{false};
++
++  // In split mode, a nonzero handle denotes one active batch row plus one.
++  __device__ __forceinline__ int64_t lookup(int64_t handle, int column) const {
++    if (!split_slots) return handle;
++    auto const* ids = static_cast<int32_t const*>(state_batch_indices);
++    return ids[3 * (handle - 1) + column];
++  }
+--- a/flashinfer/data/include/flashinfer/mamba/kernel_checkpointing_ssu.cuh
++++ b/flashinfer/data/include/flashinfer/mamba/kernel_checkpointing_ssu.cuh
+@@ -1242 +1242 @@
+-      cache_slot * params.state_stride_seq + (int64_t)head * DIM * DSTATE;
++      params.lookup(cache_slot, 0) * params.state_stride_seq + (int64_t)head * DIM * DSTATE;
+@@ -1244 +1244 @@
+-                                cache_slot * params.state_stride_seq +
++                                params.lookup(cache_slot, 0) * params.state_stride_seq +
+@@ -1329 +1329,3 @@
+-  int64_t const cache_slot = sbi ? static_cast<int64_t>(sbi[seq]) : seq;
++  int64_t const cache_slot = params.split_slots
++          ? (sbi[3 * seq] == 0 ? 0 : seq + 1)
++          : (sbi ? static_cast<int64_t>(sbi[seq]) : seq);
+@@ -1335 +1337 @@
+-      __ldg(&ring_start_ptr[tracker_offset(cache_slot, params.ring_start_stride)]);
++      __ldg(&ring_start_ptr[tracker_offset(params.lookup(cache_slot, 2), params.ring_start_stride)]);
+@@ -1339 +1341 @@
+-  int const prev_k = prev_ptr[tracker_offset(cache_slot, params.prev_num_accepted_stride)];
++  int const prev_k = prev_ptr[tracker_offset(params.lookup(cache_slot, 2), params.prev_num_accepted_stride)];
+@@ -1510 +1512 @@
+-        cache_slot * params.dt_cache_stride_seq + head * params.dt_cache_stride_head;
++        params.lookup(cache_slot, 1) * params.dt_cache_stride_seq + head * params.dt_cache_stride_head;
+--- a/flashinfer/data/include/flashinfer/mamba/kernel_checkpointing_ssu_common.cuh
++++ b/flashinfer/data/include/flashinfer/mamba/kernel_checkpointing_ssu_common.cuh
+@@ -641 +641 @@
+-  int64_t const ox_base = cache_slot * params.x_cache_stride_seq +
++  int64_t const ox_base = params.lookup(cache_slot, 1) * params.x_cache_stride_seq +
+@@ -644 +644 @@
+-      cache_slot * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
++      params.lookup(cache_slot, 1) * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
+@@ -661 +661 @@
+-    int64_t const state_base = cache_slot * params.state_stride_seq + (int64_t)head * DIM * DSTATE +
++    int64_t const state_base = params.lookup(cache_slot, 0) * params.state_stride_seq + (int64_t)head * DIM * DSTATE +
+@@ -711 +711 @@
+-  load_old_dt_cumAdt(params, lane, cache_slot, ring_start, head, MAX_WINDOW, A_val, smem.old_dt,
++  load_old_dt_cumAdt(params, lane, params.lookup(cache_slot, 1), ring_start, head, MAX_WINDOW, A_val, smem.old_dt,
+@@ -838 +838 @@
+-  int64_t const ox_base = cache_slot * params.x_cache_stride_seq +
++  int64_t const ox_base = params.lookup(cache_slot, 1) * params.x_cache_stride_seq +
+@@ -841 +841 @@
+-      cache_slot * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
++      params.lookup(cache_slot, 1) * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
+@@ -856 +856 @@
+-    int64_t const state_base = cache_slot * params.state_stride_seq + (int64_t)head * DIM * DSTATE +
++    int64_t const state_base = params.lookup(cache_slot, 0) * params.state_stride_seq + (int64_t)head * DIM * DSTATE +
+@@ -891 +891 @@
+-  load_old_dt_cumAdt(params, lane, cache_slot, ring_start, head, MAX_WINDOW, A_val, smem.old_dt,
++  load_old_dt_cumAdt(params, lane, params.lookup(cache_slot, 1), ring_start, head, MAX_WINDOW, A_val, smem.old_dt,
+@@ -1881 +1881 @@
+-  int64_t const state_base = cache_slot * params.state_stride_seq +
++  int64_t const state_base = params.lookup(cache_slot, 0) * params.state_stride_seq +
+@@ -1928 +1928 @@
+-  int64_t const ox_w_base = cache_slot * params.x_cache_stride_seq +
++  int64_t const ox_w_base = params.lookup(cache_slot, 1) * params.x_cache_stride_seq +
+@@ -2015 +2015 @@
+-      cache_slot * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
++      params.lookup(cache_slot, 1) * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
+--- a/flashinfer/data/include/flashinfer/mamba/kernel_checkpointing_ssu_main.cuh
++++ b/flashinfer/data/include/flashinfer/mamba/kernel_checkpointing_ssu_main.cuh
+@@ -106 +106 @@
+-  int64_t const ox_base = cache_slot * params.x_cache_stride_seq +
++  int64_t const ox_base = params.lookup(cache_slot, 1) * params.x_cache_stride_seq +
+@@ -109 +109 @@
+-      cache_slot * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
++      params.lookup(cache_slot, 1) * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
+@@ -152 +152 @@
+-    int64_t const dt_base = cache_slot * params.dt_cache_stride_seq +
++    int64_t const dt_base = params.lookup(cache_slot, 1) * params.dt_cache_stride_seq +
+@@ -173 +173 @@
+-      cache_slot * params.state_stride_seq + (int64_t)(head * DIM * DSTATE + d_tile_off * DSTATE);
++      params.lookup(cache_slot, 0) * params.state_stride_seq + (int64_t)(head * DIM * DSTATE + d_tile_off * DSTATE);
+@@ -804 +804 @@
+-      meta.cache_slot * params.state_stride_seq + (int64_t)first_head * DIM * DSTATE;
++      params.lookup(meta.cache_slot, 0) * params.state_stride_seq + (int64_t)first_head * DIM * DSTATE;
+@@ -1002 +1002,3 @@
+-      int64_t const raw_slot = sbi ? static_cast<int64_t>(sbi[seq]) : seq;
++      int64_t const raw_slot = params.split_slots
++          ? (sbi[3 * seq] == 0 ? 0 : seq + 1)
++          : (sbi ? static_cast<int64_t>(sbi[seq]) : seq);
+@@ -1005,2 +1007,2 @@
+-        pnat = prev_ptr[tracker_offset(raw_slot, params.prev_num_accepted_stride)];
+-        ring_start = __ldg(rsp + tracker_offset(raw_slot, params.ring_start_stride));
++        pnat = prev_ptr[tracker_offset(params.lookup(raw_slot, 2), params.prev_num_accepted_stride)];
++        ring_start = __ldg(rsp + tracker_offset(params.lookup(raw_slot, 2), params.ring_start_stride));
+--- a/flashinfer/data/include/flashinfer/mamba/kernel_checkpointing_ssu_precompute.cuh
++++ b/flashinfer/data/include/flashinfer/mamba/kernel_checkpointing_ssu_precompute.cuh
+@@ -79 +79 @@
+-      cache_slot * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
++      params.lookup(cache_slot, 1) * params.B_cache_stride_seq + (int64_t)group_idx * params.B_cache_stride_group;
+@@ -124 +124 @@
+-    int64_t const dtc_base = cache_slot * params.dt_cache_stride_seq;
++    int64_t const dtc_base = params.lookup(cache_slot, 1) * params.dt_cache_stride_seq;
+@@ -361 +361,3 @@
+-  int64_t const cache_slot = sbi ? static_cast<int64_t>(sbi[seq]) : seq;
++  int64_t const cache_slot = params.split_slots
++          ? (sbi[3 * seq] == 0 ? 0 : seq + 1)
++          : (sbi ? static_cast<int64_t>(sbi[seq]) : seq);
+@@ -369 +371 @@
+-  int const prev_k = __ldg(&prev_ptr[tracker_offset(cache_slot, params.prev_num_accepted_stride)]);
++  int const prev_k = __ldg(&prev_ptr[tracker_offset(params.lookup(cache_slot, 2), params.prev_num_accepted_stride)]);
+@@ -372 +374 @@
+-      __ldg(&ring_start_ptr[tracker_offset(cache_slot, params.ring_start_stride)]);
++      __ldg(&ring_start_ptr[tracker_offset(params.lookup(cache_slot, 2), params.ring_start_stride)]);
+@@ -539 +541 @@
+-        cache_slot * params.dt_cache_stride_seq + (int64_t)head * params.dt_cache_stride_head;
++        params.lookup(cache_slot, 1) * params.dt_cache_stride_seq + (int64_t)head * params.dt_cache_stride_head;
+--- a/flashinfer/data/csrc/replayssm_materialize.cu
++++ b/flashinfer/data/csrc/replayssm_materialize.cu
+@@ -51,0 +52 @@
++  const int32_t* ring_slots;
+@@ -150,0 +152 @@
++    int const ring_slot = p.ring_slots[table];
+@@ -199 +201 @@
+-          x + int64_t(src_slot) * x_slot_strides[layer] + int64_t(head) * p.ring_buffer_len * DIM,
++          x + int64_t(ring_slot) * x_slot_strides[layer] + int64_t(head) * p.ring_buffer_len * DIM,
+@@ -204 +206 @@
+-                                               b + int64_t(src_slot) * b_slot_strides[layer] +
++                                               b + int64_t(ring_slot) * b_slot_strides[layer] +
+@@ -212 +214 @@
+-      load_old_dt_cumAdt(view, lane, src_slot, start, head, count, a, smem.old_dt, smem.old_cumAdt);
++      load_old_dt_cumAdt(view, lane, ring_slot, start, head, count, a, smem.old_dt, smem.old_cumAdt);
+@@ -403 +405 @@
+-      src_slots.size(0) == num_layers && src_slots.size(1) == replay_prefix_len.size(0),
++      (src_slots.size(0) == num_layers || src_slots.size(0) == 2 * num_layers) && src_slots.size(1) == replay_prefix_len.size(0),
+@@ -434,0 +437,2 @@
++      static_cast<const int32_t*>(src_slots.data_ptr()) +
++          (src_slots.size(0) - num_layers) * src_slots.size(1),
+--- a/flashinfer/mamba/replayssm_materialize.py
++++ b/flashinfer/mamba/replayssm_materialize.py
+@@ -374 +374,3 @@
+-    layers, batch = src_slots.shape
++    layers, batch = dst_slots.shape
++    if src_slots.shape not in ((layers, batch), (2 * layers, batch)):
++        raise ValueError("invalid state/ring slot dimensions")
+--- a/flashinfer/mamba/checkpointing_ssu.py
++++ b/flashinfer/mamba/checkpointing_ssu.py
+@@ -175,5 +175,5 @@
+-        state_batch_indices.copy_(
+-            torch.arange(1, batch + 1, device=state.device).to(
+-                state_batch_indices.dtype
+-            )
+-        )
++        rows = torch.arange(batch, device=state.device, dtype=state_batch_indices.dtype)
++        if state_batch_indices.ndim == 2:
++            state_batch_indices.copy_(torch.stack((rows + 1, rows + 1, rows), dim=1))
++        else:
++            state_batch_indices.copy_(rows + 1)
+@@ -182 +182 @@
+-    slots = torch.arange(state.size(0), device=state.device)
++    slots = torch.arange(ring_start.size(0), device=state.device)
+--- a/flashinfer/data/include/flashinfer/mamba/invoke_selective_state_update_mtp.cuh
++++ b/flashinfer/data/include/flashinfer/mamba/invoke_selective_state_update_mtp.cuh
+@@ -303 +303 @@
+-      static_assert(DIM_PER_CTA % kRowsPerPass == 0);
++      static_assert((DIM / CTAS_PER_HEAD) % (NUM_WARPS * simple_horiz::ROWS_PER_WARP) == 0);

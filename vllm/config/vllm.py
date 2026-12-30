@@ -722,6 +722,25 @@ class VllmConfig:
         )
 
     @property
+    def use_request_replay(self) -> bool:
+        return (
+            self.use_replayssm_trackers
+            and self.model_config is not None
+            and self.model_config.architecture == "NemotronHForCausalLM"
+            and self.use_flashinfer_replayssm
+            and self.cache_config.mamba_ssm_cache_dtype == "float16"
+            and isinstance(self.additional_config, dict)
+            and self.additional_config.get("flashinfer_split_replay_slots", False)
+            and current_platform.is_cuda()
+            and not self.scheduler_config.disable_hybrid_kv_cache_manager
+            and self.parallel_config.pipeline_parallel_size == 1
+            and self.parallel_config.max_dcp_size == 1
+            and self.parallel_config.prefill_context_parallel_size == 1
+            and not self.parallel_config.use_ubatching
+            and self.kv_transfer_config is None
+        )
+
+    @property
     def use_replayssm_trackers(self) -> bool:
         """Mamba2 ReplaySSM whose rings follow the runner-committed trackers."""
         return (

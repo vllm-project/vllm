@@ -515,6 +515,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_state.positions_depend_on_encoder
             )
 
+        self.use_request_replay = self.vllm_config.use_request_replay
         self.decode_query_len = (
             self.vllm_config.num_spec_tokens_for_verification
             + self.model_state.num_new_sampled_tokens_per_step
@@ -1549,6 +1550,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
+            if self.use_request_replay:
+                # The next prompt chunk reads canonical state without the ring.
+                one_token_ext &= num_computed_prefill_tokens_np + 1 == prefill_len_np
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
             decode_graph_eligible = bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()

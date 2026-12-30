@@ -76,6 +76,22 @@ With `--mamba-backend triton` (for example on ROCm), ReplaySSM also supports spe
 
 Prefix reuse still requires a shared prefix with a saved Mamba checkpoint. The matching rules for hybrid Mamba models above also apply.
 
+#### Experimental request-local rings for Nemotron Lightning
+
+For Nemotron-H on CUDA, the example above can allocate replay rings per active
+request. Use FP16 SSM state and add
+`--additional-config '{"flashinfer_split_replay_slots":true}'`.
+The default keeps replay history in the state pages.
+
+This option needs the split-slot kernels. In an isolated environment with
+`flashinfer-python==0.7.7`, apply the bundled patch from the vLLM checkout
+before starting the server. Use a fresh FlashInfer JIT cache.
+
+```bash
+site=$(python -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("flashinfer").origin).parents[1])')
+patch -d "$site" -p1 < tools/flashinfer-0.7.7-split-replay.patch
+```
+
 ### 8-bit SSM state
 
 `--mamba-ssm-cache-dtype int8` or `fp8` stores the Mamba2 SSM state in 8 bits, with one FP32 scale for each state row.

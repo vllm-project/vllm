@@ -7,7 +7,7 @@ tests/kernels/mamba/test_replayssm_plan.py); the builder only supplies the
 persistent buffers that planning fills, plus align-mode sequence lengths.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -61,6 +61,7 @@ def _create_replayssm_builder(
     *,
     mamba_backend: MambaBackendEnum = MambaBackendEnum.TRITON,
     num_speculative_tokens: int = 0,
+    separate_ring: bool = False,
 ) -> MockMambaBuilder:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B", block_size=BLOCK_SIZE
@@ -77,12 +78,10 @@ def _create_replayssm_builder(
             method="ngram",
             num_speculative_tokens=num_speculative_tokens,
         )
-    return MockMambaBuilder(
-        _make_mamba_spec(buffer_len, mamba_backend, num_speculative_tokens),
-        ["layer0"],
-        vllm_config,
-        DEVICE,
-    )
+    spec = _make_mamba_spec(buffer_len, mamba_backend, num_speculative_tokens)
+    if separate_ring:
+        spec = replace(spec, shapes=spec.shapes[:2], dtypes=spec.dtypes[:2])
+    return MockMambaBuilder(spec, ["layer0"], vllm_config, DEVICE)
 
 
 def _build(
@@ -142,10 +141,16 @@ def test_spec_decode_single_token_chunk_synthesizes_acceptance_metadata():
 
 
 @pytest.mark.parametrize(
-    "mamba_backend", [MambaBackendEnum.TRITON, MambaBackendEnum.FLASHINFER]
+    "mamba_backend,separate_ring",
+    [
+        (MambaBackendEnum.TRITON, False),
+        (MambaBackendEnum.FLASHINFER, False),
+        (MambaBackendEnum.FLASHINFER, True),
+    ],
 )
 def test_replayssm_tracker_state_indices_are_stable_for_full_cudagraph(
     mamba_backend,
+    separate_ring,
 ):
     if mamba_backend == MambaBackendEnum.FLASHINFER:
         checkpointing_ssu = pytest.importorskip("flashinfer.mamba.checkpointing_ssu")
@@ -156,6 +161,7 @@ def test_replayssm_tracker_state_indices_are_stable_for_full_cudagraph(
         16,
         mamba_backend=mamba_backend,
         num_speculative_tokens=3,
+        separate_ring=separate_ring,
     )
     builder.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
