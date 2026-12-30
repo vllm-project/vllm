@@ -29,7 +29,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import msgspec
 
@@ -543,17 +543,18 @@ class OffloadingEventsTracker:
         end: int,
         block_size: int,
     ) -> tuple[tuple[Any, ...] | None, ...] | None:
-        is_ctx = isinstance(req, _RequestEventContext)
-        source = (
-            SimpleNamespace(
-                lora_request=req.lora_request,
-                cache_salt=req.cache_salt,
-                mm_features=req.mm_features,
-                prompt_embeds=None,
+        if isinstance(req, _RequestEventContext):
+            source = cast(
+                Request,
+                SimpleNamespace(
+                    lora_request=req.lora_request,
+                    cache_salt=req.cache_salt,
+                    mm_features=req.mm_features,
+                    prompt_embeds=None,
+                ),
             )
-            if is_ctx
-            else req
-        )
+        else:
+            source = req
         entries: list[tuple[Any, ...] | None] = []
         curr_mm_idx = 0
         for blk_start in range(start, end, block_size):
@@ -561,7 +562,7 @@ class OffloadingEventsTracker:
             hash_end = blk_end + self.num_hash_lookahead_tokens
             if self.num_hash_lookahead_tokens:
                 keys, curr_mm_idx = generate_lookahead_block_hash_extra_keys(
-                    source,  # type: ignore[arg-type]
+                    source,
                     blk_start,
                     blk_end,
                     hash_end,
@@ -569,12 +570,15 @@ class OffloadingEventsTracker:
                 )
             else:
                 keys, curr_mm_idx = generate_block_hash_extra_keys(
-                    source,  # type: ignore[arg-type]
+                    source,
                     blk_start,
                     blk_end,
                     curr_mm_idx,
                 )
-            if is_ctx and req.empty_prompt_embeds_digest is not None:
+            if (
+                isinstance(req, _RequestEventContext)
+                and req.empty_prompt_embeds_digest is not None
+            ):
                 digest = req.prompt_embeds_block_hashes.get(
                     (blk_start, hash_end), req.empty_prompt_embeds_digest
                 )
