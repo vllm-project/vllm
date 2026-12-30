@@ -42,9 +42,11 @@ from .granitemoeshared import GraniteMoeSharedMLP
 from .interfaces import (
     HasInnerState,
     IsHybrid,
+    MambaStateShapes,
     SupportsLoRA,
     SupportsPP,
     SupportsQuant,
+    SupportsReplaySSM,
 )
 from .utils import (
     AutoWeightsLoader,
@@ -591,6 +593,7 @@ class GraniteMoeHybridForCausalLM(
     SupportsPP,
     IsHybrid,
     SupportsQuant,
+    SupportsReplaySSM,
 ):
     packed_modules_mapping: dict[str, list[str]] = {
         "qkv_proj": [
@@ -611,18 +614,25 @@ class GraniteMoeHybridForCausalLM(
     def get_mamba_state_dtype_from_config(
         cls,
         vllm_config: "VllmConfig",
-    ) -> tuple[torch.dtype, torch.dtype]:
-        return MambaStateDtypeCalculator.mamba2_state_dtype(
+    ) -> tuple[torch.dtype, ...]:
+        cache_config = vllm_config.cache_config
+        base_dtype = MambaStateDtypeCalculator.mamba2_state_dtype(
             vllm_config.model_config.dtype,
-            vllm_config.cache_config.mamba_cache_dtype,
-            vllm_config.cache_config.mamba_ssm_cache_dtype,
+            cache_config.mamba_cache_dtype,
+            cache_config.mamba_ssm_cache_dtype,
         )
+        if cache_config.use_replayssm:
+            return MambaStateDtypeCalculator.append_replayssm_ring(
+                base_dtype,
+                vllm_config.model_config.dtype,
+            )
+        return base_dtype
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls,
         vllm_config: "VllmConfig",
-    ) -> tuple[tuple[int, ...], ...]:
+    ) -> MambaStateShapes:
         """Calculate shapes for Mamba's convolutional and state caches.
 
         Args:
@@ -632,13 +642,15 @@ class GraniteMoeHybridForCausalLM(
             Tuple containing:
             - conv_state_shape: Shape for convolutional state cache
             - temporal_state_shape: Shape for state space model cache
+            - x_cache/dt_cache/B_cache ring-buffer shapes (use_replayssm only)
 
         """
         parallel_config = vllm_config.parallel_config
+        cache_config = vllm_config.cache_config
         hf_config = vllm_config.model_config.hf_config
         intermediate_size = hf_config.mamba_expand * hf_config.hidden_size
 
-        return MambaStateShapeCalculator.mamba2_state_shape(
+        base_shape = MambaStateShapeCalculator.mamba2_state_shape(
             intermediate_size=intermediate_size,
             tp_world_size=parallel_config.tensor_parallel_size,
             n_groups=hf_config.mamba_n_groups,
@@ -647,8 +659,18 @@ class GraniteMoeHybridForCausalLM(
             state_size=hf_config.mamba_d_state,
             conv_kernel=hf_config.mamba_d_conv,
             num_spec=vllm_config.num_speculative_tokens,
-            mamba_ssm_cache_dtype=vllm_config.cache_config.mamba_ssm_cache_dtype,
+            mamba_ssm_cache_dtype=cache_config.mamba_ssm_cache_dtype,
         )
+        if cache_config.use_replayssm:
+            return MambaStateShapeCalculator.append_replayssm_ring(
+                base_shapes=base_shape,
+                n_groups=hf_config.mamba_n_groups,
+                tp_world_size=parallel_config.tensor_parallel_size,
+                logical_window=cache_config.replayssm_buffer_len,
+                backend=vllm_config.mamba_config.backend,
+                num_speculative_tokens=vllm_config.num_speculative_tokens,
+            )
+        return base_shape
 
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:

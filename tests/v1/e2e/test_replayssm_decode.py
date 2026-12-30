@@ -54,9 +54,10 @@ if os.environ.get("VLLM_TEST_REQUIRE_REPLAYSSM") == "1":
             "with at least 24 GB each"
         )
 
-# Mamba2 (Nemotron) and GDN (Qwen3.5, Qwen4Exp) hybrids.
+# Mamba2 (Nemotron, Granite) and GDN (Qwen3.5, Qwen4Exp) hybrids.
 MAMBA2_MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"
 MAMBA2_MTP_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
+GRANITE_MODEL = "ibm-granite/granite-4.0-h-350m"
 GDN_MODEL = "Qwen/Qwen3.5-4B"
 # Qwen4Exp adds PLE short-conv layers, QSA attention and hyper-connections.
 QWEN4_EXP_MODEL = "nvidia/Qwen3.8-Flash-Next-NVFP4"
@@ -144,7 +145,10 @@ def _check_replayssm_parity(
     )
 
 
-@pytest.mark.parametrize("model_name", MODELS)
+@pytest.mark.parametrize(
+    "model_name",
+    [*MODELS, pytest.param(GRANITE_MODEL, marks=large_gpu_mark(min_gb=8))],
+)
 @pytest.mark.parametrize(
     ("speculative_config", "prompts"),
     [
