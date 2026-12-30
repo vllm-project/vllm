@@ -4,6 +4,7 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_transfer.kv_connector.utils import MAX_REMOTE_PARALLEL_SIZE
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
@@ -16,6 +17,34 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+
+def validate_remote_parallel_sizes(
+    remote_tp_size: int,
+    remote_pp_size: int = 1,
+    remote_dcp_size: int = 1,
+) -> None:
+    """Validate remote TP/PP/DCP sizes from request or proxy metadata."""
+    for name, val in (
+        ("remote_tp_size", remote_tp_size),
+        ("remote_pp_size", remote_pp_size),
+        ("remote_dcp_size", remote_dcp_size),
+    ):
+        if (
+            not isinstance(val, int)
+            or isinstance(val, bool)
+            or val < 1
+            or val > MAX_REMOTE_PARALLEL_SIZE
+        ):
+            raise ValueError(
+                f"Invalid {name}={val!r}: expected an integer in "
+                f"[1, {MAX_REMOTE_PARALLEL_SIZE}]."
+            )
+    if remote_dcp_size > remote_tp_size:
+        raise ValueError(
+            f"Invalid remote_dcp_size={remote_dcp_size}: "
+            f"must not exceed remote_tp_size={remote_tp_size}."
+        )
 
 
 def validate_remote_parallel_config(

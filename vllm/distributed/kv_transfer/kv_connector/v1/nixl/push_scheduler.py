@@ -216,7 +216,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "remote_engine_id": params["remote_engine_id"],
             "remote_host": params["remote_host"],
             "remote_port": params["remote_port"],
-            "remote_tp_size": params["tp_size"],
+            "remote_tp_size": params.get("tp_size", 1),
             "remote_pp_size": params.get("pp_size", 1),
         }
         self._push_registration_deadlines[request.request_id] = (
