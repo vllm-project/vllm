@@ -459,6 +459,146 @@ def test_fused_model_path_matches_reference(
     )
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
+@pytest.mark.parametrize(
+    "use_replayssm,query_lens,activation",
+    [
+        pytest.param(False, [1, 1, 1], "silu", id="padded-decode"),
+        pytest.param(True, [SPEC_TOKENS] * 17, "sigmoid", id="replayssm-mtp"),
+    ],
+)
+@torch.inference_mode()
+def test_forward_norms_strided_gate_like_per_head_rows(
+    dist_init, monkeypatch, use_replayssm: bool, query_lens: list[int], activation: str
+) -> None:
+    """The layer's norm reads the gate in place from the QKVZ projection and
+    matches the norm over `[T * H, V]` rows with a copied gate bitwise."""
+    from transformers import Qwen3_5TextConfig
+
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import CacheConfig
+    from vllm.third_party.flash_linear_attention.ops import layernorm_guard
+    from vllm.triton_utils import triton
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.manual_seed(3)
+    device = torch.device("cuda")
+    config = Qwen3_5TextConfig(
+        architectures=["Qwen3_5ForCausalLM"],
+        hidden_size=64,
+        num_hidden_layers=4,
+        linear_num_key_heads=H,
+        linear_num_value_heads=HV,
+        linear_key_head_dim=K,
+        linear_value_head_dim=V,
+        linear_conv_kernel_dim=CONV_KERNEL,
+        output_gate_type=activation,
+    )
+    spec_config = SpeculativeConfig(method="ngram", num_speculative_tokens=NUM_SPEC)
+    vllm_config = create_test_vllm_config(
+        config,
+        model_config_kwargs={"dtype": "bfloat16", "max_model_len": 1024},
+        cache_config=CacheConfig(
+            enable_prefix_caching=False,
+            use_replayssm=use_replayssm,
+            mamba_ssm_cache_dtype="bfloat16",
+        ),
+        speculative_config=spec_config if use_replayssm else None,
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        device,
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        layer = QwenGatedDeltaNetAttention(config, vllm_config, prefix=PREFIX)
+    for param in layer.parameters():
+        param.normal_(std=0.1)
+    layer.norm.weight.add_(1)
+
+    spec = layer.get_kv_cache_spec(vllm_config)
+    batch = BatchSpec(seq_lens=[n + 32 for n in query_lens], query_lens=query_lens)
+    common = create_common_attn_metadata(
+        batch, spec.block_size, device, arange_block_indices=True
+    )
+    common.block_table_tensor.add_(1)
+    spec_kwargs = {}
+    if use_replayssm:
+        drafts = [NUM_SPEC if n == SPEC_TOKENS else -1 for n in query_lens]
+        spec_kwargs = {
+            "num_accepted_tokens": torch.ones(
+                batch.batch_size, dtype=torch.int32, device=device
+            ),
+            "num_decode_draft_tokens_cpu": torch.tensor(drafts, dtype=torch.int32),
+        }
+    with set_current_vllm_config(vllm_config):
+        builder = GDNAttentionMetadataBuilder(spec, [PREFIX], vllm_config, device)
+        metadata = builder.build(
+            common_prefix_len=0, common_attn_metadata=common, **spec_kwargs
+        )
+
+    num_slots = common.block_table_tensor.numel() + 1
+    layer.kv_cache = tuple(
+        torch.zeros(num_slots, *shape, device=device, dtype=dtype)
+        for shape, dtype in zip(layer.get_state_shape(), layer.get_state_dtype())
+    )
+    layer.kv_cache[0].normal_(std=0.05)
+    layer.kv_cache[1].normal_(std=0.01)
+    initial = tuple(t.clone() for t in layer.kv_cache)
+    # A piecewise graph pads the projection but not the GDN metadata.
+    num_tokens = triton.next_power_of_2(batch.compute_num_tokens())
+    hidden = torch.randn(
+        num_tokens, config.hidden_size, dtype=torch.bfloat16, device=device
+    )
+
+    projections, norm_calls, out_proj_inputs = [], [], []
+    layer_norm_fwd = layernorm_guard.layer_norm_fwd
+
+    def record_norm(x, *args, z, **kwargs):
+        outputs = layer_norm_fwd(x, *args, z=z, **kwargs)
+        norm_calls.append((x, z, outputs[0]))
+        return outputs
+
+    with (
+        set_current_vllm_config(vllm_config),
+        set_forward_context({PREFIX: metadata}, vllm_config),
+    ):
+        qkvz, _ = layer.in_proj_qkvz(hidden)
+        ba, _ = layer.in_proj_ba(hidden)
+        qkv, gate = qkvz.split([CONV_DIM, HV * V], dim=-1)
+        b, a = ba.chunk(2, dim=-1)
+        ref = hidden.new_zeros((num_tokens, HV, V))
+        layer._forward_core(mixed_qkv=qkv, b=b, a=a, core_attn_out=ref)
+        rows = ref.view(-1, V)
+        ref = rmsnorm_fn(
+            rows,
+            layer.norm.weight,
+            None,
+            z=gate.reshape(rows.shape).contiguous(),
+            eps=layer.norm.eps,
+            norm_before_gate=layer.norm.norm_before_gate,
+            activation=layer.norm.activation,
+        ).view_as(ref)
+
+        layer.kv_cache = initial
+        layer.in_proj_qkvz.register_forward_hook(
+            lambda module, args, output: projections.append(output[0])
+        )
+        layer.out_proj.register_forward_pre_hook(
+            lambda module, args: out_proj_inputs.append(args[0])
+        )
+        monkeypatch.setattr(layernorm_guard, "layer_norm_fwd", record_norm)
+        layer.forward_cuda(hidden)
+
+    (qkvz,), ((x, z, out),), (out_proj_in,) = projections, norm_calls, out_proj_inputs
+    assert z.data_ptr() == qkvz[:, CONV_DIM:].data_ptr()
+    assert x.shape == (num_tokens, HV * V)
+    assert z.stride(0) > HV * V
+    n = metadata.num_actual_tokens
+    assert n < num_tokens
+    torch.testing.assert_close(out.view_as(ref)[:n], ref[:n], atol=0, rtol=0)
+    torch.testing.assert_close(out_proj_in.view_as(ref)[:n], ref[:n], atol=0, rtol=0)
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="The fused GDN prefill conv is CUDA only."
 )
