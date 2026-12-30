@@ -47,7 +47,12 @@ class ZmqClientConnection(ControlConnection):
         return self._alive
 
     def send(self, msg: bytes) -> None:
-        self.dealer.send_multipart([b"", msg])
+        # A disconnect may race the scheduler between poll_dead and send.
+        # Let the next peer-down sweep retry outstanding requests.
+        try:
+            self.dealer.send_multipart([b"", msg], flags=zmq.DONTWAIT)
+        except zmq.Again:
+            self.mark_dead()
 
     def recv(self) -> list[bytes]:
         msgs: list[bytes] = []
@@ -105,20 +110,24 @@ class ZmqClientTransport:
             return existing
 
         host, port = addr
+        # libzmq's reaper may still hold the old endpoint when we reconnect.
+        self._monitor_sequence += 1
+        monitor_addr = f"inproc://ec-peer-mon-{self._monitor_sequence}"
+
+        def watch_peer(sock: zmq.Socket) -> None:
+            # One attempt per session bounds events even while the engine sleeps.
+            # Register before connect: a refused connection can close immediately.
+            sock.setsockopt(zmq.RECONNECT_IVL, -1)
+            sock.monitor(monitor_addr, zmq.EVENT_DISCONNECTED | zmq.EVENT_CLOSED)
+
         dealer = make_zmq_socket(
             ctx=self._ctx,
             path=make_zmq_path(scheme="tcp", host=host, port=port),
             socket_type=zmq.DEALER,
             bind=False,
+            before_connect=watch_peer,
         )
-
-        # libzmq's reaper may still hold the old endpoint when we reconnect.
-        self._monitor_sequence += 1
-        monitor_addr = f"inproc://ec-peer-mon-{self._monitor_sequence}"
-        dealer.monitor(monitor_addr, zmq.EVENT_DISCONNECTED)
         monitor = self._ctx.socket(zmq.PAIR)
-        # Only engine steps drain events, and the engine can be idle for hours.
-        monitor.setsockopt(zmq.RCVHWM, 0)
         monitor.connect(monitor_addr)
 
         conn = ZmqClientConnection(dealer=dealer, monitor=monitor)
@@ -137,12 +146,15 @@ class ZmqClientTransport:
         """Non-blocking sweep of peer monitors; return addresses that died."""
         dead: list[PeerAddr] = []
         for addr, conn in list(self._connections.items()):
+            if not conn.alive:
+                dead.append(addr)
+                continue
             if conn.monitor is None:
                 continue
             try:
                 while True:
                     evt = recv_monitor_message(conn.monitor, flags=zmq.NOBLOCK)
-                    if evt["event"] == zmq.EVENT_DISCONNECTED:
+                    if evt["event"] in (zmq.EVENT_DISCONNECTED, zmq.EVENT_CLOSED):
                         conn.mark_dead()
                         dead.append(addr)
                         break
