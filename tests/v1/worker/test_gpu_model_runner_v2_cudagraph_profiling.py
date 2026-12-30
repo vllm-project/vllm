@@ -113,7 +113,9 @@ def _patch_module(monkeypatch) -> None:
         cgu, "_init_minimal_kv_cache_for_profiling", lambda r: r.events.append("init")
     )
     monkeypatch.setattr(
-        cgu, "_teardown_profiling_state", lambda r: r.events.append("teardown")
+        cgu,
+        "_teardown_profiling_state",
+        lambda r, captured: r.events.append("teardown"),
     )
     # The profiler reads free GPU memory before/after to compute what it
     # retained; default to a constant (nothing retained).
@@ -438,6 +440,9 @@ def test_profile_cudagraph_memory_frees_throwaway_pool(monkeypatch):
 
     monkeypatch.setattr(cgu, "set_current_vllm_config", _fake_set_current_vllm_config)
     monkeypatch.setattr(cgu, "_init_minimal_kv_cache_for_profiling", _init)
+    monkeypatch.setattr(
+        cgu, "get_tp_group", lambda: SimpleNamespace(device_communicator=None)
+    )
     runner.capture_model = _capture_model
 
     cgu.profile_cudagraph_memory(runner)
@@ -465,9 +470,12 @@ def test_teardown_profiling_state_clears_mamba_align_metadata(monkeypatch):
     runner.lora_config = None
     runner.maybe_remove_all_loras = lambda _: None
 
+    monkeypatch.setattr(
+        cgu, "get_tp_group", lambda: SimpleNamespace(device_communicator=None)
+    )
     monkeypatch.setattr(cgu.torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(cgu.torch.accelerator, "empty_cache", lambda: None)
 
-    cgu._teardown_profiling_state(runner)
+    cgu._teardown_profiling_state(runner, captured=False)
 
     assert runner.model_state._mamba_ctx is None

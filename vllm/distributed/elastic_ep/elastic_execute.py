@@ -472,6 +472,11 @@ class ElasticEPScalingExecutor:
         for attr in vars(speculator).values() if speculator else ():
             if isinstance(attr, CudaGraphManager):
                 attr.release_graphs()
+        # release_graph_buffers() below needs every graph gone.
+        if runner.model_state.supports_mm_inputs:
+            runner.model_state.encoder_runner.clear()
+        CUDAGraphWrapper.clear_all_graphs()
+        BreakableCUDAGraphWrapper.clear_all_graphs()
 
         torch.compiler.reset()
         with set_current_vllm_config(self.worker.vllm_config):
@@ -481,6 +486,8 @@ class ElasticEPScalingExecutor:
 
         gc.collect()
         torch.accelerator.synchronize()
+        if ca_comm := getattr(get_tp_group().device_communicator, "ca_comm", None):
+            ca_comm.release_graph_buffers()
         torch.accelerator.empty_cache()
         self._switch_to_fresh_graph_pool()
 

@@ -32,6 +32,7 @@ from vllm.config.compilation import (
 )
 from vllm.distributed.parallel_state import (
     get_pp_group,
+    get_tp_group,
     graph_capture,
     is_global_first_rank,
 )
@@ -1119,6 +1120,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         saved_capture_triggers = compilation_counter.num_gpu_runner_capture_triggers
         all_wrappers: list[Any] = []
         original_pools: dict[int, Any] = {}
+        captured = False
         speculator = runner.speculator
         spec_manager_names: list[str] = []
         try:
@@ -1147,6 +1149,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
 
             with capture_outside_cumem_pool():
                 measured = int(runner.capture_model(profile_only=True))
+            captured = True
 
             # The measured delta covers PIECEWISE, encoder and speculator graphs
             # plus the sampled FULL graphs; swap the sampled FULL cost for the
@@ -1172,7 +1175,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # Drop local references before teardown detaches the runner's
             # manager and flushes the allocator.
             del manager
-            _teardown_profiling_state(runner)
+            _teardown_profiling_state(runner, captured)
     finally:
         platform_cls._global_graph_pool = saved_global_pool
 
@@ -1210,7 +1213,7 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     runner.cache_config.num_gpu_blocks = minimal_config.num_blocks
 
 
-def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
+def _teardown_profiling_state(runner: "GPUModelRunner", captured: bool) -> None:
     """Release the profiling KV cache and captured graphs while keeping model
     weights, so the real `initialize_kv_cache` starts from a clean slate."""
     torch.accelerator.synchronize()
@@ -1238,4 +1241,6 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     runner.cache_config.num_gpu_blocks = None
     runner.maybe_remove_all_loras(runner.lora_config)
     gc.collect()
+    if ca_comm := getattr(get_tp_group().device_communicator, "ca_comm", None):
+        ca_comm.release_graph_buffers(wait=captured)
     torch.accelerator.empty_cache()
