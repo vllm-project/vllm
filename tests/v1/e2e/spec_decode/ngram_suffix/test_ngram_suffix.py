@@ -11,6 +11,7 @@ from vllm.config import CompilationConfig
 from vllm.platforms import current_platform
 
 from ..utils import (
+    compute_acceptance_rate,
     evaluate_llm_for_gsm8k,
     get_spec_decode_metric_value,
     get_test_prompts,
@@ -248,3 +249,33 @@ def test_synthetic_rejection_keeps_only_top_p_token(
     assert num_drafts > 0
     assert num_accepted == 0
     assert list(output.outputs[0].token_ids) == [token] * 64
+
+
+@single_gpu_only
+def test_fly_failed_window_does_not_bias_next_round(vllm_runner):
+    """Near-uniform targets over 3 tokens accept any draft with p=1/3, so K=2, W=1
+    accepts 4/9 of drafts. Reusing a failed window's noise lowers that."""
+    with vllm_runner(
+        "vllm/tiny-random-LlamaForCausalLM",
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_min": 1,
+            "prompt_lookup_max": 2,
+            "num_speculative_tokens": 2,
+            "rejection_sample_method": "fly",
+            "fly_window_size": 1,
+        },
+        max_model_len=512,
+        enforce_eager=True,
+        disable_log_stats=False,
+    ) as runner:
+        tokens = [1000, 1001, 1002]
+        params = [
+            SamplingParams(
+                temperature=2.0, seed=i, max_tokens=128, allowed_token_ids=tokens
+            )
+            for i in range(200)
+        ]
+        runner.llm.generate([{"prompt_token_ids": tokens * 4}] * 200, params)
+        rate = compute_acceptance_rate(runner.llm.get_metrics())
+    assert abs(rate - 4 / 9) < 0.03, f"rate={rate:.4f}"
