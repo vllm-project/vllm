@@ -109,26 +109,36 @@ def _lay_out_hisparse_groups(
     sparse_layers: dict[str, KVCacheLayerConfig],
     regular_groups: list[KVCacheGroup],
 ) -> list[KVCacheGroup]:
-    """Lay out the groups to fill the largest regular page. When a block-outer
-    layout's pool block is not whole indexer pages, either the block grows to
-    whole pages or the pages spread out to divide the block, whichever takes
-    less memory per request. Before the layout is resolved, only the per-layer
-    specs are used."""
+    """Lay out the groups to fill the pool block. When alignment grows a
+    block-outer pool block, device and hot groups pack into the aligned block;
+    when a regular page sets the block size, also try spreading indexer pages
+    to divide it and keep whichever takes less memory per request. Before the
+    layout is resolved, only the per-layer specs are used."""
     from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
 
     block_bytes = max((g.page_size_bytes for g in regular_groups), default=0)
     groups = _fill_hisparse_groups(
         vllm_config, sparse_layers, regular_groups, block_bytes
     )
-    if not block_bytes or vllm_config.cache_config.kv_cache_layout is None:
+    if vllm_config.cache_config.kv_cache_layout is None:
         return groups
-    if _pool_bytes_per_block(vllm_config, groups) == block_bytes:
+    pool_bytes = _pool_bytes_per_block(vllm_config, groups)
+    if pool_bytes == block_bytes:
         return groups
+    packed = _fill_hisparse_groups(
+        vllm_config,
+        sparse_layers,
+        regular_groups,
+        block_bytes,
+        hot_group_page_limit=pool_bytes,
+    )
+    if not block_bytes:
+        return packed
     other_groups = [
         group for group in groups if group.role is not KVCacheGroupRole.HISPARSE_INDEXER
     ]
     candidates = [
-        groups,
+        packed,
         _fill_hisparse_groups(
             vllm_config,
             sparse_layers,
@@ -230,6 +240,7 @@ def _fill_hisparse_groups(
     regular_groups: list[KVCacheGroup],
     block_bytes: int,
     spread_indexer_pages: bool = False,
+    hot_group_page_limit: int = 0,
 ) -> list[KVCacheGroup]:
     host_specs, indexer_specs = _partition_hisparse_specs(
         {name: lc.spec for name, lc in sparse_layers.items()}
@@ -264,7 +275,9 @@ def _fill_hisparse_groups(
         role=KVCacheGroupRole.HISPARSE_INDEXER,
     )
 
-    hot_group_page_limit = max(block_bytes, indexer_group.page_size_bytes)
+    hot_group_page_limit = max(
+        hot_group_page_limit, block_bytes, indexer_group.page_size_bytes
+    )
     hot_units: list[list[tuple[str, AttentionSpec]]] = []
     for layer_name, layer_spec in host_specs.items():
         if layer_spec.is_index_group_leader or not hot_units:

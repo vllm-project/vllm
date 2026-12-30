@@ -17,6 +17,7 @@ import torch
 
 import vllm.v1.core.kv_cache_planning as kv_cache_planning
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from tests.config_utils import create_test_vllm_config
 from tests.v1.core.utils import (
     full_layer,
     mamba_layer,
@@ -449,6 +450,72 @@ def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, indexer_block
     assert indexer_group.block_size == indexer_block_size
     if kv_cache_layout is not None:
         assert _pool_bytes_per_block(config, groups) == 1_049_472
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_layout", "with_regular", "expected_groups", "expected_pool_bytes"),
+    [
+        # Before layout resolution, keep the unaligned hot-group packing.
+        (None, False, 4, None),
+        # Pure sparse: lcm(16_384, 10_496) = 671_744 B, so all 4 hot layers fit in 1.
+        ("BLHNC", False, 1, 671_744),
+        # Hybrid: spreading indexer pages keeps the smaller 83_968 B block.
+        ("BLHNC", True, 4, 83_968),
+    ],
+)
+def test_hisparse_packs_hot_layers_into_aligned_pool_block(
+    kv_cache_layout, with_regular, expected_groups, expected_pool_bytes
+):
+    """Device and hot groups pack into an alignment-grown pool block without
+    altering indexer block size or hybrid indexer-page spreading."""
+    block_size = 128
+    specs: dict[str, KVCacheSpec] = {}
+    if with_regular:
+        specs["model.layers.dense"] = AttentionSpec(
+            block_size=block_size, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+        )
+    for layer in range(4):
+        specs[f"model.layers.{layer}.self_attn"] = MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=576,
+            state_content_bytes=656,
+            dtype=torch.uint8,
+            block_stride_alignment=MultipleOf(16),
+            cache_role=SparseCacheRole.SPARSE,
+            is_index_group_leader=True,
+        )
+        specs[f"model.layers.{layer}.indexer"] = MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            block_stride_alignment=block_size * 128,
+            cache_role=SparseCacheRole.INDEXER,
+        )
+
+    config = create_test_vllm_config(
+        model_config_kwargs={
+            "max_model_len": 8192,
+            "hf_overrides": {"max_position_embeddings": 8192, "index_topk": 128},
+        }
+    )
+    config.attention_config.hisparse_config = HiSparseConfig(device_buffer_size=512)
+    config.cache_config.kv_cache_layout = kv_cache_layout
+
+    groups = get_hisparse_kv_cache_groups(
+        config, {name: full_layer(spec) for name, spec in specs.items()}
+    )
+    assert groups is not None
+    hot_groups = [g for g in groups if g.manager_cls is HiSparseHotManager]
+    device_groups = [g for g in groups if g.manager_cls is HiSparseDeviceManager]
+    (indexer_group,) = [
+        g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER
+    ]
+    assert indexer_group.block_size == block_size
+    assert len(hot_groups) == len(device_groups) == expected_groups
+    if expected_pool_bytes is not None:
+        assert _pool_bytes_per_block(config, groups) == expected_pool_bytes
 
 
 def test_hisparse_rejects_deepseek_v4():
