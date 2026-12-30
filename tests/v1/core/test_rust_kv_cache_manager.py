@@ -2554,10 +2554,7 @@ def _parameters(fn):
 
 @pytest.mark.cpu_test
 def test_manager_api_parity():
-    from vllm.v1.core.rust_kv_cache_manager import (
-        KVCacheManagerProtocol,
-        RustKVCacheManager,
-    )
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     assert _parameters(RustKVCacheManager) == _parameters(KVCacheManager)
     config = make_kv_cache_config(16, 16)
@@ -2568,11 +2565,10 @@ def test_manager_api_parity():
         if name.startswith("_") or name == "create_kv_cache_blocks":
             continue
         if isinstance(member, property):
-            assert isinstance(getattr(KVCacheManagerProtocol, name), property)
             assert getattr(rs, name) == getattr(py, name), name
         elif inspect.isfunction(member):
-            for cls in (RustKVCacheManager, KVCacheManagerProtocol):
-                assert _parameters(getattr(cls, name)) == _parameters(member), name
+            rust_method = getattr(RustKVCacheManager, name)
+            assert _parameters(rust_method) == _parameters(member), name
 
 
 @pytest.mark.cpu_test

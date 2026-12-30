@@ -34,7 +34,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
 )
-from vllm.v1.core.rust_kv_cache_manager import KVCacheManagerProtocol
+from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -342,7 +342,7 @@ def _build_real_fuzz_profile(model_arch: str) -> _FuzzModelProfile:
     raise ValueError(f"unknown model_arch: {model_arch}")
 
 
-def _eviction_order(manager: KVCacheManagerProtocol):
+def _eviction_order(manager: KVCacheManager | RustKVCacheManager):
     """Compare what each allocation would evict, including uncached slots."""
     count = manager.get_num_free_blocks()
     blocks = list(manager.iter_free_block_hashes(count + 1))
@@ -403,8 +403,6 @@ def _assert_kv_blocks_equal(py_b: Any, rs_b: Any) -> None:
 def test_rust_differential_fuzz_real_models(request, model_arch: str, seed: int):
     """Lockstep differential fuzzing of RustKVCacheManager vs KVCacheManager
     across real vLLM model architectures."""
-    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
-
     profile = _build_real_fuzz_profile(model_arch)
     assert RustKVCacheManager.is_supported(profile.kv_cache_config)
 
@@ -980,8 +978,6 @@ def test_rust_differential_fuzz_scheduler_real_models(
     request, monkeypatch, model_arch: str, async_scheduling: bool, seed: int
 ):
     """Compare scheduler outputs and the prefixes at risk of eviction."""
-    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
-
     profile = _build_real_fuzz_profile(model_arch)
     sbs = profile.scheduler_block_size
     hbs = profile.hash_block_size

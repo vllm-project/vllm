@@ -49,7 +49,7 @@ self._kv_transfer_req_ids = self.kv_cache_manager.block_pool.kv_transfer_req_ids
    Run both pytest IDs (`python` and `rust`). Use `make_python_manager` for
    Python internals and unsupported layouts such as HiSparse. Never add a
    compatibility proxy just to run a Python implementation test on Rust.
-3. For a new shared API, update both managers and `KVCacheManagerProtocol`.
+3. For a new shared API, update both managers.
 4. For unsupported configurations, update `unsupported_reason()` and verify
    forced Rust rejects them while `auto` falls back to Python.
 5. Run the affected manager and scheduler differential tests. For step-level

@@ -56,7 +56,7 @@ flowchart TB
     end
 
     subgraph PyLayer["Python Adapter Layer (vllm/v1/core/)"]
-        Factory["create_kv_cache_manager() · KVCacheManagerProtocol"]
+        Factory["create_kv_cache_manager()"]
         Adapter["rust_kv_cache_manager.py<br/>Config compilation · KVCacheBlockIds views · Post-hooks"]
     end
 
@@ -83,7 +83,7 @@ flowchart TB
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| Python adapter | [`rust_kv_cache_manager.py`](../../vllm/v1/core/rust_kv_cache_manager.py) | Compiles `KVCacheConfig` into native layout configs, implements `KVCacheManagerProtocol`, returns `KVCacheBlockIds`, and flushes Python-side hooks (events and metrics). |
+| Python adapter | [`rust_kv_cache_manager.py`](../../vllm/v1/core/rust_kv_cache_manager.py) | Compiles `KVCacheConfig` into native layout configs, returns `KVCacheBlockIds`, and flushes Python-side hooks (events and metrics). |
 | PyO3 binding | [`rust/src/kv-cache/python/`](../../rust/src/kv-cache/python/src/lib.rs), [`vllm/_rust_kv_cache.pyi`](../../vllm/_rust_kv_cache.pyi) | Thin `cdylib` (`abi3-py310` on GIL builds) exposing only `KVCacheManagerCore`, `ManagerConfig`, and frozen `NativeBlockView`. Contains no policy logic. |
 | Pure-Rust core | [`rust/src/kv-cache/src/`](../../rust/src/kv-cache/src/lib.rs) | Self-contained metadata engine (`BlockPool`, `BlockTable`, `KVCacheCoordinator`, `allocation`, and per-policy `managers/`). Builds and tests with plain `cargo test`, without `libpython`. |
 
