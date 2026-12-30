@@ -15,6 +15,7 @@ from vllm.config import (
     CompilationConfig,
     CompilationMode,
     CUDAGraphMode,
+    LoRAConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
@@ -1534,3 +1535,40 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
     all_descs = [desc for descs in manager._capture_descs.values() for desc in descs]
     assert all(desc.num_tokens <= 448 for desc in all_descs)
     assert any(desc.num_tokens == 8 for desc in all_descs)
+
+
+def test_lora_variants_get_their_own_graphs(monkeypatch):
+    """Each `--lora-variants` set gets LoRA graphs of every kind; base-model
+    graphs exist once, and dispatch follows the manager's variant."""
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform, "get_global_graph_pool", lambda: object()
+    )
+    vllm_config = _create_decode_vllm_config([1, 2, 4])
+    vllm_config.lora_config = LoRAConfig(lora_variants="o_proj;q_proj,k_proj,v_proj")
+    manager = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_query_lens={1: 8},
+        lora_capture_cases=[0, 2],
+    )
+    manager._graphs_captured = True
+    variants = {"__all__", "o_proj", "k_proj,q_proj,v_proj"}
+    for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+        descs = manager._capture_descs[mode]
+        assert {d.lora_variant for d in descs if d.num_active_loras} == variants
+        assert {d.lora_variant for d in descs if not d.num_active_loras} == {"__all__"}
+
+    def dispatch(num_active_loras, uniform_token_count):
+        desc = manager.dispatch(2, 2, uniform_token_count, num_active_loras)
+        assert desc.cg_mode != CUDAGraphMode.NONE
+        return desc.lora_variant
+
+    manager.lora_variant = "o_proj"
+    assert dispatch(2, 1) == dispatch(2, None) == "o_proj"
+    assert dispatch(0, 1) == "__all__"

@@ -37,6 +37,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.lora.variant_graph_capture import ALL_VARIANT, parse_variants
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
@@ -87,6 +88,7 @@ class BatchExecutionDescriptor:
     # not decode-graph eligible, even if their queries fit within the bound.
     max_query_len: int | None = None
     num_active_loras: int = 0
+    lora_variant: str = ALL_VARIANT
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
 
@@ -178,6 +180,9 @@ class CudaGraphManager:
     `prefill_cudagraph_capture_token_sizes`.
     """
 
+    # `--lora-variants` variant of the next batch with active LoRAs.
+    lora_variant: str = ALL_VARIANT
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -229,13 +234,15 @@ class CudaGraphManager:
         self._max_full_descs_to_capture: int | None = None
         self._capture_mem_samples: list[int] | None = None
 
-        # (num_tokens, num_active_loras) -> token-keyed descriptors to try.
-        self._candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
-        # (query_len, num_active_loras, num_ubatches) -> uniform decode
-        # descriptors indexed by request count: entry n is the smallest graph
-        # that takes n requests.
+        # (num_tokens, num_active_loras, lora_variant) -> descriptors to try.
+        self._candidates: dict[
+            tuple[int, int, str], list[BatchExecutionDescriptor]
+        ] = {}
+        # (query_len, num_active_loras, num_ubatches, lora_variant) -> uniform
+        # decode descriptors indexed by request count: entry n is the smallest
+        # graph that takes n requests.
         self._decode_descs: dict[
-            tuple[int, int, int], list[BatchExecutionDescriptor]
+            tuple[int, int, int, str], list[BatchExecutionDescriptor]
         ] = {}
         self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
 
@@ -337,6 +344,13 @@ class CudaGraphManager:
 
         decode_descs: list[BatchExecutionDescriptor] = []
         token_keyed_descs: list[BatchExecutionDescriptor] = []
+        variant_names = [ALL_VARIANT, *parse_variants(self.vllm_config.lora_config)]
+        # Base-model descriptors (no active LoRA) exist only for __all__.
+        lora_variant_cases = [
+            (nal, v)
+            for nal, v in product(self.lora_capture_cases, variant_names)
+            if nal != 0 or v == ALL_VARIANT
+        ]
         # With one routine for every batch, decode batches take token-keyed graphs.
         capture_decode = separate_decode_routine and decode_mode != CUDAGraphMode.NONE
         if capture_decode and self.varlen_decode:
@@ -345,8 +359,8 @@ class CudaGraphManager:
             varlen_sizes = self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
                 self.decode_query_len
             )
-            for num_tokens, num_active_loras in product(
-                varlen_sizes, self.lora_capture_cases
+            for num_tokens, (num_active_loras, variant) in product(
+                varlen_sizes, lora_variant_cases
             ):
                 token_keyed_descs.append(
                     BatchExecutionDescriptor(
@@ -355,6 +369,7 @@ class CudaGraphManager:
                         num_reqs=min(num_tokens, self.max_num_reqs),
                         max_query_len=self.decode_query_len,
                         num_active_loras=num_active_loras,
+                        lora_variant=variant,
                     )
                 )
         elif capture_decode:
@@ -368,8 +383,8 @@ class CudaGraphManager:
                 self.decode_max_reqs,
                 decode_cudagraph_capture_max_tokens(compilation_config),
             )
-            for (n, q), num_active_loras in product(
-                decode_shapes, self.lora_capture_cases
+            for (n, q), (num_active_loras, variant) in product(
+                decode_shapes, lora_variant_cases
             ):
                 desc = BatchExecutionDescriptor(
                     cg_mode=decode_mode,
@@ -377,14 +392,15 @@ class CudaGraphManager:
                     num_reqs=n,
                     uniform_token_count=q,
                     num_active_loras=num_active_loras,
+                    lora_variant=variant,
                 )
                 decode_descs.append(desc)
                 ubatch_desc = self._maybe_ubatch_twin(desc)
                 if ubatch_desc is not None:
                     decode_descs.append(ubatch_desc)
 
-        for num_tokens, num_active_loras in product(
-            prefill_sizes, self.lora_capture_cases
+        for num_tokens, (num_active_loras, variant) in product(
+            prefill_sizes, lora_variant_cases
         ):
             if mixed_mode:
                 # for PIECEWISE graphs there is no limit on requests when replaying
@@ -400,6 +416,7 @@ class CudaGraphManager:
                     num_tokens=num_tokens,
                     num_reqs=num_reqs,
                     num_active_loras=num_active_loras,
+                    lora_variant=variant,
                 )
                 token_keyed_descs.append(desc)
 
@@ -419,12 +436,17 @@ class CudaGraphManager:
         # A uniform decode batch looks up its request count among the graphs of
         # its own query length, so one query length never shadows another.
         decode_groups: defaultdict[
-            tuple[int, int, int], list[BatchExecutionDescriptor]
+            tuple[int, int, int, str], list[BatchExecutionDescriptor]
         ] = defaultdict(list)
         for desc in decode_descs:
             assert desc.uniform_token_count is not None
             decode_groups[
-                (desc.uniform_token_count, desc.num_active_loras, desc.num_ubatches)
+                (
+                    desc.uniform_token_count,
+                    desc.num_active_loras,
+                    desc.num_ubatches,
+                    desc.lora_variant,
+                )
             ].append(desc)
         for decode_key, decode_group in decode_groups.items():
             table: list[BatchExecutionDescriptor] = []
@@ -438,15 +460,18 @@ class CudaGraphManager:
                 (d for d in token_keyed_descs if d.cg_mode == mode),
                 key=lambda d: d.num_tokens,
             )
-            for num_active_loras in self.lora_capture_cases:
+            for num_active_loras, variant in lora_variant_cases:
                 lora_descs = [
-                    d for d in mode_descs if d.num_active_loras == num_active_loras
+                    d
+                    for d in mode_descs
+                    if d.num_active_loras == num_active_loras
+                    and d.lora_variant == variant
                 ]
                 current_range_start = 0
                 for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
                     matching = list(group)
                     for i in range(current_range_start, num_tokens + 1):
-                        key = (i, num_active_loras)
+                        key = (i, num_active_loras, variant)
                         self._candidates.setdefault(key, []).extend(matching)
                     current_range_start = num_tokens + 1
 
@@ -575,7 +600,7 @@ class CudaGraphManager:
         self._graphs_captured = True
 
     def captured_token_counts(self) -> list[int]:
-        """Sorted token counts with a captured graph, ignoring LoRA variants."""
+        """Sorted token counts with a captured graph, ignoring LoRA cases."""
         return sorted(
             {desc.num_tokens for desc in self.graphs if desc.num_active_loras == 0}
         )
@@ -598,11 +623,14 @@ class CudaGraphManager:
         graph.
         """
         effective_loras = self._resolve_effective_loras(num_active_loras)
+        variant = self.lora_variant if effective_loras else ALL_VARIANT
         if self._graphs_captured and num_tokens > 0:
-            candidates = self._candidates.get((num_tokens, effective_loras), [])
+            candidates = self._candidates.get(
+                (num_tokens, effective_loras, variant), []
+            )
             if uniform_token_count is not None:
                 decode_descs = self._decode_descs.get(
-                    (uniform_token_count, effective_loras, num_ubatches), []
+                    (uniform_token_count, effective_loras, num_ubatches, variant), []
                 )
                 n = cdiv(num_tokens, uniform_token_count)
                 if n < len(decode_descs):
@@ -623,6 +651,7 @@ class CudaGraphManager:
             num_tokens=num_tokens,
             num_reqs=num_reqs,
             num_active_loras=effective_loras,
+            lora_variant=variant,
             num_ubatches=num_ubatches,
         )
 
@@ -708,7 +737,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         kv_cache_config: KVCacheConfig,
         pcp_manager: "PCPManager | None" = None,
         use_aux_hidden_state_outputs: bool = False,
-        lora_capture_hook: Callable[[int, int, int], None] | None = None,
+        lora_capture_hook: Callable[[int, int, int, str], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         pp_handler: "PPHandler | None" = None,
     ) -> None:
@@ -796,7 +825,9 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             # Set LoRA state before capture so kernels see correct adapters.
             if lora_capture_hook is not None:
-                lora_capture_hook(desc.num_active_loras, num_reqs, num_tokens)
+                lora_capture_hook(
+                    desc.num_active_loras, num_reqs, num_tokens, desc.lora_variant
+                )
 
             num_tokens_across_dp = (
                 torch.full((self.dp_size,), num_tokens, dtype=torch.int32, device="cpu")
@@ -889,6 +920,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                     batch_descriptor = BatchDescriptor(
                         num_tokens=num_tokens,
                         num_active_loras=desc.num_active_loras,
+                        # Must match the runtime key in model_runner.py.
+                        lora_variant=desc.lora_variant,
                     )
                 with set_forward_context(
                     attn_metadata,
