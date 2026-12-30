@@ -19,12 +19,12 @@ use super::{
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, OutputGrammarError};
 use crate::tool::json::{
     JsonToolCallConfig, JsonToolCallEvent, JsonToolCallWhitespace, JsonToolInput,
-    tool_call_header_event,
+    complete_tool_call, tool_call_header_event,
 };
 use crate::tool::{Tool, ToolCallDelta};
 use crate::unified::parsing_failed;
 use crate::utils::{
-    JsonObjectScanState, parse_buffered_event, safe_text_len_mul, take_json_object,
+    JsonObjectScanState, incomplete, parse_buffered_event, safe_text_len_mul, take_json_object,
 };
 
 const CONTENT_TEXT: &str = "<|content_text|>";
@@ -48,7 +48,13 @@ const IDLE_MARKERS: &[&str] = &[
     CONTENT_TOOL_ERROR,
     END_MESSAGE,
 ];
-const BLOCK_END_MARKERS: &[&str] = &[END_MESSAGE, CONTENT_MODEL_END_SAMPLING];
+/// Markers recognized while scanning reasoning text.
+const REASONING_MARKERS: &[&str] = &[
+    CONTENT_THINKING,
+    CONTENT_INVOKE_TOOL_JSON,
+    END_MESSAGE,
+    CONTENT_MODEL_END_SAMPLING,
+];
 /// Framing spellings that free thinking text in an output grammar excludes.
 const CONTROL_MARKERS: &[&str] = &[
     "<|endoftext|>",
@@ -90,6 +96,7 @@ enum InklingEvent {
     Header,
     ToolJsonStart,
     ToolJsonHeader { name: String },
+    ToolJsonComplete { name: String, arguments: String },
     ToolJsonArgs { complete: bool },
     BlockEnd,
 }
@@ -214,6 +221,17 @@ impl InklingUnifiedParser {
                     tool_index,
                     name: Some(name),
                     arguments: String::new(),
+                });
+            }
+            InklingEvent::ToolJsonComplete { name, arguments } => {
+                let tool_index = self.emitted_tool_count;
+                self.emitted_tool_count += 1;
+                self.active_tool_index = None;
+                self.mode = InklingMode::Idle;
+                output.push_call(ToolCallDelta {
+                    tool_index,
+                    name: Some(name),
+                    arguments,
                 });
             }
             InklingEvent::ToolJsonArgs { complete } => {
@@ -409,6 +427,7 @@ fn message_start_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent
 /// Parse an event while waiting for an Inkling message content kind.
 fn parse_message_header_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
     alt((
+        message_start_event,
         reasoning_start_event,
         text_start_event,
         tool_json_start_event,
@@ -419,14 +438,30 @@ fn parse_message_header_event(input: &mut InklingInput<'_>) -> ModalResult<Inkli
     .parse_next(input)
 }
 
-/// Parse an event inside a Inkling text block.
+/// Parse an event inside an Inkling text block.
 fn parse_text_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
-    alt((block_end_event, safe_text_event)).parse_next(input)
+    // Block openers implicitly close unterminated text.
+    alt((
+        block_end_event,
+        message_start_event,
+        reasoning_start_event,
+        text_start_event,
+        tool_json_start_event,
+        raw_text_start_event,
+        safe_text_event,
+    ))
+    .parse_next(input)
 }
 
-/// Parse an event inside a Inkling reasoning block.
+/// Parse an event inside an Inkling reasoning block.
 fn parse_reasoning_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
-    alt((block_end_event, safe_reasoning_event)).parse_next(input)
+    alt((
+        block_end_event,
+        reasoning_start_event,
+        tool_json_start_event,
+        safe_reasoning_event,
+    ))
+    .parse_next(input)
 }
 
 /// Parse a Inkling text start marker.
@@ -473,24 +508,51 @@ fn safe_header_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> 
     safe_text_len_mul(input, IDLE_MARKERS).map(|_| InklingEvent::Header)
 }
 
-/// Parse safe text before the end of a Inkling text block.
+/// Parse safe text before the next Inkling marker.
 fn safe_text_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
-    safe_text_len_mul(input, BLOCK_END_MARKERS).map(|_| InklingEvent::Text)
+    // A block opener can follow visible text in the same block, so every handled
+    // marker ends the scan.
+    safe_text_len_mul(input, IDLE_MARKERS).map(|_| InklingEvent::Text)
 }
 
-/// Parse safe reasoning before the end of a Inkling reasoning block.
+/// Parse safe reasoning before the next reasoning marker.
 fn safe_reasoning_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
-    safe_text_len_mul(input, BLOCK_END_MARKERS).map(|_| InklingEvent::Reasoning)
+    safe_text_len_mul(input, REASONING_MARKERS).map(|_| InklingEvent::Reasoning)
 }
 
-/// Parse a Inkling JSON tool-call header.
+/// Parse an Inkling JSON tool-call header.
 fn parse_tool_json_header_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
-    match tool_call_header_event(input, INKLING_TOOL_CONFIG)? {
-        JsonToolCallEvent::ToolCallHeader { function_name } => Ok(InklingEvent::ToolJsonHeader {
+    // Noncanonical member order, extra members before `args`, and omitted args
+    // need the complete wrapper before the name can be emitted.
+    alt((
+        parse_streaming_tool_json_header,
+        parse_tool_json_complete_event,
+    ))
+    .parse_next(input)
+}
+
+/// Parse the canonical name-first tool-call header so its name streams early.
+fn parse_streaming_tool_json_header(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
+    tool_call_header_event(input, INKLING_TOOL_CONFIG).map(|event| match event {
+        JsonToolCallEvent::ToolCallHeader { function_name } => InklingEvent::ToolJsonHeader {
             name: function_name,
-        }),
+        },
         _ => unreachable!("tool_call_header_event only emits ToolCallHeader"),
+    })
+}
+
+/// Parse a complete tool-call wrapper object followed by its block end marker.
+fn parse_tool_json_complete_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
+    ws0.parse_next(input)?;
+    let wrapper = **input;
+    let mut scan = JsonObjectScanState::default();
+    let len = take_json_object(input, &mut scan)?;
+    if !scan.complete() {
+        return incomplete();
     }
+    seq!(_: ws0, _: block_end_event).parse_next(input)?;
+    let (name, arguments) = complete_tool_call(&wrapper[..len], INKLING_TOOL_CONFIG)?;
+    Ok(InklingEvent::ToolJsonComplete { name, arguments })
 }
 
 /// Parse raw Inkling JSON tool-call argument bytes.
@@ -504,16 +566,39 @@ fn parse_tool_json_args_event(
     })
 }
 
-/// Parse the close of a Inkling JSON tool-call block.
+/// Parse the close of an Inkling JSON tool-call block.
 fn parse_tool_json_close_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
-    seq!(
-        _: ws0,
-        _: literal("}"),
-        _: ws0,
-        _: literal(END_MESSAGE),
-    )
-    .value(InklingEvent::BlockEnd)
-    .parse_next(input)
+    // Close the wrapper, skipping any extra members after `args`.
+    let text = **input;
+    let mut depth = 1usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (index, byte) in text.bytes().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if byte == b'\\' {
+                escape = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    input.next_slice(index + 1);
+                    seq!(_: ws0, _: block_end_event).parse_next(input)?;
+                    return Ok(InklingEvent::BlockEnd);
+                }
+            }
+            _ => {}
+        }
+    }
+    incomplete()
 }
 
 #[cfg(test)]
@@ -1182,5 +1267,126 @@ mod tests {
             commentary: None,
         });
         assert_matches!(result, Err(OutputGrammarError::UnsupportedRequest(_)));
+    }
+
+    fn collected_call(output: &UnifiedParserOutput) -> (Vec<String>, String) {
+        let calls = output.calls();
+        let names = calls.iter().filter_map(|call| call.name.clone()).collect::<Vec<_>>();
+        let arguments = calls.iter().map(|call| call.arguments.as_str()).collect::<String>();
+        (names, arguments)
+    }
+
+    #[test]
+    fn inkling_tool_call_without_args_defaults_empty_object() {
+        let output = collect_stream(&[
+            "<|message_model|>get_weather<|content_",
+            "invoke_tool_json|>{\"name\":\"get_weather\"}",
+            "<|content_model_end_sampling|>",
+        ]);
+        assert_eq!(output.normal_text(), "");
+        let (names, arguments) = collected_call(&output);
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(arguments, "{}");
+    }
+
+    #[test]
+    fn inkling_tool_call_arguments_before_name() {
+        let output = collect_stream(&[
+            "<|message_model|>get_weather<|content_invoke_tool_json|>",
+            "{\"args\":{\"city\":\"SF\"},\"name\":\"get_weather\"}",
+            "<|end_message|>",
+        ]);
+        assert_eq!(output.normal_text(), "");
+        let (names, arguments) = collected_call(&output);
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(arguments, "{\"city\":\"SF\"}");
+    }
+
+    #[test]
+    fn inkling_tool_call_preserves_raw_arguments_and_extra_member() {
+        let output = collect_stream(&[concat!(
+            "<|content_invoke_tool_json|>",
+            "{\"note\":{\"args\":{\"city\":\"Seattle\"}},",
+            "\"args\": { \"city\" : \"SF\" } ,\"name\":\"get_weather\"}",
+            "<|end_message|>",
+        )]);
+        let (names, arguments) = collected_call(&output);
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(arguments, "{ \"city\" : \"SF\" }");
+    }
+
+    #[test]
+    fn inkling_tool_call_with_extra_member_after_args() {
+        let output = collect_stream(&[
+            "<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"SF\"},",
+            "\"note\":\"x\"}",
+            "<|end_message|>",
+        ]);
+        let (names, arguments) = collected_call(&output);
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(arguments, "{\"city\":\"SF\"}");
+    }
+
+    #[test]
+    fn inkling_tool_call_end_sampling_closes_canonical_call() {
+        let output = collect_stream(&[concat!(
+            "<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"SF\"}}",
+            "<|content_model_end_sampling|>",
+        )]);
+        let (names, arguments) = collected_call(&output);
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(arguments, "{\"city\":\"SF\"}");
+    }
+
+    #[test]
+    fn inkling_tool_call_rejects_non_object_args_after_name() {
+        let mut parser = test_parser();
+        let error = parser
+            .parse_chunk(
+                "<|content_invoke_tool_json|>{\"args\":42,\"name\":\"get_weather\"}<|end_message|>",
+            )
+            .unwrap_err();
+        assert!(error.as_report().to_string().contains("valid JSON tool-call wrapper"));
+    }
+
+    #[test]
+    fn inkling_tool_call_after_unclosed_text_opener() {
+        let output = collect_stream(&[
+            "<|message_model|><|content_text|><|content_invoke_tool_json|>",
+            "{\"name\":\"get_weather\",\"args\":{}}<|end_message|>",
+        ]);
+        assert_eq!(output.normal_text(), "");
+        let (names, arguments) = collected_call(&output);
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(arguments, "{}");
+    }
+
+    #[test]
+    fn inkling_tool_call_after_text_before_marker() {
+        let output = collect_stream(&[concat!(
+            "<|message_model|><|content_text|>prefix",
+            "<|content_invoke_tool_json|>{\"name\":\"get_weather\",",
+            "\"args\":{\"city\":\"SF\"}}",
+            "<|end_message|>",
+        )]);
+        assert_eq!(output.normal_text(), "prefix");
+        let (names, arguments) = collected_call(&output);
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(arguments, "{\"city\":\"SF\"}");
+    }
+
+    #[test]
+    fn inkling_tool_call_after_reasoning_text_before_marker() {
+        let output = collect_stream(&[concat!(
+            "<|content_thinking|>thinking text",
+            "<|content_invoke_tool_json|>{\"name\":\"get_weather\",",
+            "\"args\":{\"city\":\"SF\"}}",
+            "<|end_message|>",
+        )]);
+        assert_eq!(output.reasoning_text(), "thinking text");
+        assert!(output.normal_text().is_empty());
+        let (names, arguments) = collected_call(&output);
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(arguments, "{\"city\":\"SF\"}");
     }
 }
