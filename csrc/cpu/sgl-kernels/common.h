@@ -360,8 +360,8 @@ inline void parallel_2d(int m, int n, int m_scale, int n_scale, const func_t& f)
         int64_t mx = mb_t * nb_t;
         int64_t cost = mx + static_cast<int64_t>(m_scale) * mb_t +
                        static_cast<int64_t>(n_scale) * nb_t;
-        float tile_m = static_cast<float>(m * m_w) / tm;
-        float tile_n = static_cast<float>(n * n_w) / tn;
+        float tile_m = static_cast<float>(m) * m_w / tm;
+        float tile_n = static_cast<float>(n) * n_w / tn;
         float aspect = tile_m > tile_n ? (tile_m / tile_n) : (tile_n / tile_m);
         if (cost < best_cost || (cost == best_cost && aspect < best_aspect)) {
           best_cost = cost;
@@ -557,27 +557,6 @@ struct Unroll<1> {
 template <typename T>
 inline T* conditional_data_ptr(const std::optional<at::Tensor>& opt) {
   return opt.has_value() ? opt.value().data_ptr<T>() : nullptr;
-}
-
-// Adapted from sglang: M blocking utilities for FP8 W8A8 kernels
-inline int64_t get_m_block(int64_t M) {
-  if (M <= 48) {
-    return M;
-  } else if (M < 64) {
-    return 32;
-  } else if (M < 96) {
-    return 64;
-  } else {
-    return 128;
-  }
-}
-
-inline std::tuple<bool, int64_t, int64_t, int64_t> get_m_blocking(int64_t M) {
-  bool parallel_on_M = M > 128;
-  int64_t block_m = get_m_block(M);
-  int64_t Mc = (M + block_m - 1) / block_m;
-  int64_t Mc_parallel = parallel_on_M ? Mc : 1;
-  return std::make_tuple(parallel_on_M, block_m, Mc, Mc_parallel);
 }
 
 #if defined(CPU_CAPABILITY_AVX512)

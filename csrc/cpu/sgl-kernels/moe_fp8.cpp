@@ -312,7 +312,8 @@ void shared_expert_fp8_kernel_impl(
 
   int64_t B_tmp_size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N);
 
-  parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+  const int n_scale = use_brgemm ? 2 : 0;
+  parallel_2d(MB, NB, 0, n_scale, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
 
     loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
@@ -401,11 +402,11 @@ void shared_expert_fp8_kernel_impl(
         add_mul_stub(out + m * K, C + m * BLOCK_N, fused_out_row, routed_scaling_factor, n_size);
       }
     });
-  });
 
-  if (use_brgemm) {
-    at::native::cpublas::brgemm_release();
-  }
+    if (use_brgemm) {
+      at::native::cpublas::brgemm_release();
+    }
+  });
 }
 
 #define INSTANTIATE_SHARED_EXPERT_FP8_TEMPLATE(TYPE)   \

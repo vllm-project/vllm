@@ -4,6 +4,7 @@
 // clang-format off
 
 #pragma once
+#include <cstring>
 #include "vec.h"
 
 template <typename scalar_t>
@@ -49,6 +50,12 @@ template <>
 inline void copy_stub<uint8_t>(uint8_t* __restrict__ out, const uint8_t* __restrict__ input, int64_t size) {
   // size might be 64x + 32
   std::memcpy(out, input, size * sizeof(uint8_t));
+}
+
+template <>
+inline void copy_stub<at::Float8_e4m3fn>(
+    at::Float8_e4m3fn* __restrict__ out, const at::Float8_e4m3fn* __restrict__ input, int64_t size) {
+  std::memcpy(out, input, size * sizeof(at::Float8_e4m3fn));
 }
 
 template <typename scalar_t, typename input_t>
