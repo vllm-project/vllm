@@ -116,6 +116,7 @@ def test_ihc_shards_rows_and_preserves_generation(
     if is_flash:
         config: HYV4Config | HYV4FlashConfig = HYV4FlashConfig(
             **base_config,
+            routed_expert_hidden_size=128,
             indexer_types=["full", "full"],
             mlp_layer_types=["dense", "sparse"],
             engram_layer_ids=[2],
