@@ -463,10 +463,12 @@ def _chunked_local_groups() -> list[KVCacheGroup]:
 
 
 def _chunked_local_tier(
-    blocks_per_chunk: int = 1, num_cpu_chunks: int = 64
+    blocks_per_chunk: int = 1,
+    num_cpu_chunks: int = 64,
+    groups: list[KVCacheGroup] | None = None,
 ) -> tuple[CPUOffloadingManager, Callable[[], OffloadingConnectorScheduler]]:
-    """A CPU tier of num_cpu_chunks chunks for _chunked_local_groups(), and a
-    factory of schedulers that share it."""
+    """A CPU tier of num_cpu_chunks chunks for groups (_chunked_local_groups()
+    by default), and a factory of schedulers that share it."""
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -478,7 +480,9 @@ def _chunked_local_tier(
     )
     kv_config = as_single_stage(
         KVCacheConfig(
-            num_blocks=64, kv_cache_tensors=[], kv_cache_groups=_chunked_local_groups()
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=groups or _chunked_local_groups(),
         )
     )
     spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
@@ -584,15 +588,22 @@ def test_chunked_local_commit_names_only_the_chunks_the_load_reads(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("blocks_per_chunk", [1, 3])
-def test_chunked_local_load_window_starts_at_the_attention_chunk(blocks_per_chunk):
+def test_chunked_local_load_starts_at_the_attention_chunk(blocks_per_chunk):
     _, new_scheduler = _chunked_local_tier(blocks_per_chunk)
-    window = new_scheduler().config.kv_group_configs[1].load_window_size_in_chunks
+    config = new_scheduler().config.kv_group_configs[1]
+
+    def chunks(num_tokens):
+        """The chunks that a hit of `num_tokens` reads."""
+        end = cdiv(num_tokens, 16 * blocks_per_chunk)
+        return list(range(config.load_start_chunk(num_tokens, 1000), end))
+
     if blocks_per_chunk == 1:
         # 64-token attention chunks over 16-token offload chunks
-        assert [window(n) for n in (64, 65, 80, 96, 127, 128)] == [0, 1, 1, 2, 4, 0]
+        assert [chunks(n) for n in (64, 65, 80, 96)] == [[], [4], [4], [4, 5]]
+        assert [chunks(n) for n in (127, 128)] == [[4, 5, 6, 7], []]
     else:
         # 48-token offload chunks: 64 and 128 fall inside a chunk
-        assert [window(n) for n in (64, 96, 128, 129, 144)] == [0, 1, 0, 1, 1]
+        assert [chunks(n) for n in (64, 96, 128, 129, 144)] == [[], [1], [], [2], [2]]
 
 
 @pytest.mark.cpu_test
@@ -616,6 +627,97 @@ def test_chunked_local_lookup_skips_chunks_before_the_attention_chunk(before):
     assert scheduler.get_num_new_matched_tokens(request, 0) == (96, True)
     committed = scheduler._req_status[request.request_id].load_sources
     assert set(committed) == set(full + local[4:])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("hole,num_hit_tokens", [(6, 96), (5, 80), (4, 64)])
+def test_chunked_local_lookup_keeps_the_prefix_of_the_attention_chunk(
+    hole, num_hit_tokens
+):
+    """A missing chunk ends the hit there: each boundary in an attention chunk
+    reads that chunk from its start, and its first boundary reads nothing."""
+    manager, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    # The last attention chunk is local[4:7].
+    request, full, local = _chunked_local_request(scheduler, 112)
+    _store_chunks(manager, (full, 0), (local[4:hole], 4), (local[hole + 1 :], hole + 1))
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (num_hit_tokens, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("with_dflash", [False, True])
+@pytest.mark.parametrize(
+    "blocks_per_chunk,num_tokens,num_stored,hit",
+    [
+        (1, 112, 3, (48, True)),
+        # A hit at 64 tokens ends with the attention chunk, so it reads nothing.
+        (1, 65, 4, (48, True)),
+        # A 48-token offload chunk is part of two attention chunks.
+        (3, 112, 1, (48, True)),
+        (3, 112, 0, (0, False)),
+    ],
+)
+def test_chunked_local_lookup_without_full_attention_skips_empty_loads(
+    blocks_per_chunk, num_tokens, num_stored, hit, with_dflash
+):
+    """No other group loads anything where a hit reads no chunked-local chunk,
+    so the lookup goes on to the attention chunk before it."""
+    groups = _chunked_local_groups()[1:]
+    if with_dflash:
+        attention = AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+        groups.append(
+            make_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(attention, sliding_window=16),
+            )
+        )
+    manager, new_scheduler = _chunked_local_tier(blocks_per_chunk, groups=groups)
+    scheduler = new_scheduler()
+    request = create_request(num_tokens=num_tokens, block_size=16)
+    scheduler.on_new_request(request)
+    hashes = request.block_hashes[blocks_per_chunk - 1 :: blocks_per_chunk]
+    local = [make_offload_key(h, 0) for h in hashes[:num_stored]]
+    if local:
+        _store_chunks(manager, (local, 0), tokens_per_chunk=16 * blocks_per_chunk)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == hit
+    if hit[1]:
+        committed = scheduler._req_status[request.request_id].load_sources
+        assert set(committed) == set(local[: hit[0] // (16 * blocks_per_chunk)])
+
+
+@pytest.mark.cpu_test
+def test_chunked_local_misses_ask_the_manager_in_batches():
+    """The lookup walks back over 14 missing attention chunks. It does not ask
+    the manager once for each."""
+    manager, new_scheduler = _chunked_local_tier(groups=_chunked_local_groups()[1:])
+    scheduler = new_scheduler()
+    request, local, _ = _chunked_local_request(scheduler, 960)
+    _store_chunks(manager, (local[:1], 0))
+
+    with patch.object(manager, "lookup", wraps=manager.lookup) as lookup:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
+    assert lookup.call_count <= 3
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("num_local_stored,hit", [(1, (48, True)), (0, (0, False))])
+def test_chunked_local_lookup_checks_an_offload_chunk_of_two_attention_chunks(
+    num_local_stored, hit
+):
+    """The boundary before a missing 48-token chunk is in the previous 64-token
+    attention chunk, so the hit there reads chunks the first pass skipped."""
+    manager, new_scheduler = _chunked_local_tier(blocks_per_chunk=3)
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 112, blocks_per_chunk=3)
+    _store_chunks(
+        manager, (full, 0), (local[:num_local_stored], 0), tokens_per_chunk=48
+    )
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == hit
 
 
 @pytest.mark.cpu_test
@@ -7284,7 +7386,7 @@ def test_two_groups_different_block_sizes(request_runner, async_scheduling: bool
 
 
 # ---------------------------------------------------------------------------
-# Unit tests for _maximal_prefix_lookup / _sliding_window_lookup
+# Unit tests for _maximal_prefix_lookup / _suffix_lookup
 # ---------------------------------------------------------------------------
 
 
@@ -7329,10 +7431,17 @@ def _sliding_lookup(
     """Scan `keys` with the whole-slice gap fetch a naive walk would use."""
     probe = scheduler_module._LookupProbe() if probe is None else probe
     results = {} if results is None else results
-    return sched._sliding_window_lookup(
-        keys,
-        window,
-        initial_window_size,
+
+    def load_start_chunk(num_tokens: int, _num_request_tokens: int) -> int:
+        size = window
+        if num_tokens == len(keys):
+            size = initial_window_size or window
+        return max(num_tokens - size, 0)
+
+    return sched._suffix_lookup(
+        MagicMock(),
+        scheduler_module._GroupScan(keys, 0, len(keys), len(keys)),
+        MagicMock(tokens_per_chunk=1, load_start_chunk=load_start_chunk),
         fetch_gap=lambda _: scheduler_module._ensure_results(
             sched.manager, results, keys, _EMPTY_REQ_CTX
         ),
@@ -7657,6 +7766,21 @@ class TestSlidingWindowLookup:
         )
         assert _sliding_lookup(sched, to_keys([1, 2, 3, 4]), 2) is None
 
+    @pytest.mark.parametrize(
+        ("retry", "expected"),
+        [
+            # The window [3, 4] needs the missing key 3 whatever becomes of 4.
+            (4, 2),
+            # The window [4, 5] can still be complete.
+            (5, None),
+        ],
+    )
+    def test_retry_behind_gap_defers_only_for_a_longer_hit(self, retry, expected):
+        results = dict.fromkeys([1, 2, 4, 5], LookupResult.HIT)
+        results[retry] = LookupResult.RETRY
+        sched = _make_scheduler_with_lookup(results)
+        assert _sliding_lookup(sched, to_keys(range(1, retry + 1)), 2) == expected
+
     def test_hit_pending_counts_as_hit(self):
         """HIT_PENDING counts toward the consecutive-hit streak."""
         sched = _make_scheduler_with_lookup(
@@ -7779,7 +7903,7 @@ def test_sliding_window_demand_is_store_reachable(
 ):
     """Every chunk the load path looks up must be one the store path keeps.
 
-    `is_store_reachable_swa_chunk` prunes chunks `_sliding_window_lookup` can
+    `is_store_reachable_swa_chunk` prunes chunks `_suffix_lookup` can
     never query, but the two mirror each other by hand: this pins the relation,
     where `test_is_store_reachable_swa_chunk` pins only the predicate's values.
     A looked-up key is a demanded key, since a secondary-tier hit queues a

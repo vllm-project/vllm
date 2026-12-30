@@ -792,29 +792,36 @@ class CPUOffloadingManager(OffloadingManager):
             if evicted is None:
                 return None
 
-            # cache-policy removes only idle chunks.
-            self._num_evictable_cache_chunks -= sum(c.num_slots for _, c in evicted)
-            assert self._num_evictable_cache_chunks >= 0
-
             now = monotonic()
+            lifetimes: list[float] = []
+            idle_times: list[float] = []
+            used_slots = unused_slots = 0
             for key, chunk in evicted:
-                self._chunk_stats.observe_histogram(
-                    CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
-                    now - chunk.ready_time,
-                    labelvalues=("eviction",),
-                )
+                lifetimes.append(now - chunk.ready_time)
                 if chunk.ever_used:
-                    self._chunk_stats.observe_histogram(
-                        CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT,
-                        now - chunk.last_demand_time,
-                    )
-                self._chunk_stats.increase_counter(
-                    CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
-                    chunk.num_slots,
-                    labelvalues=("true" if chunk.ever_used else "false",),
-                )
+                    used_slots += chunk.num_slots
+                    idle_times.append(now - chunk.last_demand_time)
+                else:
+                    unused_slots += chunk.num_slots
                 self._free_chunk(key, chunk)
                 to_evict.append(key)
+
+            self._num_evictable_cache_chunks -= used_slots + unused_slots
+            assert self._num_evictable_cache_chunks >= 0
+
+            self._chunk_stats.observe_histogram_batch(
+                CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
+                lifetimes,
+                labelvalues=("eviction",),
+            )
+            evictions = CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS
+            if used_slots:
+                self._chunk_stats.observe_histogram_batch(
+                    CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT, idle_times
+                )
+                self._chunk_stats.increase_counter(evictions, used_slots, ("true",))
+            if unused_slots:
+                self._chunk_stats.increase_counter(evictions, unused_slots, ("false",))
         self._add_removed_event(to_evict)
 
         chunks = self._allocate_chunks(keys_to_store)
