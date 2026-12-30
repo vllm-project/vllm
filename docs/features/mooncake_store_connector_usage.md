@@ -352,6 +352,41 @@ different KV cache specs.
 
 An instance that ignores `store_pp_size` uses the default keys.
 
+#### Packing multiple GPU KV blocks into one Store key
+
+Set `store_block_size` in `kv_connector_extra_config` to reduce the number
+of Store objects and lookup keys without changing the GPU block size or
+local prefix-cache granularity. For example, with `--block-size 64`:
+
+```json
+{
+    "kv_connector": "MooncakeStoreConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+        "store_block_size": 512
+    }
+}
+```
+
+Each layer range now stores eight 64-token blocks per object. The blocks
+need not be contiguous. Mamba states and groups with blocks of 512 tokens
+or more keep their original layouts. Packed keys include both the Store
+and physical block sizes, so deployments using different packing layouts
+do not reuse each other's packed objects.
+
+The trade-off is coarser external hits: only complete packs are stored,
+and external hits must align to both the scheduler and Store block sizes.
+For example, a 960-token shared prefix in a single group can reuse 512
+tokens from the Store. A local hit inside a pack is preserved: each receive
+thread reserves scratch space for one pack per packed group to discard
+overlapping bytes instead of overwriting shared blocks.
+
+Use a positive multiple of the hash block size and each smaller group's
+effective block size (after DCP). A positive `prefix_cache_retention_interval`
+must be a multiple of `store_block_size`. Packing is incompatible with
+partial hash hits, `store_tp_size`, `enable_store_tp_lcm`, and `store_chunk_size`.
+The latter splits a physical page into smaller chunks for Store TP sharing.
+
 **Proxy:**
 
 A disaggregation proxy routes requests between prefiller and decoder nodes.
@@ -498,6 +533,10 @@ reset waits at most 60 seconds.
 - `store_pp_size` (int | list[int]): Layer ranges of Store objects for sharing
   one Store across PP sizes, as a PP size or per-range layer counts. See
   [Sharing one Store across PP sizes](#sharing-one-store-across-pp-sizes). Unset by default.
+- `store_block_size` (int): Logical token granularity of Mooncake Store keys when
+  packing multiple smaller physical GPU KV blocks into a single Store object (e.g. `512`
+  with `--block-size 64` packs 8 GPU blocks per key). See
+  [Packing multiple GPU KV blocks into one Store key](#packing-multiple-gpu-kv-blocks-into-one-store-key). Unset by default.
 
 #### Automatic cache prefix
 

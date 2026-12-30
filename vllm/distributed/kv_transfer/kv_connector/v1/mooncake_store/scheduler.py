@@ -100,6 +100,10 @@ def _partial_tail_non_mamba_puts(
     for group_id, block_size in enumerate(block_sizes):
         if group_id in coord.mamba_group_ids:
             continue
+        # A BoundaryPut references one physical block. Never publish that
+        # block under a packed key, even for a sub-block Mamba handoff.
+        if block_size != coord.physical_block_sizes[group_id]:
+            continue
         group_blocks = req_meta.block_ids[group_id]
         for block_idx in range(start // block_size, cdiv(boundary, block_size)):
             if block_idx >= len(group_blocks):
@@ -176,6 +180,7 @@ class MooncakeStoreScheduler:
             self._store_coord = MooncakeStoreCoordinator.from_kv_cache_config(
                 kv_cache_config, vllm_config, self._block_size, self._hash_block_size
             )
+            self._block_size = self._store_coord.lcm_block_size
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
 
         self._kv_cache_manager: KVCacheManager | None = None

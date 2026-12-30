@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """External-store cache-hit coordinator for MooncakeStoreConnector."""
 
+import math
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
@@ -79,6 +80,7 @@ class MooncakeStoreCoordinator:
         retention_interval: int | None = None,
         enable_partial_hash_hits: bool = False,
         num_hash_lookahead_tokens: int = 0,
+        store_block_size: int | None = None,
     ) -> None:
         # Match core's alignment requirements for prefix-cacheable groups.
         assert all(
@@ -95,7 +97,54 @@ class MooncakeStoreCoordinator:
             for g in kv_cache_groups
             if g.prefix_cacheable
         ), "scheduler_block_size must be a multiple of each group's block_size"
-        self.kv_cache_groups = kv_cache_groups
+        # Only the Store projection changes. Block tables and transfer addresses
+        # still use the original (DCP-resolved) group sizes.
+        self.physical_block_sizes = tuple(g.block_size for g in kv_cache_groups)
+        self.kv_cache_groups = list(kv_cache_groups)
+        self.has_packed_groups = False
+        self.lcm_block_size = scheduler_block_size
+        if store_block_size is not None:
+            if type(store_block_size) is not int or store_block_size <= 0:
+                raise ValueError(
+                    "store_block_size must be a positive integer, "
+                    f"got {store_block_size!r}"
+                )
+            if store_block_size % hash_block_size != 0:
+                raise ValueError(
+                    f"store_block_size ({store_block_size}) must be a multiple of "
+                    f"hash_block_size ({hash_block_size})"
+                )
+            for i, g in enumerate(kv_cache_groups):
+                if not g.prefix_cacheable or is_mamba_group(g):
+                    continue
+                if g.block_size >= store_block_size:
+                    continue
+                if store_block_size % g.block_size:
+                    raise ValueError(
+                        f"store_block_size ({store_block_size}) must be a multiple "
+                        f"of group block_size ({g.block_size})"
+                    )
+                self.kv_cache_groups[i] = replace(g, block_size=store_block_size)
+                self.has_packed_groups = True
+            if self.has_packed_groups:
+                self.lcm_block_size = math.lcm(scheduler_block_size, store_block_size)
+            if (
+                self.has_packed_groups
+                and retention_interval is not None
+                and retention_interval > 0
+                and retention_interval % store_block_size != 0
+            ):
+                raise ValueError(
+                    f"prefix_cache_retention_interval ({retention_interval}) must "
+                    f"be a multiple of store_block_size ({store_block_size})"
+                )
+
+        if self.has_packed_groups and enable_partial_hash_hits:
+            raise ValueError(
+                "store_block_size packing is not supported with partial hash hits "
+                "(cache_hit_alignment_tokens < scheduler_block_size)"
+            )
+
         self.mamba_group_ids = {
             group_id
             for group_id, group in enumerate(kv_cache_groups)
@@ -103,7 +152,6 @@ class MooncakeStoreCoordinator:
         }
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.hash_block_size = hash_block_size
-        self.lcm_block_size = scheduler_block_size
         # Core's decision: whether hits land on the hash unit, below the block.
         self.enable_partial_hash_hits = enable_partial_hash_hits
         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
@@ -128,7 +176,12 @@ class MooncakeStoreCoordinator:
         """
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         alignment = kv_cache_config.cache_hit_alignment_tokens
-        return cls(
+        extra_config = (
+            vllm_config.kv_transfer_config.kv_connector_extra_config
+            if vllm_config.kv_transfer_config is not None
+            else {}
+        )
+        coord = cls(
             [
                 replace(
                     group, block_size=resolve_dcp_kv_block_size(group, dcp_world_size)
@@ -142,7 +195,18 @@ class MooncakeStoreCoordinator:
             enable_partial_hash_hits=(
                 alignment is not None and alignment < scheduler_block_size
             ),
+            store_block_size=extra_config.get("store_block_size"),
         )
+        if coord.has_packed_groups and (
+            extra_config.get("store_tp_size") is not None
+            or extra_config.get("enable_store_tp_lcm") is True
+            or extra_config.get("store_chunk_size") is not None
+        ):
+            raise ValueError(
+                "store_block_size cannot be combined with store_tp_size, "
+                "enable_store_tp_lcm or store_chunk_size"
+            )
+        return coord
 
     def align_lookup_length(self, length: int) -> int:
         alignment = (
@@ -171,7 +235,7 @@ class MooncakeStoreCoordinator:
         cached_block_pool: ExternalCachedBlockPool,
     ) -> tuple[tuple[list[bool], ...], int]:
         """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
-        group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
+        group `g` populates Store block `i` (e.g. SWA and Mamba tail-only);
         recv-side callers skip False slots.
         """
         blocks_per_group, hit_length = self._find_hit_blocks(
@@ -189,7 +253,7 @@ class MooncakeStoreCoordinator:
         token_len: int,
     ) -> tuple[list[bool], ...]:
         """Per-group load masks: `mask[g][i]` is True iff group `g`'s
-        spec would populate physical block `i` at length `token_len`
+        spec would populate Store block `i` at length `token_len`
         (e.g. SWA / Mamba tail-only).
         """
         masks, _ = self.find_longest_cache_hit(
@@ -207,12 +271,12 @@ class MooncakeStoreCoordinator:
     ) -> tuple[list[bool] | None, ...]:
         """Per-group store masks for the suffix starting at `start_token`.
 
-        `mask[g][i]` is True iff the i-th physical block of group `g` *after*
+        `mask[g][i]` is True iff the i-th Store block of group `g` *after*
         `start_token` should be written to the store so a future cache hit
         can consume it. `None` is the all-True sentinel for the suffix.
 
         Reuses the engine's `SingleTypeKVCacheManager.reachable_block_mask`
-        so the store retains exactly the blocks the local prefix cache would.
+        with the per-group Store block sizes.
 
         Mamba groups are all-False; checkpoint block IDs arrive through
         `SchedulerOutput.kv_connector_block_state.boundary_state_offloads`.
@@ -231,7 +295,7 @@ class MooncakeStoreCoordinator:
     ) -> tuple[list[bool] | None, ...]:
         """Per-group lookup masks.
 
-        `mask[g][i]` is True iff physical block `i` of group `g` should be
+        `mask[g][i]` is True iff Store block `i` of group `g` should be
         looked up as an aligned hit boundary. `None` is the all-True
         sentinel.
         """

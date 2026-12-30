@@ -1254,8 +1254,12 @@ def test_store_sending_thread_retries_skipped_range_after_pressure():
 def _resolve_partial_tail(thread, req: ReqMeta) -> ReqMeta:
     """Add the tail's non-Mamba puts as the scheduler does before the worker."""
     req.boundary_puts = [BoundaryPut(*put) for put in req.boundary_puts or []]
+    # These partial-hit fixtures can swap in a TP layout after thread creation.
+    # Store chunks may split a block, but none of these groups packs blocks.
+    physical_sizes = tuple(db.store_layout.block_size for db in thread.token_databases)
+    thread.coord.physical_block_sizes = physical_sizes
     req.boundary_puts[:0] = _partial_tail_non_mamba_puts(
-        thread.coord, req, [db.store_layout.block_size for db in thread.token_databases]
+        thread.coord, req, physical_sizes
     )
     return req
 
@@ -7345,3 +7349,172 @@ def test_shared_mla_keys_isolate_incompatible_layouts(
         if base.token_dbs[g].store_layout.key_for(0, h)
         != other.token_dbs[g].store_layout.key_for(0, h)
     } == changed_groups
+
+
+class _InMemoryMultiBufferStore:
+    """In-memory fake Mooncake store supporting multi-buffer RDMA PUT/GET."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.registered: list[tuple[int, int]] = []
+        self.get_errors: dict[str, int] = {}
+
+    def register_buffer(self, addr: int, length: int) -> int:
+        self.registered.append((addr, length))
+        return 0
+
+    def batch_is_exist(self, keys: list[str]) -> list[int]:
+        return [1 if k in self.objects else 0 for k in keys]
+
+    def batch_probe_key(self, keys: list[str]) -> list[int]:
+        return self.batch_is_exist(keys)
+
+    def batch_put_from_multi_buffers(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        _replicate_config: object = None,
+    ) -> list[int]:
+        results: list[int] = []
+        for k, k_addrs, k_sizes in zip(keys, addrs, sizes, strict=True):
+            buf = b"".join(
+                ctypes.string_at(a, s) for a, s in zip(k_addrs, k_sizes, strict=True)
+            )
+            self.objects[k] = buf
+            results.append(0)
+        return results
+
+    def batch_get_into_multi_buffers(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+    ) -> list[int]:
+        results: list[int] = []
+        for k, k_addrs, k_sizes in zip(keys, addrs, sizes, strict=True):
+            if k in self.get_errors or k not in self.objects:
+                results.append(self.get_errors.get(k, -1))
+                continue
+            data = self.objects[k]
+            assert sum(k_sizes) == len(data), (
+                f"Object size mismatch for {k}: {sum(k_sizes)} != {len(data)}"
+            )
+            offset = 0
+            for a, s in zip(k_addrs, k_sizes, strict=True):
+                assert any(p <= a and a + s <= p + n for p, n in self.registered)
+                ctypes.memmove(a, data[offset : offset + s], s)
+                offset += s
+            results.append(len(data))
+        return results
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("selective", [False, True])
+def test_worker_store_block_size_packed_round_trip_and_safety(
+    pp_stage_worker, monkeypatch, selective
+):
+    """Only complete packs are reusable, and a load must preserve local blocks."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", str(int(selective)))
+    w = pp_stage_worker(1, 0, {"store_block_size": 64})
+    store = _InMemoryMultiBufferStore()
+    w.store.register_buffer.side_effect = store.register_buffer
+    w.store.batch_is_exist.side_effect = store.batch_is_exist
+    w.store.batch_probe_key.side_effect = store.batch_probe_key
+    w.store.batch_put_from_multi_buffers.side_effect = (
+        store.batch_put_from_multi_buffers
+    )
+    w.store.batch_get_into_multi_buffers.side_effect = (
+        store.batch_get_into_multi_buffers
+    )
+    caches = {
+        f"model.layers.{i}.self_attn.attn": torch.randint(
+            0, 250, (10, 2, 16, 8), dtype=torch.uint8
+        )
+        for i in range(2)
+    }
+    with patch.object(worker.KVTransferThread, "start", lambda t: t.ready_event.set()):
+        w.register_kv_caches(caches)
+    sender, receiver = w.kv_send_thread, w.kv_recv_threads[0]
+    service = w.store_service
+    layout = w.token_dbs[0].store_layout
+    hashes = [BlockHash(bytes([i + 1]) * 4) for i in range(8)]
+    src_blocks = [5, 3, 1, 7, 8, 2, 4, 6]
+    original = {k: v.clone() for k, v in caches.items()}
+    save_meta = ReqMeta(
+        req_id="req-save",
+        token_len_chunk=128,
+        block_hashes=hashes,
+        block_ids=(src_blocks,),
+        can_save=True,
+        store_job_id=1,
+    )
+    _run_store_req(sender, save_meta)
+    assert set(store.objects) == {layout.key_for(0, hashes[i]) for i in (3, 7)}
+    assert all("@pack:64@physical:16" in key for key in store.objects)
+    assert _lookup(w, 129, hashes).hit_length == 128
+    assert _lookup(w, 128, hashes).hit_length == 64
+    assert w.store.batch_probe_key.called == selective
+
+    # A null source block makes the entire pack unavailable.
+    hashes_null = [BlockHash(bytes([0x50 + i]) * 4) for i in range(4)]
+    null_meta = ReqMeta(
+        req_id="req-null",
+        token_len_chunk=64,
+        block_hashes=hashes_null,
+        block_ids=([1, NULL_BLOCK_ID, 2, 3],),
+        can_save=True,
+        store_job_id=2,
+    )
+    _run_store_req(sender, null_meta)
+    assert len(store.objects) == 2
+
+    # The first two blocks already hit in HBM. Block 9 is a canary.
+    dst_blocks = [1, 2, 8, 7, 6, 5, 4, 3]
+    for cache in caches.values():
+        cache[1].fill_(0xF1)
+        cache[2].fill_(0xF2)
+        cache[9].fill_(0xF9)
+        for bid in dst_blocks[2:]:
+            cache[bid].zero_()
+
+    load_meta = ReqMeta(
+        req_id="req-load",
+        token_len_chunk=0,
+        block_hashes=hashes,
+        block_ids=(dst_blocks,),
+        load_spec=LoadSpec(
+            vllm_cached_tokens=32,
+            kvpool_cached_tokens=128,
+            can_load=True,
+            token_len=128,
+        ),
+    )
+    service.load_queue.put(load_meta)
+    receiver._handle_request(service.load_queue.get())
+    assert receiver.get_and_clear_block_ids_with_load_errors() == set()
+    for name, cache in caches.items():
+        assert torch.all(cache[1] == 0xF1)
+        assert torch.all(cache[2] == 0xF2)
+        assert torch.all(cache[9] == 0xF9)
+        for s_bid, d_bid in zip(src_blocks[2:], dst_blocks[2:], strict=True):
+            assert torch.equal(cache[d_bid], original[name][s_bid])
+
+    # Both an error and a short GET invalidate all affected destinations,
+    # but not blocks already shared by the local cache.
+    for idx, result, failed_blocks in [(3, -1, {8, 7}), (7, 1, {6, 5, 4, 3})]:
+        store.get_errors = {layout.key_for(0, hashes[idx]): result}
+        service.load_queue.put(load_meta)
+        receiver._handle_request(service.load_queue.get())
+        assert receiver.get_and_clear_block_ids_with_load_errors() == failed_blocks
+        assert receiver.get_and_clear_failed_requests() == {"req-load"}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "conflict",
+    [{"store_tp_size": 4}, {"enable_store_tp_lcm": True}, {"store_chunk_size": 8}],
+)
+def test_worker_rejects_store_block_size_conflict(pp_stage_worker, conflict):
+    with pytest.raises(ValueError, match="store_block_size cannot be combined"):
+        pp_stage_worker(1, 0, {"store_block_size": 64, **conflict})
