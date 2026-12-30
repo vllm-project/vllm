@@ -19,14 +19,22 @@ import stat
 import struct
 import tempfile
 from contextlib import suppress
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Literal, NamedTuple
 
 import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 import vllm.version
-from vllm.config import CacheConfig, KernelConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    AttentionConfig,
+    CacheConfig,
+    EngramConfig,
+    KernelConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.config.utils import normalize_value
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.platforms import current_platform
@@ -36,6 +44,7 @@ from vllm.preload.ipc_backends.serial_utils import (
     SharedFileDescriptor,
     _recv_exact,
 )
+from vllm.preload.utils import get_engine_dp_placement
 from vllm.utils.hashing import safe_hash
 
 SOCKET_DIR_TEMPLATE = "vllm_weight_cache_{uid}"
@@ -45,7 +54,7 @@ VAULT_SOCKET_NAME = "vllm_weight_vault.sock"
 # is authenticated before any payload is decoded, so that plane must not be
 # pickle: recv_msg would deserialize attacker-controlled bytes before the
 # token is ever compared. JSON carries everything a cross-host seed needs:
-# warmup cache tables, the flat cache-key dataclass, storage manifests, and
+# warmup cache tables, the cache-key dataclass, storage manifests, and
 # an RDMA seed (a session string plus integer regions).
 MAX_JSON_MSG_SIZE = 1 << 26
 
@@ -316,142 +325,223 @@ def hash_checkpoint(model: str) -> str | None:
     return hasher.hexdigest()
 
 
+def resolve_checkpoint(model_config: ModelConfig) -> str:
+    """Identify a checkpoint by its safetensors header hash or fallback path."""
+    path = getattr(model_config, "model_weights", None) or model_config.model
+    return hash_checkpoint(path) or path
+
+
 @dataclass(frozen=True, slots=True)
-class WeightCacheKey:
-    """Fingerprint of the cached weights.
-
-    Any mismatch between the daemon's and the engine's fingerprint means the
-    cached weights cannot be reused and the engine must load from disk.
-    """
-
-    checkpoint: str
-    model_arch: str
-    tp_size: int
-    tp_rank: int
-    dtype: str
-    quantization: str | None
-    quant_config_hash: str
-    rope_parameters_hash: str
-    kv_cache_dtype: str
-    kv_cache_dtype_skip_layers: tuple[str, ...]
-    revision: str | None
-    vllm_version: str
-    pp_size: int = 1
-    pp_rank: int = 0
+class ModelKey:
+    checkpoint: str = ""
+    arch: str = ""
+    revision: str | None = None
+    dtype: str = ""
+    quantization: str | None = None
+    quant_config_hash: str = ""
+    rope_parameters_hash: str = ""
     is_draft: bool = False
-    """Daemon group the weights come from; False is the target model."""
-    dp_size: int = 1
-    dp_rank: int = 0
-    enable_expert_parallel: bool = False
-    expert_placement_strategy: str = "linear"
-    moe_backend: str = "auto"
-    """Kernel backends pick the processed weight layout (e.g. shuffled or
-    repacked), so weights processed for one backend are wrong for another."""
-    linear_backend: str = "auto"
-    linear_backend_per_quant: tuple[tuple[str, str], ...] = ()
-    sliding_window_cache_dtype: str | None = None
     language_model_only: bool = False
     mm_encoder_only: bool = False
     mm_disabled_modalities: tuple[str, ...] = ()
-    """With the two flags above, decides which components (e.g. the vision
-    tower) are built; skipped ones are absent from the daemon's export."""
-    engram_cpu_offload: bool = False
-    engram_dp_shared_memory: bool = False
-    engram_embedding_across_dp: bool = False
-    indexer_kv_dtype: str = "auto"
-    kv_cache_dtype_per_layer: tuple[tuple[int, str], ...] = ()
 
     @classmethod
-    def from_model_config(
-        cls,
-        model_config: ModelConfig,
-        tp_size: int,
-        tp_rank: int,
-        *,
-        cache_config: CacheConfig,
-        pp_size: int = 1,
-        pp_rank: int = 0,
-        is_draft: bool = False,
-        dp_size: int = 1,
-        dp_rank: int = 0,
-        enable_expert_parallel: bool = False,
-        expert_placement_strategy: str = "linear",
-        kernel_config: KernelConfig | None = None,
-        engram_cpu_offload: bool = False,
-        engram_dp_shared_memory: bool = False,
-        engram_embedding_across_dp: bool = False,
-        indexer_kv_dtype: str = "auto",
-    ) -> "WeightCacheKey":
-        """Build the fingerprint for a model configuration.
-
-        Must be called before weight loading: process_weights_after_loading
-        may mutate hf_config.quantization_config, which would change the hash
-        between the daemon and the engine.
-
-        The checkpoint is identified by a hash of its safetensors metadata when
-        the weights are available locally, so a daemon and engine referencing
-        identical weights in different directories still match; otherwise it
-        falls back to the model path.
-        """
+    def from_config(
+        cls, model_config: ModelConfig, *, is_draft: bool = False
+    ) -> "ModelKey":
         hf_config = model_config.hf_config
-        arch = ",".join(getattr(hf_config, "architectures", None) or [])
-        quant_config = getattr(hf_config, "quantization_config", None)
-        checkpoint = hash_checkpoint(model_config.model) or model_config.model
-        kernel_config = kernel_config or KernelConfig()
-        linear_backend_per_quant = tuple(
-            sorted((kernel_config.linear_backend_per_quant or {}).items())
-        )
         mm_config = model_config.multimodal_config
         mm_limits = mm_config.limit_per_prompt if mm_config else {}
         return cls(
-            checkpoint=checkpoint,
-            model_arch=arch,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            pp_size=pp_size,
-            pp_rank=pp_rank,
+            checkpoint=resolve_checkpoint(model_config),
+            arch=",".join(getattr(hf_config, "architectures", None) or []),
+            revision=model_config.revision,
             dtype=str(model_config.dtype),
             quantization=model_config.quantization,
             quant_config_hash=_hash_quant_config(
-                quant_config=quant_config,
+                quant_config=getattr(hf_config, "quantization_config", None),
                 runtime_quant_config=model_config.quantization_config,
             ),
             rope_parameters_hash=hash_rope_parameters(model_config),
-            kv_cache_dtype=cache_config.cache_dtype,
-            kv_cache_dtype_skip_layers=tuple(
-                sorted(set(cache_config.kv_cache_dtype_skip_layers))
-            ),
-            sliding_window_cache_dtype=cache_config.sliding_window_cache_dtype,
-            revision=model_config.revision,
-            vllm_version=vllm.version.__version__,
             is_draft=is_draft,
-            dp_size=dp_size,
-            dp_rank=dp_rank,
-            enable_expert_parallel=enable_expert_parallel,
-            expert_placement_strategy=expert_placement_strategy,
-            moe_backend=kernel_config.moe_backend,
-            linear_backend=kernel_config.linear_backend,
-            linear_backend_per_quant=linear_backend_per_quant,
             language_model_only=bool(mm_config and mm_config.language_model_only),
             mm_encoder_only=bool(mm_config and mm_config.mm_encoder_only),
             mm_disabled_modalities=tuple(
                 sorted(m for m, opts in mm_limits.items() if opts.count == 0)
             ),
-            engram_cpu_offload=engram_cpu_offload,
-            engram_dp_shared_memory=engram_dp_shared_memory,
-            engram_embedding_across_dp=engram_embedding_across_dp,
-            indexer_kv_dtype=indexer_kv_dtype,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ParallelKey:
+    tp_size: int = 1
+    tp_rank: int = 0
+    pp_size: int = 1
+    pp_rank: int = 0
+    dp_size: int = 1
+    dp_rank: int = 0
+    enable_expert_parallel: bool = False
+    expert_placement_strategy: str = "linear"
+
+    @classmethod
+    def from_config(
+        cls,
+        parallel_config: ParallelConfig,
+        *,
+        dp_size: int | None = None,
+        dp_rank: int | None = None,
+        is_draft: bool = False,
+    ) -> "ParallelKey":
+        tp_size = parallel_config.tensor_parallel_size
+        rank = parallel_config.rank
+        return cls(
+            tp_size=tp_size,
+            tp_rank=rank % tp_size,
+            pp_size=1 if is_draft else parallel_config.pipeline_parallel_size,
+            pp_rank=0 if is_draft else rank // tp_size,
+            dp_size=(
+                parallel_config.data_parallel_size if dp_size is None else dp_size
+            ),
+            dp_rank=(
+                parallel_config.data_parallel_rank if dp_rank is None else dp_rank
+            ),
+            enable_expert_parallel=parallel_config.enable_expert_parallel,
+            expert_placement_strategy=parallel_config.expert_placement_strategy,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CacheKey:
+    kv_cache_dtype: str = "auto"
+    kv_cache_dtype_skip_layers: tuple[str, ...] = ()
+    kv_cache_dtype_per_layer: tuple[tuple[int, str], ...] = ()
+    sliding_window_cache_dtype: str | None = None
+    indexer_kv_dtype: str = "auto"
+
+    @classmethod
+    def from_config(
+        cls,
+        cache_config: CacheConfig,
+        attention_config: AttentionConfig | None = None,
+    ) -> "CacheKey":
+        return cls(
+            kv_cache_dtype=cache_config.cache_dtype,
+            kv_cache_dtype_skip_layers=tuple(
+                sorted(set(cache_config.kv_cache_dtype_skip_layers))
+            ),
             kv_cache_dtype_per_layer=tuple(
                 sorted(cache_config.resolved_kv_cache_dtype_per_layer.items())
             ),
+            sliding_window_cache_dtype=cache_config.sliding_window_cache_dtype,
+            indexer_kv_dtype=(
+                attention_config.indexer_kv_dtype
+                if attention_config is not None
+                else "auto"
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class KernelKey:
+    """Kernel backends pick the processed weight layout (e.g. shuffled or
+    repacked), so weights processed for one backend are wrong for another."""
+
+    moe_backend: str = "auto"
+    linear_backend: str = "auto"
+    linear_backend_per_quant: tuple[tuple[str, str], ...] = ()
+
+    @classmethod
+    def from_config(cls, kernel_config: KernelConfig | None) -> "KernelKey":
+        if kernel_config is None:
+            return cls()
+        return cls(
+            moe_backend=kernel_config.moe_backend,
+            linear_backend=kernel_config.linear_backend,
+            linear_backend_per_quant=tuple(
+                sorted((kernel_config.linear_backend_per_quant or {}).items())
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EngramKey:
+    cpu_offload: bool = False
+    dp_shared_memory: bool = False
+    embedding_across_dp: bool = False
+
+    @classmethod
+    def from_config(cls, engram_config: EngramConfig | None) -> "EngramKey":
+        if engram_config is None:
+            return cls()
+        return cls(
+            cpu_offload=bool(engram_config.cpu_offload),
+            dp_shared_memory=bool(engram_config.dp_shared_memory),
+            embedding_across_dp=bool(engram_config.embedding_across_dp),
+        )
+
+
+def _mismatched_fields(left: Any, right: Any, prefix: str = "") -> list[str]:
+    mismatched: list[str] = []
+    for f in fields(left):
+        a, b = getattr(left, f.name), getattr(right, f.name)
+        if a == b:
+            continue
+        path = f"{prefix}{f.name}"
+        if is_dataclass(a) and is_dataclass(b):
+            mismatched.extend(_mismatched_fields(a, b, f"{path}."))
+        else:
+            mismatched.append(path)
+    return mismatched
+
+
+@dataclass(frozen=True, slots=True)
+class WeightCacheKey:
+    """Fingerprint of the cached weights, grouped by owning config.
+
+    Any mismatch between the daemon's and the engine's fingerprint means the
+    cached weights cannot be reused and the engine must load from disk.
+    """
+
+    vllm_version: str = ""
+    model: ModelKey = field(default_factory=ModelKey)
+    parallel: ParallelKey = field(default_factory=ParallelKey)
+    cache: CacheKey = field(default_factory=CacheKey)
+    kernel: KernelKey = field(default_factory=KernelKey)
+    engram: EngramKey = field(default_factory=EngramKey)
+
+    @classmethod
+    def from_vllm_config(
+        cls,
+        vllm_config: VllmConfig,
+        model_config: ModelConfig | None = None,
+        *,
+        is_draft: bool = False,
+    ) -> "WeightCacheKey":
+        """Build the fingerprint for this rank's shard from `vllm_config`.
+
+        Must be called before weight loading: process_weights_after_loading
+        may mutate hf_config.quantization_config, which would change the hash.
+        """
+        target_model_config = model_config or vllm_config.model_config
+        parallel_config = vllm_config.parallel_config
+        dp_size, dp_rank = get_engine_dp_placement(
+            vllm_config, parallel_config.data_parallel_rank
+        )
+        return cls(
+            vllm_version=vllm.version.__version__,
+            model=ModelKey.from_config(target_model_config, is_draft=is_draft),
+            parallel=ParallelKey.from_config(
+                parallel_config, dp_size=dp_size, dp_rank=dp_rank, is_draft=is_draft
+            ),
+            cache=CacheKey.from_config(
+                vllm_config.cache_config, vllm_config.attention_config
+            ),
+            kernel=KernelKey.from_config(vllm_config.kernel_config),
+            engram=EngramKey.from_config(vllm_config.engram_config),
         )
 
     def mismatched_fields(self, other: "WeightCacheKey") -> list[str]:
-        return [
-            f.name
-            for f in fields(self)
-            if getattr(self, f.name) != getattr(other, f.name)
-        ]
+        return _mismatched_fields(self, other)
 
 
 class WeightCacheState(NamedTuple):

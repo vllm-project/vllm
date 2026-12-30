@@ -17,13 +17,13 @@ from vllm.distributed.parallel_state import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
-from vllm.preload.protocol import WeightCacheState, check_weight_cache_loader_support
-from vllm.preload.transport import SeedConfig, SeedTransport
-from vllm.preload.utils import (
-    build_weight_cache_key,
-    collect_tensors,
-    export_model_attrs,
+from vllm.preload.protocol import (
+    WeightCacheKey,
+    WeightCacheState,
+    check_weight_cache_loader_support,
 )
+from vllm.preload.transport import SeedConfig, SeedTransport
+from vllm.preload.utils import collect_tensors, export_model_attrs
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
@@ -83,12 +83,12 @@ class ModelShareEngine:
                 adopt_timeout_s=compile_cache_adopt_timeout_s,
             ),
         ]
-        self.cache_key = build_weight_cache_key(
+        self.cache_key = WeightCacheKey.from_vllm_config(
             vllm_config, model_config, is_draft=is_draft
         )
         self.seed = WeightShardSeed(
             cache_key=self.cache_key,
-            model_name=model_config.model,
+            model_name=model_config.model_weights or model_config.model,
             global_rank=global_rank,
             role=role,
             device_index=device_index,
