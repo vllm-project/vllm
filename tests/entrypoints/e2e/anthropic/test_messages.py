@@ -20,6 +20,8 @@ def server():
         "2048",
         "--enforce-eager",
         "--enable-prompt-tokens-details",
+        "--reasoning-effort-map",
+        '{"medium":"off"}',
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         "hermes",
@@ -48,6 +50,34 @@ async def test_simple_messages(client: anthropic.AsyncAnthropic):
     assert resp.role == "assistant"
 
     print(f"Anthropic response: {resp.model_dump_json()}")
+
+
+@pytest.mark.asyncio
+async def test_disabled_thinking_overrides_low_effort(client: anthropic.AsyncAnthropic):
+    """A deliberately disabled effort must not make the probe fall back to low."""
+
+    async def input_tokens(effort: str, thinking: str | None = None) -> int:
+        body = {"output_config": {"effort": effort}}
+        if thinking is not None:
+            body["thinking"] = {"type": thinking}
+        response = await client.messages.create(
+            model="claude-3-7-sonnet-latest",
+            max_tokens=1,
+            messages=[{"role": "user", "content": "Hi"}],
+            extra_body=body,
+        )
+        usage = response.usage
+        return (
+            usage.input_tokens
+            + (usage.cache_creation_input_tokens or 0)
+            + (usage.cache_read_input_tokens or 0)
+        )
+
+    low = await input_tokens("low")
+    disabled = await input_tokens("medium")
+    assert disabled > low  # Qwen3 closes the empty thinking block in the prompt.
+    assert await input_tokens("low", "disabled") == disabled
+    assert await input_tokens("low", "between_tools") == disabled
 
 
 @pytest.mark.asyncio
