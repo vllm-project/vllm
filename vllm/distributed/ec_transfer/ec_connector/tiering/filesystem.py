@@ -763,13 +763,10 @@ class ECFileSystemTierManager:
     def _evict_to_capacity(self, required_bytes: int = 0) -> bool:
         target_bytes = self._capacity_bytes - required_bytes
         # Pending deletes will free space, but cannot fund a write until confirmed.
-        while (
-            self._invalid_keys - self._deleting_keys
-            or self._used_bytes + self._reserved_write_bytes > target_bytes
-        ):
-            needs_capacity = (
-                self._used_bytes + self._reserved_write_bytes > target_bytes
-            )
+        while True:
+            needs_capacity = self.used_bytes - self._pending_delete_bytes > target_bytes
+            if not (needs_capacity or self._invalid_keys - self._deleting_keys):
+                break
             victim: tuple[str, ECFileEntry] | None = None
             for cache_key, indexed_entry in self._entries.items():
                 if (
