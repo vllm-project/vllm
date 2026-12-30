@@ -32,6 +32,7 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import (
@@ -429,6 +430,43 @@ class InternS1MultiModalProcessor(BaseMultiModalProcessor[InternS1ProcessingInfo
         return self._finalize_hf_mm_data(
             hf_data, hf_kwargs, passthrough_data, processed_data
         )
+
+    def validate_preprocessed_item(
+        self,
+        modality: str,
+        item: MultiModalKwargsItem,
+        *,
+        placeholder_length: int,
+        metadata_only: bool,
+        allow_metadata_only: bool,
+    ) -> None:
+        super().validate_preprocessed_item(
+            modality,
+            item,
+            placeholder_length=placeholder_length,
+            metadata_only=metadata_only,
+            allow_metadata_only=allow_metadata_only,
+        )
+        if "pixel_values" in item:
+            expected = self.info.get_hf_processor().image_token_id
+            key = "image_token_id"
+        elif "pixel_values_videos" in item:
+            vocab = self.info.get_tokenizer().get_vocab()
+            expected = vocab[self.info.get_hf_processor().video_token]
+            key = "video_token_id"
+        else:
+            return
+
+        # The model reads this as an integer and stops the engine otherwise
+        elem = item.get(key)
+        if not (
+            elem is not None
+            and isinstance(token_id := elem.data, torch.Tensor)
+            and token_id.dtype == torch.int64
+            and token_id.numel() == 1
+            and token_id.item() == expected
+        ):
+            raise ValueError(f"{key} must be {expected}")
 
     def _get_mm_fields_config(
         self,
