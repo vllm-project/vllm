@@ -101,6 +101,10 @@ Historically, metrics were collected in the engine core process and multiprocess
 
 More recently, metrics are collected in the API server process and multiprocess mode is only used when `--api-server-count > 1`. See <https://github.com/vllm-project/vllm/pull/17546> and details on [API server scale-out](../serving/data_parallel_deployment.md#internal-load-balancing).
 
+For a Python snapshot across API workers sharing a Prometheus directory, call
+`get_metrics_snapshot(registry=get_prometheus_registry())` with the registry
+from `vllm.v1.metrics.prometheus`. Other calls continue to read the local registry.
+
 ### Built in Python/Process Metrics
 
 The following metrics are supported by default by `prometheus_client`, but they are not exposed when multiprocess mode is used:
