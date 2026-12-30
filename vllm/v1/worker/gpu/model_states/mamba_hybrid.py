@@ -115,6 +115,11 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+        self.postprocess_writes_kv = (
+            self._use_replayssm_trackers
+            or self.recoverssm is not None
+            or (self.prefix_caching and self.num_speculative_tokens > 0)
+        )
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
