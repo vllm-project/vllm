@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::cli::{
     BackendKind, BenchServeArgs, DatasetName, LoraAssignment, RampUpStrategy, SpeedBenchConfig,
 };
-use crate::datasets::random_mm::{MmBucketKey, MmLimitPerPrompt};
+use crate::datasets::random_mm::{MmBucketKey, MmLimitPerPrompt, RandomMmShareConfig};
 use crate::error::{BenchError, Result};
 
 /// Parsed goodput SLO configuration.
@@ -214,6 +214,7 @@ pub struct BenchConfig {
     pub random_mm_num_mm_items_range_ratio: f64,
     pub random_mm_limit: MmLimitPerPrompt,
     pub random_mm_buckets: Vec<(MmBucketKey, f64)>,
+    pub random_mm_image_share: Option<RandomMmShareConfig>,
     /// Datasets that support it pre-build the chat `messages` array
     /// (text + multimodal parts) instead of prompt + separate mm content.
     pub enable_multimodal_chat: bool,
@@ -566,6 +567,7 @@ impl BenchConfig {
         };
 
         // Random-MM validation and config parsing
+        let random_mm_image_share = args.random_mm_share.resolve()?;
         let (random_mm_limit, random_mm_buckets) = if args.dataset_name == DatasetName::RandomMm {
             if args.backend != BackendKind::OpenaiChat {
                 return Err(BenchError::Config(
@@ -918,6 +920,7 @@ impl BenchConfig {
             random_mm_num_mm_items_range_ratio: args.random_mm_num_mm_items_range_ratio,
             random_mm_limit,
             random_mm_buckets,
+            random_mm_image_share,
             enable_multimodal_chat: args.enable_multimodal_chat,
             lora_modules,
             lora_assignment: args.lora_assignment,
@@ -1066,6 +1069,8 @@ fn uses_server_default_temperature(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use clap::Parser;
 
     use super::*;
@@ -1157,7 +1162,7 @@ mod tests {
     fn test_self_timed_allows_concurrency_sweep_over_full_trace() {
         let mut args = base_timed_trace_args();
         args.extend(["--sweep-max-concurrency", "8,16"]);
-        assert!(BenchConfig::from_args(&parse_args(args)).is_ok());
+        BenchConfig::from_args(&parse_args(args)).unwrap();
     }
 
     fn ramp_up_args(start: &'static str, end: &'static str) -> Vec<&'static str> {
@@ -1318,10 +1323,10 @@ mod tests {
             "--speed-bench-dataset-subset",
             "throughput_8k",
         ]);
-        assert!(matches!(
+        assert_matches!(
             args.speed_bench_config,
             crate::cli::SpeedBenchConfig::Throughput8k
-        ));
+        );
         assert_eq!(args.speed_bench_output_len, 4096);
     }
 
@@ -1334,7 +1339,7 @@ mod tests {
         };
         assert!(with(&["--dataset-name", "random"]).unwrap().prompt_token_ids);
         assert!(with(&["--dataset-name", "speed-bench"]).unwrap().prompt_token_ids);
-        assert!(with(&["--dataset-name", "random", "--backend", "openai-embeddings"]).is_ok());
+        with(&["--dataset-name", "random", "--backend", "openai-embeddings"]).unwrap();
 
         let rejects = |extra: &[&'static str], needle: &str| match with(extra) {
             Err(BenchError::Config(msg)) => assert!(msg.contains(needle), "{msg}"),
@@ -1424,7 +1429,7 @@ mod tests {
             "0.6",
         ]);
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1437,7 +1442,7 @@ mod tests {
             "0.5",
         ]);
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1445,7 +1450,7 @@ mod tests {
         let mut args = base_multi_turn_args();
         args.extend(["--multi-turn-prefix-global-ratio", "1.5"]);
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1463,7 +1468,7 @@ mod tests {
             "0.1",
         ];
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1604,7 +1609,7 @@ mod tests {
         let mut args = base_multi_turn_args();
         args.extend(["--sweep-summary-percentiles", "101"]);
         let args = parse_args(args);
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1641,7 +1646,7 @@ mod tests {
         ];
         let args = parse_args(args);
 
-        assert!(BenchConfig::from_args(&args).is_err());
+        BenchConfig::from_args(&args).unwrap_err();
     }
 
     #[test]
@@ -1693,7 +1698,7 @@ mod tests {
             "--dataset-path",
             "workload.jsonl",
         ]);
-        assert!(BenchConfig::from_args(&args).is_ok());
+        BenchConfig::from_args(&args).unwrap();
     }
 
     #[test]
@@ -1769,9 +1774,9 @@ mod tests {
     fn test_range_ratio_rejects_old_default_with_hint() {
         let err = RangeRatio::parse("1.0").unwrap_err().to_string();
         assert!(err.contains("semantics now match Python"), "got: {err}");
-        assert!(RangeRatio::parse("-0.1").is_err());
-        assert!(RangeRatio::parse("{\"input\": 0.1}").is_err());
-        assert!(RangeRatio::parse("abc").is_err());
+        RangeRatio::parse("-0.1").unwrap_err();
+        RangeRatio::parse("{\"input\": 0.1}").unwrap_err();
+        RangeRatio::parse("abc").unwrap_err();
     }
 
     #[test]
@@ -1784,5 +1789,23 @@ mod tests {
         assert_eq!(rr.output_bounds(1).0, 1); // clamped
         let fixed = RangeRatio::parse("0.0").unwrap();
         assert_eq!(fixed.input_bounds(8192), (8192, 8192));
+    }
+
+    #[test]
+    fn test_random_mm_share_args_wired_into_config() {
+        let parse = |s: &str| BenchConfig::from_args(&parse_args(s.split_whitespace()));
+        let cfg = parse(
+            "vllm-bench --model m --backend openai-chat --dataset-name random-mm \
+             --random-mm-share-image --random-mm-share-image-uuid --random-mm-hit-rate 0.5",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.random_mm_image_share,
+            Some(RandomMmShareConfig {
+                hit_rate: 0.5,
+                with_uuid: true
+            })
+        );
+        parse("vllm-bench --model m --random-mm-share-image-uuid").unwrap_err();
     }
 }

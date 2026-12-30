@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import asdict
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
 
 from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -13,18 +15,24 @@ from vllm.entrypoints.serve.utils.api_utils import (
     create_json_response,
     validate_json_request,
 )
-from vllm.logger import init_logger
 
 from ..token_in_token_out.protocol import GenerateRequest
 from .serving import ServingRender
-
-logger = init_logger(__name__)
 
 router = APIRouter()
 
 
 def render(request: Request) -> ServingRender | None:
     return getattr(request.app.state, "serving_render", None)
+
+
+@router.get("/inference/v1/render_fingerprint")
+async def show_render_fingerprint(raw_request: Request):
+    fingerprint = raw_request.app.state.online_renderer.renderer.fingerprint
+    if fingerprint is None:
+        raise NotImplementedError("This server does not compute a render fingerprint")
+
+    return JSONResponse(content=asdict(fingerprint))
 
 
 @router.post(

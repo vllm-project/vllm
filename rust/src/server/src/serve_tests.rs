@@ -2,29 +2,46 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 //! End-to-end tests of a [`Server`] over a caller-built `Llm`
-//! ([`LlmSource::Provided`]), serving HTTP on a Unix socket.
+//! ([`LlmSource::Provided`]), serving HTTP on a Unix socket, and of the
+//! engine-core connection it makes itself.
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use tonic::transport::{Endpoint, Uri};
+use tower::service_fn;
 use vllm_chat::{ChatTemplateContentFormatOption, ParserSelection, RendererSelection};
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
-use vllm_llm::{BoxGenerateOutputStream, GenerateRequest, Llm, LlmFingerprint, LlmInfo};
+use vllm_engine_core_client::test_utils::{IpcNamespace, spawn_mock_engine_task};
+use vllm_engine_core_client::{EngineId, TransportMode};
+use vllm_llm::{
+    BoxGenerateOutputStream, GenerateRequest, GenerationTask, Llm, LlmFingerprint, LlmInfo,
+    MmInputFormat,
+};
+use vllm_metrics::METRICS;
+use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
 
 use crate::config::{
-    AccessLogConfig, ApiServerOptions, CorsConfig, HttpListenerMode, ServerConfig,
+    AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, EngineCoreConfig,
+    HttpListenerMode, ServerConfig,
 };
-use crate::{LlmSource, Server};
+use crate::grpc::pb;
+use crate::grpc::pb::control_client::ControlClient;
+use crate::server_info::ServerInfoSnapshot;
+use crate::state::{AppState, EngineCoreState};
+use crate::{LlmSource, Server, connect_engine_core};
 
-/// An `Llm` that cannot take requests, and records whether it was shut down.
+/// An `Llm` that cannot take requests, fails for good when its generation
+/// readiness is checked, and records whether it was shut down.
 struct TestLlm {
     info: LlmInfo,
     health: watch::Sender<bool>,
@@ -39,18 +56,22 @@ impl TestLlm {
         let llm = Self {
             info: LlmInfo {
                 max_model_len: 4096,
-                model_dtype: None,
+                mm_input_format: MmInputFormat::for_test(),
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
+                is_kv_consumer: false,
+                writes_aux_objects: false,
                 vllm_version: "test".to_string(),
-                fingerprint: LlmFingerprint {
+                fingerprint: Some(LlmFingerprint {
                     vllm_version: "test".to_string(),
                     config_hash: None,
                     tensor_parallel_size: 1,
                     pipeline_parallel_size: 1,
                     data_parallel_size: 1,
                     enable_expert_parallel: false,
-                },
+                }),
+                supported_tasks: vec![GenerationTask::Generate.into()],
+                pooling_task: None,
             },
             health: watch::channel(true).0,
             readiness: watch::channel(true).0,
@@ -74,6 +95,16 @@ impl Llm for TestLlm {
         self.readiness.subscribe()
     }
 
+    async fn check_health_generate(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<(), vllm_llm::NotReady> {
+        self.health.send_replace(false);
+        // Answer only once the server has reacted to the failure.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Err(vllm_llm::NotReady::EngineDead)
+    }
+
     async fn generate_n(
         &self,
         _request: GenerateRequest,
@@ -84,8 +115,8 @@ impl Llm for TestLlm {
         })
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -127,6 +158,8 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
+        media_access: Default::default(),
+        media_concurrency: NonZeroUsize::MIN,
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions {
@@ -145,9 +178,63 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
     }
 }
 
+/// An engine-core config over `transport_mode` with every option at its default.
+fn engine_core_config(transport_mode: TransportMode) -> EngineCoreConfig {
+    EngineCoreConfig {
+        transport_mode,
+        coordinator_mode: CoordinatorMode::None,
+        lora_modules: Vec::new(),
+        default_mm_loras: Default::default(),
+        allow_runtime_lora_updating: false,
+        stream_interval: NonZeroU32::MIN,
+        admission_limits: Default::default(),
+        disable_log_stats: false,
+        log_stats_interval: None,
+        custom_histogram_buckets: Default::default(),
+        disable_request_id_randomization: false,
+        manages_engine: false,
+        profiler: None,
+    }
+}
+
+impl AppState {
+    /// Set the engine-core connection of a state whose `EngineCoreLlm` the test
+    /// connected itself, as if the server had with the config that `configure`
+    /// changes from its defaults.
+    pub(crate) fn with_test_engine_core(
+        self,
+        configure: impl FnOnce(&mut EngineCoreConfig),
+    ) -> Self {
+        // The client is connected already, so nothing reads the transport.
+        let mut config = engine_core_config(TransportMode::Bootstrapped {
+            input_listener_fd: -1,
+            output_listener_fd: -1,
+            engine_start_index: 0,
+            engine_count: 1,
+            data_parallel_size: 1,
+            ready_timeout: None,
+        });
+        configure(&mut config);
+        let server_info = ServerInfoSnapshot::new(
+            &server_config(Path::new("model"), Path::new("server.sock")),
+            &config,
+            self.engine_core_client(),
+        );
+        self.with_engine_core(EngineCoreState {
+            config,
+            server_info,
+        })
+    }
+}
+
 /// Send one HTTP/1.1 request over the Unix socket at `socket`, retrying the
 /// connection until the server listens, and return the status code.
 async fn status_over_unix(socket: &Path, method: &str, uri: &str, body: &str) -> u16 {
+    request_over_unix(socket, method, uri, body).await.0
+}
+
+/// Like [`status_over_unix`], with the response body.
+async fn request_over_unix(socket: &Path, method: &str, uri: &str, body: &str) -> (u16, String) {
     let mut stream = None;
     for _ in 0..500 {
         if let Ok(connected) = UnixStream::connect(socket).await {
@@ -166,7 +253,8 @@ async fn status_over_unix(socket: &Path, method: &str, uri: &str, body: &str) ->
     let mut response = String::new();
     stream.read_to_string(&mut response).await.expect("read response");
     let status = response.split_whitespace().nth(1).expect("status line");
-    status.parse().expect("numeric status")
+    let (_, body) = response.split_once("\r\n\r\n").expect("end of headers");
+    (status.parse().expect("numeric status"), body.to_string())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -181,8 +269,10 @@ async fn provided_llm_is_served_and_shut_down() {
     let config = server_config(model_dir.path(), &socket);
     let (llm, shut_down) = TestLlm::tracked();
     let shutdown = CancellationToken::new();
-    let server =
-        tokio::spawn(Server::new(config, LlmSource::Provided(llm)).serve(shutdown.clone()));
+    let server = tokio::spawn(
+        Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+            .serve(shutdown.clone()),
+    );
 
     assert_eq!(status_over_unix(&socket, "GET", "/health", "").await, 200);
     // Generation goes through the provided `Llm`, whose unavailability maps to
@@ -203,4 +293,173 @@ async fn provided_llm_is_served_and_shut_down() {
     shutdown.cancel();
     server.await.expect("join server").expect("serve");
     assert!(shut_down.load(Ordering::SeqCst));
+}
+
+/// Requests in flight when the engine dies get their error response before the
+/// server exits, even under `--shutdown-timeout 0`.
+#[tokio::test]
+async fn engine_death_answers_in_flight_requests_before_exit() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    config.shutdown_timeout = Duration::ZERO;
+    let (llm, _) = TestLlm::tracked();
+    // Like `vllm-rs`, drop the runtime, and the connections on it, as soon as
+    // the server returns.
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().expect("build runtime").block_on(
+            Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+                .serve(CancellationToken::new()),
+        )
+    });
+
+    assert_eq!(
+        status_over_unix(&socket, "GET", "/health_generate", "").await,
+        503
+    );
+    let error = server.join().expect("join server").expect_err("engine death is fatal");
+    assert_eq!(error.to_string(), "LLM became permanently unhealthy");
+}
+
+/// The routes and services over engine-core follow its config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_core_config_selects_routes_and_services() {
+    for enabled in [false, true] {
+        let model_dir = tempfile::tempdir().expect("create temp dir");
+        std::fs::write(
+            model_dir.path().join("config.json"),
+            r#"{"model_type":"qwen3","vocab_size":128}"#,
+        )
+        .expect("write config.json");
+        let socket = model_dir.path().join("server.sock");
+        let grpc_socket = model_dir.path().join("grpc.sock");
+        let mut config = server_config(model_dir.path(), &socket);
+        config.grpc_listener_mode = Some(HttpListenerMode::BindUnix {
+            path: grpc_socket.to_str().expect("utf-8 path").to_string(),
+        });
+
+        let ipc = IpcNamespace::new().expect("create ipc namespace");
+        let handshake_address = ipc.handshake_endpoint();
+        let (stop_engine, engine) = spawn_mock_engine_task(
+            handshake_address.clone(),
+            EngineId::from_engine_index(0),
+            |_dealer, _push| Box::pin(async {}),
+        );
+        let engine_core = EngineCoreConfig {
+            allow_runtime_lora_updating: enabled,
+            manages_engine: enabled,
+            profiler: enabled.then(|| "torch".to_string()),
+            ..engine_core_config(TransportMode::HandshakeOwner {
+                handshake_address,
+                advertised_host: "127.0.0.1".to_string(),
+                engine_start_index: 0,
+                engine_count: 1,
+                data_parallel_size: 1,
+                ready_timeout: Some(Duration::from_secs(10)),
+                local_input_address: Some(ipc.input_endpoint()),
+                local_output_address: Some(ipc.output_endpoint()),
+            })
+        };
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(
+            Server::new(
+                config,
+                LlmSource::EngineCore(engine_core),
+                crate::builtin_registry(),
+            )
+            .serve(shutdown.clone()),
+        );
+
+        // A registered POST-only route answers GET with 405.
+        let expected = if enabled { 405 } else { 404 };
+        for uri in ["/v1/load_lora_adapter", "/start_profile"] {
+            let status = status_over_unix(&socket, "GET", uri, "").await;
+            assert_eq!(status, expected, "{uri} enabled={enabled}");
+        }
+        let (status, info) =
+            request_over_unix(&socket, "GET", "/server_info?config_format=json", "").await;
+        assert_eq!(status, 200, "{info}");
+        let info: serde_json::Value = serde_json::from_str(&info).expect("decode server info");
+        let config = &info["rust_frontend_config"];
+        assert_eq!(config["allow_runtime_lora_updating"], enabled);
+        assert_eq!(config["api_server_options"]["server_dev_mode"], true);
+
+        let channel = Endpoint::from_static("http://localhost")
+            .connect_with_connector(service_fn(move |_: Uri| {
+                let socket = grpc_socket.clone();
+                async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+            }))
+            .await
+            .expect("connect to the gRPC server");
+        let accepted = ControlClient::new(channel).shutdown(pb::ShutdownRequest {}).await;
+        assert_eq!(accepted.is_ok(), enabled, "{accepted:?}");
+        // The RPC cancels the token of the caller that manages the engine.
+        assert_eq!(shutdown.is_cancelled(), enabled);
+
+        shutdown.cancel();
+        server.await.expect("join server").expect("serve");
+        let _ = stop_engine.send(());
+        engine.await.expect("mock engine task");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
+    let cache = MmProcessorShmCache::create(MmCacheConfig {
+        shm_name: MmCacheConfig::unique_shm_name(),
+        data_buffer_size: 1 << 20,
+        max_object_size: 1 << 16,
+    })
+    .expect("create shm cache");
+    let cache = Arc::new(cache);
+
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let (shutdown, engine) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        EngineId::from_engine_index(3),
+        |_dealer, _push| Box::pin(async {}),
+    );
+    let engine_core = engine_core_config(TransportMode::HandshakeOwner {
+        handshake_address,
+        advertised_host: "127.0.0.1".to_string(),
+        engine_start_index: 3,
+        engine_count: 1,
+        data_parallel_size: 4,
+        ready_timeout: Some(Duration::from_secs(10)),
+        local_input_address: Some(ipc.input_endpoint()),
+        local_output_address: Some(ipc.output_endpoint()),
+    });
+    let config = server_config(Path::new("model"), Path::new("server.sock"));
+    let model_name = "with-mm-cache";
+    let (llm, _) = connect_engine_core(
+        &config,
+        &engine_core,
+        Some(&cache),
+        false,
+        model_name.to_string(),
+    )
+    .await
+    .expect("connect to the mock engine");
+
+    cache.pins().record_lookups(3, 1);
+    let rendered = METRICS.render().expect("render metrics");
+    let mut series: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("vllm:mm_cache_") && line.contains(model_name))
+        .collect();
+    series.sort_unstable();
+    expect_test::expect![[r#"
+        vllm:mm_cache_hits_total{model_name="with-mm-cache",engine="3"} 1
+        vllm:mm_cache_queries_total{model_name="with-mm-cache",engine="3"} 3"#]]
+    .assert_eq(&series.join("\n"));
+
+    let _ = shutdown.send(());
+    engine.await.expect("mock engine task");
+    Box::new(llm).shutdown().await.expect("shut down");
 }

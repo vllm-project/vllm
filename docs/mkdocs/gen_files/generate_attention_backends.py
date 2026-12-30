@@ -41,7 +41,8 @@ MLA_ATTENTION_FILE = (
 )
 
 # Backends to skip during doc generation
-SKIP_BACKENDS = {"CUSTOM", "TORCH_SDPA"}
+# CAKE is an alias of FLASHINFER, documented in prose.
+SKIP_BACKENDS = {"CUSTOM", "TORCH_SDPA", "CAKE"}
 
 BACKEND_KV_DTYPE_EXCLUDES: dict[str, set[str]] = {
     # fp8 is an alias for fp8_ds_mla for FlashMLA Sparse

@@ -101,6 +101,7 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphReplayBuffers,
     EncoderItemSpec,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -195,7 +196,6 @@ class SinusoidsPositionEmbedding(nn.Module):
         super().__init__()
         self.length = length
         self.channels = channels
-        self.max_timescale = max_timescale
 
         if channels % 2 != 0:
             raise ValueError("SinusoidsPositionEmbedding needs even channels input")
@@ -396,12 +396,19 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         self.n_window = config.n_window
         self.n_window_infer = config.n_window_infer
         self.conv_chunksize = config.conv_chunksize
+        self.embed_dim = embed_dim
+        self.tp_size = get_tensor_model_parallel_world_size()
+        if config.encoder_attention_heads % self.tp_size != 0:
+            self.tp_size = 1
         # Attention window in encoder tokens: n_window_infer mel frames, i.e.
         # n_window_infer // (2 * n_window) full conv chunks.
         chunk_size = self.n_window * 2
-        self.window_aftercnn = int(
-            self._get_cnn_output_lengths(torch.tensor(chunk_size))
-        ) * (self.n_window_infer // chunk_size)
+        # Same as `_get_cnn_output_lengths` on the integer chunk size, without
+        # building a tensor: this runs inside `no_init_weights`, where `.item()`
+        # on a meta tensor raises.
+        self.window_aftercnn = ((chunk_size + 7) // 8) * (
+            self.n_window_infer // chunk_size
+        )
 
         # Position embedding
         self.positional_embedding = SinusoidsPositionEmbedding(
@@ -633,6 +640,31 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
             # Empty windows repeat the last offset, so padded tokens attend
             # to nothing.
             cu_chunk_lens.extend([0] * (max_num_windows + 1 - len(cu_chunk_lens)))
+        if self.attn_backend == AttentionBackendEnum.FLASHINFER:
+            # FlashInfer takes a bucketed maximum, padded segment lengths and
+            # element offsets instead of token offsets. It is not captured in
+            # encoder CUDA graphs, so the overrides above do not apply.
+            cu_seqlens_np = np.cumsum(cu_chunk_lens, dtype=np.int32)
+            return {
+                "cu_seqlens": MMEncoderAttention.maybe_recompute_cu_seqlens(
+                    self.attn_backend,
+                    cu_seqlens_np,
+                    self.embed_dim,
+                    self.tp_size,
+                    device,
+                ),
+                "max_seqlen": torch.tensor(
+                    MMEncoderAttention.compute_max_seqlen(
+                        self.attn_backend, cu_seqlens_np
+                    ),
+                    dtype=torch.int32,
+                    device="cpu",
+                ),
+                "sequence_lengths": MMEncoderAttention.maybe_compute_seq_lens(
+                    self.attn_backend, cu_seqlens_np, device
+                ),
+            }
+
         cu_seqlens = async_tensor_h2d(
             cu_chunk_lens, dtype=torch.int32, device=device
         ).cumsum(-1, dtype=torch.int32)
@@ -661,9 +693,11 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         cu_seqlens = encoder_metadata["cu_seqlens"]
         assert cu_seqlens is not None
         max_seqlen = encoder_metadata.get("max_seqlen")
-        sequence_lengths = None
+        # FlashInfer builds its padded segment lengths with the metadata.
+        sequence_lengths = encoder_metadata.get("sequence_lengths")
         if (
-            self.attn_backend == AttentionBackendEnum.TRITON_ATTN
+            sequence_lengths is None
+            and self.attn_backend == AttentionBackendEnum.TRITON_ATTN
             and hidden_states.is_cuda
             and current_platform.is_cuda()
         ):
@@ -685,10 +719,6 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         hidden_states = self.proj2(hidden_states)
 
         return hidden_states
-
-    def _get_cnn_output_lengths(self, input_lengths: torch.Tensor) -> torch.Tensor:
-        """Compute output lengths after the three conv2d layers."""
-        return (input_lengths + 7) // 8
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
@@ -892,7 +922,6 @@ class Qwen3Omni_VisionTransformer(nn.Module):
         self.image_size = vision_config.image_size
         self.patch_size = vision_config.patch_size
         self.spatial_merge_size = vision_config.spatial_merge_size
-        self.spatial_merge_unit = self.spatial_merge_size**2
         self.temporal_patch_size = vision_config.temporal_patch_size
         self.num_grid_per_side = self.image_size // self.patch_size
         self.apply_vit_abs_pos_embed = vision_config.apply_vit_abs_pos_embed
@@ -1195,8 +1224,6 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
-        self.deepstack_multiscale_layer_start = 1
-
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -1262,7 +1289,10 @@ class Qwen3MoeLLMForCausalLM(Qwen3MoeForCausalLM):
         )
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
-                config.vocab_size, config.hidden_size, quant_config=quant_config
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=maybe_prefix(prefix, "lm_head"),
             )
             if self.config.tie_word_embeddings:
                 self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
@@ -1295,7 +1325,7 @@ class Qwen3OmniMoeThinkerProcessingInfo(Qwen2_5OmniThinkerProcessingInfo):
 
     def get_feature_extractor(self, **kwargs: object):
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, WhisperFeatureExtractor)
         return feature_extractor
 
@@ -1366,7 +1396,9 @@ class Qwen3OmniMoeThinkerMultiModalProcessor(
         audios = hf_inputs.hf_data.get("audio")
         if audios:
             assert isinstance(audios, (list, tuple))
-            feature_extractor = self.info.get_hf_processor().feature_extractor
+            feature_extractor = self.info.get_hf_processor(
+                **hf_kwargs
+            ).feature_extractor
             hop_length = feature_extractor.hop_length
 
             def pad_to_hop_length(x: np.ndarray) -> np.ndarray:
@@ -1397,38 +1429,12 @@ class Qwen3OmniMoeThinkerMultiModalProcessor(
             mm_data, hf_processor_mm_kwargs, processed_data
         )
 
-        if (
-            "audio_feature_lengths" in processed_data
-            and "feature_attention_mask" in processed_data
-        ):
-            audios = mm_data.get("audio", [])
-            if audios:
-                assert isinstance(audios, (list, tuple))
-                feature_extractor = self.info.get_hf_processor(
-                    **hf_processor_mm_kwargs
-                ).feature_extractor
-                hop_length = feature_extractor.hop_length
-
-                audio_num_frames = []
-                for audio in audios:
-                    audio_length = (
-                        len(audio[0]) if isinstance(audio, tuple) else len(audio)
-                    )
-                    num_frame = (
-                        (audio_length // hop_length)
-                        if audio_length % hop_length == 0
-                        else (audio_length // hop_length - 1)
-                    )
-                    if hf_processor_mm_kwargs.get("truncation", False):
-                        num_frame = min(
-                            num_frame, feature_extractor.n_samples // hop_length
-                        )
-                    audio_num_frames.append(num_frame)
-
-                processed_data["feature_attention_mask"] = [
-                    torch.ones(num_frame) for num_frame in audio_num_frames
-                ]
-                processed_data["audio_feature_lengths"] = torch.tensor(audio_num_frames)
+        if mm_data.get("audio") and "feature_attention_mask" in processed_data:
+            # Keep each clip independent of batch padding without changing the
+            # lengths already derived from the processed (possibly truncated) audio.
+            processed_data["feature_attention_mask"] = [
+                mask[mask.bool()] for mask in processed_data["feature_attention_mask"]
+            ]
 
         return processed_data
 
@@ -2020,14 +2026,15 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
     ) -> IntermediateTensors | None:
         if not getattr(self, "deepstack_input_embeds", None):
             return None  # If vision tower is skipped
-        if num_tokens > self.deepstack_input_embeds[0].size(0):
-            self._resize_deepstack_input_embeds(num_tokens)
+        start = dbo_current_ubatch_token_offset()
+        end = start + num_tokens
+        if end > self.deepstack_input_embeds[0].size(0):
+            self._resize_deepstack_input_embeds(end)
 
-        # get deepstack_input_embeds from buffer, and clear the buffer
         return IntermediateTensors(
             {
                 f"deepstack_input_embeds_{idx}": self.deepstack_input_embeds[idx][
-                    :num_tokens
+                    start:end
                 ]
                 for idx in range(self.deepstack_num_level)
             }
@@ -2052,22 +2059,17 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         num_tokens = deepstack_input_embeds.size(1)
         if num_tokens > self.deepstack_input_embeds[0].size(0):
             self._resize_deepstack_input_embeds(num_tokens)
+        self.deepstack_input_embeds_num_tokens = num_tokens
         for idx in range(self.deepstack_num_level):
             self.deepstack_input_embeds[idx][:num_tokens].copy_(
                 deepstack_input_embeds[idx]
             )
-        self.deepstack_input_embeds_num_tokens = num_tokens
 
-    def _clear_deepstack_input_embeds(self, num_tokens: int) -> None:
-        if not getattr(self, "deepstack_input_embeds", None):
-            return
-        if getattr(self, "deepstack_input_embeds_num_tokens", 0) == 0:
-            return
-
-        # clear deepstack_input_embeds in buffer
-        if num_tokens > 0:
-            for idx in range(self.deepstack_num_level):
-                self.deepstack_input_embeds[idx][:num_tokens].zero_()
+    def _clear_deepstack_input_embeds(self) -> None:
+        num_tokens = getattr(self, "deepstack_input_embeds_num_tokens", 0)
+        if num_tokens:
+            for buf in self.deepstack_input_embeds:
+                buf[:num_tokens].zero_()
             self.deepstack_input_embeds_num_tokens = 0
 
     def _parse_and_validate_multimodal_inputs(self, **kwargs: object) -> dict:
@@ -2136,6 +2138,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         *,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Reset the previous batch's scratch outside CUDA graph replay.
+        self._clear_deepstack_input_embeds()
         inputs_embeds = self._embed_text_input_ids(
             input_ids,
             self.language_model.embed_input_ids,
@@ -2168,7 +2172,6 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 is_video, is_audio, num_video, num_audio
             )
 
-        deepstack_input_embeds = None
         # split the feat dim to obtain multi-scale visual feature
         has_vision_embeddings = [
             embeddings.shape[-1] != self.config.text_config.hidden_size
@@ -2221,22 +2224,26 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 if not is_interleaved:
                     mm_position_idx += num_tokens
 
-            deepstack_input_embeds = inputs_embeds.new_zeros(
-                inputs_embeds.size(0), multiscale_len * inputs_embeds.size(1)
-            )
-            deepstack_input_embeds = _merge_multimodal_embeddings(
-                inputs_embeds=deepstack_input_embeds,
-                multimodal_embeddings=multimodal_embeddings_multiscale,
-                is_multimodal=is_vision,
-            )
-            deepstack_input_embeds = (
-                deepstack_input_embeds.view(
-                    inputs_embeds.shape[0], multiscale_len, visual_dim
-                )
-                .permute(1, 0, 2)
-                .contiguous()
-            )
-            self._set_deepstack_input_embeds(deepstack_input_embeds)
+            deepstack_buffers = getattr(self, "deepstack_input_embeds", None)
+            if deepstack_buffers:
+                num_tokens = inputs_embeds.size(0)
+                if num_tokens > deepstack_buffers[0].size(0):
+                    self._resize_deepstack_input_embeds(num_tokens)
+                    deepstack_buffers = self.deepstack_input_embeds
+                self.deepstack_input_embeds_num_tokens = num_tokens
+                for level, buffer in enumerate(deepstack_buffers):
+                    start = level * visual_dim
+                    level_embeds = [
+                        embed[..., start : start + visual_dim]
+                        for embed in multimodal_embeddings_multiscale
+                    ]
+                    _merge_multimodal_embeddings(
+                        inputs_embeds=buffer[:num_tokens],
+                        multimodal_embeddings=(
+                            level_embeds[0] if len(level_embeds) == 1 else level_embeds
+                        ),
+                        is_multimodal=is_vision,
+                    )
 
         if is_interleaved:
             return merge_interleaved_embeddings(
@@ -2283,9 +2290,6 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             # args for deepstack
             deepstack_input_embeds=deepstack_input_embeds,
         )
-
-        if inputs_embeds is not None and get_pp_group().is_first_rank:
-            self._clear_deepstack_input_embeds(inputs_embeds.size(0))
 
         return hidden_states
 

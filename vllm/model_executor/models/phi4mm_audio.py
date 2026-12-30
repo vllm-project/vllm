@@ -30,7 +30,6 @@ from vllm.model_executor.models.phi4mm_utils import (
     NemoConvSubsampling,
     T5RelativeAttentionLogitBias,
     adaptive_enc_mask,
-    get_offset,
     unfold_tensor,
 )
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -353,7 +352,6 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
         self.input_layer = input_layer
         self.chunk_size = chunk_size
         self.left_chunk = left_chunk
-        self.attention_dim = attention_dim
         self.num_heads = attention_heads
         self.attention_group_size = attention_group_size
         self.time_reduction = time_reduction
@@ -661,15 +659,6 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
             return input_tensor, pos_k, pos_v, hs_mask, masks
         return input_tensor, pos_k, pos_v, hs_mask, masks, hs_mask_nc
 
-    def get_offset(self) -> int:
-        """Returns offset used when retaining inputs for decoding.
-
-        This is essentially, how many additional frames have to be added to
-        the front-end CNN input to ensure it can produce a single output.
-        So if the "padding" parameter is 0, typically offset will be > 0.
-        """
-        return get_offset(self.input_layer, self.time_reduction)
-
 
 class ConformerEncoder(TransformerEncoderBase):
     """ConformerEncoder module.
@@ -837,8 +826,6 @@ class ConformerEncoder(TransformerEncoderBase):
             attention_group_size = attention_heads = Multi-Query Attention
     """
 
-    extra_multi_layer_output_idxs: list[int]
-
     def __init__(  # pylint: disable-all
         self,
         input_size: int,
@@ -899,15 +886,10 @@ class ConformerEncoder(TransformerEncoderBase):
             encoder_embedding_config=encoder_embedding_config,
         )
         self.num_blocks = num_blocks
-        self.num_lang = num_lang
         self.kernel_size = kernel_size
-        self.replication_pad_for_subsample_embedding: bool = (
-            replication_pad_for_subsample_embedding
-        )
         assert self.num_heads % attention_group_size == 0, (
             "attention_group_size must divide n_head"
         )
-        self.num_heads_k = self.num_heads // attention_group_size
 
         self.encoders = MultiSequential(
             *[
@@ -940,7 +922,6 @@ class ConformerEncoder(TransformerEncoderBase):
             ]
         )
         self.extra_layer_output_idx = extra_layer_output_idx
-        self.extra_multi_layer_output_idxs = extra_multi_layer_output_idxs
         # Make a zeros scalar we can use in get_initial_state to determine
         # the device and the needed dtype:
         self.register_buffer("dev_type", torch.zeros(()), persistent=False)
@@ -1178,7 +1159,6 @@ class AudioEmbedding(nn.Module):
             raise NotImplementedError("")
 
         assert audio_dim_out is not None, "Remember to set values for audio_dim_out"
-        self.audio_dim_out = audio_dim_out
 
         self.freeze_audio_processor = kwargs.get("freeze_audio_processor", False)
 
@@ -1251,8 +1231,6 @@ class AudioEmbedding(nn.Module):
 
         # TODO: audio sequence compression - Qformer
         self.vocab_size = config.vocab_size
-        self.input_embeds = None
-        self.audio_embed_sizes = None
 
     def get_audio_features(
         self,
