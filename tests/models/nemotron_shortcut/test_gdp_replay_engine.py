@@ -23,7 +23,7 @@ from tests.models.nemotron_shortcut.utils import (
     triton_compiles,
 )
 from tests.models.utils import check_logprobs_close
-from vllm import SamplingParams
+from vllm import RequestOutput, SamplingParams
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -87,6 +87,42 @@ def _launches(worker) -> tuple[dict[str, int], bool, torch.dtype]:
     ran = {name: count for name, count in compiles.items() if count}
     (dtype,) = {storage.page.checkpoint.dtype for storage in trackers.pools.values()}
     return ran, trackers._materialize_graph is False, dtype
+
+
+def _check_preemption(llm, prompts, params, uninterrupted):
+    """Cancel one request and evict the published prefix of another in flight."""
+    engine = llm.llm_engine
+    assert engine.reset_prefix_cache()
+    for name, prompt in [("resume", prompts[0]), ("cancel", prompts[2])]:
+        engine.add_request(name, {"prompt_token_ids": prompt}, params.clone())
+
+    # Both requests have crossed a block boundary and still have live history.
+    crossed = set()
+    while engine.has_unfinished_requests() and len(crossed) < 2:
+        for out in engine.step():
+            assert isinstance(out, RequestOutput) and not out.finished
+            if len(out.outputs[0].token_ids) > MARGIN:
+                crossed.add(out.request_id)
+    assert crossed == {"resume", "cancel"}
+    engine.abort_request(["cancel"])
+    assert engine.reset_prefix_cache(reset_running_requests=True)
+    completed = []
+    while engine.has_unfinished_requests():
+        for out in engine.step():
+            assert isinstance(out, RequestOutput) and out.request_id == "resume"
+            if out.finished:
+                result = out.outputs[0]
+                completed.append((result.token_ids, "", result.logprobs))
+    assert len(completed) == 1
+    check_logprobs_close(
+        outputs_0_lst=[uninterrupted],
+        outputs_1_lst=completed,
+        name_0="uninterrupted",
+        name_1="preempted",
+    )
+    assert engine.reset_prefix_cache()
+    (fresh,) = llm.generate([{"prompt_token_ids": prompts[1]}], params)
+    assert fresh.num_cached_tokens == 0
 
 
 def _turns(
@@ -159,6 +195,8 @@ def _turns(
             completion = out.outputs[0]
             outputs.append((completion.token_ids, "", completion.logprobs))
             cached.append(out.num_cached_tokens or 0)
+        if prefix_caching:
+            _check_preemption(vllm.llm, prompts, params(DECODE_TOKENS), outputs[0])
         (served,) = vllm.llm.collective_rpc(_launches)
         return outputs, prompts, cached, block_size, (warm, served)
 
