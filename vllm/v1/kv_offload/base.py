@@ -8,7 +8,6 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
 from typing import (
-    TYPE_CHECKING,
     Any,
     ClassVar,
     Generic,
@@ -22,17 +21,13 @@ import numpy as np
 import torch
 from typing_extensions import TypeVar
 
-if TYPE_CHECKING:
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-        OffloadingConnectorStats,
-    )
-
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import (
     OffloadAccessMode,
     OffloadingConfig,
     get_bool_option,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 # `OffloadKey` identifies an offloaded block. It combines a block hash with
@@ -152,9 +147,10 @@ class OffloadingParent(ABC):
         """Ask for a deferred lookup on this request to be retried.
 
         The implementation retries the deferred lookup and commits the
-        resulting load plan. It does not report completion; the caller may not
-        assume the work has run when it returns. Requests with no deferred
-        lookup are skipped.
+        resulting load plan, unless that plan is readable and the connector
+        leaves readable hits uncommitted. It does not report completion; the
+        caller may not assume the work has run when it returns. Requests with
+        no deferred lookup are skipped.
         """
 
 
@@ -163,6 +159,9 @@ class StoreTrigger(Enum):
 
     # The chunks are complete. The eager store.
     ON_COMPUTE = "on_compute"
+    # The chunks a request hit. Refreshes the ones the manager holds and
+    # stores the ones it lost. Internal: it accompanies ON_COMPUTE.
+    ON_HIT = "on_hit"
     # The KV cache manager hands off a state block that is about to be reused.
     # The source is short-lived, so the store cannot be postponed.
     ON_HANDOFF = "on_handoff"
@@ -311,7 +310,7 @@ class StepResult:
     # Events collected since the previous StepResult, in emission order.
     events: list[OffloadingEvent] = field(default_factory=list)
     # Metrics collected since the previous StepResult, or None if disabled.
-    stats: "OffloadingConnectorStats | None" = None
+    stats: OffloadingStats | None = None
 
 
 """
@@ -484,11 +483,13 @@ class OffloadingManager(ABC):
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. A manager that pins reserves the offloaded side only: an
-        unscheduled request's pins are released at the end of the step, and
-        its plan at finish or cache reset. An empty `keys` releases the plan,
-        so it must be handled as a release, not a no-op. A repeat call re-pins
-        recorded keys that are readable now.
+        allocated. A set that is readable then may instead be committed once
+        they are allocated, right before `prepare_load`. A manager that pins
+        reserves the offloaded side only: an unscheduled request's pins are
+        released at the end of the step, and its plan at finish or cache
+        reset. An empty `keys` releases the plan, so it must be handled as a
+        release, not a no-op. A repeat call re-pins recorded keys that are
+        readable now.
 
         Args:
             keys: Every key the load will read.
@@ -833,6 +834,9 @@ class CanonicalKVCaches:
     # Per-KV-cache-group list of data references that map each layer
     # in the group to the appropriate entry in the tensors list.
     group_data_refs: list[list[CanonicalKVCacheRef]]
+    # True when layers are packed into one shared block segment (e.g. BLHNC /
+    # BLNHC) and each group's canonical tensors are disjoint per-layer slices.
+    packed: bool = False
 
 
 @dataclass(slots=True)
@@ -856,7 +860,6 @@ class DevicePointers:
 class DevicePointerGroupInfo(NamedTuple):
     group_idx: int
     group_size: int
-    n_data_refs: int
     skip: int
     n_chunks: int
     dev_ptr_offset: int
@@ -938,6 +941,9 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    # Whether the spec can keep one CPU copy of TP-replicated groups next to
+    # per-rank copies of split groups.
+    supports_per_group_layout: ClassVar[bool] = False
     STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
         StoreTrigger.ON_COMPUTE,
     )
