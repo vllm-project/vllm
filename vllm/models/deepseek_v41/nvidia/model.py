@@ -595,6 +595,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         *,
         capture_previous_aux: bool = False,
         mega_gate_metadata: MegaGateRoutingMetadata | None = None,
+        initial_streams: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | MoEOutput,
         torch.Tensor,
@@ -626,7 +627,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                 # First layer: the stream is the embedding broadcast to hc
                 # copies and the identity pre-mix selects copy 0.
                 assert self.hc_attn_fn_broadcast is not None
-                residual = hc_expand(x, self.hc_mult)
+                residual = (
+                    initial_streams
+                    if initial_streams is not None
+                    else hc_expand(x, self.hc_mult)
+                )
                 post_mix, res_mix, x, attn_pre = mhc_pre(
                     residual,
                     self.hc_attn_fn_broadcast,
@@ -926,6 +931,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         else:
             self.candidate_block_buffer = None
 
+        self.replicated_embedding: typing.Any = None
+        extra_cfg = (
+            vllm_config.additional_config
+            if isinstance(vllm_config.additional_config, dict)
+            else {}
+        )
+        self._enable_ampere_replicated_embedding = bool(
+            current_platform.is_device_capability(80)
+            and not vllm_config.model_config.enable_sleep_mode
+            and vllm_config.weight_transfer_config is None
+            and extra_cfg.get("ampere_replicated_embedding", True)
+        )
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
@@ -1120,6 +1137,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self._mtp_hidden_buffer = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        repl = self.replicated_embedding
+        if repl is not None and repl.accepts(input_ids):
+            return repl.lookup(input_ids)
         return self.embed_tokens(input_ids)
 
     def make_empty_intermediate_tensors(
@@ -1167,11 +1187,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         lookback_token_ids: torch.Tensor | None = None,
         decode_step: "DecodeStep | None" = None,
     ) -> torch.Tensor | IntermediateTensors:
-        # A specialized decode step embeds from the executor's copy of the
-        # table, which writes the first layer's hc streams too.
+        # A specialized decode step (or SM80 replicated embedding) embeds from
+        # the full copy of the table, which writes the first layer's hc streams
+        # too without a TP all-reduce or hc_expand.
         embedding = (
-            decode_step.executor.embedding
-            if decode_step is not None and not self.use_sequence_parallel
+            (
+                decode_step.executor.embedding
+                if decode_step is not None
+                else self.replicated_embedding
+            )
+            if not self.use_sequence_parallel
             else None
         )
         streams: torch.Tensor | None = None
@@ -1300,6 +1325,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             aux_hidden_by_layer,
             engram_hashes,
             engram_mask,
+            initial_streams=streams,
         )
         late_aux: list[torch.Tensor] = []
         if self.decoder_replay_layers is not None:
@@ -1396,6 +1422,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         aux_hidden_by_layer: dict[int, torch.Tensor],
         engram_hashes: torch.Tensor | None = None,
         engram_mask: torch.Tensor | None = None,
+        initial_streams: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | MoEOutput, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
     ]:
@@ -1417,6 +1444,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     engram_mask,
                     capture_previous_aux=idx in self.aux_hidden_state_layers,
                     mega_gate_metadata=mega_gate_metadata,
+                    initial_streams=(
+                        initial_streams if idx == self.start_layer else None
+                    ),
                 )
             )
             if previous_aux is not None:
@@ -1920,6 +1950,23 @@ class DeepseekV41LLMForCausalLM(
 
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mhc_broadcast_weights()
+        if (
+            self.model._enable_ampere_replicated_embedding
+            and get_pp_group().is_first_rank
+        ):
+            if self.model.replicated_embedding is not None:
+                self.model.replicated_embedding.refresh(self.model.embed_tokens)
+            else:
+                from .specialized_decode.embedding.replicated import (
+                    ReplicatedEmbedding,
+                )
+
+                repl = ReplicatedEmbedding.create(
+                    self.model.embed_tokens, self.model.hc_mult
+                )
+                self.model.replicated_embedding = repl
+                if repl is not None:
+                    self.model.embed_tokens._ampere_replicated_embedding = repl
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
             engrams = [

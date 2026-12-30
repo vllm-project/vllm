@@ -217,16 +217,24 @@ class ReplicatedEmbedding:
             and covered[-1][1] == vocab
             and all(a[1] == b[0] for a, b in zip(covered, covered[1:]))
         ), f"vocabulary shards {ranges} do not tile [0, {vocab})"
+        self._ranges = ranges
         self.table = weight.new_empty(vocab, weight.shape[1])
-        for source, (start, end) in enumerate(ranges):
-            rows = self.table[start:end]
-            if source == group.rank_in_group:
-                rows.copy_(weight[: end - start])
-            group.broadcast(rows, src=source)
+        self.refresh(embed)
         self.hc_mult = hc_mult
         # Compile and load the kernel now: steps use it only in captures.
         self(torch.zeros(1, dtype=torch.int32, device=weight.device))
         torch.accelerator.synchronize(weight.device)
+
+    def refresh(self, embed: VocabParallelEmbedding) -> None:
+        """Refill `self.table` in place from `embed`'s sharded weights,
+        keeping `table.data_ptr()` stable for captured CUDA graphs."""
+        group = get_tp_group()
+        weight = embed.weight.data
+        for source, (start, end) in enumerate(self._ranges):
+            rows = self.table[start:end]
+            if source == group.rank_in_group:
+                rows.copy_(weight[: end - start])
+            group.broadcast(rows, src=source)
 
     def accepts(self, ids: torch.Tensor) -> bool:
         """Whether `__call__` takes `ids`: a non-empty int32 vector."""
@@ -236,6 +244,14 @@ class ReplicatedEmbedding:
             and ids.shape[0] > 0
             and ids.is_contiguous()
         )
+
+    def lookup(self, ids: torch.Tensor) -> torch.Tensor:
+        """The embedding `[n, H]` of the tokens `ids` without HC expansion;
+        zeros for any id outside `[0, vocab)`."""
+        vocab = self.table.shape[0]
+        valid = (ids >= 0) & (ids < vocab)
+        out = torch.nn.functional.embedding(ids.clamp(0, vocab - 1), self.table)
+        return torch.where(valid.unsqueeze(-1), out, 0)
 
     def __call__(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The embedding `[n, H]` and its streams `[n, hc, H]` of the
