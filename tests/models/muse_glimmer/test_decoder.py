@@ -128,3 +128,142 @@ def test_glimmer_output_gate_requires_matching_precision(tmp_path):
     config.parallel_config.tensor_parallel_size = 1
     config.lora_config = LoRAConfig()
     assert not _can_pack_output_gate(config, "model")
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_glimmer_output_gate_gfx942_online_fp8(tmp_path):
+    from vllm.config import LoRAConfig
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+        QuantizationConfigArgs,
+    )
+    from vllm.models.muse_glimmer.common.model import _can_pack_output_gate
+    from vllm.platforms.rocm import on_gfx942
+
+    if not on_gfx942():
+        pytest.skip("requires gfx942")
+
+    config = _engine_config(tmp_path)
+    # BF16 (quant_config=None) stays unpacked on gfx942.
+    assert not _can_pack_output_gate(config, "model")
+
+    # Standalone online fp8_per_channel W8A8 packs on gfx942 TP1 BF16.
+    config.quant_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(linear="fp8_per_channel")
+    )
+    assert _can_pack_output_gate(config, "model")
+
+    # TP > 1 and LoRA must stay unpacked.
+    config.parallel_config.tensor_parallel_size = 2
+    assert not _can_pack_output_gate(config, "model")
+    config.parallel_config.tensor_parallel_size = 1
+    config.lora_config = LoRAConfig()
+    assert not _can_pack_output_gate(config, "model")
+    config.lora_config = None
+
+    # Weight-only (activation: null) must stay unpacked.
+    config.quant_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            linear={"weight": "fp8_per_channel_static", "activation": None}
+        )
+    )
+    assert not _can_pack_output_gate(config, "model")
+
+    # Any ignore or targets override (even unrelated or matching both) stays unpacked.
+    config.quant_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            linear="fp8_per_channel",
+            ignore=["*lm_head"],
+        )
+    )
+    assert not _can_pack_output_gate(config, "model")
+    config.quant_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                "re:.*self_attn\\.(qkv_proj|output_gate_proj)$": "fp8_per_channel"
+            },
+        )
+    )
+    assert not _can_pack_output_gate(config, "model")
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_glimmer_packed_qkvg_online_fp8_parity(dist_init):
+    """Merged 4-shard online fp8_per_channel QKVG matches separate QKV + gate
+    projections with distinct per-row weight scales."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.linear import (
+        ColumnParallelLinear,
+        MergedColumnParallelLinear,
+        QKVParallelLinear,
+    )
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+        QuantizationConfigArgs,
+    )
+    from vllm.models.muse_glimmer.common.kernels import apply_packed_gate
+    from vllm.platforms.rocm import on_gfx942
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    if not on_gfx942():
+        pytest.skip("requires gfx942")
+
+    hidden, q_size, kv_size = 256, 128, 64
+    quant_cfg = OnlineQuantizationConfig(
+        QuantizationConfigArgs(linear="fp8_per_channel")
+    )
+    cfg = create_test_vllm_config(
+        model_config_kwargs={"dtype": "bfloat16"},
+        quant_config=quant_cfg,
+    )
+    torch.manual_seed(42)
+    wq = torch.randn(q_size, hidden, device="cuda", dtype=torch.bfloat16)
+    wk = torch.randn(kv_size, hidden, device="cuda", dtype=torch.bfloat16)
+    wv = torch.randn(kv_size, hidden, device="cuda", dtype=torch.bfloat16)
+    wg = torch.randn(q_size, hidden, device="cuda", dtype=torch.bfloat16) * 4.0
+    x = torch.randn(17, hidden, device="cuda", dtype=torch.bfloat16)
+
+    with (
+        set_current_vllm_config(cfg),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        qkv_sep = QKVParallelLinear(
+            hidden, 64, 2, 1, bias=False, quant_config=quant_cfg, prefix="l0.qkv_proj"
+        )
+        gate_sep = ColumnParallelLinear(
+            hidden,
+            q_size,
+            bias=False,
+            gather_output=False,
+            quant_config=quant_cfg,
+            prefix="l0.output_gate_proj",
+        )
+        qkvg = MergedColumnParallelLinear(
+            hidden,
+            [q_size, kv_size, kv_size, q_size],
+            bias=False,
+            quant_config=quant_cfg,
+            prefix="l0.qkvg_proj",
+        )
+        qkv_sep.weight.weight_loader(qkv_sep.weight, wq, "q")
+        qkv_sep.weight.weight_loader(qkv_sep.weight, wk, "k")
+        qkv_sep.weight.weight_loader(qkv_sep.weight, wv, "v")
+        gate_sep.weight.weight_loader(gate_sep.weight, wg)
+        for shard_id, wt in enumerate((wq, wk, wv, wg)):
+            qkvg.weight.weight_loader(qkvg.weight, wt, shard_id)
+
+    qkv_out_sep = qkv_sep(x)[0]
+    gate_out_sep = gate_sep(x)[0]
+    merged_out = qkvg(x)[0]
+    qkv_out_m, gate_out_m = merged_out.split([q_size + 2 * kv_size, q_size], dim=-1)
+    assert gate_out_m.stride(0) == q_size + 2 * kv_size + q_size
+    assert qkv_out_m.stride(0) == gate_out_m.stride(0)
+    torch.testing.assert_close(qkv_out_m, qkv_out_sep, atol=0.05, rtol=0.05)
+    torch.testing.assert_close(gate_out_m, gate_out_sep, atol=0.05, rtol=0.05)
+
+    attn_out = torch.randn(17, q_size, device="cuda", dtype=torch.bfloat16)
+    got_gated = apply_packed_gate(attn_out, gate_out_m)
+    ref_gated = torch.sigmoid(gate_out_sep) * attn_out
+    torch.testing.assert_close(got_gated, ref_gated, atol=0.05, rtol=0.05)
