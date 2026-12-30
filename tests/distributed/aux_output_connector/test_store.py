@@ -2139,6 +2139,17 @@ def test_retained_objects_follow_max_bytes(
     assert retained_objects(vllm_config, kv_cache_config) == (expected, 8)
 
 
+@pytest.fixture
+def four_kib_offload_pages(monkeypatch):
+    """The CPU offload budgets below are sized for 4 KiB host pages; CPU offload
+    aligns chunks to `mmap.PAGESIZE`, which is 64 KiB on some aarch64 hosts."""
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+    from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+    for spec in (CPUOffloadingSpec, TieringOffloadingSpec):
+        monkeypatch.setattr(spec, "BLOCK_SIZE_ALIGNMENT", 4096)
+
+
 def _offload_test_configs(
     kv_transfer_config: KVTransferConfig,
     *,
@@ -2245,6 +2256,7 @@ def _offload_test_configs(
     ],
     ids=["cpu", "cpu-blocks-per-chunk", "tiering-cpu-primary", "fs-disk-zero"],
 )
+@pytest.mark.usefixtures("four_kib_offload_pages")
 def test_retained_objects_size_for_offloading_connector_specs(
     extra_config, expected_objects
 ):
@@ -2312,6 +2324,7 @@ def test_retained_objects_size_for_simple_cpu_offload_connector(
     assert retained_objects(vllm_config, kv_cache_config) == (expected_objects, 16)
 
 
+@pytest.mark.usefixtures("four_kib_offload_pages")
 def test_retained_objects_size_for_multi_connector():
     transfer = KVTransferConfig(
         kv_connector="MultiConnector",
