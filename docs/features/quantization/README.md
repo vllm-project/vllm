@@ -54,6 +54,26 @@ Explicit activation overrides and backend choices take precedence. For example,
 emulation, and `--quantization-config '{"linear":{"activation":"mxfp4"}}'`
 requests MXFP4 activations. The kernel class is `Rdna4Mxfp4LinearKernel`.
 
+## Humming Checkpoint Quantization
+
+Select this path explicitly with `vllm serve <checkpoint> --quantization humming`;
+it does not change default backend selection. Compressed-tensors checkpoints
+retain their
+per-layer `config_groups` selected by module names, layer paths or regex targets,
+including fused projections. A group's `format` overrides the checkpoint-wide
+format (for example, `mixed-precision`). Ignored layers remain unquantized.
+Layer-path and regex targets take precedence over module-type targets. For competing
+path patterns, the first matching target in configuration order wins; avoid
+unintentionally overlapping targets.
+Fused projections require matching effective weight and input schemas and
+formats across their shards; mismatches raise an error. For channelwise weights,
+omitted `group_size`, `null` and `-1` are equivalent. Calibration observer
+settings do not change a stored scheme.
+
+Humming's existing hardware-dependent activation fallback still applies.
+Explicit `VLLM_HUMMING_INPUT_QUANT_CONFIG` settings disable fallback by default;
+include `"allow_fallback": true` to permit it.
+
 ## Hadamard Input Transforms (QuIP)
 
 Compressed-tensors NVFP4 checkpoints with a QuIP-style Hadamard input transform (`transform_config` with `type: hadamard` and `head_dim` of 16, 32, 64, or 128) run on the Humming backend by default on compute capability 10.0 and newer. The Hadamard is fused with input quantization, and the activation dtype declared by the checkpoint is used, with no fallback to 16-bit activations.

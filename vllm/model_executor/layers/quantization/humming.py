@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import regex as re
 import torch
+from compressed_tensors.quantization import QuantizationArgs
 
 import vllm.utils.humming as _hm
 from vllm import envs
@@ -29,6 +30,13 @@ from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+    find_matched_target,
+    should_ignore_layer,
+)
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    find_matching_patterns,
 )
 from vllm.model_executor.layers.quantization.utils.humming import (
     check_and_fallback_input_schema,
@@ -132,23 +140,72 @@ def prepare_moe_param(tensor: torch.Tensor, name: str, extra_attrs: dict[str, An
     return param
 
 
-def compressed_tensors_get_config(config: dict[str, Any], key: str):
-    assert key in ["weights", "input_activations"]
-    target_group_config = None
-    for group_config in config["config_groups"].values():
-        if "Linear" in group_config["targets"]:
-            if "weights" not in group_config:
-                return None
-            if key not in group_config or group_config[key] is None:
-                return None
-            target_group_config = group_config[key].copy()
-            break
+def _humming_quantization_args_key(args: dict[str, Any] | None, quant_method: str):
+    if args is None or quant_method != "compressed-tensors":
+        return args
+    parsed = QuantizationArgs.model_validate(args)
+    ignored: dict[str, Any] = {"observer": None, "observer_kwargs": {}}
+    if parsed.strategy not in ("group", "tensor_group"):
+        ignored["group_size"] = None
+    return parsed.model_copy(update=ignored)
 
-    if target_group_config is None:
+
+def compressed_tensors_get_config(
+    config: dict[str, Any],
+    key: str,
+    layer: torch.nn.Module,
+    prefix: str,
+    packed_modules_mapping: dict[str, list[str]],
+):
+    assert key in ["weights", "input_activations"]
+    target_groups = {
+        target: group
+        for group in config["config_groups"].values()
+        for target in group["targets"]
+    }
+    if isinstance(layer, RoutedExperts) and "Linear" in target_groups:
+        target_groups.setdefault("RoutedExperts", target_groups["Linear"])
+    shard_matches = find_matching_patterns(
+        prefix, target_groups, packed_modules_mapping
+    )
+    if len(shard_matches) > 1:
+        fused_name = prefix.rsplit(".", 1)[-1]
+        shard_configs = []
+        for shard in packed_modules_mapping[fused_name]:
+            shard_prefix = prefix[: -len(fused_name)] + shard
+            shard_target = find_matched_target(shard_prefix, layer, target_groups)
+            group = target_groups[shard_target] if shard_target is not None else None
+            shard_configs.append(
+                (
+                    _humming_quantization_args_key(
+                        group.get("weights"), config["quant_method"]
+                    ),
+                    _humming_quantization_args_key(
+                        group.get("input_activations"), config["quant_method"]
+                    ),
+                    group.get("format") or config.get("format"),
+                )
+                if group is not None
+                else None
+            )
+        if any(shard_config != shard_configs[0] for shard_config in shard_configs[1:]):
+            raise ValueError(
+                f"Different quantization schemes for the shards of {prefix}"
+            )
+    target = find_matched_target(prefix, layer, target_groups, packed_modules_mapping)
+    if target is None:
         return None
+    group_config = target_groups[target]
+    if "weights" not in group_config or group_config.get(key) is None:
+        return None
+    target_group_config = group_config[key].copy()
     target_group_config["quant_method"] = config["quant_method"]
     if config["quant_method"] == "compressed-tensors":
-        target_group_config["format"] = config["format"]
+        target_group_config["format"] = group_config.get("format") or config["format"]
+        if key == "input_activations" and target_group_config.get("group_size") is None:
+            if target_group_config.get("strategy") == "group":
+                raise ValueError("Grouped Humming inputs require a group_size")
+            target_group_config["group_size"] = 0
     elif config["quant_method"] == "modelopt":
         target_group_config["quant_algo"] = config["quant_algo"]
     return target_group_config
@@ -197,12 +254,28 @@ class HummingConfig(QuantizationConfig):
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper: "WeightsMapper"):
         self.hf_to_vllm_mapper = hf_to_vllm_mapper
+        if self.full_config.get("quant_method") == "compressed-tensors":
+            groups = {}
+            for name, group in self.full_config["config_groups"].items():
+                targets = []
+                for target in group["targets"]:
+                    if "." in target and not target.startswith("re:"):
+                        target = hf_to_vllm_mapper._map_name(target)
+                    if target is not None:
+                        targets.append(target)
+                groups[name] = {**group, "targets": targets}
+            self.full_config = {**self.full_config, "config_groups": groups}
 
     def is_layer_skipped(self, config: dict[str, Any], prefix: str):
         keys = ["ignored_layers", "ignore", "modules_to_not_convert"]
         ignored_layers = self.get_from_keys_or(config, keys, []) or []
         if hasattr(self, "hf_to_vllm_mapper"):
             ignored_layers = self.hf_to_vllm_mapper.apply_list(ignored_layers)
+
+        if config.get("quant_method") == "compressed-tensors":
+            if should_ignore_layer(prefix, ignored_layers, self.packed_modules_mapping):
+                return True
+            ignored_layers = []
 
         for module_name in ignored_layers:
             # compressed-tensors style entries may be regex patterns prefixed
@@ -226,12 +299,16 @@ class HummingConfig(QuantizationConfig):
 
         return False
 
-    def get_layer_weight_schema(self, config: dict[str, Any], prefix: str):
+    def get_layer_weight_schema(
+        self, config: dict[str, Any], prefix: str, layer: torch.nn.Module
+    ):
         if self.is_layer_skipped(config, prefix):
             return None
 
         if config["quant_method"] in ["compressed-tensors", "modelopt"]:
-            group_config = compressed_tensors_get_config(config, "weights")
+            group_config = compressed_tensors_get_config(
+                config, "weights", layer, prefix, self.packed_modules_mapping
+            )
             if group_config is None:
                 return None
             config = group_config
@@ -242,11 +319,15 @@ class HummingConfig(QuantizationConfig):
             return _hm.BaseWeightSchema.from_config(layer_config)
         return None
 
-    def get_layer_input_config(self, config: dict[str, Any], prefix: str):
+    def get_layer_input_config(
+        self, config: dict[str, Any], prefix: str, layer: torch.nn.Module
+    ):
         if self.is_layer_skipped(config, prefix):
             return None
         if config["quant_method"] in ["compressed-tensors", "modelopt"]:
-            group_config = compressed_tensors_get_config(config, "input_activations")
+            group_config = compressed_tensors_get_config(
+                config, "input_activations", layer, prefix, self.packed_modules_mapping
+            )
             if group_config is None:
                 return None
             config = group_config
@@ -257,19 +338,21 @@ class HummingConfig(QuantizationConfig):
         return None
 
     def get_quant_config_for_layer(
-        self, prefix: str, layer_type: str
+        self, prefix: str, layer_type: str, layer: torch.nn.Module
     ) -> "HummingLayerQuantizationConfig | None":
         weight_schema: BaseWeightSchema | None = None
         force_weight_schema: HummingWeightSchema | None = None
 
         if self.full_config:
-            weight_schema = self.get_layer_weight_schema(self.full_config, prefix)
+            weight_schema = self.get_layer_weight_schema(
+                self.full_config, prefix, layer
+            )
 
         is_online_quant = False
         online_quant_config = envs.VLLM_HUMMING_ONLINE_QUANT_CONFIG or {}
         if not self.full_config or online_quant_config.get("force_requant", False):
             online_quant_config["quant_method"] = "humming"
-            schema = self.get_layer_weight_schema(online_quant_config, prefix)
+            schema = self.get_layer_weight_schema(online_quant_config, prefix, layer)
             if not self.full_config:
                 weight_schema = schema
                 is_online_quant = True
@@ -282,7 +365,9 @@ class HummingConfig(QuantizationConfig):
             allow_input_schema_fallback = True
 
             if self.full_config:
-                input_config = self.get_layer_input_config(self.full_config, prefix)
+                input_config = self.get_layer_input_config(
+                    self.full_config, prefix, layer
+                )
                 if input_config is not None:
                     allow_input_schema_fallback = input_config.pop(
                         "allow_fallback", True
@@ -292,7 +377,7 @@ class HummingConfig(QuantizationConfig):
             if envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
                 quant_config = envs.VLLM_HUMMING_INPUT_QUANT_CONFIG.copy()
                 quant_config["quant_method"] = "humming"
-                input_config = self.get_layer_input_config(quant_config, prefix)
+                input_config = self.get_layer_input_config(quant_config, prefix, layer)
                 if input_config is not None:
                     allow_input_schema_fallback = input_config.pop(
                         "allow_fallback", False
@@ -323,7 +408,7 @@ class HummingConfig(QuantizationConfig):
         elif isinstance(layer, LinearBase):
             layer_type = "linear"
 
-        quant_config = self.get_quant_config_for_layer(prefix, layer_type)
+        quant_config = self.get_quant_config_for_layer(prefix, layer_type, layer)
         if quant_config is None:
             if isinstance(layer, RoutedExperts):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
