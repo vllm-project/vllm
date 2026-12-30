@@ -1076,13 +1076,26 @@ def test_flashinfer_bf16_query_applies_scales_once(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
     or not (
         current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(100)
         or current_platform.is_device_capability_family(120)
     ),
-    reason="FlashInfer selects XQA decode only on SM90 and SM12x.",
+    reason=(
+        "FlashInfer selects XQA or TRTLLM-GEN decode only on SM90, SM10x, and SM12x."
+    ),
 )
 def test_flashinfer_fp8_e5m2_decodes_natively(default_vllm_config):
-    """XQA cannot read an e5m2 KV cache, so FlashInfer must decode it natively."""
-    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+    """Neither XQA nor TRTLLM-GEN can read an e5m2 KV cache, so FlashInfer
+    must decode it natively."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8StaticTensorSym,
+        kNvfp4Dynamic,
+    )
+    from vllm.utils.flashinfer import supports_trtllm_attention
+    from vllm.v1.attention.backends.flashinfer import (
+        FlashInferBackend,
+        FlashInferImpl,
+        FlashInferMetadataBuilder,
+    )
 
     def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
         return (q_idx + context_len) >= kv_idx
@@ -1107,6 +1120,90 @@ def test_flashinfer_fp8_e5m2_decodes_natively(default_vllm_config):
         FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
         == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
+    assert (
+        FlashInferMetadataBuilder.get_varlen_cudagraph_max_query_len(config, spec)
+        is None
+    )
+    capability = current_platform.get_device_capability()
+    assert capability is not None
+    supports_e5m2 = partial(
+        FlashInferBackend.supports_combination,
+        head_size=128,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="fp8_e5m2",
+        block_size=16,
+        use_mla=False,
+        use_sparse=False,
+        use_mm_prefix=False,
+        device_capability=capability,
+    )
+    assert supports_e5m2(has_sink=True) is not None
+    assert supports_e5m2(has_sink=False) is None
+    with set_current_vllm_config(config):
+        assert FlashInferBackend.get_supported_kernel_block_sizes(spec) == [16, 32, 64]
+        assert not FlashInferBackend.supports_device_cpu_query_lens_mismatch()
+        impl_e5m2 = FlashInferImpl(
+            num_heads=16,
+            head_size=128,
+            scale=128**-0.5,
+            num_kv_heads=8,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="fp8_e5m2",
+        )
+        assert not impl_e5m2.supports_quant_query_input
+        assert not impl_e5m2.fused_output_quant_supported(kFp8StaticTensorSym)
+        assert not impl_e5m2.fused_output_quant_supported(kNvfp4Dynamic)
+
+    if current_platform.is_device_capability_family(100) and supports_trtllm_attention(
+        is_prefill=False
+    ):
+        # Forced TRTLLM prefill with fp8_e5m2 dequantizes KV to BF16 while
+        # decode still falls back to native FlashInfer decode.
+        attn_cfg = AttentionConfig(use_trtllm_attention=True)
+        prev_attn_cfg = default_vllm_config.attention_config
+        default_vllm_config.attention_config = attn_cfg
+        try:
+            _test_backend_correctness(
+                BATCH_SPECS["mixed_small"],
+                "Qwen/Qwen3-0.6B",
+                [AttentionBackendEnum.FLASHINFER],
+                causal_mask_mod,
+                kv_cache_dtype="fp8_e5m2",
+                attention_config=attn_cfg,
+            )
+        finally:
+            default_vllm_config.attention_config = prev_attn_cfg
+
+        # Standard fp8 (e4m3) must still preserve TRTLLM-GEN on SM100.
+        fp8_config = create_vllm_config()
+        fp8_config.cache_config.cache_dtype = "fp8"
+        assert (
+            FlashInferMetadataBuilder.get_cudagraph_support(fp8_config, spec)
+            == AttentionCGSupport.UNIFORM_BATCH
+        )
+        with set_current_vllm_config(fp8_config):
+            assert FlashInferBackend.get_supported_kernel_block_sizes(spec) == [
+                16,
+                32,
+                64,
+                128,
+                256,
+                512,
+                1024,
+            ]
+            assert FlashInferBackend.supports_device_cpu_query_lens_mismatch()
+            impl_e4m3 = FlashInferImpl(
+                num_heads=16,
+                head_size=128,
+                scale=128**-0.5,
+                num_kv_heads=8,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="fp8",
+            )
+            assert impl_e4m3.supports_quant_query_input
+            assert impl_e4m3.fused_output_quant_supported(kFp8StaticTensorSym)
 
 
 @pytest.mark.skipif(
