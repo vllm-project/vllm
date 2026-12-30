@@ -108,6 +108,13 @@ def _require_list(msg: dict, key: str, *, name: str = "") -> None:
         raise ValueError(f"{label}: expected list, got {type(val).__name__}")
 
 
+def _require_bytes_list(msg: dict, key: str) -> None:
+    _require_list(msg, key)
+    for item in msg[key]:
+        if not isinstance(item, bytes):
+            raise ValueError(f"{key}: expected bytes, got {type(item).__name__}")
+
+
 # ---------------------------------------------------------------------------
 # Message classes
 # ---------------------------------------------------------------------------
@@ -219,7 +226,7 @@ class FetchMsg:
         """Raise ValueError if any field has an invalid type or value."""
         _require(msg, FetchMsg.KV_REQUEST_ID, str)
         _require_non_neg_int(msg, FetchMsg.ROUND_SEQ)
-        _require_list(msg, FetchMsg.KEYS)
+        _require_bytes_list(msg, FetchMsg.KEYS)
         _require_list(msg, FetchMsg.BLOCK_INDEXES)
         keys = msg[FetchMsg.KEYS]
         indexes = msg[FetchMsg.BLOCK_INDEXES]
@@ -255,7 +262,7 @@ class LookupMsg:
     def validate(msg: dict) -> None:
         """Raise ValueError if any field has an invalid type or value."""
         _require(msg, LookupMsg.KV_REQUEST_ID, str)
-        _require_list(msg, LookupMsg.KEYS)
+        _require_bytes_list(msg, LookupMsg.KEYS)
         _require_non_neg_int(msg, LookupMsg.ROUND_SEQ)
 
 
@@ -284,7 +291,7 @@ class LookupRespMsg:
     def validate(msg: dict) -> None:
         """Raise ValueError if any field has an invalid type or value."""
         _require(msg, LookupRespMsg.KV_REQUEST_ID, str)
-        _require_list(msg, LookupRespMsg.KEYS)
+        _require_bytes_list(msg, LookupRespMsg.KEYS)
         _require_list(msg, LookupRespMsg.HITS)
         keys = msg[LookupRespMsg.KEYS]
         hits = msg[LookupRespMsg.HITS]
