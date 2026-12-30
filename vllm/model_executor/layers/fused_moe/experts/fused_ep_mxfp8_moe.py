@@ -13,6 +13,7 @@ So the ranks agree at load whether to use it, and each call decides from the DP
 sizes, which every rank knows.
 """
 
+from functools import cache
 from typing import Any
 
 import torch
@@ -37,9 +38,6 @@ logger = init_logger(__name__)
 ROUTE = "fused_ep_mxfp8"
 ROUTES = AmdKernelsRoutes("mxfp8_moe", (ROUTE,))
 
-# Largest DP rank's rows up to which a call runs fused.
-_MAX_ROWS = 256
-
 # Whether all ranks can run the launch. None: not asked yet.
 _agreed: bool | None = None
 
@@ -47,11 +45,11 @@ _agreed: bool | None = None
 _launch: Any = None
 
 
-def _launch_args() -> tuple[tuple, dict[str, int]]:
+def _launch_args(rows: int = 1) -> tuple[tuple, dict[str, int]]:
     group = get_ep_group()
     device = torch.device("cuda", torch.accelerator.current_device_index())
     return (group.rank_in_group, 8, group.cpu_group, device), dict(
-        hidden=6144, inter=2048, top_k=8, max_tokens=_MAX_ROWS
+        hidden=6144, inter=2048, top_k=8, max_tokens=rows
     )
 
 
@@ -79,6 +77,16 @@ def _agree() -> bool:
             "EP rank %d: fused EP MoE not used: %s.", rank, reason or "peer rank"
         )
     return bool(ok)
+
+
+@cache
+def _takes(rows: int) -> bool:
+    """Whether a call runs fused whose largest DP rank has `rows` rows. The
+    same on every rank: amd_kernels decides it from the shapes."""
+    from amd_kernels.moe import mxfp8_expert_parallel_blocker
+
+    args, kwargs = _launch_args(rows)
+    return mxfp8_expert_parallel_blocker(*args, **kwargs) is None
 
 
 def make_fused_ep(moe, layer, experts) -> "FusedEpMxfp8Moe | None":
@@ -129,15 +137,16 @@ class FusedEpMxfp8Moe:
         self.experts = experts
 
     def _weights(self):
-        from amd_kernels.moe.fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8 import (
-            ExpertWeights,
-        )
+        from amd_kernels.moe import mxfp8_fused_ep_expert_weights
 
-        return ExpertWeights(
+        return mxfp8_fused_ep_expert_weights(
             self.layer.w13_weight.data,
             self.experts.w1_scale_val,
             self.layer.w2_weight.data,
             self.experts.w2_scale_val,
+            world=8,
+            top_k=8,
+            shuffled=True,
         )
 
     def _create_launch(self) -> Any:
@@ -163,7 +172,7 @@ class FusedEpMxfp8Moe:
             _launch = self._create_launch()
         # A forward has no DP sizes on any rank, or has them on all.
         rows = max_num_tokens_across_dp()
-        if rows is None or rows > _MAX_ROWS or dbo_enabled():
+        if rows is None or dbo_enabled() or not _takes(rows):
             return None
         # vLLM's routers leave CUDA graph and DP padding rows to the kernels on
         # this path; the launch skips rows without an expert.

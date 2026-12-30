@@ -22,7 +22,8 @@ from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe import (
     AiterMxfp8Experts,
 )
 
-_PKG = "amd_kernels.moe.fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8"
+# Rows per rank up to which the stand-in blocker takes a call.
+_BOUND = 256
 
 
 class _Launch:
@@ -41,17 +42,23 @@ class _Launch:
 @pytest.fixture
 def launch(monkeypatch):
     """amd_kernels with the launch, seen from EP rank 1 whose peers agree."""
+
+    def blocker(*args, max_tokens, **kwargs):
+        return None if max_tokens <= _BOUND else "too many rows"
+
+    def expert_weights(*weights, world, top_k, shuffled):
+        assert (world, top_k, shuffled) == (8, 8, True)
+        return weights
+
     launch = _Launch()
     moe = types.ModuleType("amd_kernels.moe")
-    package = types.ModuleType(_PKG)
     vars(moe).update(
-        mxfp8_expert_parallel_blocker=lambda *args, **kwargs: None,
+        mxfp8_expert_parallel_blocker=blocker,
         mxfp8_expert_parallel=lambda *args, **kwargs: launch,
+        mxfp8_fused_ep_expert_weights=expert_weights,
     )
-    vars(package).update(ExpertWeights=lambda *weights: weights)
     monkeypatch.setitem(sys.modules, "amd_kernels", types.ModuleType("amd_kernels"))
     monkeypatch.setitem(sys.modules, "amd_kernels.moe", moe)
-    monkeypatch.setitem(sys.modules, _PKG, package)
     group = types.SimpleNamespace(rank_in_group=1, cpu_group=None)
     monkeypatch.setattr(fep, "get_ep_group", lambda: group)
     monkeypatch.setattr(fep, "in_the_same_node_as", lambda group: [True] * 8)
@@ -60,6 +67,7 @@ def launch(monkeypatch):
     monkeypatch.setattr(fep.ROUTES, "on", lambda route: True)
     monkeypatch.setattr(fep, "_agreed", None)
     monkeypatch.setattr(fep, "_launch", None)
+    fep._takes.cache_clear()
     return launch
 
 
@@ -120,10 +128,10 @@ def _apply(layer, sizes: list[int]):
 
 def test_decision_follows_the_largest_dp_rank(launch):
     layer = _make()
-    assert _apply(layer, [256, 2, 1, 1, 1, 1, 1, 1]) is not None
-    assert launch.calls == [(2, 256)]
+    assert _apply(layer, [_BOUND, 2, 1, 1, 1, 1, 1, 1]) is not None
+    assert launch.calls == [(2, _BOUND)]
     # Same local rows, but another rank exceeds the bound.
-    assert _apply(layer, [257, 2, 1, 1, 1, 1, 1, 1]) is None
+    assert _apply(layer, [_BOUND + 1, 2, 1, 1, 1, 1, 1, 1]) is None
 
 
 def test_padding_rows_go_to_no_expert(launch):
@@ -244,10 +252,14 @@ def test_modular_kernel_tries_the_fused_path_first(fused):
             kernel.apply(x, None, None, ids, w)
 
 
-def test_aiter_layout_is_the_launch_layout():
-    """The launch reads the AITER MXFP8 experts' preshuffled tensors as they are."""
+def test_aiter_weights_are_the_launch_weights():
+    """The launch reads the AITER MXFP8 experts' preshuffled tensors as they are:
+    the same bytes as from the checkpoint layout, without a copy."""
     pytest.importorskip("aiter.ops.shuffle")
-    reference = pytest.importorskip(f"{_PKG}.reference")
+    moe = pytest.importorskip("amd_kernels.moe")
+    if not hasattr(moe, "mxfp8_fused_ep_expert_weights"):
+        pytest.skip("amd_kernels without the fused EP MXFP8 MoE")
+    entry = moe.mxfp8_fused_ep_expert_weights
     from vllm._aiter_ops import rocm_aiter_ops
 
     g = torch.Generator().manual_seed(0)
@@ -255,14 +267,13 @@ def test_aiter_layout_is_the_launch_layout():
     w13, w2, w13_s, w2_s = (
         torch.randint(0, 256, s, dtype=torch.uint8, generator=g) for s in shapes
     )
-    aiter = rocm_aiter_ops.shuffle_mxfp8_moe_weights(
+    a13, a2, a13_s, a2_s = rocm_aiter_ops.shuffle_mxfp8_moe_weights(
         w13.view(torch.float8_e4m3fn), w2.view(torch.float8_e4m3fn), w13_s, w2_s
     )
-    launch = (
-        reference.w13_layout(w13),
-        reference.w2_layout(w2),
-        reference.w13_scale_layout(w13_s),
-        reference.w2_scale_layout(w2_s),
-    )
-    for a, b in zip(aiter, launch):
-        assert torch.equal(a.contiguous().view(torch.uint8).view(-1), b.view(-1))
+    aiter = (a13, a13_s, a2, a2_s)
+    launch = entry(*aiter, world=8, top_k=8, shuffled=True)
+    checkpoint = entry(w13, w13_s, w2, w2_s, world=8, top_k=8)
+    for name, src in zip(("w13", "w13_scale", "w2", "w2_scale"), aiter):
+        got = getattr(launch, name)
+        assert got.data_ptr() == src.data_ptr()
+        assert torch.equal(got.reshape(-1), getattr(checkpoint, name).reshape(-1))
