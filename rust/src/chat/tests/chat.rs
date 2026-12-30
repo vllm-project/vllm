@@ -28,7 +28,7 @@ use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_prompt_token_ids, spawn_mock_engine_task,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
-use vllm_llm::EngineCoreLlm;
+use vllm_llm::{EngineCoreLlm, MmInputFormat};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob, Prompt,
@@ -1593,8 +1593,12 @@ async fn processor_excludes_request_tools_for_tool_choice_none_when_configured()
             true,
         )
         .unwrap();
-        let processor = ChatRequestProcessor::new(Arc::new(FakeChatBackend::new()), None, None)
-            .with_exclude_tools_when_tool_choice_none(exclude);
+        let processor = ChatRequestProcessor::new(
+            Arc::new(FakeChatBackend::new()),
+            MmInputFormat::for_test(),
+            None,
+        )
+        .with_exclude_tools_when_tool_choice_none(exclude);
         let text_request = processor.prepare_for_tokenization(request).await.unwrap();
         let Prompt::Text(prompt) = text_request.prompt else {
             panic!("expected a text prompt");
