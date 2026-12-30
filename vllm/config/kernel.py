@@ -276,13 +276,13 @@ def validate_deepep_v2_cpu_sync(
     if (
         do_cpu_sync
         and use_all2all
-        and all2all_backend == "deepep_v2"
+        and all2all_backend in ("deepep_v2", "mooncake_ep_v2")
         and not enforce_eager
     ):
         raise ValueError(
             "KernelConfig.deepep_v2_do_cpu_sync requires eager execution because "
-            "DeepEP v2 CPU count synchronization cannot be CUDA graph captured. "
-            "Pass --enforce-eager."
+            f"CPU count synchronization for {all2all_backend} cannot be captured "
+            "in a CUDA graph. Pass --enforce-eager."
         )
 
 
@@ -484,10 +484,10 @@ class KernelConfig:
     """If True, run JIT compile warmup during kernel warmup."""
 
     deepep_v2_do_expand: bool = False
-    """Expand DeepEP v2 dispatch into one row per token/expert pair."""
+    """Use one row per token/expert pair for DeepEP V2 or Mooncake EP V2."""
 
     deepep_v2_do_cpu_sync: bool = False
-    """Wait for DeepEP v2 receive counts to reduce unused capacity.
+    """Wait for DeepEP V2 or Mooncake EP V2 receive counts to reduce unused capacity.
 
     Requires eager execution; CPU count polling cannot be CUDA graph captured.
     """
@@ -551,7 +551,8 @@ class KernelConfig:
     - "aiter": Use AMD AITer kernels (ROCm only)
     - "aiter_mega_moe": Use the AITER MegaMoE fused dispatch/GEMM/combine
       kernel (ROCm gfx950, requires DP+EP with a MoRI all2all backend;
-      DeepSeek-V4 and V4.1 only)
+      DeepSeek-V4 and V4.1 only); MXFP8 activations, or MXFP4 for the target
+      model with `--quantization-config.moe.activation mxfp4`
     - "aiter_triton_mxfp4_bf16": Use the AITER Triton MXFP4 W4A16
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
