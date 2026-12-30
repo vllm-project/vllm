@@ -3032,7 +3032,7 @@ class TestServerFlows:
 
         close_result = session.close()
         assert close_result.retained == {tid2: frozenset({12})}
-        assert close_result.failed_stores == []
+        assert close_result.stores == []
 
     @pytest.mark.parametrize("success", [True, False])
     def test_abort_acks_after_late_terminal_without_transfer_done(
