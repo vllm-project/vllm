@@ -114,13 +114,13 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
+from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
-from .ops.ag_gemm import get_ag_gemm
-from .ops.gemm_rs import get_gemm_rs
 from .specialized_decode.hooks import initialize_specialized_decode
 
 if TYPE_CHECKING:

@@ -42,7 +42,6 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
-from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
@@ -591,8 +590,7 @@ def dcp_shardq_context(
     if not mla_layer_name:
         return None
     mla_metadata = forward_context.attn_metadata[mla_layer_name]
-    assert isinstance(mla_metadata, MLACommonMetadata)
-    gathered_context = mla_metadata.dcp_gathered_context
+    gathered_context = getattr(mla_metadata, "dcp_gathered_context", None)
     if gathered_context is None:
         return None
     return mla_layer_name, gathered_context
@@ -1544,7 +1542,10 @@ class SparseAttnIndexer(CustomOp):
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
         ]
         self._parallel_config = parallel_config
-        self.dcp_world_size = parallel_config.decode_context_parallel_size
+        group_config = parallel_config.for_group(
+            getattr(k_cache, "parallel_group", None)
+        )
+        self.dcp_world_size = group_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests

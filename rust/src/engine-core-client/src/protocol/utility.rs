@@ -145,6 +145,48 @@ impl FromStr for EngineHealthState {
     }
 }
 
+/// Weight update state matching Python's `WeightUpdateState` (best to worst).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, DeserializeFromStr,
+)]
+pub enum WeightUpdateState {
+    Committed,
+    Incomplete,
+    Poisoned,
+}
+
+impl WeightUpdateState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::Incomplete => "incomplete",
+            Self::Poisoned => "poisoned",
+        }
+    }
+}
+
+impl fmt::Display for WeightUpdateState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WeightUpdateState {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "committed" => Ok(Self::Committed),
+            "incomplete" => Ok(Self::Incomplete),
+            "poisoned" => Ok(Self::Poisoned),
+            other => Err(format!(
+                "invalid weight update state `{other}`; expected one of: committed, incomplete, \
+                 poisoned"
+            )),
+        }
+    }
+}
+
 /// Level of the `sleep` utility call, sent as Python's integer level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "u32", try_from = "u32")]
@@ -180,6 +222,15 @@ impl TryFrom<u32> for SleepLevel {
             )),
         }
     }
+}
+
+/// One worker's answer to the `staging_status` worker method, a `(done,
+/// error)` pair: whether its last `stage_weights` has finished, and the
+/// `repr` of the error that failed it.
+#[derive(Debug, Deserialize_tuple)]
+pub struct StagingStatus {
+    pub done: bool,
+    pub error: Option<String>,
 }
 
 /// Utility call id as carried on the engine-core MessagePack wire.
@@ -381,6 +432,8 @@ impl UtilityOutput {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use rmpv::Value;
     use serde::Serialize;
 
@@ -488,14 +541,14 @@ mod tests {
         .into_typed_result::<bool>("is_sleeping")
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::UtilityCallFailed {
                 method,
                 call_id,
                 message
             } if method == "is_sleeping" && call_id == 9 && message == "boom"
-        ));
+        );
     }
 
     #[test]
