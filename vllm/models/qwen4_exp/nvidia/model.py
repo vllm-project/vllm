@@ -26,6 +26,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncsByType,
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+    get_positional_copy_spec,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -1035,6 +1036,7 @@ class Qwen4ExpForCausalLM(
             MambaAttentionBackendEnum.SHORT_CONV: (
                 MambaStateCopyFuncCalculator.short_conv_state_copy_func()
             ),
+            MambaAttentionBackendEnum.QWEN4_EXP_QSA_RINGS: (get_positional_copy_spec,),
         }
         missing_types = mamba_types - copy_funcs_by_type.keys()
         assert not missing_types, f"missing state copy funcs for {missing_types}"
