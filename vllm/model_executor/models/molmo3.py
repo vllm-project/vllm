@@ -276,8 +276,11 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
         patch_pos_ids: torch.Tensor,
     ) -> torch.Tensor:
         ref = self.image_vit.patch_embedding.weight
-        hidden_states = self.image_vit(images.to(device=ref.device, dtype=ref.dtype))
-        feats = torch.cat([hidden_states[i] for i in self.vit_layers], dim=-1)
+        hidden_states = self.image_vit(
+            images.to(device=ref.device, dtype=ref.dtype),
+            output_layers=self.vit_layers,
+        )
+        feats = torch.cat(hidden_states, dim=-1)
         if n_pre := self.image_vit.num_prefix_tokens:
             feats = feats[:, n_pre:]
         feats = feats.reshape(-1, feats.shape[-1])
