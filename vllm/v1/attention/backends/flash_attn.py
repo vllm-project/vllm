@@ -1775,6 +1775,9 @@ class FlashAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
 
         query = query.contiguous()
+        # FA multiplies whole K/V tiles, so a non-finite value in a masked row (e.g.
+        # CUDA graph padding) would make every request in the tile NaN.
+        value = value.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
         n = query.shape[0]
         # A query that already holds the DCP group's heads needs no gathering;
         # its local attention covers them all and keeps this rank's.
