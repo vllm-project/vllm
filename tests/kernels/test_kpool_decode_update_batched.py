@@ -385,6 +385,41 @@ def test_decode_writer_matches_prefill_writer(pool_size, ring_pools):
     )
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA Kpool writer")
+@pytest.mark.parametrize("pool", [4, 16])
+@pytest.mark.parametrize("prefix", [1, 3])
+def test_chunked_prefill_matches_complete_pools(pool, prefix):
+    from vllm.models.glm5next.nvidia.sparse_indexer import _kpool_compress_insert
+
+    # One complete request, then a continuation in the second half of a ring.
+    torch.manual_seed(0)
+    ring = 2 * pool
+    k = torch.randn(3 * pool, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    gate = torch.randn_like(k)
+    ape = torch.randn(pool, HEAD_DIM, device="cuda")
+    ref, _ = _make_caches()
+    kpool_compress_and_write_cache(
+        ref,
+        k.view(3, pool, HEAD_DIM),
+        gate.view(3, pool, HEAD_DIM),
+        ape,
+        torch.arange(3, device="cuda"),
+        pool,
+    )
+    tail = k.new_zeros((3, 2, ring + 1, HEAD_DIM))[:, :, :ring]
+    tail[2, 0, pool : pool + prefix] = k[pool : pool + prefix]
+    tail[2, 1, pool : pool + prefix] = gate[pool : pool + prefix]
+    rows = torch.arange(3 * pool, device="cuda")
+    rows = torch.cat((rows[:pool], rows[pool + prefix :]))
+    tail_slots = torch.where(rows < pool, ring + rows, 2 * ring + rows % ring)
+    slots = torch.where(rows % pool == pool - 1, rows // pool, -1)
+    actual = torch.zeros_like(ref)
+    _kpool_compress_insert(
+        k[rows], gate[rows], ape, actual, slots, pool, HEAD_DIM, True, tail, tail_slots
+    )
+    assert torch.equal(actual, ref)
+
+
 @pytest.mark.parametrize("ring_pools", [1, 2])
 def test_rejected_draft_redo_needs_ring_slots(ring_pools):
     """With a one-pool ring, the drafts behind a rejected pool-completing draft

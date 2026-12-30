@@ -37,6 +37,8 @@ def test_glm5next_pcp_matches_tp(vllm_runner):
         )
         reference = tp.generate_greedy_logprobs([prompt], 16, 5)
 
+    # Force pools to straddle chunks on the PCP path.
+    options.update(max_num_batched_tokens=257, enable_prefix_caching=False)
     with vllm_runner(model, prefill_context_parallel_size=4, **options) as pcp:
         actual = pcp.generate_greedy_logprobs([prompt], 16, 5)
     check_logprobs_close(
