@@ -306,7 +306,12 @@ def _partial_sum_switches(
             linears.append((module, linear))
         if layer.spec.is_moe:
             moe_config = layer.mlp.experts.moe_config
-            if moe_config.skip_final_all_reduce or moe_config.is_sequence_parallel:
+            if moe_config.is_sequence_parallel:
+                return f"layer {layer.layer_idx} experts use sequence parallel"
+            if getattr(layer.mlp, "fuse_routed_ar_norm", False):
+                # Experts already skip the final all-reduce and return partial sums.
+                continue
+            if moe_config.skip_final_all_reduce:
                 return f"layer {layer.layer_idx} experts do not all-reduce at the end"
             runners.append(layer.mlp.experts)
     return linears, runners

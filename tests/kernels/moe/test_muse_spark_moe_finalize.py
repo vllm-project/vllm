@@ -182,3 +182,21 @@ def test_triton_finalize_masks_remote_experts(
     ).to(output.dtype)
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0.01)
     assert torch.isfinite(output).all()
+
+
+def test_padding_skips_per_expert_weight():
+    """Padding rows (id -1) must not read the row before the per-expert weights."""
+    tokens, topk, hidden = 4, 3, 8192
+    routed = torch.randn(tokens, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(tokens * topk, device="cuda", dtype=torch.int32).view(-1, topk)
+    routed[-1], ids[-1] = 0, -1
+    storage = torch.ones(1 + tokens * topk, hidden, device="cuda")
+    storage[0] = float("nan")
+    out = torch.empty(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    route_weights = torch.ones(tokens, topk, device="cuda")
+    fused_post_expert_finalize(
+        routed, storage[1:], route_weights, 1e-6, 0.0, False, out, topk_ids=ids
+    )
+    ref = _ref_finalize(routed, None, route_weights, 1e-6, False)
+    assert (out[-1] == 0).all()
+    torch.testing.assert_close(out.float(), ref, rtol=0.02, atol=0.02)

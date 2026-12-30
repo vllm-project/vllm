@@ -7,7 +7,8 @@ from functools import partial
 import numpy as np
 import pytest
 
-from tests.v1.kv_offload.conftest import positions_for
+from tests.v1.kv_offload.conftest import flatten_stats, positions_for
+from tests.v1.kv_offload.cpu.helpers import slot_layouts
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LoadStoreSpec,
@@ -17,6 +18,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
+    ScheduleEndContext,
     StepEndContext,
     StoreTrigger,
     make_offload_key,
@@ -146,7 +148,7 @@ def check_split_usage_stats(
 ):
     stats = manager.get_stats()
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == pytest.approx(
         write
     )
@@ -255,7 +257,7 @@ def test_on_step_end_reports_the_stored_events_and_stats():
         )
     )
 
-    assert manager.lookup(keys[0], req_context) == LookupResult.HIT
+    assert manager.lookup([keys[0]], req_context)[0] == LookupResult.HIT
     [event] = result.events
     assert event.keys == keys
     assert not event.removed
@@ -264,8 +266,9 @@ def test_on_step_end_reports_the_stored_events_and_stats():
     assert manager.on_step_end(StepEndContext()).events == []
 
 
-def test_on_step_end_quarantines_a_fatal_store():
-    manager = make_cpu_manager(num_chunks=4)
+@pytest.mark.parametrize("num_slots", [1, 2, 4])
+def test_on_step_end_quarantines_a_fatal_store(num_slots):
+    manager = CPUOffloadingManager(4, group_slot_layouts=slot_layouts({0: num_slots}))
     stored = to_keys([1])
     manager.prepare_store(stored, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
     stored_chunk_id = manager._policy.get(stored[0]).chunk_id
@@ -286,9 +289,26 @@ def test_on_step_end_quarantines_a_fatal_store():
     )
 
     # The failed write left the index but its chunk stays out of the pool.
-    assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert manager.lookup([stored[0]], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
     assert stored_chunk_id in manager._quarantined_chunk_ids
     assert stored_chunk_id not in manager._free_list
+    assert manager.get_num_available_chunks() == 4 - num_slots
+    assert len(manager._quarantined_chunk_ids) == num_slots
+    stats = manager.get_stats()
+    assert stats is not None
+    assert flatten_stats(stats)[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == 0
+    replacement = manager.prepare_store(
+        to_keys([2]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    if num_slots == 4:
+        assert replacement is not None and not replacement.keys_to_store
+    else:
+        assert replacement is not None and replacement.keys_to_store == to_keys([2])
+        assert isinstance(replacement.store_spec, CPULoadStoreSpec)
+        ids = replacement.store_spec.rank_chunk_ids
+        assert manager._quarantined_chunk_ids.isdisjoint(
+            ids.flat if ids is not None else replacement.store_spec.block_ids
+        )
 
 
 def test_reset_cache_keeps_quarantined_chunks_out_of_the_pool():
@@ -302,7 +322,7 @@ def test_reset_cache_keeps_quarantined_chunks_out_of_the_pool():
 
     manager.reset_cache()
 
-    assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert manager.lookup([stored[0]], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
     new_keys = to_keys([3, 4, 5])
     assert (
         manager.prepare_store(new_keys, [16, 32, 48], _EMPTY_REQ_CTX, trigger=trigger)
@@ -341,7 +361,7 @@ def test_on_step_end_completes_loads_and_failed_stores():
     )
 
     check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0)
-    assert manager.lookup(failed[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert manager.lookup([failed[0]], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
 
 
 def test_cpu_eviction_removed_precedes_stored():
@@ -431,14 +451,17 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
     )
 
     # chunk 2 must still be present in the cache
-    assert manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
+    assert manager.lookup([to_key(2)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
 
 
-def test_drain_store_does_not_evict_the_requests_own_prefix():
+@pytest.mark.parametrize("num_slots", [1, 2])
+def test_drain_store_does_not_evict_the_requests_own_prefix(num_slots):
     """A drain extends the request's stored prefix, so it must not evict that
     prefix to make room: without it the stored suffix cannot be hit. It stores
     what fits and retries the rest."""
-    manager = make_cpu_manager(num_chunks=3, cache_policy="lru")
+    manager = CPUOffloadingManager(
+        3 * num_slots, "lru", group_slot_layouts=slot_layouts({0: num_slots})
+    )
     ctx = make_req_context("drain")
 
     manager.prepare_store(
@@ -458,8 +481,8 @@ def test_drain_store_does_not_evict_the_requests_own_prefix():
     assert output.keys_to_retry == to_keys([4])
     assert output.evicted_keys == []
     manager.complete_store(to_keys([3]), [48], ctx, trigger=StoreTrigger.ON_COMPUTE)
-    assert manager.lookup(to_key(1), ctx) is LookupResult.HIT
-    assert manager.lookup(to_key(2), ctx) is LookupResult.HIT
+    assert manager.lookup([to_key(1)], ctx)[0] is LookupResult.HIT
+    assert manager.lookup([to_key(2)], ctx)[0] is LookupResult.HIT
 
     # Outside a drain, chunk 3 is offered so chunk 2 is the last eligible key.
     output = manager.prepare_store(
@@ -467,7 +490,7 @@ def test_drain_store_does_not_evict_the_requests_own_prefix():
     )
     assert output is not None
     assert output.evicted_keys == to_keys([2])
-    assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
+    assert manager.lookup([to_key(2)], ctx)[0] is LookupResult.MISS
 
 
 @pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
@@ -535,7 +558,7 @@ def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
     assert output.keys_to_retry == to_keys([6])
     assert output.evicted_keys == []
     for key in to_keys([1, 2, 3, 4, 5]):
-        assert manager.lookup(key, ctx) is LookupResult.HIT
+        assert manager.lookup([key], ctx)[0] is LookupResult.HIT
 
     # Outside a drain the same store may evict the reused prefix.
     output = manager.prepare_store(
@@ -544,7 +567,7 @@ def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
     assert output is not None
     assert output.keys_to_store == to_keys([6])
     assert output.evicted_keys == to_keys([2])
-    assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
+    assert manager.lookup([to_key(2)], ctx)[0] is LookupResult.MISS
 
 
 @pytest.mark.parametrize("eviction_policy", ["lru", "arc"])
@@ -568,13 +591,13 @@ def test_drain_keeps_prefix_pending_during_store_offer(eviction_policy: str):
     )
     assert drain is not None and drain.evicted_keys == [other]
     manager.complete_store(drain.keys_to_store, [32], ctx, trigger=trigger)
-    assert manager.lookup(prefix, ctx) is LookupResult.HIT
-    assert manager.lookup(suffix, ctx) is LookupResult.HIT
+    assert manager.lookup([prefix], ctx)[0] is LookupResult.HIT
+    assert manager.lookup([suffix], ctx)[0] is LookupResult.HIT
 
 
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
-    """The CPU manager reserves nothing: it refuses a set with a missing key
-    and reports every committed key as a host hit."""
+    """The CPU manager refuses a set with a missing key and reports every
+    committed key as a host hit."""
     manager = make_cpu_manager()
     stored, missing = to_keys([1, 2])
     manager.prepare_store(
@@ -606,6 +629,147 @@ def test_commit_hits_is_readable_once_every_store_completes():
     assert committed is not None and committed.readable
 
 
+def _store_ready(manager: CPUOffloadingManager, keys: list[OffloadKey]) -> None:
+    positions = positions_for(keys)
+    manager.prepare_store(
+        keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.complete_store(
+        keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+
+def _end_schedule(manager: CPUOffloadingManager, *live_req_ids: str) -> None:
+    manager.on_schedule_end(
+        ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set(live_req_ids)
+        )
+    )
+
+
+def test_commit_pin_keeps_a_chunk_through_store_pressure():
+    """A store that needs room between the commit and prepare_load evicts
+    around the committed chunk, which is otherwise the LRU victim."""
+    manager = make_cpu_manager(num_chunks=4)
+    committed = to_key(1)
+    _store_ready(manager, to_keys([1, 2]))
+    ctx = make_req_context("reader")
+    committed_hits = manager.commit_hits([committed], [16], ctx)
+    assert committed_hits is not None
+    assert committed_hits.sources == {committed: CacheHitSource.HOST}
+
+    output = manager.prepare_store(
+        to_keys([2, 3, 4, 5]),
+        [32, 48, 64, 80],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+
+    assert output is not None
+    assert committed not in output.evicted_keys
+    verify_load_output(manager.prepare_load([committed], [16], ctx), [0])
+
+
+def _load(manager: CPUOffloadingManager, ctx: ReqContext) -> None:
+    manager.prepare_load([to_key(1)], [16], ctx)
+    manager.complete_load([to_key(1)], ctx)
+
+
+def _reset_and_store_again(manager: CPUOffloadingManager, ctx: ReqContext) -> None:
+    manager.reset_cache()
+    _store_ready(manager, [to_key(1)])
+
+
+@pytest.mark.parametrize(
+    "end_plan",
+    [
+        pytest.param(_load, id="load"),
+        pytest.param(lambda manager, ctx: _end_schedule(manager), id="unscheduled"),
+        pytest.param(
+            lambda manager, ctx: manager.on_request_finished(ctx), id="finished"
+        ),
+        pytest.param(
+            lambda manager, ctx: manager.commit_hits([], (), ctx), id="empty_commit"
+        ),
+        pytest.param(
+            lambda manager, ctx: manager.commit_hits(to_keys([1, 9]), [16, 32], ctx),
+            id="refused_commit",
+        ),
+        pytest.param(_reset_and_store_again, id="reset"),
+    ],
+)
+def test_commit_pins_last_until_the_plan_ends(end_plan):
+    """A commit pins its ready chunks and a live plan keeps them past the end
+    of the step; each way the plan ends releases every pin once."""
+    manager = make_cpu_manager()
+    key = to_key(1)
+    _store_ready(manager, [key])
+    ctx = make_req_context("reader")
+    available = manager.get_num_available_chunks()
+
+    assert manager.commit_hits([key], [16], ctx) is not None
+    _end_schedule(manager, ctx.req_id)
+    assert manager.is_evictable(key) is False
+    assert manager.get_num_available_chunks() == available - 1
+
+    end_plan(manager, ctx)
+    assert manager.is_evictable(key) is True
+    assert manager.get_num_available_chunks() == available
+
+    # A pin left behind would be released again here, from a chunk that holds
+    # no reference.
+    _end_schedule(manager)
+    assert manager.is_evictable(key) is True
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_commit_builds_no_load_spec(policy):
+    """`specs` pins that a commit builds no spec."""
+
+    class CountingManager(CPUOffloadingManager):
+        specs = 0
+
+        def _get_load_store_spec(self, keys, chunks):
+            self.specs += 1
+            return super()._get_load_store_spec(keys, chunks)
+
+    manager = CountingManager(num_chunks=4, cache_policy=policy)
+    keys = to_keys([1, 2])
+    _store_ready(manager, keys)
+    before = manager.specs
+    assert manager.commit_hits(keys, [16, 32], make_req_context("reader")) is not None
+    assert not any(manager.is_evictable(key) for key in keys)
+    assert manager.specs == before
+
+
+def test_commit_pins_follow_a_repeat_commit():
+    """A repeat commit releases the keys it drops and pins a kept key once; a
+    chunk still being stored is pinned by the first commit after it lands."""
+    manager = make_cpu_manager()
+    kept, dropped, pending = to_keys([1, 2, 3])
+    _store_ready(manager, [kept, dropped])
+    manager.prepare_store(
+        [pending], [48], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    ctx = make_req_context("reader")
+
+    assert manager.commit_hits([kept, dropped], [16, 32], ctx) is not None
+    assert manager.commit_hits([kept, pending], [16, 32], ctx) is not None
+    assert manager.is_evictable(kept) is False
+    assert manager.is_evictable(dropped) is True
+
+    manager.complete_store(
+        [pending], [48], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert manager.is_evictable(pending) is True
+    assert manager.commit_hits([kept, pending], [16, 32], ctx) is not None
+    assert manager.is_evictable(pending) is False
+
+    manager.on_request_finished(ctx)
+    assert manager.is_evictable(kept) is True
+    assert manager.is_evictable(pending) is True
+
+
 def test_filter_reused_manager_reports_stores_skipped_counter():
     manager = make_cpu_manager(
         num_chunks=4,
@@ -630,10 +794,10 @@ def test_filter_reused_manager_reports_stores_skipped_counter():
     )
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 3
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 3
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 0
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 0
 
 
 def test_cpu_manager_reports_no_config_info_without_info():
@@ -652,7 +816,7 @@ def test_cpu_manager_reports_cache_usage_gauge():
     def check_usage_stats(manager: CPUOffloadingManager, value: float):
         stats = manager.get_stats()
         assert stats is not None
-        assert stats.reduce()[
+        assert flatten_stats(stats)[
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC
         ] == pytest.approx(value)
 
@@ -710,7 +874,7 @@ def test_cpu_manager_reports_allocation_size_histogram():
     stats = manager.get_stats()
 
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"] == 2
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_sum"] == 3
 
@@ -719,7 +883,7 @@ def test_cpu_manager_reports_allocation_size_histogram():
     second_stats = manager.get_stats()
     assert second_stats is not None
     assert f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count" not in (
-        second_stats.reduce()
+        flatten_stats(second_stats)
     )
 
 
@@ -775,6 +939,25 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
     }
 
 
+def test_mixed_cpu_eviction_metric_counts_physical_slots():
+    manager = CPUOffloadingManager(5, group_slot_layouts=slot_layouts({0: 1, 1: 4}))
+    trigger = StoreTrigger.ON_COMPUTE
+    replica = make_offload_key(b"replica", 0)
+    split = make_offload_key(b"split", 1)
+    replacement = make_offload_key(b"replacement", 1)
+    first = [replica, split]
+    assert manager.prepare_store(first, [16, 16], _EMPTY_REQ_CTX, trigger=trigger)
+    manager.complete_store(first, [16, 16], _EMPTY_REQ_CTX, trigger=trigger)
+    assert manager.prepare_store([replacement], [32], _EMPTY_REQ_CTX, trigger=trigger)
+
+    stats = manager.get_stats()
+
+    assert stats is not None
+    assert stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
+        ("false",): 5
+    }
+
+
 def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
 
@@ -794,7 +977,7 @@ def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
     stats = manager.get_stats()
 
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"] == 1
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_sum"] == 3
 
@@ -825,7 +1008,7 @@ def test_cpu_manager_reports_allocation_size_of_a_trimmed_store():
     stats = manager.get_stats()
 
     assert stats is not None
-    reduced = stats.reduce()
+    reduced = flatten_stats(stats)
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"] == 1
     assert reduced[f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_sum"] == 1
 
@@ -894,7 +1077,7 @@ def test_cpu_manager_reports_cache_write_and_read_usage_gauges():
     check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0)
 
     # Load path: pins read usage until complete_load.
-    assert manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT
+    assert manager.lookup([to_key(1)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
     manager.prepare_load(to_keys([1]), [16], _EMPTY_REQ_CTX)
     check_split_usage_stats(manager, write=0.0, read=0.25, total=0.25)
 
@@ -927,6 +1110,29 @@ def test_cpu_manager_clears_write_usage_after_failed_store():
     check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0)
 
 
+def test_batched_lookup_returns_one_result_per_key_in_order():
+    """`lookup` is total: a slice yields one result per key, in order."""
+    manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
+    manager.prepare_store(
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.complete_store(
+        to_keys([1, 2]), [16, 32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.prepare_store(
+        to_keys([3]), [48], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    results = manager.lookup(to_keys([1, 9, 3, 2]), _EMPTY_REQ_CTX)
+
+    assert list(results) == [
+        LookupResult.HIT,
+        LookupResult.MISS,
+        LookupResult.HIT_PENDING,
+        LookupResult.HIT,
+    ]
+
+
 def test_cpu_manager():
     """Tests CPUOffloadingManager with lru policy."""
     # initialize a CPU manager with a capacity of 4 chunks
@@ -946,8 +1152,12 @@ def test_cpu_manager():
     )
 
     # lookup [1, 2] -> write in-flight, not yet ready
-    assert cpu_manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT_PENDING
-    assert cpu_manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT_PENDING
+    assert (
+        cpu_manager.lookup([to_key(1)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT_PENDING
+    )
+    assert (
+        cpu_manager.lookup([to_key(2)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT_PENDING
+    )
 
     # no events so far
     assert list(cpu_manager.take_events()) == []
@@ -959,9 +1169,9 @@ def test_cpu_manager():
     verify_events(cpu_manager.take_events(), expected_stores=({1, 2},))
 
     # lookup [1, 2]
-    assert cpu_manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT
-    assert cpu_manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
-    assert cpu_manager.lookup(to_key(3), _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert cpu_manager.lookup([to_key(1)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+    assert cpu_manager.lookup([to_key(2)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+    assert cpu_manager.lookup([to_key(3)], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
 
     # prepare store [2, 3, 4, 5] -> evicts [1]
     prepare_store_output = cpu_manager.prepare_store(
@@ -999,12 +1209,12 @@ def test_cpu_manager():
     )
 
     # lookup (now that we have [2, 3, 4, 5])
-    assert cpu_manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.MISS
-    assert cpu_manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
-    assert cpu_manager.lookup(to_key(3), _EMPTY_REQ_CTX) is LookupResult.HIT
-    assert cpu_manager.lookup(to_key(4), _EMPTY_REQ_CTX) is LookupResult.HIT
-    assert cpu_manager.lookup(to_key(5), _EMPTY_REQ_CTX) is LookupResult.HIT
-    assert cpu_manager.lookup(to_key(0), _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert cpu_manager.lookup([to_key(1)], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
+    assert cpu_manager.lookup([to_key(2)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+    assert cpu_manager.lookup([to_key(3)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+    assert cpu_manager.lookup([to_key(4)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+    assert cpu_manager.lookup([to_key(5)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+    assert cpu_manager.lookup([to_key(0)], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
 
     # prepare load [2, 3]
     load_ctx = make_req_context("load-2-3")
@@ -1077,8 +1287,8 @@ def test_cpu_manager():
     )
 
     # assert [7] is still stored, but [9] is not
-    assert cpu_manager.lookup(to_key(7), _EMPTY_REQ_CTX) is LookupResult.HIT
-    assert cpu_manager.lookup(to_key(9), _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert cpu_manager.lookup([to_key(7)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+    assert cpu_manager.lookup([to_key(9)], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
 
     verify_events(
         cpu_manager.take_events(),
@@ -1196,7 +1406,7 @@ def test_releasing_last_lease_restores_eviction_order(retention_policy, in_fligh
     set_lease_count(policy, old, 0)
     if in_flight:
         chunk.ref_cnt = 0
-        policy.mark_evictable(old)
+        policy.mark_evictable([old])
 
     evicted = policy.evict(2, set())
     assert evicted is not None
@@ -1234,7 +1444,7 @@ def test_store_makes_room_when_every_chunk_is_retained(retention_policy_name):
     assert output.evicted_keys == old_keys
     manager.complete_store(new_keys, [16, 32], _EMPTY_REQ_CTX, trigger=trigger)
     assert all(
-        manager.lookup(key, _EMPTY_REQ_CTX) is LookupResult.HIT for key in new_keys
+        manager.lookup([key], _EMPTY_REQ_CTX)[0] is LookupResult.HIT for key in new_keys
     )
 
 
@@ -1251,6 +1461,39 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
     evicted = policy.evict(2, set())
     assert evicted is not None
     assert [key for key, _ in evicted] == [frequent, recent]
+
+
+def test_lru_stored_chunks_enter_the_ordered_tail():
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2, 3, 4])
+    _store_ready(manager, keys)
+
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    assert list(policy._indexes[False].tail) == list(reversed(keys))
+    assert not policy._indexes[False].sorted_ranks
+
+
+@pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
+def test_lru_reused_prefix_stays_in_the_ordered_tail(reused_by: str):
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2, 3, 4])
+    _store_ready(manager, keys)
+    manager.on_request_finished(_EMPTY_REQ_CTX)
+    ctx = make_req_context("reader")
+    positions = positions_for(keys)
+    if reused_by == "prepare_load":
+        manager.prepare_load(keys, positions, ctx)
+        manager.complete_load(keys, ctx)
+    else:
+        manager.prepare_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    assert list(policy._indexes[False].tail) == list(reversed(keys))
+    assert not policy._indexes[False].sorted_ranks
 
 
 def test_lru_batch_eviction_failure_is_atomic():
@@ -1270,7 +1513,9 @@ def test_lru_batch_eviction_failure_is_atomic():
 
     protected = set(keys[1:])
     assert policy.evict(2, protected) is None
-    assert all(manager.lookup(key, _EMPTY_REQ_CTX) is LookupResult.HIT for key in keys)
+    assert all(
+        manager.lookup([key], _EMPTY_REQ_CTX)[0] is LookupResult.HIT for key in keys
+    )
 
     evicted = policy.evict(1, protected)
     assert evicted is not None
@@ -1369,8 +1614,14 @@ class TestARCPolicy:
         )
 
         # lookup [1, 2] -> write in-flight, not yet ready
-        assert cpu_manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT_PENDING
-        assert cpu_manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT_PENDING
+        assert (
+            cpu_manager.lookup([to_key(1)], _EMPTY_REQ_CTX)[0]
+            is LookupResult.HIT_PENDING
+        )
+        assert (
+            cpu_manager.lookup([to_key(2)], _EMPTY_REQ_CTX)[0]
+            is LookupResult.HIT_PENDING
+        )
 
         # no events so far
         assert list(cpu_manager.take_events()) == []
@@ -1382,9 +1633,9 @@ class TestARCPolicy:
         verify_events(cpu_manager.take_events(), expected_stores=({1, 2},))
 
         # lookup [1, 2]
-        assert cpu_manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.HIT
-        assert cpu_manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
-        assert cpu_manager.lookup(to_key(3), _EMPTY_REQ_CTX) is LookupResult.MISS
+        assert cpu_manager.lookup([to_key(1)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+        assert cpu_manager.lookup([to_key(2)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+        assert cpu_manager.lookup([to_key(3)], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
 
         # chunks should be in T1 (recent)
         assert len(arc_policy.t1) == 2
@@ -1510,6 +1761,37 @@ class TestARCPolicy:
 
         # target should have increased
         assert arc_policy.target_t1_size > initial_target
+
+    @pytest.mark.parametrize("ghost_list", ["b1", "b2"])
+    def test_ghost_hit_moves_to_t2(self, ghost_list: str):
+        """A chunk stored again after its eviction was accessed before."""
+        cpu_manager, arc_policy = self._make_manager(num_chunks=1, enable_events=False)
+        key, other = to_keys([1, 2])
+        store_independent_keys(cpu_manager, [key])
+        if ghost_list == "b2":
+            reuse_keys(cpu_manager, [key])
+        store_independent_keys(cpu_manager, [other])
+        assert key in getattr(arc_policy, ghost_list)
+
+        ctx = make_req_context("ghost-hit")
+        trigger = StoreTrigger.ON_COMPUTE
+        assert cpu_manager.prepare_store([key], [16], ctx, trigger=trigger) is not None
+        cpu_manager.complete_store([key], [16], ctx, trigger=trigger)
+        # like any reuse, it counts when the request finishes
+        assert key in arc_policy.t1
+
+        cpu_manager.on_request_finished(ctx)
+        assert key in arc_policy.t2
+        assert key not in arc_policy.t1
+
+    def test_returning_chunk_outlives_one_off_chunks(self):
+        cpu_manager, arc_policy = self._make_manager(num_chunks=2, enable_events=False)
+        returning, *one_off = to_keys(range(1, 8))
+        store_independent_keys(cpu_manager, [returning, *one_off[:2]])
+        assert returning in arc_policy.b1
+
+        store_independent_keys(cpu_manager, [returning, *one_off[2:]])
+        assert arc_policy.get(returning) is not None
 
     def test_t1_t2_eviction_policy(self):
         """Tests that ARC evicts from T1 or T2 based on target_t1_size.
@@ -1691,9 +1973,9 @@ class TestARCPolicy:
             trigger=StoreTrigger.ON_COMPUTE,
         )
         for key in stored_keys:
-            assert manager.lookup(to_key(key), _EMPTY_REQ_CTX) is LookupResult.HIT
+            assert manager.lookup([to_key(key)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
         for key in pinned + protected:
-            assert manager.lookup(to_key(key), _EMPTY_REQ_CTX) is LookupResult.HIT
+            assert manager.lookup([to_key(key)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
         manager.complete_load(to_keys(pinned), pin_ctx)
 
     def test_batch_eviction_failure_is_atomic(self):
@@ -1813,7 +2095,7 @@ class TestARCPolicy:
         )
 
         # chunk 5 should not be in cache
-        assert cpu_manager.lookup(to_key(5), _EMPTY_REQ_CTX) is LookupResult.MISS
+        assert cpu_manager.lookup([to_key(5)], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
         # chunk 5 should not be in T1 or T2
         assert to_keys([5])[0] not in arc_policy.t1
         assert to_keys([5])[0] not in arc_policy.t2
@@ -1858,8 +2140,8 @@ class TestARCPolicy:
         )
 
         # verify chunks 2, 3 (in T2) are still present
-        assert cpu_manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
-        assert cpu_manager.lookup(to_key(3), _EMPTY_REQ_CTX) is LookupResult.HIT
+        assert cpu_manager.lookup([to_key(2)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+        assert cpu_manager.lookup([to_key(3)], _EMPTY_REQ_CTX)[0] is LookupResult.HIT
 
         # verify events
         events = list(cpu_manager.take_events())
@@ -1921,8 +2203,8 @@ def test_filter_reused_manager():
     )
 
     # lookup() does not count towards store admission
-    assert manager.lookup(to_key(1), _EMPTY_REQ_CTX) is LookupResult.MISS
-    assert manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert manager.lookup([to_key(1)], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
+    assert manager.lookup([to_key(2)], _EMPTY_REQ_CTX)[0] is LookupResult.MISS
     # store_threshold > 1 means the reuse tracker is enabled, so counts exists.
     assert manager.counts is not None
     assert not manager.counts
@@ -2114,7 +2396,7 @@ def test_store_threshold_does_not_count_retries_of_a_failed_offer(
     assert manager.counts[cold] == 1
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
 
 @pytest.mark.parametrize("store_threshold", [2, 3])
@@ -2155,7 +2437,7 @@ def test_store_threshold_counts_a_key_once_per_request(store_threshold: int):
     assert manager.counts[cold] == 1
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
     manager.prepare_store(
         [cold], [16], make_req_context("other"), trigger=StoreTrigger.ON_COMPUTE
@@ -2205,7 +2487,7 @@ def test_reset_cache_preserves_store_threshold_counts_and_deduplicates_live_requ
     assert manager.counts == {key: 1}
     stats = manager.get_stats()
     assert stats is not None
-    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+    assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
     # A distinct request after reset still benefits from the preserved history.
     other_req_after_reset = manager.prepare_store(
@@ -2716,8 +2998,8 @@ def test_arc_ghost_hit_adapts_once_per_request_before_insertion():
         [ghost_key], [16], ghost_ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     manager.on_request_finished(ghost_ctx)
-    assert ghost_key in policy.t1
-    assert ghost_key not in policy.t2
+    assert ghost_key in policy.t2
+    assert ghost_key not in policy.t1
 
 
 def test_arc_pending_chunk_is_not_a_frequency_hit():
@@ -2861,7 +3143,9 @@ def test_unfinished_prefix_survives_pressure_across_store_batches(
     assert output is not None
     assert set(output.evicted_keys) == {group[-1] for group in groups}
     for group in groups:
-        assert all(manager.lookup(key, ctx) is LookupResult.HIT for key in group[:-1])
+        assert all(
+            manager.lookup([key], ctx)[0] is LookupResult.HIT for key in group[:-1]
+        )
 
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
@@ -2942,7 +3226,7 @@ def test_unfinished_reused_prefix_outlives_new_tail(reuse_method, cache_policy):
     )
     assert output is not None
     assert set(output.evicted_keys) == {middle, tail}
-    assert manager.lookup(head, ctx) is LookupResult.HIT
+    assert manager.lookup([head], ctx)[0] is LookupResult.HIT
 
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
@@ -2994,7 +3278,7 @@ def test_unfinished_concurrent_reused_prefix_survives_after_writer_finishes(
     )
     assert output is not None
     assert set(output.evicted_keys) == {middle, tail}
-    assert manager.lookup(head, sharer) is LookupResult.HIT
+    assert manager.lookup([head], sharer)[0] is LookupResult.HIT
 
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
@@ -3037,7 +3321,7 @@ def test_unfinished_concurrent_shared_prefix_evicts_all_tails_first(
     )
     assert output is not None
     assert output.evicted_keys == [tail]
-    assert manager.lookup(head, sharer) is LookupResult.HIT
+    assert manager.lookup([head], sharer)[0] is LookupResult.HIT
 
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
@@ -3101,8 +3385,8 @@ def test_arc_running_request_ages_as_its_oldest_t1_chunk():
     )
     assert output is not None
     assert output.evicted_keys == [old_key, tail, middle]
-    assert manager.lookup(head, running) is LookupResult.HIT
-    assert manager.lookup(newer_key, newer) is LookupResult.HIT
+    assert manager.lookup([head], running)[0] is LookupResult.HIT
+    assert manager.lookup([newer_key], newer)[0] is LookupResult.HIT
 
 
 def test_arc_running_request_can_be_evicted_entirely():
@@ -3230,7 +3514,7 @@ def test_arc_request_finishing_after_reset_ignores_pre_reset_chunks():
     )
     manager.on_request_finished(running)
     manager.complete_load([other_key], other)
-    assert manager.lookup(other_key, other) is LookupResult.HIT
+    assert manager.lookup([other_key], other)[0] is LookupResult.HIT
 
 
 def test_arc_reused_request_id_starts_with_clean_running_state():
@@ -3253,7 +3537,7 @@ def test_arc_reused_request_id_starts_with_clean_running_state():
     )
     manager.complete_store([second_key], [32], second, trigger=StoreTrigger.ON_COMPUTE)
     manager.on_request_finished(second)
-    assert manager.lookup(second_key, second) is LookupResult.HIT
+    assert manager.lookup([second_key], second)[0] is LookupResult.HIT
 
 
 @pytest.mark.parametrize("req_c_loads_k1", [True, False])
@@ -3318,8 +3602,8 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
     )
     assert output is not None
     assert output.evicted_keys == [k_a, k_c, k_b]
-    assert manager.lookup(k1, req_a) is LookupResult.HIT
-    assert manager.lookup(k_newer, req_newer) is LookupResult.HIT
+    assert manager.lookup([k1], req_a)[0] is LookupResult.HIT
+    assert manager.lookup([k_newer], req_newer)[0] is LookupResult.HIT
 
     # Evict 4 chunks: k1 leaves only after all branches; req_newer survives.
     manager, _, _, _, req_newer = build_manager()
@@ -3331,7 +3615,7 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
     )
     assert output is not None
     assert output.evicted_keys == [k_a, k_c, k_b, k1]
-    assert manager.lookup(k_newer, req_newer) is LookupResult.HIT
+    assert manager.lookup([k_newer], req_newer)[0] is LookupResult.HIT
 
     # Pinned intermediate k_b is skipped while draining k_a, k_c, then k1.
     manager, _, _, _, _ = build_manager()
@@ -3443,9 +3727,9 @@ def test_arc_shared_prefix_tree_does_not_treat_queued_siblings_as_cycles():
     )
     assert output is not None
     assert output.evicted_keys == [k_b, k_c, k_d]
-    assert manager.lookup(k_e, r2) is LookupResult.HIT
-    assert manager.lookup(k_a, r1) is LookupResult.HIT
-    assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
+    assert manager.lookup([k_e], r2)[0] is LookupResult.HIT
+    assert manager.lookup([k_a], r1)[0] is LookupResult.HIT
+    assert manager.lookup([k_newer], r_newer)[0] is LookupResult.HIT
 
     manager, _, _, r_newer = build_manager()
     output = manager.prepare_store(
@@ -3456,7 +3740,7 @@ def test_arc_shared_prefix_tree_does_not_treat_queued_siblings_as_cycles():
     )
     assert output is not None
     assert output.evicted_keys == [k_b, k_c, k_d, k_e, k_a]
-    assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
+    assert manager.lookup([k_newer], r_newer)[0] is LookupResult.HIT
 
 
 class _CountingOwners(dict):
@@ -3527,7 +3811,7 @@ def test_arc_shared_prefix_does_not_rescan_owners():
     )
     assert output is not None
     assert output.evicted_keys == [*k_tails, k_shared]
-    assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
+    assert manager.lookup([k_newer], r_newer)[0] is LookupResult.HIT
     # Once in take_tail() (resumed via owner_iters) and once in _release_running().
     assert counted.calls == 2
     assert counted.steps == 2 * num_sharers
@@ -3591,7 +3875,7 @@ def test_arc_ineligible_shared_prefix_does_not_rescan_owners():
     )
     assert output is not None
     assert output.evicted_keys == [*k_tails, k1]
-    assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
+    assert manager.lookup([k_newer], r_newer)[0] is LookupResult.HIT
     assert counted.calls == 1
     assert counted.steps == num_sharers
 
@@ -3770,7 +4054,7 @@ def test_lru_insert_orders_positioned_chunks_without_followup_access(ready_on_in
         policy.insert(key, chunk, positions[key], ctx)
         if not ready_on_insert:
             chunk.ref_cnt = 0
-            policy.mark_evictable(key)
+            policy.mark_evictable([key])
 
     evicted = policy.evict(2, set())
     assert evicted is not None
@@ -3799,3 +4083,122 @@ def test_store_trigger_and_success_are_keyword_only():
             StoreTrigger.ON_COMPUTE,  # ty: ignore[too-many-positional-arguments]
         )
     manager.complete_store(keys, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
+    manager = CPUOffloadingManager(
+        3,
+        cache_policy,
+        group_slot_layouts=slot_layouts({0: 1, 9: 2}, {9: (0, 0, 0, 1)}),
+    )
+    ctx = make_req_context("initial")
+    trigger = StoreTrigger.ON_COMPUTE
+    replicated = make_offload_key(b"replica", 0)
+    split = make_offload_key(b"split", 9)
+    out = manager.prepare_store([replicated, split], [16, 16], ctx, trigger=trigger)
+    assert out is not None and out.keys_to_store == [replicated, split]
+    assert isinstance(out.store_spec, CPULoadStoreSpec)
+    slots = out.store_spec.rank_chunk_ids
+    assert slots is not None
+    assert slots.shape == (4, 2)
+    assert len(set(slots[:, 0])) == 1
+    assert len(set(slots[:, 1])) == 2
+    assert len(set(slots.flatten())) == 3
+    assert manager.get_num_available_chunks() == 0
+    stats = manager.get_stats()
+    assert flatten_stats(stats)[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == 1
+    manager.complete_store([replicated, split], [16, 16], ctx, trigger=trigger)
+    manager.on_request_finished(ctx)
+
+    # Pin the replica, so replacing a single slot must evict the split key.
+    load = manager.prepare_load([replicated], [16], ctx)
+    replacement = make_offload_key(b"new", 0)
+    out = manager.prepare_store(
+        [replacement], [32], make_req_context("new"), trigger=trigger
+    )
+    assert out is not None and out.evicted_keys == [split]
+    assert isinstance(out.store_spec, CPULoadStoreSpec)
+    # The replica has one slot, so every rank reads its block id.
+    assert isinstance(load, CPULoadStoreSpec) and load.rank_chunk_ids is None
+    assert manager.lookup([split], ctx)[0] is LookupResult.MISS
+    assert out.store_spec.block_ids[0] in slots[:, 1]
+    assert manager.get_num_available_chunks() == 1
+    assert load.block_ids.tolist() == [slots[0, 0]]
+    manager.complete_load([replicated], ctx)
+    manager.complete_store([replacement], [32], ctx, trigger=trigger)
+    manager.reset_cache()
+    assert manager.get_num_available_chunks() == 3
+    out = manager.prepare_store(
+        [split, replicated], [16, 16], make_req_context("reset"), trigger=trigger
+    )
+    assert out is not None and out.keys_to_store == [split, replicated]
+    assert isinstance(out.store_spec, CPULoadStoreSpec)
+    assert out.store_spec.rank_chunk_ids is not None
+    assert len(set(out.store_spec.rank_chunk_ids.flatten())) == 3
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_mixed_partial_admission_preserves_each_groups_retry_cut(cache_policy):
+    manager = CPUOffloadingManager(
+        4, cache_policy, group_slot_layouts=slot_layouts({0: 1, 1: 2})
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    replica = [make_offload_key(bytes([i]), 0) for i in range(3)]
+    split = [make_offload_key(bytes([i]), 1) for i in range(2)]
+    keys = replica + split
+    positions = [16, 32, 48, 16, 32]
+    ctx = make_req_context("partial")
+    out = manager.prepare_store(keys, positions, ctx, trigger=trigger)
+    assert out is not None
+    assert out.keys_to_store == replica[:2] + split[:1]
+    assert out.keys_to_retry == replica[2:] + split[1:]
+    assert isinstance(out.store_spec, CPULoadStoreSpec)
+    assert out.store_spec.rank_chunk_ids is not None
+    assert len(set(out.store_spec.rank_chunk_ids.flatten())) == 4
+    # A pending key protects every slot; a failed store releases every slot.
+    retry = manager.prepare_store([split[1]], [32], ctx, trigger=trigger)
+    assert retry is not None and retry.keys_to_retry == [split[1]]
+    manager.complete_store(
+        out.keys_to_store, [16, 32, 16], ctx, trigger=trigger, success=False
+    )
+    assert manager.get_num_available_chunks() == 4
+    retry = manager.prepare_store(split, [16, 32], ctx, trigger=trigger)
+    assert retry is not None and retry.keys_to_store == split
+    assert isinstance(retry.store_spec, CPULoadStoreSpec)
+    assert retry.store_spec.rank_chunk_ids is not None
+    assert len(set(retry.store_spec.rank_chunk_ids.flatten())) == 4
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_weighted_policy_eviction_is_atomic_when_slots_are_protected(cache_policy):
+    policy = {"lru": LRUCachePolicy, "arc": ARCCachePolicy}[cache_policy](5)
+    keys = to_keys([1, 2])
+    for key, count in zip(keys, (1, 4)):
+        chunk = ChunkStatus(count, num_slots=count)
+        chunk.ref_cnt = 0
+        policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
+        policy.mark_evictable([key])
+    assert policy.evict(2, {keys[1]}) is None
+    assert all(policy.get(key) is not None for key in keys)
+    evicted = policy.evict(2, set())
+    assert evicted is not None
+    assert sum(chunk.num_slots for _, chunk in evicted) >= 2
+    assert keys[1] in [key for key, _ in evicted]
+
+
+def test_arc_partition_target_counts_physical_slots():
+    policy = ARCCachePolicy(5)
+    split, replica = to_keys([1, 2])
+    split_chunk = ChunkStatus(0, num_slots=4)
+    replica_chunk = ChunkStatus(4)
+    split_chunk.ref_cnt = replica_chunk.ref_cnt = 0
+    ctx = make_req_context("arc-slots")
+    policy.insert(split, split_chunk, None, ctx)
+    policy.insert(replica, replica_chunk, None, ctx)
+    policy.on_request_finished([split, replica], {replica}, ctx)
+    policy.target_t1_size = 4
+
+    evicted = policy.evict(1, set())
+
+    assert evicted == [(split, split_chunk)]

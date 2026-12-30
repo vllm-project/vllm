@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -165,6 +165,9 @@ class MockLoadStoreSpec(LoadStoreSpec):
     def __init__(self, offload_keys: Iterable[OffloadKey]):
         self.offload_keys: list[OffloadKey] = list(offload_keys)
 
+    def select_chunks(self, indices: Sequence[int]) -> "MockLoadStoreSpec":
+        return MockLoadStoreSpec([self.offload_keys[i] for i in indices])
+
     def __repr__(self) -> str:
         return repr(self.offload_keys)
 
@@ -262,7 +265,9 @@ class MockOffloadingSpec(OffloadingSpec):
         self.manager.prepare_load = lambda keys, positions, req_context: (
             MockLoadStoreSpec(keys)
         )
-        self.manager.lookup.return_value = LookupResult.MISS
+        self.manager.lookup.side_effect = lambda keys, req_context, **_: (
+            [LookupResult.MISS] * len(keys)
+        )
         self.manager.commit_hits.return_value = CommittedHits({}, readable=True)
         self.manager.prepare_store.return_value.keys_to_retry = []
         self.manager.on_schedule_end.return_value = False
@@ -627,12 +632,11 @@ class RequestRunner:
                 self.completed_loads.append(transfer_summary)
 
     def _update_gpu_blocks(self):
-        for group_idx, manager in enumerate(
-            self.scheduler.kv_cache_manager.coordinator.single_type_managers
-        ):
-            for blocks in manager.req_to_blocks.values():
-                for block_idx, block in enumerate(blocks):
-                    self.gpu_blocks[block.block_id] = GPUBlock(group_idx, block_idx)
+        manager = self.scheduler.kv_cache_manager
+        for request_id in self.scheduler.requests:
+            for group_idx, ids in enumerate(manager.get_block_ids(request_id)):
+                for block_idx, block_id in enumerate(ids):
+                    self.gpu_blocks[block_id] = GPUBlock(group_idx, block_idx)
 
     def _run(
         self,
@@ -929,3 +933,18 @@ def generate_store_output(keys: Iterable[OffloadKey]):
         store_spec=MockLoadStoreSpec(keys),
         evicted_keys=[],
     )
+
+
+def store_missing(
+    held: Iterable[OffloadKey] = (),
+) -> Callable[..., PrepareStoreOutput]:
+    """A prepare_store side effect that stores each key once, as a manager that
+    keeps what it stored. `held` are the keys it starts with."""
+    held_keys = set(held)
+
+    def prepare_store(keys, positions, req_context, **_):
+        missing = [key for key in keys if key not in held_keys]
+        held_keys.update(missing)
+        return generate_store_output(missing)
+
+    return prepare_store
