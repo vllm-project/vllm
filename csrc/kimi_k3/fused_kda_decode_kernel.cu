@@ -332,6 +332,20 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
   }
 
   constexpr int kLocalDim = kFixedHeads * kDimK;
+  // CUDA-graph decode batches pad trailing rows with NULL_BLOCK_ID (0) or
+  // PAD_SLOT_ID (-1). Match fused_kda_decode_kernel_rocm.cu and the Triton
+  // reference by zeroing padded outputs without touching slot 0 (or OOB < 0).
+  // `slot` is block-uniform so early return is safe w.r.t. __syncthreads().
+  if (ssm_state_indices != nullptr && slot <= 0) {
+    if (tid < kDimV) {
+      out[static_cast<int64_t>(i_n) * kLocalDim + i_hv * kDimV + tid] =
+          bf16_store(0.0f);
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    return;
+  }
   const int hk_off = i_h * kDimK;
   const int hv_off = i_hv * kDimV;
   constexpr int hv_count = kFixedValueHeads;

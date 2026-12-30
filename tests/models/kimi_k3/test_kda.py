@@ -1182,6 +1182,53 @@ def test_fused_kda_decode_correctness(
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("pad_slot", [0, -1])
+def test_fused_kda_decode_skips_null_and_pad_slots(pad_slot: int) -> None:
+    """Regression test: CUDA-graph padded rows (slot <= 0) must zero output
+    and leave slot 0 state/conv_state untouched (no cross-CTA race or OOB)."""
+    if not hasattr(torch.ops._C, "fused_kda_decode"):
+        pytest.skip("fused_kda_decode CUDA op not built")
+    torch.manual_seed(11)
+    num_real, num_padded, num_heads, D, W, slots = 3, 5, 12, 128, 4, 12
+    B = num_real + num_padded
+    dim = num_heads * D
+    packed_x = torch.randn(B, 3 * dim, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.randn(3, W, dim, dtype=torch.float32, device=DEVICE)
+    conv_state = torch.randn(slots, 3 * dim, W - 1, dtype=torch.bfloat16, device=DEVICE)
+    conv_slot0_orig = conv_state[0].clone()
+    raw_g = torch.randn(1, B, num_heads, D, dtype=torch.bfloat16, device=DEVICE)
+    raw_beta = torch.randn(1, B, num_heads, dtype=torch.bfloat16, device=DEVICE)
+    A_log = 0.5 * torch.randn(num_heads, dtype=torch.float32, device=DEVICE)
+    dt_bias = 0.1 * torch.randn(dim, dtype=torch.float32, device=DEVICE)
+    state = 0.01 * torch.randn(
+        slots, num_heads, D, D, dtype=torch.float32, device=DEVICE
+    )
+    state_slot0_orig = state[0].clone()
+    state_indices = torch.tensor(
+        [1, 2, 3] + [pad_slot] * num_padded, dtype=torch.int32, device=DEVICE
+    )
+    out = ops.fused_kda_decode(
+        x=packed_x,
+        weight=weight,
+        bias=None,
+        conv_state=conv_state,
+        raw_g=raw_g,
+        raw_beta=raw_beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        state_indices=state_indices,
+        state=state,
+        lower_bound=-5.0,
+        output_gate=None,
+        norm_weight=None,
+        norm_eps=1e-5,
+    )
+    assert not out[0, num_real:].any(), "padded rows must output exact zeros"
+    torch.testing.assert_close(conv_state[0], conv_slot0_orig, atol=0, rtol=0)
+    torch.testing.assert_close(state[0], state_slot0_orig, atol=0, rtol=0)
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_flashinfer_fused_kda_spec_decode_integration(
     monkeypatch: pytest.MonkeyPatch,
