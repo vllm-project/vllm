@@ -527,8 +527,18 @@ class ProducerPushManager:
 
     @property
     def pending(self) -> bool:
+        """Whether any push has work in flight.
+
+        A reserved push without its image has none. It waits for its request to
+        be scheduled, which a paused engine does not do.
+        """
         with self._lock:
-            return bool(self._active_ids or self._batch_ids)
+            return bool(self._batch_ids) or any(
+                record.state is not ProducerPushState.WAITING_INPUTS
+                or record.source_tensor is not None
+                or not record.reservation_future.done()
+                for record in map(self._records.__getitem__, self._active_ids)
+            )
 
     def _release_source(self, record: ProducerPushRecord) -> Callable[[], None] | None:
         record.source_tensor = None
