@@ -178,7 +178,7 @@ def proj_wide(g, gemm, w_qkv, w_ix, x, part, rows: int):
         )
         base = group * unit_rows
         top = base - ix.select(i32(sh.QKV), i32(0))
-        three = tiled.Gemm(gemm.page, rows, g.tid, mtiles=WIDE_TILES)
+        three = tiled.Gemm(gemm.page, rows, g.tid, mtiles=WIDE_TILES, stream=True)
         per = sh.HIDDEN // tiled.CHUNK // WIDE_SPLITS
         mine = [top + 64 * mt + g.wave * 16 + g.lane % 16 for mt in range(WIDE_TILES)]
         acc = three.run(tiled.Source(x, sh.HIDDEN), weights, mine, split * per, per)

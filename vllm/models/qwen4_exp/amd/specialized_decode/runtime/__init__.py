@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen3.8-Flash-Next specialized decode at TP1 on MI355X and MI350P, enabled by
-`--monokernel` (`KernelConfig.monokernel`), and the steps of Qwen4-35B-A3B
-wider than `runtime.mono` takes, on MI355X (`runtime.one`). The kernels are also
-built for TP2 (`L.TPS`), which is refused at startup (`SERVED_TPS`).
+`--monokernel` (`KernelConfig.monokernel`), and the steps of Qwen4-35B-A3B from
+`L.ONE_MIN_TOKENS` rows, on MI355X (`runtime.one`). The kernels are also built for
+TP2 (`L.TPS`), which is refused at startup (`SERVED_TPS`).
 
 `specialized_decode_config` runs in the model's `__init__`, before the
 weights load. It returns None for the stock decode, and raises with every
@@ -11,14 +11,13 @@ reason from `unsupported` when `--monokernel` is set for a deployment the
 kernels cannot serve (default-deny). Checks that need the loaded model run when
 the executor is built (`decode.SpecializedDecode`), those that need the GDN
 states at every KV cache bind (`decode.SpecializedDecode.bind_caches`). For
-Qwen4-35B-A3B each of these logs its reasons instead, and the steps
-`runtime.mono` does not take stay vLLM's."""
+Qwen4-35B-A3B each of these logs its reasons instead, and its steps run as
+without `runtime.one`: on `runtime.mono`, or vLLM's decode."""
 
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
 from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import (
-    MAX_ROWS,
     MonoDecode,
     MonoDraft,
     build_specialized_decode,
@@ -53,7 +52,7 @@ class DecodeConfig:
     """`widths`: the step widths (rows) the wide kernels are built for, the
     deployment's CUDA graph capture sizes in [MIN_TOKENS, `Shard.MAX_TOKENS`]
     at its TP; a step of another width runs vLLM's decode. Qwen4-35B-A3B: its
-    FULL decode graphs of more rows than `runtime.mono` takes."""
+    FULL decode graphs from `L.ONE_MIN_TOKENS` rows."""
 
     widths: tuple[int, ...]
     model: str = L.FLASH_NEXT
@@ -121,12 +120,13 @@ def _one_config(vllm_config) -> DecodeConfig | None:
         return None  # `runtime.mono` refuses it
     cap = L.MODELS[model].MAX_TOKENS[1]
     sizes = vllm_config.compilation_config.decode_cudagraph_capture_request_sizes
-    widths = tuple(s for s in sorted(set(sizes or ())) if MAX_ROWS < s <= cap)
+    least = L.ONE_MIN_TOKENS
+    widths = tuple(s for s in sorted(set(sizes or ())) if least <= s <= cap)
     reasons = unsupported(vllm_config, model)
     if piecewise_graphs_only(vllm_config):
         reasons.append("PIECEWISE-only CUDA graphs")
     elif not widths:
-        reasons.append(f"no FULL decode graph of {MAX_ROWS + 1}-{cap} requests")
+        reasons.append(f"no FULL decode graph of {least}-{cap} requests")
     # a launch's first run loads its code and writes its table of pointers
     if envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME:
         reasons.append(
@@ -135,9 +135,9 @@ def _one_config(vllm_config) -> DecodeConfig | None:
         )
     if reasons:
         logger.info(
-            "--monokernel: %s decode steps of more than %d rows run vLLM's decode: %s",
+            "--monokernel: %s steps from %d rows do not run the wide kernels: %s",
             model,
-            MAX_ROWS,
+            least,
             "; ".join(reasons),
         )
         return None

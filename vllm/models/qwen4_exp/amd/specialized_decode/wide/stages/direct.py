@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The gated residual (`hc`) as `one` runs it: TP1, past `tiled.RESIDENT_MAX`
-rows, on 256 CTAs.
+"""The gated residual (`hc`) as `one` runs it: TP1, on 256 CTAs.
 
 - The state carries the sum of squares of every 64 columns of a (row, stream),
   `rsq` (`[rows][HC][rsq_groups]` f32), in place of its reciprocal RMS: the lanes
@@ -179,7 +178,7 @@ def mix_down(g, gemm, source, w_di, part, rows: int, pending=None):
     `down_loads`."""
     sh = g.sh
     group, split = g.bid % i32(_groups(sh)), g.bid // i32(_groups(sh))
-    two = tiled.Gemm(gemm.page, rows, g.tid, mtiles=2)
+    two = tiled.Gemm(gemm.page, rows, g.tid, mtiles=2, stream=True)
     loads = down_loads(g, w_di) if pending is None else pending
     acc = two.run(source, hc.down_weights(sh, w_di), None, split, 1, loads)
     row = group * 64 + g.wave * 16 + g.lane // 16 * 4

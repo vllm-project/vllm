@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The decode steps of Qwen4-35B-A3B wider than `runtime.mono` takes, 17 to 128
-rows, on the wide kernels: `build` gives their executor, an `OneDecode`. A step runs
+"""The decode steps of Qwen4-35B-A3B of 9 to 128 rows, one a request, on the wide
+kernels: `build` gives their executor, an `OneDecode`. A step runs
 
     the embedding, then `squares`                GDN layer   `one`
     layer 1's PLE block, then `squares`          QSA layer   `one`, QSA attention, `one`
@@ -62,7 +62,7 @@ def build(model, config: DecodeConfig) -> "OneDecode | None":
 
 def _declined(what: str, reasons: list[str]) -> None:
     logger.warning(
-        "%s does not support %s, vLLM's decode runs: %s", NAME, what, "; ".join(reasons)
+        "%s does not support %s and is off: %s", NAME, what, "; ".join(reasons)
     )
 
 

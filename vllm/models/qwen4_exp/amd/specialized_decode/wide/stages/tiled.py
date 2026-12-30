@@ -14,7 +14,8 @@ instead stages its whole K slice of the real rows once and keeps every
 chunk's weights in flight, with no barrier per chunk (`Gemm._resident`);
 its first weights may be issued before the phase's grid wait (`pending`,
 `issue_unit`), and a 16-row tile may share its K slice among the four
-waves (`SplitK(kwaves=True)`, `Gemm.run_kwaves`).
+waves (`SplitK(kwaves=True)`, `Gemm.run_kwaves`). `stream=True` streams at
+those widths too (`one`, whose phases are planned for it).
 
 The MFMA operand ABI (explicit, it is the instruction's): lane `l` of a wave
 holds weight row `l % 16` and, for K slice `m` (0..3) of a chunk, the 8
@@ -87,11 +88,11 @@ def resident_stride(chunks: int) -> int:
     return chunks * CHUNK // 2 + 4
 
 
-def stage_words(rows: int, chunks: int = 1) -> int:
+def stage_words(rows: int, chunks: int = 1, stream: bool = False) -> int:
     """i32 words of a GEMM's LDS stage: two chunk buffers of every padded row,
     or, at a resident width, `chunks` K chunks of every real row if larger."""
     words = 2 * token_tiles(rows) * TILE * XSTRIDE
-    if resident(rows):
+    if resident(rows) and not stream:
         words = max(words, rows * resident_stride(chunks))
     return words
 
@@ -257,7 +258,7 @@ class Gemm(TraceInvariant):
     `page`: the LDS stage (`stage_words(rows, chunks)` i32 words),
     `k_total`: K when it is not a multiple of `CHUNK` (activations past it
     stage as 0). At a resident width a unit's K slice (at most `chunks`
-    chunks) of the real rows is staged once (`_resident`)."""
+    chunks) of the real rows is staged once (`_resident`), unless `stream`."""
 
     def __init__(
         self,
@@ -268,6 +269,7 @@ class Gemm(TraceInvariant):
         mtiles: int = 1,
         depth: int = DEPTH,
         chunks: int = 1,
+        stream: bool = False,
     ):
         self.page = page
         self.batch = rows
@@ -278,7 +280,7 @@ class Gemm(TraceInvariant):
         self.mtiles = mtiles
         self.depth = depth
         self.k_total = k_total if k_total is not None and k_total % CHUNK else None
-        self.resident = resident(rows)
+        self.resident = resident(rows) and not stream
         self.chunks = chunks
 
     # staging: thread v of a token tile round holds token v // 16, columns

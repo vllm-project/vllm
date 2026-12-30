@@ -5,7 +5,7 @@ weight views, the launch plan and the forward of a planned step.
 
 A step takes the kernels when it is a pure uniform MTP verify (R requests x
 num_speculative_tokens + 1 rows) or a pure decode step (R x 1) of at most
-`MAX_ROWS` rows, eager or captured as a FULL CUDA graph. Its decoder layers then
+`max_rows` rows, eager or captured as a FULL CUDA graph. Its decoder layers then
 run as persistent launches (`mono`), one per run of consecutive GDN layers. A
 launch also takes the halves of the QSA layers around its run that need no KV
 cache: it opens with the previous QSA layer's output gate, o_proj, combine, MLP
@@ -295,6 +295,17 @@ MAX_ROWS = 16
 MAX_ROWS_FULL = 20
 
 
+def max_rows(verify: int, moe_fmt: str) -> int:
+    """The widest step of the split plan, at `verify` rows a request. With MXFP4
+    experts and one row a request, 10, 12 and 16 requests measured slower than on
+    the stock path: `runtime.one` or the stock path run them."""
+    from ..wide.layout import ONE_MIN_TOKENS
+
+    if verify == 1 and moe_fmt == "mxfp4":
+        return ONE_MIN_TOKENS - 1
+    return MAX_ROWS
+
+
 class MonoDecode:
     """The specialized decode of one Qwen4ExpModel."""
 
@@ -368,7 +379,7 @@ class MonoDecode:
                 + "; ".join(reasons or [str(fmts)])
             )
         self.moe_fmt = cast(str, fmts.pop())
-        self.max_reqs = min(self.max_reqs, MAX_ROWS // self.L)
+        self.max_reqs = min(self.max_reqs, max_rows(self.L, self.moe_fmt) // self.L)
         for i in sorted(self.in_group):
             self.views[i] = _Views.build(layers[i], self.moe_fmt)
         C = mono.config

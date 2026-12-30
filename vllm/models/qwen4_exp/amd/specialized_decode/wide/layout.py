@@ -60,6 +60,10 @@ LDS_BYTES = 160 * 1024
 # rows a step: the CUDA graph capture sizes in `MIN_TOKENS .. Shard.MAX_TOKENS`
 # get a build
 MIN_TOKENS = 1
+# `one` starts at 9: at 16 it is faster than vLLM's decode, and `mono`'s launches
+# of one row a request are slower than it (with MXFP4 experts); up to 8 `mono` is
+# ahead
+ONE_MIN_TOKENS = 9
 # TP1 stops at 64 on 256 CUs: the gain over vLLM's TP1 decode falls with the
 # width, and an earlier TP1 build was slower than it above 64 rows; on 128 CUs
 # it stays ahead or level up to 128 rows

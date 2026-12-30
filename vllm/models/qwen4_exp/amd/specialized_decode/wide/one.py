@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""`layer`'s three launches as one kernel: TP1, past `tiled.RESIDENT_MAX` rows,
-on 256 CTAs. The launch's `which` says which of them it is:
+"""`layer`'s three launches as one kernel: TP1, from `ONE_MIN_TOKENS` rows, on 256
+CTAs. The launch's `which` says which of them it is:
 
     half 0   mix (not BACK)
              GDN: proj -> recurrence -> out_proj    FRONT: qkv and index
@@ -55,6 +55,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
     BLOCKS,
     HC,
     MAX_TOKENS,
+    ONE_MIN_TOKENS,
     THREADS,
     shard,
 )
@@ -130,10 +131,8 @@ class Build:
 
     def __post_init__(self):
         sh = shard(1, self.model)
-        if not tiled.RESIDENT_MAX < self.tokens <= sh.MAX_TOKENS:
-            raise ValueError(
-                f"{self.tokens} rows: {tiled.RESIDENT_MAX + 1} to {sh.MAX_TOKENS}"
-            )
+        if not ONE_MIN_TOKENS <= self.tokens <= sh.MAX_TOKENS:
+            raise ValueError(f"{self.tokens} rows: {ONE_MIN_TOKENS} to {sh.MAX_TOKENS}")
         if not fits(sh, self.rip):
             raise ValueError(f"{self.model} at {self.rip} expert rows on {BLOCKS} CTAs")
 
@@ -212,14 +211,14 @@ _STREAM = fx.Stream(None)
 def build(key: Build):
     S, sh = key.tokens, shard(1, key.model)
     shape = moe.Shape(S, key.rip, sh)
-    MoeLds = moe.lds_struct(shape)
+    MoeLds = moe.expert_lds_struct(shape)
     aux_words = max(hc.up_lds_words(S), gdn.recur_lds_words(sh))
     early = S <= tiled.PRELOAD_ROWS
     out_plan = gdn.out_plan(sh, sh.VALUE_DIM)
 
     @fx.struct
     class GemmLds:
-        stage: fx.Array[fx.Int32, tiled.stage_words(S), 16]
+        stage: fx.Array[fx.Int32, tiled.stage_words(S, stream=True), 16]
         aux: fx.Array[fx.Int32, aux_words, 16]
 
     @fx.union
@@ -278,7 +277,7 @@ def build(key: Build):
             return Scratch(of("scratch")[0], sh, S)
 
         def stage(g):
-            return tiled.Gemm(gl.stage.ptr, S, g.tid)
+            return tiled.Gemm(gl.stage.ptr, S, g.tid, stream=True)
 
         def mix(mlp):
             """A block's input `x` and injection scales; `mlp`: the second half's."""
@@ -289,7 +288,9 @@ def build(key: Build):
             )
             norm, di = mlp.select(mn, an), mlp.select(md, ad)
             up, inj = mlp.select(mu, au), mlp.select(scr.inj_m, scr.inj_a)
-            up_gemm = tiled.Gemm(gl.stage.ptr, S, g.tid, k_total=sh.LOWRANK)
+            up_gemm = tiled.Gemm(
+                gl.stage.ptr, S, g.tid, k_total=sh.LOWRANK, stream=True
+            )
             g.at(mlp.select(lead, fx.Int32(0)))
 
             def up_loads():

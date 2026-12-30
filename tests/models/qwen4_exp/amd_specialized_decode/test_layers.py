@@ -1173,7 +1173,7 @@ def _one_worker(rank: int, port: int) -> None:
             model.build_specialized_decode()
         decode = model.specialized_decode
         assert isinstance(decode, OneDecode)
-        assert decode.config.widths == (17, 32, 64, 128)
+        assert decode.config.widths == (16, 17, 32, 64, 128)
         decode.bind_caches()
 
         def inputs(rows, **kwargs):
@@ -1241,7 +1241,7 @@ def _one_worker(rank: int, port: int) -> None:
             assert errors["launches"].max() < T2_EXACT_RTOL, width
             assert rms["launches"] <= T2_TWO_SIDED_SLACK * rms["their formats"], width
 
-        # Steps without a wide graph: 16 rows are `runtime.mono`'s, the others vLLM's
+        # Steps without a wide graph: 8 rows are `runtime.mono`'s, the others vLLM's
         narrow = []
 
         def narrow_forward(self, step, input_ids, *args):
@@ -1249,15 +1249,15 @@ def _one_worker(rank: int, port: int) -> None:
             return torch.zeros(len(input_ids), sh.HIDDEN, device="cuda")
 
         with patch.object(MonoDecode, "forward", narrow_forward):
-            for rows in (16, 24, 129):
+            for rows in (8, 12, 24, 129):
                 out, launched = run(*inputs(rows))
                 assert (len(out), launched) == (rows, 0)
-        assert narrow == [16]
+        assert narrow == [8]
 
         with pytest.raises(RuntimeError, match="does not support reloading"):
             model.load_weights([])
 
-        for real_rows, width in ((20, 32), (100, 128)):
+        for real_rows, width in ((9, 16), (20, 32), (100, 128)):
             step, ple = inputs(width, real_rows=real_rows)
             _check_padded_graph(model, cfg, gdn_caches, step, real_rows, **ple)
 

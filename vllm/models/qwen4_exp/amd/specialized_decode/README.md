@@ -5,8 +5,8 @@ Two implementations, chosen by `runtime.serves_wide`:
 - **wide**: Qwen3.8-Flash-Next at TP1 (MI355X and MI350P); also built and
   tested for TP2, which `--monokernel` refuses at startup for now
   (`runtime.SERVED_TPS`);
-- **mono**: Qwen4-35B-A3B at TP1 (`runtime/mono.py`), steps of up to 16 rows; its
-  steps of 17 to 128 rows run the wide kernels as one launch a layer
+- **mono**: Qwen4-35B-A3B at TP1 (`runtime/mono.py`), steps of up to 16 rows; without
+  MTP, its steps of 9 to 128 rows run the wide kernels as one launch a layer
   (`runtime/one.py`, "Wide steps" below).
 
 ## Qwen3.8-Flash-Next specialized decode (wide)
@@ -183,8 +183,8 @@ float64 reference with the stock rounding points.
 
 An opt-in decode path for Qwen4-35B-A3B (Qwen4Exp) at TP1 on MI355X (gfx950). A step that is a
 pure uniform MTP verify (R requests x num_speculative_tokens + 1 rows) or a pure decode step
-(R x 1) of at most 16 rows, eager or replayed from a FULL CUDA graph, runs its decoder layers as
-persistent FlyDSL launches. Each launch is 256 CTAs x 512 threads, one per CU.
+(R x 1) of at most 16 rows (8 with MXFP4 experts), eager or replayed from a FULL CUDA graph, runs
+its decoder layers as persistent FlyDSL launches. Each launch is 256 CTAs x 512 threads, one per CU.
 Each run of consecutive GDN layers is one launch. A launch also takes the halves of the QSA
 layers around its run that touch no KV cache: it opens with the previous QSA layer's output
 gate, o_proj, combine, MLP mix, router and MoE, and closes with the next QSA layer's attention
@@ -218,9 +218,9 @@ VLLM_ROCM_USE_AITER=1 vllm serve <Qwen4-35B-A3B> --monokernel \
   [--quantization mxfp4 --quantization-config '{"linear":{"weight":null,"activation":null}}']
 ```
 
-A step serves at most 16 rows (`MAX_ROWS` in `runtime/mono.py`): 16 requests without MTP, 4 with
-3 draft tokens. At 32 rows (8 requests under MTP3) the stock path measured faster than these
-launches.
+A step serves at most 16 rows (`max_rows` in `runtime/mono.py`): 4 requests with 3 draft tokens,
+16 without MTP, or 8 with MXFP4 experts. At 32 rows (8 requests under MTP3), and with MXFP4
+experts at 10, 12 and 16 requests without MTP, the stock path measured faster than these launches.
 
 Unsupported deployments fail at startup and list every reason (`runtime.mono.unsupported`):
 
@@ -234,7 +234,7 @@ Unsupported deployments fail at startup and list every reason (`runtime.mono.uns
 
 ### Wide steps
 
-Without MTP, pure decode steps of 17 to 128 rows run the wide kernels' phases as one kernel
+Without MTP, pure decode steps of 9 to 128 rows run the wide kernels' phases as one kernel
 (`wide/one.py`), one launch a GDN layer and two a QSA layer:
 
 | layer | launches | phases |
@@ -243,12 +243,13 @@ Without MTP, pure decode steps of 17 to 128 rows run the wide kernels' phases as
 | QSA (10) | 2, vLLM's QSA attention between them | attn mix, qkv_proj + index_qk_proj; gated o_proj + combine and the MLP half |
 
 The embedding, the PLE block, the QSA attention from its indexer to its output gate and the
-final mixer are vLLM's. The kernel is built for every FULL decode graph of 17 to 128 requests
+final mixer are vLLM's. The kernel is built for every FULL decode graph of 9 to 128 requests
 (`--compilation-config.decode_cudagraph_capture_request_sizes`); a step runs in the smallest
 graph that holds it.
 
-`--monokernel` is the only switch. A deployment that the launches of up to 16 rows serve but these
-do not starts all the same: the log names every reason and the wider steps run the stock forward.
+`--monokernel` is the only switch. A deployment that the launches above serve but these do not
+starts all the same: the log names every reason, and the steps the launches above do not take run
+the stock forward.
 The reasons are those of the wide decode above (such as speculative decoding), PIECEWISE-only
 graphs, no such graph, `VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME=1`, bf16 routed experts and a bf16
 recurrent state.

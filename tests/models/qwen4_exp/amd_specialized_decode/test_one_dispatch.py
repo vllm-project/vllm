@@ -24,7 +24,10 @@ from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
 from vllm.models.qwen4_exp.amd.specialized_decode import runtime
 from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode as D
 from vllm.models.qwen4_exp.amd.specialized_decode.runtime import one as R
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import MonoDecode
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import (
+    MonoDecode,
+    max_rows,
+)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, squares
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.plan import KernelAbi
@@ -39,7 +42,7 @@ pytestmark = pytest.mark.skipif(
 BF = torch.bfloat16
 SH = L.shard(1, L.QWEN4_35B)
 SIZES = [1, 2, 4, 8, 16, 17, 32, 64, 128, 192]
-WIDTHS = (17, 32, 64, 128)
+WIDTHS = (16, 17, 32, 64, 128)
 
 
 # --------------------------------------------------------------------------
@@ -300,9 +303,8 @@ def _log(monkeypatch, level):
 
 
 def test_config_takes_the_wide_decode_graphs(monkeypatch):
-    """The widths are the FULL decode graphs of more rows than `runtime.mono`
-    takes; a 192-row one stays vLLM's. Another model is `runtime.mono`'s to
-    refuse, so nothing is logged."""
+    """The widths are the FULL decode graphs of 9 to 128 rows; a 192-row one stays
+    vLLM's. Another model is `runtime.mono`'s to refuse, so nothing is logged."""
     lines = _log(monkeypatch, "info")
     config = _config()
     assert runtime.specialized_decode_config(config) == CONFIG
@@ -317,7 +319,7 @@ def test_config_takes_the_wide_decode_graphs(monkeypatch):
         ("mtp", "speculative decoding"),
         ("bf16 state", "GDN cache dtypes"),
         ("sleep", "sleep mode"),
-        ("narrow", "no FULL decode graph of 17-128 requests"),
+        ("narrow", "no FULL decode graph of 9-128 requests"),
         ("piecewise", "PIECEWISE-only CUDA graphs"),
         ("no warm-up", "without a warm-up"),
     ],
@@ -325,7 +327,7 @@ def test_config_takes_the_wide_decode_graphs(monkeypatch):
 def test_config_falls_back(monkeypatch, change, reason):
     """A deployment that `runtime.mono` may serve but the wide steps do not is
     logged, not refused."""
-    config = _config(SIZES[:5] if change == "narrow" else SIZES)
+    config = _config(SIZES[:4] if change == "narrow" else SIZES)
     if change == "mtp":
         config.speculative_config = SimpleNamespace(method="mtp")
     elif change == "bf16 state":
@@ -339,7 +341,7 @@ def test_config_falls_back(monkeypatch, change, reason):
     lines = _log(monkeypatch, "info")
     assert runtime.specialized_decode_config(config) is None
     (line,) = lines
-    assert reason in line and "more than 16 rows run vLLM's decode" in line
+    assert reason in line and "from 9 rows do not run the wide kernels" in line
 
 
 @pytest.mark.parametrize(
@@ -390,7 +392,9 @@ def test_cache_falls_back(monkeypatch, lm, step):
     "rows, fields, taker",
     [
         (1, {}, "mono"),
-        (16, {}, "mono"),
+        (8, {}, "mono"),
+        (16, {}, "one"),
+        (16, dict(num_decodes=9), "one"),
         (17, {}, "one"),
         (128, {}, "one"),
         (128, dict(num_decodes=100), "one"),  # a graph's padding rows
@@ -405,6 +409,16 @@ def test_cache_falls_back(monkeypatch, lm, step):
 )
 def test_which_steps(step, rows, fields, taker):
     assert step(rows, **fields) == taker
+
+
+@pytest.mark.parametrize(
+    "verify, moe_fmt, rows",
+    [(1, "mxfp4", 8), (1, "bf16", 16), (4, "mxfp4", 16), (4, "bf16", 16)],
+)
+def test_widest_narrow_step(verify, moe_fmt, rows):
+    """`runtime.mono` leaves 9 to 16 requests to `runtime.one`, or vLLM's decode,
+    only with MXFP4 experts and without MTP."""
+    assert max_rows(verify, moe_fmt) == rows
 
 
 def _entries(table) -> dict:

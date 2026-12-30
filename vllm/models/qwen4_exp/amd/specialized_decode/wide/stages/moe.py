@@ -963,8 +963,8 @@ def small_work(s: Shape) -> dict[str, int]:
 
 def lds_struct(s: Shape):
     """The MoE's LDS struct for `s`'s width."""
-    w = lds_words(s)
     if small(s.rows):
+        w = lds_words(s)
         return _lds_struct(
             "SmallMoeLds",
             dict(
@@ -976,6 +976,12 @@ def lds_struct(s: Shape):
                 work=small_work(s)["words"],
             ),
         )
+    return expert_lds_struct(s)
+
+
+def expert_lds_struct(s: Shape):
+    """The LDS struct of the expert-major path (`experts`)."""
+    w = lds_words(s)
     return _lds_struct(
         "MoeLds",
         dict(
@@ -992,7 +998,7 @@ def lds_struct(s: Shape):
 
 
 def lds_view(ml):
-    """`lds_struct`'s view past `SMALL_MAX` rows."""
+    """`expert_lds_struct`'s view."""
     return Lds(
         index=ml.index.ptr,
         units=ml.units.ptr,

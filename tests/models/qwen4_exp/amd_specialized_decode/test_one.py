@@ -46,7 +46,7 @@ SH = L.shard(1, MODEL)
 BF = torch.bfloat16
 RIP = 512
 SLOTS = 137  # GDN state slots, the null block 0 among them
-PADS = [2, 11]  # rows without a state
+PADS = [2, 7]  # rows without a state
 LAYER = 5
 TAG = 1 * 128 + LAYER * 2 + 2  # the first step's marks in this layer (`one`)
 
@@ -312,7 +312,15 @@ def _gate(x, routing: str, gen):
 
 @pytest.mark.parametrize(
     "rows, routing",
-    [(17, "random"), (32, "random"), (64, "hot"), (128, "random"), (128, "skewed")],
+    [
+        (9, "random"),
+        (16, "random"),
+        (17, "random"),
+        (32, "random"),
+        (64, "hot"),
+        (128, "random"),
+        (128, "skewed"),
+    ],
 )
 def test_gdn_launch(rows, routing):
     """A GDN layer: mix, recurrence, output, routing, experts, and the states.
@@ -341,7 +349,8 @@ def test_gdn_launch(rows, routing):
 
 
 @pytest.mark.parametrize(
-    "rows, nans", [(17, []), (32, [5]), (64, []), (96, []), (128, [])]
+    "rows, nans",
+    [(9, []), (16, [5]), (17, []), (32, [5]), (64, []), (96, []), (128, [])],
 )
 def test_qsa_launches(rows, nans):
     """A QSA layer's launches around vLLM's attention: the projections, then o_proj
@@ -512,7 +521,7 @@ class Step:
         assert torch.equal(out.cpu(), state)
 
 
-@pytest.mark.parametrize("rows", [17, 128])
+@pytest.mark.parametrize("rows", [9, 16, 17, 128])
 def test_step(monkeypatch, rows):
     """Three layers: each launch reads its own layer's tensors, the state goes from
     launch to launch and through vLLM's parts, and a bf16 shared expert runs from its

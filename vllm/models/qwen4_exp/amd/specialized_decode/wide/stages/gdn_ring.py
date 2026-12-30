@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The gated delta net (`gdn`) as `one` runs it: TP1, past `tiled.RESIDENT_MAX`
-rows, on 256 CTAs, with bf16 projections.
+"""The gated delta net (`gdn`) as `one` runs it: TP1, on 256 CTAs, with bf16
+projections.
 
 - `proj` cuts the input projection into 192 rows by a quarter of K, one unit on
   every CTA, and stores the partials; the `[b | a]` chunks ride on the units of
@@ -112,7 +112,7 @@ def proj(g, gemm, w, b, rows: int, pending):
     `b.ba`. `pending`: its `proj_loads`."""
     plan, bplan = proj_plan(b), gdn.ba_plan(b)
     group, first, split, tiles = _unit(g, plan)
-    four = tiled.Gemm(gemm.page, rows, g.tid, mtiles=PROJ_TILES + 1)
+    four = tiled.Gemm(gemm.page, rows, g.tid, mtiles=PROJ_TILES + 1, stream=True)
     source = tiled.Source(b.x, g.sh.HIDDEN)
     acc = four.run(source, _Weights(w), tiles, first, plan.per, pending)
     quad = g.wave * 16 + g.lane // 16 * 4
@@ -368,7 +368,10 @@ def recur(g, w, b, lds, slots, rows: int, eps: float, norm):
     sh = g.sh
     assert sh.HEADS_PER_K == 2, sh.HEADS_PER_K
     at, units = gdn._state_offsets(g), rows * b.NK
-    s0, yes, no = _slot(slots, 0), i32(1) > 0, i32(1) < 0
+    s0, no = _slot(slots, 0), i32(1) < 0
+    # below 16 rows the last CTAs have no unit
+    mine = g.bid < units if units < BLOCKS else None
+    yes = i32(1) > 0 if mine is None else mine
     norm = bf_lo(norm >> ((_norm_row(g) % 2) * 16))
 
     def as_stores():
@@ -380,7 +383,7 @@ def recur(g, w, b, lds, slots, rows: int, eps: float, norm):
             zeros = fx.Vector.from_elements([fx.Float32(0.0)] * 4, fx.Float32)
             st(b.core, a, zeros, cm=CM_NT, nbytes=_extent(no))
 
-    raw = _stage_loads(g, w, b, rows, g.bid, s0)
+    raw = _stage_loads(g, w, b, rows, g.bid, s0, mine)
     sched_barrier()  # loads return in order: a unit's inputs before its heads
     h0 = _head_loads(b, at, g.bid, s0, 0, yes)
     sched_barrier()
