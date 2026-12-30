@@ -2609,7 +2609,8 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 
 
 @pytest.mark.cpu_test
-def test_refused_commit_loads_the_primary_tier_hit():
+@pytest.mark.parametrize("commit_readable_hits", [True, False])
+def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
     """A commit the manager refuses, for lack of room to promote its
     secondary-tier chunks, falls back to the primary-tier hit when no larger
     boundary commits."""
@@ -2639,8 +2640,14 @@ def test_refused_commit_loads_the_primary_tier_hit():
     commit = _as_mock(manager.commit_hits)
     commit.side_effect = commit_hits
 
-    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 28
+    hit = scheduler.get_num_new_matched_tokens(
+        request, 0, commit_readable_hits=commit_readable_hits
+    )
+    assert hit[0] == 28
     calls = commit.call_args_list
+    if not commit_readable_hits:
+        assert all(commit_hits(*call.args) is None for call in calls)
+        return
     assert len(calls) >= 3, "expected a refusal, the floor and a bisection probe"
     for attempt in calls:
         keys, positions, _ = attempt.args
@@ -3107,10 +3114,12 @@ def test_partial_tail_registers_only_the_selected_boundary():
 @pytest.mark.cpu_test
 def test_partial_lookup_anchor_loads_only_verified_chunks():
     scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
+    request, _ = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
     )
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+    assert scheduler.get_num_new_matched_tokens(
+        request, 0, commit_readable_hits=False
+    ) == (28, True)
     scheduler.update_state_after_alloc(
         request,
         KVCacheBlocks(
@@ -3210,6 +3219,43 @@ def test_commit_map_becomes_the_load_sources():
 
     assert scheduler.get_num_new_matched_tokens(request, 0)[0]
     assert req_status.load_sources == sources
+
+
+@pytest.mark.cpu_test
+def test_uncommitted_hit_is_committed_when_its_load_is_scheduled():
+    """A waiting request commits nothing; the scheduled load reads the
+    manager's sources."""
+    scheduler = _make_partial_tail_scheduler()
+    request, _ = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
+    )
+    commit_hits = _as_mock(scheduler.manager.commit_hits)
+    commit_hits.side_effect = lambda keys, positions, req_context: CommittedHits(
+        dict.fromkeys(keys, CacheHitSource.DISK), readable=True
+    )
+
+    for _ in range(2):
+        assert scheduler.get_num_new_matched_tokens(
+            request, 0, commit_readable_hits=False
+        ) == (28, True)
+    commit_hits.assert_not_called()
+
+    scheduler.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    commit_hits.assert_called_once()
+    calls = [name for name, _, _ in _as_mock(scheduler.manager).mock_calls]
+    assert calls.index("on_request_keys") < calls.index("commit_hits")
+    assert scheduler.get_external_cache_hit_sources(request, 28) == {
+        CacheHitSource.DISK: 28
+    }
 
 
 @pytest.mark.cpu_test
@@ -3778,9 +3824,14 @@ class RecordingLRUCachePolicy(LRUCachePolicy):
 @pytest.mark.parametrize(
     "secondary_tiers", [[], [{"type": "example"}]], ids=["cpu", "cpu_and_secondary"]
 )
-def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
-    """A CPU hit the free GPU blocks cannot hold is not committed, so the
-    request waits without pinning its chunks; the load commits once it fits."""
+@pytest.mark.parametrize(
+    "num_blocks", [12, 14], ids=["hit_does_not_fit", "full_prompt_does_not_fit"]
+)
+def test_waiting_cpu_hit_is_not_pinned(
+    secondary_tiers, num_blocks, tmp_path, monkeypatch
+):
+    """A readable CPU hit is not committed, so a request that waits for GPU
+    blocks does not pin its chunks; the load pins them once it fits."""
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
@@ -3788,7 +3839,7 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
     OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
     scheduler, manager = _make_tiering_engine_scheduler(
         secondary_tiers,
-        num_blocks=12,
+        num_blocks=num_blocks,
         model=str(model),
         eviction_policy="RecordingLRUCachePolicy",
         cache_policy_module_path=__name__,
@@ -3839,7 +3890,7 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
             scheduler.update_from_output(output, create_model_runner_output([blocker]))
         assert pins_and_unpins == [(0, 0), (0, 0), (0, 0)]
 
-        # Once the hit fits, the step that schedules its load commits it.
+        # Once the hit fits, the step that schedules its load pins it.
         scheduler.finish_requests(blocker.request_id, RequestStatus.FINISHED_ABORTED)
         output, counts = schedule()
         meta = output.kv_connector_metadata
@@ -3850,6 +3901,9 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
         assert isinstance(stored.store_spec, CPULoadStoreSpec)
         assert job.src_spec.chunk_ids.tolist() == stored.store_spec.chunk_ids.tolist()
         assert counts == (4, 0)
+        assert scheduler.connector.get_external_cache_hit_sources(reader, 16) == {
+            CacheHitSource.HOST: 16
+        }
 
         _report_jobs(scheduler, output, {job_id})
         assert all(manager.primary_tier.is_evictable(key) for key in keys)
@@ -3916,7 +3970,7 @@ def test_waiting_secondary_hit_is_promoted_then_not_pinned(tmp_path, monkeypatch
 def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
     """P/D decode with MultiConnector(NIXL, OffloadingConnector): NIXL supplies
     the KV. A request waiting for GPU blocks does not commit its CPU hit; once
-    it fits, the commit pins it and NIXL winning the load releases it."""
+    it fits, NIXL wins the load and the hit stays unpinned."""
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
@@ -4009,7 +4063,7 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
         offload_meta = meta.metadata[1]
         assert isinstance(offload_meta, OffloadingConnectorMetadata)
         assert not offload_meta.load_jobs
-        assert counts == (4, 4)
+        assert counts == (0, 0)
         assert all(manager.primary_tier.is_evictable(key) for key in keys)
     finally:
         scheduler.shutdown()
@@ -5410,13 +5464,17 @@ def test_scheduler_reports_lookup_async_delay_on_resolve(request_runner):
     assert reduced[f"{_ConnectorMetricName.LOOKUP_ASYNC_DELAY}_sum"] > 0
 
 
-def test_refresh_request_resolves_deferred_lookup(request_runner):
-    """An off-step refresh turns a deferred lookup into a committed hit."""
+@pytest.mark.parametrize("reclaim", [True, False])
+def test_refresh_request_resolves_deferred_lookup(request_runner, reclaim):
+    """An off-step refresh resolves a deferred lookup, and commits a readable
+    hit only if the poll would."""
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=10,
         async_scheduling=False,
     )
+    if reclaim:
+        runner.scheduler.kv_cache_manager.reclaim_blocks = MagicMock()
     runner.manager.lookup.side_effect = _lookup_all(LookupResult.RETRY)
     runner.manager.commit_hits.side_effect = lambda keys, positions, req_context: (
         CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
@@ -5432,7 +5490,7 @@ def test_refresh_request_resolves_deferred_lookup(request_runner):
     commit_hits.reset_mock()
     runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
     runner.connector_scheduler.refresh_request(req_id)
-    commit_hits.assert_called_once()
+    assert commit_hits.call_count == int(reclaim)
     hits, _ = runner.connector_scheduler.get_num_new_matched_tokens(
         req_status.req, req_status.num_locally_computed_tokens
     )
@@ -5490,6 +5548,34 @@ def test_max_offload_tokens_zero_does_not_record_pending_lookups(request_runner)
 
     assert not tracker._pending_event_metadata
     assert list(runner.connector_scheduler.take_events()) == []
+
+
+@pytest.mark.parametrize(
+    ("max_offload_tokens", "expected_stored"),
+    [(8, (0, 1)), (20, (0, 1, 2))],
+)
+def test_offload_prompt_only_and_max_offload_tokens_limit(
+    request_runner, max_offload_tokens: int, expected_stored: tuple[int, ...]
+):
+    """Per-request max_offload_tokens and offload_prompt_only bound stores."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        extra_config_overrides={"offload_prompt_only": True},
+    )
+    runner.manager.lookup.side_effect = _lookup_all(LookupResult.MISS)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(
+        token_ids=[1] * 12,
+        kv_transfer_params={"max_offload_tokens": max_offload_tokens},
+    )
+    runner.run(
+        decoded_tokens=[1] * 8 + [EOS_TOKEN_ID],
+        expected_stored=expected_stored,
+    )
 
 
 def test_abort_before_hit_uses_placeholder_then_later_hit_heals_removal(
@@ -12461,11 +12547,9 @@ def test_refused_offload_hit_still_stores_recomputed_prefix(request_runner):
     output = runner.scheduler.schedule()
 
     assert output.num_scheduled_tokens["0"] == prompt_chunks * block_size
-    # No load job means Core really refused the hit the lookup had committed.
+    # No load job means Core refused the hit, which the lookup left uncommitted.
     assert not output.kv_connector_metadata.load_jobs
-    assert list(commit_hits.call_args_list[0].args[0]) == list(
-        group_state.offload_keys[:2]
-    )
+    commit_hits.assert_not_called()
     store_jobs = output.kv_connector_metadata.store_jobs
     [job_id] = store_jobs
     assert store_jobs[job_id].dst_spec.offload_keys == list(group_state.offload_keys)
