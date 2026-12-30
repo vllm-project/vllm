@@ -394,6 +394,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
         "extract_hidden_states_config", "ExtractHiddenStatesSpeculatorConfig"
     ),
     "draft_model": _builtin("standalone_ar.config", "StandaloneARSpeculatorConfig"),
+    "jit": _builtin("jit.config", "JITSpeculatorConfig"),
     "ngram": _builtin("ngram.config", "NgramSpeculatorConfig"),
     "ngram_gpu": _builtin("ngram.config", "NgramGPUSpeculatorConfig"),
     "suffix": _builtin("suffix.config", "SuffixSpeculatorConfig"),

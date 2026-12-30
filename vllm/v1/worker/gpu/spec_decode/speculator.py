@@ -90,6 +90,10 @@ class BaseSpeculator(ABC):
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
 
+    def bind_target_model(self, target_model: nn.Module) -> None:
+        """Share target layers with a speculator that has no draft checkpoint."""
+        return
+
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         pass

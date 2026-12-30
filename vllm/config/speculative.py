@@ -122,6 +122,7 @@ EagleModelTypes = Literal[
 ]
 SpeculativeMethod = Literal[
     "ngram",
+    "jit",
     "draft_model",
     "dfly",
     "suffix",
@@ -2280,6 +2281,7 @@ class SpeculativeConfig:
             if self.method
             in (
                 "ngram",
+                "jit",
                 "suffix",
                 "extract_hidden_states",
             )
