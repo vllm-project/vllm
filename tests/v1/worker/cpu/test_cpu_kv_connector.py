@@ -64,6 +64,12 @@ class FakeKVTransferBackend:
     def get_block_ids_with_load_errors(self) -> set[int]:
         return {7}
 
+    def get_load_failure_reports(self) -> list[Any]:
+        return []
+
+    def get_load_attestations(self) -> list[Any]:
+        return []
+
     def get_kv_connector_stats(self) -> None:
         return None
 
