@@ -61,6 +61,7 @@ from vllm.config import (
     KVTransferConfig,
     ParallelConfig,
     SpeculativeConfig,
+    VllmConfig,
 )
 from vllm.distributed.aux_output_connector.connector import (
     InlineAuxOutputSchedulerConnector,
@@ -4014,6 +4015,36 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
         scheduler.shutdown()
 
 
+def _nixl_offload_config(
+    connector: str, offload_idx: int, trigger: str, cpu_chunks: int
+) -> VllmConfig:
+    children: list[dict[str, Any]] = [
+        {"kv_connector": connector, "kv_role": "kv_consumer"}
+    ]
+    children.insert(
+        offload_idx,
+        {
+            "kv_connector": "OffloadingConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "cpu_bytes_to_use": cpu_chunks
+                * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+                "store_trigger": trigger,
+            },
+        },
+    )
+    config = create_test_vllm_config(
+        cache_config=CacheConfig(block_size=4),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": children},
+        ),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    return config
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "trigger,release",
@@ -4035,29 +4066,7 @@ def test_nixl_cannot_overwrite_a_pending_store(
     trigger, release, connector, offload_idx
 ):
     """A NIXL receive can write before the compute stream reaches its wait."""
-    children: list[dict[str, Any]] = [
-        {"kv_connector": connector, "kv_role": "kv_consumer"}
-    ]
-    children.insert(
-        offload_idx,
-        {
-            "kv_connector": "OffloadingConnector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {
-                "cpu_bytes_to_use": 16 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
-                "store_trigger": trigger,
-            },
-        },
-    )
-    config = create_test_vllm_config(
-        cache_config=CacheConfig(block_size=4),
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="MultiConnector",
-            kv_role="kv_both",
-            kv_connector_extra_config={"connectors": children},
-        ),
-    )
-    config.cache_config.kv_cache_layout = "LBNHC"
+    config = _nixl_offload_config(connector, offload_idx, trigger, cpu_chunks=16)
     config.scheduler_config.async_scheduling = False
     config.parallel_config.tensor_parallel_size = 2
     config.parallel_config.world_size = 2
@@ -7875,6 +7884,106 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
         assert jobs <= (metadata.jobs_to_flush or set())
 
 
+def _hisparse_offload_cache(num_blocks: int, host_blocks: int) -> KVCacheConfig:
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    return KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["host"],
+                spec,
+                manager_config=HiSparseHostManager.config(),
+                host_resident=True,
+            ),
+            make_kv_cache_group(
+                ["indexer"], spec, role=KVCacheGroupRole.HISPARSE_INDEXER
+            ),
+        ],
+        hisparse_host_num_blocks=host_blocks,
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("reader_blocks", [3, 5])
+@patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
+def test_deferred_receive_during_partial_drain(reader_blocks):
+    """A deferred receive can reuse the stored prefix but not the drain tail."""
+    config = _nixl_offload_config("NixlConnector", 1, "on_compute", cpu_chunks=3)
+    config.scheduler_config.async_scheduling = True
+    cache = _hisparse_offload_cache(num_blocks=7, host_blocks=16)
+    scheduler = create_scheduler(config, num_blocks=7, kv_cache_config=cache)
+    manager = scheduler.kv_cache_manager
+    get_hisparse_coordinator(manager)
+
+    def complete(output: SchedulerOutput, running: list[Request]) -> None:
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, MultiKVConnectorMetadata)
+        offload = meta.metadata[1]
+        assert isinstance(offload, OffloadingConnectorMetadata)
+        ack = OffloadingWorkerMetadata(
+            completed_jobs=dict.fromkeys(offload.store_jobs, 1)
+        )
+        reports = MultiKVConnectorWorkerMetadata((None, ack))
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(running, kv_connector_worker_meta=reports),
+        )
+
+    try:
+        # One CPU chunk goes to the seed, leaving room for two of the
+        # writer's four chunks. The drain can later evict just the seed.
+        seed = create_request(request_id=1, num_tokens=4, block_size=4, max_tokens=1)
+        writer = create_request(request_id=2, num_tokens=16, block_size=4, max_tokens=1)
+        scheduler.add_request(seed)
+        scheduler.add_request(writer)
+        fill = scheduler.schedule()
+        source = manager.get_block_ids(writer.request_id)[1]
+        assert len(source) == 4
+
+        # Keep a decode in flight so HiSparse defers update_state_after_alloc.
+        other = create_request(request_id=3, num_tokens=1, block_size=4, max_tokens=4)
+        scheduler.add_request(other)
+        ahead = scheduler.schedule()
+        complete(fill, [seed, writer])
+        assert writer.is_finished() and scheduler.defer_async_loads
+        assert scheduler.sched_step_seq > scheduler.processed_step_seq
+
+        reader = create_request(
+            request_id=4,
+            num_tokens=reader_blocks * 4,
+            block_size=4,
+            do_remote_prefill=True,
+            num_remote_blocks=reader_blocks,
+        )
+        scheduler.add_request(reader)
+        drain = scheduler.schedule()
+        targets = manager.get_block_ids(reader.request_id)[1]
+        assert set(targets).isdisjoint(source[2:])
+        meta = drain.kv_connector_metadata
+        assert isinstance(meta, MultiKVConnectorMetadata)
+        offload = meta.metadata[1]
+        assert isinstance(offload, OffloadingConnectorMetadata)
+        (job,) = offload.store_jobs.values()
+        assert isinstance(job.src_spec, GPULoadStoreSpec)
+        assert job.src_spec.block_ids.tolist() == source[2:3]
+        if reader_blocks == 3:
+            assert reader.request_id in scheduler.deferred_loads
+            assert len(targets) == 3
+            return
+
+        assert reader.status == RequestStatus.WAITING
+        complete(ahead, [other])
+        complete(drain, [other])
+        # With the CPU tier full of the writer's own prefix, the last
+        # offer is abandoned. Its temporary reference must be released.
+        complete(scheduler.schedule(), [other])
+        scheduler.schedule()
+        assert reader.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    finally:
+        scheduler.shutdown()
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
@@ -7889,23 +7998,7 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
         },
     )
     config.scheduler_config.async_scheduling = async_scheduling
-    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    kv_cache_config = KVCacheConfig(
-        num_blocks=3,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["host"],
-                spec,
-                manager_config=HiSparseHostManager.config(),
-                host_resident=True,
-            ),
-            make_kv_cache_group(
-                ["indexer"], spec, role=KVCacheGroupRole.HISPARSE_INDEXER
-            ),
-        ],
-        hisparse_host_num_blocks=2,
-    )
+    kv_cache_config = _hisparse_offload_cache(num_blocks=3, host_blocks=2)
     scheduler = create_scheduler(
         config, kv_cache_config=kv_cache_config, hash_block_size=4
     )

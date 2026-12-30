@@ -75,7 +75,8 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     def reset(self) -> None:
         self._last_computed_tokens.clear()
 
-    def pending_spill_block_ids(
+    @override
+    def pending_store_block_ids(
         self, req_states: Mapping[ReqId, RequestOffloadState]
     ) -> Iterator[int]:
         """A cache reset can preempt a request before the next allocation."""

@@ -576,16 +576,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             sources.update(job.fenced_block_ids or ())
             sources.update(job.deferred_fence_block_ids or ())
 
-        # These sources can be free before their jobs are built this step.
-        preemption = self._store_handlers.get(StoreTrigger.ON_PREEMPTION)
-        if isinstance(preemption, OnPreemptionStoreHandler):
-            sources.update(preemption.pending_spill_block_ids(self._req_status))
-            sources.discard(0)
-        if self._store_finished_decode:
-            for state in self._req_status.values():
-                if not state.finished_signaled:
-                    for _, block_id, _ in state.finished_boundary_state_offloads:
-                        sources.add(block_id)
+        for handler in self._store_handlers.values():
+            sources.update(handler.pending_store_block_ids(self._req_status))
+        sources.discard(0)
 
         if sources:
             assert kv_cache_manager is not None

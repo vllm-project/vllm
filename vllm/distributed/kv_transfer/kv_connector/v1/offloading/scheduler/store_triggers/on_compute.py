@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import NamedTuple
 
@@ -141,7 +141,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     @override
     def first_live_chunk_idx(
         self, req_status: RequestOffloadState, config_group_idx: int
-    ) -> int | None:
+    ) -> int:
         next_idxs = self._next_stored_chunk_idxs.get(req_status.req.request_id)
         if next_idxs is None:
             return 0
@@ -152,6 +152,28 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         if tail_start is None:
             return next_idxs[config_group_idx]
         return min(next_idxs[config_group_idx], tail_start)
+
+    @override
+    def pending_store_block_ids(
+        self, req_states: Mapping[ReqId, RequestOffloadState]
+    ) -> Iterator[int]:
+        # A deferred receive can take a drain source before its destination
+        # is reported in update_state_after_alloc.
+        blocks = self._config.blocks_per_chunk
+        for state in req_states.values():
+            if state.finished_context is None or state.finished_signaled:
+                continue
+            for _, block_id, _ in state.finished_boundary_state_offloads:
+                yield block_id
+            tokens = state.num_offloadable_tokens(state.req.num_computed_tokens)
+            for i, group in enumerate(state.group_states):
+                config = self._config.kv_group_configs[i]
+                if config.requires_cow_source:
+                    continue
+                start = self.first_live_chunk_idx(state, i)
+                end = state.storable_chunks(config, group, tokens)
+                for j in range(start * blocks, end * blocks):
+                    yield group.block_ids[j]
 
     def _next_idxs(self, req_status: RequestOffloadState) -> list[int]:
         """The next chunk to offer in each group."""
