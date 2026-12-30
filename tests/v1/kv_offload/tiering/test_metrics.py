@@ -14,6 +14,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TieringOffloadingMetrics,
 )
 from vllm.v1.kv_offload.tiering.manager import (
+    JobKind,
     JobMetadata,
     TieringTransferJob,
 )
@@ -36,12 +37,12 @@ def create_promotion_job(
 ) -> TieringTransferJob:
     """Build a TieringTransferJob that materializes to the given chunk ids."""
 
-    def primary_alloc_fn(keys, ctx):
+    def primary_alloc_fn(keys, _positions, ctx):
         tracker.on_promotion_allocated(tier_idx, len(chunk_ids))
         return (list(keys), np.array(chunk_ids, dtype=np.int32))
 
     return TieringTransferJob(
-        job_id, _CTX, keys, is_promotion=True, alloc_fn=primary_alloc_fn
+        job_id, _CTX, keys, kind=JobKind.PROMOTION, alloc_fn=primary_alloc_fn
     )
 
 
@@ -53,7 +54,7 @@ def create_cascade_job(
         job_id,
         _CTX,
         keys,
-        is_promotion=False,
+        kind=JobKind.STORE,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
     )
 
@@ -345,13 +346,14 @@ def test_tiering_metrics_tracker_records_promotion_latency_histogram(monkeypatch
     promotion_job.transfer_job.materialize()
     clock += 1.5
     tracker.on_job_finished(
-        promotion_job, JobResult(job_id=0, success=True, transfer_time=0.42)
+        promotion_job,
+        JobResult(job_id=0, success=True, transfer_time=0.42, finished_at=clock - 0.5),
     )
 
     stats = tracker.take_stats()
     assert stats is not None
     observations = stats.data["data"][TieringOffloadingMetrics.PROMOTION_LATENCY]
-    assert observations == {("2:p2p", "success"): [1.5]}
+    assert observations == {("2:p2p", "success"): [1.0]}
 
     cascade_job = JobMetadata(create_cascade_job(1, to_keys([2]), [2]), 1)
     tracker.on_job_registered(cascade_job)

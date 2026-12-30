@@ -217,6 +217,9 @@ pub struct GenerateOutput {
     /// Listing of the request's auxiliary outputs in the object store, when
     /// the engine writes them there. Set on the terminal output only.
     pub aux_objects: Option<Vec<AuxObject>>,
+    /// Prefill tokens the request still has to compute, as reported by the
+    /// engine. See [`Self::is_progress_only`].
+    pub remaining_prefill_tokens: Option<u64>,
     /// Snapshot of engine lifecycle timestamps after this output.
     ///
     /// Every output carries a snapshot because text decoding may finish the
@@ -249,6 +252,19 @@ impl GenerateOutput {
         self.finish_reason.is_some()
     }
 
+    /// Returns whether this output only reports prefill progress, i.e. it was
+    /// converted from an engine-core output for which
+    /// [`EngineCoreOutput::is_progress_only`] holds. Such an output never
+    /// carries [`GeneratePromptInfo`], which stays for the first output after
+    /// it.
+    ///
+    /// [`EngineCoreOutput::is_progress_only`]: vllm_engine_core_client::protocol::output::EngineCoreOutput::is_progress_only
+    pub fn is_progress_only(&self) -> bool {
+        self.remaining_prefill_tokens.is_some()
+            && self.token_ids.is_empty()
+            && self.finish_reason.is_none()
+    }
+
     /// Append a later output of the same request, as if both were produced in
     /// one step. Per-token data is concatenated; per-output fields take the
     /// later output's value, like Python's `RequestState.make_request_output()`
@@ -279,6 +295,9 @@ impl GenerateOutput {
         self.weight_versions.append(next.weight_versions);
         self.routed_experts.append(next.routed_experts);
         self.aux_objects = next.aux_objects;
+        if next.remaining_prefill_tokens.is_some() {
+            self.remaining_prefill_tokens = next.remaining_prefill_tokens;
+        }
         self.timestamps = next.timestamps;
     }
 }
@@ -312,6 +331,7 @@ impl GenerateOutput {
             weight_versions,
             routed_experts: AuxOutputRows::default(),
             aux_objects: None,
+            remaining_prefill_tokens: None,
             timestamps: RequestTimestamps::default(),
         }
     }
@@ -386,6 +406,7 @@ impl GenerateOutputStream {
         let weight_versions =
             WeightVersions::new(raw.weight_version, raw.output.new_token_ids.len());
         let raw = raw.output;
+        let progress_only = raw.is_progress_only();
 
         // Populate the one-time prompt info on the first output.
         if let Some(info) = &mut self.pending_prompt_info
@@ -435,7 +456,11 @@ impl GenerateOutputStream {
         }
         let output = GenerateOutput {
             request_id: raw.request_id,
-            prompt_info: self.pending_prompt_info.take(),
+            prompt_info: if progress_only {
+                None
+            } else {
+                self.pending_prompt_info.take()
+            },
             token_ids: raw.new_token_ids,
             logprobs,
             finish_reason,
@@ -447,6 +472,7 @@ impl GenerateOutputStream {
             weight_versions,
             routed_experts: AuxOutputRows::from_engine(raw.routed_experts),
             aux_objects: raw.aux_objects,
+            remaining_prefill_tokens: raw.remaining_prefill_tokens,
             timestamps: self.request_metrics.timestamps(),
         };
 
