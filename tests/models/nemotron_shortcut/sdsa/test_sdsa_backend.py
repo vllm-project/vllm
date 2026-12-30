@@ -6,6 +6,7 @@ is attention over them. Indexer keys are E2M1 with a 6 per block of 16: exact.""
 
 import math
 from dataclasses import replace
+from functools import partial
 from itertools import accumulate
 from types import SimpleNamespace
 from typing import Any, cast
@@ -26,12 +27,18 @@ from vllm.config import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.models.nemotron_shortcut.nvidia import sdsa
 from vllm.models.nemotron_shortcut.nvidia.sdsa import attention, backend, prefill
+from vllm.models.nemotron_shortcut.nvidia.sdsa.nvfp4_native import (
+    _decode_fp8,
+    decode_config,
+)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE, SdsaConfig
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim, nvfp4_split_data_scale
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.core.kv_cache_planning import layer_tp_replicas
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.worker.utils import AttentionGroup
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -1156,10 +1163,60 @@ def test_sdsa_shared_mtp_keeps_new_keys(route, rows_per_request, top_k) -> None:
     assert bool((storage[:, -1] == -2).all())
 
 
-@pytest.mark.parametrize("rows", [3, 300], ids=["split_rows", "whole_rows"])
+@triton.jit
+def _expand_nvfp4(data, scales, out):
+    tokens = tl.program_id(0) * 64 + tl.arange(0, 64)
+    pages = tl.full((64,), 0, tl.int32)
+    values = _decode_fp8(data, scales, 0, 0, pages, tokens, tokens >= 0, 64, False)
+    offset = tokens[:, None] * 256 + tl.arange(0, 256)[None, :]
+    tl.store(out + offset, values.to(tl.uint8, bitcast=True))
+
+
+def test_nvfp4_native_all_scale_and_value_bytes() -> None:
+    """Cross all E4M3 scale bytes with all pairs of E2M1 values."""
+    codes = torch.arange(256, dtype=torch.uint8, device="cuda")
+    scales = codes.view(E4M3)
+    data = codes.repeat(256)
+    out = torch.empty((256, 256, 2), dtype=torch.uint8, device="cuda")
+    _expand_nvfp4[(8,)](data, scales.repeat_interleave(32), out)
+
+    fp4 = torch.tensor(E2M1, dtype=torch.float32, device="cuda")
+    fp4[8] = -0.0
+    pairs = torch.stack((fp4[codes.int() & 15], fp4[codes.int() >> 4]), dim=-1)
+    ref = (scales.float()[:, None, None] * pairs / 6).to(E4M3).view(torch.uint8)
+    ref[scales.float().isnan()] = 0x7F
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize(
+    "heads, first, last, splits",
+    [
+        (8, 38, 114, 8),
+        (8, 115, 152, 4),
+        (8, 153, 171, 8),
+        (8, 172, 228, 4),
+        (8, 229, 304, 1),
+        (8, 305, 380, 4),
+        (32, 305, 380, 1),
+    ],
+)
+def test_nvfp4_native_splits(heads: int, first: int, last: int, splits: int) -> None:
+    for rows in range(first, last + 1):
+        assert decode_config(rows, 152, heads, 2048, (10, 3))[0] == splits
+        assert decode_config(rows, 152, heads, 2048, (10, 0))[0] == splits
+    assert decode_config(176, 148, heads, 2048, (10, 3)) == (1, False, heads == 32)
+    assert decode_config(176, 152, heads, 1024, (10, 3)) == (1, False, False)
+    assert decode_config(176, 152, heads, 2048, (9, 0)) == (1, False, False)
+
+
+@pytest.mark.parametrize(
+    "heads, rows",
+    [(32, rows) for rows in (3, 300, 320)]
+    + [(8, rows) for rows in (40, 72, 128, 152, 160, 192, 320)],
+)
 @pytest.mark.parametrize("with_lengths", [False, True], ids=["minus_one", "lengths"])
 @torch.inference_mode()
-def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
+def test_nvfp4_native_decode_matches_fp8_path(heads, rows, with_lengths) -> None:
     """Decode straight from the NVFP4 cache (nvfp4_native.decode) reads each
     selected key as FlashInfer's conversion writes it. Its outputs are about as
     close to an FP32 reference over the converted keys as trtllm-gen's over
@@ -1174,7 +1231,7 @@ def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
     from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native
 
     torch.manual_seed(rows)
-    heads, top_k, pages = 32, 2048, 128
+    top_k, pages = 2048, 128
     cache = torch.zeros(
         pages, 2, PAGE, nvfp4_kv_cache_full_dim(HEAD), dtype=torch.uint8, device="cuda"
     )
@@ -1211,11 +1268,14 @@ def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
         torch.empty(rows * top_k, dtype=torch.int32, device="cuda"),
         torch.empty(64 << 20, dtype=torch.uint8, device="cuda"),
     )
-    nvfp4_native.decode(
+
+    slots = positions if with_lengths else lists
+    decode = partial(
+        nvfp4_native.decode,
         query,
         (keys, values),
         (key_scales, value_scales),
-        positions if with_lengths else lists,
+        slots,
         requests,
         block_table,
         bmm1,
@@ -1223,8 +1283,21 @@ def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
         out,
         scratch,
         lengths=counts if with_lengths else None,
-        lse=lse,
     )
+    decode(lse=lse)
+    if (heads, rows) in ((8, 160), (32, 300)):
+        # Compare replay with the LSE path, which always converts V late.
+        expected_out = out.clone()
+        original = slots.clone()
+        slots.fill_(-1)
+        decode()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            decode()
+        slots.copy_(original)
+        graph.replay()
+        assert torch.equal(out, expected_out)
+
     # The FP8 path: the same keys converted, then trtllm-gen with its LSEs.
     fp8 = torch.empty(rows * top_k, 1, 1, 2 * HEAD, dtype=E4M3, device="cuda")
     tables = torch.empty(rows, 2, top_k, dtype=torch.int32, device="cuda")
@@ -1304,3 +1377,12 @@ def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
     assert packed_query[:2, :2].float().tolist() == [[prefill.E4M3_MAX, -112.0]] * 2
     assert not bool(packed_query.isnan().any())
     assert packed_query[2:5, 0].float().tolist() == [0.0, prefill.E4M3_MAX, 0.0]
+
+
+def test_core_cache_is_replicated_across_tp():
+    spec = backend.SdsaAttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=PAGE, num_kv_heads=1, head_size=HEAD, dtype=torch.uint8
+        )
+    )
+    assert layer_tp_replicas(spec, tp_size=4, dcp_size=1) == 4
