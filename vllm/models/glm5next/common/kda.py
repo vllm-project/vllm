@@ -6,8 +6,11 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -843,6 +846,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # pre-computed fp32 sigmoid — computed lazily in _forward. Pure decode
         # / spec-verify steps then skip the _cast_sigmoid kernel and its fp32
         # intermediate entirely.
+        verify = self._draft_verify_metadata()
+        if verify is not None:
+            core_attn_out = torch.empty(
+                (num_tokens, self.local_num_heads, self.head_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            self._fused_verify(qkv, beta_raw, f_a, g_a, core_attn_out, verify)
+            return self.o_proj(core_attn_out.reshape(num_tokens, -1))[0]
+
         beta = beta_raw.unsqueeze(0)
         g1 = self.f_b_proj(f_a)[0]
         g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
@@ -869,6 +882,87 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         return self.o_proj(core_attn_out)[0]
+
+    def _draft_verify_metadata(self) -> GDNAttentionMetadata | None:
+        """This step's metadata if every row is a draft-verify row and the code
+        run now is the code replayed for it, i.e. not in a breakable graph's
+        capture, which also serves prefill and mixed steps."""
+        if not current_platform.is_rocm() or self.kda_decode_backend == "flashinfer":
+            return None
+        ctx = get_forward_context()
+        mode = ctx.cudagraph_runtime_mode
+        if mode == CUDAGraphMode.PIECEWISE or (
+            mode != CUDAGraphMode.FULL
+            and BreakableCUDAGraphCapture.current() is not None
+        ):
+            return None
+        if not isinstance(ctx.attn_metadata, dict):
+            return None
+        md = ctx.attn_metadata.get(self.prefix)
+        if (
+            not isinstance(md, GDNAttentionMetadata)
+            or md.num_prefills
+            or md.num_decodes
+            or not md.num_spec_decodes
+            or self.conv_size != 4
+            or self.conv1d.bias is not None
+            or self.kv_cache[0].dtype != torch.bfloat16
+            or any(
+                p.weight.dtype != torch.bfloat16
+                or p.weight.shape != (self.local_projection_size, self.head_dim)
+                for p in (self.f_b_proj, self.g_b_proj)
+            )
+        ):
+            return None
+        return md
+
+    def _fused_verify(self, qkv, beta, f_a, g_a, out, md) -> None:
+        conv_state, state = self.kv_cache
+        if not self._conv_state_dim_first:
+            conv_state = conv_state.transpose(-1, -2)
+        from vllm.models.glm5next.amd.ops.kda_conv_gates import kda_conv_gates
+
+        n = md.num_spec_decodes
+        cu, idx = md.spec_query_start_loc[: n + 1], md.spec_state_indices_tensor[:n]
+        accepted = md.num_accepted_tokens[:n]
+        g1, g2 = kda_conv_gates(
+            qkv,
+            f_a,
+            g_a,
+            self.f_b_proj.weight,
+            self.g_b_proj.weight,
+            self.conv1d.weight.view(self.conv1d.weight.size(0), -1),
+            conv_state,
+            cu,
+            idx,
+            accepted,
+        )
+        heads = (self.local_num_heads, self.head_dim)
+        q, k, v = (
+            t.reshape(1, -1, *heads)
+            for t in qkv.split(self.local_projection_size, dim=-1)
+        )
+        fused_recurrent_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=g1.view(1, -1, *heads),
+            beta=beta.unsqueeze(0),
+            initial_state=state,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu,
+            ssm_state_indices=idx,
+            num_accepted_tokens=accepted,
+            out=out.unsqueeze(0),
+            sigmoid_beta=True,
+            a_log=self.A_log,
+            g_bias=self.dt_bias,
+            compute_gate=True,
+            lower_bound=self.kda_lower_bound,
+        )
+        normed = self.o_norm(out, g2.view(-1, *heads))
+        assert normed.data_ptr() == out.data_ptr()
+        logger.info_once("kda_conv_gates active on draft-verify steps")
 
     @property
     def _norm_in_forward(self) -> bool:
