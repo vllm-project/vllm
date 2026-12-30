@@ -637,7 +637,6 @@ fn mooncake_store_layout(engine: &EngineCoreReadyResponse) -> Option<pb::Mooncak
         data_parallel_rank: engine.data_parallel_rank,
         data_master: store.data_master.clone(),
         tenant_id: store.tenant_id.clone(),
-        allow_mixed_media: store.allow_mixed_media,
         groups: store
             .groups
             .iter()

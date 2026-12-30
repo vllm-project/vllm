@@ -221,7 +221,6 @@ pub struct KvConnectorLayout {
 pub struct MooncakeStoreLayout {
     pub data_master: String,
     pub tenant_id: String,
-    pub allow_mixed_media: bool,
     pub groups: Vec<MooncakeStoreGroup>,
 }
 

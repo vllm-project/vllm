@@ -2434,11 +2434,9 @@ class MooncakeStoreWorker:
                 strict=True,
             )
         ]
-        multi_get = getattr(self.store, "batch_get_into_multi_buffers", None)
         layout = {
             "data_master": config.master_server_address,
             "tenant_id": config.tenant_id,
-            "allow_mixed_media": callable(multi_get),
             "groups": groups,
         }
         return _StoreLookup(

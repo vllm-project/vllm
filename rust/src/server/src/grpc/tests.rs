@@ -3948,7 +3948,6 @@ async fn control_aggregates_multi_engine_capacity() {
                 "mooncake_store": {
                     "data_master": "master:50051",
                     "tenant_id": "tenant",
-                    "allow_mixed_media": true,
                     "groups": [{"group_idx": 2, "chunk_tokens": 64, "object_prefixes": ["a@", "b@"]}]
                 }
             }))
@@ -4049,7 +4048,6 @@ async fn control_aggregates_multi_engine_capacity() {
             assert_eq!(layout.data_parallel_rank, start_rank + 1);
             assert_eq!(layout.data_master, "master:50051");
             assert_eq!(layout.tenant_id, "tenant");
-            assert!(layout.allow_mixed_media);
             assert_eq!(layout.groups[0].group_idx, 2);
             assert_eq!(layout.groups[0].chunk_tokens, 64);
             assert_eq!(layout.groups[0].object_prefixes, ["a@", "b@"]);

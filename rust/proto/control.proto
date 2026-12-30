@@ -244,7 +244,7 @@ message MooncakeStoreLayout {
   uint32 data_parallel_rank = 1;
   string data_master = 2;
   string tenant_id = 3;
-  bool allow_mixed_media = 4;
+  reserved 4;
   repeated MooncakeStoreGroup groups = 5;
 }
 
