@@ -45,6 +45,11 @@ vLLM provides multiple communication backends for EP. Use `--all2all-backend` to
 | `flashinfer_nvlink_two_sided` | MNNVL systems | FlashInfer's two-sided A2A strategy for multi-node NVLink | Systems with NVLink across nodes |
 | `mori` | ROCm | MoRI EP: EPv2 (dispatch/combine over a CCO symmetric-memory window) where supported, otherwise EPv1 | AMD Instinct; see [MoRI EP](#mori-ep-rocm) |
 
+For Llama4 NVFP4 inference on B300, install `nvshmem4py-cu13` and select
+`--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel`.
+This backend preserves Llama4's top-1 input weighting before the gate and up
+projections. The framework selects `passthrough` communication automatically.
+
 ### Mooncake EP
 
 Install a Mooncake package built with EP support, including the elastic legacy
