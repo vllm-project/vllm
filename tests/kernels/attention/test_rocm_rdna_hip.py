@@ -514,7 +514,7 @@ def test_rdna_prefers_built_page_size():
     assert any(v.page_size == 16 for v in hip.variants())
 
 
-@requires_gfx115x_or_rdna4
+@requires_rdna_attn_gpu
 def test_window_covering_max_model_len_runs_kernels(vllm_runner, monkeypatch):
     """Phi-4-mini sets sliding_window 262144, past its max_model_len; such a
     window is full attention, so no call falls back to Triton."""
