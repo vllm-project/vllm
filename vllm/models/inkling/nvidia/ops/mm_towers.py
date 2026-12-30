@@ -16,6 +16,9 @@ from vllm.triton_utils import tl, tldevice, triton
 
 from .norm import _get_num_warps_from_block_size
 
+# Below this row count the in-kernel check is cheaper than a separate precheck.
+_DMEL_INLINE_CHECK_MAX_ROWS = 2048
+
 
 @triton.jit
 def _dmel_embed_sum_norm_kernel(
@@ -23,34 +26,50 @@ def _dmel_embed_sum_norm_kernel(
     w_ptr,  # [NB * VOCAB, D] bf16 embedding table
     norm_w_ptr,  # [D] (unused if HAS_NORM=False)
     out_ptr,  # [T, D] bf16
+    valid_ptr,  # [T] int32, 1 if this row's indices are all in range
     eps,
     D,
     stride_idx_t,
     NB: tl.constexpr,
+    BLOCK_N: tl.constexpr,
     VOCAB: tl.constexpr,
     D_P2: tl.constexpr,
     HAS_NORM: tl.constexpr,
+    CHECK: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, D_P2)
-    mask = offs < D
-    # One embedding row per mel bin (bin b uses table rows [b*VOCAB, (b+1)*VOCAB)),
-    # summed in fp32 (matches torch's fp32-accumulated bf16 .sum()).
-    acc = tl.zeros([D_P2], dtype=tl.float32)
-    for b in tl.static_range(NB):
-        v = tl.load(idx_ptr + t * stride_idx_t + b)
-        row = (b * VOCAB + v).to(tl.int64)
-        acc += tl.load(w_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
-    h = acc.to(tl.bfloat16)
-    if HAS_NORM:
-        # Match ir.ops.rms_norm: fp32 variance/normalize, then a single-rounded
-        # bf16 multiply with the bf16 weight.
-        x32 = h.to(tl.float32)
-        var = tl.sum(tl.where(mask, x32 * x32, 0.0), axis=0) / D
-        xn = (x32 * tl.math.rsqrt(var + eps)).to(tl.bfloat16)
-        w = tl.load(norm_w_ptr + offs, mask=mask, other=0.0)
-        h = xn * w
-    tl.store(out_ptr + t * D + offs, h, mask=mask)
+    if CHECK:
+        cols = tl.arange(0, BLOCK_N)
+        cols_valid = cols < NB
+        idx_row = tl.load(idx_ptr + t * stride_idx_t + cols, mask=cols_valid, other=0)
+        invalid = tl.sum(
+            (cols_valid & ((idx_row < 0) | (idx_row >= VOCAB))).to(tl.int32), axis=0
+        )
+        tl.store(valid_ptr + t, (invalid == 0).to(tl.int32))
+        can_compute = invalid == 0
+    else:
+        can_compute = True
+    if can_compute:
+        offs = tl.arange(0, D_P2)
+        mask = offs < D
+        # One embedding row per mel bin (bin b uses table rows
+        # [b*VOCAB, (b+1)*VOCAB)), summed in fp32 (matches torch's
+        # fp32-accumulated bf16 .sum()).
+        acc = tl.zeros([D_P2], dtype=tl.float32)
+        for b in tl.static_range(NB):
+            v = tl.load(idx_ptr + t * stride_idx_t + b)
+            row = (b * VOCAB + v).to(tl.int64)
+            acc += tl.load(w_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        h = acc.to(tl.bfloat16)
+        if HAS_NORM:
+            # Match ir.ops.rms_norm: fp32 variance/normalize, then a
+            # single-rounded bf16 multiply with the bf16 weight.
+            x32 = h.to(tl.float32)
+            var = tl.sum(tl.where(mask, x32 * x32, 0.0), axis=0) / D
+            xn = (x32 * tl.math.rsqrt(var + eps)).to(tl.bfloat16)
+            w = tl.load(norm_w_ptr + offs, mask=mask, other=0.0)
+            h = xn * w
+        tl.store(out_ptr + t * D + offs, h, mask=mask)
 
 
 def dmel_embed_sum_norm(
@@ -59,8 +78,8 @@ def dmel_embed_sum_norm(
     norm_weight: torch.Tensor | None,
     eps: float,
 ) -> torch.Tensor:
-    """`rmsnorm(sum_b weight[b * VOCAB + idx[:, b]])` in one launch (no
-    [T, NB, D] intermediate)."""
+    """`rmsnorm(sum_b weight[b * VOCAB + idx[:, b]])` without materializing
+    the `[T, NB, D]` intermediate."""
     T, nb = dmel_idx.shape
     D = weight.shape[1]
     assert weight.shape[0] % nb == 0
@@ -68,23 +87,37 @@ def dmel_embed_sum_norm(
     out = torch.empty((T, D), dtype=weight.dtype, device=weight.device)
     if T == 0:
         return out
+    valid = torch.empty((T,), dtype=torch.int32, device=weight.device)
+    check_inline = T <= _DMEL_INLINE_CHECK_MAX_ROWS
+    if not check_inline:
+        torch._assert_async(
+            torch.logical_and(dmel_idx >= 0, dmel_idx < vocab).all(),
+            f"dmel_idx values must satisfy 0 <= idx < {vocab}",
+        )
     d_p2 = triton.next_power_of_2(D)
     _dmel_embed_sum_norm_kernel[(T,)](
         dmel_idx,
         weight,
         norm_weight if norm_weight is not None else weight,
         out,
+        valid,
         eps,
         D,
         dmel_idx.stride(0),
         NB=nb,
+        BLOCK_N=triton.next_power_of_2(nb),
         VOCAB=vocab,
         D_P2=d_p2,
         HAS_NORM=norm_weight is not None,
+        CHECK=check_inline,
         # Swept on GB200: 8 warps beats the block-size heuristic's 16 by ~4%
         # at large T (the 80-row gather chain is latency- not lane-bound).
         num_warps=8,
     )
+    if check_inline:
+        torch._assert_async(
+            valid.all(), f"dmel_idx values must satisfy 0 <= idx < {vocab}"
+        )
     return out
 
 
