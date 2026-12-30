@@ -3,6 +3,7 @@
 
 //! Protobuf media adaptation into the shared multimodal preparation boundary.
 
+use llm_multimodal::ImageDetail;
 use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tonic::Status;
@@ -79,6 +80,11 @@ pub(super) fn from_proto(
             }
             source => {
                 item.source = source;
+                if item.detail.as_ref().is_some_and(|detail| !detail.is_empty()) {
+                    return Err(Status::invalid_argument(format!(
+                        "media[{index}].detail cannot change preprocessed media features"
+                    )));
+                }
                 let feature = feature_from_proto(item).map_err(|error| {
                     Status::new(error.code(), format!("media[{index}]: {}", error.message()))
                 })?;
@@ -263,6 +269,30 @@ pub(super) fn check_inline_kwargs_size(encoded_bytes: usize) -> Result<(), Statu
     Ok(())
 }
 
+/// Parse `MediaItem.detail`. Only image items may set it.
+fn image_detail(
+    index: usize,
+    modality: pb::Modality,
+    detail: Option<&str>,
+) -> Result<Option<ImageDetail>, Status> {
+    let Some(detail) = detail.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if modality != pb::Modality::Image {
+        return Err(Status::invalid_argument(format!(
+            "media[{index}].detail is valid only on image media"
+        )));
+    }
+    match detail {
+        "auto" => Ok(Some(ImageDetail::Auto)),
+        "low" => Ok(Some(ImageDetail::Low)),
+        "high" | "original" => Ok(Some(ImageDetail::High)),
+        _ => Err(Status::invalid_argument(format!(
+            "media[{index}].detail must be auto, low, high, or original"
+        ))),
+    }
+}
+
 fn mixed_media_error() -> Status {
     Status::invalid_argument(
         "unexpanded raw media cannot be mixed with preprocessed features or expanded media",
@@ -293,6 +323,7 @@ fn raw_part_from_proto(
     }
     let uuid = (!item.uuid.is_empty()).then_some(item.uuid);
     let mime_type = (!item.mime_type.is_empty()).then_some(item.mime_type);
+    let detail = image_detail(index, modality, item.detail.as_deref())?;
     let source = item
         .source
         .ok_or_else(|| Status::invalid_argument(format!("media[{index}].source is required")))?;
@@ -314,7 +345,7 @@ fn raw_part_from_proto(
             pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
         ) => Ok(MediaContentPart::ImageUrl {
             url: url.into(),
-            detail: None,
+            detail,
             uuid,
             max_long_side_pixel: None,
         }),
@@ -323,7 +354,7 @@ fn raw_part_from_proto(
                 data,
                 mime_type,
                 uuid,
-                detail: None,
+                detail,
             })
         }
         (
@@ -633,6 +664,86 @@ mod tests {
         assert_matches!(
             parts.as_slice(),
             [MediaContentPart::ImageUrl { url, .. }] if **url == uri
+        );
+    }
+
+    #[test]
+    fn image_detail_is_applied_to_raw_image_media() {
+        let media = pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::DataUri(
+                "data:image/png;base64,AAAA".to_owned(),
+            )),
+            detail: Some("low".to_owned()),
+            ..Default::default()
+        };
+        let RawMedia::Unexpanded(parts) = from_proto(vec![media], None).unwrap().raw else {
+            panic!("a raw image should be unexpanded");
+        };
+        assert_matches!(
+            parts.as_slice(),
+            [MediaContentPart::ImageUrl {
+                detail: Some(ImageDetail::Low),
+                ..
+            }]
+        );
+    }
+
+    #[test]
+    fn image_detail_original_is_applied_as_high() {
+        let media = pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::RawBytes(vec![1, 2, 3])),
+            detail: Some("original".to_owned()),
+            ..Default::default()
+        };
+        let RawMedia::Unexpanded(parts) = from_proto(vec![media], None).unwrap().raw else {
+            panic!("raw image bytes should be unexpanded");
+        };
+        assert_matches!(
+            parts.as_slice(),
+            [MediaContentPart::ImageData {
+                detail: Some(ImageDetail::High),
+                ..
+            }]
+        );
+    }
+
+    #[test]
+    fn image_detail_is_rejected_when_it_cannot_apply() {
+        let video = pb::MediaItem {
+            modality: pb::Modality::Video as i32,
+            source: Some(pb::media_item::Source::Url(
+                "https://example.com/clip.mp4".to_owned(),
+            )),
+            detail: Some("low".to_owned()),
+            ..Default::default()
+        };
+        let error = from_proto(vec![video], None).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            "media[0].detail is valid only on image media"
+        );
+
+        let unknown = pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::RawBytes(vec![1])),
+            detail: Some("ultra".to_owned()),
+            ..Default::default()
+        };
+        let error = from_proto(vec![unknown], None).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "media[0].detail must be auto, low, high, or original"
+        );
+
+        let mut features = preprocessed();
+        features.detail = Some("low".to_owned());
+        let error = from_proto(vec![features], None).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "media[0].detail cannot change preprocessed media features"
         );
     }
 

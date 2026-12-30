@@ -2225,6 +2225,58 @@ async fn generate_validates_preprocessed_model_limits_and_prompt() {
     server_task.abort();
 }
 
+/// Image `detail` is accepted on Generate and reaches preprocessing; an
+/// unknown value is rejected before the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_applies_image_detail_and_rejects_unknown_values() {
+    let mut media = tiny_png_media("image-1");
+    media.detail = Some("low".to_string());
+    let request = pb::GenerateRequest {
+        request_id: "test-image-detail".to_string(),
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+        })),
+        media: vec![media],
+        stopping: Some(pb::StoppingCriteria {
+            max_new_tokens: 10,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_ready(
+            b"engine-grpc-image-detail",
+            default_ready_response(),
+            default_stream_output_specs(),
+            multimodal_backend(),
+            |_| {},
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+    client.generate(request.clone()).await.expect("detail low");
+
+    let mut bad = request;
+    bad.request_id = "test-image-detail-bad".to_string();
+    bad.media[0].detail = Some("ultra".to_string());
+    let status = client.generate(bad).await.expect_err("unknown detail");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert!(
+        status.message().contains("detail must be auto, low, high, or original"),
+        "{status:?}"
+    );
+    engine_task.await.expect("engine task");
+    server_task.abort();
+}
+
 /// Media whose placeholder the request's token IDs leave out is the request's
 /// error, as in Python (`PromptUpdateMismatchError`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
