@@ -57,13 +57,13 @@ What works with each offloading mode, for the KV cache layout vLLM picks by defa
 | Model family | CPU | Tiered (direct) | Tiered (canonical) | Restrictions |
 | --- | --- | --- | --- | --- |
 | Full attention | Reload validated | Reload validated | Reload validated ([#74558](https://github.com/vllm-project/vllm/pull/74558)) | Canonical: the KV heads must divide evenly across TP ranks, or TP must be a multiple of the KV head count with each head replicated ([#62160](https://github.com/vllm-project/vllm/pull/62160)); no per-token-head KV cache quantization. |
-| Sliding-window attention | Reload validated | Not yet validated | Mapping test only | Same as full attention. |
-| MLA | Not yet validated | Not yet validated | Reload validated ([#74558](https://github.com/vllm-project/vllm/pull/74558)) | |
+| Sliding-window attention | Reload validated | Reload validated ([run on #63718](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8202085922)) | Mapping test only | Same as full attention. |
+| MLA | Reload validated ([run on #63718](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8202776524)) | Reload validated ([run on #63718](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8202776524)) | Reload validated ([#74558](https://github.com/vllm-project/vllm/pull/74558)) | |
 | Sparse MLA (for example DeepSeek-V3.2) | Reload validated with HiSparse only | Not yet validated | Mapping test only | Canonical: shared across TP sizes only at `DCP=1`. |
 | Compressed MLA (for example DeepSeek-V4) | Registration test only | Reload validated ([#57145](https://github.com/vllm-project/vllm/pull/57145)) | Not supported | Each block is copied whole, as one region. |
 | Mamba/SSM and hybrid models | Reload validated | Not yet validated | Not supported | Only with the default layout; see [KV Cache Layouts](#kv-cache-layouts). |
 
-The compressed-MLA Tiered (direct) result is from [#57145](https://github.com/vllm-project/vllm/pull/57145): DeepSeek-V4.1-Flash at TP4 on 4x H200, eager mode, an 8 GiB CPU tier, `blocks_per_chunk: 1` and an `fs` tier, reloaded from the CPU tier and from the `fs` tier after a server restart.
+The compressed-MLA Tiered (direct) result is from [#57145](https://github.com/vllm-project/vllm/pull/57145): DeepSeek-V4.1-Flash at TP4 on 4x H200, eager mode, an 8 GiB CPU tier, `blocks_per_chunk: 1` and an `fs` tier, reloaded from the CPU tier and from the `fs` tier after a server restart. The MLA CPU and Tiered (direct) results are from [a run on one RTX 5090](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8202776524): GLM-4.7-Flash-NVFP4 with the default layout, reloaded from the CPU tier and by a fresh engine from an `fs` tier.
 
 The Tiered (canonical) results are from [a run on 4x A800](https://github.com/vllm-project/vllm/pull/74558#issuecomment-8086039708): tiny_starcoder_py and DeepSeek-V2-Lite, stored in an `fs` tier at TP=4, DCP=2 and read by a fresh engine with another TP and DCP size.
 
@@ -311,11 +311,11 @@ The `LHBNC` and `BHLNC` rows apply only with the extensible KV cache off.
 | `LBHNC` (the default) | Reload validated | Reload validated | Reload validated ([#74558](https://github.com/vllm-project/vllm/pull/74558)) |
 | `LBNHC` | Registration test only | Registration test only | Mapping test only |
 | `LHBNC` | Reload validated ([#69883](https://github.com/vllm-project/vllm/pull/69883)) | Reload validated ([run on #63718](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8198847282)) | Not supported, except for MLA with its single KV head |
-| `BLHNC` | Reload validated with HiSparse; otherwise registration test only | Registration test only | Mapping test only |
-| `BLNHC` | Registration test only | Registration test only | Reload run without an output check ([#77424](https://github.com/vllm-project/vllm/pull/77424#discussion_r5052433355)) |
+| `BLHNC` | Reload validated with HiSparse; otherwise registration test only | Reload validated ([run on #63718](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8202085922)) | Mapping test only |
+| `BLNHC` | Registration test only | Reload validated ([run on #63718](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8202085922)) | Reload run without an output check ([#77424](https://github.com/vllm-project/vllm/pull/77424#discussion_r5052433355)) |
 | `BHLNC` | Registration test only | Registration test only | Not supported, except for MLA with its single KV head |
 
-The `LHBNC` CPU result is from [#69883](https://github.com/vllm-project/vllm/pull/69883): Qwen3-4B on one H100 with `VLLM_KV_CACHE_LAYOUT=LHBNC`, `--no-enable-extensible-kv-cache` and the `TRITON_ATTN` backend (the attention backend must accept `LHBNC`). The `LHBNC` Tiered (direct) result is from [a run on one RTX 5090](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8198847282) with the same settings: Qwen3-0.6B, Gemma-3-1B-it and OPT-125M, stored in an `fs` tier and read by a fresh engine.
+The `LHBNC` CPU result is from [#69883](https://github.com/vllm-project/vllm/pull/69883): Qwen3-4B on one H100 with `VLLM_KV_CACHE_LAYOUT=LHBNC`, `--no-enable-extensible-kv-cache` and the `TRITON_ATTN` backend (the attention backend must accept `LHBNC`). The `LHBNC` Tiered (direct) result is from [a run on one RTX 5090](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8198847282) with the same settings: Qwen3-0.6B, Gemma-3-1B-it and OPT-125M, stored in an `fs` tier and read by a fresh engine. The `BLHNC` and `BLNHC` Tiered (direct) results are from [a second run](https://github.com/vllm-project/vllm/issues/63718#issuecomment-8202085922) of that setup, with Qwen3-0.6B (BF16) and Qwen3-8B-NVFP4 (FP8 KV cache). It also covers a sliding window: Gemma-3-1B-it with the default layout.
 
 Mamba/SSM and hybrid models with `BLHNC`, `BLNHC` or `BHLNC` are not yet validated. [#74055](https://github.com/vllm-project/vllm/pull/74055) fixed the wrong block addresses that earlier store and restore checks found; the reload tests have not been repeated since. Layout support is tracked in [#63718](https://github.com/vllm-project/vllm/issues/63718).
 
