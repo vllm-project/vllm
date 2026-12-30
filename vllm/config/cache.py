@@ -309,15 +309,15 @@ class CacheConfig:
       security risk tolerance against the performance benefits before turning this on.
     - "xxhash_cbor" combines canonical CBOR serialization with xxHash for
       reproducible hashing. Requires the optional `xxhash` package."""
-    prefix_caching_mode: PrefixCachingMode = "block"
+    prefix_caching_mode: PrefixCachingMode = "snapshot"
     """How the prefix cache is indexed and evicted:
 
-    - "snapshot": match the longest resumable prefix and evict
+    - "snapshot" (default): match the longest resumable prefix and evict
       eligible snapshots in LRU order. Models with only full attention can resume
       after every block, so they use block mode. So do layouts that snapshots do
       not support yet, and the engine logs which. See "Snapshot mode" in
       `docs/features/automatic_prefix_caching.md`.
-    - "block" (default): match and evict individual blocks."""
+    - "block": opt out of snapshots. Match and evict individual blocks."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
     checkpoints. `0` retains only semantic checkpoints, including the latest

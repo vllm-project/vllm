@@ -33,15 +33,18 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 ### Decode checkpoint alignment
 
-Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
+Under sparse retention, a finished request on a layout without sliding windows normally retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
 
 ### Superseded Mamba state eviction
 
-With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads with no extra configuration:
+Both modes automatically deprioritize superseded Mamba checkpoints in multi-turn workloads. In block mode:
 
 - **Eviction order**: `uncached -> deprioritized (FIFO) -> normal LRU cached`. Deprioritized blocks keep their prefix hashes while free blocks remain and are only evicted ahead of normal LRU-cached blocks under memory pressure.
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
+
+For models with recurrent state, snapshot mode gives whole snapshots the same protection, but evicts the latest superseded one first. The rest follow in LRU order. A turn is superseded once two later turns have finished on the same path, wherever these resumed. Evicting a shared snapshot's state preserves the KV blocks its children need.
+With sliding-window attention, the oldest snapshots of a conversation can go before others that were used less recently, because only they still need the blocks in front of the newer windows. A snapshot where several cached branches part stays until only one of them is left, as a branch that loses its end resumes there.
 
 ### FlashInfer ReplaySSM
 
@@ -118,6 +121,40 @@ vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 \
 The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt state has the precision of `--mamba-ssm-cache-dtype`. With the default 16-token buffer they add 16–19% to each request's SSM state. Where the existing padding of the Mamba page cannot hold them, the attention block grows and the KV cache holds fewer tokens: up to 13% with an FP32 state and up to 7% with a 16-bit state.
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
+
+## Snapshot mode
+
+With prefix caching enabled, the engine matches and evicts whole snapshots on supported layouts. A snapshot holds everything the target model needs to resume at one position: the attention KV plus any recurrent state or window. With only full attention, every block boundary is such a position, so these models use block mode. Snapshots are unrelated to [initialized snapshots](initialized_snapshots.md).
+
+Choose the mode with `--prefix-caching-mode`:
+
+- `snapshot` (default) matches and evicts snapshots. Models with only full attention and [setups that are not supported yet](#supported-setups) use block mode, also when you set `snapshot` yourself. The engine warns about the latter at startup.
+- `block` uses block-level matching and eviction in the local cache.
+
+The mode does not enable prefix caching; `--no-enable-prefix-caching` turns off both.
+The engine logs at startup when it uses snapshots. The `prefix_caching_mode` label of `vllm:cache_config_info` can show `snapshot` while block mode is in use.
+
+Without memory pressure, hits usually match block mode. Under pressure the two modes evict different blocks, so a hit can be shorter or longer. States and windows are also saved and freed at slightly different points. Block mode can also build a sliding window from blocks that different requests saved. Snapshot mode does not, so a request that would need such a window gets a shorter hit. With recurrent states next to the windows, this can last. If requests compute the same prefix at the same time, or one skips reading the cache, snapshots hold one copy of it. When eviction or a preemption takes that copy, others hit it again only after a request saves it once more, even if a running request still uses its own copy. Idle snapshot blocks count as free, so admission and `vllm:kv_cache_usage_perc` keep their meaning.
+
+### Supported setups
+
+Models with only full attention always use block mode. The other rows are for models with sliding windows or recurrent states. Those marked "no" also use block mode.
+
+| Setup | Snapshot mode |
+| --- | --- |
+| Full attention alone (one or more groups), also with bounded window replay | not needed, block mode resumes at every block |
+| Full attention + sparse sliding-window history | yes |
+| Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
+| Full attention + sliding-window attention, with or without Mamba (e.g. gpt-oss, MiMo) | yes |
+| No full attention: only Mamba, only sliding-window attention, or both (e.g. Mamba 2, Mistral 7B v0.1) | no |
+| Speculative decoding | yes. The windows of DFlash and DSpark drafters are cached block by block |
+| KV connectors: P/D disaggregation, CPU offloading and KV stores | yes |
+| Tensor, pipeline and data parallelism | yes |
+| `--prefix-match-unit` and sub-block Mamba checkpoints | yes |
+| Prefill context parallelism | yes |
+| Decode context parallelism | yes. Neither mode supports it for a target with sliding-window attention |
+| HiSparse, with or without its indexer offload tier | yes |
+| Chunked local attention (e.g. Llama 4), and attention with a reference window (R-SWA) | no |
 
 ## Example workloads
 

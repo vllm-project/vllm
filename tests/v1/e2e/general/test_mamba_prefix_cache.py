@@ -1124,15 +1124,11 @@ def test_snapshot_mode_matches_block_mode(vllm_runner):
 
     reference, _ = run(enable_prefix_caching=False)
     block, block_hits = run(enable_prefix_caching=True, prefix_caching_mode="block")
-    snapshot, hits = run(enable_prefix_caching=True, prefix_caching_mode="snapshot")
+    snapshot, hits = run(enable_prefix_caching=True)
     assert [out[0] for out in snapshot] == [out[0] for out in block]
     assert hits == block_hits and sum(hits) > 0
     # Less than the four sessions need.
-    small, small_hits = run(
-        enable_prefix_caching=True,
-        prefix_caching_mode="snapshot",
-        num_gpu_blocks_override=36,
-    )
+    small, small_hits = run(enable_prefix_caching=True, num_gpu_blocks_override=36)
     assert 0 < sum(small_hits) < sum(hits)
     names = dict(name_0="no_prefix_caching", name_1="snapshot_under_pressure")
     check_logprobs_close(outputs_0_lst=reference, outputs_1_lst=small, **names)

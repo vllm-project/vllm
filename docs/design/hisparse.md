@@ -275,6 +275,10 @@ the GPU pool, long before the host pool fills. With
 caching and splits the budget between the HiSparse host pool and the indexer
 tier so that both hold the same tokens.
 
+On models with sliding-window or recurrent layers the tier loads nothing. It does not
+store their windows and states, and a prefix cannot be resumed without those at its
+end. A hit then needs the prefix's indexer KV, windows and states in the GPU pool.
+
 An explicit `--kv-transfer-config` is used as written, and `host_pool_gib` on
 `HiSparseConnector` then sizes only the HiSparse host pool. vLLM warns when it
 runs with prefix caching but without an `OffloadingConnector` or
@@ -285,6 +289,23 @@ prefix extends beyond the device indexer prefix, the scheduler asks
 `OffloadingConnector` to restore only the missing indexer suffix, capped at the
 host prefix boundary. If that suffix is unavailable, all groups fall back to
 the shorter prefix they share.
+
+## Snapshot prefix caching
+
+Unless all layers use full attention, HiSparse uses
+[snapshot mode](../features/automatic_prefix_caching.md#snapshot-mode) by
+default, also with a further KV connector, e.g. for P/D.
+A snapshot then spans both pools: main KV in the host pool, everything else in the
+GPU pool:
+
+- A snapshot is made once its host pages are written, if its states are still
+  cached. A running request keeps its new states allocated until it ends, unless it
+  runs short of blocks. If `prefix_cache_retention_interval` is `None`, these are many.
+- Pages of a request that was preempted or aborted before they were written never
+  get a key, so no snapshot holds them.
+- Blocks of an evicted snapshot stay cached until their pool reuses them. A state
+  whose host KV was evicted serves again once that KV is recomputed and published.
+- The pools are reset together or not at all.
 
 ## Write-back transaction
 
@@ -397,6 +418,7 @@ leaves `supports_shared_host_pool` off until HIP orders copies behind them.
 | `HiSparseConnector` | `KVConnectorBase_V1`, `SupportsHMA` | scheduler/worker metadata and lifecycle boundary |
 | `HiSparseHostManager` | `FullAttentionManager` | host-group allocation from the private host pool and prefix publication once host-synced |
 | `HiSparseDeviceManager` | `SingleTypeKVCacheManager` | normal block-pool bookkeeping with host-backed holes |
+| `HiSparseSnapshotCoordinator` | `SnapshotKVCacheCoordinator` | makes a snapshot once its host pages are written |
 | `HiSparseHotManager` | `SingleTypeKVCacheManager` | allocates a request's hot buffer once it must read from host |
 | `PagedCacheView` | immutable data object | shared device/hot HMA tensor binding |
 | `HiSparseConnectorWorker` | connector-owned worker component | worker-wide transfer scheduling |
