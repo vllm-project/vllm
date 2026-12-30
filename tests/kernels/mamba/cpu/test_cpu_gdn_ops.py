@@ -1648,6 +1648,9 @@ def test_conv_cpp_weight_packed_matches_torch(seq_lens):
     conv_state view + is_weight_packed=True) must match the torch fallback. Validates
     the native packing + layout handoff."""
     x, weight, bias = _conv_inputs(sum(seq_lens))
+    # As in the layer, x is part of a wider projection: with one token,
+    # contiguous() returns the same view and stride(0) stays larger than dim.
+    x = F.pad(x, (0, CONV_DIM))[:, :CONV_DIM].contiguous()
     out_torch, _ = _run_prefill_torch(x, weight, bias, seq_lens)
     out_weight_packed, _ = _run_prefill_cpp(
         x, weight, bias, seq_lens, is_weight_packed=True

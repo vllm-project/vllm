@@ -179,13 +179,9 @@ def causal_conv1d_fn_cpu_dispatch(
         and (has_initial_state is None or has_initial_state.numel() == num_seqs)
         and _use_cpp_conv(x, weight, bias, conv_states, activation)
     ):
-        # The kernel reads x as a transposed token-major (T, dim) tensor with
-        # row stride dim; .contiguous() alone keeps the stride when T == 1.
-        x_tokens = x.transpose(0, 1)
-        if x_tokens.stride() != (x_tokens.shape[1], 1):
-            x_tokens = x_tokens.clone(memory_format=torch.contiguous_format)
+        # The kernel reads x as a transposed token-major (T, dim) tensor.
         return ops.causal_conv1d_fwd_cpu(
-            x=x_tokens.transpose(0, 1),
+            x=x.transpose(0, 1).contiguous().transpose(0, 1),
             weight=_packed_conv_weight(weight),
             bias=bias,
             conv_states=conv_states,
