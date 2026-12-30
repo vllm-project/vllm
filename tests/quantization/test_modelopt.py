@@ -681,6 +681,45 @@ def test_modelopt_mixed_precision_does_not_quantize_unlisted_fused_sibling():
     assert config._resolve_quant_algo("model.layers.0.linear_attn.in_proj_ba") is None
 
 
+def test_modelopt_mixed_precision_does_not_quantize_unlisted_routed_experts():
+    """Shared experts and the router are siblings of the routed experts, so
+    their quantized_layers entries must not make unlisted (BF16) routed experts
+    look quantized; otherwise the MoE layer gets a quantized method and the BF16
+    weights are never loaded."""
+    config = _mixed_precision_config(
+        {
+            "model.layers.0.mlp.shared_expert.down_proj": {"quant_algo": "NVFP4"},
+            "model.layers.0.mlp.shared_experts.gate_proj": {"quant_algo": "MXFP8"},
+            "model.layers.0.mlp.gate": {"quant_algo": "FP8"},
+        }
+    )
+
+    assert config._resolve_quant_algo("model.layers.0.mlp.experts") is None
+    assert (
+        config._resolve_quant_algo("model.layers.0.mlp.shared_expert.down_proj")
+        == "NVFP4"
+    )
+    assert (
+        config._resolve_quant_algo("model.layers.0.mlp.shared_experts.gate_proj")
+        == "MXFP8"
+    )
+
+
+def test_modelopt_mixed_precision_resolves_routed_experts_not_shared_sibling():
+    config = _mixed_precision_config(
+        {
+            "model.layers.0.mlp.shared_expert.down_proj": {"quant_algo": "MXFP8"},
+            "model.layers.0.mlp.down_proj": {"quant_algo": "NVFP4"},
+        }
+    )
+
+    assert config._resolve_quant_algo("model.layers.0.mlp.experts") == "NVFP4"
+    assert (
+        config._resolve_quant_algo("model.layers.0.mlp.shared_expert.down_proj")
+        == "MXFP8"
+    )
+
+
 @pytest.mark.parametrize("text_root", ["model.language_model", "language_model.model"])
 def test_modelopt_mixed_precision_resolves_text_draft_layer(text_root):
     """A multimodal checkpoint (nvidia/GLM-5.3-Flash-FP4-Local) lists its MTP
