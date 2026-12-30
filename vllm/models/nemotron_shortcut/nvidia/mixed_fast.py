@@ -32,6 +32,7 @@ each is bit-identical to the plain path it replaces:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -240,6 +241,9 @@ class CakeMtpLauncher:
             "heads": int(v.shape[3]),
             "num_tokens": int(T),
             "scale": float(K**-0.5),
+            # FlashInfer passes -inf for an unset decay floor. Older argument
+            # plans omit this key.
+            "lower_bound": -math.inf,
             "disable_state_update": 0,
             "use_ssm_state_indices": 1,
         }
