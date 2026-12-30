@@ -1057,6 +1057,29 @@ def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
     worker.worker.wait.assert_not_called()
 
 
+def test_the_host_waits_for_stores_under_another_connectors_loads():
+    """Those loads do not follow the compute stream and start after this hook."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(90))
+    events: list[tuple[str, object]] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+        events.append(("submit", job_id)) or True
+    )
+
+    def failing_wait(job_ids):
+        events.append(("wait", set(job_ids)))
+        raise RuntimeError("reported by get_finished()")
+
+    worker.worker.wait.side_effect = failing_wait
+    metadata = _store_metadata(91, jobs_to_flush={90, 91})
+    metadata.jobs_to_wait = {90, 91}
+
+    worker.handle_preemptions(metadata)
+
+    assert events == [("submit", 90), ("submit", 91), ("wait", {90, 91})]
+
+
 def test_the_flush_copy_goes_out_before_the_background_ones():
     """A flush copy must not queue behind work submitted earlier."""
     worker, _ = _make_worker(_kv_cache_config(1))

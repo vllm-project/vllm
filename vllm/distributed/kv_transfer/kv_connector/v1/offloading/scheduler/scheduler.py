@@ -414,6 +414,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # A scheduled forward, including a same-step sync load, also adds
         # every post-prefix block in its block table, including MTP reservations.
         self._current_batch_write_candidate_block_ids: set[int] = set()
+        # New blocks that another connector may load into, by request.
+        self._current_batch_sibling_blocks: list[tuple[Request, set[int]]] = []
         # if GPU prefix caching is enabled,
         # Track loaded chunks to avoid redundant loads.
         self._chunks_being_loaded: set[OffloadKey] | None = (
@@ -2116,14 +2118,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         local = req_status.num_locally_computed_tokens
         if num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
+            new_block_ids: set[int] = set()
             group_ids = self._groups_sharing_offload_pool
             for group_idx, group_blocks in zip(
                 group_ids, blocks.get_block_ids(group_ids=group_ids), strict=True
             ):
                 num_prefix_blocks = self._num_prefix_blocks(group_idx, local)
-                self._current_batch_write_candidate_block_ids.update(
+                new_block_ids.update(
                     bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                 )
+            self._current_batch_write_candidate_block_ids |= new_block_ids
+            self._current_batch_sibling_blocks.append((request, new_block_ids))
             self._release_plan(req_status)
             return
 
@@ -2230,6 +2235,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 prefix = self._num_prefix_blocks(group_config.group_idx, local)
                 self._current_batch_write_candidate_block_ids.update(
                     bid for bid in group_blocks[prefix:] if bid != 0
+                )
+                outside_ids = (
+                    *group_blocks[prefix:load_start_gpu_block_idx],
+                    *group_blocks[max(prefix, num_gpu_blocks) :],
+                )
+                self._current_batch_sibling_blocks.append(
+                    (request, {bid for bid in outside_ids if bid != 0})
                 )
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
@@ -2515,6 +2527,20 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     self._current_batch_jobs_to_flush.add(job_id)
         return job_id
 
+    def _stores_under_sibling_loads(self) -> set[int]:
+        """Return the pending stores that read a block which another connector
+        loads into in this step."""
+        pending = self._block_id_to_pending_jobs
+        jobs: set[int] = set()
+        for request, block_ids in self._current_batch_sibling_blocks:
+            if request.status is RequestStatus.RUNNING:
+                continue  # The forward writes these blocks, after the flush.
+            for block_id in block_ids & pending.keys():
+                jobs |= pending[block_id]
+            # A reset forgets which blocks its flushed jobs use.
+            jobs |= self._reset_fence.keys()
+        return jobs
+
     def _live_plan_req_ids(self, scheduler_output: SchedulerOutput) -> set[str]:
         """Requests whose committed plan must keep its pins this step.
 
@@ -2581,6 +2607,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
             any_job = self._job_statuses[any_jid]
             assert any_job.is_store or any_job.is_sync_load
             self._current_batch_jobs_to_flush.update(jobs_to_flush)
+            # The request no longer protects its source blocks.
+            for job_id in jobs_to_flush:
+                job_status = self._job_statuses[job_id]
+                block_ids = job_status.deferred_fence_block_ids or []
+                for bid in block_ids:
+                    self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
+                job_status.fenced_block_ids = [
+                    *(job_status.fenced_block_ids or ()),
+                    *block_ids,
+                ]
+                job_status.deferred_fence_block_ids = None
 
         # Fence stores whose source blocks may be written in this step.
         if (
@@ -2607,6 +2644,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
 
+        jobs_to_wait = self._stores_under_sibling_loads()
+        self._current_batch_jobs_to_flush |= jobs_to_wait
+
         previous_drains = self._draining_req_ids
         self._draining_req_ids = {
             req_id
@@ -2620,6 +2660,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
+            jobs_to_wait=jobs_to_wait,
             offloading_enabled=self._offloading_enabled,
         )
 
@@ -2646,6 +2687,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush = set()
         self._current_batch_write_candidate_block_ids = set()
+        self._current_batch_sibling_blocks = []
 
         # Last manager call of schedule(), after every prepare_store and
         # on_request_finished above. on_schedule_end is documented as running at

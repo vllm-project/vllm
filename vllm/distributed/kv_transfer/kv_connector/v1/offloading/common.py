@@ -101,6 +101,10 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     load_jobs: dict[int, TransferJob]
     store_jobs: dict[int, TransferJob]
     jobs_to_flush: set[int] | None = None
+    # The flushed stores that must end before the loads of this step start:
+    # another connector loads into the blocks they read, and its writes may not
+    # follow the compute stream.
+    jobs_to_wait: set[int] | None = None
     # False until every worker reported ready under async_init.
     offloading_enabled: bool = True
 

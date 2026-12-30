@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
+from contextlib import suppress
 from typing import NamedTuple
 
 import torch
@@ -325,6 +326,9 @@ class OffloadingConnectorWorker:
                 self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
                 self.worker.make_compute_wait(remaining)
+            if jobs_to_wait := kv_connector_metadata.jobs_to_wait:
+                with suppress(Exception):  # get_finished() reports the failure.
+                    self.worker.wait(jobs_to_wait)
 
             for job in unflushed_deferred:
                 self._submit_store(job)
