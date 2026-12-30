@@ -94,19 +94,15 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
 
         draft = spec.draft_model_config
         hf = draft.hf_config
-        # Flat configs lose the decoder type when MTP overrides model_type.
-        text_type = {
-            "Qwen3_5MTP": "qwen3_5_text",
-            "Qwen3_5MoeMTP": "qwen3_5_moe_text",
-        }.get(draft.architecture)
-        if hf.model_type == "qwen3_5_mtp" and draft.hf_text_config is hf and text_type:
+        if hf.model_type == "qwen3_5_mtp" and draft.hf_text_config is hf:
             # Flat checkpoints need the same 1D RoPE as Qwen3_5ForCausalLM.
             rope = getattr(hf, "rope_parameters", None)
             if isinstance(rope, dict):
                 rope.pop("mrope_section", None)
                 rope.pop("mrope_interleaved", None)
+            # MTP dispatch overrides the instance type, not the HF class default.
             draft.hf_text_config = copy.copy(hf)
-            draft.hf_text_config.model_type = text_type
+            draft.hf_text_config.model_type = type(hf).model_type
 
         if (
             spec.num_speculative_tokens > 1
