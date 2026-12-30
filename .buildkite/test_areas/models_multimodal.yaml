@@ -287,6 +287,10 @@ steps:
   key: multi-modal-models-extended-ppl
   automatic_shard: true
   optional: true
+  env:
+    # vqa_ppl_test runs under @torch.inference_mode(); never fork EngineCore
+    # from inside it (inherited inference_mode drops tensor version counters).
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -300,7 +304,6 @@ steps:
       label: ":amd: (MI355 DPX) Multimodal Models (PPL)"
       dind: false
       device: mi355_dpx
-      timeout_in_minutes: 90
       depends_on:
       - image-build-amd
 
