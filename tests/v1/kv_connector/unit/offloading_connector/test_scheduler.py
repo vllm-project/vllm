@@ -12704,11 +12704,13 @@ def test_chunk_keys_matches_make_offload_key_for_nonzero_group():
     hashes = [bytes([i]) * 32 for i in range(10)]
     keys = _ChunkKeys(hashes, group_idx=3, stride=2)
     expected = [make_offload_key(hashes[i], 3) for i in (1, 3, 5, 7, 9)]
-    assert [keys[i] for i in range(len(keys))] == expected
-    assert list(keys) == expected
-    assert list(keys[1:4]) == expected[1:4]
+    # Check sliced views before indexing the full sequence because slices share
+    # _built; otherwise cached keys would mask a wrong group_idx_bytes on slices.
     assert keys[1:4][1] == expected[2]
     assert list(keys[1:5][1:3]) == expected[2:4]
+    assert list(keys[1:4]) == expected[1:4]
+    assert [keys[i] for i in range(len(keys))] == expected
+    assert list(keys) == expected
 
 
 def test_scheduler_misses_cpu_fast_paths():
