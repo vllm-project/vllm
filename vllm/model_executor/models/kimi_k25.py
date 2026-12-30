@@ -24,6 +24,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors import (
     compressed_tensors,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.model_executor.models.interfaces import (
     SupportsEagle,
     SupportsEagle3,
@@ -581,25 +582,17 @@ class KimiK25ForConditionalGeneration(
         from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphCaptureInputs
 
         kh, kw = self.vision_tower.merge_kernel_size
-        # Output tokens per item in the dummy grid (ceiling so total >= budget).
-        per_item_out = (token_budget + max_batch_size - 1) // max_batch_size
-
-        # Fit within RoPE precomputed max dimensions.
-        rope = self.vision_tower.encoder.rope_2d
-        max_wo = rope.max_width // kw
-        wo = min(per_item_out, max_wo)
-        ho = (per_item_out + wo - 1) // wo
-        assert ho * kh <= rope.max_height, (
-            f"per_item_out={per_item_out} exceeds RoPE grid capacity "
-            f"(max {(rope.max_height // kh) * (rope.max_width // kw)} tokens)"
+        grid_thw_list = get_capture_grid_thw(
+            token_budget,
+            max_batch_size,
+            kh,
+            self.vision_tower.encoder.rope_2d.max_width,
         )
-
-        grid_thw_list = [[1, ho * kh, wo * kw] for _ in range(max_batch_size)]
 
         ps: int | tuple[int, int] = self.vision_tower.patch_size
         if isinstance(ps, int):
             ps = (ps, ps)
-        total_patches = max_batch_size * ho * kh * wo * kw
+        total_patches = sum(t * h * w for t, h, w in grid_thw_list)
         dummy_pixel_values = torch.zeros(
             total_patches,
             3,
