@@ -1290,24 +1290,52 @@ def test_skinny_gemm_plans_are_valid(
         assert config.static_k >= 2 * k_tile
 
 
+def test_sm86_eager_skips_skinny_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import set_current_vllm_config
+
+    config = create_test_vllm_config(model_config_kwargs={"enforce_eager": True})
+    monkeypatch.setattr(
+        skinny_plans.current_platform, "get_device_capability", lambda: (8, 6)
+    )
+    monkeypatch.setattr(
+        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True
+    )
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    layer = nn.Linear(1024, 2560, bias=False, dtype=torch.bfloat16, device="cpu")
+    with set_current_vllm_config(config):
+        maybe_use_skinny_gemm(layer)
+    assert not getattr(layer, "use_skinny_gemm", False)
+
+
 @pytest.mark.parametrize(
     "n,k", [(2560, 1024), (6144, 1024), (1024, 2048), (1024, 3072)]
 )
 @pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 16])
 def test_sm86_skinny_gemm_dispatch(n: int, k: int, m: int) -> None:
-    """Check BF16 projections and exact linear fallback for unplanned rows."""
+    """SM86 uses CuTe only during capture, even for the same input shape."""
     _require_capability_and_cute((8, 6))
-    plan = skinny_plans.get_skinny_gemm_plan(n, k)
-    assert plan is not None
+    plan = skinny_plans.SM86_SKINNY_GEMM_PLANS[n, k]
     assert (m in plan) == (m != 16)
     gen = torch.Generator(device="cuda").manual_seed(42)
     x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda", generator=gen)
     weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda", generator=gen)
     expected = torch.nn.functional.linear(x, weight)
-    actual = torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)
+    op = torch.ops.vllm.cuda_skinny_unquantized_gemm
+    assert skinny_plans.get_skinny_gemm_plan(n, k, for_execution=True) is None
+    torch.testing.assert_close(op(x, weight), expected, atol=0, rtol=0)
+    if m in plan:
+        reference = skinny_plans.shape_dynamic_skinny_gemm(x, weight, plan[m])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert skinny_plans.get_skinny_gemm_plan(n, k, for_execution=True) is plan
+        actual = op(x, weight)
+    graph.replay()
+    torch.testing.assert_close(op(x, weight), expected, atol=0, rtol=0)
     if m == 16:
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     else:
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
         error = torch.linalg.vector_norm(actual.float() - expected.float(), dim=1)
         norm = torch.linalg.vector_norm(expected.float(), dim=1)
         assert torch.all(error < 0.01 * norm)

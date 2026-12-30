@@ -654,7 +654,7 @@ def cuda_skinny_unquantized_gemm_impl(
         get_skinny_gemm_plan,
     )
 
-    plan = get_skinny_gemm_plan(weight.shape[0], weight.shape[1])
+    plan = get_skinny_gemm_plan(*weight.shape, for_execution=True)
     config = None if plan is None else plan.get(x.shape[0])
     if (
         config is not None

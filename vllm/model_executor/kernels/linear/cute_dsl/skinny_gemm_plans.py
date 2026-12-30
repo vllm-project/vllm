@@ -587,11 +587,31 @@ SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
 }
 
 
-def get_skinny_gemm_plan(n: int, k: int) -> SkinnyGemmPlan | None:
+def get_skinny_gemm_plan(
+    n: int, k: int, *, for_execution: bool = False
+) -> SkinnyGemmPlan | None:
     """Return the token-count plan for an `(N, K)` weight on this device."""
     plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(
         current_platform.get_device_capability()
     )
-    if plans is None or not shape_dynamic_skinny_gemm.is_available():
+    if plans is None:
         return None
-    return plans.get((n, k))
+    plan = plans.get((n, k))
+    if plan is None:
+        return None
+    if plans is SM86_SKINNY_GEMM_PLANS:
+        # Keep plans visible to warmup. Only capture amortizes SM86 launch costs.
+        if for_execution:
+            import torch
+
+            if not torch.cuda.is_current_stream_capturing():
+                return None
+        else:
+            from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
+
+            config = get_current_vllm_config_or_none()
+            if config is not None and (
+                config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+            ):
+                return None
+    return plan if shape_dynamic_skinny_gemm.is_available() else None
