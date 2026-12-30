@@ -1588,6 +1588,233 @@ def test_sm90_lm_head_argmax_parity(
 
 
 @pytest.mark.parametrize(
+    "fp8_mode,num_tokens,vocab_local",
+    [
+        (0, 2, 31040),
+        (0, 4, 31040),
+        (0, 8, 31040),
+        (0, 16, 1000),  # dual-N-tile + non-multiple-of-32 tail
+        (1, 4, 1000),
+        (1, 8, 31040),
+        (2, 4, 1000),
+        (2, 16, 2048),
+    ],
+)
+def test_sm90_lm_head_stage_multitoken_parity(
+    fp8_mode: int, num_tokens: int, vocab_local: int
+):
+    _require_sm90_cutedsl()
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings.driver import CUstream
+    from cutlass import Float32, Int64
+
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.stages.lm_head import (
+        stage_lm_head,
+    )
+
+    dev = torch.device("cuda")
+    num_blocks = torch.cuda.get_device_properties(dev).multi_processor_count * 2
+    torch.manual_seed(606 + fp8_mode * 37 + num_tokens * 13 + vocab_local)
+
+    x = torch.randn(num_tokens, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.5
+    w_bf = torch.randn(vocab_local, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.02
+    if fp8_mode == 0:
+        w_in = w_bf
+        s_in = torch.ones(1, dtype=torch.float32, device=dev)
+        ref = F.linear(x, w_bf)
+    elif fp8_mode == 1:
+        w_in, s_in = _quantize_fp8_per_tensor(w_bf)
+        ref = F.linear(x, _dequant_fp8(w_in, s_in, 1))
+    else:
+        w_in, s_in = _quantize_fp8_block128(w_bf)
+        ref = F.linear(x, _dequant_fp8(w_in, s_in, 2))
+
+    out = torch.empty(num_tokens, vocab_local, dtype=torch.bfloat16, device=dev)
+
+    @cute.kernel
+    def k(xa: Int64, wa: Int64, oa: Int64, sa: Int64):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        al = cutlass.memory.SmemAllocator()
+        sf = al.allocate_tensor(Float32, cute.make_layout((2048,)), byte_alignment=16)
+        stage_lm_head(
+            xa,
+            wa,
+            oa,
+            sf,
+            bidx,
+            tidx,
+            num_blocks,
+            vocab_local,
+            sa,
+            fp8_mode,
+            num_tokens,
+        )
+
+    @cute.jit
+    def ll(xa: Int64, wa: Int64, oa: Int64, sa: Int64, st: CUstream):
+        k(xa, wa, oa, sa).launch(
+            grid=(num_blocks, 1, 1),
+            block=(C.THREADS, 1, 1),
+            stream=st,
+            min_blocks_per_mp=2,
+        )
+
+    st = CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    args = (
+        Int64(x.data_ptr()),
+        Int64(w_in.data_ptr()),
+        Int64(out.data_ptr()),
+        Int64(s_in.data_ptr()),
+        st,
+    )
+    fn = cute.compile(ll, *args)
+    fn(*args)
+    torch.accelerator.synchronize()
+
+    max_err = (out.float() - ref.float()).abs().max().item()
+    assert max_err <= 2e-2, f"LM Head M={num_tokens} parity failed: max_err={max_err}"
+
+
+@pytest.mark.parametrize(
+    "fp8_mode,num_tokens,vocab_local,vocab_start,valid_local",
+    [
+        (0, 2, 31040, 0, 31040),
+        (0, 4, 1000, 62080, 950),
+        (0, 8, 31040, 124160, 31000),
+        (0, 16, 1000, 31040, 960),
+        (1, 4, 31040, 0, 31040),
+        (2, 8, 1000, 124160, 900),
+    ],
+)
+def test_sm90_lm_head_argmax_multitoken_parity(
+    fp8_mode: int,
+    num_tokens: int,
+    vocab_local: int,
+    vocab_start: int,
+    valid_local: int,
+):
+    _require_sm90_cutedsl()
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings.driver import CUstream
+    from cutlass import Float32, Int32, Int64
+
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.stages.lm_head import (
+        stage_lm_head_argmax,
+    )
+    from vllm.models.qwen4_exp.nvidia.specialized_decode.mono.sync import (
+        SYNC_STATE_U64S,
+        barrier_init,
+    )
+
+    dev = torch.device("cuda")
+    num_blocks = torch.cuda.get_device_properties(dev).multi_processor_count * 2
+    torch.manual_seed(707 + fp8_mode * 41 + num_tokens * 19 + vocab_local)
+
+    x = torch.randn(num_tokens, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.5
+    w_bf = torch.randn(vocab_local, C.HIDDEN, dtype=torch.bfloat16, device=dev) * 0.02
+    for t in range(num_tokens):
+        win_local = (t * 53 + 17) % valid_local
+        w_bf[win_local] = x[t] * 0.15
+    if valid_local < vocab_local:
+        for t in range(min(num_tokens, vocab_local - valid_local)):
+            w_bf[valid_local + t] = x[t] * 0.8
+
+    if fp8_mode == 0:
+        w_in = w_bf
+        s_in = torch.ones(1, dtype=torch.float32, device=dev)
+        logits_ref = F.linear(x, w_bf)
+    elif fp8_mode == 1:
+        w_in, s_in = _quantize_fp8_per_tensor(w_bf)
+        logits_ref = F.linear(x, _dequant_fp8(w_in, s_in, 1))
+    else:
+        w_in, s_in = _quantize_fp8_block128(w_bf)
+        logits_ref = F.linear(x, _dequant_fp8(w_in, s_in, 2))
+    logits_ref[:, valid_local:] = float("-inf")
+    ref_toks = (logits_ref.argmax(dim=-1) + vocab_start).tolist()
+
+    argmax_out = torch.full((num_tokens,), -1, dtype=torch.int64, device=dev)
+    partial_buf = torch.empty(
+        num_tokens * num_blocks * 8, dtype=torch.uint8, device=dev
+    )
+    sync = torch.zeros(SYNC_STATE_U64S, dtype=torch.int64, device=dev)
+    sync[3] = C.DEFAULT_DEADLINE_NS
+    vocab_meta = (vocab_start & 0xFFFFFFFF) | ((valid_local & 0xFFFFFFFF) << 32)
+
+    @cute.kernel
+    def k(xa: Int64, wa: Int64, oa: Int64, pa: Int64, vm: Int64, sy: Int64, sa: Int64):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        al = cutlass.memory.SmemAllocator()
+        sf = al.allocate_tensor(Float32, cute.make_layout((2048,)), byte_alignment=16)
+        si = al.allocate_tensor(Int32, cute.make_layout((512,)), byte_alignment=16)
+        phase = barrier_init(sy)
+        stage_lm_head_argmax(
+            xa,
+            wa,
+            oa,
+            pa,
+            vm,
+            sy,
+            phase,
+            sf,
+            bidx,
+            tidx,
+            num_blocks,
+            vocab_local,
+            sa,
+            fp8_mode,
+            1,
+            Int64(0),
+            Int32(0),
+            cutlass.Uint64(0),
+            num_tokens,
+            si,
+        )
+
+    @cute.jit
+    def ll(
+        xa: Int64,
+        wa: Int64,
+        oa: Int64,
+        pa: Int64,
+        vm: Int64,
+        sy: Int64,
+        sa: Int64,
+        st: CUstream,
+    ):
+        k(xa, wa, oa, pa, vm, sy, sa).launch(
+            grid=(num_blocks, 1, 1),
+            block=(C.THREADS, 1, 1),
+            stream=st,
+            min_blocks_per_mp=2,
+        )
+
+    st = CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    args = (
+        Int64(x.data_ptr()),
+        Int64(w_in.data_ptr()),
+        Int64(argmax_out.data_ptr()),
+        Int64(partial_buf.data_ptr()),
+        Int64(vocab_meta),
+        Int64(sync.data_ptr()),
+        Int64(s_in.data_ptr()),
+        st,
+    )
+    fn = cute.compile(ll, *args)
+    fn(*args)
+    torch.accelerator.synchronize()
+
+    assert sync[2].item() == 0
+    got_toks = argmax_out.tolist()
+    assert got_toks == ref_toks, (
+        f"LM Head argmax M={num_tokens} mismatch: got {got_toks} vs ref {ref_toks}"
+    )
+
+
+@pytest.mark.parametrize(
     "fp8_mode,num_tokens,tp_size",
     [
         (0, 1, 1),

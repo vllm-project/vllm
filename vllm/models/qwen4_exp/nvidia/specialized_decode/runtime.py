@@ -484,10 +484,11 @@ def _try_extract_lm_head(
 
 def _consume_fused_logits(
     logits_buf: torch.Tensor,
+    n_rows: int,
     logits_processor,
     lm_head,
 ) -> torch.Tensor | None:
-    logits = logits_buf[:1]
+    logits = logits_buf[:n_rows]
     if lm_head.tp_size > 1:
         logits = logits_processor._gather_logits(logits)
     if logits is not None:
@@ -585,9 +586,9 @@ class SM90MonoDecode:
         self.lm_head_fp8_mode: int = 0
         self._lm_head_mod = None
         self._logits_processor = None
-        self._captured_fused_lm_head: bool = False
-        self._step_fused_lm_head: bool = False
-        self._last_eager_fused_lm_head: bool = False
+        self._captured_fused_lm_head_sizes: set[int] = set()
+        self._step_fused_lm_head_n: int = 0
+        self._last_eager_fused_lm_head_n: int = 0
         # Keep small FP32/contiguous parameter views alive for the lifetime of the model
         self._aux_tensors: list[torch.Tensor] = []
         self._layer_static_ptrs: dict[int, list[int]] = {}
@@ -788,7 +789,7 @@ class SM90MonoDecode:
             self.fuse_lm_head = True
             self.lm_head_vocab = vl
             self.lm_head_fp8_mode = lm_fp8
-            self.logits_buf = torch.empty(1, vl, dtype=torch.bfloat16, device=dev)
+            self.logits_buf = torch.empty(C.MAX_T, vl, dtype=torch.bfloat16, device=dev)
             f_row[29] = w_lm_p
             f_row[30] = s_lm_p
             f_row[31] = self.logits_buf.data_ptr()
@@ -912,6 +913,8 @@ class SM90MonoDecode:
     def _launch_key(self, spec: _LaunchSpec, nreq: int) -> LaunchKey:
         assert self._conv_strides is not None and self.sidx is not None
         has_gdn = bool(spec.gdn_layers)
+        # Full-logits LM Head fusion is Pareto-optimal at M==1 (3.75 TB/s, 4 X regs);
+        # for M>=2 cuBLAS saturates HBM3 without adding register pressure to Launch 10.
         do_lm = self.fuse_lm_head and spec.final_mix and (nreq * self.L == 1)
         return LaunchKey(
             nreq=nreq if has_gdn else nreq * self.L,
@@ -947,35 +950,55 @@ class SM90MonoDecode:
         *,
         for_capture: bool = False,
     ) -> None:
-        """Track whether the upcoming FULL CUDA graph replay fuses M==1 LM Head."""
+        """Track whether the upcoming FULL CUDA graph replay fuses M=1..T LM Head."""
         from vllm.config import CUDAGraphMode
 
-        self._step_fused_lm_head = False
-        self._last_eager_fused_lm_head = False
-        if for_capture or not self.fuse_lm_head or self.L != 1:
+        self._step_fused_lm_head_n = 0
+        self._last_eager_fused_lm_head_n = 0
+        if for_capture or not self.fuse_lm_head:
             return
-        if cudagraph_mode != CUDAGraphMode.FULL or not self._captured_fused_lm_head:
+        if cudagraph_mode != CUDAGraphMode.FULL:
             return
+        s_pad = int(input_batch.num_tokens_after_padding)
+        n_tok = int(input_batch.num_tokens)
+        n_req = int(input_batch.num_reqs)
         if (
-            input_batch.num_reqs != 1
-            or input_batch.num_tokens != 1
-            or input_batch.num_tokens_after_padding != 1
-            or input_batch.num_draft_tokens != 0
+            s_pad not in self._captured_fused_lm_head_sizes
+            or not (1 <= n_tok <= s_pad)
+            or input_batch.has_prefill
+            or n_tok != n_req * self.L
+            or int(input_batch.cu_num_logits_np[-1]) != n_tok
         ):
             return
         g0 = self.model.layers[self.first_gdn_layer].linear_attn
         m = attn_metadata.get(g0.prefix)
-        if m is not None and m.num_prefills == 0 and m.num_decodes == 1:
-            self._step_fused_lm_head = True
+        if m is None or m.num_prefills != 0:
+            return
+        if self.L == 1:
+            if (
+                input_batch.num_draft_tokens == 0
+                and m.num_spec_decodes == 0
+                and m.num_decodes == n_req
+            ):
+                self._step_fused_lm_head_n = n_tok
+        else:
+            if (
+                m.num_decodes == 0
+                and m.num_spec_decodes == n_req
+                and m.num_spec_decode_tokens == n_tok
+            ):
+                self._step_fused_lm_head_n = n_tok
 
     def can_bypass_sample_select(self, input_batch) -> bool:
+        max_n = max(self._step_fused_lm_head_n, self._last_eager_fused_lm_head_n)
         return (
-            (self._step_fused_lm_head or self._last_eager_fused_lm_head)
+            max_n > 0
             and self.fuse_lm_head
             and self.sample_out is not None
-            and input_batch.num_reqs == 1
-            and input_batch.num_tokens == 1
-            and input_batch.num_draft_tokens == 0
+            and not input_batch.has_prefill
+            and 1 <= input_batch.num_tokens <= max_n
+            and input_batch.num_tokens == input_batch.num_reqs * self.L
+            and int(input_batch.cu_num_logits_np[-1]) == input_batch.num_tokens
         )
 
     def try_consume_fused_logits(
@@ -984,20 +1007,23 @@ class SM90MonoDecode:
         logits_processor,
         lm_head,
     ) -> torch.Tensor | None:
-        if not (self._step_fused_lm_head or self._last_eager_fused_lm_head):
-            return None
+        max_n = max(self._step_fused_lm_head_n, self._last_eager_fused_lm_head_n)
         if (
-            not self.fuse_lm_head
+            max_n <= 0
+            or not self.fuse_lm_head
             or self.logits_buf is None
             or self.sample_out is None
             or hidden_states.ndim != 2
-            or hidden_states.shape != (1, C.HIDDEN)
+            or hidden_states.shape[1] != C.HIDDEN
+            or not (1 <= hidden_states.shape[0] <= max_n)
             or hidden_states.data_ptr() != self.sample_out.data_ptr()
         ):
             return None
-        self._step_fused_lm_head = False
-        self._last_eager_fused_lm_head = False
-        return _consume_fused_logits(self.logits_buf, logits_processor, lm_head)
+        self._step_fused_lm_head_n = 0
+        self._last_eager_fused_lm_head_n = 0
+        return _consume_fused_logits(
+            self.logits_buf, hidden_states.shape[0], logits_processor, lm_head
+        )
 
     def try_forward(
         self,
@@ -1184,15 +1210,15 @@ class SM90MonoDecode:
             model._mtp_hidden_buffer[:S].copy_(h_cur)
 
         if _is_capture_warmup():
-            self._last_eager_fused_lm_head = False
+            self._last_eager_fused_lm_head_n = 0
             return None
         if S == 1 and self.fuse_lm_head:
             if torch.cuda.is_current_stream_capturing():
-                self._captured_fused_lm_head = True
+                self._captured_fused_lm_head_sizes.add(S)
             else:
-                self._last_eager_fused_lm_head = True
+                self._last_eager_fused_lm_head_n = S
         else:
-            self._last_eager_fused_lm_head = False
+            self._last_eager_fused_lm_head_n = 0
         return self.sample_out[:S]
 
 
@@ -1276,13 +1302,13 @@ class SM90MonoMTP:
         vocab_meta = (vocab_start & 0xFFFFFFFF) | ((valid_local & 0xFFFFFFFF) << 32)
         if self.use_argmax_head:
             self.argmax_buf = torch.empty(
-                1, dtype=torch.int64, device=self.runner.device
+                C.MAX_T, dtype=torch.int64, device=self.runner.device
             )
             out_p = self.argmax_buf.data_ptr()
             self.logits_buf = None
         else:
             self.logits_buf = torch.empty(
-                1, vl, dtype=torch.bfloat16, device=self.runner.device
+                C.MAX_T, vl, dtype=torch.bfloat16, device=self.runner.device
             )
             out_p = self.logits_buf.data_ptr()
             self.argmax_buf = None
@@ -1311,11 +1337,14 @@ class SM90MonoMTP:
             or self.logits_buf is None
             or self.sample_out is None
             or hidden_states.ndim != 2
-            or hidden_states.shape != (1, C.HIDDEN)
+            or hidden_states.shape[1] != C.HIDDEN
+            or not (1 <= hidden_states.shape[0] <= self.max_dispatch_t)
             or hidden_states.data_ptr() != self.sample_out.data_ptr()
         ):
             return None
-        return _consume_fused_logits(self.logits_buf, logits_processor, lm_head)
+        return _consume_fused_logits(
+            self.logits_buf, hidden_states.shape[0], logits_processor, lm_head
+        )
 
     def try_consume_fused_argmax(
         self,
@@ -1327,11 +1356,12 @@ class SM90MonoMTP:
             or self.argmax_buf is None
             or self.sample_out is None
             or hidden_states.ndim != 2
-            or hidden_states.shape != (1, C.HIDDEN)
+            or hidden_states.shape[1] != C.HIDDEN
+            or not (1 <= hidden_states.shape[0] <= self.max_dispatch_t)
             or hidden_states.data_ptr() != self.sample_out.data_ptr()
         ):
             return None
-        return self.argmax_buf[:1]
+        return self.argmax_buf[: hidden_states.shape[0]]
 
     def build(self) -> None:
         from vllm.distributed.parallel_state import get_tp_group
@@ -1567,7 +1597,13 @@ class SM90MonoMTP:
             lead_mtp_pre=lead_mtp_pre,
             mtp_fc_fp8_mode=self.mtp_fc_fp8_mode if lead_mtp_pre else 0,
         )
-        do_lm = self.fuse_lm_head and num_tokens == 1
+        # In-kernel LM Head + NVLink P2P Argmax beats cuBLAS+argmax+NCCL across all
+        # M=1..max_dispatch_t; full-logits projection (non-argmax) stays at M==1.
+        do_lm = self.fuse_lm_head and (
+            (1 <= num_tokens <= self.max_dispatch_t)
+            if self.use_argmax_head
+            else (num_tokens == 1)
+        )
         k2 = LaunchKey(
             **base,
             lead_moe=True,

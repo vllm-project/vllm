@@ -827,9 +827,7 @@ def build_mono_launcher(
                 peer_bases_addr,
                 last_slot_off,
             )
-            if cutlass.const_expr(
-                fuse_lm_head and num_tokens == 1 and lm_head_vocab > 0
-            ):
+            if cutlass.const_expr(fuse_lm_head and lm_head_vocab > 0):
                 phase = grid_barrier(sync_addr, phase, num_blocks, bidx, tidx)
                 if cutlass.const_expr(lm_head_argmax):
                     phase, p2p_phase = stage_lm_head_argmax(
@@ -851,6 +849,8 @@ def build_mono_launcher(
                         peer_bases_addr,
                         tp_rank,
                         p2p_phase,
+                        num_tokens,
+                        smem_i32,
                     )
                 else:
                     stage_lm_head(
@@ -864,6 +864,7 @@ def build_mono_launcher(
                         lm_head_vocab,
                         ld_global_i64(p + Int64(30 * 8)),
                         lm_head_fp8_mode,
+                        num_tokens,
                     )
 
     @cute.jit

@@ -103,7 +103,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
     ) -> torch.Tensor:
         if self._mono is not None and self._mono.can_bypass_sample_select(input_batch):
             assert self._mono.sample_out is not None
-            return self._mono.sample_out[:1]
+            return self._mono.sample_out[: input_batch.num_tokens]
         return super().select_sample_hidden_states(hidden_states, input_batch)
 
     def _prepare_ngram_context(
