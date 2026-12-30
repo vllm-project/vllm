@@ -66,6 +66,7 @@ def test_multinode_overrides_file_store_rendezvous(monkeypatch):
     parallel_config = SimpleNamespace(
         distributed_executor_backend="mp",
         nnodes=2,
+        node_rank=0,
         data_parallel_size=1,
         enable_elastic_ep=False,
         data_parallel_rank=0,
@@ -78,6 +79,7 @@ def test_multinode_overrides_file_store_rendezvous(monkeypatch):
     calls = []
     original_world = parallel_state._WORLD
     original_node_count = parallel_state._NODE_COUNT
+    original_rank_to_node = parallel_state._RANK_TO_NODE
 
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
@@ -85,6 +87,11 @@ def test_multinode_overrides_file_store_rendezvous(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
     monkeypatch.setattr(
         torch.distributed, "init_process_group", lambda **kwargs: calls.append(kwargs)
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda out, _obj, group=None: out.__setitem__(slice(None), [0, 1]),
     )
     monkeypatch.setattr(
         parallel_state,
@@ -103,6 +110,7 @@ def test_multinode_overrides_file_store_rendezvous(monkeypatch):
     finally:
         parallel_state._WORLD = original_world
         parallel_state._NODE_COUNT = original_node_count
+        parallel_state._RANK_TO_NODE = original_rank_to_node
 
     assert calls == [
         {

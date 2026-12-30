@@ -17,6 +17,7 @@ import torch
 
 from vllm.distributed import (
     broadcast_tensor_dict,
+    get_full_pp_group,
     get_pp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -280,7 +281,9 @@ def single_pp_stage_test_worker(
         assert stage.is_first_rank and stage.is_last_rank
         for group in (stage.cpu_group, stage.device_group):
             assert torch.distributed.get_process_group_ranks(group) == [rank]
+        assert get_full_pp_group().world_size == pp_size
     assert get_pp_group().world_size == pp_size
+    assert get_full_pp_group() is get_pp_group()
 
 
 class _DummyWork:

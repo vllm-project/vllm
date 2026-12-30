@@ -31,6 +31,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
     filter_mm_encoder_only_safetensors_files,
+    filter_pp_prefetch_safetensors_files,
     filter_safetensors_files_by_weight_name,
     get_quant_config,
     get_safetensors_files_in_index,
@@ -300,7 +301,7 @@ class DefaultModelLoader(BaseModelLoader):
         return hf_folder, hf_weights_files, use_safetensors, index_file
 
     def _get_weights_iterator(
-        self, source: Source
+        self, source: Source, model: nn.Module | None = None
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -378,6 +379,19 @@ class DefaultModelLoader(BaseModelLoader):
                         ),
                     )
                 else:
+                    prefetch_files: list[str] | None = None
+                    if (
+                        model is not None
+                        and self.load_config.safetensors_load_strategy
+                        in (None, "prefetch")
+                    ):
+                        prefetch_files = filter_pp_prefetch_safetensors_files(
+                            hf_weights_files,
+                            hf_folder,
+                            index_file,
+                            model,
+                            source.prefix,
+                        )
                     weights_iterator = safetensors_weights_iterator(
                         hf_weights_files,
                         self.load_config.use_tqdm_on_load,
@@ -392,6 +406,7 @@ class DefaultModelLoader(BaseModelLoader):
                         shuffle_safetensors_files=(
                             self.load_config.shuffle_safetensors_files
                         ),
+                        prefetch_files=prefetch_files,
                     )
         else:
             if extra_config.get("enable_multithread_load"):
@@ -428,14 +443,14 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
             is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
         )
-        yield from self._get_weights_iterator(primary_weights)
+        yield from self._get_weights_iterator(primary_weights, model=model)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source],
             getattr(model, "secondary_weights", ()),
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(source, model=model)
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
