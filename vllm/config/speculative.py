@@ -652,8 +652,8 @@ class SpeculativeConfig:
 
     enable_adaptive_verification: bool = False
     """Whether to adaptively size the draft-verification budget from per-request
-    confidence. Supported for EAGLE, MTP, DFlash and DSpark drafters and for
-    suffix decoding."""
+    confidence. Supported for model-based drafters (EAGLE, MTP, DFlash, DSpark,
+    etc.) and for suffix decoding."""
 
     use_confidence_head: bool | None = None
     """Set to False to not build the draft checkpoint's confidence head, so

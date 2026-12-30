@@ -2127,6 +2127,7 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
         check([8, 4, 3, 1, 24], mixed_forward)
 
 
+@pytest.mark.parametrize("uneven_capture", [False, True], ids=["even", "uneven"])
 @pytest.mark.parametrize("bound", [2, 4, 8])
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,head_size,sliding_window",
@@ -2137,10 +2138,12 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
     ],
 )
 def test_flash_attn_fa2_varlen_decode_graph_replays_changed_layout(
-    tmp_path, num_heads, num_kv_heads, head_size, sliding_window, bound
+    tmp_path, num_heads, num_kv_heads, head_size, sliding_window, bound, uneven_capture
 ):
     """An FA2 FULL graph captured at the decode width replays any decode batch
-    of 1 to `bound` tokens per request, padded or not.
+    of 1 to `bound` tokens per request, padded or not. The capture batch itself
+    may mix one-token requests with longer ones, as InputBatch.make_dummy does
+    when the graph has fewer than two tokens per request.
 
     FA2 is forced so this runs wherever FA2 is built. Replay keeps the
     capture-time host metadata and changes only the device offsets, lengths,
@@ -2184,18 +2187,22 @@ def test_flash_attn_fa2_varlen_decode_graph_replays_changed_layout(
     spec = create_standard_kv_cache_spec(config)
     scale = head_size**-0.5
     device = torch.device("cuda")
-    num_tokens = num_reqs * bound
+    capture_lens = [bound] * num_reqs
+    if uneven_capture:
+        capture_lens = [1] * (num_reqs // 2) + [2] * (num_reqs // 2)
+    num_tokens = sum(capture_lens)
     query = torch.empty(num_tokens, num_heads, head_size, dtype=dtype, device=device)
     key = torch.empty(num_tokens, num_kv_heads, head_size, dtype=dtype, device=device)
     value = torch.empty_like(key)
     output = torch.empty_like(query)
     common = create_common_attn_metadata(
-        BatchSpec(seq_lens=[2112] * num_reqs, query_lens=[bound] * num_reqs),
+        BatchSpec(seq_lens=[2112] * num_reqs, query_lens=capture_lens),
         block_size,
         device,
     )
     # The runner captures decode graphs with the worst-case sequence length.
     common.max_seq_len = 4096
+    common.max_query_len = bound
     cache = None
 
     def prepare(query_lens):
@@ -2248,10 +2255,10 @@ def test_flash_attn_fa2_varlen_decode_graph_replays_changed_layout(
         common.slot_mapping[: sum(query_lens)].copy_(actual.slot_mapping)
         return contexts, ks, vs
 
-    prepare([bound] * num_reqs)
+    prepare(capture_lens)
     with set_current_vllm_config(config):
         builder = fa.FlashAttentionMetadataBuilder(spec, ["layer"], config, device)
-        metadata = builder.build(0, common)
+        metadata = builder.build_for_cudagraph_capture(common)
         impl = fa.FlashAttentionImpl(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
@@ -2279,14 +2286,18 @@ def test_flash_attn_fa2_varlen_decode_graph_replays_changed_layout(
         forward()
 
     layouts = [
-        [bound] * num_reqs,
+        [bound] * (num_tokens // bound),
+        [bound] + [1] * (num_reqs // 2),
         [1 + i % bound for i in range(num_reqs)],
         [bound - i % bound for i in range(num_reqs - 5)],
-        [bound, 1, max(1, bound - 1), 1, bound],
+        [bound, 1, max(1, bound - 1), 1],
+        [2] * (num_reqs // 2) + [1] * (num_reqs // 2),
         [1] * num_reqs,
         [1] * (num_reqs // 2),
     ]
     for query_lens in layouts:
+        if sum(query_lens) > num_tokens:
+            continue
         contexts, ks, vs = prepare(query_lens)
         assert cache is not None
         output.fill_(float("nan"))

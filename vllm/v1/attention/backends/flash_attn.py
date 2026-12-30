@@ -1050,6 +1050,16 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 (max_num_tokens, 2), dtype=torch.int32, device=self.device
             )
 
+    def build_for_cudagraph_capture(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> FlashAttentionMetadata:
+        # Varlen decode graphs replay batches with other per-request lengths than
+        # the dummy batch, so the graph must not record a split of its requests.
+        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
+        metadata.num_split_decodes = 0
+        metadata.prefill_query_start_loc = None
+        return metadata
+
     def build(
         self,
         common_prefix_len: int,
@@ -1206,8 +1216,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             ) = split_decodes_and_prefills(common_attn_metadata, decode_threshold=1)
             if num_split_decodes and num_split_prefills:
                 assert num_split_decode_tokens == num_split_decodes
-                # Safe wrt CUDA graphs: FA2 uses UNIFORM_BATCH, so mixed
-                # batches are never captured or replayed in a FULL CUDA graph.
+                # Safe wrt CUDA graphs: build_for_cudagraph_capture drops the
+                # split. Host and device lengths agree here: they differ only if
+                # adaptive verification leaves the first request a draft, and
+                # then nothing is split.
                 prefill_query_start_loc = (
                     query_start_loc[num_split_decodes:] - num_split_decodes
                 )
