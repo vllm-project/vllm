@@ -169,8 +169,9 @@ def test_bf16_triton_sparse_mla_masked_chunks(device_str, dtype):
     assert torch.allclose(lse[:2], ref_lse[:2], atol=1e-3, rtol=1e-3)
     # A row with no valid key yields zeros (the reference's convention); its
     # lse/max_logits are large-negative finite rather than the reference's
-    # +inf/-inf placeholders, so only the output is compared here.
+    # +inf/-inf placeholders, so only check they are finite.
     assert torch.allclose(out[2], torch.zeros_like(out[2]))
+    assert lse[2].isfinite().all() and max_logits[2].isfinite().all()
 
 
 requires_xpu = pytest.mark.skipif(
@@ -350,7 +351,7 @@ def test_v4_prefill_call_site_passes_attn_sink(monkeypatch):
 
     def spy(**kwargs):
         seen.update(kwargs)
-        return torch.zeros_like(kwargs["q"]), None, None
+        return kwargs["output"]
 
     class _Workspace:
         def get_simultaneous(self, *specs):
@@ -365,6 +366,7 @@ def test_v4_prefill_call_site_passes_attn_sink(monkeypatch):
         compress_ratio=1,
         scale=0.1,
         attn_sink=sink,
+        tp_weights=None,
         topk_indices_buffer=torch.zeros(4, 4, dtype=torch.int32, device="xpu"),
     )
     loc = torch.tensor([0, 4], dtype=torch.int32)
@@ -379,17 +381,18 @@ def test_v4_prefill_call_site_passes_attn_sink(monkeypatch):
         query_start_loc=loc.to("xpu"),
         block_table=torch.zeros(1, 1, dtype=torch.int32, device="xpu"),
         block_size=16,
+        get_prefill_chunk_plan=lambda **_: [(0, 1, 0, 80)],
     )
     monkeypatch.setattr(xpu_sparse, "current_workspace_manager", _Workspace)
     monkeypatch.setattr(
-        xpu_sparse, "dequantize_and_gather_k_cache", lambda *a, **k: None
+        xpu_sparse, "_dequantize_and_gather_k_cache_xpu", lambda *a, **k: None
     )
     monkeypatch.setattr(
         xpu_sparse,
         "combine_topk_swa_indices",
         lambda *a, **k: (torch.zeros(4, 16, dtype=torch.int32, device="xpu"), None),
     )
-    monkeypatch.setattr(xpu_sparse, "triton_bf16_mla_sparse_interface", spy)
+    monkeypatch.setattr(xpu_sparse._xpu_ops(), "sparse_mla_prefill", spy)
 
     q = torch.zeros(4, _H, 512, dtype=torch.bfloat16, device="xpu")
     layer._forward_prefill(
@@ -403,6 +406,20 @@ def test_v4_prefill_call_site_passes_attn_sink(monkeypatch):
     )
     assert seen["attn_sink"] is not None
     assert seen["attn_sink"] is sink
+
+    local_sink = sink[:_H]
+    layer.tp_weights = SimpleNamespace(attn_sink=local_sink)
+    seen.clear()
+    layer._forward_prefill(
+        q,
+        None,
+        None,
+        torch.zeros(1, device="xpu"),
+        torch.empty_like(q),
+        None,
+        swa_metadata,
+    )
+    assert seen["attn_sink"] is local_sink
 
 
 @requires_xpu
@@ -441,10 +458,10 @@ def test_v4_decode_call_sites_pass_attn_sink(monkeypatch):
     assert seen["attn_sink"] is not None
     assert seen["attn_sink"] is sink
 
-    # DeepseekV4XPUAttention._forward_decode -> xpu_sparse_decode_fp8
+    # DeepseekV4XPUAttention._forward_decode -> xpu_ops.sparse_mla_decode
     seen_layer = {}
     monkeypatch.setattr(
-        xpu_sparse, "xpu_sparse_decode_fp8", lambda **kw: seen_layer.update(kw)
+        xpu_sparse._xpu_ops(), "sparse_mla_decode", lambda **kw: seen_layer.update(kw)
     )
     layer = _attn_layer(
         compress_ratio=1,
@@ -453,6 +470,7 @@ def test_v4_decode_call_sites_pass_attn_sink(monkeypatch):
         nope_head_dim=448,
         rope_head_dim=64,
         attn_sink=sink,
+        tp_weights=None,
         swa_cache_layer=SimpleNamespace(kv_cache=torch.zeros(1, device="xpu")),
     )
     swa_metadata = SimpleNamespace(

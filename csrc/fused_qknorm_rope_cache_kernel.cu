@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // Step5 fused QK norm, RoPE, and KV-cache update kernel.
 
-// This kernel is built into `_C_stable_libtorch` and uses the libtorch stable
+// This kernel is built into `_C` and uses the libtorch stable
 // ABI (torch::stable::Tensor / STD_TORCH_CHECK) instead of ATen and c10.
 #include "torch_utils.h"
 #include "dispatch_utils.h"

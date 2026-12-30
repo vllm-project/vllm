@@ -8,8 +8,13 @@ use std::num::NonZeroU32;
 use serde_json::Value;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
-use vllm_llm::{Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob};
+use vllm_llm::{
+    EncodedImage, Error as LlmError, GenerateRequest, Logprobs, MmInputs, PositionLogprobs,
+    TokenLogprob,
+};
 use vllm_proto as pb;
+use vllm_proto::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson;
+use vllm_proto::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson;
 
 /// Encode an already lowered token request for a remote generation RPC.
 pub(crate) fn to_grpc_request(
@@ -33,11 +38,32 @@ pub(crate) fn to_grpc_request(
             )
         });
     let logprob_token_ids = sampling_params.logprob_token_ids.filter(|ids| !ids.is_empty());
+    let media = match request.mm_inputs {
+        None => Vec::new(),
+        Some(MmInputs::Images(images)) => images.into_iter().map(image_to_proto).collect(),
+        Some(MmInputs::Features(_)) => {
+            return Err(LlmError::Unsupported {
+                field: "preprocessed multimodal features",
+            });
+        }
+    };
+    let mut extra_args = sampling_params.extra_args.unwrap_or_default();
+    let kv = pb::KvCacheParameters {
+        cache_salt: request.cache_salt.unwrap_or_default(),
+        bypass_prefix_cache: sampling_params.skip_reading_prefix_cache.unwrap_or(false),
+        kv_transfer_params_encoding: extra_args
+            .remove("kv_transfer_params")
+            .map(|params| KvTransferParamsJson(params.to_string())),
+        ec_transfer_params_encoding: extra_args
+            .remove("ec_transfer_params")
+            .map(|params| EcTransferParamsJson(params.to_string())),
+    };
     Ok(pb::GenerateRequest {
         request_id: rpc_request_id.to_string(),
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
             ids: request.prompt_token_ids,
         })),
+        media,
         temperature: Some(sampling_params.temperature),
         sampling: Some(pb::RandomSampling {
             num_sequences: 1,
@@ -100,15 +126,13 @@ pub(crate) fn to_grpc_request(
             prompt_candidates: candidates_to_proto(sampling_params.prompt_logprobs, None),
             prompt_media: false,
         }),
+        extra_args_json: (!extra_args.is_empty())
+            .then(|| Value::Object(extra_args.into_iter().collect()).to_string()),
         priority: request.priority,
         session_id: request.session_id,
         stream_interval: sampling_params.stream_interval.map(NonZeroU32::get),
         watermarking: Some(sampling_params.watermarking),
-        kv: Some(pb::KvCacheParameters {
-            cache_salt: request.cache_salt.unwrap_or_default(),
-            bypass_prefix_cache: sampling_params.skip_reading_prefix_cache.unwrap_or(false),
-            ..Default::default()
-        }),
+        kv: Some(kv),
         engine_reasoning_gate: (request.reasoning_ended.is_some() || kwargs.is_some()).then_some(
             pb::EngineReasoningGate {
                 reasoning_ended: request.reasoning_ended,
@@ -180,6 +204,23 @@ pub(crate) fn logprobs_from_proto(
     Ok(Some(Logprobs { positions }))
 }
 
+fn image_to_proto(image: EncodedImage) -> pb::MediaItem {
+    // An empty wire uuid is no uuid.
+    let uuid = image.uuid.unwrap_or_default();
+    pb::MediaItem {
+        modality: pb::Modality::Image as i32,
+        source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
+            source: Some(pb::expanded_media::Source::RawBytes(image.bytes.into())),
+            offset: image.offset as u64,
+            length: image.length as u64,
+            // The worker takes one key per item.
+            mm_hash: uuid.is_empty().then_some(image.mm_hash),
+        })),
+        uuid,
+        ..Default::default()
+    }
+}
+
 /// Convert a structured-output constraint to its proto form. Constraint options
 /// are not carried: the engine reads them from its own config.
 fn structured_output_to_proto(constraint: StructuredOutputConstraint) -> pb::StructuredOutput {
@@ -215,7 +256,7 @@ mod tests {
             request_id: String::new(),
             prompt_token_ids: vec![1],
             sampling_params: Default::default(),
-            mm_features: None,
+            mm_inputs: None,
             arrival_time: None,
             cache_salt: None,
             trace_headers: None,
@@ -259,7 +300,7 @@ mod tests {
             (&[-0.5, -0.5], &[1, 1], &candidates),
             (&[], &[], &candidates),
         ] {
-            assert!(logprobs_from_proto(&[1, 2], logprobs, ranks, candidates).is_err());
+            logprobs_from_proto(&[1, 2], logprobs, ranks, candidates).unwrap_err();
         }
     }
 
@@ -294,6 +335,54 @@ mod tests {
     }
 
     #[test]
+    fn transfer_params_use_dedicated_grpc_fields() {
+        let kv = json!({"remote_block_ids": [u64::MAX]});
+        let ec = json!({"remote_mm_hashes": ["image-1"]});
+        for custom in [None, Some(json!({"scale": 1.0}))] {
+            let mut args = HashMap::from([
+                ("kv_transfer_params".to_owned(), kv.clone()),
+                ("ec_transfer_params".to_owned(), ec.clone()),
+            ]);
+            if let Some(value) = &custom {
+                args.insert("custom".to_owned(), value.clone());
+            }
+            let mut request = base_request();
+            request.sampling_params.extra_args = Some(args);
+
+            let grpc = to_grpc_request(Uuid::nil(), request).unwrap();
+            let cache = grpc.kv.unwrap();
+            assert_eq!(
+                cache.kv_transfer_params_encoding,
+                Some(KvTransferParamsJson(kv.to_string()))
+            );
+            assert_eq!(
+                cache.ec_transfer_params_encoding,
+                Some(EcTransferParamsJson(ec.to_string()))
+            );
+            assert_eq!(
+                grpc.extra_args_json,
+                custom.map(|value| json!({"custom": value}).to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn ec_transfer_params_do_not_require_kv_transfer_params() {
+        let ec = json!({"do_remote_encode": true});
+        let mut request = base_request();
+        request.sampling_params.extra_args = Some(HashMap::from([(
+            "ec_transfer_params".to_owned(),
+            ec.clone(),
+        )]));
+
+        let grpc = to_grpc_request(Uuid::nil(), request).unwrap();
+        assert_eq!(
+            grpc.kv.unwrap().ec_transfer_params_encoding,
+            Some(EcTransferParamsJson(ec.to_string()))
+        );
+    }
+
+    #[test]
     fn template_kwargs_keep_exact_numbers() {
         let kwargs = json!({"nested": [u64::MAX, -9_007_199_254_740_993i64, 1.0]});
         let request = GenerateRequest {
@@ -311,5 +400,39 @@ mod tests {
             panic!("expected chat_template_kwargs_json");
         };
         assert_eq!(json, json!({"kwargs": kwargs}).to_string());
+    }
+
+    #[test]
+    fn encoded_image_carries_one_key() {
+        let encode = |uuid: Option<&str>| {
+            let request = GenerateRequest {
+                mm_inputs: Some(MmInputs::Images(vec![EncodedImage {
+                    bytes: vec![0xff, 0xd8].into(),
+                    uuid: uuid.map(str::to_owned),
+                    mm_hash: "content:abc123".to_owned(),
+                    offset: 2,
+                    length: 4,
+                }])),
+                ..base_request()
+            };
+            to_grpc_request(Uuid::nil(), request).expect("encode request").media
+        };
+        let expected = |uuid: &str, mm_hash: Option<&str>| {
+            vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
+                    source: Some(pb::expanded_media::Source::RawBytes(vec![0xff, 0xd8])),
+                    offset: 2,
+                    length: 4,
+                    mm_hash: mm_hash.map(str::to_owned),
+                })),
+                uuid: uuid.to_owned(),
+                ..Default::default()
+            }]
+        };
+
+        assert_eq!(encode(None), expected("", Some("content:abc123")));
+        assert_eq!(encode(Some("")), expected("", Some("content:abc123")));
+        assert_eq!(encode(Some("caller-id")), expected("caller-id", None));
     }
 }

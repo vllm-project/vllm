@@ -102,7 +102,7 @@ impl ControlServiceImpl {
     }
 
     fn require_profiler(&self) -> Result<(), Status> {
-        self.state.profiler.is_some().then_some(()).ok_or_else(|| {
+        self.state.profiler().is_some().then_some(()).ok_or_else(|| {
             Status::failed_precondition(
                 "the profiler is not configured; start vLLM with --profiler-config",
             )
@@ -183,6 +183,7 @@ fn load_lora_status(error: LoadLoraError) -> Status {
 fn unload_lora_status(error: UnloadLoraError) -> Status {
     let code = match &error {
         UnloadLoraError::Disabled(_) => Code::FailedPrecondition,
+        UnloadLoraError::StaticDataParallel => Code::InvalidArgument,
         UnloadLoraError::NotFound { .. } => Code::NotFound,
         UnloadLoraError::IntIdMismatch { .. } | UnloadLoraError::Engine { .. } => Code::Internal,
     };
@@ -287,7 +288,7 @@ impl pb::control_server::Control for ControlServiceImpl {
             base_model_name: None,
             is_3d_lora_weight: false,
         };
-        let adapter = self.state.load_lora(module, false).await.map_err(load_lora_status)?;
+        let adapter = self.state.load_lora(module, false, None).await.map_err(load_lora_status)?;
         Ok(Response::new(pb::LoadLoraResponse {
             adapter: Some(lora_to_proto(&adapter)),
         }))
@@ -493,15 +494,9 @@ impl pb::control_server::Control for ControlServiceImpl {
         let version = request.into_inner().weight_version.map(weight_version).transpose()?;
         let _guard = self.rl_lock.lock().await;
         self.client()
-            .finish_weight_update()
+            .finish_weight_update(version.as_deref())
             .await
             .map_err(|error| utility_status("finish_weight_update", error))?;
-        if let Some(version) = version {
-            self.client()
-                .set_weight_version(&version)
-                .await
-                .map_err(|error| utility_status("update_weight_version", error))?;
-        }
         Ok(Response::new(pb::FinishWeightUpdateResponse {}))
     }
 
@@ -609,6 +604,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         buffer_steps: config.buffer_steps,
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
+        snapshot_endpoint: config.snapshot_endpoint.clone().unwrap_or_default(),
     }];
     if config.frontend_endpoint.is_some() {
         sources.push(pb::KvEventSource {

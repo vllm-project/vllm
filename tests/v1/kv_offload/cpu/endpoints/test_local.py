@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.cpu.endpoints import local as endpoint_module
 from vllm.v1.kv_offload.cpu.endpoints.local import (
     LocalCPUEndpoint,
     _canonical_block_sizes,
+    _canonical_tensor_layout,
     pin_mmap_region,
 )
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -136,6 +137,30 @@ def test_local_endpoint_cleans_region_when_construction_fails(iid, monkeypatch):
         assert region.mmap_obj is None
 
 
+def test_local_endpoint_aborts_caller_path_when_construction_fails(
+    iid, tmp_path, monkeypatch
+):
+    """Construction failure removes a caller-owned path normal cleanup leaves."""
+    path = tmp_path / "region.mmap"
+
+    def fail() -> int:
+        raise RuntimeError("device init failed")
+
+    monkeypatch.setattr(torch.accelerator, "current_device_index", fail)
+    with _region(
+        iid, mmap_path=str(path), unlink_owner=False, populate=False
+    ) as region:
+        with pytest.raises(RuntimeError, match="device init failed"):
+            LocalCPUEndpoint(
+                kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
+                blocks_per_chunk=1,
+                num_cpu_chunks=3,
+                mmap_region=region,
+                defer_host_setup=True,
+            )
+        assert not path.exists()
+
+
 def test_stop_joins_deferred_setup(iid, monkeypatch):
     """stop() waits for an in-flight host setup before rows can be released."""
     entered = threading.Event()
@@ -178,6 +203,27 @@ def test_canonical_block_sizes_take_max_per_tensor():
     small = CanonicalPageMapping(2048, 512, (identity,), 1, 0, False)
     refs = [[_ref(_nhd_mapping(), 0), _ref(small, 0)], [_ref(small, 1)]]
     assert _canonical_block_sizes(refs, 2) == [4096, 2048]
+
+
+def test_canonical_tensor_layout_resets_offsets_only_for_packed():
+    """Non-packed layouts keep consecutive offsets across disjoint groups;
+    packed layouts start each group at byte 0."""
+    r4k = _ref(_nhd_mapping(), 0)
+    r4k_b = _ref(_nhd_mapping(), 1)
+    big_map = CanonicalPageMapping(
+        8192, 8192, (CopyRun(0, 0, 8192, 1, 8192, 8192),), 1, 0, True
+    )
+    r8k = _ref(big_map, 2)
+    assert _canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3) == [
+        (0, 4096),
+        (4096, 4096),
+        (8192, 8192),
+    ]
+    assert _canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3, packed=True) == [
+        (0, 4096),
+        (4096, 4096),
+        (0, 8192),
+    ]
 
 
 @pytest.mark.parametrize("worker_slot_only", [False, True])
@@ -234,6 +280,7 @@ def test_pin_mmap_region_worker_slot_only_registers_own_slots(
         rank=1,
         kv_bytes_per_chunk=4 * PAGE_SIZE,
         cpu_page_size=PAGE_SIZE + PAGE_SIZE // 2,
+        unlink_owner=True,
     )
     try:
         pin_mmap_region(region, worker_slot_only=True)
