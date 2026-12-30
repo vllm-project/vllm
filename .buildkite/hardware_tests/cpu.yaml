@@ -126,6 +126,7 @@ steps:
       tests/v1/spec_decode/test_adaptive_verification.py \
       tests/v1/spec_decode/test_dflash2.py \
       tests/v1/spec_decode/test_dflash_causality.py \
+      tests/v1/spec_decode/test_dflash_kv_sharding.py \
       tests/v1/spec_decode/test_eagle_draft_attn_metadata.py \
       tests/v1/spec_decode/test_draft_attention_backend_override.py \
       tests/v1/spec_decode/test_draft_moe_backend_override.py
