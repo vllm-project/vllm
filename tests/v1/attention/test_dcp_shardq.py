@@ -860,3 +860,190 @@ def test_dsa_layer_runs_dcp_prefill_as_shardq(
         args=(world, str(tmp_path / "dist_init"), cache_dtype, kernel, comm_backend),
         nprocs=world,
     )
+
+
+@torch.inference_mode()
+def _full_cp_worker(rank, world, init_file):
+    from tests.config_utils import create_test_vllm_config
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+    from vllm.config import (
+        CacheConfig,
+        CUDAGraphMode,
+        ParallelConfig,
+        SchedulerConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.forward_context import set_forward_context
+    from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+    from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
+    from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    torch.accelerator.set_device_index(rank)
+    device = torch.device("cuda", rank)
+    dims = dict(
+        hidden_size=256,
+        q_lora_rank=256,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+    )
+    config = create_test_vllm_config(
+        KimiK3Config(
+            architectures=["KimiK31ForConditionalGeneration"],
+            text_config=dict(
+                **dims,
+                num_attention_heads=NUM_HEADS,
+                mla_use_nope=True,
+                mla_use_output_gate=True,
+                dsa_config=dict(
+                    dsa_layers=[1],
+                    index_head_dim=128,
+                    index_num_heads=32,
+                    index_k_norm_type="layernorm",
+                ),
+            ),
+        ),
+        model_config_kwargs=dict(dtype="bfloat16"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=world,
+            distributed_executor_backend="mp",
+            prefill_context_parallel_group_sizes={ParallelGroup.Q_PROJ: world},
+        ),
+        cache_config=CacheConfig(block_size=PAGE, cache_dtype="fp8_e4m3"),
+        scheduler_config=SchedulerConfig.default_factory(max_num_batched_tokens=4096),
+    )
+    with set_current_vllm_config(config), set_default_torch_dtype(torch.bfloat16):
+        init_distributed_environment(world, rank, f"file://{init_file}", rank)
+        initialize_model_parallel(tensor_model_parallel_size=world)
+        init_workspace_manager(device)
+        try:
+            with torch.device(device):
+                layer = KimiK3DSAAttention(
+                    config.model_config.hf_text_config,
+                    num_heads=NUM_HEADS,
+                    cache_config=config.cache_config,
+                    prefix="model.layers.0.self_attn",
+                    **dims,
+                )
+            mla = layer.mla_attn.mla_attn
+            index = layer.dsa_indexer.k_cache
+            torch.manual_seed(42)
+            # Dyadic inputs and weights keep both cache projections exact.
+            for name, p in layer.named_parameters():
+                if p.ndim == 1:
+                    p.fill_(0 if "bias" in name else 1)
+                else:
+                    p.random_(-3, 4).mul_(2 ** (-p.size(1).bit_length() // 2))
+            mla.process_weights_after_loading()
+            builders = {}
+            for key, cache in [(mla.layer_name, mla), (index.prefix, index)]:
+                spec = cache.get_kv_cache_config(config).spec
+                cache.bind_kv_cache(
+                    torch.zeros(
+                        64, 1, PAGE, spec.head_size, device=device, dtype=spec.dtype
+                    )
+                )
+                builders[key] = cache.get_attn_backend().get_builder_cls()(
+                    spec,
+                    [key],
+                    config,
+                    device,
+                    **({"block_table_width": 64} if cache is index else {}),
+                )
+            padded = 4096
+            graph = BreakableCUDAGraphWrapper(layer, config)
+            graph_x = torch.zeros(padded, 256, device=device)
+            graph_pos = torch.arange(padded, device=device)
+
+            def check_output(local, expected, caches):
+                actual = sp_all_gather(local)[: len(expected)]
+                for cache, expected_cache in zip((mla, index), caches):
+                    assert torch.equal(cache.kv_cache, expected_cache)
+                error = (actual - expected).float().norm()
+                assert error < 0.02 * expected.float().norm()
+
+            for lens in ([3073], [1], [1, 3072], [4095]):
+                tokens = sum(lens)
+                should_split = len(lens) == 1 and tokens > TOPK
+                common = create_common_attn_metadata(
+                    BatchSpec(seq_lens=lens, query_lens=lens),
+                    PAGE,
+                    device,
+                    arange_block_indices=True,
+                )
+                if len(lens) == 2:
+                    # The decode owns page 0, the prefill starts on page 1.
+                    common.block_table_tensor[1] = common.block_table_tensor[0] + 1
+                    common.slot_mapping[1:] += PAGE - 1
+                x = torch.randint(-4, 5, (tokens, 256), device=device).bfloat16()
+                pos = torch.arange(tokens, device=device)
+                for reference in (True, False):
+                    config.attention_config.sparse_mla_shard_q_min_tokens = (
+                        padded if reference else 1024
+                    )
+                    md = {k: b.build(0, common) for k, b in builders.items()}
+                    split = md[mla.layer_name].shardq
+                    assert (split is not None) == (not reference and should_split)
+                    slots = {k: v.slot_mapping for k, v in md.items()}
+                    mla.kv_cache.zero_()
+                    index.kv_cache.zero_()
+                    with set_forward_context(md, config, tokens, slot_mapping=slots):
+                        if reference:
+                            expected = layer.mla_attn(pos, x)
+                            caches = [c.kv_cache.clone() for c in (mla, index)]
+                            topk = layer.topk_indices_buffer[:tokens].clone()
+                        else:
+                            layer.pack_projections()
+                            assert layer._packed is not None
+                            local = layer(pos, sp_shard(x))
+                check_output(local, expected, caches)
+                if split is not None:
+                    ids = split.local_token_ids
+                    selected = layer.topk_indices_buffer[: len(ids)]
+                    assert _min_topk_recall(selected, topk[ids]) > 0.99
+
+                # Replay one bucket across changes in row count and layout.
+                graph_x[:tokens].copy_(x)
+                common.slot_mapping = torch.nn.functional.pad(
+                    common.slot_mapping, (0, padded - tokens), value=-1
+                )
+                md = {k: b.build(0, common) for k, b in builders.items()}
+                split = md[mla.layer_name].shardq
+                assert (split is not None) == should_split
+                with (
+                    graph_capture(device),
+                    set_forward_context(
+                        md,
+                        config,
+                        padded,
+                        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+                        slot_mapping={k: v.slot_mapping for k, v in md.items()},
+                    ),
+                ):
+                    if not graph.entries:
+                        graph(graph_pos, sp_shard(graph_x))
+                    mla.kv_cache.zero_()
+                    index.kv_cache.zero_()
+                    local = graph(graph_pos, sp_shard(graph_x))
+                    check_output(local, expected, caches)
+            assert len(graph.entries) == 1
+        finally:
+            cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(torch.accelerator.device_count() < 2, reason="needs 2 GPUs")
+def test_dsa_layer_keeps_full_cp_output_local(tmp_path):
+    """Compare a gated Kimi DSA layer to its full-token path, including fallback."""
+    torch.multiprocessing.spawn(
+        _full_cp_worker, args=(2, str(tmp_path / "dist_init")), nprocs=2
+    )

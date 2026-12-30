@@ -51,7 +51,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     prepare_sparse_mla_safe_lengths,
     triton_convert_req_index_to_global_index,
 )
-from vllm.v1.attention.backends.utils import split_prefill_chunks
+from vllm.v1.attention.backends.utils import (
+    get_num_attention_heads_from_layers,
+    split_prefill_chunks,
+)
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.attention.ops.nvfp4_kv_gather import (
     triton_gather_nvfp4_to_e4m3,
@@ -621,11 +624,13 @@ class FlashInferMLASparseMetadataBuilder(
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
-        num_q_heads = vllm_config.model_config.get_num_attention_heads(
+        self.num_q_heads = get_num_attention_heads_from_layers(
+            vllm_config, layer_names
+        ) or vllm_config.model_config.get_num_attention_heads(
             vllm_config.parallel_config
         )
         threshold = {8: 128, 16: 128, 32: 128, 64: 256, 128: 1024}.get(
-            num_q_heads, 1024
+            self.num_q_heads, 1024
         )
         self._init_reorder_batch_threshold(
             threshold,
@@ -699,9 +704,7 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
         self._nvfp4_chunk_max_kv = _nvfp4_fa4_chunk_max_kv(vllm_config)
         self._nvfp4_window_size = _nvfp4_window_size(vllm_config)
         if not use_prims_ts(vllm_config, kv_cache_dtype):
-            num_q_heads = vllm_config.model_config.get_num_attention_heads(
-                vllm_config.parallel_config
-            )
+            num_q_heads = self.num_q_heads
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             if self.dcp_world_size > 1:
                 _get_workspace_buffer(

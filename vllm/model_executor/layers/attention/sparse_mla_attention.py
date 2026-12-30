@@ -58,7 +58,11 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import direct_cp_enabled
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.attention.ops.shardq import build_shardq_split, get_shardq_settings
+from vllm.v1.attention.ops.shardq import (
+    ShardQLayout,
+    build_shardq_split,
+    get_shardq_settings,
+)
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -412,7 +416,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        self.use_shardq, use_q_proj_pcp = get_shardq_settings(layers)
+        self.use_shardq, self.shardq_layout = get_shardq_settings(layers)
         # Under DCP, ShardQ steps attend a gathered copy of their context.
         self.dcp_shardq: DcpShardQPlanner | None = None
         if self.use_shardq and self.dcp_world_size > 1:
@@ -426,9 +430,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 kv_cache_spec, attention_layer, self.device
             )
             self.use_shardq = self.dcp_shardq is not None
-        self.use_q_proj_pcp = (
-            self.use_shardq and self.dcp_world_size == 1 and use_q_proj_pcp
-        )
+            self.shardq_layout = ShardQLayout.HEAD_SHARDED
 
     def _init_reorder_batch_threshold(
         self,
@@ -539,7 +541,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
 
         shardq_split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
+                common_attn_metadata, self.vllm_config, self.shardq_layout
             )
             if self.use_shardq
             else None
@@ -646,6 +648,10 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 req_id_per_token=req_id_per_token[shardq_split.local_token_ids + start],
                 topk_start=start,
             )
+            if self.shardq_layout is ShardQLayout.LOCAL_Q_AND_OUTPUT:
+                shardq_split.attn_metadata.num_actual_tokens = len(
+                    shardq_split.local_token_ids_cpu
+                )
             if gathered_context is not None:
                 shardq_split.gathered_context = gathered_context
                 shardq_split.attn_metadata.block_table = gathered_context.block_table

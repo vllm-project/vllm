@@ -290,18 +290,30 @@ class AttentionConfig:
         tp, dcp = pc.tensor_parallel_size, pc.decode_context_parallel_size
         indexer = pc.for_group(ParallelGroup.INDEXER)
         sizes = pc.prefill_context_parallel_group_sizes
+        q_proj_pcp = sizes.get(ParallelGroup.Q_PROJ, 1)
+        kimi_dsa = (
+            q_proj_pcp > 1
+            and model is not None
+            and model.architecture == "KimiK31ForConditionalGeneration"
+        )
         supports_q_proj_pcp = (
             current_platform.is_cuda()
             and sizes.get(ParallelGroup.ATTENTION, tp) == tp
-            and pc.max_dcp_size == pc.pipeline_parallel_size == 1
+            and pc.max_dcp_size == 1
+            and (
+                pc.pipeline_parallel_size == 1
+                or (kimi_dsa and pc.pipeline_parallel_size == 2)
+            )
             and self.hisparse_config is None
             and vllm_config.lora_config is None
         )
-        q_proj_pcp = sizes.get(ParallelGroup.Q_PROJ, 1)
+        if kimi_dsa and self.sparse_mla_shard_q is False:
+            raise ValueError("Kimi -pcp.q_proj conflicts with sparse_mla_shard_q=False")
         if q_proj_pcp > 1 and not (supports_q_proj_pcp and q_proj_pcp == tp):
             raise ValueError(
                 "-pcp.q_proj requires CUDA and must equal -tp and -pcp.attention. "
-                "It does not support PP, DCP, HiSparse or LoRA."
+                "It does not support DCP, HiSparse or LoRA. PP requires Kimi K3.1 "
+                "with -pp 2."
             )
         if (
             self.sparse_mla_shard_q is False

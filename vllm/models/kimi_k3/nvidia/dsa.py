@@ -18,10 +18,26 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
-from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
+from vllm.config import (
+    CacheConfig,
+    CUDAGraphMode,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
+from vllm.distributed import (
+    get_dcp_group,
+    get_pcp_group,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention import MLAAttention
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -38,6 +54,11 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import dcp_shardq_context
 from vllm.model_executor.utils import is_weights_pre_processed
+from vllm.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_all_gather_packed,
+    sp_shard,
+)
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerCache,
     indexer_cache_entry_bytes,
@@ -422,6 +443,29 @@ class KimiK3DSAIndexer(nn.Module):
         )
 
 
+class _LocalQueryMLAAttention(MLAAttention):
+    local_dsa_output = True
+
+    def __init__(self, **kwargs):
+        # The wrapper infers DCP query replication from the Q projection width.
+        # Here KV-B and both output projections also own every head.
+        kwargs["dcp_q_replicate"] = False
+        super().__init__(**kwargs)
+        if self.attn_backend.get_name() != "FLASHINFER_MLA_SPARSE":
+            raise ValueError("Kimi -pcp.q_proj requires FLASHINFER_MLA_SPARSE")
+        self.impl.masked_mha_available = False
+
+    def forward_impl(
+        self, q, k_c_normed, k_pe, kv_cache, attn_metadata, *args, **kwargs
+    ):
+        # Cache insertion used the global slots. Only the query rows are local.
+        if attn_metadata is not None and attn_metadata.shardq is not None:
+            attn_metadata = attn_metadata.shardq.attn_metadata
+        return super().forward_impl(
+            q, k_c_normed, k_pe, kv_cache, attn_metadata, *args, **kwargs
+        )
+
+
 class KimiK3DSAAttention(nn.Module):
     """Kimi K3.1 DSA (DeepSeek Sparse Attention) inference path.
 
@@ -465,7 +509,33 @@ class KimiK3DSAAttention(nn.Module):
         self.kv_lora_rank = kv_lora_rank
 
         self.num_heads = num_heads
-        tp_size = get_tensor_model_parallel_world_size()
+        vllm_config = get_current_vllm_config()
+        pc = vllm_config.parallel_config
+        self.local_dsa_output = (
+            pc.prefill_context_parallel_group_sizes.get(ParallelGroup.Q_PROJ, 1) > 1
+        )
+        if self.local_dsa_output:
+            cp = get_pcp_group(ParallelGroup.Q_PROJ)
+            self.shardq_rank = get_pcp_group(ParallelGroup.ATTENTION).rank_in_group
+            if (
+                vllm_config.model_config.dtype != torch.bfloat16
+                or not current_platform.is_device_capability_family(100)
+                or not config.mla_use_nope
+                or not config.mla_use_output_gate
+                or q_lora_rank is None
+            ):
+                raise ValueError(
+                    "Kimi -pcp.q_proj requires SM10x, BF16 gated NoPE DSA and Q LoRA."
+                )
+            logger.info_once(
+                "Kimi DSA ShardQ (TP%d) replicates Q-B, KV-B, G and O projections. "
+                "Steps without a local query split run replicated attention.",
+                cp.world_size,
+            )
+            self.shardq_min_tokens = (
+                vllm_config.attention_config.sparse_mla_shard_q_min_tokens
+            )
+        tp_size = 1 if self.local_dsa_output else get_tensor_model_parallel_world_size()
         if num_heads % tp_size > 0:
             num_padded_heads = (num_heads + tp_size - 1) // tp_size * tp_size
             logger.warning_once(
@@ -494,6 +564,7 @@ class KimiK3DSAAttention(nn.Module):
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.q_b_proj",
+                disable_tp=self.local_dsa_output,
             )
         else:
             self.kv_a_proj_with_mqa = ReplicatedLinear(
@@ -517,12 +588,14 @@ class KimiK3DSAAttention(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.kv_b_proj",
+            disable_tp=self.local_dsa_output,
         )
         self.o_proj = RowParallelLinear(
             self.num_heads * self.v_head_dim,
             self.hidden_size,
             bias=False,
             reduce_results=reduce_results,
+            disable_tp=self.local_dsa_output,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
@@ -561,6 +634,7 @@ class KimiK3DSAAttention(nn.Module):
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.g_proj",
+                disable_tp=self.local_dsa_output,
             )
 
         dsa_config = config.dsa_config
@@ -580,7 +654,6 @@ class KimiK3DSAAttention(nn.Module):
                 f"index_head_dim={self.index_head_dim})"
             )
 
-        vllm_config = get_current_vllm_config()
         if topk_indices_buffer is None:
             # Fallback for hosts that build KimiDecoderLayer directly:
             # allocate a private buffer. The main model path always passes
@@ -663,6 +736,11 @@ class KimiK3DSAAttention(nn.Module):
                 get_sparse_mla_index_group_max_rows(vllm_config),
             ),
         )
+        if self.local_dsa_output:
+            if not self.dsa_indexer.use_fused_k_insert:
+                raise ValueError("Kimi -pcp.q_proj requires fused indexer K insert")
+            mla_modules.mla_attention_cls = _LocalQueryMLAAttention
+            self.dsa_indexer.k_cache.local_dsa_output = True
         self.mla_attn = MultiHeadLatentAttentionWrapper(
             self.hidden_size,
             self.num_local_heads,
@@ -676,7 +754,7 @@ class KimiK3DSAAttention(nn.Module):
             cache_config,
             quant_config,
             prefix,
-            shardq_eligible=True,
+            shardq_eligible=not self.local_dsa_output,
         )
 
         # Dense-MHA prefills never read the top-k indices (PCP excluded, as
@@ -696,22 +774,24 @@ class KimiK3DSAAttention(nn.Module):
         self.weights_offloaded = (
             offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0
         )
-        self.aux_stream = aux_stream
+        self.aux_stream = None if self.local_dsa_output else aux_stream
         self._gate_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         # Set by pack_projections(): the packed input and query weights.
         self._packed: list[torch.Tensor] | None = None
 
     def pack_projections(self) -> None:
-        """Enable the fused forward (as DeepseekV32Attention): pack
-        `[q_a | kv_a | wk | weights_proj]` and `[q_b | wq_index]` into one
-        weight each, the linears becoming views. Other configurations keep the
-        wrapper forward."""
-        if self._packed is not None:
-            # A rerun after a reload: the loader refilled the views in place.
+        """Pack the two GEMMs, keeping the linear views for reload and fallback."""
+        if (
+            self._packed is not None
+            or is_weights_pre_processed()
+            or self.weights_offloaded
+        ):
             return
         attn = cast(Any, self.mla_attn.mla_attn)
         indexer = cast(Any, self.dsa_indexer)
-        if not (
+        # Token-local projections gather and insert KV separately.
+        # Only the fused cache prologue needs the DS-MLA layout and shared eps.
+        if not self.local_dsa_output and not (
             indexer.use_fused_k_insert
             and indexer.dcp_world_size == 1
             and self.q_lora_rank is not None
@@ -719,9 +799,6 @@ class KimiK3DSAAttention(nn.Module):
             and hasattr(self, "g_proj")
             and attn.kv_cache_dtype == "fp8_ds_mla"
             and attn.hisparse_cache is None
-            and not is_weights_pre_processed()
-            and not self.weights_offloaded
-            # The fused prologue takes one eps for all three norms.
             and self.q_a_layernorm.variance_epsilon
             == self.kv_a_layernorm.variance_epsilon
             == indexer.k_index_norm.eps
@@ -754,8 +831,23 @@ class KimiK3DSAAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        if self._packed is None:
+        num_tokens = positions.shape[0]
+        if self.local_dsa_output:
+            # A captured bucket can replay both split and unsplit batches.
+            capture = (
+                BreakableCUDAGraphCapture.is_active()
+                and get_forward_context().cudagraph_runtime_mode
+                == CUDAGraphMode.PIECEWISE
+                and num_tokens >= self.shardq_min_tokens
+            )
+            if not capture:
+                metadata = get_attention_context(self.mla_attn.mla_attn.layer_name)[0]
+                if metadata is None or metadata.shardq is None:
+                    full = sp_all_gather(hidden_states)[:num_tokens]
+                    return sp_shard(self.mla_attn(positions, full))
+        elif self._packed is None:
             return self.mla_attn(positions, hidden_states)
+
         # As in the dense Kimi-K3 MLA: the output-gate GEMM overlaps the
         # attention front-end on the aux stream for small batches.
         if (
@@ -763,24 +855,34 @@ class KimiK3DSAAttention(nn.Module):
             and hidden_states.shape[0] < _GATE_MULTI_STREAM_TOKEN_THRESHOLD
         ):
             attn_out, gate = maybe_execute_in_parallel(
-                lambda: self._fused_attention(hidden_states),
+                lambda: self._fused_attention(hidden_states, num_tokens),
                 lambda: self.g_proj(hidden_states)[0],
                 *self._gate_events,
                 self.aux_stream,
             )
         else:
-            attn_out = self._fused_attention(hidden_states)
+            attn_out = self._fused_attention(hidden_states, num_tokens)
             gate = self.g_proj(hidden_states)[0]
-        return self.o_proj(_gate_sigmoid_mul(attn_out, gate))[0]
+        # Padded shards can first appear during capture, when Dynamo cannot JIT.
+        gated = (
+            attn_out * gate.sigmoid()
+            if self.local_dsa_output
+            else _gate_sigmoid_mul(attn_out, gate)
+        )
+        return self.o_proj(gated)[0]
 
-    def _fused_attention(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        assert self.q_lora_rank is not None and self._packed is not None
+    def _project_inputs(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        assert self.q_lora_rank is not None
         indexer = self.dsa_indexer
-        attn = cast(Any, self.mla_attn.mla_attn)
-        input_weight, query_weight = self._packed
-        q_c, kv_c, k_pe, index_k, index_weights = low_latency_linear(
-            hidden_states, input_weight
-        ).split(
+        if self._packed is None:
+            q_c, kv_c, k_pe = self.fused_qkv_a_proj(hidden_states)[0].split(
+                [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+            )
+            index_k, weights = indexer.wkv_index(hidden_states)[0].split(
+                [indexer.index_head_dim, indexer.index_num_heads], dim=-1
+            )
+            return q_c, kv_c, k_pe, index_k, weights
+        return low_latency_linear(hidden_states, self._packed[0]).split(
             [
                 self.q_lora_rank,
                 self.kv_lora_rank,
@@ -791,6 +893,32 @@ class KimiK3DSAAttention(nn.Module):
             dim=-1,
         )
 
+    def _project_queries(self, q_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        indexer = self.dsa_indexer
+        if self._packed is None:
+            q, index_q = self.q_b_proj(q_c)[0], indexer.wq_index(q_c)[0]
+        else:
+            q, index_q = low_latency_linear(q_c, self._packed[1]).split(
+                [
+                    self.num_local_heads * self.qk_head_dim,
+                    indexer.index_num_heads * indexer.index_head_dim,
+                ],
+                dim=-1,
+            )
+        return (
+            q.view(-1, self.num_local_heads, self.qk_head_dim),
+            index_q.view(-1, indexer.index_num_heads, indexer.index_head_dim),
+        )
+
+    def _fused_prologue(
+        self,
+        q_c: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        index_k: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        indexer = self.dsa_indexer
+        attn = cast(Any, self.mla_attn.mla_attn)
         # Profile / dummy runs have no metadata and leave both caches alone.
         caches: tuple = (None, None, None, None)
         has_prefills = False
@@ -827,31 +955,94 @@ class KimiK3DSAAttention(nn.Module):
             *caches,
         )
 
-        q, index_q = low_latency_linear(q_c, query_weight).split(
-            [
-                self.num_local_heads * self.qk_head_dim,
-                indexer.index_num_heads * indexer.index_head_dim,
-            ],
-            dim=-1,
-        )
-        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+        return q_c, kv_c_normed, has_prefills
+
+    def _fused_attention(
+        self, hidden_states: torch.Tensor, num_tokens: int
+    ) -> torch.Tensor:
+        q_c, kv_c, k_pe, index_k, weights = self._project_inputs(hidden_states)
+        if self.local_dsa_output:
+            kv_c, k_pe, index_k = sp_all_gather_packed(
+                [kv_c, k_pe, index_k], num_tokens
+            )
+            q_c = self.q_a_layernorm(q_c)
+            kv_c = self.kv_a_layernorm(kv_c)
+            has_prefills = False
+        else:
+            q_c, kv_c, has_prefills = self._fused_prologue(q_c, kv_c, k_pe, index_k)
+
+        q, index_q = self._project_queries(q_c)
         if has_prefills:
             # q is a column slice; some MHA prefill backends need it contiguous.
             q = q.contiguous()
-        index_q = index_q.view(-1, indexer.index_num_heads, indexer.index_head_dim)
-        indexer.score(hidden_states, index_q, index_weights, None)
-        attn.impl.record_logical_topk_ready()
-
-        output = torch.empty(
-            (hidden_states.shape[0], self.num_local_heads * self.v_head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+        output = hidden_states.new_empty(
+            (hidden_states.shape[0], self.num_local_heads * self.v_head_dim)
         )
-        torch.ops.vllm.unified_mla_attention_with_output(
-            q,
-            kv_c_normed,
-            k_pe.unsqueeze(1),
-            output,
-            _encode_layer_name(attn.layer_name),
-        )
+        if self.local_dsa_output:
+            self._attend_shard(q, index_q, weights, kv_c, k_pe, index_k, output)
+        else:
+            self._score_and_attend(
+                hidden_states, q, index_q, weights, kv_c, k_pe, output
+            )
         return output
+
+    @eager_break_during_capture
+    def _attend_shard(
+        self,
+        q: torch.Tensor,
+        index_q: torch.Tensor,
+        weights: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        index_k: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        # Resolve live rows on every replay, keeping the captured output address.
+        metadata = get_attention_context(self.mla_attn.mla_attn.layer_name)[0]
+        total = metadata.num_actual_tokens
+        split = metadata.shardq
+        if split is None:
+            # A mixed or short batch needs global queries as well as global KV.
+            q_flat, index_flat, weights = sp_all_gather_packed(
+                [q.flatten(1), index_q.flatten(1), weights], total
+            )
+            q = q_flat.view(total, *q.shape[1:])
+            index_q = index_flat.view(total, *index_q.shape[1:])
+            out = output.new_empty((total, output.shape[1]))
+        else:
+            n = split.attn_metadata.num_actual_tokens
+            q, index_q, weights = q[:n], index_q[:n], weights[:n]
+            out = output[:n]
+
+        self.dsa_indexer._fused_k_insert(index_k[:total], total)
+        self._score_and_attend(q.flatten(1), q, index_q, weights, kv_c, k_pe, out)
+        if split is None:
+            start = self.shardq_rank * output.shape[0]
+            out = out[start : start + output.shape[0]]
+            output[: len(out)].copy_(out)
+        output[len(out) :].zero_()
+
+    def _score_and_attend(
+        self,
+        hidden_states: torch.Tensor,
+        q: torch.Tensor,
+        index_q: torch.Tensor,
+        weights: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        attn = self.mla_attn.mla_attn
+        self.dsa_indexer.score(hidden_states, index_q, weights, None)
+        attn.impl.record_logical_topk_ready()
+        name = _encode_layer_name(attn.layer_name)
+        k_pe = k_pe.unsqueeze(1)
+        dep = None
+        if self.local_dsa_output:
+            # The fused prologue already inserted KV for head-sharded projections.
+            dep = torch.ops.vllm.unified_mla_kv_cache_update(
+                kv_c, k_pe, name, attn.kv_cache_dtype, attn._k_scale
+            )
+        torch.ops.vllm.unified_mla_attention_with_output(
+            q, kv_c, k_pe, output, name, kv_cache_dummy_dep=dep
+        )
