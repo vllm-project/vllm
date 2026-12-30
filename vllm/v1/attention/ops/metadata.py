@@ -8,12 +8,14 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _token_request(query_start_loc, token, num_reqs):
+def _token_request(query_start_loc, token, num_reqs, stride=1):
     lo = tl.full(token.shape, 0, tl.int32)
     hi = tl.full(token.shape, num_reqs, tl.int32)
     while tl.sum((lo < hi).to(tl.int32), 0) > 0:
         mid = (lo + hi) // 2
-        end = tl.load(query_start_loc + mid + 1, mid < num_reqs, other=0x7FFFFFFF)
+        end = tl.load(
+            query_start_loc + (mid + 1) * stride, mid < num_reqs, other=0x7FFFFFFF
+        )
         right = (lo < hi) & (end <= token)
         lo = tl.where(right, mid + 1, lo)
         hi = tl.where((lo < hi) & ~right, mid, hi)
@@ -22,11 +24,15 @@ def _token_request(query_start_loc, token, num_reqs):
 
 @triton.jit(do_not_specialize=["num_reqs", "num_mapped", "num_tokens"])
 def _token_request_mapping_kernel(
-    query_start_loc, output, num_reqs, num_mapped, num_tokens
+    query_start_loc, output, num_reqs, num_mapped, num_tokens, query_stride, out_stride
 ):
     token = tl.program_id(0) * 256 + tl.arange(0, 256)
-    req = _token_request(query_start_loc, token, num_reqs)
-    tl.store(output + token, tl.where(token < num_mapped, req, 0), token < num_tokens)
+    req = _token_request(query_start_loc, token, num_reqs, query_stride)
+    tl.store(
+        output + token * out_stride,
+        tl.where(token < num_mapped, req, 0),
+        token < num_tokens,
+    )
 
 
 def compute_token_to_req_indices(
@@ -46,6 +52,8 @@ def compute_token_to_req_indices(
         query_start_loc.shape[0] - 1,
         num_mapped_tokens,
         num_tokens,
+        query_start_loc.stride(0),
+        out.stride(0),
         num_warps=4,
     )
     return out[:num_tokens]
