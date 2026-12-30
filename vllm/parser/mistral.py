@@ -62,6 +62,8 @@ _TOOL_CALLS = SpecialTokens.tool_calls.value
 _ARGS = SpecialTokens.args.value
 _THINK_START_SPECIAL = SpecialTokens.begin_think.value
 _THINK_END_SPECIAL = SpecialTokens.end_think.value
+# The think rule of mistral-common's grammar template.
+_THINK_RULE = "think: {{ begin_think_token }} content {{ end_think_token }}"
 
 # Plain-text reasoning markers used by v11 tokenizers.
 _THINK_START_TEXT = "<think>"
@@ -438,6 +440,14 @@ class MistralParser(ParserEngine):
 
         # Rendering grammar is cached in mistral-common given tools, template and mode.
         template = grammar_factory.select_jinja_template()
+        if request.thinking_token_budget is not None:
+            # The budget can end thinking before any text or inside a multi-token
+            # character. `content` rejects both, so allow any ordinary tokens.
+            first = len(self.model_tokenizer.all_special_ids)
+            last = self.model_tokenizer.vocab_size - 1
+            template = template.replace(
+                _THINK_RULE, _THINK_RULE.replace("content", f"<[{first}-{last}]>*")
+            )
 
         try:
             # Pass `request.messages` directly (matching
