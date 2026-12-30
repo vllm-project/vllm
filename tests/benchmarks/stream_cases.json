@@ -218,14 +218,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false
-    }
-   }
   }
  },
  {
@@ -257,14 +249,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false
-    }
-   }
   }
  },
  {
@@ -686,14 +670,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false
-    }
-   }
   }
  },
  {
@@ -725,14 +701,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false
-    }
-   }
   }
  },
  {
@@ -1455,14 +1423,6 @@
    "text": "aa",
    "output_tokens": 3,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#61534",
-    "got": {
-     "success": false
-    }
-   }
   }
  },
  {
