@@ -38,10 +38,13 @@ import itertools
 import json
 import logging
 import os
+import statistics
 import sys
 import uuid
 from abc import ABC, abstractmethod
+from collections import defaultdict, deque
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import aiohttp
 import msgspec
@@ -66,24 +69,98 @@ class RoundRobinSchedulingPolicy(SchedulingPolicy):
         return next(cycler)
 
 
+class Hint(msgspec.Struct, array_like=True):
+    transfer_id: str
+    remaining: int | None  # None marks receipt of the decode registration.
+    scheduled: int = 0
+    batch_tokens: int = 0
+
+
+@dataclass
+class Progress:
+    prefill: str
+    decode: str
+    last: tuple[int, float, bool] | None = None
+    timer: asyncio.TimerHandle | None = None
+
+
 class PrefillStarts:
     """Correlate best-effort scheduler hints with outstanding HTTP requests."""
 
-    def __init__(self, endpoint: str):
+    def __init__(self, endpoint: str, *, just_in_time: bool = False):
         self.endpoint = endpoint
+        self.just_in_time = just_in_time
         self.pending: dict[str, asyncio.Future[int]] = {}
+        self.active: dict[str, Progress] = {}
+        self.sent: dict[str, tuple[str, float]] = {}
+        self.steps: dict[tuple[str, int], deque[float]] = defaultdict(
+            lambda: deque(maxlen=32)
+        )
+        self.handshakes: dict[str, deque[float]] = {}
+
+    def observe(self, hint: Hint, now: float) -> None:
+        key = hint.transfer_id
+        if hint.remaining is None:
+            sent = self.sent.pop(key, None)
+            if sent is not None:
+                dest, started = sent
+                # The first registration can include connection setup.
+                if dest in self.handshakes:
+                    self.handshakes[dest].append(now - started)
+                else:
+                    self.handshakes[dest] = deque(maxlen=64)
+            return
+        start = self.pending.get(key)
+        progress = self.active.get(key)
+        if progress is None:
+            if start is not None and not start.done():
+                start.set_result(hint.remaining)
+            return
+        if hint.scheduled <= 0 or hint.batch_tokens < hint.scheduled:
+            if progress.timer is not None:
+                progress.timer.cancel()
+            if start is not None and not start.done():
+                start.set_result(hint.remaining)
+            return
+
+        if progress.last is not None:
+            bucket, previous, _ = progress.last
+            self.steps[progress.prefill, bucket].append(now - previous)
+        bucket = hint.batch_tokens.bit_length()
+        progress.last = (bucket, now, hint.remaining <= hint.scheduled)
+        if start is None or start.done():
+            return
+        if progress.timer is not None:
+            progress.timer.cancel()
+        delay = self.delay(progress, hint)
+        if delay <= 0:
+            start.set_result(hint.remaining)
+        else:
+            progress.timer = asyncio.get_running_loop().call_later(
+                delay, start.set_result, hint.remaining
+            )
+
+    def delay(self, progress: Progress, hint: Hint) -> float:
+        assert hint.remaining is not None
+        samples = self.steps[progress.prefill, hint.batch_tokens.bit_length()]
+        registrations = self.handshakes.get(progress.decode)
+        if not samples or not registrations:
+            return 0
+        # A busy writer may report registrations much later than usual.
+        lead = statistics.median(registrations)
+        rounds = (hint.remaining + hint.scheduled - 1) // hint.scheduled
+        return rounds * statistics.median(samples) - lead
 
     async def listen(self, sock: zmq.asyncio.Socket) -> None:
-        decoder = msgspec.msgpack.Decoder(tuple[str, int])
+        decoder = msgspec.msgpack.Decoder(Hint)
+        loop = asyncio.get_running_loop()
         while True:
             data = await sock.recv()
             try:
-                transfer_id, tokens = decoder.decode(data)
+                hint = decoder.decode(data)
             except msgspec.DecodeError:
                 continue
-            start = self.pending.get(transfer_id)
-            if start is not None and not start.done():
-                start.set_result(tokens)
+            self.observe(hint, loop.time())
 
     @contextlib.asynccontextmanager
     async def lifespan(self, app: FastAPI):
@@ -98,15 +175,41 @@ class PrefillStarts:
                 with contextlib.suppress(asyncio.CancelledError):
                     await listener
 
-    async def wait(self, transfer_id: str, prefill: asyncio.Task) -> None:
-        start = asyncio.get_running_loop().create_future()
+    async def wait(
+        self,
+        transfer_id: str,
+        prefill: asyncio.Task,
+        source: str,
+        dest: str,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        start = loop.create_future()
         self.pending[transfer_id] = start
+        progress = Progress(source, dest) if self.just_in_time else None
+        if progress is not None:
+            self.active[transfer_id] = progress
+
+            def finish(task: asyncio.Task) -> None:
+                self.active.pop(transfer_id, None)
+                if (
+                    task.cancelled()
+                    or task.exception() is not None
+                    or not progress.last
+                ):
+                    return
+                bucket, previous, final = progress.last
+                if final:
+                    self.steps[source, bucket].append(loop.time() - previous)
+
+            prefill.add_done_callback(finish)
         try:
             await asyncio.wait((start, prefill), return_when=asyncio.FIRST_COMPLETED)
             if prefill.done():
                 prefill.result()
         finally:
             del self.pending[transfer_id]
+            if progress is not None and progress.timer is not None:
+                progress.timer.cancel()
 
 
 class PushProxy:
@@ -331,19 +434,29 @@ class PushProxy:
         prefill_task = asyncio.create_task(drain_prefill())
         if self.prefill_starts is not None:
             try:
-                await self.prefill_starts.wait(transfer_id, prefill_task)
+                await self.prefill_starts.wait(
+                    transfer_id, prefill_task, prefill_instance, decode_instance
+                )
             except asyncio.CancelledError:
                 prefill_task.cancel()
                 await asyncio.gather(prefill_task, return_exceptions=True)
                 raise
 
         async def stream_decode():
+            hints = self.prefill_starts
+            if hints is not None and hints.just_in_time:
+                hints.sent[transfer_id] = (
+                    decode_instance,
+                    asyncio.get_running_loop().time(),
+                )
             try:
                 async for chunk in self.forward_request(
                     f"http://{decode_instance}{path}", decode_request, headers
                 ):
                     yield chunk
             finally:
+                if hints is not None:
+                    hints.sent.pop(transfer_id, None)
                 await prefill_task
 
         return StreamingResponse(
@@ -390,7 +503,10 @@ class PushProxyServer:
         self.validate_parsed_serve_args(args)
         self.port = args.port
         self.prefill_starts = (
-            PrefillStarts(args.prefill_start_endpoint)
+            PrefillStarts(
+                args.prefill_start_endpoint,
+                just_in_time=args.decode_allocation_policy == "just_in_time",
+            )
             if args.decode_allocation_policy != "early"
             else None
         )
@@ -525,7 +641,7 @@ def parse_args():
     )
     parser.add_argument(
         "--decode-allocation-policy",
-        choices=("early", "prefill_start"),
+        choices=("early", "prefill_start", "just_in_time"),
         default="early",
         help="When to dispatch the decode request and allow KV allocation.",
     )

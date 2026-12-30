@@ -133,3 +133,44 @@ async def test_dispatch(release):
         else:
             assert await task == [b"output"]
         assert not starts.pending
+
+
+def test_estimate_uses_observed_registration_and_batch_size():
+    starts = demo.PrefillStarts("unused", just_in_time=True)
+    state = demo.Progress("p", "d")
+    chunk = demo.Hint("x", 96, 32, 64)
+    assert starts.delay(state, chunk) == 0
+    for i, duration in enumerate([20, 1, 2, 100]):
+        key = str(i)
+        starts.sent[key] = ("d", 0)
+        starts.observe(demo.Hint(key, None), duration)
+        starts.observe(demo.Hint(key, None), 100)
+    starts.steps["p", (64).bit_length()].extend([3, 4, 20])
+    assert starts.delay(state, chunk) == 3 * 4 - 2
+    assert starts.delay(state, demo.Hint("x", 64, 32, 64)) == 2 * 4 - 2
+    assert starts.delay(state, demo.Hint("x", 64, 32, 128)) == 0
+    assert starts.delay(demo.Progress("p", "other"), chunk) == 0
+
+
+@pytest.mark.asyncio
+async def test_progress_revises_dispatch_and_releases_on_finish():
+    starts = demo.PrefillStarts("unused", just_in_time=True)
+    for remaining in (64, 32):
+        finish = asyncio.Event()
+        prefill = asyncio.create_task(finish.wait())
+        dispatch = asyncio.create_task(starts.wait("x", prefill, "p", "d"))
+        await asyncio.sleep(0)
+        starts.steps["p", 6].extend([10, 10, 10])
+        starts.handshakes["d"] = demo.deque([12])
+        starts.observe(demo.Hint("x", 96, 32, 32), 1)
+        assert not starts.pending["x"].done()
+        starts.observe(demo.Hint("x", remaining, 32, 32), 11)
+        if remaining == 32:
+            await asyncio.wait_for(dispatch, timeout=1)
+            assert not prefill.done()
+        else:
+            assert not starts.pending["x"].done()
+        finish.set()
+        await prefill
+        await asyncio.wait_for(dispatch, timeout=1)
+        assert not starts.pending and not starts.active

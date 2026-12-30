@@ -42,6 +42,21 @@ The hint is nonblocking and carries no KV data. If it is lost, the successful
 prefill response releases D instead. This can delay the handshake on short
 requests or when D is busy. The existing KV lease must cover that delay.
 
+For long prompts, set `"push_prefill_progress": true` alongside the endpoint
+on P and use `--decode-allocation-policy just_in_time` on the proxy.
+P reports each scheduled chunk's remaining tokens, chunk size and batch
+load. The proxy revises the deadline on each hint using the number of
+remaining rounds and a rolling median step duration for similar batch sizes.
+It subtracts the observed median time from dispatch to receipt of
+the first registration hint per request (last 64 samples per D after warm-up).
+This interval includes HTTP dispatch and D queueing. It does not measure
+the KV write itself. All timestamps are taken on the proxy.
+
+Missing history or a start-only hint falls back to `prefill_start`.
+A successful P response always releases D. Under varying load, dropped
+hints or pipeline overlap, estimates may be inaccurate and increase latency.
+Use one proxy per endpoint and tune the policy using the target workload.
+
 ## High-level flow
 
 ```mermaid

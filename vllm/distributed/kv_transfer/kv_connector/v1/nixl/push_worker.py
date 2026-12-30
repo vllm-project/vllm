@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 import torch
+import zmq
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -91,6 +92,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     _supports_pp_hma = True
 
     _writer_device_bound: bool = False
+    _progress_endpoint: str | None = None
+    _registration_socket: zmq.Socket | None = None
 
     def __init__(
         self,
@@ -105,6 +108,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 "kv_cache_host_pinned is not supported with the NIXL push mode yet."
             )
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        if self.kv_transfer_config.get_from_extra_config(
+            "push_prefill_progress", False
+        ):
+            self._progress_endpoint = self.kv_transfer_config.get_from_extra_config(
+                "push_prefill_start_endpoint", None
+            )
 
         # Heartbeat handshakes must be notif-only, like the PUSH_REG path: only
         # it counts the ranks that push here.
@@ -296,6 +305,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     # --- Writer thread ------------------------------------------------- #
 
     def _push_writer_loop(self) -> None:
+        if not self._progress_endpoint:
+            self._run_writer()
+            return
+        with zmq.Context.instance().socket(zmq.PUSH) as sock:
+            sock.linger = 0
+            sock.sndhwm = 256
+            sock.connect(self._progress_endpoint)
+            self._registration_socket = sock
+            try:
+                self._run_writer()
+            finally:
+                self._registration_socket = None
+
+    def _run_writer(self) -> None:
         sleep_s = _PUSH_WRITER_POLL_INTERVAL_MS / 1000.0
 
         while not self._push_writer_stop.is_set():
@@ -385,6 +408,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if not isinstance(transfer_id, str):
             logger.warning("PUSH_REG notif for %s missing transfer_id; dropping", rid)
             return
+
+        if self._registration_socket is not None:
+            try:
+                self._registration_socket.send(
+                    msgspec.msgpack.encode((transfer_id, None)), flags=zmq.DONTWAIT
+                )
+            except zmq.Again:
+                logger.warning_once("Dropping registration hints: proxy queue full")
 
         match = self._pop_matching_finished_blocks(transfer_id)
         if match is not None:

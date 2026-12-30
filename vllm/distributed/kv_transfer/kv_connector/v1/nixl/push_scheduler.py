@@ -73,6 +73,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
     _TRANSFER_MODE: str = "push"
     _start_socket: zmq.Socket | None = None
+    _progress: dict[str, tuple[TransferId, int]] | None = None
 
     def __init__(
         self,
@@ -115,6 +116,13 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         self._start_endpoint = vllm_config.kv_transfer_config.get_from_extra_config(
             "push_prefill_start_endpoint", None
         )
+        if (
+            self._start_endpoint
+            and vllm_config.kv_transfer_config.get_from_extra_config(
+                "push_prefill_progress", False
+            )
+        ):
+            self._progress = {}
         self._connect_start_socket()
         self.far = ForwardAnchoredSends(
             kv_cache_config,
@@ -143,7 +151,14 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
     def _notify_prefill_starts(self, output: SchedulerOutput) -> None:
         """Best effort only. The proxy also observes the HTTP prefill response."""
-        assert self._start_socket is not None
+        if self._progress:
+            for req_id in output.finished_req_ids:
+                self._progress.pop(req_id, None)
+            cached = output.scheduled_cached_reqs
+            for req_id, computed in zip(cached.req_ids, cached.num_computed_tokens):
+                if req_id in self._progress:
+                    transfer_id, total = self._progress[req_id]
+                    self._send_progress(output, req_id, transfer_id, total, computed)
         for req in output.scheduled_new_reqs:
             if not output.num_scheduled_tokens.get(req.req_id):
                 continue
@@ -156,13 +171,43 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             transfer_id = get_transfer_id(params)
             if transfer_id is None:
                 continue
-            tokens = len(req.prefill_token_ids) - req.num_computed_tokens
-            try:
-                self._start_socket.send(
-                    msgspec.msgpack.encode((transfer_id, tokens)), flags=zmq.DONTWAIT
-                )
-            except zmq.Again:
-                logger.warning_once("Dropping prefill start hints: proxy queue full")
+            self._send_progress(
+                output,
+                req.req_id,
+                transfer_id,
+                len(req.prefill_token_ids),
+                req.num_computed_tokens,
+            )
+
+    def _send_progress(
+        self,
+        output: SchedulerOutput,
+        req_id: str,
+        transfer_id: TransferId,
+        total: int,
+        computed: int,
+    ) -> None:
+        assert self._start_socket is not None
+        remaining = total - computed
+        hint: tuple = (transfer_id, remaining)
+        if self._progress is not None:
+            scheduled = output.num_scheduled_tokens.get(req_id, 0)
+            if not scheduled:
+                return
+            if scheduled < remaining:
+                self._progress[req_id] = (transfer_id, total)
+            else:
+                self._progress.pop(req_id, None)
+            hint = (
+                transfer_id,
+                remaining,
+                scheduled,
+                output.total_num_scheduled_tokens,
+            )
+        try:
+            self._start_socket.send(msgspec.msgpack.encode(hint), flags=zmq.DONTWAIT)
+        except zmq.Again:
+            logger.warning_once("Dropping prefill progress hints: proxy queue full")
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
