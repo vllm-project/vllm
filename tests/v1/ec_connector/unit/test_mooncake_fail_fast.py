@@ -516,20 +516,28 @@ def test_conflicting_duplicate_reserve_does_not_poison_active_transfer(
     assert c.sched._transfers.get("t1").state is SchedulerTransferState.LOADING
 
 
+def _wait_for_transfer_state(
+    sched: scheduler_mod.ECMooncakeScheduler,
+    transfer_id: str,
+    state: SchedulerTransferState,
+) -> None:
+    rec = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        sched._drain_pending = True
+        sched._drain_push_notifications()
+        rec = sched._transfers.get(transfer_id)
+        if rec is not None and rec.state is state:
+            return
+        time.sleep(0.005)
+    pytest.fail(f"Expected {transfer_id} to reach {state}, last record: {rec}")
+
+
 def test_abandon_after_ready_event_fails_fast_without_dispatching_load(live_consumer):
     c = live_consumer
     res = _reserve_and_complete(c.client, c.addr, "t-late-abandon", "h-late")
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        c.sched._drain_pending = True
-        c.sched._drain_push_notifications()
-        rec = c.sched._transfers.get("t-late-abandon")
-        if rec is not None and rec.state is SchedulerTransferState.AVAILABLE:
-            break
-        time.sleep(0.005)
-    assert (
-        c.sched._transfers.get("t-late-abandon").state
-        is SchedulerTransferState.AVAILABLE
+    _wait_for_transfer_state(
+        c.sched, "t-late-abandon", SchedulerTransferState.AVAILABLE
     )
 
     cancel_reply = c.client.request(
@@ -538,6 +546,11 @@ def test_abandon_after_ready_event_fails_fast_without_dispatching_load(live_cons
     )
     assert cancel_reply["cancelled"] is True
 
+    # The cancel reply and failure event travel over separate sockets.
+    # Wait for the event before the late request can start a load.
+    _wait_for_transfer_state(
+        c.sched, "t-late-abandon", SchedulerTransferState.UNAVAILABLE
+    )
     req = _request("req-late", ("h-late", "t-late-abandon"))
     assert _wait_for_unavailable(c.sched, req) == {"req-late"}
     assert c.sched._transfers.take_loads_to_dispatch() == []
@@ -1168,3 +1181,27 @@ def test_cleanup_capacity_limits_reserve_and_recovers(
     assert [entry["write"] for entry in follower_reservations] == [False, False]
     producer._retry_cancel_reservations(follower.spec, follower_reservations)
     producer._retry_cancel_reservations(recovered.spec, reservations)
+
+
+def test_scheduler_close_does_not_wait_for_an_unresponsive_shard(
+    live_consumer, monkeypatch, request
+):
+    """A control request without a reply cannot hold up close()."""
+    with zmq.Context() as ctx, ctx.socket(zmq.ROUTER) as silent_shard:
+        silent_shard.setsockopt(zmq.LINGER, 0)
+        port = silent_shard.bind_to_random_port("tcp://127.0.0.1")
+        cfg = replace(live_consumer.cfg, control_addr=f"tcp://127.0.0.1:{port}")
+        monkeypatch.setattr(
+            config_mod.MooncakeECConfig,
+            "from_vllm_config",
+            classmethod(lambda cls, v: cfg),
+        )
+        sched = scheduler_mod.ECMooncakeScheduler(SimpleNamespace(model_config=None))
+        request.addfinalizer(sched.close)
+        sched.ensure_cache_available(_request("req", ("h", "t")), 0)
+        assert silent_shard.poll(timeout=5000)
+
+        timeout_s = cfg.control_timeout_ms / 1000
+        t0 = time.monotonic()
+        sched.close()
+        assert time.monotonic() - t0 < timeout_s / 2
