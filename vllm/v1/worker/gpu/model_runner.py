@@ -864,6 +864,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config.mamba_config,
             self.kv_cache_config,
             use_replayssm=self.cache_config.use_replayssm,
+            device=self.device,
+            target_layer_names=target_attn_layer_names,
         )
         piecewise_capture_available = bool(
             is_breakable_cudagraph_enabled(self.vllm_config.compilation_config)
@@ -911,8 +913,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         if self.speculator is not None:
             # After set_attn, so the speculator can size its cudagraph mode
-            # to its own attention support.
-            self.speculator.init_cudagraph_manager(cudagraph_mode)
+            # to its own attention support. A full draft graph cannot hold the
+            # PCP sparse indexer, so the draft runs eagerly on PCP (prefill)
+            # instances.
+            draft_cudagraph_mode = cudagraph_mode
+            if self.parallel_config.prefill_context_parallel_size > 1:
+                draft_cudagraph_mode = CUDAGraphMode.NONE
+            self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
         allocate_fn: Callable[[int], torch.Tensor] | None = None
         if self.extensible_kv_cache is not None:
