@@ -813,8 +813,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         vllm_config: "VllmConfig",
         kv_cache_spec: "KVCacheSpec",
     ) -> int | None:
-        # A subclass may decode uniform lengths only (Step5), so each declares its
-        # own bound, and build() splits DCP rows on host query lengths.
+        # Not inherited: a subclass may decode uniform lengths only, as Step5 does.
+        # DCP also plans its rows from host query lengths, which a graph would keep.
         if (
             cls is not FlashAttentionMetadataBuilder
             or vllm_config.parallel_config.decode_context_parallel_size > 1

@@ -679,8 +679,8 @@ def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
     ids=["flash_attn", "dcp", "step5_split_kv"],
 )
 def test_fa2_varlen_cudagraph_bound(monkeypatch, backend_qualname, dcp_size, bound):
-    """Adaptive verification starts on FA2, whose decode graphs replay any
-    per-request length up to the decode width."""
+    """Adaptive verification needs this bound to start: FA2 declares the decode
+    width, except where it plans on host query lengths."""
     from vllm.utils.import_utils import resolve_obj_by_qualname
     from vllm.v1.attention.backends import flash_attn
 
@@ -703,6 +703,8 @@ def test_fa2_varlen_cudagraph_bound(monkeypatch, backend_qualname, dcp_size, bou
     group.metadata_builders = [object.__new__(backend.get_builder_cls())]
     unsupported = attn_utils.get_varlen_cudagraph_unsupported_backend
     assert unsupported([[group]], config, 9) == (backend.__name__, bound)
+    if bound is not None:
+        assert unsupported([[group]], config, bound) is None
 
 
 def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyPatch):
