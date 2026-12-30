@@ -77,3 +77,20 @@ def test_paddleocr_image_placeholders(trust_remote_code, kwargs, expected):
     )
     placeholders = inputs["mm_placeholders"]["image"]
     assert [p.get_num_embeds() for p in placeholders] == expected
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_paddleocr_dummy_text_only_for_hub_processor(trust_remote_code):
+    """The native processor should produce image features without tokenizing text."""
+    config = ModelConfig(
+        "PaddlePaddle/PaddleOCR-VL-1.8",
+        revision=_REVISION,
+        trust_remote_code=trust_remote_code,
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    image = Image.new("RGB", (336, 336))
+    mm_items = processor.info.parse_mm_data({"image": [image]})
+
+    inputs = processor._apply_hf_processor_main(mm_items, {})
+    assert inputs["image_grid_thw"].tolist() == [[1, 24, 24]]
+    assert ("input_ids" in inputs) == trust_remote_code
