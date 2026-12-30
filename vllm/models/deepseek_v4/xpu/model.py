@@ -65,6 +65,7 @@ from vllm.model_executor.models.utils import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
+    sp_all_gather_packed,
     sp_padding_mask,
     sp_reduce_scatter,
     sp_shard,
@@ -1221,10 +1222,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             if idx + 1 in self.aux_hidden_state_layers:
                 aux_recon = layer.hc_post(hidden_states, residual, post_mix, res_mix)
-                aux_hidden_state = aux_recon.mean(dim=1)
-                if sp_sharded:
-                    aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
-                aux_hidden_states.append(aux_hidden_state)
+                aux_hidden_states.append(aux_recon.mean(dim=1))
         # The fused path defers the final hc_post to the next layer's
         # fused_post_pre. After the last layer we must apply it explicitly.
         if layer is not None:
@@ -1235,6 +1233,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         if sp_sharded:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            if aux_hidden_states:
+                aux_hidden_states = sp_all_gather_packed(
+                    aux_hidden_states, full_num_tokens
+                )
 
         if self._mtp_hidden_buffer is not None:
             num_tokens = hidden_states.shape[0]
