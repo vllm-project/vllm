@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(output.calls().len(), 1);
         assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
         assert!(output.calls()[0].arguments.is_empty());
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
 
         for chunk in [
             ",",

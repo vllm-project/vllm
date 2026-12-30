@@ -18,7 +18,7 @@ Model-specific behavior lives in that model's renderer, parser, or processor mod
 | `vllm-tokenizer` | Tokenizer backends and incremental decoding |
 | `vllm-llm` | Token-in/token-out facade over the engine client, with request timing, metrics, and stats |
 | `vllm-engine-core-client` | ZMQ transport and the MessagePack protocol to the engine core |
-| `vllm-cmd` (`vllm-rs`) | CLI entry points and process wiring |
+| `vllm-cmd` (`vllm-rs`) | CLI entry points and process wiring, and the frontend flags that other Rust applications embed |
 
 The remaining crates are tooling and infrastructure (`vllm-metrics`, `vllm-tracing`, `vllm-build-info`, `vllm-managed-engine`, `vllm-mock-engine`, `vllm-bench`). Check `Cargo.toml` for the current dependency graph before adding a cross-crate dependency.
 
@@ -67,7 +67,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 
 - A renderer keeps template text and client text apart and chooses how each is encoded per call (design principle 5), so a control-token spelling in user content stays text. Which added tokens client text may still match is a fact of the vocabulary: none at all when control tokens are not flagged special, only the non-special ones when those are ordinary text pieces. Segment boundaries follow the reference encoder.
 - Content the model produced and the client replays, such as malformed tool-call `arguments` in assistant history, is rendered best-effort rather than rejected, even when the model's reference encoder raises on it; a 400 here breaks every later turn of the conversation. Design principle 7 covers unimplemented request options, not replayed content.
-- JSON in prompts uses the template's separators and the workspace's standard serializer; do not emulate Python's float or repr spelling.
+- JSON in prompts uses the template's separators and the workspace's standard serializer; do not emulate Python's float or repr spelling. The exception is a renderer whose reference encoder writes floats as Python's `json.dumps` does (`renderer/python_json.rs`; the HF renderer too): it spells them the same way, so that tool-call arguments replayed in history keep the prefix cache.
 - Stop tokens come from the shared EOS resolution over the checkpoint's generation and tokenizer configs; a renderer adds no stop-token enforcement of its own.
 
 ## Parsers
@@ -91,7 +91,6 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 
 ## Coding Styles
 
-- Always use workspace dependencies for Cargo crates.
 - Split code into modules by what they own. Every new file, helper, wrapper, and parameter needs a responsibility you can name; inline helpers that only forward a call, and widen visibility only as far as actual callers require. A separate crate needs a heavy dependency to isolate or a real transport boundary; self-contained logic gets its own module in the crate that owns the concept, with its tests beside it.
 - When refactoring or reconstructing code, always preserve the original comments and documentation VERBATIM, if applicable.
 - If not specified, default to writing concise Rust documentation and comments that match the style of the existing codebase when generating code. Comments explain contracts, non-obvious invariants, and reasons; they do not narrate the code.
@@ -108,6 +107,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
     - Identify the failed operation and the offending value or resource (socket endpoint, file path, flag or environment variable) where safe to disclose. Add context at the layer that still knows it. When callers repeat the same context, put it in the shared operation so all callers get it by default.
     - Preserve the typed source when adding context. For repeated conversions with extra context, consider `thiserror_ext::ContextInto`. In application code already returning `anyhow::Result`, use `anyhow::Context`. Give context separate fields only when a caller needs to inspect them.
     - When turning an error with a possible source chain into a client message, log or trace field, use `as_report()` or `to_report_string()` from `thiserror_ext::AsReport`. A leaf error may use `Display`.
+    - Errors keep their full chain through every layer, the gRPC hop to a remote worker included; do not redact or replace the text on the way. Only the HTTP boundary decides what a client sees: `ApiError::to_error_response` runs the message through `sanitize_message`, as Python does, and logs use `to_unsanitized_error_response`.
     - HTTP handlers return `Result<Response, ApiError>` and propagate failures with `?`. Express "unsupported" with an existing typed error variant mapped at the boundary, not an `Option` stacked on a `Result`.
     - For `Error` variants that are primarily free-form text, prefer a struct variant with a `message: String` field. `thiserror_ext::Macro` will auto-derive `foo!(...)` and `bail_foo!(...)` helper macros from that shape.
         - Use `foo!(...)` when you need to construct an error value inside an expression, such as `Err(foo!(...))`, `.ok_or_else(|| foo!(...))`, or `Err::<(), _>(foo!(...))?`.
@@ -115,6 +115,18 @@ Upper stages may call the owner's check early to short-circuit before expensive 
         - If a variant has extra structured fields, prefer the generated macro form `foo!(field = value, "message")` rather than manually writing `Error::Foo { ... }`.
 - Currently the project is only targeting Unix-like platforms, so it's fine to use Unix-specific APIs without extra compatibility layers like `cfg(unix)`
 - Encode a rule that can be checked mechanically in `clippy.toml` or `deny.toml` rather than here; for example, `clippy.toml` disallows the locking Prometheus histogram.
+
+## Dependencies
+
+- Always use workspace dependencies for Cargo crates.
+- Cargo does not resolve to versions published less than 7 days ago (`.cargo/config.toml`); versions already in `Cargo.lock` stay valid. To take a newer one deliberately, such as a release from a publisher we trust or an urgent fix, raise the version in `Cargo.toml`, update only that crate, and say so in the PR description:
+
+    ```bash
+    CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow \
+      cargo update --manifest-path rust/Cargo.toml -p <crate> --precise <version>
+    ```
+
+    The variable covers everything the command resolves, so check the `Cargo.lock` diff for other new versions.
 
 ## Testing
 
