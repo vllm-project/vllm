@@ -63,7 +63,9 @@ def update_hc_sp_state(
     MoE SP always shards the stream, but only batches above the threshold use
     the AG-GEMM/GEMM-RS projections (`is_hc_sp_active`).
     """
-    active = is_sequence_parallel_active(enabled, full_num_tokens, min_tokens)
+    active = envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0 and is_sequence_parallel_active(
+        enabled, full_num_tokens, min_tokens
+    )
     sharded = always_sharded or active
     get_forward_context().additional_kwargs.update(
         hc_sp_active=active, hc_sp_sharded=sharded, full_num_tokens=full_num_tokens
