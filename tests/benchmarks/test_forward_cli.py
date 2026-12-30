@@ -681,6 +681,40 @@ def test_per_rank_cases(tmp_path):
         load_cases(str(path))
 
 
+def test_drafter_sync_covers_the_fullest_dp_rank(monkeypatch):
+    """With another batch on each DP rank, the drafter pads to the fullest rank's
+    requests and sees every rank's tokens, as in serving."""
+    from vllm.benchmarks.forward import speculator
+
+    num_reqs, num_tokens = [1, 4], [6, 24]
+
+    def all_reduce(counts):
+        return counts.copy_(torch.tensor([num_tokens, num_reqs]))
+
+    monkeypatch.setattr(
+        speculator, "get_dp_group", lambda: SimpleNamespace(cpu_all_reduce_=all_reduce)
+    )
+    for rank in range(2):
+        bench = object.__new__(speculator.DraftBench)
+        bench.runner = SimpleNamespace(
+            pcp_manager=None,
+            device="cpu",
+            dp_size=2,
+            dp_rank=rank,
+            req_states=SimpleNamespace(last_sampled_tokens=torch.zeros(4)),
+        )
+        batch = SimpleNamespace(
+            num_reqs=num_reqs[rank],
+            num_tokens_after_padding=num_tokens[rank],
+            num_draft_tokens_per_req=None,
+        )
+        bench.prepare(batch, context=None)
+        sync = bench.dp_sync_state
+        assert sync is not None
+        assert sync.num_reqs == 4
+        assert sync.num_tokens_across_dp.tolist() == num_tokens
+
+
 def test_bench_packed_kv_blocks():
     """Zero allocated blocks without corrupting neighboring layers or blocks."""
     spec = MLAAttentionSpec(
