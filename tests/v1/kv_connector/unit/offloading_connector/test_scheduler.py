@@ -2694,6 +2694,11 @@ def test_committed_set_must_be_readable_before_the_hit_is_reported():
     assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 10
     assert walk.call_count == 2
 
+    commit_hits.reset_mock()
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 10
+    commit_hits.assert_called_once()
+    assert walk.call_count == 3
+
 
 @pytest.mark.cpu_test
 def test_pending_chunk_inside_the_hit_defers_until_stored():
