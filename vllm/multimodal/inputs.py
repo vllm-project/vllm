@@ -81,7 +81,7 @@ which are treated as video embeddings;
 these are directly passed to the model without HF processing.
 """
 
-AudioItem: TypeAlias = Union[HfAudioItem, tuple[np.ndarray, float], "torch.Tensor"]
+AudioItem: TypeAlias = HfAudioItem | tuple[HfAudioItem, float]
 """
 Represents a single audio
 item, which can be passed to a HuggingFace `AudioProcessor`.

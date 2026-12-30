@@ -491,6 +491,20 @@ class TestMultiModalDataParserChannelNormalization:
         # Channel average of [1, 1, 1] and [-1, -1, -1] should be [0, 0, 0]
         np.testing.assert_array_almost_equal(audio_item, np.zeros(3))
 
+    @pytest.mark.parametrize("channels_first", [True, False])
+    def test_parser_normalizes_stereo_to_mono_by_default(self, channels_first):
+        """Models get mono audio without passing `target_channels`."""
+        from vllm.multimodal.parse import MultiModalDataParser
+
+        left = np.linspace(-1, 1, 1600, dtype=np.float32)
+        stereo = np.stack([left, 0.5 * left])
+        data = stereo if channels_first else stereo.T
+        result = MultiModalDataParser(target_sr=16000).parse_mm_data(
+            {"audio": [(data, 16000)]}
+        )["audio"]
+
+        np.testing.assert_allclose(result.get(0), 0.75 * left, rtol=1e-6)
+
     def test_parser_preserves_stereo_when_target_channels_none(self):
         """Parser should preserve stereo when target_channels=None."""
         from vllm.multimodal.parse import MultiModalDataParser
@@ -713,8 +727,7 @@ class TestAudioPipelineE2E:
         )
 
         # Process audio through the parser
-        # Note: Parser expects numpy, so we convert first (simulating real usage)
-        result = parser._parse_audio_data((stereo_torch.numpy(), 16000))
+        result = parser._parse_audio_data((stereo_torch, 16000))
         assert result is not None
         audio_output = result.get(0)
 

@@ -140,7 +140,6 @@ class JevProcessingInfo(BaseProcessingInfo):
     def get_data_parser(self) -> MultiModalDataParser:
         return MultiModalDataParser(
             target_sr=SAMPLING_RATE,
-            target_channels=1,
             # The reference decodes with FFmpeg, whose resampler PyAV wraps.
             audio_resample_method="pyav",
             expected_hidden_size=self._get_expected_hidden_size(),

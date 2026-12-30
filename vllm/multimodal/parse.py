@@ -647,7 +647,7 @@ class MultiModalDataParser:
             Defaults to torchaudio; models with specific needs may override
             (e.g. phi4mm uses scipy).
         target_channels (int, optional): Target number of audio channels.
-            If provided, normalizes audio to this many channels (e.g., 1 for mono).
+            Defaults to 1, since every audio model in vLLM takes mono audio.
             If None, audio channels are passed through unchanged.
         expected_hidden_size (int, optional): Expected hidden dimension for
             embedding inputs. If provided, validates that user-supplied
@@ -701,7 +701,7 @@ class MultiModalDataParser:
         self,
         *,
         target_sr: float | None = None,
-        target_channels: int | None = None,
+        target_channels: int | None = 1,
         audio_resample_method: Literal["pyav", "scipy", "soxr", "torchaudio"] = (
             "torchaudio"
         ),
@@ -737,7 +737,8 @@ class MultiModalDataParser:
         audio: AudioItem,
     ) -> tuple[np.ndarray, float | None]:
         if isinstance(audio, tuple):
-            return audio
+            data, sr = audio
+            return self._get_audio_with_sr(data)[0], sr
         if isinstance(audio, list):
             return np.array(audio), None
         if isinstance(audio, np.ndarray):
