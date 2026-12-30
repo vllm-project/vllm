@@ -216,10 +216,10 @@ def _resolve_kda_prefill_conv(
     the stock kernel casts its input to the conv-state dtype before
     multiplying and the planar kernel does not, so other pairings can round
     differently). "auto" (the
-    default) takes the planar kernel on SM10x devices, where its dispatch
-    guard was calibrated, when that pairing holds, and `causal_conv1d_fn`
-    otherwise; "planar" forces it on any CUDA device and raises if it cannot
-    run. `conv` comes from `additional_config.kda_prefill_conv`."""
+    default) takes the planar kernel on SM80+ CUDA devices when that pairing
+    holds, and `causal_conv1d_fn` otherwise; "planar" forces it on any CUDA
+    device and raises if it cannot run. `conv` comes from
+    `additional_config.kda_prefill_conv`."""
     if conv not in ("auto", "causal_conv1d", "planar"):
         raise ValueError(
             f"Unsupported KDA prefill conv {conv!r}: "
@@ -236,7 +236,7 @@ def _resolve_kda_prefill_conv(
     if conv == "auto":
         if (
             current_platform.is_cuda()
-            and current_platform.is_device_capability_family(100)
+            and current_platform.has_device_capability(80)
             and conv_size == 4
             and pairing_ok
         ):
@@ -777,7 +777,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         works channel-major and, transposed back, yields the merged `[T, 3P]`
         tensor, so q, k and v are column slices of it;
         `causal_conv1d_planar` (`kda_prefill_conv` planar, the default on
-        SM10x) returns
+        SM80+) returns
         `[3, T, P]`, so each is dense and a consumer that needs contiguous
         inputs (the Triton chunk path) copies nothing.
 
