@@ -121,6 +121,10 @@ class CPUOffloadingManager(OffloadingManager):
         # Chunks a fatal store may still write to. They are out of the pool and
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
+        # Chunks of transfers still in flight at a cache reset, grouped by
+        # reset_id and mapped from physical chunk_id to OffloadKey so
+        # on_reset_flushed() quarantines only fatal keys from that reset.
+        self._reset_held_chunks: dict[int, dict[int, OffloadKey]] = {}
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
@@ -983,14 +987,30 @@ class CPUOffloadingManager(OffloadingManager):
         return False
 
     @override
-    def reset_cache(self) -> None:
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
         """Clear all cached chunks. Keep `counts`: it is admission history
         keyed by content, which a reset does not invalidate."""
+        # Hold chunks of transfers still in flight at the reset off the free
+        # list until on_reset_flushed(), so neither new stores nor promotions
+        # reuse them while workers may still read or write them. Keep any
+        # chunks already held from earlier unflushed resets.
+        if flushed_keys:
+            assert reset_id not in self._reset_held_chunks, (
+                f"Overlapping reset reused active reset_id {reset_id}"
+            )
+            held_for_reset: dict[int, OffloadKey] = {}
+            for key in flushed_keys:
+                chunk = self._policy.get(key)
+                assert chunk is not None, f"Flushed chunk {key!r} not found"
+                for slot_id in self._chunk_slots.get(chunk.chunk_id, (chunk.chunk_id,)):
+                    held_for_reset[slot_id] = key
+            self._reset_held_chunks[reset_id] = held_for_reset
+
         # Clear ALL chunks unconditionally. The scheduler's _stale_job_threshold
         # guarantees that complete_load / complete_store are never called for
-        # pre-reset jobs, so no lazy cleanup is needed. The scheduler also
-        # flushes in-flight load job IDs to the workers before any new stores
-        # can begin, preventing a cross-direction data race on reused offload chunk IDs.
+        # pre-reset jobs, so no lazy cleanup is needed.
         self._policy.clear()
         self._request_accesses = {
             req_id: _RequestCacheAccess(
@@ -1006,13 +1026,33 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
 
-        # Quarantined chunks stay allocated: a failed write may still touch them.
+        # Quarantined and reset-held slots stay out of the pool until safe.
         self._chunk_slots.clear()
+        held = set(self._quarantined_chunk_ids)
+        for chunks in self._reset_held_chunks.values():
+            held.update(chunks)
         self._free_list = [
             chunk_id
             for chunk_id in reversed(range(self._num_allocated_chunks))
-            if chunk_id not in self._quarantined_chunk_ids
+            if chunk_id not in held
         ]
+
+    @override
+    def on_reset_flushed(
+        self, fatal_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
+        reset_chunks = self._reset_held_chunks.pop(reset_id, None)
+        if not reset_chunks:
+            return
+        fatal = set(fatal_keys)
+        released: list[int] = []
+        for chunk_id, key in reset_chunks.items():
+            if key in fatal:
+                self._quarantined_chunk_ids.add(chunk_id)
+            else:
+                released.append(chunk_id)
+        if released:
+            self._free_list.extend(sorted(released, reverse=True))
 
     def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
         """Fail pending writes without returning their chunks to the pool.
@@ -1082,10 +1122,12 @@ class CPUOffloadingManager(OffloadingManager):
     def get_stats(self) -> OffloadingStats | None:
         stats, self._chunk_stats = self._chunk_stats, OffloadingStats()
 
+        num_reset_held = sum(len(chunks) for chunks in self._reset_held_chunks.values())
         resident = (
             self._num_allocated_chunks
             - len(self._free_list)
             - len(self._quarantined_chunk_ids)
+            - num_reset_held
         )
         # Compute cache usage.
         num_used = resident - self._num_evictable_cache_chunks
