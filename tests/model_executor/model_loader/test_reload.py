@@ -1865,26 +1865,25 @@ class TestModelHookOnSplitLoad:
 
 
 def test_meta_initialized_model_layerwise_reload():
-    """Models built on meta via `runtime_scratch_device` reload cleanly.
+    """Models built on meta with pre-processed weights reload cleanly.
 
     Covers:
-    - `record_metadata_for_reloading` resolves `restore_device` from
-      `runtime_scratch_device` instead of recording `meta`.
+    - `record_metadata_for_reloading` records an explicit `restore_device`
+      instead of `meta`.
     - Meta storage identity distinguishes independent non-persistent buffers
       from parameter-alias non-persistent buffers (e.g. `MambaMixer2.conv_weights`).
     - `_register_processed_tensors` preserves `persistent=False` and custom
       loader attributes (e.g. `weight_loader`, `output_dim`) on `SKIP_TENSORS`
       such as `bias`.
-    - `reset_layerwise_reload_state` clears online-processing state left open
-      during meta init so subsequent layerwise reload is not skipped.
+    - `initialize_online_processing` is a no-op under `weights_already_processed()`
+      so subsequent layerwise reload is not left armed.
     """
     from vllm.model_executor.model_loader.reload.layerwise import (
         get_layerwise_info,
         initialize_online_processing,
-        reset_layerwise_reload_state,
     )
     from vllm.model_executor.model_loader.utils import _register_processed_tensors
-    from vllm.model_executor.utils import runtime_scratch_device, set_weight_attrs
+    from vllm.model_executor.utils import set_weight_attrs, weights_already_processed
 
     class _MetaInitModel(torch.nn.Module):
         def __init__(self) -> None:
@@ -1918,14 +1917,15 @@ def test_meta_initialized_model_layerwise_reload():
                 loader(param, tensor, *extra)
 
     target_device = torch.device("cpu")
-    with torch.device("meta"), runtime_scratch_device(target_device):
+    with torch.device("meta"), weights_already_processed():
         model = _MetaInitModel()
-        record_metadata_for_reloading(model)
-        # Simulate online quantization leaving layerwise loading open on init.
+        record_metadata_for_reloading(model, restore_device=target_device)
+        # Simulate online quantization during pre-processed meta init.
         initialize_online_processing(model)
 
     info = get_layerwise_info(model)
     assert info.restore_device == target_device
+    assert not info.can_load()
     assert "ephemeral" in info.restore_metadata[1]
     assert "conv_weights" not in info.restore_metadata[1]
     assert "bias" not in info.restore_metadata[0]
@@ -1948,7 +1948,6 @@ def test_meta_initialized_model_layerwise_reload():
         }
     }
     _register_processed_tensors(model, processed, manifest, aliases={})
-    reset_layerwise_reload_state(model)
 
     assert "ephemeral" in model._non_persistent_buffers_set
     assert "conv_weights" in model._non_persistent_buffers_set

@@ -11,7 +11,7 @@ from pydantic import TypeAdapter
 
 from vllm.preload.ipc_backends.base import TensorKind, storage_bytes
 from vllm.preload.protocol import WeightCacheKey
-from vllm.preload.utils import EXPORTED_MODEL_ATTRS, collect_tensors
+from vllm.preload.utils import EXPORTED_MODEL_ATTRS
 
 
 class WeightsSeedPayload(TypedDict):
@@ -115,31 +115,28 @@ def _storage_key(storage: torch.UntypedStorage) -> tuple[torch.device, int]:
     return (storage.device, storage.data_ptr())
 
 
-def _same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return a is b or (
-        a.dtype == b.dtype
-        and a.shape == b.shape
-        and a.stride() == b.stride()
-        and a.storage_offset() == b.storage_offset()
-        and (
-            a.numel() == 0
-            or _storage_key(a.untyped_storage()) == _storage_key(b.untyped_storage())
-        )
-    )
-
-
 def resolve_inplace_buffers(
-    model: torch.nn.Module,
+    tensors: Mapping[str, torch.Tensor],
+    kinds: Mapping[str, str],
+    target_aliases: Mapping[str, str],
     manifest: Mapping[str, Any],
     device: torch.device,
     aliases: Mapping[str, str] | None = None,
-) -> tuple[list[torch.Tensor], int]:
-    """Validate `manifest` against `model` and map each storage 1:1 to a buffer."""
-    aliases = aliases or {}
+) -> list[torch.Tensor]:
+    """Validate `manifest` against model tensors and map each storage 1:1."""
     storages = manifest["storages"]
     views = manifest["tensors"]
+    peer_views = dict(views)
+    for alias_name, canonical_name in (aliases or {}).items():
+        if canonical_name not in views:
+            raise RuntimeError(
+                f"Peer alias {alias_name!r} references missing canonical "
+                f"tensor {canonical_name!r}"
+            )
+        if alias_name in peer_views:
+            raise RuntimeError(f"Duplicate peer alias {alias_name!r}")
+        peer_views[alias_name] = views[canonical_name]
 
-    tensors, kinds, target_aliases = collect_tensors(model)
     live = dict(tensors)
     required_params = {n for n, k in kinds.items() if k != "buffer"}
     for alias_name, canonical_name in target_aliases.items():
@@ -147,7 +144,7 @@ def resolve_inplace_buffers(
         if canonical_name in required_params:
             required_params.add(alias_name)
 
-    missing = sorted(required_params - set(views) - set(aliases))
+    missing = sorted(required_params - set(peer_views))
     if missing:
         preview = ", ".join(missing[:5])
         suffix = "..." if len(missing) > 5 else ""
@@ -163,7 +160,7 @@ def resolve_inplace_buffers(
 
     names_by_storage: list[set[str]] = [set() for _ in storages]
     storage_targets: list[torch.UntypedStorage | None] = [None] * len(storages)
-    for name, view in views.items():
+    for name, view in peer_views.items():
         dst = live.get(name)
         if dst is None:
             raise RuntimeError(f"Model is missing tensor {name!r} from peer manifest")
@@ -206,23 +203,8 @@ def resolve_inplace_buffers(
                     f"In-place reload storage layout mismatch for {name!r}"
                 )
 
-    for alias_name, canonical_name in aliases.items():
-        view = views.get(canonical_name)
-        if view is None:
-            raise RuntimeError(
-                f"Peer alias {alias_name!r} references missing canonical "
-                f"tensor {canonical_name!r}"
-            )
-        alias_t = live.get(alias_name)
-        if alias_t is None or not _same_tensor_view(alias_t, live[canonical_name]):
-            raise RuntimeError(
-                f"Model alias {alias_name!r} does not match {canonical_name!r}"
-            )
-        names_by_storage[view["storage"]].add(alias_name)
-
     buffers: list[torch.Tensor] = []
     used_storages: set[tuple[torch.device, int]] = set()
-    copied = 0
     for idx, (storage, target) in enumerate(
         zip(storages, storage_targets, strict=True)
     ):
@@ -242,9 +224,8 @@ def resolve_inplace_buffers(
             )
         used_storages.add(key)
         buffers.append(storage_bytes(target))
-        copied += 1
 
-    return buffers, copied
+    return buffers
 
 
 def allocate_storage(storage: Mapping[str, Any], device: torch.device) -> torch.Tensor:

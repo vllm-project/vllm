@@ -26,9 +26,6 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
-from vllm.model_executor.model_loader.reload.layerwise import (
-    reset_layerwise_reload_state,
-)
 from vllm.model_executor.model_loader.reload.meta import SKIP_MODULES, SKIP_TENSORS
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
@@ -108,13 +105,18 @@ def initialize_model(
 
     signatures = inspect.signature(model_class.__init__)
     all_params = [param.name for param in signatures.parameters.values()]
+    restore_device = (
+        resolve_load_device(vllm_config.load_config, vllm_config)
+        if torch.get_default_device().type == "meta"
+        else None
+    )
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             build_target_embed_for_drafter(model, vllm_config, prefix)
             maybe_offload_embeddings(model, prefix)
-            record_metadata_for_reloading(model)
+            record_metadata_for_reloading(model, restore_device=restore_device)
             return model
 
     msg = (
@@ -147,7 +149,7 @@ def initialize_model(
     with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
         model = model_class(**kwargs)
         maybe_offload_embeddings(model, prefix)
-        record_metadata_for_reloading(model)
+        record_metadata_for_reloading(model, restore_device=restore_device)
 
     return model
 
@@ -522,9 +524,8 @@ def build_model_from_processed_weights(
     load_config: LoadConfig,
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
-    target_device, device_index = _load_device(load_config, vllm_config)
-    resolved_device = torch.device(target_device.type, device_index)
-    with set_default_torch_dtype(model_config.dtype):
+    resolved_device = resolve_load_device(load_config, vllm_config)
+    with set_default_torch_dtype(model_config.dtype), weights_already_processed():
         with torch.device("meta"), runtime_scratch_device(resolved_device):
             model = initialize_model(
                 vllm_config=vllm_config,
@@ -536,27 +537,25 @@ def build_model_from_processed_weights(
         # Flags that load_weights would have set (e.g. EAGLE ownership of
         # embed_tokens / lm_head); the source ran it, this process did not.
         apply_exported_model_attrs(model, attrs)
-        with weights_already_processed():
-            process_weights_after_loading(model, model_config, target_device)
+        process_weights_after_loading(model, model_config, resolved_device)
         _materialize_remaining_meta_tensors(model, resolved_device)
-        reset_layerwise_reload_state(model)
     return model.eval()
 
 
-def _load_device(
+def resolve_load_device(
     load_config: LoadConfig, vllm_config: VllmConfig
-) -> tuple[torch.device, int]:
-    device_config = vllm_config.device_config
+) -> torch.device:
     load_device = (
-        device_config.device if load_config.device is None else load_config.device
+        vllm_config.device_config.device
+        if load_config.device is None
+        else load_config.device
     )
     target_device = torch.device(load_device)
-    device_index = (
-        target_device.index
-        if target_device.index is not None
-        else torch.accelerator.current_device_index()
-    )
-    return target_device, device_index
+    if target_device.type == "cpu":
+        return torch.device("cpu")
+    if target_device.index is not None:
+        return target_device
+    return torch.device(target_device.type, torch.accelerator.current_device_index())
 
 
 def _register_processed_tensors(

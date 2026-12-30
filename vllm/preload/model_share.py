@@ -35,7 +35,11 @@ from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
 from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
 from vllm.preload.weight_seed.seed import WeightShardSeed
-from vllm.preload.weight_seed.utils import WeightsSeedPayload, build_manifest
+from vllm.preload.weight_seed.utils import (
+    WeightsSeedPayload,
+    build_manifest,
+    resolve_inplace_buffers,
+)
 from vllm.tracing import instrument
 
 logger = init_logger(__name__)
@@ -220,18 +224,6 @@ class ModelShareEngine:
             or self.seed.state is not None
         )
 
-    def _resolve_device(self) -> torch.device:
-        from vllm.model_executor.model_loader.utils import _load_device
-
-        target_device, device_index = _load_device(
-            self.vllm_config.load_config, self.vllm_config
-        )
-        return (
-            torch.device("cpu")
-            if target_device.type == "cpu"
-            else torch.device(target_device.type, device_index)
-        )
-
     @contextmanager
     def _fetch_lease(self) -> Generator[WeightsSeedPayload, None, None]:
         payload = self.transport.fetch(self.seed, None)
@@ -253,7 +245,10 @@ class ModelShareEngine:
     def reload_weights(self, model: torch.nn.Module) -> None:
         """Reload this rank's post-processed weights in place from the peer."""
         from vllm.model_executor.model_loader.reload import unwrapped_lora
-        from vllm.model_executor.model_loader.utils import process_weights_after_loading
+        from vllm.model_executor.model_loader.utils import (
+            process_weights_after_loading,
+            resolve_load_device,
+        )
         from vllm.model_executor.utils import weights_already_processed
 
         if self.is_exporting:
@@ -262,19 +257,23 @@ class ModelShareEngine:
             self.vllm_config, self.model_config, is_draft=self.is_draft
         )
         wait_for_async_model_load(model)
-        device = self._resolve_device()
+        device = resolve_load_device(self.vllm_config.load_config, self.vllm_config)
 
         with unwrapped_lora(model):
             check_ipc_quant_support(model)
             with self._fetch_lease() as payload:
-                mover = get_mover(payload["seed"]["backend"])
-                mover.fill_into(
-                    model,
-                    payload["manifest"],
-                    payload["seed"],
+                manifest, seed = payload["manifest"], payload["seed"]
+                mover = get_mover(seed["backend"])
+                tensors, kinds, target_aliases = collect_tensors(model)
+                buffers = resolve_inplace_buffers(
+                    tensors,
+                    kinds,
+                    target_aliases,
+                    manifest,
                     device,
-                    aliases=payload.get("aliases") or {},
+                    payload.get("aliases"),
                 )
+                mover.fill_into(manifest, seed, buffers)
 
             apply_exported_model_attrs(model, payload.get("attrs") or {})
             with weights_already_processed():

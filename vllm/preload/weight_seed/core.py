@@ -15,7 +15,6 @@ from vllm.preload.weight_seed.utils import (
     allocate_storage,
     manifest_nbytes,
     rebuild_tensors,
-    resolve_inplace_buffers,
 )
 
 if TYPE_CHECKING:
@@ -183,16 +182,13 @@ class WeightMover(ABC):
 
     def fill_into(
         self,
-        model: torch.nn.Module,
         manifest: Mapping[str, Any],
         seed: Mapping[str, Any],
-        device: torch.device,
-        *,
-        aliases: Mapping[str, str] | None = None,
-    ) -> int:
-        """Copy the source's storages in place into `model`'s existing buffers."""
+        buffers: list[torch.Tensor],
+    ) -> None:
+        """Copy the source's storages in place into existing `buffers`."""
         started = time.perf_counter()
-        buffers, non_empty = resolve_inplace_buffers(model, manifest, device, aliases)
+        non_empty = sum(b.nbytes > 0 for b in buffers)
         if non_empty:
             for sync_dev in {
                 b.device for b in buffers if b.nbytes and b.device.type != "cpu"
@@ -209,7 +205,6 @@ class WeightMover(ABC):
             elapsed,
             total_gib / max(elapsed, 1e-9),
         )
-        return non_empty
 
     def release(self) -> None:
         """Drop source-side state for the weights the daemon is releasing."""
