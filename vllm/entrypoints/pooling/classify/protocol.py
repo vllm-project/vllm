@@ -55,7 +55,7 @@ ClassificationRequest: TypeAlias = Annotated[
 class ClassificationData(OpenAIBaseModel):
     index: int
     label: str | None
-    probs: list[float]
+    probs: list[float | None]
     num_classes: int
 
 

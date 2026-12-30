@@ -177,6 +177,8 @@ async def test_rerank_api_texts(server: RemoteOpenAIServer):
     paris_result = next(r for r in rerank.results if r.index == 1)
     brazil_result = next(r for r in rerank.results if r.index == 0)
 
+    assert paris_result.relevance_score is not None
+    assert brazil_result.relevance_score is not None
     assert paris_result.relevance_score > brazil_result.relevance_score
 
 

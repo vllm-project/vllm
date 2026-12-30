@@ -46,6 +46,8 @@ async def test_score_api_query_text_vs_docs_image(server: RemoteOpenAIServer):
     assert scores.id is not None
     assert scores.data is not None
     assert len(scores.data) == 2
+    assert scores.data[0].score is not None
+    assert scores.data[1].score is not None
     assert scores.data[0].score > scores.data[1].score
 
 
@@ -72,6 +74,8 @@ async def test_score_api_query_text_vs_docs_mix(server: RemoteOpenAIServer):
     assert scores.id is not None
     assert scores.data is not None
     assert len(scores.data) == 2
+    assert scores.data[0].score is not None
+    assert scores.data[1].score is not None
     assert scores.data[0].score > scores.data[1].score
 
 
@@ -99,6 +103,8 @@ async def test_score_api_query_image_vs_docs_text(server: RemoteOpenAIServer):
     assert scores.id is not None
     assert scores.data is not None
     assert len(scores.data) == 2
+    assert scores.data[0].score is not None
+    assert scores.data[1].score is not None
     assert scores.data[0].score > scores.data[1].score
 
 
@@ -129,6 +135,8 @@ async def test_rerank_api_query_text_vs_docs_image(server: RemoteOpenAIServer):
     red_result = next(r for r in rerank.results if r.index == 0)
     blue_result = next(r for r in rerank.results if r.index == 1)
 
+    assert red_result.relevance_score is not None
+    assert blue_result.relevance_score is not None
     assert red_result.relevance_score > blue_result.relevance_score
 
 
@@ -159,6 +167,8 @@ async def test_rerank_api_query_text_vs_docs_mix(server: RemoteOpenAIServer):
     result0 = next(r for r in rerank.results if r.index == 0)
     result1 = next(r for r in rerank.results if r.index == 1)
 
+    assert result0.relevance_score is not None
+    assert result1.relevance_score is not None
     assert result0.relevance_score > result1.relevance_score
 
 
@@ -190,4 +200,6 @@ async def test_rerank_api_query_image_vs_docs_text(server: RemoteOpenAIServer):
     result0 = next(r for r in rerank.results if r.index == 0)
     result1 = next(r for r in rerank.results if r.index == 1)
 
+    assert result0.relevance_score is not None
+    assert result1.relevance_score is not None
     assert result0.relevance_score > result1.relevance_score

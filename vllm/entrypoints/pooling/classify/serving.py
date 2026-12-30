@@ -4,9 +4,10 @@
 from typing import TypeAlias
 
 import numpy as np
-from fastapi.responses import JSONResponse
+from fastapi.responses import Response
 
 from vllm.entrypoints.serve.engine.protocol import UsageInfo
+from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.outputs import ClassificationOutput
 
 from ..base.serving import PoolingServing
@@ -30,7 +31,7 @@ class ServingClassification(PoolingServing):
     def _build_response(
         self,
         ctx: ClassificationServeContext,
-    ) -> JSONResponse:
+    ) -> Response:
         id2label = getattr(self.model_config.hf_config, "id2label", {})
         num_prompt_tokens = 0
         items: list[ClassificationData] = []
@@ -38,8 +39,12 @@ class ServingClassification(PoolingServing):
             classify_res = ClassificationOutput.from_base(final_res.outputs)
 
             probs = classify_res.probs
-            predicted_index = int(np.argmax(probs))
-            label = id2label.get(predicted_index)
+            # Non-finite probs are returned as null, so they can't be the label.
+            finite = np.isfinite(probs)
+            label = None
+            if finite.any():
+                predicted_index = int(np.argmax(np.where(finite, probs, -np.inf)))
+                label = id2label.get(predicted_index)
 
             item = ClassificationData(
                 index=idx,
@@ -65,4 +70,4 @@ class ServingClassification(PoolingServing):
             usage=usage,
         )
 
-        return JSONResponse(content=response.model_dump())
+        return create_json_response(response)
