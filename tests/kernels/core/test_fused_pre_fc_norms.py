@@ -32,8 +32,8 @@ TOLS = {
 }
 
 requires_cuda = pytest.mark.skipif(
-    not current_platform.is_cuda(),
-    reason="fused pre-fc norms Triton kernel requires a CUDA device",
+    not current_platform.is_cuda_alike(),
+    reason="fused pre-fc norms Triton kernel requires a CUDA or ROCm device",
 )
 
 
