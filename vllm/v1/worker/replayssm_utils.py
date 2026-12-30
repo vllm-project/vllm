@@ -61,6 +61,7 @@ def assign_replayssm_decode_planners(
     _bind_replayssm_rand_seeds(forward_context, seeded)
     if request_trackers is not None:
         assert ring_indices is not None
+        from vllm.model_executor.layers.mamba.replay_ring import ReplayPageSpec
         from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
         leaders = []
@@ -74,9 +75,15 @@ def assign_replayssm_decode_planners(
             ):
                 raise ValueError(f"Invalid ReplaySSM ring group {gid}")
             indices = ring_indices[len(leaders)]
-            for name in group.layer_names:
-                forward_context[name].indices = indices
-                ring_names.remove(name)
+            for name, spec in group.kv_cache_specs.items():
+                ring = forward_context[name]
+                names = [name]
+                if isinstance(spec, ReplayPageSpec):
+                    names = list(spec.components)
+                    ring.bind_page(spec, forward_context)
+                for member in names:
+                    forward_context[member].indices = indices
+                    ring_names.remove(member)
             leaders.append(group.layer_names[0])
         if ring_names or not leaders:
             raise ValueError(f"Incomplete ReplaySSM ring groups: {ring_names}")
@@ -750,7 +757,9 @@ def prepare_replay_indices(
             continue
         ring_blocks = metadata[name]
         assert ring_blocks.is_contiguous() and len(ring_blocks) >= len(idx_mapping)
-        spec_mask = state.spec_sequence_masks if state.num_prefills else None
+        spec_mask = (
+            getattr(state, "spec_sequence_masks", None) if state.num_prefills else None
+        )
         _stage_replay_indices[(1,)](
             idx_mapping,
             ring_blocks,

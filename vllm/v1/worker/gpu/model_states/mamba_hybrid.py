@@ -145,10 +145,14 @@ class MambaHybridModelState(DefaultModelState):
         # Earlier columns may be evicted. Only the last matched column
         # must hold a checkpoint in every Mamba group.
         blocks = req.block_ids
+        # KV sizing redirects the entire synthetic prefix to the null block.
+        min_id = (
+            NULL_BLOCK_ID if self._block_tables.redirect_writes_to_null_block else 1
+        )
         return self._mamba_ctx is not None and all(
             gid < len(blocks)
             and state_idx < len(blocks[gid])
-            and blocks[gid][state_idx] > NULL_BLOCK_ID
+            and blocks[gid][state_idx] >= min_id
             for gid in self._mamba_ctx.mamba_group_ids
         )
 
@@ -176,6 +180,7 @@ class MambaHybridModelState(DefaultModelState):
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
+        self._block_tables = block_tables
         if self.vllm_config.use_request_replay and self._replay_indices is None:
             from vllm.model_executor.layers.mamba.replay_ring import ReplayRingSpec
 

@@ -501,6 +501,12 @@ def run_context_prefill_warmup(
     # Leave room for a sampled token after the prompt; and no request needs
     # more context than the step does.
     context_len = min(model_runner.max_model_len - query_len - 1, num_context_tokens)
+    if model_runner.use_request_replay:
+        # A prefix hit must end at a local ReplaySSM checkpoint.
+        alignment = model_runner.kv_cache_config.cache_hit_alignment_tokens
+        if alignment is None:
+            return False
+        context_len -= context_len % alignment
     if model_runner.is_pooling_model or context_len <= 0:
         return False
 

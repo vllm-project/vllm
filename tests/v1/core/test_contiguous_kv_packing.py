@@ -1050,3 +1050,51 @@ def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
     assert pool.get_num_free_blocks() == 4
     with pytest.raises(ValueError, match="requires 2080 bytes, available 2064 bytes"):
         append_replay_groups([], layers, 2064)
+
+
+@pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
+def test_replay_page_preserves_layer_stride_and_separates_members(layout):
+    from vllm.model_executor.layers.mamba.replay_ring import ReplayRing
+    from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
+
+    config = _mock_vllm_config(layout)
+    config.use_request_replay = True
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.compilation_config.static_forward_context = {}
+    groups = [_uniform_group({"attn0": _full(), "attn1": _full()})]
+    before = get_kv_cache_config_from_groups(config, groups.copy(), NUM_BLOCKS)
+    page = _full().page_size_bytes
+    rings = [
+        ReplayRing(
+            config,
+            f"layers.{i}",
+            "dkg",
+            ((2, 20, 8), (1, 20, 8), (2, 20)),
+            (torch.float32,) * 3,
+        )
+        for i in range(7)
+    ]
+    layers = {r.prefix: r.get_kv_cache_config(config) for r in rings}
+    layers.update({n: full_layer(_full()) for n in ("attn0", "attn1")})
+    workers = [layers, layers.copy()]
+    groups = get_global_kv_cache_groups(config, workers)
+    for worker in workers:
+        assert {n for group in groups for n in group.layer_names} == worker.keys()
+    pages = {n: layers[n] for group in groups[1:] for n in group.layer_names}
+    assert [len(g.layer_names) for g in groups] == [2, 2, 1]
+    after = get_kv_cache_config_from_groups(config, groups, NUM_BLOCKS)
+    assert before.kv_cache_tensors[0] == after.kv_cache_tensors[0]
+    assert after.transfer_group_ids == after.prefix_cacheable_group_ids == (0,)
+    bound = _bind(after, layout)
+    context = config.compilation_config.static_forward_context
+    for name, layer_config in pages.items():
+        leader = context[name]
+        leader.bind_kv_cache(bound[name])
+        leader.bind_page(layer_config.spec, context)
+    for i, ring in enumerate(rings):
+        slot = i // 6 + 1
+        for tensor in ring.kv_cache:
+            assert tensor.stride(0) * tensor.element_size() == page
+            tensor[slot].fill_(i + 1)
+    for i, ring in enumerate(rings):
+        assert all(torch.all(t[i // 6 + 1] == i + 1) for t in ring.kv_cache)
