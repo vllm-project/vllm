@@ -341,6 +341,32 @@ def test_chunk_without_room_can_end_past_the_hit():
     _run("full/full8", 16, 8, cpu_chunks=4)
 
 
+def test_promotion_that_loses_its_room_is_planned_again():
+    """A store in the step that commits a hit takes 8 of the CPU tier's 12 chunks
+    before the hit's 8 promotions claim theirs. The hit still loads, once the
+    store lands."""
+    on_schedule_end = TieringOffloadingManager.on_schedule_end
+    writer = ReqContext("writer")
+    keys = [make_offload_key(bytes([i]), 0) for i in range(8)]
+    positions = [BS * (i + 1) for i in range(8)]
+    trigger = StoreTrigger.ON_PREEMPTION
+
+    def store_in_the_first_step(self, context):
+        if writer.req_id in self._req_state:
+            return on_schedule_end(self, context)
+        self.on_new_request(writer)
+        output = self.prepare_store(keys, positions, writer, trigger=trigger)
+        assert output is not None and output.keys_to_store == keys
+        on_schedule_end(self, context)
+        self.complete_store(keys, positions, writer, trigger=trigger)
+        return True
+
+    with patch.object(
+        TieringOffloadingManager, "on_schedule_end", store_in_the_first_step
+    ):
+        _run("full", 8, 32)
+
+
 def test_promoted_hit_reports_its_secondary_tier():
     """Chunks promoted while the request waits count as secondary-tier hits."""
     get_hit_sources = OffloadingConnectorScheduler.get_external_cache_hit_sources
