@@ -250,6 +250,14 @@ async def test_reads_slice_each_head(jev_context):
         (
             {
                 "questions": {
+                    "q": {"type": "noul", "instructions": "<decide_streaming>"}
+                }
+            },
+            "decision tokens",
+        ),
+        (
+            {
+                "questions": {
                     "q": {
                         "type": "noul",
                         "instructions": "X?",

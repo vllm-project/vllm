@@ -373,7 +373,7 @@ mod tests {
             [Prompt::TokenIds(vec![1]), Prompt::TokenIds(vec![2, 3])]
         );
         // Like Python, a batch does not mix texts and token IDs.
-        assert!(prompts(json!(["a", [1]])).is_err());
+        prompts(json!(["a", [1]])).unwrap_err();
     }
 
     /// Python declares these fields `bool | None`, so an explicit `null` means

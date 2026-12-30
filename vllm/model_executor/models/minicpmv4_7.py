@@ -17,7 +17,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalFieldConfig
 from vllm.utils.torch_utils import token_ids_to_tensor
 
-from .minicpmv import MiniCPMVDummyInputsBuilder
+from .minicpmv import _I, MiniCPMVDummyInputsBuilder
 from .minicpmv4_6 import (
     MiniCPMV4_6ForConditionalGeneration,
     MiniCPMV4_6MultiModalProcessor,
@@ -61,7 +61,7 @@ class MiniCPMV4_7ProcessingInfo(MiniCPMV4_6ProcessingInfo):
         return super().get_image_max_slice_num()
 
 
-class MiniCPMV4_7MultiModalProcessor(MiniCPMV4_6MultiModalProcessor):
+class MiniCPMV4_7MultiModalProcessor(MiniCPMV4_6MultiModalProcessor[_I]):
     def _get_mm_fields_config(
         self,
         hf_inputs,
@@ -196,7 +196,7 @@ class MiniCPMV4_7ForConditionalGeneration(MiniCPMV4_6ForConditionalGeneration):
         if (
             not getattr(self, "_uses_canvas_mrope", False)
             or self._canvas_special_ids is None
-            or not mm_features
+            or not any(f.modality in ("image", "video") for f in mm_features)
         ):
             return _sequential_positions(seq_len), 0
 

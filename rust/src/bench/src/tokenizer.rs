@@ -250,7 +250,10 @@ pub async fn load_tokenizer(
 
     // 1. Try local HuggingFace tokenizer (tokenizer.json)
     match try_load_local(model_id).await {
-        Ok(tok) => {
+        Ok(mut tok) => {
+            // Like the server, ignore the truncation and padding stored in `tokenizer.json`.
+            tok.with_truncation(None).expect("clearing truncation cannot fail");
+            tok.with_padding(None);
             tracing::info!(
                 model = model_id,
                 kind = "local",
@@ -361,6 +364,8 @@ async fn try_load_local(model_id: &str) -> Result<Tokenizer> {
 
 #[cfg(test)]
 mod tests {
+    use tokenizers::{PaddingParams, PaddingStrategy, TruncationParams};
+
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -381,5 +386,23 @@ mod tests {
             let _ = tx.send(tokenizer.block_on(async { Ok(2) }));
         });
         assert_eq!(rx.await.unwrap().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_load_tokenizer_ignores_stored_truncation_and_padding() {
+        let dir = std::env::temp_dir().join(format!("vllm-bench-tokenizer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stored = serde_json::json!({
+            "truncation": TruncationParams { max_length: 4, ..Default::default() },
+            "padding": PaddingParams { strategy: PaddingStrategy::Fixed(4), ..Default::default() },
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "vocab": {"[UNK]": 0, "a": 1}, "unk_token": "[UNK]"}
+        });
+        std::fs::write(dir.join("tokenizer.json"), stored.to_string()).unwrap();
+
+        let tokenizer = load_tokenizer(dir.to_str().unwrap(), false, None).await.unwrap();
+        assert_eq!(tokenizer.encode("a a a a a a", false).unwrap(), [1; 6]);
+        assert_eq!(tokenizer.encode("a", false).unwrap(), [1]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
