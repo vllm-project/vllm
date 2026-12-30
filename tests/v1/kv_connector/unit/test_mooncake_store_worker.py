@@ -86,6 +86,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler impor
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     maybe_convert_block_hash,
@@ -3105,19 +3106,21 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
         assert connector().get_handshake_metadata() is None
     owner = connector()
     metadata = owner.get_handshake_metadata()
-    assert metadata is not None
+    assert isinstance(metadata, worker._StoreLookup)
     scheduler = connector(KVConnectorRole.SCHEDULER)
-
-    def report(block_size, partial):
-        scheduler.bind_kv_cache_manager(
-            MagicMock(hash_block_size=block_size, enable_partial_hash_hits=partial)
+    scheduler.bind_kv_cache_manager(
+        KVCacheManager(
+            kv_config, max_model_len=3200, scheduler_block_size=800, hash_block_size=400
         )
-        scheduler.set_xfer_handshake_metadata_pp_aware({(0, 0): metadata})
-        return scheduler.kv_connector_layout
-
-    assert report(16, True) is None
-    assert report(400, False) is None
-    lookup = report(400, True)
+    )
+    for mismatch in (
+        replace(metadata, hash_block_size=16),
+        replace(metadata, partial_hash_hits=False),
+    ):
+        scheduler.set_xfer_handshake_metadata_pp_aware({(0, 0): mismatch})
+        assert scheduler.kv_connector_layout is None
+    scheduler.set_xfer_handshake_metadata_pp_aware({(0, 0): metadata})
+    lookup = scheduler.kv_connector_layout
     assert lookup is not None
     layout = lookup["mooncake_store"]
     assert layout["data_master"] == config["master_server_address"]
