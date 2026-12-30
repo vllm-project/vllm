@@ -20,8 +20,9 @@ def test_headless_handshake_address(tmp_path, explicit):
             # Headless mode registers with its frontend instead of serving HTTP.
             assert frontend.poll(int(timeout * 1000)), "No engine HELLO"
 
+    expected_host = "127.0.0.2" if explicit else "127.0.0.3"
     with zmq.Context() as ctx, ctx.socket(zmq.ROUTER) as frontend:
-        port = frontend.bind_to_random_port("tcp://127.0.0.1")
+        port = frontend.bind_to_random_port(f"tcp://{expected_host}")
         args = [
             "--headless",
             "--skip-tokenizer-init",
@@ -29,8 +30,8 @@ def test_headless_handshake_address(tmp_path, explicit):
             str(port),
         ]
         if explicit:
-            args.extend(["--data-parallel-address", "127.0.0.1"])
-        env = {"VLLM_DP_MASTER_IP": "127.0.0.2" if explicit else "127.0.0.1"}
+            args.extend(["--data-parallel-address", expected_host])
+        env = {"VLLM_DP_MASTER_IP": "127.0.0.3"}
         with HeadlessEngine(
             str(tmp_path), args, env_dict=env, auto_port=False, max_wait_seconds=90
         ):
