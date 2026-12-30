@@ -146,6 +146,7 @@ class xLAMToolParser(ToolParser):
                 content = model_output
                 if (
                     marker
+                    and {"name", "arguments"} <= tool_calls_data.keys()
                     and not suffix.strip()
                     and "<think>" not in prefix.rpartition("</think>")[2]
                 ):
