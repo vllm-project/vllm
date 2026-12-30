@@ -64,7 +64,6 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic as _kNvfp4Dynamic,
 )
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
@@ -909,6 +908,8 @@ def _relu2_q2_kernel(
 
 RELU2_Q2_BLOCK_G = 256
 RELU2_Q2_WARPS = 4
+RELU2_SHORT_MAX_ELEMENTS = 2**20
+RELU2_SHORT_BLOCK_G = {(10, 0): 32, (10, 3): 64}
 
 
 def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -921,11 +922,9 @@ def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.
     kt = H // 64
     # Smaller tiles keep more SMs busy on short projections.
     block_g = RELU2_Q2_BLOCK_G
-    if x.numel() <= 2**20:
-        if current_platform.is_device_capability(103):
-            block_g = 64
-        elif current_platform.is_device_capability(100):
-            block_g = 32
+    if x.numel() <= RELU2_SHORT_MAX_ELEMENTS:
+        capability = torch.cuda.get_device_capability(x.device)
+        block_g = RELU2_SHORT_BLOCK_G.get(capability, block_g)
     n_main = triton.cdiv(T * (H // 16), block_g)
     _relu2_q2_kernel[(n_main + _round128(T) - T,)](
         x, gs, q, sf, T, x.stride(0), H=H, BLOCK_G=block_g, KT=kt,
@@ -997,6 +996,9 @@ def _gnorm_q2_kernel(
     pid = tl.program_id(0)
     xnumel = T * NG
     n_main = (xnumel + XBLOCK - 1) // XBLOCK
+    # The recurrence can signal before it writes the final token.
+    if PDL:
+        tl.extra.cuda.gdc_wait()
     if pid < n_main:
         xoffset = pid * XBLOCK
         xindex = xoffset + tl.arange(0, XBLOCK)[:, None]
@@ -1004,10 +1006,6 @@ def _gnorm_q2_kernel(
         r0_index = tl.arange(0, R0_BLOCK)[None, :]
         r0_1 = r0_index
         x0 = xindex
-        # The recurrence can signal before it writes the final token.
-        # Wait before any loads, including when a different op precedes us.
-        if PDL:
-            tl.extra.cuda.gdc_wait()
         tmp0 = tl.load(
             X + (r0_1 + 64 * x0), xmask, eviction_policy="evict_last", other=0.0
         ).to(tl.float32)
@@ -1057,13 +1055,12 @@ def _gnorm_q2_kernel(
         _st_u32(Q + row[:, None] * (W_N // 2) + col, word, mg[:, None] & (col >= 0))
         _st_u8(SF + _sf_offsets(row, k, KT), sf8, mg)
     else:
-        if PDL:
-            tl.extra.cuda.gdc_wait()
         _zero_sf_row(SF, T + (pid - n_main), KT, NKP2)
 
 
 GNORM_Q2_XBLOCK = 32  # 2 (row, head) slots per thread at 4 warps
 GNORM_Q2_WARPS = 4
+GNORM_SHORT_MAX_ELEMENTS = 2**21
 
 
 def gated_norm_quant(
@@ -1084,12 +1081,11 @@ def gated_norm_quant(
     # Blackwell launches twice as many programs for non-padding rows.
     xblock = GNORM_Q2_XBLOCK
     pdl = False
-    if x.numel() <= 2**21 and (
-        current_platform.is_device_capability(100)
-        or current_platform.is_device_capability(103)
-    ):
+    if x.numel() <= GNORM_SHORT_MAX_ELEMENTS and torch.cuda.get_device_capability(
+        x.device
+    ) in ((10, 0), (10, 3)):
         xblock = 16
-        pdl = ng in (10, 40) and current_platform.is_arch_support_pdl()
+        pdl = ng in (10, 40)
     n_main = triton.cdiv(T * ng, xblock)
     _gnorm_q2_kernel[(n_main + _round128(T) - T,)](
         x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=xblock,
@@ -1477,6 +1473,7 @@ def fc2_q8_ok(norm, projection) -> bool:
     kernel (bf16 weight, no variance-size override) and its projection takes a
     static per-tensor FP8 input (fp8_static_input_ok). Model init."""
     from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.platforms import current_platform
 
     if not isinstance(norm, RMSNorm) or not fp8_static_input_ok(projection):
         return False

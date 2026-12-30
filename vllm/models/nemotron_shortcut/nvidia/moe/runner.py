@@ -7,12 +7,12 @@ only then needs the routed contribution. `begin_staged`, `run_staged_experts`
 and `finish_staged` are three opaque custom ops linked by dependency tensors,
 so torch.compile keeps routing before the mixer and the experts after it.
 
-With data parallelism on the all-gather/reduce-scatter transport, the stages
-also take that transport off the compute stream. A side stream runs the
-routing and the all-gather while the mixer runs, and the reduce-scatter while
-the caller's shared experts run; the experts stage and the finish wait for
-it. In a full decode graph, eligible blocks can also run the routed
-experts on the side stream because they only need the block input.
+With data parallelism on the all-gather/reduce-scatter or FlashInfer's NVLink
+one-sided all-to-all transport, the stages also take that transport off the
+compute stream. A side stream runs the routing and the dispatch while the
+mixer runs, and the combine while the caller's shared experts run; the experts
+stage and the finish wait for it. The collectives, kernels and results are
+those of the synchronous path.
 """
 
 from collections.abc import Callable, Sequence
@@ -25,6 +25,9 @@ import torch
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+    flashinfer_nvlink_one_sided,
+)
 from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
     MoEPrepareAndFinalizeNaiveDPEPModular,
 )
@@ -36,8 +39,8 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
 from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     DispatchedTokens,
     combine_tokens,
+    dispatch_quantized,
     dispatch_tokens,
-    gather_dispatch,
     quantize_for_dispatch,
     run_experts,
 )
@@ -77,8 +80,8 @@ class _Routed:
     tokens: DispatchedTokens | None = None
     # Whether the compute stream has yet to wait for that dispatch.
     dispatch_pending: bool = False
-    # Keep the compute stream's buffers alive until it waits for the gather.
-    dispatch_inputs: tuple | None = None
+    # Keep the compute stream's buffers alive until it waits for the dispatch.
+    quantized: tuple | None = None
 
 
 @dataclass
@@ -88,11 +91,10 @@ class _Combined:
     output: torch.Tensor
     pre_transform_trunc_size: int | None
     post_transform_trunc_size: int | None
-    # Set while the side stream reduce-scatters it into `output`: it must live
+    # Set while the side stream combines it into `output`: it must live
     # until the compute stream waits for that.
     fused_output: torch.Tensor | None = None
-    # Early experts finish reading these inputs only when the combine joins.
-    routed: _Routed | None = None
+    dispatch_inputs: tuple | None = None
 
 
 class StagedDispatch(NamedTuple):
@@ -126,6 +128,10 @@ def _launch_on_side_stream(
     side = _side_streams.get(device)
     if side is None:
         side = _side_streams[device] = torch.cuda.Stream(device)
+    if side == current_stream():
+        result = launch()
+        done.record(side)
+        return result
     done.record(current_stream())
     side.wait_event(done)
     with torch.cuda.stream(side):
@@ -143,12 +149,6 @@ def _dispatch_quantizes(experts: "mk.FusedMoEExperts") -> bool:
         experts.quant_config.quant_dtype is not None
         and not experts.expects_unquantized_inputs
     )
-
-
-def _capturing_graph_piece() -> bool:
-    """Whether a piecewise CUDA graph piece is being captured. A piece must
-    join every stream it forks before it ends."""
-    return torch.cuda.is_current_stream_capturing() and in_piecewise_cudagraph()
 
 
 def _capturing_full_graph() -> bool:
@@ -173,6 +173,9 @@ class NemotronShortcutMoERunner(MoERunner):
         if self.moe_config.is_sequence_parallel:
             raise NotImplementedError("staged MoE does not support sequence parallel")
         self.early_experts = False
+        # Join before the mixer op in full graphs too: NVFP4 KV compaction
+        # races with concurrent kernels before FlashInfer#11237.
+        self.joins_in_full_graph = False
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
@@ -200,23 +203,25 @@ class NemotronShortcutMoERunner(MoERunner):
     def overlaps_transport(self) -> bool:
         """Whether the dispatch and the combine run on the side stream.
 
-        Only the all-gather/reduce-scatter transport, the one these experts
-        use with DP. DBO overlaps it with the other microbatch instead, and
-        PCP adds collectives outside the kernel. MoE LoRA is wired through
-        `FusedMoEKernel.apply`, which the side-stream path does not call.
-        NVFP4 experts quantize on the compute stream and overlap only the
-        all-gather (see `_begin_impl`).
+        Only the DP transports these experts take: all-gather/reduce-scatter
+        and the one-sided all-to-all. DBO overlaps them with the other
+        microbatch instead, and PCP adds collectives outside the kernel.
+        MoE LoRA is wired through `FusedMoEKernel.apply`, which the side-stream
+        path does not call. NVFP4 experts quantize on the compute stream and
+        overlap only the transport (see `_begin_impl`).
         """
         kernel = self._quant_method.moe_kernel
+        transports = (
+            MoEPrepareAndFinalizeNaiveDPEPModular,
+            flashinfer_nvlink_one_sided.FlashInferNVLinkOneSidedPrepareAndFinalize,
+        )
         return (
             current_platform.is_cuda()
             and not self.enable_dbo
             and not self.moe_config.is_lora_enabled
             and self.moe_config.pcp_size == 1
             and kernel is not None
-            and isinstance(
-                kernel.prepare_finalize, MoEPrepareAndFinalizeNaiveDPEPModular
-            )
+            and isinstance(kernel.prepare_finalize, transports)
         )
 
     def begin_staged(
@@ -241,13 +246,15 @@ class NemotronShortcutMoERunner(MoERunner):
     def receive_staged(
         self, dispatch: StagedDispatch, projections: Sequence[torch.Tensor]
     ) -> StagedDispatch:
-        """Wait for the dispatch if a piecewise CUDA graph piece is captured.
+        """Wait for the dispatch unless a full CUDA graph is being captured
+        (and `joins_in_full_graph` is off).
 
-        Callers place this after `projections` and before the op that ends the
-        piece (an attention or GDP op), so the dispatch still overlaps the
-        projections. Otherwise (full graphs and eager steps) the experts stage
-        waits, after the whole mixer, so the dispatch also overlaps the mixer's
-        attention or GDP op.
+        Callers place this after `projections` and before the op that ends a
+        piecewise graph piece (an attention or GDP op), so the dispatch still
+        overlaps the projections. In a full-graph capture the experts stage
+        waits instead, after the whole mixer. Eager steps, including the eager
+        warmup before each full-graph capture, join here too, so the side
+        stream never runs concurrently with the mixer's attention or GDP op.
         """
         dependency = torch.ops.vllm.nemotron_shortcut_moe_receive(
             dispatch.dependency, list(projections), self._op_layer_name()
@@ -259,7 +266,7 @@ class NemotronShortcutMoERunner(MoERunner):
     def run_staged_experts(
         self, dispatch: StagedDispatch, current_path_output: torch.Tensor
     ) -> torch.Tensor:
-        """Run any experts not already launched during dispatch."""
+        """Run the routed experts after `current_path_output` is computed."""
         return torch.ops.vllm.nemotron_shortcut_moe_experts(
             dispatch.dependency,
             current_path_output,
@@ -308,8 +315,8 @@ class NemotronShortcutMoERunner(MoERunner):
                 "the FP8 routed read needs the synchronous route"
             )
             logger.info_once(
-                "Nemotron Shortcut MoE: all-gather runs on a side stream, "
-                "overlapped with the mixer"
+                "Nemotron Shortcut MoE: the EP dispatch and combine run on a "
+                "side stream, overlapped with the mixer and the shared experts"
             )
             kernel = self._quant_method.moe_kernel
             assert kernel is not None
@@ -317,49 +324,48 @@ class NemotronShortcutMoERunner(MoERunner):
             if _dispatch_quantizes(kernel.fused_experts):
                 # With the entire NVFP4 dispatch on the side stream, CUDA
                 # graph capture hit an illegal memory access. Keep routing
-                # and quantization together so only the gather crosses streams.
-                local = self._route(hidden_states, router_logits, dispatch=False)
-                quantized = quantize_for_dispatch(kernel, local.hidden_states)
-                local.dispatch_inputs = quantized
+                # and quantization together so only the transport crosses
+                # streams.
+                routed = self._route(hidden_states, router_logits, dispatch=False)
+                quantized = quantize_for_dispatch(kernel, routed.hidden_states)
 
-                def dispatch() -> _Routed:
+                def dispatch() -> DispatchedTokens:
+                    # The DP chunk sizes the collective takes.
                     with self._sequence_parallel_context():
-                        local.tokens = gather_dispatch(
+                        return dispatch_quantized(
                             kernel,
-                            local.hidden_states,
+                            routed.hidden_states,
                             quantized,
-                            local.topk_weights,
-                            local.topk_ids,
+                            routed.topk_weights,
+                            routed.topk_ids,
                         )
-                    return local
 
+                routed.tokens = _launch_on_side_stream(
+                    hidden_states.device, self._dispatch_done, dispatch
+                )
+                routed.quantized = quantized
             else:
                 if early:
-                    # Inductor may reuse both inputs after the experts op,
-                    # which no longer waits for the side stream.
+                    # Inductor can reuse both inputs before the combine joins.
                     hidden_states = hidden_states.clone()
                     router_logits = router_logits.clone()
-
-                def dispatch() -> _Routed:
-                    local = self._route(hidden_states, router_logits, dispatch=True)
-                    if early:
-                        local.dispatch_inputs = (hidden_states, router_logits)
-                    return local
-
-            def launch() -> _Routed:
-                routed = dispatch()
-                if early:
-                    assert routed.tokens is not None
-                    with self._sequence_parallel_context():
-                        self._combined[slot] = self._run_dispatched_experts(
-                            routed, routed.tokens, early=True
-                        )
-                    routed.tokens = None
-                return routed
-
-            done = self._combine_done if early else self._dispatch_done
-            routed = _launch_on_side_stream(hidden_states.device, done, launch)
-            routed.dispatch_pending = not early
+                routed = _launch_on_side_stream(
+                    hidden_states.device,
+                    self._dispatch_done,
+                    lambda: self._route(hidden_states, router_logits, dispatch=True),
+                )
+            if early:
+                assert routed.tokens is not None
+                side = _side_streams[hidden_states.device]
+                with torch.cuda.stream(side), self._sequence_parallel_context():
+                    # Keep the PDL expert kernel from starting before NCCL finishes.
+                    routed.tokens.topk_ids.new_full((1,), 1)
+                    combined = self._run_dispatched_experts(routed, routed.tokens)
+                routed.tokens = None
+                combined.dispatch_inputs = (routed, hidden_states, router_logits)
+                self._combined[slot] = combined
+            else:
+                routed.dispatch_pending = True
         else:
             routed = self._route(
                 hidden_states,
@@ -439,7 +445,9 @@ class NemotronShortcutMoERunner(MoERunner):
         routed = self._routed[self._slot]
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
-        if routed.dispatch_pending and _capturing_graph_piece():
+        if routed.dispatch_pending and (
+            self.joins_in_full_graph or not _capturing_full_graph()
+        ):
             current_stream().wait_event(self._dispatch_done)
             routed.dispatch_pending = False
 
@@ -474,13 +482,9 @@ class NemotronShortcutMoERunner(MoERunner):
         )
 
     def _run_dispatched_experts(
-        self, routed: _Routed, tokens: DispatchedTokens, *, early: bool = False
+        self, routed: _Routed, tokens: DispatchedTokens
     ) -> _Combined:
-        if early:
-            # The first expert kernel uses PDL. A plain kernel between it
-            # and NCCL keeps it from starting before the gather completes.
-            tokens.topk_ids.new_full((1,), 1)
-        elif routed.dispatch_pending:
+        if routed.dispatch_pending:
             current_stream().wait_event(self._dispatch_done)
         kernel = self._quant_method.moe_kernel
         assert kernel is not None
@@ -488,20 +492,17 @@ class NemotronShortcutMoERunner(MoERunner):
             kernel, self.routed_experts, tokens, self.routed_experts.activation
         )
         output = fused_output.new_empty(tokens.output_shape)
-        if early:
-            combine_tokens(kernel, tokens, fused_output, output)
-        else:
-            _launch_on_side_stream(
-                output.device,
-                self._combine_done,
-                lambda: combine_tokens(kernel, tokens, fused_output, output),
-            )
+        # The caller's shared experts overlap the combine.
+        _launch_on_side_stream(
+            output.device,
+            self._combine_done,
+            lambda: combine_tokens(kernel, tokens, fused_output, output),
+        )
         return _Combined(
             output,
             routed.pre_transform_trunc_size,
             routed.post_transform_trunc_size,
             fused_output,
-            routed if early else None,
         )
 
     if TYPE_CHECKING:

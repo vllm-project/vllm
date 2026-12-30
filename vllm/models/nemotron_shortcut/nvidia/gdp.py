@@ -13,14 +13,17 @@ gdp_recur.py instead.
 import functools
 import importlib
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, replace
 from itertools import accumulate
+from typing import cast
 
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
+from typing_extensions import override
 
-from vllm.config import CacheConfig, ModelConfig, get_current_vllm_config
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.cache import MambaDType, MambaSSMDType
 from vllm.config.model import ModelDType
 from vllm.distributed import (
@@ -56,6 +59,7 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.models.nemotron_shortcut.nvidia import (
+    gdp_conv_l2norm,
     gdp_front,
     gdp_pdl,
     gdp_prefill_fast,
@@ -73,6 +77,7 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     metadata_cached,
 )
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+from vllm.utils.math_utils import round_down
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
     direct_register_custom_op,
@@ -81,6 +86,13 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheLayerConfig,
+    get_reusable_prefix_length,
+    is_mamba_prefill_checkpoint_valid,
+)
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -494,6 +506,113 @@ def _gdp_checkpoint_split(
     return split
 
 
+DEFAULT_GDP_PROMPT_REFRESH_INTERVAL = 16
+
+
+class GDPStateManager(MambaManager):
+    """Keep evictable GDP prompt states recent while attention retains its KV."""
+
+    @dataclass(frozen=True, slots=True)
+    class Params(MambaManager.Params):
+        prompt_refresh_interval: int = DEFAULT_GDP_PROMPT_REFRESH_INTERVAL
+
+        def __post_init__(self) -> None:
+            interval = self.prompt_refresh_interval
+            if type(interval) is not int or interval not in (8, 16, 32):
+                raise ValueError("gdp_prompt_refresh_interval must be 8, 16 or 32")
+
+    _steps_since_refresh = 0
+
+    @override
+    def _select_prefill_checkpoint(
+        self,
+        query_start: int,
+        query_end: int,
+        prefill_end: int,
+        num_prompt_tokens: int | None,
+        retention_interval: int | None,
+    ) -> int:
+        exact = super()._select_prefill_checkpoint(
+            query_start, query_end, prefill_end, num_prompt_tokens, retention_interval
+        )
+        # If the last chunk crosses a page, saving that boundary handles
+        # tail edits at the cost of replaying the tail on unchanged returns.
+        if query_start <= 0 or self.block_size != self.scheduler_block_size:
+            return exact
+        page = round_down(exact, self.block_size)
+        if page == query_start + self.block_size and is_mamba_prefill_checkpoint_valid(
+            query_start,
+            query_end,
+            page,
+            self.block_pool.hash_block_size,
+            self.prefill_checkpoint_alignment,
+        ):
+            return page
+        return exact
+
+    @override
+    def new_step_starts(self) -> None:
+        super().new_step_starts()
+        params = cast(GDPStateManager.Params, self.manager_config.params)
+        interval = params.prompt_refresh_interval
+        self._steps_since_refresh = (self._steps_since_refresh + 1) % interval
+
+    @override
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        super().cache_blocks(
+            request, num_tokens, retention_interval, replay_boundaries=replay_boundaries
+        )
+        if self._steps_since_refresh == 0:
+            self._refresh_prompt(request)
+
+    @override
+    def cache_blocks_on_free(self, request: Request) -> None:
+        if request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            self._refresh_prompt(request)
+        super().cache_blocks_on_free(request)
+
+    def _refresh_prompt(self, request: Request) -> None:
+        computed = request.num_computed_tokens - request.num_in_flight_tokens
+        if (
+            computed < request.num_prompt_tokens
+            or not self.has_prefill_checkpoint_blocks
+            or self.cache_hit_alignment_tokens >= self.block_size
+            or self.block_size != self.scheduler_block_size
+        ):
+            return
+        pool = self.block_pool
+        unit = pool.hash_block_size
+        replay = get_reusable_prefix_length(
+            request.num_prompt_tokens, pool.num_hash_lookahead_tokens, unit
+        )
+        # A suffix edit may still match the last full block. Favor exact replay.
+        full = round_down(replay, self.block_size)
+        boundaries = (full, replay) if full != replay else (replay,)
+        group_ids = [self.kv_cache_group_id]
+        for boundary in boundaries:
+            idx = boundary // unit - 1
+            if not 0 <= idx < len(request.block_hashes):
+                continue
+            blocks = pool.get_cached_block(request.block_hashes[idx], group_ids)
+            if blocks is None:
+                continue
+            (block,) = blocks
+            if block.ref_cnt == 0:
+                pool.free_block_queue.remove(block)
+                pool.free_block_queue.append(block)
+
+
 class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     """Gated DeltaProduct linear attention.
 
@@ -594,7 +713,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
         set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
         self.g_clamp_value = getattr(config, "gdp_g_clamp_value", None)
-        # Per-head constants for the prefill gates and decay clamp.
+        # -exp(A_log) for the prefill gates, set after every load.
         self.neg_exp_a: torch.Tensor | None = None
         self.decay_limit: torch.Tensor | None = None
         self.norm = RMSNormGated(
@@ -635,6 +754,21 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # a CUDA graph capture. A build error raises.
             device = torch.device("cuda", torch.accelerator.current_device_index())
             gdp_recur.precompile(self.num_spec + 1, device)
+        # The prefill conv, head split and q/k L2 norm as one kernel where it is
+        # built for this layer (gdp_conv_l2norm.py); built and loaded now.
+        self._conv_l2norm = gdp_conv_l2norm.supported(
+            heads=(n * self.num_heads, n * self.num_groups, self.num_groups),
+            head_dim=self.head_dim,
+            key_head_dim=self.key_head_dim,
+            kernel_size=self.conv_kernel_size,
+            row_width=self.value_dim + self.conv_dim + (n + 1) * self.num_heads,
+            dtype=self.conv1d.weight.dtype,
+            state_dtype=get_kv_cache_torch_dtype(
+                vllm_config.cache_config.mamba_cache_dtype, self.conv1d.weight.dtype
+            ),
+        )
+        if self._conv_l2norm:
+            gdp_conv_l2norm.prepare(torch.accelerator.current_device_index())
         # With prefix caching, the prefill checkpoint is exported from inside
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
@@ -682,6 +816,30 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
         )
+
+    @override
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        config = super().get_kv_cache_config(vllm_config)
+        cache = vllm_config.cache_config
+        if (
+            config is None
+            or not cache.enable_prefix_caching
+            or cache.prefix_cache_retention_interval != 0
+            or cache.enable_mamba_shared_prefix_checkpoint
+            or vllm_config.kv_transfer_config is not None
+        ):
+            return config
+        if config.manager_cls is not MambaManager:
+            raise RuntimeError(
+                f"Expected MambaManager, got {config.manager_cls.__name__}. "
+                "Revisit the Nemotron Shortcut checkpoint workaround for #61281."
+            )
+        params = asdict(config.manager_config.params)
+        extra = vllm_config.additional_config
+        key = "gdp_prompt_refresh_interval"
+        if isinstance(extra, dict) and key in extra:
+            params["prompt_refresh_interval"] = extra[key]
+        return replace(config, manager_config=GDPStateManager.config(**params))
 
     def get_kv_cache_spec(self, vllm_config):
         return create_conv_temporal_state_spec(
@@ -774,10 +932,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         the dtype of `a`. Example: c = 5, A_log = 0, dt_bias = 0 gives
         `a <= 4.993` and `g = -softplus(4.993) = -5`.
         """
-        limit = self.decay_limit
-        if limit is None:
-            # A mixer built without running the weight loader.
-            limit = self._decay_limit()
+        limit = self._decay_limit() if self.decay_limit is None else self.decay_limit
         return torch.minimum(a.float(), limit).to(a.dtype)
 
     def _decay_limit(self) -> torch.Tensor:
@@ -1291,9 +1446,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         raw_vkq = mixed_vkq
 
         num_tokens = raw_vkq.size(0)
-        front = None
+        heads = gates = None
         checkpoint = None
-        split = None
+        split = phase = None
         if prefill:
             checkpoint = attn_metadata.checkpoint if self._exports_checkpoints else None
             split = (
@@ -1304,30 +1459,55 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             phase = self._phase_ordered_split(
                 split, state_indices.size(0), num_tokens, ssm_state.size(1)
             )
-            # Conv, split-norm and gates in one launch; None keeps the three.
-            front = self._front_fused(
-                attn_metadata,
-                mixed_vkq,
-                b,
-                a,
-                conv_weights,
-                conv_state,
-                state_indices,
-                query_start_loc,
-                getattr(attn_metadata, "nums_dict", None),
-                pdl,
-                phase=phase,
-            )
-            if front is None:
-                phase = None
-                mixed_vkq = self._prefill_conv(
-                    attn_metadata,
+            if (
+                self._conv_l2norm
+                and phase is None
+                and mixed_vkq.stride(0) == gdp_conv_l2norm.ROW_STRIDE
+            ):
+                # Conv, split and q/k L2 norm in one launch on the in_proj rows
+                # (a gathered step's rows are a dense copy). A phase-ordered
+                # split takes the front kernel, which writes that order.
+                value, key, query = gdp_conv_l2norm.conv_l2norm(
                     mixed_vkq,
                     conv_weights,
                     conv_state,
                     state_indices,
+                    attn_metadata.has_initial_state,
                     query_start_loc,
                 )
+                n = self.num_householder
+                heads = (
+                    value.view(num_tokens, n, self.num_heads, self.head_dim),
+                    key.view(num_tokens, n, self.num_groups, self.key_head_dim),
+                    query,
+                )
+            else:
+                # Conv, split-norm and gates in one launch; None keeps the three.
+                front = self._front_fused(
+                    attn_metadata,
+                    mixed_vkq,
+                    b,
+                    a,
+                    conv_weights,
+                    conv_state,
+                    state_indices,
+                    query_start_loc,
+                    getattr(attn_metadata, "nums_dict", None),
+                    pdl,
+                    phase=phase,
+                )
+                if front is None:
+                    phase = None
+                    mixed_vkq = self._prefill_conv(
+                        attn_metadata,
+                        mixed_vkq,
+                        conv_weights,
+                        conv_state,
+                        state_indices,
+                        query_start_loc,
+                    )
+                else:
+                    heads, gates = front[:3], front[3]
         else:
             mixed_vkq = causal_conv1d_update(
                 mixed_vkq,
@@ -1340,17 +1520,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         # The decode kernel L2-normalizes q/k itself (same rsqrt(sum + 1e-6) as
         # l2norm_fwd, in fp32), saving two kernels per layer and step.
-        if front is not None:
-            value, key, query = front[:3]
-        else:
-            value, key, query = self._split_heads(mixed_vkq, l2norm_qk=prefill, pdl=pdl)
+        if heads is None:
+            heads = self._split_heads(mixed_vkq, l2norm_qk=prefill, pdl=pdl)
+        value, key, query = heads
 
         if prefill:
             neg_exp_a = self._neg_exp_a()
             dt_bias = self.dt_bias.float()
-            if front is not None:
-                gates = front[3]
-            else:
+            if gates is None:
                 # g and beta in one kernel (mixed_fast.gdp_gates).
                 gates = gdp_gates(
                     a, b, dt_bias, neg_exp_a, self.num_householder, pdl=pdl
@@ -1662,9 +1839,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             out.index_copy_(0, split.tokens_1, core_1)
         last_1 = last_1.contiguous()
-        # The split plan enumerates checkpointed rows in input order. If
-        # every row has a tail, phase 2 overwrites every running slot and
-        # its initial-state gather is the identity.
+        # If all rows continue in order, phase 2 can consume phase 1 directly.
         all_rows = split.rows_2.numel() == state_indices.numel()
         if not all_rows and not (
             pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)

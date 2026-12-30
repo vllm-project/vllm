@@ -1618,12 +1618,16 @@ package_data = {
         # Expert placement plans (EPLB initial_placement)
         "distributed/eplb/plans/*.npz",
         "model_executor/layers/quantization/utils/configs/*.json",
+        "model_executor/kernels/linear/mxfp6/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
         "models/deepseek_v41/nvidia/specialized_decode/attention/*.cu",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # Nemotron Shortcut GDP prefill conv + L2 norm kernels (FlashInfer JIT)
+        "models/nemotron_shortcut/nvidia/gdp_conv_l2norm_*.cu",
+        "models/nemotron_shortcut/nvidia/gdp_conv_l2norm_*.h",
         # ZAYA1 gfx950 kernels, compiled at first use
         "models/zaya/amd/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)

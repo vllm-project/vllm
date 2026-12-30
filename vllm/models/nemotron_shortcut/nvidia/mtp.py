@@ -149,9 +149,7 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
         self.repeated_layer = bool(getattr(config, "mtp_use_repeated_layer", False))
         num_blocks = 1 if self.repeated_layer else self.num_mtp_layers
         share_indices = bool(getattr(config, "index_share_for_mtp_iteration", False))
-        parallel = vllm_config.parallel_config
-        dcp_size = parallel.decode_context_parallel_size
-        self.mask_unread = num_blocks == 1 and _supports_expert_overlap(parallel)
+        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         if share_indices and dcp_size > 1:
             raise ValueError(
                 "Nemotron Shortcut MTP index sharing requires "
@@ -186,6 +184,9 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
                 for i in range(num_blocks)
             }
         )
+        self._mask_unread = num_blocks == 1 and _supports_expert_overlap(
+            vllm_config.parallel_config, draft_mask=True
+        )
         self._sparse_attentions = [
             module
             for module in self.layers.modules()
@@ -198,9 +199,9 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
                 attention.enable_mtp_index_sharing()
 
     def set_prefill_rows(self, rows: torch.Tensor) -> None:
-        """Bind the speculator's persistent, rejection-adjusted row indices."""
-        if self.mask_unread:
-            self.layers["0"].block.moe.prefill_rows = rows
+        if self._mask_unread and self._sparse_attentions:
+            name = self._sparse_attentions[0].core.layer_name
+            self.layers["0"].block.moe.draft_prefill = (name, rows)
 
     def set_skip_topk(self, skip: bool) -> None:
         for attention in self._sparse_attentions:
