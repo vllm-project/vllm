@@ -738,6 +738,7 @@ class Attention(nn.Module, AttentionLayerBase):
                     head_size_v=self.head_size_v,
                     dtype=self.kv_cache_torch_dtype,
                     kv_quant_mode=quant_mode,
+                    cache_dtype_str=self.kv_cache_dtype,
                 )
             )
             sw_per_token = kv_cache_spec.real_page_size_bytes
@@ -778,6 +779,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
+                cache_dtype_str=self.kv_cache_dtype,
                 page_size_padded=(
                     None if shared_page == sw_block_size * sw_per_token else shared_page
                 ),
@@ -807,6 +809,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
+                cache_dtype_str=self.kv_cache_dtype,
             )
             return FullAttentionManager.layer_config(spec)
 

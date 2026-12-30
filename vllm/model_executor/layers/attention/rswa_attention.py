@@ -37,5 +37,6 @@ class RSWAAttention(Attention):
             head_size_v=self.head_size_v,
             dtype=self.kv_cache_torch_dtype,
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            cache_dtype_str=self.kv_cache_dtype,
         )
         return RSWAManager.layer_config(spec, rswa_window=self._rswa_window)
