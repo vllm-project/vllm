@@ -603,6 +603,7 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `Glm4vForConditionalGeneration` | GLM-4.1V-Thinking | T + I<sup>E+</sup> + V<sup>E+</sup> | `zai-org/GLM-4.1V-9B-Thinking`, etc. | ✅︎ | ✅︎ |
 | `Glm4vMoeForConditionalGeneration` | GLM-4.5V | T + I<sup>E+</sup> + V<sup>E+</sup> | `zai-org/GLM-4.5V`, etc. | ✅︎ | ✅︎ |
 | `Glm5NextForConditionalGeneration` | [GLM-5.3-Flash](../features/multimodal_inputs.md#glm-53-flash) (Rust frontend) | T + I + V | `zai-org/GLM-5.3-Flash` | ✅︎ | |
+| `GlmLoopForConditionalGeneration` | GLM-5.4 (Rust frontend) | T + I + V | `zai-org/GLM-5.4` | | ✅︎ |
 | `GlmOcrForConditionalGeneration` | GLM-OCR | T + I<sup>E+</sup> | `zai-org/GLM-OCR`, etc. | ✅︎ | ✅︎ |
 | `Granite4VisionForConditionalGeneration` | Granite 4 Vision | T + I<sup>E+</sup> | `ibm-granite/granite-4.1-3b-vision`, etc. | ✅︎ | ✅︎ |
 | `GraniteSpeechForConditionalGeneration` | Granite Speech | T + A | `ibm-granite/granite-speech-3.3-8b` | ✅︎ | ✅︎ |
@@ -704,13 +705,14 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 !!! note "HY4 and HY4 Flash"
 
     HY4 and HY4 Flash run on NVIDIA CUDA and on AMD ROCm gfx950 GPUs (MI350X,
-    MI355X). HY4 Flash and DFly reject MI300X and MI325X (gfx942); HY4 loads
-    on gfx942 but is untested there. On ROCm, set `VLLM_ROCM_USE_AITER=1`
-    and `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`: AITER's default sparse MLA
+    MI355X). HY4 Flash also runs on MI300X and MI325X (gfx942) without DFly,
+    which requires gfx950. HY4 loads on gfx942 but is untested there. On
+    ROCm, set `VLLM_ROCM_USE_AITER=1` and
+    `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`: AITER's default sparse MLA
     decode kernel reads the wrong KV rows once a layer's KV cache exceeds
     4 GiB (ROCm/aiter#6277), and vLLM warns when the Triton kernel is not
     selected. HY4 Flash on ROCm also requires `--kv-cache-dtype` `auto`,
-    `bfloat16` or `fp8_ds_mla`, and OCP FP8.
+    `bfloat16` or `fp8_ds_mla`.
 
     HY4 Flash does not support LoRA, and supports pipeline parallelism on
     NVIDIA CUDA only. Published HY4 Flash checkpoints use
