@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import json
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
@@ -16,6 +17,7 @@ from openai.types.responses import (
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseStatus,
+    ResponseTextDeltaEvent,
 )
 from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
 from pydantic import TypeAdapter
@@ -97,6 +99,50 @@ from vllm.utils import random_uuid
 from vllm.utils.collection_utils import as_list
 
 logger = init_logger(__name__)
+
+_PROBE_SEQ = 1_098_765_432
+_PROBE_DELTA = "__vllm_delta_probe_sentinel__"
+_encode_delta_text = json.JSONEncoder(ensure_ascii=False).encode
+
+
+def _text_delta_frame_template(
+    item_id: str, output_index: int, content_index: int
+) -> tuple[str, str, str, bool] | None:
+    """Split a probe `ResponseTextDeltaEvent` SSE frame into constant slices.
+
+    Deriving the slices from `model_dump_json(indent=None, by_alias=True)` keeps
+    rendered frames byte-identical to Pydantic serialization if fields change.
+
+    Returns:
+        `(p1, p2, p3, seq_first)`, or None if the sentinels are ambiguous.
+
+    """
+    probe = ResponseTextDeltaEvent(
+        type="response.output_text.delta",
+        sequence_number=_PROBE_SEQ,
+        content_index=content_index,
+        output_index=output_index,
+        item_id=item_id,
+        delta=_PROBE_DELTA,
+        logprobs=[],
+    )
+    frame = (
+        "event: response.output_text.delta\ndata: "
+        f"{probe.model_dump_json(indent=None, by_alias=True)}\n\n"
+    )
+    seq_s = str(_PROBE_SEQ)
+    delta_s = _encode_delta_text(_PROBE_DELTA)
+    if frame.count(seq_s) != 1 or frame.count(delta_s) != 1:
+        return None
+    seq_pos = frame.index(seq_s)
+    delta_pos = frame.index(delta_s)
+    if seq_pos < delta_pos:
+        p1, rest = frame.split(seq_s, 1)
+        p2, p3 = rest.split(delta_s, 1)
+        return p1, p2, p3, True
+    p1, rest = frame.split(delta_s, 1)
+    p2, p3 = rest.split(seq_s, 1)
+    return p1, p2, p3, False
 
 
 class OpenAIServingResponses(GenerateBaseServing):
@@ -256,19 +302,29 @@ class OpenAIServingResponses(GenerateBaseServing):
         self,
         request: ResponsesRequest,
         raw_request: Request | None = None,
+        *,
+        preformatted_sse: bool = False,
     ) -> (
-        AsyncGenerator[StreamingResponsesResponse, None]
+        AsyncGenerator[StreamingResponsesResponse | str, None]
         | ResponsesResponse
         | ErrorResponse
     ):
         return await self._with_kv_transfer_rejection_cleanup(
-            self._create_responses(request, raw_request), request, raw_request
+            self._create_responses(
+                request, raw_request, preformatted_sse=preformatted_sse
+            ),
+            request,
+            raw_request,
         )
 
     async def _create_responses(
-        self, request: ResponsesRequest, raw_request: Request | None = None
+        self,
+        request: ResponsesRequest,
+        raw_request: Request | None = None,
+        *,
+        preformatted_sse: bool = False,
     ) -> (
-        AsyncGenerator[StreamingResponsesResponse, None]
+        AsyncGenerator[StreamingResponsesResponse | str, None]
         | ResponsesResponse
         | ErrorResponse
     ):
@@ -539,6 +595,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 model_name,
                 tokenizer,
                 request_metadata,
+                preformatted_sse=preformatted_sse,
             )
 
         return await self.responses_full_generator(
@@ -1198,8 +1255,17 @@ class OpenAIServingResponses(GenerateBaseServing):
         _increment_sequence_number_and_return: Callable[
             [StreamingResponsesResponse], StreamingResponsesResponse
         ],
-    ) -> AsyncGenerator[StreamingResponsesResponse, None]:
+        _next_sequence_number: Callable[[], int] | None = None,
+        preformatted_sse: bool = False,
+    ) -> AsyncGenerator[StreamingResponsesResponse | str, None]:
         processor = SimpleStreamingEventProcessor(tools=request.tools)
+        use_sse_fast_path = (
+            preformatted_sse
+            and _next_sequence_number is not None
+            and not request.is_include_output_logprobs()
+            and context.response_parser is None
+        )
+        delta_template: tuple[str, str, str, bool] | None = None
 
         hide_stream_metadata = (
             not request.include_reasoning and context.response_parser is not None
@@ -1227,6 +1293,31 @@ class OpenAIServingResponses(GenerateBaseServing):
             self._raise_if_error(output.finish_reason, request.request_id)
             finish_reason = output.finish_reason
             delta_text = output.text
+            if use_sse_fast_path and ctx.response_parser is None:
+                if not delta_text:
+                    continue
+                ctx.record_first_content_token(ctx.last_output.metrics)
+                if processor.state.current_state != _StateType.CONTENT:
+                    for event in processor.close_current():
+                        yield _increment_sequence_number_and_return(event)
+                    for event in processor.open(_StateType.CONTENT, None):
+                        yield _increment_sequence_number_and_return(event)
+                    delta_template = _text_delta_frame_template(
+                        item_id=processor.state.current_item_id,
+                        output_index=processor.state.output_index,
+                        content_index=processor.state.content_index,
+                    )
+                if delta_template is not None and _next_sequence_number is not None:
+                    processor.state.accumulated_text += delta_text
+                    seq = _next_sequence_number()
+                    p1, p2, p3, seq_first = delta_template
+                    encoded_delta = _encode_delta_text(delta_text)
+                    yield (
+                        f"{p1}{seq}{p2}{encoded_delta}{p3}"
+                        if seq_first
+                        else f"{p1}{encoded_delta}{p2}{seq}{p3}"
+                    )
+                    continue
             delta_token_ids = as_list(output.token_ids)
 
             if ctx.response_parser:
@@ -1343,7 +1434,9 @@ class OpenAIServingResponses(GenerateBaseServing):
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
         created_time: int | None = None,
-    ) -> AsyncGenerator[StreamingResponsesResponse, None]:
+        *,
+        preformatted_sse: bool = False,
+    ) -> AsyncGenerator[StreamingResponsesResponse | str, None]:
         # TODO:
         # 1. Handle disconnect
 
@@ -1351,14 +1444,19 @@ class OpenAIServingResponses(GenerateBaseServing):
 
         sequence_number = 0
 
+        def _next_sequence_number() -> int:
+            nonlocal sequence_number
+            seq = sequence_number
+            sequence_number += 1
+            return seq
+
         def _increment_sequence_number_and_return(
             event: StreamingResponsesResponse,
         ) -> StreamingResponsesResponse:
-            nonlocal sequence_number
+            seq = _next_sequence_number()
             # Set sequence_number if the event has this attribute
             if hasattr(event, "sequence_number"):
-                event.sequence_number = sequence_number
-            sequence_number += 1
+                event.sequence_number = seq
             return event
 
         async with AsyncExitStack() as exit_stack:
@@ -1366,9 +1464,6 @@ class OpenAIServingResponses(GenerateBaseServing):
                 # TODO: in streaming, we noticed this bug:
                 # https://github.com/vllm-project/vllm/issues/25697
                 await self._initialize_tool_sessions(request, context, exit_stack)
-                processor = self._process_harmony_streaming_events
-            else:
-                processor = self._process_simple_streaming_events
             # TODO Hanchen make sampling params to include the structural tag
 
             initial_response = ResponsesResponse.from_request(
@@ -1396,17 +1491,33 @@ class OpenAIServingResponses(GenerateBaseServing):
             )
 
             try:
-                async for event_data in processor(
-                    request,
-                    sampling_params,
-                    result_generator,
-                    context,
-                    model_name,
-                    tokenizer,
-                    request_metadata,
-                    created_time,
-                    _increment_sequence_number_and_return,
-                ):
+                if self.online_renderer.use_harmony:
+                    event_stream = self._process_harmony_streaming_events(
+                        request,
+                        sampling_params,
+                        result_generator,
+                        context,
+                        model_name,
+                        tokenizer,
+                        request_metadata,
+                        created_time,
+                        _increment_sequence_number_and_return,
+                    )
+                else:
+                    event_stream = self._process_simple_streaming_events(
+                        request,
+                        sampling_params,
+                        result_generator,
+                        context,
+                        model_name,
+                        tokenizer,
+                        request_metadata,
+                        created_time,
+                        _increment_sequence_number_and_return,
+                        _next_sequence_number=_next_sequence_number,
+                        preformatted_sse=preformatted_sse,
+                    )
+                async for event_data in event_stream:
                     yield event_data
             except GenerationError as e:
                 error_json = self._convert_generation_error_to_streaming_response(e)
