@@ -102,7 +102,10 @@ def _run_on(cpus: frozenset[int], num_bytes: int) -> Generator[None]:
             yield
     finally:
         if old_affinity is not None:
-            os.sched_setaffinity(0, old_affinity)
+            try:
+                os.sched_setaffinity(0, old_affinity)
+            except OSError as e:
+                logger.warning("Could not restore the CPU affinity: %s", e)
 
 
 class CPUOffloadingSpec(OffloadingSpec):
@@ -110,7 +113,6 @@ class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
     _shared_region_barrier = staticmethod(_all_workers_barrier)
-    _engine_barrier = staticmethod(_engine_barrier)
     STORE_TRIGGERS_ALLOWED = (
         StoreTrigger.ON_COMPUTE,
         StoreTrigger.ON_PREEMPTION,
@@ -273,9 +275,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         order = list(dict.fromkeys(sockets))
         num_copies = len(order)
 
-        # Count every DP engine as if on this node: overcounting only keeps the
-        # private buffers. Dense models run each engine with DP 1.
-        num_engines = max(parallel.data_parallel_size, parallel.node_data_parallel_size)
+        num_engines = parallel.node_data_parallel_size
         num_workers = num_engines * parallel.local_world_size
         shm_free = shutil.disk_usage(SHM_PATH).free
         # Leave each engine room for its message queues, which fill /dev/shm later.
@@ -354,6 +354,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.replicated_layout = (
             config.replicated_layout or mixed_layout
         ) and self._uses_shared_region()
+        if self.replicated_layout and config.shared_host_kv_groups is not None:
+            # The world group can span DP engines that kept private buffers.
+            self._shared_region_barrier = _engine_barrier
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
             # Replicated workers share one row per copy. The configured budget
@@ -531,7 +534,6 @@ class CPUOffloadingSpec(OffloadingSpec):
             engine_id = self.config.engine_id
             row_bytes = self.kv_bytes_per_chunk
             prefault_shard = self._replicated_prefault_shard
-            barrier = self._shared_region_barrier if self.replicated_layout else None
             placement: contextlib.AbstractContextManager[None] = (
                 contextlib.nullcontext()
             )
@@ -553,15 +555,10 @@ class CPUOffloadingSpec(OffloadingSpec):
             elif self.config.shared_host_kv_groups is not None:
                 copy = self.config.shared_host_kv_groups[self.worker_rank]
                 engine_id += f"_copy{copy}"
-                # The world group can span DP engines that kept private buffers.
-                barrier = self._engine_barrier
                 if socket_cpus := runtime.device_socket_cpus():
                     device = self.config.parallel.first_device_index + self.worker_rank
                     # Other DP engines may fill copies on this socket as well.
-                    num_engines = max(
-                        self.config.parallel.data_parallel_size,
-                        self.config.parallel.node_data_parallel_size,
-                    )
+                    num_engines = self.config.parallel.node_data_parallel_size
                     placement = _run_on(
                         socket_cpus[device], num_engines * self.num_chunks * row_bytes
                     )
@@ -573,7 +570,9 @@ class CPUOffloadingSpec(OffloadingSpec):
                     rank=0,
                     kv_bytes_per_chunk=row_bytes,
                     cpu_page_size=self.cpu_page_size_per_worker,
-                    barrier=barrier,
+                    barrier=(
+                        self._shared_region_barrier if self.replicated_layout else None
+                    ),
                     num_segments=REGION_SEGMENTS,
                     private=not self.replicated_layout,
                     unlink_owner=prefault_shard is None or prefault_shard[0] == 0,

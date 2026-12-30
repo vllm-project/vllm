@@ -706,8 +706,9 @@ class ParallelConfig:
 
     node_data_parallel_size: int = Field(init=False)
     """The data parallel engines on this node: `data_parallel_size_local`, but
-    not overridden for dense models. Used by the KV offload host memory check
-    on ROCm."""
+    not overridden for dense models. With an external load balancer, where the
+    node's share is unknown, all of them. Used by the KV offload host memory
+    check on ROCm."""
 
     _api_process_count: int = Field(default=1, gt=0)
     """
@@ -1531,7 +1532,11 @@ class ParallelConfig:
             )
 
         self.data_parallel_index = self.data_parallel_rank
-        self.node_data_parallel_size = max(self.data_parallel_size_local, 1)
+        self.node_data_parallel_size = (
+            self.data_parallel_size
+            if self.data_parallel_external_lb
+            else max(self.data_parallel_size_local, 1)
+        )
 
         if self.distributed_executor_backend == "external_launcher":
             os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"

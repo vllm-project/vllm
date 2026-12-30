@@ -1214,6 +1214,22 @@ def test_bind_memory_to_cpus(
     assert reason is None or reason in messages[0]
 
 
+def test_bind_memory_to_cpus_never_stays_bound(monkeypatch):
+    # The old policy cannot be restored, so the default one replaces it.
+    policies: list[int] = []
+
+    def set_mempolicy(mode, mask, max_node):
+        policies.append(mode)
+        return -1 if mode == 1 else 0
+
+    libnuma = SimpleNamespace(set_mempolicy=set_mempolicy)
+    monkeypatch.setattr(numa_utils, "get_libnuma", lambda: libnuma)
+    monkeypatch.setattr(numa_utils, "_bind_memory", lambda *args: (1, None))
+    with numa_utils.bind_memory_to_cpus({0}, 1):
+        pass
+    assert policies == [1, 0]
+
+
 def test_bind_memory_to_cpus_sets_the_kernel_policy():
     try:
         mode, mask = numa_utils._query_mempolicy()

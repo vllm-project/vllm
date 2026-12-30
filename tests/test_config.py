@@ -3441,6 +3441,18 @@ def test_reconfigure_for_independent_dp_rank_keeps_node_data_parallel_size():
     assert parallel_config.node_data_parallel_size == 2
 
 
+def test_node_data_parallel_size_counts_every_engine_with_external_lb():
+    parallel_config = ParallelConfig(
+        data_parallel_size=4,
+        data_parallel_size_local=1,
+        data_parallel_rank=0,
+        data_parallel_external_lb=True,
+        distributed_executor_backend="mp",
+    )
+
+    assert parallel_config.node_data_parallel_size == 4
+
+
 @pytest.mark.parametrize("nnodes", [4, 9])
 def test_nnodes_within_dp_rejects_uneven_internal_lb(nnodes):
     parallel_config = ParallelConfig(

@@ -947,21 +947,21 @@ def _plan(
         # Each engine leaves 1 GiB of /dev/shm to its message queues.
         pytest.param(True, 100 * _GiB, {}, 99 * _GiB, id="shm"),
         pytest.param(False, 100 * _GiB, {}, 99 * _GiB, id="shm-below-kfd"),
-        # Two engines on the node split both limits. Dense-model engines run
-        # with DP 1.
-        pytest.param(
-            False,
-            1 << 50,
-            {"data_parallel_size": 2},
-            (_KFD_LIMIT_1TIB - 160 * _GiB) // 16,
-            id="kfd-moe-dp2",
-        ),
+        # Two engines on the node split both limits.
         pytest.param(
             False,
             1 << 50,
             {"node_data_parallel_size": 2},
             (_KFD_LIMIT_1TIB - 160 * _GiB) // 16,
-            id="kfd-dense-dp2",
+            id="kfd-dp2",
+        ),
+        # Engines on other nodes do not.
+        pytest.param(
+            False,
+            1 << 50,
+            {"data_parallel_size": 2},
+            (_KFD_LIMIT_1TIB - 80 * _GiB) // 8,
+            id="kfd-dp2-on-two-nodes",
         ),
         pytest.param(
             True, 100 * _GiB, {"node_data_parallel_size": 2}, 49 * _GiB, id="shm-dp2"
@@ -1036,7 +1036,7 @@ def test_rocm_dp_engines_can_decide_differently(monkeypatch, tmp_path):
     cpu_bytes = (_KFD_LIMIT_1TIB - 80 * _GiB) // 8 + 1
     config: dict[str, Any] = {
         "world_size": 4,
-        "data_parallel_size": 2,
+        "node_data_parallel_size": 2,
         "cpu_bytes_to_use": cpu_bytes,
     }
     assert _plan(first_device_index=0, **config) is None
@@ -1046,7 +1046,7 @@ def test_rocm_dp_engines_can_decide_differently(monkeypatch, tmp_path):
 def test_rocm_dp_engines_share_with_the_documented_shm_space(monkeypatch, tmp_path):
     # Twice the combined tiers plus 1 GiB per engine is enough for the engine
     # that decides after the other one allocated. Without the 1 GiB it is not.
-    config: dict[str, Any] = {"cpu_bytes_to_use": _GiB, "data_parallel_size": 2}
+    config: dict[str, Any] = {"cpu_bytes_to_use": _GiB, "node_data_parallel_size": 2}
     usage = _install_rocm(
         monkeypatch, tmp_path, mem_total=1 << 40, shm_free=(2 * 2 + 2) * _GiB
     )
@@ -1073,6 +1073,12 @@ def test_worker_starts_where_affinity_changes_are_blocked(monkeypatch):
         bind_memory.assert_called_once_with(_SOCKETS[0], _GiB)
     # Nothing was changed, so nothing is restored.
     set_affinity.assert_called_once_with(0, {0, 1})
+
+    # A failed restore does not stop the worker either.
+    set_affinity.side_effect = [None, OSError]
+    with cpu_spec_module._run_on(_SOCKETS[0], _GiB):
+        pass
+    set_affinity.assert_called_with(0, {0, 1, 2})
 
 
 def test_platforms_with_shared_region_are_not_asked_to_fit(monkeypatch):
@@ -1114,16 +1120,11 @@ def test_rocm_workers_share_a_region_per_copy(monkeypatch, tmp_path):
     # registration fails keeps using them pageable, so the layout does not depend on it.
     import vllm.v1.kv_offload.cpu.endpoints.local as local_endpoint
     import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
-    from vllm.distributed import parallel_state
 
     _install_rocm(
         monkeypatch, tmp_path, mem_total=1 << 40, shm_free=60 * _GiB, sockets="010"
     )
-    # The other DP engine may keep private buffers and never reach a barrier, so
-    # only this engine's workers wait for each other.
-    tp_group = MagicMock()
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp_group)
-    other_engines = MagicMock()
+    barrier = MagicMock()
     block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     regions: dict[int, SharedOffloadRegion] = {}
     shards: dict[int, tuple[int, int]] = {}
@@ -1171,19 +1172,21 @@ def test_rocm_workers_share_a_region_per_copy(monkeypatch, tmp_path):
         spec = _create_spec(
             rank=rank,
             world_size=3,
-            data_parallel_size=2,
+            node_data_parallel_size=2,
             cpu_bytes_to_use=block * 16,
             worker_kv_bytes_per_block=block,
             replicated_layout=True,
             shared_host_kv_groups=(0, 1, 0),
         )
         assert isinstance(spec, CPUOffloadingSpec)
-        monkeypatch.setattr(spec, "_shared_region_barrier", other_engines)
+        # The other DP engine may keep private buffers and never reach a barrier,
+        # so only this engine's workers wait for each other.
+        assert spec._shared_region_barrier is cpu_spec_module._engine_barrier
+        monkeypatch.setattr(spec, "_shared_region_barrier", barrier)
         spec.create_worker(CanonicalKVCaches(tensors=[], group_data_refs=[]))
 
     try:
-        assert tp_group.barrier.call_count == 2 * 3
-        other_engines.assert_not_called()
+        assert barrier.call_count == 2 * 3
         assert affinity[-1] == affinity[0]
         assert registered == [block * 8] * 3
         assert shards == {0: (0, 2), 1: (0, 1), 2: (1, 2)}

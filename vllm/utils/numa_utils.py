@@ -124,7 +124,13 @@ def bind_memory_to_cpus(cpus: Collection[int], num_bytes: int) -> Generator[None
     finally:
         if old_policy is not None:
             mode, mask = old_policy
-            get_libnuma().set_mempolicy(mode, mask, _MAX_NODE)
+            libnuma = get_libnuma()
+            if libnuma.set_mempolicy(mode, mask, _MAX_NODE):
+                # Staying bound could run the nodes out of memory.
+                libnuma.set_mempolicy(_MPOL_DEFAULT, None, ctypes.c_ulong(0))
+                logger.warning(
+                    "Could not restore NUMA memory policy %d; using the default", mode
+                )
 
 
 def _is_auto_numa_available(
