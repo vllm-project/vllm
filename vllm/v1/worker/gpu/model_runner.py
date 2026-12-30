@@ -2118,11 +2118,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self._max_num_dummy_reqs(),
                 ),
                 cdiv(batch_desc.num_tokens, self.max_model_len),
-                # Padding must still fit the graph's per-request query bound.
-                cdiv(
-                    batch_desc.num_tokens,
-                    batch_desc.max_query_len or batch_desc.num_tokens,
-                ),
+                # Fill the graph up to its per-request query bound. Rounding down
+                # keeps the drafter's inputs within the token budget.
+                batch_desc.num_tokens
+                // (batch_desc.max_query_len or batch_desc.num_tokens),
             )
             dummy_num_reqs = min(needed_num_reqs, self.max_num_reqs)
             partition_profile = (
