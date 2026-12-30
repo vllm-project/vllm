@@ -2951,6 +2951,89 @@ class TestServerFlows:
         assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
         assert session.poll().stores == []
 
+    def _start_partial_abort(
+        self,
+        monkeypatch,
+        *,
+        retry_interval: float = 0.0,
+        add_unwritten: bool = False,
+    ):
+        """Set up an aborted round with tid1 stopped and tid2 still inflight."""
+        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", retry_interval)
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        _fetch(conn, "req-1", [OffloadKey(b"k1"), OffloadKey(b"k2")], [0, 1])
+        session.poll()
+        if add_unwritten:
+            session.add_stored_blocks("req-1", [OffloadKey(b"k3")], [9], job_id=10)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [10], job_id=11)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k2")], [11], job_id=12)
+        tid1, tid2 = list(session._server._inflight)
+        transport._cancel_still_inflight.add(tid2)
+        conn.enqueue(
+            {
+                TYPE_KEY: AbortFetchMsg.TYPE,
+                AbortFetchMsg.KV_REQUEST_ID: "req-1",
+                AbortFetchMsg.ROUND_SEQ: 0,
+            }
+        )
+        return session, conn, transport, tid1, tid2
+
+    def test_abort_releases_pins_for_stopped_transfers_while_others_drain(
+        self, monkeypatch
+    ):
+        """Wait-cancel settles stopped transfers immediately while others drain."""
+        session, conn, transport, tid1, tid2 = self._start_partial_abort(
+            monkeypatch, add_unwritten=True
+        )
+        assert session.poll().stores == [
+            StoreResult(job_id=10, success=False),
+            StoreResult(job_id=11, success=False),
+        ]
+        assert {10, 11}.isdisjoint(session._server._store_jobs)
+        assert 12 in session._server._store_jobs
+        assert tid1 not in session._server._inflight
+        assert tid2 in session._server._inflight
+        assert not any(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent)
+
+        transport._cancel_still_inflight.clear()
+        assert session.poll().stores == [StoreResult(job_id=12, success=False)]
+        assert 12 not in session._server._store_jobs
+        assert sum(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent) == 1
+        assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
+        assert session.poll().stores == []
+
+    def test_abort_partial_stop_then_late_poll_completion_settles_remaining_job(
+        self, monkeypatch
+    ):
+        """Late transport.poll() completion settles only the remaining job."""
+        session, conn, transport, _, tid2 = self._start_partial_abort(
+            monkeypatch, retry_interval=1.0
+        )
+        assert session.poll().stores == [StoreResult(job_id=11, success=False)]
+        assert session.poll().stores == []
+        assert not any(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent)
+
+        transport._poll_done.append(tid2)
+        assert session.poll().stores == [StoreResult(job_id=12, success=False)]
+        assert 12 not in session._server._store_jobs
+        assert sum(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent) == 1
+        assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
+        assert session.poll().stores == []
+
+    def test_abort_partial_stop_then_close_retains_only_remaining_transfer(
+        self, monkeypatch
+    ):
+        """close() retains only the still-inflight transfer after partial stop."""
+        session, _, _, _, tid2 = self._start_partial_abort(
+            monkeypatch, retry_interval=1.0
+        )
+        assert session.poll().stores == [StoreResult(job_id=11, success=False)]
+
+        close_result = session.close()
+        assert close_result.retained == {tid2: frozenset({12})}
+        assert close_result.stores == []
+
     @pytest.mark.parametrize("success", [True, False])
     def test_abort_acks_after_late_terminal_without_transfer_done(
         self, success, monkeypatch
@@ -3729,7 +3812,9 @@ class TestDisconnect:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(7, "req-7", [OffloadKey(b"old")], [0])
-        session._client.on_transfer_done("req-7", success=False, round_seq=0)
+        session._client.on_transfer_done(
+            "req-7", success=False, round_seq=0, successful_prefix_len=0
+        )
         session.finish_request("req-7")
         session.request_blocks(8, "req-7", [OffloadKey(b"new")], [1])
         loads = session.poll().loads
@@ -4097,6 +4182,44 @@ class TestDispatchErrorHandling:
         assert session.poll().loads == []
         assert not session.alive
         assert session.close().failed_jobs == [7]
+
+    @pytest.mark.parametrize(
+        ("success", "length"),
+        [(True, 1), (True, 0), (False, -1), (False, 2), (False, 3)],
+    )
+    def test_invalid_fetch_prefix_fails_the_load(self, success, length):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.request_blocks(7, "req-7", [OffloadKey(b"a"), OffloadKey(b"b")], [0, 1])
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-7",
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.SUCCESS: success,
+                TransferDoneMsg.SUCCESSFUL_PREFIX_LEN: length,
+            }
+        )
+        assert session.poll().loads == []
+        assert not session.alive
+        assert session.close().failed_jobs == [7]
+
+    def test_zero_fetch_prefix_is_a_full_failure(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.request_blocks(7, "req-7", [OffloadKey(b"a"), OffloadKey(b"b")], [0, 1])
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-7",
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.SUCCESS: False,
+                TransferDoneMsg.SUCCESSFUL_PREFIX_LEN: 0,
+            }
+        )
+        (load,) = session.poll().loads
+        assert (load.job_id, load.success, load.successful_keys) == (7, False, None)
+        assert session.alive
 
     def test_internal_error_does_not_disconnect_once(self, monkeypatch):
         """A non-ValueError raised by a handler is treated as an internal

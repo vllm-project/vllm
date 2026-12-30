@@ -467,9 +467,13 @@ def kpool_writes(monkeypatch):
             assert slot not in writes
             writes[slot] = keys.tolist()
 
-    def compress(_, windows, gates, ape, slots, **kwargs):
-        for slot, window in zip(slots.tolist(), windows):
-            write(slot, window[:, 0])
+    def compress(
+        _, keys, gates, ape, slots, *args, tail_kv_cache, tail_slot_mapping, **kwargs
+    ):
+        history = tail_kv_cache[:, 0].clone()
+        for key, t, slot in zip(keys[:, 0], tail_slot_mapping.tolist(), slots.tolist()):
+            history[t] = key
+            write(slot, history[t - 3 : t + 1])
 
     def seed(history, k, gate, slots, *args):
         assert k.is_contiguous() and gate.is_contiguous()
@@ -508,6 +512,9 @@ def kpool_writes(monkeypatch):
         (1, "TDP", 0, [0], 3),
         (0, "DC", 256, [4], 1),
         (3, "PC", 256, [7], 4),
+        (0, "PC", 257, [6], 0),
+        (0, "C", 255, [2], 0),
+        (3, "C", 257, [6], 0),
     ],
     indirect=["state"],
 )

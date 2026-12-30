@@ -66,52 +66,6 @@ if current_platform.is_cuda_alike():
 SPECIALIZED_KPOOL: Any = None
 
 
-# kpool write helper: form pools from the current token batch and compress them
-# into the index K cache via the fused Triton kernel.
-
-
-def _kpool_compress_insert(
-    k: torch.Tensor,
-    gate_score: torch.Tensor,
-    ape: torch.Tensor,
-    kv_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    kpool: int,
-    head_dim: int,
-    round_scale: bool,
-) -> None:
-    """Pool `kpool` consecutive tokens into one fp8 K and write at pool slots.
-
-    `slot_mapping` is pool-granular (compress_ratio == kpool on the spec):
-    only the *last* token of each complete pool carries a valid (>=0) slot;
-    intra-pool tokens are -1. Every position is treated as a pool-completion
-    candidate and non-completions are masked off inside the kernel. Compacting
-    the valid rows first costs two device syncs on the eager prefill path and
-    buys nothing numerically. Assumes pool-aligned chunk starts.
-    """
-    n = slot_mapping.shape[0]
-    # No pool can complete in a batch smaller than one pool.
-    if n < kpool:
-        return
-    # The first kpool - 1 rows never write. Use overlapping read-only
-    # windows for the remaining rows; slot_mapping masks non-completions.
-    loc = slot_mapping[kpool - 1 :]
-    write_mask = loc >= 0
-    kpool_ops.kpool_compress_and_write_cache(
-        kv_cache,
-        k[:n].unfold(0, kpool, 1).transpose(1, 2),
-        gate_score[:n].unfold(0, kpool, 1).transpose(1, 2),
-        ape,
-        loc.to(torch.int64),
-        pool_size=kpool,
-        head_dim=head_dim,
-        write_mask=write_mask,
-        round_scale=round_scale,
-        write_cache=True,
-        return_compressed=False,
-    )
-
-
 def _write_kpool_cache(
     metadata: DeepseekV32IndexerMetadata,
     k: torch.Tensor,
@@ -154,26 +108,25 @@ def _write_kpool_cache(
                 lens = None
 
     if ndecode < slots.numel():
+        assert tail_cache is not None and tail_slots is not None
         prefill = slice(ndecode, slots.numel())
-        _kpool_compress_insert(
+        prefill_slots = tail_slots[prefill]
+        kpool_ops.kpool_compress_and_write_cache(
+            kv_cache,
             k[prefill],
             gate[prefill],
             ape,
-            kv_cache,
             slots[prefill],
             kpool,
             head_dim,
-            round_scale,
+            tail_kv_cache=tail_cache,
+            tail_slot_mapping=prefill_slots,
+            round_scale=round_scale,
         )
-        if tail_cache is not None and tail_slots is not None:
-            kpool_ops.kpool_seed_tail_cache(
-                tail_cache,
-                k[prefill],
-                gate[prefill],
-                tail_slots[prefill],
-                kpool,
-                head_dim,
-            )
+        # Consume the previous chunk's tail before overwriting its ring.
+        kpool_ops.kpool_seed_tail_cache(
+            tail_cache, k[prefill], gate[prefill], prefill_slots, kpool, head_dim
+        )
     if not ndecode or positions is None or tail_cache is None or tail_slots is None:
         return
 
