@@ -163,9 +163,11 @@ remaining tiers. Configurations that include KVCR or a custom tier without
 `allows_deferred_primary` use synchronous setup.
 
 During shutdown, a P2P or object storage tier waits up to 5 seconds for an
-active memory registration to finish. If registration is still running,
-shutdown raises `TimeoutError` and keeps the CPU memory mapped. Shutdown can
-be retried after registration finishes.
+active memory registration to finish, then up to 3 seconds for in-flight
+transfers. If a registration or an object storage transfer is still running, the
+engine logs the error and keeps the CPU memory mapped. A P2P tier releases its
+remaining transfers instead. `vllm serve` can kill the engine process before these
+waits end.
 
 `async_init_pin_pace` controls the pause between background pin calls (default
 `2.0`, as a multiple of each call's duration). Preparing memory later does not
