@@ -538,8 +538,7 @@ def preprocess_mamba_align_fused_kernel(
       3. Advance state_idx to the new running block. Reset num_accepted to 1
          when the block changes: the migrated convolution state
          now sits at the start of the new block and must be read with the neutral
-         accepted-token bias. The pre-copy moves the ReplaySSM ring trackers
-         with the rest of the page.
+         accepted-token bias. Only in-page ReplaySSM trackers migrate.
     """
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_reqs
@@ -735,22 +734,23 @@ def _get_mamba_gpu_state_copy_funcs(
 ) -> MambaStateCopyFuncs:
     state_copy_funcs = copy_funcs[spec.mamba_type]
     scale_pages = _mamba2_ssm_scale_pages(spec)
-    if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
-        # Separate rings are bound views but only their trackers move with the page.
-        num_states = (
-            3 if layer.separate_ring_materializer is not None else 6 + scale_pages
-        )
+    if (
+        isinstance(layer, MambaBase)
+        and layer.use_replayssm_trackers
+        and layer.request_replay_tracker is None
+    ):
         if (
-            len(spec.shapes) != num_states
-            or len(spec.dtypes) != num_states
-            or spec.shapes[-1] != (2,)
-            or spec.dtypes[-1] != torch.int32
+            len(spec.shapes) != 6 + scale_pages
+            or len(spec.dtypes) != len(spec.shapes)
             or state_copy_funcs != (get_conv_copy_spec, get_temporal_copy_spec)
         ):
             raise ValueError(
-                "ReplaySSM needs conv and temporal states and int32 trackers"
+                "ReplaySSM trackers require two canonical states, an optional "
+                "SSM scale page, three ring states and the ring trackers"
             )
-        return state_copy_funcs + (get_temporal_copy_spec,) * (num_states - 2)
+        # The scale page, the rings and their trackers move with the state
+        # between block columns.
+        return state_copy_funcs + (get_temporal_copy_spec,) * (4 + scale_pages)
     return state_copy_funcs + (get_temporal_copy_spec,) * scale_pages
 
 
@@ -975,7 +975,7 @@ class MambaSpecDecodeGPUContext:
                 state_copy_funcs = _get_mamba_gpu_state_copy_funcs(
                     mamba_spec, attention, mamba_state_copy_funcs
                 )
-                kv_caches = attention.kv_cache
+                kv_caches: list[torch.Tensor] = attention.kv_cache
                 uses_replayssm_trackers = (
                     isinstance(attention, MambaBase)
                     and attention.use_replayssm_trackers
@@ -988,12 +988,10 @@ class MambaSpecDecodeGPUContext:
                     and get_temporal_copy_spec in state_copy_funcs
                 )
                 if uses_replayssm_trackers:
-                    if len(kv_caches) != 6 + _mamba2_ssm_scale_pages(mamba_spec):
+                    if len(kv_caches) != len(state_copy_funcs):
                         raise ValueError(
                             "ReplaySSM trackers require all bound cache states"
                         )
-                    if len(state_copy_funcs) == 3:
-                        kv_caches = (kv_caches[0], kv_caches[1], kv_caches[-1])
                     mixers.append(attention)
                 if len(kv_caches) < len(state_copy_funcs):
                     raise ValueError(
@@ -1186,10 +1184,6 @@ class MambaSpecDecodeGPUContext:
         """
         if num_reqs == 0 or not self.is_initialized:
             return
-        if self.replayssm is not None and self.replayssm.separate_rings is not None:
-            self.replayssm.separate_rings.fold_before_copy(
-                self.replayssm, idx_mapping, src_col_gpu, state_idx_gpu, num_reqs
-            )
         total_states = self.num_states
         grid = (num_reqs, total_states, _TEMPORAL_TILES)
         precopy_mamba_align_fused_kernel[grid](

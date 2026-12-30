@@ -14,13 +14,11 @@ from tests.v1.attention.utils import (
 from vllm.config import SpeculativeConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
-from vllm.models.glm5next.common.model import Glm5NextForCausalLM
 from vllm.models.glm5next.nvidia import kda_replayssm
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayout, MambaSpec
-from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 from vllm.v1.worker.replayssm_utils import ReplaySSMModelContext
 from vllm.v1.worker.utils import allocate_kv_cache, bind_kv_cache_to_layers
 
@@ -54,7 +52,12 @@ class _Case:
             .view(torch.float32)
             .view(-1, h, D, D)
         )
-        self.rings = kda_replayssm.ring_views(pages, h, D)
+        self.rings = (
+            pages[:, :ring_bytes]
+            .view(torch.float32)
+            .unflatten(1, (3, h, R, D))
+            .unbind(1)
+        )
         blocks = torch.randperm(2 * n, generator=g, device="cuda").int() + 1
         self.slot, self.ring_slot = blocks[:n], blocks[n:]
         self.conv[self.slot.long()] = conv0
@@ -266,13 +269,29 @@ def test_materialize_matches_fp64_replay(replay_layers):
     )
     spec = group.kv_cache_specs[layers[0].prefix]
     assert isinstance(spec, MambaSpec)
-    plan = get_kv_cache_config_from_groups(config, [group], num_blocks=3 * n + 1)
+    from vllm.model_executor.layers.mamba.replay_ring import append_replay_groups
+    from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
+
+    groups = [group]
+    append_replay_groups(
+        groups,
+        {
+            m.replay_ring.prefix: m.replay_ring.get_kv_cache_config(config)
+            for m in layers
+        },
+        group.page_size_bytes,
+    )
+    plan = get_kv_cache_config_from_groups(config, groups, num_blocks=3 * n + 1)
     pages = allocate_kv_cache(plan, torch.device("cuda"), KVCacheLayout.BLHNC)
-    bind_kv_cache_to_layers(pages, {m.prefix: m for m in layers})
+    context = config.compilation_config.static_forward_context
+    bind_kv_cache_to_layers(pages, context)
+    trackers = torch.zeros((n, 1, 2), dtype=torch.int32, device="cuda")
+    indices = torch.zeros((1, 3, n), dtype=torch.int32, device="cuda")
+    assign_replayssm_decode_planners(plan, context, trackers, indices)
     for layer in layers:
-        assert layer.kv_cache[2].data_ptr() % 16 == 0
+        assert layer.replay_ring.kv_cache[0].data_ptr() % 16 == 0
         layer.kv_cache[1].normal_(generator=g).mul_(0.1)
-        u, k, g_ring = layer.kv_cache[2:5]
+        u, k, g_ring = layer.replay_ring.kv_cache
         rings = slice(n + 1, 2 * n + 1)
         u[rings].normal_(generator=g)
         k[rings] = torch.randn(k[rings].shape, generator=g, device="cuda")
@@ -289,13 +308,14 @@ def test_materialize_matches_fp64_replay(replay_layers):
     live_cols[1] = 2
     table = torch.stack((dst, src, ring, ring), dim=1)
     table[1, 1:] = table[1, :3].clone()
+    indices[0, 2].copy_(ring[batch])
     ctx = ReplaySSMModelContext.create(
         [(layers, spec, table[batch])], n, materialize_prefixes=True
     )
     for layer in layers:
-        trackers = layer.kv_cache[-1]
-        trackers[src, 0] = start
-        trackers[src, 1] = torch.tensor(flush, **cuda).sub(1).clamp_min(0)
+        trackers = layer.request_replay_tracker
+        trackers[:, 0] = start
+        trackers[:, 1] = torch.tensor(flush, **cuda).sub(1).clamp_min(0)
     query_lens = torch.ones(n, **cuda)
     query_lens[0] = spec.block_size
     query_lens = query_lens[batch]
@@ -315,7 +335,7 @@ def test_materialize_matches_fp64_replay(replay_layers):
 
     for layer, original in zip(layers, originals):
         state = layer.kv_cache[1]
-        u, k, g_ring = layer.kv_cache[2:5]
+        u, k, g_ring = layer.replay_ring.kv_cache
         expected = original.clone()
         for i in range(n - 1):
             s = original[src[i]].double()
@@ -324,179 +344,92 @@ def test_materialize_matches_fp64_replay(replay_layers):
                 u_j, k_j, g_j = (x[ring[i], :, row].double() for x in (u, k, g_ring))
                 s = s * g_j.exp()[:, None] + u_j[:, :, None] * k_j[:, None]
             expected[dst[i]] = s.float()
-        torch.testing.assert_close(state, expected, atol=1e-5, rtol=1e-5)
-
-
-def _precopy_context(config, layer, table, num_blocks):
-    group = KVCacheGroup.from_layers({layer.prefix: layer.get_kv_cache_config(config)})
-    device = table.device
-    kv_config = get_kv_cache_config_from_groups(config, [group], num_blocks=num_blocks)
-    forward_context = {layer.prefix: layer}
-    bind_kv_cache_to_layers(
-        allocate_kv_cache(kv_config, device, KVCacheLayout.LBNHC), forward_context
-    )
-    copy = Glm5NextForCausalLM.get_mamba_state_copy_funcs({layer.mamba_type})
-    ctx = MambaSpecDecodeGPUContext.create(
-        len(table), kv_config, copy, forward_context, device
-    )
-    ctx.initialize_from_forward_context(
-        kv_config, forward_context, copy, [table], [table]
-    )
-    return ctx
+        for row in (src, dst):
+            torch.testing.assert_close(state[row], expected[row], atol=1e-5, rtol=1e-5)
 
 
 @requires_replayssm_gpu
-@pytest.mark.parametrize("stale", [[31, 2], [-1090470143, 1065353216]])
-@torch.inference_mode()
-def test_detached_prefill_checkpoint_survives_precopy(
-    replay_layers, workspace_init, stale
-):
-    config, (layer, _) = replay_layers
+def test_mid_chunk(replay_layers):
+    config, layers = replay_layers
     device = torch.device("cuda")
-    config.cache_config.mamba_block_size = 64
-    table = torch.tensor([[0, 3, 0], [4, 0, 0]], dtype=torch.int32, device=device)
-    ctx = _precopy_context(config, layer, table, num_blocks=5)
-    assert ctx.replayssm is not None
-    _, state, u, k, g, trackers = layer.kv_cache
-    for weight in layer.parameters():
-        weight.zero_()
-    layer.process_weights_after_loading()
-    state[1].fill_(9)
-    state[2].fill_(5)
-    u[2].fill_(1)
-    k[2].fill_(2)
-    g[2].zero_()
-    trackers[:2] = trackers.new_tensor([[7, 3], stale])
-    lens = [70, 8]
-    common = create_common_attn_metadata(BatchSpec(lens, lens), 64, device)
-    common.block_table_tensor = table
-    common.mamba_prefill_checkpoints = {0: (64, 1)}
+    layer = layers[0]
+    spec = layer.get_kv_cache_config(config).spec
     builder = layer.get_attn_backend().get_builder_cls()(
-        layer.get_kv_cache_spec(config), [layer.prefix], config, device
+        spec, [layer.prefix], config, device
     )
-    meta = builder.build(0, common)
-    hidden = torch.zeros(
-        78, config.model_config.get_hidden_size(), dtype=torch.bfloat16, device=device
-    )
-    with (
-        set_current_vllm_config(config),
-        set_forward_context({layer.prefix: meta}, config),
-    ):
-        layer(hidden, torch.arange(len(hidden), device=device))
-    one = table.new_ones(2)
-    zero = torch.zeros_like(one)
-    query = table.new_tensor(lens)
-    ctx.replayssm.postprocess(
-        idx_mapping=None,
-        query_metadata=query,
-        query_metadata_is_cumulative=False,
-        num_computed_tokens=query,
-        num_computed_is_post_step=True,
-        num_accepted_tokens=one,
-        is_prefilling=one.bool(),
-        live_cols=table.new_tensor([1, 0]),
-        num_reqs=2,
-    )
-    assert trackers[:2].tolist() == [[7, 3], [0, 0]]
-    table[0] = table.new_tensor([1, 2, 3])
-    ctx.run_fused_precopy(1, one, zero, one, None)
-    ctx.replayssm.reset_new_slots(
-        idx_mapping=None, src_cols=zero, dst_cols=one, num_reqs=1
-    )
-    assert (state[1:3] == 0).all()
+    for seq, query in ((63, 63), (64, 1), (67, 3)):
+        common = create_common_attn_metadata(BatchSpec([seq], [query]), 16, device)
+        common.is_prefilling = torch.tensor([True])
+        common.block_table_tensor = torch.arange(
+            1, 65, dtype=torch.int32, device=device
+        ).view(1, -1)
+        meta = builder.build(0, common)
+        assert (
+            meta.num_prefills == 1
+            and meta.num_spec_decodes == 0
+            and meta.num_decodes == 0
+        )
+        assert meta.prefill_state_indices[0].item() == (seq - 1) // 16 + 1
 
 
 @requires_replayssm_gpu
-def test_ring_block_folds_before_precopy_and_publishes(replay_layers):
+@torch.inference_mode()
+def test_mid_chunk_recurrence(replay_layers, workspace_init):
     config, (layer, _) = replay_layers
+    config.cache_config.mamba_block_size = 64
+    config.cache_config.kv_cache_layout = KVCacheLayout.BLHNC.name
+    torch.manual_seed(42)
+    for name, param in layer.named_parameters():
+        if "o_norm" in name:
+            param.fill_(1.0)
+        elif "conv" in name:
+            param.normal_(std=0.25)
+        else:
+            param.normal_(std=0.025)
+    layer.process_weights_after_loading()
     device = torch.device("cuda")
-    table = torch.tensor([[1, 2, 3]], dtype=torch.int32, device=device)
-    ctx = _precopy_context(config, layer, table, num_blocks=4)
-    conv, state, u, k, g, trackers = layer.kv_cache
-    conv[1].fill_(3)
-    state[1].fill_(1)
-    trackers[1] = torch.tensor([31, 2], device=device)
-    u[2].fill_(1)
-    k[2].fill_(2)
-    g[2].zero_()
-    src_col = torch.tensor([0], dtype=torch.int32, device=device)
-    live_col = torch.ones_like(src_col)
-    ctx.run_fused_precopy(1, live_col, src_col, live_col, None)
-    assert ctx.replayssm is not None
-    ctx.replayssm.reset_new_slots(
-        idx_mapping=None, src_cols=src_col, dst_cols=live_col, num_reqs=1
+    group = KVCacheGroup.from_layers({layer.prefix: layer.get_kv_cache_config(config)})
+    plan = get_kv_cache_config_from_groups(config, [group], num_blocks=4)
+    pages = allocate_kv_cache(plan, device, KVCacheLayout.BLHNC)
+    bind_kv_cache_to_layers(pages, config.compilation_config.static_forward_context)
+    spec = group.kv_cache_specs[layer.prefix]
+    builder = layer.get_attn_backend().get_builder_cls()(
+        spec, [layer.prefix], config, device
     )
-    assert (state[1:3] == 5).all()
-    assert trackers[1:3].tolist() == [[1, 0], [1, 0]]
-    assert (conv[2, :-1] == 3).all()
+    hidden = torch.randn(
+        67, config.model_config.get_hidden_size(), device=device, dtype=torch.bfloat16
+    )
+    conv, state = layer.kv_cache
+    state.zero_()
+    conv.zero_()
 
-    u[3].fill_(3)
-    k[3].fill_(2)
-    g[3].zero_()
-    ctx.replayssm.postprocess(
-        idx_mapping=None,
-        query_metadata=live_col * 4,
-        query_metadata_is_cumulative=False,
-        num_computed_tokens=live_col * 17,
-        num_computed_is_post_step=True,
-        num_accepted_tokens=live_col * 2,
-        is_prefilling=torch.zeros(1, dtype=torch.bool, device=device),
-        live_cols=live_col,
-        num_reqs=1,
-    )
-    assert (state[1] == 11).all() and (state[2] == 5).all()
-    assert trackers[1:3].tolist() == [[0, 0], [1, 2]]
+    def step(start, end, blocks):
+        common = create_common_attn_metadata(
+            BatchSpec([end], [end - start]), 64, device
+        )
+        common.is_prefilling = torch.tensor([True])
+        common.block_table_tensor = torch.tensor(
+            [blocks], dtype=torch.int32, device=device
+        )
+        meta = builder.build(0, common)
+        assert meta.num_prefills == 1 and meta.num_spec_decodes == meta.num_decodes == 0
+        with (
+            set_current_vllm_config(config),
+            set_forward_context({layer.prefix: meta}, config),
+        ):
+            return layer(hidden[start:end], torch.arange(start, end, device=device))
 
-
-@pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["no_pc", "pc"])
-def test_verify_rows_get_state_and_ring_block(enable_prefix_caching):
-    block_size, num_spec, device = 16, 3, torch.device("cpu")
-    vllm_config = create_vllm_config(
-        model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
-    )
-    vllm_config.speculative_config = SpeculativeConfig(
-        method="ngram", num_speculative_tokens=num_spec
-    )
-    vllm_config.cache_config.use_replayssm = True
-    vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
-    builder = kda_replayssm.KDAReplaySSMVerifyBackend.get_builder_cls()(
-        kv_cache_spec=MambaSpec(
-            block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
-        ),
-        layer_names=["layer.0"],
-        vllm_config=vllm_config,
-        device=device,
-    )
-
-    seq_lens = [20, 47, 64]
-    common = create_common_attn_metadata(
-        BatchSpec(seq_lens=seq_lens, query_lens=[num_spec + 1] * len(seq_lens)),
-        block_size,
-        device,
-    )
-    if enable_prefix_caching:
-        num_cols = vllm_config.model_config.max_model_len // block_size
-        state_col = torch.tensor([(s - 1) // block_size for s in seq_lens])
-    else:
-        num_cols, state_col = 2, torch.zeros(len(seq_lens), dtype=torch.long)
-    table = torch.arange(len(seq_lens) * num_cols, dtype=torch.int32).view(
-        len(seq_lens), num_cols
-    )
-    common.block_table_tensor = table
-
-    meta = builder.build(
-        0,
-        common,
-        num_accepted_tokens=torch.ones(len(seq_lens), dtype=torch.int32),
-        num_decode_draft_tokens_cpu=torch.full((len(seq_lens),), num_spec),
-    )
-
-    expected = table.gather(1, state_col[:, None] + torch.arange(2))
-    assert meta.num_spec_decodes == len(seq_lens)
-    torch.testing.assert_close(meta.spec_state_indices_tensor, expected)
-
-    # A one-token chunk inside a prompt must update the checkpoint directly.
-    mid = create_common_attn_metadata(BatchSpec([12], [1]), block_size, device)
-    mid.block_table_tensor = table[:1]
-    mid.is_prefilling = torch.tensor([True])
-    assert builder.build(0, mid).num_prefills == 1
+    expected = step(0, 67, [0, 3])
+    first = step(0, 63, [1, 0])
+    before = state[1].clone()
+    middle = step(63, 64, [1, 0])
+    assert not torch.equal(before, state[1])
+    state[2].copy_(state[1])
+    conv[2].copy_(conv[1])
+    last = step(64, 67, [1, 2])
+    out = torch.cat([first, middle, last])
+    for actual, ref in [(out, expected), (state[2], state[3])]:
+        assert ref.norm() > 0
+        diff = (actual.float() - ref.float()).norm() / ref.float().norm()
+        print("63+1+3 relative L2", diff.item())
+        assert diff < 0.03

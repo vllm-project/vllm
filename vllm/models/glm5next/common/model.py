@@ -1332,7 +1332,6 @@ class Glm5NextForCausalLM(
             hf_config.linear_head_dim,
             hf_config.linear_conv_kernel_dim,
             vllm_config.num_speculative_tokens,
-            vllm_config.cache_config,
         )
 
     @classmethod

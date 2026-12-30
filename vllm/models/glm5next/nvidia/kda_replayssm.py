@@ -18,46 +18,18 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backends.gdn_attn import (
-    GDNAttentionBackend,
     GDNAttentionMetadata,
-    GDNAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.replayssm_utils import (
     _cuda_i64_ptrs,
     _cuda_i64_slot_strides,
-    _store_trackers,
-    _tracker_row,
 )
 
 RING_LEN = 32
 WINDOW = 16
 MATERIALIZE_LAYERS = 8
 _OPS = Path(__file__).parent / "ops"
-
-
-def ring_views(
-    pages: torch.Tensor, num_heads: int, head_dim: int
-) -> tuple[torch.Tensor, ...]:
-    """The u, k and g rings `[H, R, D]` from the start of each `[S, C]` int8 page."""
-    shape = (3, num_heads, RING_LEN, head_dim)
-    nbytes = math.prod(shape) * torch.float32.itemsize
-    assert nbytes <= pages.size(1), "the rings must fit in one Mamba page"
-    return pages[:, :nbytes].view(torch.float32).unflatten(1, shape).unbind(1)
-
-
-class _VerifyMetadataBuilder(GDNAttentionMetadataBuilder):
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        # A verify row's block table holds its state block and its ring block.
-        self.num_speculative_blocks = 1
-        self.spec_state_indices_tensor = self.spec_state_indices_tensor[:, :2]
-
-
-class KDAReplaySSMVerifyBackend(GDNAttentionBackend):
-    @staticmethod
-    def get_builder_cls() -> type[GDNAttentionMetadataBuilder]:
-        return _VerifyMetadataBuilder
 
 
 def check_supported(
@@ -175,78 +147,26 @@ def step_cursors(layer, metadata: GDNAttentionMetadata) -> StepCursors:
     held = get_forward_context().additional_kwargs.setdefault(
         "kda_replayssm_cursors", {}
     )
-    if (cached := held.get(id(metadata))) is not None:
+    key = (id(metadata), id(layer.replay_ring.indices))
+    if (cached := held.get(key)) is not None:
         return cached
     assert metadata.num_spec_decodes and not metadata.num_decodes
     assert metadata.spec_query_start_loc is not None
     assert metadata.spec_state_indices_tensor is not None
     assert metadata.num_accepted_tokens is not None
     slot = metadata.spec_state_indices_tensor[:, 0].contiguous()
+    requests, blocks, _ = layer.replay_ring.indices.unbind()
+    requests = requests[: len(slot)].clamp_min(0)
     cursors = StepCursors(
         query_start_loc=metadata.spec_query_start_loc,
         slot=slot,
-        ring_slot=metadata.spec_state_indices_tensor[:, 1].contiguous(),
+        ring_slot=blocks[: len(slot)],
         num_accepted=metadata.num_accepted_tokens,
-        ring_start=layer._replayssm_ring_start.index_select(0, slot),
-        num_committed=layer._replayssm_prev_num_accepted.index_select(0, slot),
+        ring_start=layer._replayssm_ring_start.index_select(0, requests),
+        num_committed=layer._replayssm_prev_num_accepted.index_select(0, requests),
     )
-    held[id(metadata)] = cursors
+    held[key] = cursors
     return cursors
-
-
-@triton.jit
-def _plan_folds_before_copy(
-    idx_mapping,
-    src_cols,
-    dst_cols,
-    block_tables,
-    block_strides,
-    tracker_ptrs,
-    tracker_strides,
-    layer_offsets,
-    num_layers,
-    src_slots_ptrs,
-    dst_slots_ptrs,
-    plan_start,
-    plan_count,
-    MAX_NUM_REQS: tl.constexpr,
-    R: tl.constexpr,
-    PAD: tl.constexpr,
-):
-    batch = tl.program_id(0)
-    group = tl.program_id(1)
-    req = batch if idx_mapping is None else tl.load(idx_mapping + batch)
-    src_col = tl.load(src_cols + req, mask=req >= 0, other=-1)
-    dst_col = tl.load(dst_cols + req, mask=req >= 0, other=-1)
-    table = tl.load(block_tables + group).to(tl.pointer_type(tl.int32))
-    row = table + batch * tl.load(block_strides + group)
-    src = tl.load(row + src_col, mask=src_col >= 0, other=PAD)
-    dst = tl.load(row + dst_col, mask=dst_col >= 0, other=PAD)
-    moved = (src != PAD) & (dst != PAD) & (src != dst)
-    first = tl.load(layer_offsets + group)
-    layers = tl.load(num_layers + group)
-    trackers = _tracker_row(tracker_ptrs, tracker_strides, first, src)
-    start = tl.load(trackers, mask=moved, other=0)
-    count = tl.load(trackers + 1, mask=moved, other=0)
-    fold = moved & (count > 0)
-    tl.store(plan_start + batch, start, mask=group == 0)
-    tl.store(plan_count + batch, tl.where(fold, count, -1), mask=group == 0)
-    sources = tl.load(src_slots_ptrs + group).to(tl.pointer_type(tl.int32))
-    targets = tl.load(dst_slots_ptrs + group).to(tl.pointer_type(tl.int32))
-    for layer in range(layers):
-        offset = layer * MAX_NUM_REQS + batch
-        tl.store(sources + offset, tl.where(fold, src, PAD))
-        tl.store(targets + offset, tl.where(fold, src, PAD))
-    _store_trackers(
-        tracker_ptrs,
-        tracker_strides,
-        first,
-        layers,
-        src,
-        (start + count) & (R - 1),
-        0,
-        fold,
-    )
 
 
 @triton.jit
@@ -259,8 +179,6 @@ def _materialize_kernel(
     ptrs,
     strides,
     src_slots,
-    idx_mapping,
-    live_cols,
     dst_slots,
     ring_start,
     flush_count,
@@ -282,8 +200,6 @@ def _materialize_kernel(
     offs = tl.arange(0, D)
     count = tl.load(flush_count + req)
     records = rows[:, None] < count
-    req_idx = req if idx_mapping is None else tl.load(idx_mapping + req)
-    live_col = 0 if live_cols is None else tl.load(live_cols + req_idx)
     ring_rows = (tl.load(ring_start + req) + rows) & (R - 1)
     ring = head * R * D + ring_rows[:, None] * D + offs[None, :]
     state = head * D * D + offs[:, None] * D + offs[None, :]
@@ -294,9 +210,7 @@ def _materialize_kernel(
         if (src != PAD_SLOT_ID) & (dst != PAD_SLOT_ID):
             i = 5 * layer
             table = _slot_base(ptrs, strides, i + 4, req.to(tl.int64), tl.int32)
-            ring_slot = tl.load(table + live_col + 1, mask=count > 0, other=0).to(
-                tl.int64
-            )
+            ring_slot = tl.load(table).to(tl.int64)
             u = _slot_base(ptrs, strides, i + 1, ring_slot, tl.float32)
             k = _slot_base(ptrs, strides, i + 2, ring_slot, tl.float32)
             g = _slot_base(ptrs, strides, i + 3, ring_slot, tl.float32)
@@ -312,56 +226,32 @@ def _materialize_kernel(
 
 
 class KDAMaterializer:
-    def __init__(self, grouped):
+    def __init__(self, layers, plan):
         tensors = [
             tensor
-            for mixers, _, table in grouped
-            for mixer in mixers
-            for tensor in (*mixer.kv_cache[1:5], table)
+            for layer in layers
+            for tensor in (
+                layer.kv_cache[1],
+                *layer.replayssm_buffers[:3],
+                layer.replay_ring.indices[2],
+            )
         ]
         self.ptrs = _cuda_i64_ptrs(tensors)
         self.strides = _cuda_i64_slot_strides(tensors)
         self.num_heads, self.head_dim = tensors[0].shape[1:3]
+        self.plan = plan
 
-    def fold_before_copy(self, ctx, idx_mapping, src_cols, dst_cols, num_reqs):
-        # The destination checkpoint can overwrite the source rings.
-        _plan_folds_before_copy[(num_reqs, len(ctx.block_tables))](
-            idx_mapping,
-            src_cols,
-            dst_cols,
-            ctx.block_table_ptrs,
-            ctx.block_table_strides,
-            ctx.tracker_ptrs,
-            ctx.tracker_slot_strides,
-            ctx.layer_offsets,
-            ctx.num_layers,
-            ctx.src_slots_ptrs,
-            ctx.dst_slots_ptrs,
-            ctx.plan_ring_start,
-            ctx.plan_flush_count,
-            MAX_NUM_REQS=ctx.max_num_reqs,
-            R=RING_LEN,
-            PAD=NULL_BLOCK_ID,
-        )
-        ctx.apply_plan(idx_mapping, src_cols, num_reqs)
-
-    def __call__(self, ctx, idx_mapping, live_cols, num_reqs):
-        layers = len(ctx.mixers)
+    def __call__(self, num_reqs):
+        layers, max_reqs = self.plan.src_slots.shape
         _materialize_kernel[
             (num_reqs, self.num_heads * triton.cdiv(layers, MATERIALIZE_LAYERS))
         ](
             self.ptrs,
             self.strides,
-            ctx.src_slots,
-            idx_mapping,
-            live_cols,
-            ctx.dst_slots,
-            ctx.plan_ring_start,
-            ctx.plan_flush_count,
-            ctx.active_request_indices,
+            *self.plan,
             layers,
             PAD_SLOT_ID=NULL_BLOCK_ID,
-            MAX_NUM_REQS=ctx.max_num_reqs,
+            MAX_NUM_REQS=max_reqs,
             NUM_HEADS=self.num_heads,
             D=self.head_dim,
             R=RING_LEN,

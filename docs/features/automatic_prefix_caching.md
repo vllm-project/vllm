@@ -119,6 +119,15 @@ The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt s
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
+### GLM-5.3-Flash KDA ReplaySSM
+
+On CUDA, use `--use-replayssm --mamba-backend triton` with a 16-token
+replay window, BF16 convolution state, FP32 SSM state and MTP verification
+(tested with five draft tokens). This experimental path allocates KDA replay
+history per active request from the shared cache pool. It requires the hybrid
+KV cache manager and excludes pipeline parallelism, context parallelism,
+microbatching and KV transfer. Omit `--use-replayssm` for regular KDA decode.
+
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:

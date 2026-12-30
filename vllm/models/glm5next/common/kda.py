@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with separate convolutions and a bounded safe gate."""
 
-from dataclasses import replace
-
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
@@ -69,11 +67,8 @@ from vllm.utils.flashinfer import (
     has_flashinfer_packed_fused_kda_decode,
     has_flashinfer_recurrent_kda,
 )
-from vllm.utils.math_utils import round_up
-from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
@@ -417,12 +412,11 @@ def _resolve_kda_decode_backend(
 def kda_state_dtypes(
     model_config: ModelConfig, cache_config: CacheConfig
 ) -> tuple[torch.dtype, ...]:
-    dtypes = MambaStateDtypeCalculator.kda_state_dtype(
+    return MambaStateDtypeCalculator.kda_state_dtype(
         model_config.dtype,
         cache_config.mamba_cache_dtype,
         cache_config.mamba_ssm_cache_dtype,
     )
-    return (*dtypes, torch.int32) if cache_config.use_replayssm else dtypes
 
 
 def kda_state_shapes(
@@ -431,15 +425,10 @@ def kda_state_shapes(
     dim: int,
     conv_size: int,
     num_spec: int,
-    cache_config: CacheConfig,
-) -> (
-    tuple[tuple[int, int], tuple[int, int, int]]
-    | tuple[tuple[int, int], tuple[int, int, int], tuple[int]]
-):
-    shapes = MambaStateShapeCalculator.kda_state_shape(
+) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    return MambaStateShapeCalculator.kda_state_shape(
         tp_size, heads, dim, conv_kernel_size=conv_size, num_spec=num_spec
     )
-    return (*shapes, (2,)) if cache_config.use_replayssm else shapes
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
@@ -460,37 +449,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
-        layer_config = super().get_kv_cache_config(vllm_config)
-        if not self.use_replayssm:
-            return layer_config
-        assert layer_config is not None and isinstance(layer_config.spec, MambaSpec)
-        return replace(
-            layer_config,
-            # Vector ring loads require aligned layer starts as well as block strides.
-            spec=replace(
-                layer_config.spec,
-                page_size_padded=round_up(layer_config.spec.page_size_bytes, 16),
-                block_stride_alignment=16,
-            ),
-            manager_config=layer_config.manager_config.replace_params(
-                num_speculative_blocks=1
-            ),
-        )
-
-    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        super().bind_kv_cache(kv_cache)
-        if self.use_replayssm:
-            conv, state, trackers = self.kv_cache
-            rings = kda_replayssm.ring_views(
-                kv_cache.squeeze(dim=(1, 2)), self.local_num_heads, self.head_dim
-            )
-            self.kv_cache = (conv, state, *rings, trackers)
-
-    def get_attn_backend(self) -> type[AttentionBackend]:
-        if self.use_replayssm:
-            return kda_replayssm.KDAReplaySSMVerifyBackend
-        return super().get_attn_backend()
+    def make_replayssm_materializer(self, layers, plan):
+        return kda_replayssm.KDAMaterializer(layers, plan)
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         if self.model_config is None or self.cache_config is None:
@@ -504,7 +464,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.head_dim,
             self.conv_size,
             self.num_spec,
-            self.cache_config,
         )
 
     def __init__(
@@ -651,7 +610,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
             self.replayssm_buffer_len = kda_replayssm.WINDOW
-            self.separate_ring_materializer = kda_replayssm.KDAMaterializer
+            from vllm.model_executor.layers.mamba.replay_ring import ReplayRing
+
+            if not vllm_config.use_request_replay:
+                raise ValueError("Unsupported KDA request ring configuration")
+            shape = (self.local_num_heads, kda_replayssm.RING_LEN, self.head_dim)
+            self.replay_ring = ReplayRing(
+                vllm_config, prefix, "ukg", (shape,) * 3, (torch.float32,) * 3
+            )
         else:
             self.kda_decode_backend = _resolve_kda_decode_backend(
                 additional_config.get("kda_decode_backend", "auto")
@@ -830,7 +796,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 recurrent_checkpoint=checkpoint_state,
                 recurrent_state=recurrent_state,
                 cu_seqlens=cu_seqlens,
-                trackers=self.kv_cache[-1] if self.use_replayssm else None,
             )
         return out, final_state
 
@@ -1174,7 +1139,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 recurrent_state=state,
                 cu_seqlens=cu_seqlens,
                 recurrent_rows=plan.rows,
-                trackers=self.kv_cache[-1] if self.use_replayssm else None,
             )
         return out
 
@@ -1200,7 +1164,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             out = out.new_empty(1, qkv.size(0), *out.shape[2:])
         assert self._fi_conv_weight is not None and self._fi_norm_weight is not None
-        _, checkpoint, u_ring, k_ring, g_ring, _ = self.kv_cache
+        checkpoint = self.kv_cache[1]
+        u_ring, k_ring, g_ring, _ = self.replayssm_buffers
         kda_replayssm.kda_replayssm_step(
             qkv.unflatten(-1, (3, self.local_num_heads, self.head_dim)),
             beta,
@@ -1564,7 +1529,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                             recurrent_checkpoint=checkpoint_state,
                             recurrent_state=recurrent_state,
                             cu_seqlens=prefill_query_start_loc,
-                            trackers=self.kv_cache[-1] if self.use_replayssm else None,
                         )
                 # Init cache
                 scatter_states(
