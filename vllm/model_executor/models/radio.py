@@ -34,10 +34,6 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers import PreTrainedConfig, RadioConfig
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
@@ -45,6 +41,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.intern_vit import InternMLP
@@ -491,12 +488,6 @@ class RadioLayerScale(nn.Module):
         return hidden_states * self.lambda1
 
 
-@support_torch_compile(
-    # Batch is always 1 here; the packed tokens in dim 1 and cu_seqlens are what vary.
-    dynamic_arg_dims={"hidden_states": 1, "cu_seqlens": 0},
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class RadioLayer(nn.Module):
     """RADIO transformer block, mirroring the Transformers `RadioLayer`
     (`norm1` / `attention` / `layer_scale1` / `norm2` / `mlp` /
@@ -512,7 +503,9 @@ class RadioLayer(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.norm1 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        self.norm1 = LayerNorm(
+            config.hidden_size, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.attention = RadioAttention(
             config,
             quant_config=quant_config,
@@ -520,8 +513,9 @@ class RadioLayer(nn.Module):
             prefix=f"{prefix}.attention",
         )
         self.layer_scale1 = RadioLayerScale(config)
-        self.drop_path = nn.Identity()
-        self.norm2 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        self.norm2 = LayerNorm(
+            config.hidden_size, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.mlp = InternMLP(config, quant_config=quant_config, prefix=f"{prefix}.mlp")
         self.layer_scale2 = RadioLayerScale(config)
 
@@ -530,14 +524,22 @@ class RadioLayer(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        attn_out = self.attention(
-            self.norm1(hidden_states), cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+        residual: torch.Tensor | None = None,
+        residual_scale: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            normed = self.norm1(hidden_states)
+        else:
+            normed, residual = self.norm1(
+                hidden_states, residual=residual, scale=residual_scale
+            )
+        attn_out = self.attention(normed, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
+        normed, residual = self.norm2(
+            attn_out, residual=residual, scale=self.layer_scale1.lambda1
         )
-        hidden_states = self.drop_path(self.layer_scale1(attn_out)) + hidden_states
-        mlp_out = self.mlp(self.norm2(hidden_states))
-        hidden_states = self.drop_path(self.layer_scale2(mlp_out)) + hidden_states
-        return hidden_states
+        mlp_out = self.mlp(normed)
+        return mlp_out, residual, self.layer_scale2.lambda1
 
 
 class RadioVisionEncoder(nn.Module):
@@ -575,15 +577,22 @@ class RadioVisionEncoder(nn.Module):
         inputs_embeds: torch.Tensor,
         mask_meta: MaskMetadata | None = None,
     ):
-        # Metadata implies a packed batch, and the compiled graph bakes that dim 0 == 1.
         assert mask_meta is None or inputs_embeds.shape[0] == 1
         hidden_states = inputs_embeds
         cu_seqlens = mask_meta.cu_seqlens if mask_meta is not None else None
         max_seqlen = mask_meta.max_seqlen if mask_meta is not None else None
+        residual: torch.Tensor | None = None
+        residual_scale: torch.Tensor | None = None
         for encoder_layer in self.layer:
-            hidden_states = encoder_layer(
-                hidden_states, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+            hidden_states, residual, residual_scale = encoder_layer(
+                hidden_states,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                residual=residual,
+                residual_scale=residual_scale,
             )
+        if residual is not None:
+            hidden_states = residual + hidden_states * residual_scale
         return hidden_states
 
 
@@ -673,11 +682,6 @@ class RadioModel(nn.Module):
             prefix=f"{prefix}.encoder",
         )
 
-        # Only a compiled layer needs this; TORCH_SDPA pays one call per item for it.
-        self.pack_uniform_batches = bool(self.encoder.layer) and not (
-            self.encoder.layer[0].do_not_compile
-        )
-
         self.register_buffer(
             "summary_idxs", torch.tensor(config.summary_idxs, dtype=torch.long)
         )
@@ -693,7 +697,6 @@ class RadioModel(nn.Module):
 
         packed_batch_size = None  # Original batch size before packing.
 
-        # A compiled layer bakes the traced cu_seqlens form and ignores the others.
         if num_frames is not None and T > 1:
             # Conv3d video: all tubelets have the same sequence length.
             hidden_states = self.embeddings.forward_video(pixel_values)
@@ -706,10 +709,6 @@ class RadioModel(nn.Module):
                 # Already packed; one image gives cu_seqlens [0, n], i.e. unmasked.
                 mask_meta = self._inter_image_mask_metadata(
                     imgs_sizes, device=hidden_states.device
-                )
-            elif self.pack_uniform_batches:
-                hidden_states, mask_meta, packed_batch_size, seq_len = (
-                    self._pack_uniform_batch(hidden_states)
                 )
             else:
                 mask_meta = None

@@ -214,9 +214,9 @@ troubleshooting:
     when: { variants: [mxfp4] }
     body: |
       On nodes with slow weight loading, a cold TP2 start of the MXFP4
-      checkpoint can take longer than the 600 s default ready timeout. On the
-      validation node each TP2 rank took 380–450 s to load its weights. Raise
-      the limit with `VLLM_ENGINE_READY_TIMEOUT_S=1800`.
+      checkpoint can outlast the ready timeout. On the validation node each
+      TP2 rank took 380–450 s to load its weights. Raise the limit with
+      `VLLM_ENGINE_READY_TIMEOUT_S=1800`.
 
 guide: |
   ## Overview

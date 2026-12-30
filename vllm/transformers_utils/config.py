@@ -41,6 +41,7 @@ from .repo_utils import (
     get_hf_file_to_dict,
     hf_api,
     list_repo_files,
+    maybe_download_from_modelscope,
     try_get_local_file,
     with_retry,
 )
@@ -194,9 +195,14 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     deepseek_vl_v2="DeepseekVLV2Config",
     dory="DoryConfig",
     dots3_note="Dots3NoteConfig",
+    eka_v1="EkaV1Config",
     ergo="ErgoConfig",
     k3_dspark="K3DSparkConfig",
     funaudiochat="FunAudioChatConfig",
+    qwen_audio_jev="QwenAudioJevConfig",
+    glm_loop="GlmLoopConfig",
+    glm_loop_text="GlmLoopTextConfig",
+    glm_loop_vision="GlmLoopVisionConfig",
     hy_v4="HYV4Config",
     hy_v4_vl="HYV4VLConfig",
     hy_v4_flash="HYV4FlashConfig",
@@ -254,6 +260,15 @@ _SPECULATIVE_DECODING_CONFIGS: set[str] = {"eagle", "speculators"}
 _ARCHITECTURE_TO_MODEL_TYPE: dict[str, str] = {
     "LongcatFlashForCausalLM": "longcat_flash",
     "LongcatFlashNgramForCausalLM": "longcat_flash",
+}
+
+# (model type, saved architecture) -> published architecture. Transformers builds these
+# model types with another model's class and saves that class's name, for which vLLM
+# would pick the other model's native class.
+_SHARED_CLASS_ARCHITECTURES: dict[tuple[str, str], str] = {
+    ("param2moe", "Glm4MoeForCausalLM"): "Param2MoEForCausalLM",
+    ("sarvam_mla", "DeepseekV3ForCausalLM"): "SarvamMLAForCausalLM",
+    ("sarvam_moe", "Glm4MoeForCausalLM"): "SarvamMoEForCausalLM",
 }
 
 # Checkpoints whose served model is nested in `thinker_config`
@@ -1047,7 +1062,8 @@ def get_config(
         f"Error parsing config for {model}",
     )
 
-    # Architecture mapping for models without explicit architectures field
+    # Architecture mapping for models without explicit architectures field, or with
+    # the name of a class that Transformers shares between models
     if not config.architectures:
         if config.model_type not in MODEL_MAPPING_NAMES:
             logger.warning(
@@ -1058,6 +1074,10 @@ def get_config(
         else:
             model_type = MODEL_MAPPING_NAMES[config.model_type]
             config.update({"architectures": [model_type]})
+    elif architecture := _SHARED_CLASS_ARCHITECTURES.get(
+        (config.model_type, config.architectures[0])
+    ):
+        config.update({"architectures": [architecture]})
 
     # ModelOpt 0.31.0 and after saves the quantization config in the model
     # config file.
@@ -1367,11 +1387,44 @@ def get_hf_image_processor_config(
     revision: str | None = None,
     **kwargs,
 ) -> dict[str, Any]:
-    # ModelScope does not provide an interface for image_processor
-    if envs.VLLM_USE_MODELSCOPE:
-        return dict()
+    if not envs.VLLM_USE_MODELSCOPE:
+        return get_image_processor_config(
+            model, token=hf_token, revision=revision, **kwargs
+        )
+
+    model_path = Path(model)
+    if model_path.exists():
+        if not model_path.is_dir():
+            return dict()
+        local_dir: str | Path = model
+    else:
+        # huggingface_hub's cached_file cannot resolve ModelScope repos;
+        # download only config JSONs via ModelScope before loading locally.
+        try:
+            downloaded = maybe_download_from_modelscope(
+                model,
+                revision=revision,
+                download_dir=kwargs.get("cache_dir"),
+                allow_patterns=["*config*.json"],
+                local_files_only=bool(kwargs.get("local_files_only", False)),
+            )
+            if not downloaded:
+                return dict()
+            local_dir = downloaded
+        except Exception:
+            logger.warning(
+                "Failed to load image processor config for ModelScope model %s; "
+                "returning an empty config.",
+                model,
+                exc_info=True,
+            )
+            return dict()
+
     return get_image_processor_config(
-        model, token=hf_token, revision=revision, **kwargs
+        local_dir,
+        token=hf_token,
+        revision=revision,
+        **{**kwargs, "local_files_only": True},
     )
 
 

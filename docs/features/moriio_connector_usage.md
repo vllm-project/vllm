@@ -138,11 +138,21 @@ WRITE mode is used by default. READ mode can be configured by setting `--kv-tran
 
 ### Hybrid attention and recurrent state
 
-WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, keep prefix caching enabled, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. Sliding-window WRITE and hybrid speculative methods other than DSpark remain unsupported.
+WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, keep prefix caching enabled, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. WRITE also supports sliding-window groups, MLA or not (for example DeepSeek-V4, or a DSpark drafter with a sliding window), with or without speculative decoding; P writes only the window blocks D backs. Speculative methods other than DSpark on Mamba/KDA models remain unsupported in WRITE mode.
 
 For DSpark, configure the same draft model on both instances through `--speculative-config`. Target and draft attention groups retain their own block IDs and token spans; only the running recurrent state is transferred, not speculative scratch slots. The producer transfers the state after the first N-1 prompt tokens, and the consumer recomputes the last prompt token. Convolution and SSM transfers must both finish before the layer is complete.
 
 Hybrid READ transfers every attention group, so drafters that share the target's attention groups (such as MTP) also work. Plain-attention WRITE retains its existing notification format.
+
+For Mamba/KDA hybrids with independent sliding-window draft groups, READ and WRITE peers both select
+the window ending at the producer-computed prompt prefix (`max(1, N-1)` tokens on decode).
+This includes the cache manager's extra retained tokens, but excludes allocated
+speculative lookahead pages. Each group uses its own block size and DCP sharding,
+including replicated draft groups. Both peers must use this prompt-relative selection;
+mixing it with older tail-relative window clipping is not supported. The extra retained
+tokens depend on the speculative config, so run both instances with the same one: the
+handshake refuses a peer that advertises a different per-group window reach. Peers on
+builds that do not advertise it are not checked.
 
 ### Kimi-K3 specialized decode
 
@@ -175,6 +185,8 @@ In WRITE mode, the prefill and decode instances can use different tensor-paralle
 
 - With a larger decode TP size, MLA latents and replicated KV heads are copied to every decode rank that needs them, while split KV heads and Mamba/KDA state are sliced so that each decode rank receives its own part.
 - With a larger prefill TP size, the prefill ranks feeding a decode rank write their parts side by side into its blocks. Identical copies (MLA latents, replicated KV heads) are written once.
+- Caches that every TP rank holds whole (MLA latents, and attention caches whose KV cache spec declares `max_tp_shards=1`, such as sparse indexer rings) are copied whole like MLA latents.
+- GQA layers of an MLA model (e.g. a GQA drafter) are sliced by head like in any GQA model. With a larger prefill TP size, such a layer must not have more KV heads than the decode TP size; otherwise the handshake refuses the decode instance, naming the layer, and its requests fail.
 
 The number of KV heads must be a multiple or a divisor of each TP size. Blocks are copied as units, so both instances must use the same number of tokens per attention block. Hybrid models size attention blocks to the per-rank recurrent state; with MLA attention (e.g. Kimi-Linear) that size changes with the TP size, so pass the same `--block-size`, at least the larger of the two automatic sizes, to both instances. Mismatched block sizes fail with an error naming the layer. Both instances must advertise their KV head and recurrent-state layouts in the MoRIIO handshake, so they must run a vLLM version with this support; otherwise a transfer between different TP sizes fails with an error naming the layer.
 
@@ -185,7 +197,7 @@ The number of KV heads must be a multiple or a divisor of each TP size. Blocks a
 
 In WRITE mode the prefill instance can run with `--pipeline-parallel-size` greater than 1, for example `--tensor-parallel-size 1 --pipeline-parallel-size 4` against a decode instance with `--tensor-parallel-size 4`. Each pipeline stage writes the layers it holds into the decode blocks, and a decode rank starts decoding only after every stage has reported its writes. The block allocations from the decode instance is sent to the first pipeline stage, which then forwards them to the other stages.
 
-Pipeline parallelism is supported only on a prefill instance (`kv_producer`) in WRITE mode with a layer-outermost KV cache layout (the default unless an attention backend requires a block-outermost one). A pipeline-parallel decode or `kv_both` instance, READ mode, and a block-outermost layout fail at startup. All pipeline stages must run on one node, since the first stage forwards the decode instance's messages to the other stages on its own host. A prefill instance over several nodes (`--nnodes` greater than 1) fails at startup.
+Pipeline parallelism is supported only on a prefill instance (`kv_producer`) in WRITE mode. A pipeline-parallel decode or `kv_both` instance and READ mode fail at startup. With a block-outermost KV cache layout (required by some attention backends) a stage's block row holds only its own layers, so each stage addresses the decode's blocks and linear-attention (KDA) state slots by the strides the decode advertises. The decode instance must run a vLLM version that advertises them; otherwise the handshake is refused and the decode fails the request. All pipeline stages must run on one node, since the first stage forwards the decode instance's messages to the other stages on its own host. A prefill instance over several nodes (`--nnodes` greater than 1) fails at startup.
 
 !!! note
     GLM-5 (`GlmMoeDsaForCausalLM`) layers reuse the sparse-attention top-k selection of the nearest earlier layer that runs the indexer, so a pipeline stage must start on a layer that runs its own indexer (for GLM-5.2: layers 0, 1, 2, 6, 10, ..., 74). vLLM's default split of the 78 layers at pipeline size 4 (19, 20, 20, 19) does not; set `VLLM_PP_LAYER_PARTITION=22,20,20,16`.
