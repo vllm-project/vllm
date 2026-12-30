@@ -210,10 +210,16 @@ def run_trainer_rendezvous(
 ) -> None:
     # Workers and trainer must enter the rendezvous concurrently, so run the
     # worker initialization RPC in a thread while opening the trainer endpoint.
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
         future = executor.submit(init_worker)
         init_trainer()
         future.result()
+    finally:
+        # A failed init_trainer must surface without waiting for the worker
+        # RPC, which may be blocked on the failed trainer. The success path
+        # already waited via future.result().
+        executor.shutdown(wait=False)
 
 
 class NCCLRendezvous(Protocol):

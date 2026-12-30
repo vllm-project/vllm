@@ -2845,7 +2845,10 @@ def test_nccl_trainer_rendezvous_runs_concurrently_and_waits_for_worker():
 
 
 @pytest.mark.parametrize("failure_side", ["worker", "trainer"])
-def test_nccl_trainer_rendezvous_propagates_errors_after_worker_exits(failure_side):
+def test_nccl_trainer_rendezvous_propagates_errors(failure_side):
+    """Either side's init error propagates and the worker still finishes;
+    trainer-failure propagation must not wait for a blocked worker (covered
+    by the test below)."""
     trainer_started = threading.Event()
     worker_finished = threading.Event()
     error = RuntimeError(f"{failure_side} initialization failed")
@@ -2864,7 +2867,42 @@ def test_nccl_trainer_rendezvous_propagates_errors_after_worker_exits(failure_si
     with pytest.raises(RuntimeError) as exc_info:
         run_trainer_rendezvous(init_worker=init_worker, init_trainer=init_trainer)
     assert exc_info.value is error
-    assert worker_finished.is_set()
+    assert worker_finished.wait(timeout=5)
+
+
+def test_nccl_trainer_rendezvous_propagates_trainer_error_while_worker_blocked():
+    """A failed trainer init must surface promptly so the caller can start
+    cleanup, even while the worker init RPC is still blocked."""
+    worker_running = threading.Event()
+    worker_release = threading.Event()
+    trainer_failed = threading.Event()
+    caught = threading.Event()
+    error = RuntimeError("trainer initialization failed")
+
+    def init_worker():
+        worker_running.set()
+        assert worker_release.wait(timeout=10)
+
+    def init_trainer():
+        assert worker_running.wait(timeout=5)
+        trainer_failed.set()
+        raise error
+
+    def caller():
+        with pytest.raises(RuntimeError) as exc_info:
+            run_trainer_rendezvous(init_worker=init_worker, init_trainer=init_trainer)
+        assert exc_info.value is error
+        caught.set()
+
+    thread = threading.Thread(target=caller)
+    thread.start()
+    try:
+        assert trainer_failed.wait(timeout=5)
+        assert caught.wait(timeout=5), "trainer error delayed by blocked worker RPC"
+    finally:
+        worker_release.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
 
 
 @pytest.mark.parametrize("use_load_plan", [False, True])
