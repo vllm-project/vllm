@@ -1236,6 +1236,97 @@ def test_paged_mqa_logits_cpu_non_contiguous_kv_cache_row_stride():
         )
 
 
+@pytest.mark.parametrize("num_heads", [1, 4, 8, 17, 32, 48, 64])
+def test_paged_mqa_logits_cpu_head_counts_and_page_crossings(num_heads: int):
+    """Covers TileGemm122 (<=16), TileGemm224 (17..32), multi-strip (>32),
+    non-multiple-of-16 block_size forcing mid-tile page crossings, strided q,
+    and int64 seq_lens/page_table."""
+    block_size = 13
+    seq_lens = [1, 15, 16, 17, 63, 64, 65, 140]
+    n_pages, buf_width = _paged_mqa_logits_page_layout(block_size, seq_lens)
+    pages = torch.zeros((n_pages, buf_width), dtype=torch.uint8)
+
+    q_fp8, weight, seq_lens_t, page_table, ref_k, ref_scale, max_seq_len = (
+        _build_paged_mqa_logits_batch(
+            block_size, seq_lens, num_heads, pages, seed=num_heads
+        )
+    )
+    ref = _reference_paged_mqa_logits(q_fp8, weight, ref_k, ref_scale, max_seq_len)
+
+    # Contiguous q with int32 indices
+    logits = paged_mqa_logits_cpu(
+        q_fp8, pages, weight, seq_lens_t, page_table, block_size, max_seq_len
+    )
+    for b, seq_len in enumerate(seq_lens):
+        torch.testing.assert_close(
+            logits[b, :seq_len], ref[b, :seq_len], atol=1e-2, rtol=1e-2
+        )
+
+    # Non-contiguous q (padded head stride) with int64 indices
+    q_padded = torch.zeros(
+        (len(seq_lens), num_heads + 3, INDEXER_HEAD_DIM), dtype=torch.float8_e4m3fn
+    )
+    q_padded[:, :num_heads, :].copy_(q_fp8)
+    q_strided = q_padded[:, :num_heads, :]
+    logits_strided = paged_mqa_logits_cpu(
+        q_strided,
+        pages,
+        weight,
+        seq_lens_t.to(torch.int64),
+        page_table.to(torch.int64),
+        block_size,
+        max_seq_len,
+    )
+    for b, seq_len in enumerate(seq_lens):
+        torch.testing.assert_close(
+            logits_strided[b, :seq_len], ref[b, :seq_len], atol=1e-2, rtol=1e-2
+        )
+
+
+def test_paged_mqa_logits_cpu_mixed_valid_invalid_pages_in_tile():
+    """Valid and invalid (-1, out-of-range) pages inside the same 16-col tile
+    must emit exact -inf at invalid columns and exact scores at valid ones."""
+    torch.manual_seed(7)
+    block_size = 7
+    num_heads = 32
+    seq_len = 5 * block_size  # 35 tokens across 5 pages
+    n_valid_pages = 3
+    buf_width = block_size * (INDEXER_HEAD_DIM + INDEXER_SCALE_BYTES)
+    pages = torch.zeros((n_valid_pages, buf_width), dtype=torch.uint8)
+
+    page_k = []
+    page_scale = []
+    for p in range(n_valid_pages):
+        k = _rand_fp8(block_size, INDEXER_HEAD_DIM)
+        s = torch.rand(block_size, dtype=torch.float32) * 0.05 + 0.01
+        _write_page(pages[p], block_size, k, s)
+        page_k.append(k)
+        page_scale.append(s)
+
+    # Pages 1 (-1) and 3 (out-of-range 99) sit inside the same 16-col tiles as
+    # valid pages 0, 1, 2.
+    page_table = torch.tensor([[0, -1, 1, 99, 2]], dtype=torch.int32)
+    q_fp8 = _rand_fp8(1, num_heads, INDEXER_HEAD_DIM)
+    weight = torch.rand(1, num_heads, dtype=torch.float32) * 0.1
+    seq_lens_t = torch.tensor([seq_len], dtype=torch.int32)
+
+    logits = paged_mqa_logits_cpu(
+        q_fp8, pages, weight, seq_lens_t, page_table, block_size, seq_len
+    )
+
+    q_f = q_fp8[0].float()
+    w_f = weight[0]
+    for lp, phys in enumerate(page_table[0].tolist()):
+        c0 = lp * block_size
+        c1 = c0 + block_size
+        if 0 <= phys < n_valid_pages:
+            dot = torch.einsum("jd,hd->jh", page_k[phys].float(), q_f).clamp(min=0.0)
+            expected = (dot * w_f.unsqueeze(0)).sum(dim=1) * page_scale[phys]
+            torch.testing.assert_close(logits[0, c0:c1], expected, atol=1e-2, rtol=1e-2)
+        else:
+            assert torch.all(logits[0, c0:c1] == float("-inf"))
+
+
 # ---------------------------------------------------------------------------
 # fused_indexer_q_rope_quant_cpu (indexer.cpp): indexer Q-side RoPE + FP8
 # quant, and the dispatcher wiring that routes to it on CPU

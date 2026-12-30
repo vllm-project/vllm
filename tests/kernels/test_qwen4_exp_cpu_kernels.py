@@ -990,6 +990,119 @@ def test_qsa_select_paged_blocks_cpu_parity(indexer_dtype: torch.dtype) -> None:
 
 
 @requires_amx_qsa
+@pytest.mark.parametrize("indexer_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize("num_heads", [4, 8])
+def test_paged_mqa_logits_cpu_request_grouping_parity(
+    indexer_dtype: torch.dtype, num_heads: int
+) -> None:
+    """Exercise multi-token prefill request grouping (TileGemm122 and
+    TileGemm224), mixed invalid token_to_req, scattered seq_len jumps (>64),
+    seq_len boundary values, and strided Q."""
+    torch.manual_seed(17)
+    page_size = 32
+    head_dim = 128
+    score_scale = 1.0 / math.sqrt(head_dim)
+    max_blocks = 160
+    pages_per_req = math.ceil(max_blocks / page_size)
+    num_reqs = 3
+    num_pages = num_reqs * pages_per_req
+
+    k_cache = torch.randn(num_pages, page_size, 1, head_dim, dtype=torch.bfloat16).to(
+        indexer_dtype
+    )
+    # Include an invalid page (-1) in req 1 to verify grouped invalid-page masking.
+    page_table = torch.arange(num_pages, dtype=torch.int32).view(
+        num_reqs, pages_per_req
+    )
+    page_table[1, 1] = -1
+
+    # Mix:
+    # - 12 causal prefill tokens for req 0 (forces M=32 grouping & tail)
+    # - invalid token_to_req (-1 and >= num_reqs)
+    # - req 1 boundary seq_lens (0, 1, 15, 16, 17, 63, 64, 65) + >64 jump (150)
+    # - 8 tokens for req 2 with contiguous seq_lens around 128 and > max_blocks
+    token_to_req = torch.tensor(
+        [0] * 12 + [-1, num_reqs] + [1] * 9 + [2] * 8, dtype=torch.int32
+    )
+    visible_blocks = torch.tensor(
+        [52 + i * 2 for i in range(12)]
+        + [32, 40]
+        + [0, 1, 15, 16, 17, 63, 64, 65, 150]
+        + [124, 125, 126, 127, 128, 129, max_blocks + 10, max_blocks + 500],
+        dtype=torch.int32,
+    )
+    num_tokens = len(token_to_req)
+    q = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16).to(
+        indexer_dtype
+    )
+
+    # Eager reference
+    ref = torch.full((num_tokens, max_blocks), float("-inf"), dtype=torch.float32)
+    for t in range(num_tokens):
+        vis = min(int(visible_blocks[t].item()), max_blocks)
+        req = int(token_to_req[t].item())
+        if vis <= 0 or req < 0 or req >= num_reqs:
+            continue
+        q_t = q[t].float()
+        for col in range(vis):
+            phys = int(page_table[req, col // page_size].item())
+            if phys < 0:
+                continue
+            k_c = k_cache[phys, col % page_size, 0].float()
+            ref[t, col] = torch.relu(q_t @ k_c).sum() * score_scale
+
+    q_padded = torch.zeros(num_tokens, num_heads + 2, head_dim, dtype=indexer_dtype)
+    q_padded[:, :num_heads, :].copy_(q)
+
+    # Cap threads so batch_size * num_col_tiles / num_threads >= 32 // num_heads
+    # even on high-core-count hosts, ensuring multi-token grouping runs.
+    prev_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(min(4, prev_threads))
+        cpp_logits = cpu_ops.paged_mqa_logits_cpu(
+            q,
+            k_cache.view(num_pages, -1),
+            None,
+            visible_blocks,
+            page_table,
+            page_size,
+            max_blocks,
+            has_k_scale=False,
+            score_scale=score_scale,
+            token_to_req=token_to_req,
+        )
+        # Also exercise strided Q in grouped mode
+        cpp_logits_strided = cpu_ops.paged_mqa_logits_cpu(
+            q_padded[:, :num_heads, :],
+            k_cache.view(num_pages, -1),
+            None,
+            visible_blocks,
+            page_table,
+            page_size,
+            max_blocks,
+            has_k_scale=False,
+            score_scale=score_scale,
+            token_to_req=token_to_req,
+        )
+    finally:
+        torch.set_num_threads(prev_threads)
+
+    for out in (cpp_logits, cpp_logits_strided):
+        for t in range(num_tokens):
+            vis = min(int(visible_blocks[t].item()), max_blocks)
+            if vis == 0:
+                continue
+            ref_row = ref[t, :vis]
+            out_row = out[t, :vis]
+            finite = torch.isfinite(ref_row)
+            assert torch.equal(torch.isfinite(out_row), finite)
+            if finite.any():
+                torch.testing.assert_close(
+                    out_row[finite], ref_row[finite], rtol=1e-3, atol=1e-3
+                )
+
+
+@requires_amx_qsa
 @pytest.mark.parametrize("group_size", [8, 12], ids=["qwen4_g8", "qwen38_g12"])
 @pytest.mark.parametrize("seq_len", [64, 2049], ids=lambda n: f"seq{n}")
 def test_qsa_sparse_attention_cpu_amx_parity(group_size: int, seq_len: int) -> None:
