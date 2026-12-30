@@ -64,8 +64,6 @@ impl HfChatBackend {
                 &options.media_access,
                 &registry.multimodal,
             )?
-            .map(|info| info.with_media_fetch_policy(&options.media_fetch_policy))
-            .transpose()?
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
@@ -357,11 +355,7 @@ mod tests {
                 mm_processor_kwargs: HashMap::new(),
                 media_access: Default::default(),
                 skip_tokenizer_init: false,
-<<<<<<< HEAD
-                media_fetch_policy: Default::default(),
-=======
                 hf_token: None,
->>>>>>> origin/main
             },
             test_tokenizer(),
             &crate::registry::builtin(),

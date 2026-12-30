@@ -85,10 +85,6 @@ pub enum Error {
     MmUuidReference { message: String },
     #[error("invalid inline multimodal features: {message}")]
     InvalidPreprocessedMultimodal { message: String },
-<<<<<<< HEAD
-    #[error("{0}")]
-    LocalMedia(#[message] String),
-=======
     /// The prompt has no placeholder left for some media items: the request's
     /// token IDs or chat template leave it out, or the media sits where the
     /// template renders none. Python's `PromptUpdateMismatchError`.
@@ -121,7 +117,6 @@ pub enum Error {
         model_id: String,
         model_type: String,
     },
->>>>>>> origin/main
     #[error("multimodal preprocessing error: {0}")]
     Multimodal(#[message] String),
     #[error(transparent)]
@@ -257,12 +252,6 @@ impl Error {
             | Self::MmUuidReference { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
-<<<<<<< HEAD
-            | Self::LocalMedia(_)
-            | Self::MmLimitExceeded { .. } => true,
-
-            _ => false,
-=======
             | Self::MissingEncoderInput { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {
                 ErrorKind::invalid_request()
@@ -292,7 +281,6 @@ impl Error {
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Backend { .. }) => {
                 ErrorKind::Internal
             }
->>>>>>> origin/main
         }
     }
 }

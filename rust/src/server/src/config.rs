@@ -13,11 +13,7 @@ use educe::Educe;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-<<<<<<< HEAD
-use vllm_chat::multimodal::{MediaFetchPolicy, MmLimitPerPrompt};
-=======
 use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
->>>>>>> origin/main
 use vllm_chat::{
     ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
     RendererSelection, ToolStrictLevel,
@@ -437,20 +433,12 @@ pub struct ServerConfig {
     /// Maximum number of input items allowed per prompt for each modality.
     /// Unspecified modalities default to the model's default, else 999 items.
     pub limit_mm_per_prompt: MmLimitPerPrompt,
-<<<<<<< HEAD
-    /// Where request media may be fetched from.
-    pub media_fetch_policy: MediaFetchPolicy,
-    /// LoRA adapters loaded at startup, in order. Startup fails if any of
-    /// them cannot be loaded.
-    pub lora_modules: Vec<LoraModulePath>,
-=======
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
     /// How many requests may prepare media at once.
     pub media_concurrency: NonZeroUsize,
->>>>>>> origin/main
     /// How to serialize `message.content` for chat-template rendering.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional maximum number of top log probabilities accepted by the

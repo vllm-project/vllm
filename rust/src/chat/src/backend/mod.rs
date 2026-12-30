@@ -9,11 +9,7 @@ use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use vllm_text::{DynTextBackend, GenerationConfigMode, TextBackend};
 
 use crate::error::Result;
-<<<<<<< HEAD
-use crate::multimodal::{MediaFetchPolicy, MmLimitPerPrompt, MultimodalModelInfo};
-=======
 use crate::multimodal::{MediaAccess, MmLimitPerPrompt, MultimodalModelInfo};
->>>>>>> origin/main
 use crate::output::DynChatOutputProcessor;
 use crate::registry::ModelRegistry;
 use crate::renderer::DynChatRenderer;
@@ -121,15 +117,10 @@ pub struct LoadModelBackendsOptions {
     /// Maximum number of input items allowed per prompt for each modality.
     /// Unspecified modalities default to the model's default, else 999 items.
     pub limit_mm_per_prompt: MmLimitPerPrompt,
-<<<<<<< HEAD
-    /// Where request media may be fetched from.
-    pub media_fetch_policy: MediaFetchPolicy,
-=======
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
->>>>>>> origin/main
 }
 
 /// Shared backends loaded from a model id.

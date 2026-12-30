@@ -228,14 +228,9 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
             trust_request_chat_template: config.trust_request_chat_template,
             chat_template_content_format: config.chat_template_content_format,
             default_chat_template_kwargs: config.default_chat_template_kwargs.clone(),
-<<<<<<< HEAD
-            limit_mm_per_prompt: Default::default(),
-            media_fetch_policy: Default::default(),
-=======
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
             media_access: config.media_access.clone(),
->>>>>>> origin/main
         },
         registry,
     )

@@ -37,7 +37,7 @@ use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
 use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
-use vllm_chat::multimodal::{MediaFetchPolicy, MmLimitPerPrompt};
+use vllm_chat::multimodal::MmLimitPerPrompt;
 use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -513,32 +513,10 @@ pub struct ServerArgs {
     #[serde(default)]
     pub limit_mm_per_prompt: MmLimitPerPrompt,
 
-<<<<<<< HEAD:rust/src/cmd/src/cli.rs
-    /// Allowing API requests to read local images or videos from directories
-    /// specified by the server file system. This is a security risk. Should
-    /// only be enabled in trusted environments.
-    #[arg(long, value_name = "PATH")]
-    #[serde(default)]
-    pub allowed_local_media_path: Option<PathBuf>,
-
-    /// If set, only media URLs that belong to this domain can be used for
-    /// multi-modal inputs. Listed hosts are fetched by name even when they
-    /// resolve to loopback or private addresses; without the list only
-    /// public addresses are fetched.
-    #[arg(long, num_args = 1.., value_name = "DOMAIN")]
-    #[serde(default)]
-    pub allowed_media_domains: Option<Vec<String>>,
-
-    /// LoRA adapters to load before serving, each as `name=path` or a JSON
-    /// object: `{"name": "name", "path": "lora_path", "base_model_name": "id"}`.
-    /// Requires `--enable-lora`; startup fails if any adapter cannot be loaded.
-    #[arg(long, num_args = 1.., value_name = "MODULE")]
-=======
     /// Arguments to be forwarded to the model's processor for multi-modal data,
     /// e.g., image processor.
     /// Merged into the checkpoint processor configuration at startup.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
->>>>>>> origin/main:rust/src/cmd/src/frontend/cli.rs
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
 
@@ -956,23 +934,7 @@ impl ServerArgs {
     ///
     /// Round-tripping the parsed map rather than the raw argument keeps the
     /// engine's own profiling options (`num_frames`, `width`, ...) intact.
-<<<<<<< HEAD:rust/src/cmd/src/cli.rs
-    /// The `--allowed-local-media-path` / `--allowed-media-domains` policy;
-    /// an empty path disables local media, as in Python.
-    fn media_fetch_policy(&self) -> MediaFetchPolicy {
-        MediaFetchPolicy {
-            allowed_local_media_path: self
-                .allowed_local_media_path
-                .clone()
-                .filter(|path| !path.as_os_str().is_empty()),
-            allowed_media_domains: self.allowed_media_domains.clone(),
-        }
-    }
-
-    pub fn limit_mm_per_prompt_json(&self) -> Option<String> {
-=======
     fn limit_mm_per_prompt_json(&self) -> Option<String> {
->>>>>>> origin/main:rust/src/cmd/src/frontend/cli.rs
         (!self.limit_mm_per_prompt.is_empty()).then(|| {
             serde_json::to_string(&self.limit_mm_per_prompt)
                 .expect("limit-mm-per-prompt serialization should not fail")
@@ -988,126 +950,6 @@ impl ServerArgs {
         })
     }
 
-<<<<<<< HEAD:rust/src/cmd/src/cli.rs
-    /// Build the OpenAI-server config for the Python-bootstrap worker contract.
-    ///
-    /// The resulting config binds the Python-supplied transport addresses and
-    /// inherits an already open HTTP listener from the supervisor process.
-    fn into_bootstrapped_config(
-        self,
-        listen_fd: i32,
-        grpc_listen_fd: Option<i32>,
-        input_listener_fd: i32,
-        output_listener_fd: i32,
-        coordinator_address: Option<String>,
-        engine_start_index: u32,
-        engine_count: usize,
-        data_parallel_size: usize,
-    ) -> Config {
-        let ready_timeout = self.ready_timeout();
-        let shutdown_timeout = self.shutdown_timeout();
-        let keep_alive_timeout = self.keep_alive_timeout();
-        let log_stats_interval = self.log_stats_interval();
-        let api_server_options = self.api_server_options();
-        let fingerprint_mode = self.fingerprint_mode_config();
-        let cors = self.cors_config();
-        let access_log = self.access_log_config();
-        let tls = self.ssl.tls_config();
-        let profiler = self.profiler();
-        let structured_outputs_backend = self.structured_outputs_backend();
-        let media_fetch_policy = self.media_fetch_policy();
-        let ModelFileSources {
-            model,
-            tokenizer,
-            hf_config,
-            skip_tokenizer_init,
-        } = self.model.file_sources();
-
-        Config {
-            transport_mode: TransportMode::Bootstrapped {
-                input_listener_fd,
-                output_listener_fd,
-                engine_start_index,
-                engine_count,
-                data_parallel_size,
-                ready_timeout,
-            },
-            coordinator_mode: match coordinator_address {
-                Some(address) => CoordinatorMode::External { address },
-                None => CoordinatorMode::None,
-            },
-            model: model.id,
-            revision: model.revision,
-            tokenizer,
-            hf_config,
-            skip_tokenizer_init,
-            hf_overrides: self.hf_overrides,
-            generation_config: self.generation_config,
-            served_model_name: self.served_model_name,
-            listener_mode: HttpListenerMode::InheritedFd { fd: listen_fd },
-            grpc_listener_mode: grpc_listen_fd.map(|fd| HttpListenerMode::InheritedFd { fd }),
-            tool_call_parser: self.tool_call_parser,
-            reasoning_parser: self.reasoning_parser,
-            tool_strict_level: self.tool_strict_level,
-            structured_outputs_backend,
-            renderer: self.renderer,
-            language_model_only: self.language_model_only,
-            chat_template: self.chat_template,
-            default_chat_template_kwargs: self.default_chat_template_kwargs,
-            reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
-            trust_request_chat_template: self.trust_request_chat_template,
-            exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
-            limit_mm_per_prompt: self.limit_mm_per_prompt,
-            media_fetch_policy,
-            lora_modules: self.lora_modules,
-            chat_template_content_format: self.chat_template_content_format,
-            max_logprobs: self.max_logprobs,
-            stream_interval: self.stream_interval,
-            api_server_options,
-            fingerprint_mode,
-            cors,
-            access_log,
-            tls,
-            root_path: self.root_path.filter(|root_path| !root_path.is_empty()),
-            api_keys: self.api_key,
-            disable_log_stats: self.disable_log_stats,
-            custom_histogram_buckets: self.custom_histogram_buckets,
-            log_stats_interval,
-            disable_request_id_randomization: self.disable_request_id_randomization,
-            shutdown_timeout,
-            // The engine is launched and supervised by another process.
-            manages_engine: false,
-            keep_alive_timeout,
-            profiler,
-        }
-    }
-
-    /// Build the OpenAI-server config for the managed `serve` path that still
-    /// owns the startup handshake and binds its own HTTP listener.
-    fn into_managed_config(
-        self,
-        listener_mode: HttpListenerMode,
-        grpc_listener_mode: Option<HttpListenerMode>,
-        handshake_address: String,
-        advertised_host: String,
-        topology: &DataParallelTopology,
-        local_input_address: Option<String>,
-        local_output_address: Option<String>,
-        manages_engine: bool,
-    ) -> Config {
-        let ready_timeout = self.ready_timeout();
-        let shutdown_timeout = self.shutdown_timeout();
-        let keep_alive_timeout = self.keep_alive_timeout();
-        let log_stats_interval = self.log_stats_interval();
-        let api_server_options = self.api_server_options();
-        let fingerprint_mode = self.fingerprint_mode_config();
-        let cors = self.cors_config();
-        let access_log = self.access_log_config();
-        let tls = self.ssl.tls_config();
-        let profiler = self.profiler();
-        let structured_outputs_backend = self.structured_outputs_backend();
-        let media_fetch_policy = self.media_fetch_policy();
-=======
     /// Build the OpenAI-server config serving on the given HTTP and gRPC
     /// listeners.
     pub fn server_config(
@@ -1115,7 +957,6 @@ impl ServerArgs {
         listener_mode: HttpListenerMode,
         grpc_listener_mode: Option<HttpListenerMode>,
     ) -> ServerConfig {
->>>>>>> origin/main:rust/src/cmd/src/frontend/cli.rs
         let ModelFileSources {
             model,
             tokenizer,
@@ -1152,16 +993,10 @@ impl ServerArgs {
             ),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
-<<<<<<< HEAD:rust/src/cmd/src/cli.rs
-            limit_mm_per_prompt: self.limit_mm_per_prompt,
-            media_fetch_policy,
-            lora_modules: self.lora_modules,
-=======
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
->>>>>>> origin/main:rust/src/cmd/src/frontend/cli.rs
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),

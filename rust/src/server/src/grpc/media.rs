@@ -273,93 +273,11 @@ fn raw_parts_from_proto(
     media: Vec<pb::MediaItem>,
     video_fps: Option<f64>,
 ) -> Result<Vec<MediaContentPart>, Status> {
-<<<<<<< HEAD
-    let mut parts = Vec::with_capacity(media.len());
-    for (index, item) in media.into_iter().enumerate() {
-        let modality = item.modality();
-        if modality == pb::Modality::Unspecified {
-            return Err(Status::invalid_argument(format!(
-                "media[{index}].modality is required"
-            )));
-        }
-        let uuid = (!item.uuid.is_empty()).then_some(item.uuid);
-        let mime_type = (!item.mime_type.is_empty()).then_some(item.mime_type);
-        let source = item.source.ok_or_else(|| {
-            Status::invalid_argument(format!("media[{index}].source is required"))
-        })?;
-        match &source {
-            pb::media_item::Source::Url(url) => {
-                validate_media_uri(index, "url", url, &["http", "https", "file"])?;
-            }
-            pb::media_item::Source::DataUri(uri) => {
-                validate_media_uri(index, "data_uri", uri, &["data"])?;
-            }
-            pb::media_item::Source::RawBytes(_) => {}
-            pb::media_item::Source::Features(_) => return Err(mixed_media_error()),
-        }
-        let part = match (modality, source) {
-            (
-                pb::Modality::Image,
-                pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
-            ) => MediaContentPart::ImageUrl {
-                url,
-                detail: None,
-                uuid,
-                max_long_side_pixel: None,
-            },
-            (pb::Modality::Image, pb::media_item::Source::RawBytes(data)) => {
-                MediaContentPart::ImageData {
-                    data,
-                    mime_type,
-                    uuid,
-                    detail: None,
-                }
-            }
-            (
-                pb::Modality::Video,
-                pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
-            ) => MediaContentPart::VideoUrl {
-                url,
-                uuid,
-                fps: video_fps,
-                max_long_side_pixel: None,
-            },
-            (pb::Modality::Video, pb::media_item::Source::RawBytes(_)) if video_fps.is_some() => {
-                return Err(Status::invalid_argument(format!(
-                    "media[{index}]: media_io_kwargs.video.fps requires a url or data_uri source"
-                )));
-            }
-            (pb::Modality::Video, pb::media_item::Source::RawBytes(data)) => {
-                MediaContentPart::VideoData {
-                    data,
-                    mime_type,
-                    uuid,
-                }
-            }
-            (
-                pb::Modality::Audio,
-                pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
-            ) => MediaContentPart::AudioUrl { url, uuid },
-            (pb::Modality::Audio, pb::media_item::Source::RawBytes(data)) => {
-                MediaContentPart::AudioData {
-                    data,
-                    mime_type,
-                    uuid,
-                }
-            }
-            (_, pb::media_item::Source::Features(_)) => return Err(mixed_media_error()),
-            (pb::Modality::Unspecified, _) => unreachable!("modality validated above"),
-        };
-        parts.push(part);
-    }
-    Ok(parts)
-=======
     media
         .into_iter()
         .enumerate()
         .map(|(index, item)| raw_part_from_proto(index, item, video_fps))
         .collect()
->>>>>>> origin/main
 }
 
 fn raw_part_from_proto(
@@ -940,18 +858,6 @@ mod tests {
         assert_eq!(kwargs["pixel_values"], expected);
     }
 
-<<<<<<< HEAD
-    #[test]
-    fn raw_urls_accept_file_and_web_schemes_only() {
-        let with_url = |url: &str| pb::MediaItem {
-            modality: pb::Modality::Image as i32,
-            source: Some(pb::media_item::Source::Url(url.into())),
-            ..Default::default()
-        };
-        raw_parts_from_proto(vec![with_url("file:///media/a.png")], None).unwrap();
-        let error = raw_parts_from_proto(vec![with_url("ftp://x/a.png")], None).unwrap_err();
-        assert!(error.message().contains("scheme"), "{}", error.message());
-=======
     fn expanded(offset: u64, length: u64) -> pb::ExpandedMedia {
         pb::ExpandedMedia {
             source: Some(pb::expanded_media::Source::RawBytes(vec![1, 2, 3])),
@@ -1032,6 +938,5 @@ mod tests {
         let kwargs = json_to_proto_struct(&serde_json::json!({"video": {"fps": 1}}));
         let error = from_proto(vec![expanded_image(expanded(0, 2))], kwargs.as_ref()).unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
->>>>>>> origin/main
     }
 }

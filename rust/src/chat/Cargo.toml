@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 asynk-strim-attr.workspace = true
-base64.workspace = true
 chrono.workspace = true
 easy-ext.workspace = true
 fs-err.workspace = true
@@ -33,7 +32,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 trait-set.workspace = true
-url.workspace = true
 uuid.workspace = true
 vllm-build-info.workspace = true
 vllm-engine-core-client.workspace = true
