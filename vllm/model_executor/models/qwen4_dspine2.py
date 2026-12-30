@@ -159,7 +159,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         core_ids = raw["bridge.core_ids"]
         # The latest checkpoint replaces the cluster/router codebook with a
         # minimal top-M spine. It retains only the 8K core vocabulary.
-        if "bridge.cluster_token_ids" not in raw:
+        if "bridge.cluster_token_ids" not in raw.pending:
             if core_ids.dtype != torch.int64 or core_ids.shape != (8192,):
                 raise ValueError("DSpine2 bridge.core_ids must be int64[8192].")
             if (core_ids < 0).any() or (core_ids >= self.vocab_size).any():
@@ -233,6 +233,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         if not self._raw_state:
             raise RuntimeError("DSpine2 draft weights were not loaded.")
         raw = _DraftWeights(self._raw_state, device, tp_size, tp_rank)
+        self.new_schema = "bridge.cluster_token_ids" not in self._raw_state
         shard = raw.shard
         self._validate_codebook(raw)
 
@@ -254,7 +255,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         core_ids = raw["bridge.core_ids"]
         self.emb_core = self.embed_w.index_select(0, core_ids)
         self.lm_head_core = self.lm_head_w.index_select(0, core_ids)
-        self.new_schema = "bridge.cluster_token_ids" not in raw
+        self.new_schema = "bridge.cluster_token_ids" not in self._raw_state
         self.cluster_token_ids = (
             raw["bridge.cluster_token_ids"] if not self.new_schema else None
         )
