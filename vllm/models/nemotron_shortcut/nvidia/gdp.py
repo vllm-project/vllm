@@ -1456,9 +1456,17 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 if checkpoint is not None
                 else None
             )
-            if self._conv_l2norm and mixed_vkq.stride(0) == gdp_conv_l2norm.ROW_STRIDE:
+            phase = self._phase_ordered_split(
+                split, state_indices.size(0), num_tokens, ssm_state.size(1)
+            )
+            if (
+                self._conv_l2norm
+                and phase is None
+                and mixed_vkq.stride(0) == gdp_conv_l2norm.ROW_STRIDE
+            ):
                 # Conv, split and q/k L2 norm in one launch on the in_proj rows
-                # (a gathered step's rows are a dense copy).
+                # (a gathered step's rows are a dense copy). A phase-ordered
+                # split takes the front kernel, which writes that order.
                 value, key, query = gdp_conv_l2norm.conv_l2norm(
                     mixed_vkq,
                     conv_weights,
@@ -1474,9 +1482,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     query,
                 )
             else:
-                phase = self._phase_ordered_split(
-                    split, state_indices.size(0), num_tokens, ssm_state.size(1)
-                )
                 # Conv, split-norm and gates in one launch; None keeps the three.
                 front = self._front_fused(
                     attn_metadata,
