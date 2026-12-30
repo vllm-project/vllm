@@ -394,6 +394,13 @@ fn multimodal_backend_with_limits(
 fn qwen_multimodal_model_info(
     limit_mm_per_prompt: MmLimitPerPrompt,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
+    qwen_multimodal_model_info_with_media_access(limit_mm_per_prompt, &Default::default())
+}
+
+fn qwen_multimodal_model_info_with_media_access(
+    limit_mm_per_prompt: MmLimitPerPrompt,
+    media_access: &vllm_chat::multimodal::MediaAccess,
+) -> vllm_chat::multimodal::MultimodalModelInfo {
     let config_path = std::env::temp_dir().join(format!(
         "vllm-grpc-qwen-config-{}.json",
         uuid::Uuid::new_v4()
@@ -413,7 +420,7 @@ fn qwen_multimodal_model_info(
         Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID)),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
-        &Default::default(),
+        media_access,
         &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
@@ -2264,6 +2271,104 @@ async fn generate_rejects_media_without_placeholder_in_token_ids() {
     assert!(
         status.message().contains("was not found in tokenized prompt"),
         "{status:?}"
+    );
+    server_task.abort();
+}
+
+/// gRPC `file://` media is read only under `--allowed-local-media-path`, the
+/// same policy HTTP and render already apply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_reads_file_urls_only_under_allowed_local_media_path() {
+    let dir = tempfile::Builder::new().prefix("media").tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("media");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.png"), tiny_png_bytes()).unwrap();
+    fs::write(base.join("outside.png"), tiny_png_bytes()).unwrap();
+    let local_url = format!("file://{}", root.join("a.png").display());
+    let outside = format!("file://{}", base.join("outside.png").display());
+
+    let request = |url: String| pb::GenerateRequest {
+        request_id: "test-file-url".to_string(),
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+        })),
+        media: vec![image_media(pb::media_item::Source::Url(url), "image-1")],
+        stopping: Some(pb::StoppingCriteria {
+            max_new_tokens: 10,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let allowed = vllm_chat::multimodal::MediaAccess {
+        allowed_local_media_path: Some(root),
+        ..Default::default()
+    };
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_ready(
+            b"engine-grpc-file-url-allowed",
+            default_ready_response(),
+            default_stream_output_specs(),
+            Arc::new(FakeMultimodalBackend {
+                model_info: qwen_multimodal_model_info_with_media_access(
+                    Default::default(),
+                    &allowed,
+                ),
+            }),
+            |_| {},
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+    client
+        .generate(request(local_url.clone()))
+        .await
+        .expect("file URL under the allowed root");
+    let outside_status = client
+        .generate(request(outside))
+        .await
+        .expect_err("file URL outside the allowed root");
+    assert_eq!(outside_status.code(), tonic::Code::InvalidArgument);
+    assert!(
+        outside_status.message().starts_with("local media path is not allowed: "),
+        "{outside_status:?}"
+    );
+    engine_task.await.expect("engine task");
+    server_task.abort();
+
+    let (inference_service, control_service, engine_health, _engine_task) =
+        setup_grpc_service_with_ready(
+            b"engine-grpc-file-url-denied",
+            default_ready_response(),
+            default_stream_output_specs(),
+            multimodal_backend(),
+            |_| {},
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let denied = InferenceClient::new(channel)
+        .generate(request(local_url))
+        .await
+        .expect_err("file URL without --allowed-local-media-path");
+    assert_eq!(denied.code(), tonic::Code::InvalidArgument);
+    assert!(
+        denied.message().starts_with("local media path is not allowed: "),
+        "{denied:?}"
     );
     server_task.abort();
 }

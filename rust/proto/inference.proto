@@ -404,7 +404,7 @@ enum Modality {
 // match.
 message ExpandedMedia {
   oneof source {
-    string url = 1;       // http:// or https://
+    string url = 1;       // http://, https://, or file:// under --allowed-local-media-path
     string data_uri = 2;  // data:
     bytes raw_bytes = 3;
   }
@@ -432,7 +432,7 @@ message ExpandedMedia {
 message MediaItem {
   Modality modality = 1;
   oneof source {
-    string url = 2;       // http:// or https://
+    string url = 2;       // http://, https://, or file:// under --allowed-local-media-path
     string data_uri = 3;  // data:
     bytes raw_bytes = 4;
     PreprocessedMediaFeatures features = 7;
