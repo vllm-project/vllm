@@ -1086,7 +1086,7 @@ presets:
     strategy: single_node_tp
     variants: [fp8]
     workload: "Agentic (InferenceX AgentX)"
-    description: "TP8 with resident Engram tables, TP4 with monokernel and host Engram, and TP2 with host Engram and smaller scheduler and graph budgets; six concurrency points per topology."
+    description: "TP8 with resident Engram tables, TP4 with monokernel and host Engram, and TP2 with host Engram and smaller scheduler and graph budgets. Twenty concurrency points across the three topologies: six at TP8, eight at TP4 and six at TP2."
     source: { label: "InferenceX #5395", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5395", key: "dsv41flash-fp4-mi325x-vllm-agentic-dspark", revision: 7c375027a3cd50f63153222fa6eb7069ee86d3b4 }
     image: "vllm/vllm-openai-rocm:nightly-rocm101-f07ca06331e194be6b7ef56504f38a0f258535ee@sha256:9568bcda8769922d290d1f7430213e2cccf9dcd0f7cabc7c9e72135ca4d0656a"
     select:
