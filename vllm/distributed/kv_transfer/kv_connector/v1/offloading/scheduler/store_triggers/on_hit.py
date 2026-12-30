@@ -112,6 +112,7 @@ class OnHitStoreHandler(OnComputeStoreHandler):
             req_status,
             next_idxs,
             num_hit_tokens=self._hits[req_id],
+            step=sink.current_step,
         )
         result = self._store_candidates(
             req_status, next_idxs, candidates, sink, drain=drain

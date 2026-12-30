@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
 from collections import defaultdict
 from typing import NamedTuple
 
@@ -13,6 +14,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
+    store_lag,
+    store_needs_tail,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
@@ -36,6 +39,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     StoreTrigger,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 
@@ -43,12 +47,38 @@ class _StoreJob(NamedTuple):
     job_id: int
     src_spec: GPULoadStoreSpec
     dst_spec: LoadStoreSpec
+    # The scheduler step that wrote the copied data, or None when the data was
+    # written outside this engine (a completed load).
+    record_step: int | None
 
 
 class _LoadJob(NamedTuple):
     # None for a sync load, whose request runs in the same step.
     req_id: ReqId | None
     dst_spec: GPULoadStoreSpec
+    # CPU chunks the load reads.
+    src_chunks: frozenset[int]
+
+
+def _cpu_chunk_ids(spec: LoadStoreSpec) -> frozenset[int]:
+    """CPU chunk ids a spec names, empty when it does not name them."""
+    if isinstance(spec, CPULoadStoreSpec):
+        return frozenset(spec.block_ids.tolist())
+    return frozenset()
+
+
+def _accepts_unfenced_stores(worker: OffloadingWorker) -> bool:
+    """Whether the worker's submit_store declares `wait_for_compute`.
+
+    The keyword is the opt-in: a worker that predates it keeps the old
+    signature, so the connector never passes it and its copies stay fenced.
+    A callable without signature metadata counts as the old signature.
+    """
+    try:
+        parameters = inspect.signature(worker.submit_store).parameters
+    except (TypeError, ValueError):
+        return False
+    return "wait_for_compute" in parameters
 
 
 def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
@@ -125,11 +155,17 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        # Steps between the data of a store and its copy that need no fence
+        # against the compute stream.
+        self._store_lag = store_lag(vllm_config)
+        # Set when the worker binds; see _accepts_unfenced_stores.
+        self._store_fence_optional = False
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
         self.worker = self.spec.get_worker(kv_caches)
         self.worker.start_deferred_setup()
+        self._store_fence_optional = _accepts_unfenced_stores(self.worker)
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         kv_cache_config = self.kv_cache_config
@@ -284,6 +320,7 @@ class OffloadingConnectorWorker:
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        current_step = kv_connector_metadata.current_step
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
         # Pop the flushed jobs out of store_jobs so they run in this step
@@ -297,7 +334,9 @@ class OffloadingConnectorWorker:
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
+            flushed.append(
+                _StoreJob(job_id, entry.src_spec, entry.dst_spec, entry.record_step)
+            )
 
         if (
             kv_connector_metadata.store_jobs
@@ -310,46 +349,86 @@ class OffloadingConnectorWorker:
 
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
-            unflushed_deferred: list[_StoreJob] = []
-            for job in deferred:
-                if job.job_id in jobs_to_flush:
-                    self._submit_store(job)
-                else:
-                    unflushed_deferred.append(job)
-
-            # Loads may still be reading chunks that stores reuse after a reset.
+            flushed_deferred = [job for job in deferred if job.job_id in jobs_to_flush]
+            background = [job for job in deferred if job.job_id not in jobs_to_flush]
+            # One cold-first batch over every flushed job: the copies share
+            # one transfer stream, so a fenced copy enqueued first makes
+            # every later copy wait for the compute tail with it.
+            self._submit_stores_no_tail_first(
+                [*flushed_deferred, *flushed], current_step
+            )
+            # Compute must not reuse GPU blocks that a flushed load still
+            # writes or a flushed store still reads. Both waits follow the
+            # flushed submissions, so each targets its newest transfer.
             flushed_loads = jobs_to_flush & self._load_jobs.keys()
             if flushed_loads:
                 self.worker.make_compute_wait(flushed_loads)
-            for job in flushed:
-                self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
                 self.worker.make_compute_wait(remaining)
-
-            for job in unflushed_deferred:
-                self._submit_store(job)
+            # Background copies submit after the compute wait, so they
+            # cannot delay it.
+            self._submit_stores_no_tail_first(background, current_step)
         else:
-            for job in deferred:
-                self._submit_store(job)
+            self._submit_stores_no_tail_first(deferred, current_step)
 
-    def _submit_store(self, job: _StoreJob) -> None:
+    def _store_needs_tail(self, job_record_step: int | None, current_step: int) -> bool:
+        """Whether a store copy must wait for the compute stream's tail."""
+        return store_needs_tail(job_record_step, current_step, self._store_lag)
+
+    def _submit_stores_no_tail_first(
+        self, jobs: list[_StoreJob], current_step: int
+    ) -> None:
+        """Submit store copies, the ones that wait for no compute tail first.
+
+        The copies share one transfer stream, so a fenced copy enqueued
+        first makes every later copy wait for the compute tail with it.
+        A copy whose CPU chunk an in-flight load still reads waits for that
+        load first: only a reset hands one chunk to both a store and a load.
+        """
+        assert self.worker is not None
+        dst_chunks = {c for job in jobs for c in _cpu_chunk_ids(job.dst_spec)}
+        reading = {
+            job_id
+            for job_id, load in self._load_jobs.items()
+            if not load.src_chunks.isdisjoint(dst_chunks)
+        }
+        if reading:
+            self.worker.wait(reading)
+        jobs.sort(key=lambda job: self._store_needs_tail(job.record_step, current_step))
+        for job in jobs:
+            self._submit_store(job, current_step)
+
+    def _submit_store(self, job: _StoreJob, current_step: int) -> None:
         assert self.worker is not None
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
-        if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
+        needs_tail = self._store_needs_tail(job.record_step, current_step)
+        if needs_tail or not self._store_fence_optional:
+            # The legacy call keeps workers without the keyword working.
+            success = self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec)
+        else:
+            success = self.worker.submit_store(
+                job.job_id, device_ptrs, job.dst_spec, wait_for_compute=False
+            )
+        if not success:
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
-        for job in self._unsubmitted_store_jobs:
-            self._submit_store(job)
+        self._submit_stores_no_tail_first(
+            list(self._unsubmitted_store_jobs), metadata.current_step
+        )
         self._unsubmitted_store_jobs.clear()
 
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
-            load = _LoadJob(None if entry.sync else entry.req_id, entry.dst_spec)
+            load = _LoadJob(
+                None if entry.sync else entry.req_id,
+                entry.dst_spec,
+                _cpu_chunk_ids(entry.src_spec),
+            )
             self._load_jobs[job_id] = load
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
             if entry.sync:
@@ -379,7 +458,7 @@ class OffloadingConnectorWorker:
             # handle_preemptions() drain in the same step after compute waits.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
-                _StoreJob(job_id, entry.src_spec, entry.dst_spec)
+                _StoreJob(job_id, entry.src_spec, entry.dst_spec, entry.record_step)
             )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
