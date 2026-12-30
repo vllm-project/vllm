@@ -145,6 +145,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        replay_draft_token_ids: torch.Tensor | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -157,6 +158,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        self.replay_draft_token_ids = replay_draft_token_ids
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
@@ -178,6 +180,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
             if sampler_output.num_nans is not None:
                 self.num_nans = async_copy_to_np(sampler_output.num_nans)
             self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
+            self.replay_ids_np: np.ndarray | None = None
+            if replay_draft_token_ids is not None:
+                self.replay_ids_np = async_copy_to_np(replay_draft_token_ids)
             self.num_drafted_tokens_per_req_np = (
                 async_copy_to_np(num_drafted_tokens_per_req)
                 if num_drafted_tokens_per_req is not None
@@ -239,6 +244,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
             num_verified = self.num_verified_tokens_per_req_np.tolist()
             self.model_runner_output.num_drafted_tokens_per_req = num_drafted
             self.model_runner_output.num_verified_tokens_per_req = num_verified
+            if self.replay_ids_np is not None:
+                self.model_runner_output.replay_draft_token_ids = (
+                    self.replay_ids_np.tolist()
+                )
 
         if self.sampling_mask_tensors is not None:
             self.model_runner_output.sampling_masks = (

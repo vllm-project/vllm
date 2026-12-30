@@ -113,10 +113,13 @@ class SpeculativeDecodingMetrics(OpenAIBaseModel):
     num_draft_tokens: int
     num_spec_tokens: int
     num_verified_draft_tokens: int
-    # Ordered per-verify-step arrays; populated only at the `detailed` level.
+    # Ordered per-verify-step arrays; populated for `detailed` and `replay`.
     per_step_accepted: list[int] | None = None
     per_step_drafted: list[int] | None = None
     per_step_verified: list[int] | None = None
+    # Replay adds the last committed position and original proposal per step.
+    per_step_anchor: list[int] | None = None
+    per_step_draft_token_ids: list[list[int]] | None = None
 
 
 class PerRequestMetrics(OpenAIBaseModel):

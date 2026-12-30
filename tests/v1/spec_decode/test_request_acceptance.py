@@ -113,6 +113,12 @@ def test_observe_records_proposed_and_accepted_independently():
     assert d["num_draft_tokens"] == 5  # proposed summed independently: 2 + 3
 
 
+@pytest.mark.parametrize("ids", [None, [1, -1, 2], [1]])
+def test_replay_rejects_missing_or_invalid_proposals(ids):
+    with pytest.raises(ValueError, match="proposal"):
+        RequestSpecDecodeMetrics.new(3).observe(2, 1, 2, anchor=7, draft_token_ids=ids)
+
+
 def test_engine_core_output_round_trips_spec_decode_metrics():
     # The accumulator rides EngineCoreOutput (msgspec, array_like) to the
     # frontend; verify it serializes (incl. per-step arrays) and is omitted
@@ -128,6 +134,17 @@ def test_engine_core_output_round_trips_spec_decode_metrics():
     assert decoded.spec_decode_metrics.histogram == [1, 0, 1, 1]
     assert decoded.spec_decode_metrics.num_draft_tokens == 9
     assert decoded.spec_decode_metrics.per_step_accepted == [0, 3, 2]
+
+    assert "per_step_draft_token_ids" not in decoded.spec_decode_metrics.to_dict()
+
+    replay = RequestSpecDecodeMetrics.new(4)
+    # The fourth slot contains a stale ID after the drafter stopped early.
+    replay.observe(3, 1, 2, anchor=8, draft_token_ids=[4, 5, 6, 99])
+    out.spec_decode_metrics = replay
+    payload = decoder.decode(msgspec.msgpack.encode(out)).spec_decode_metrics.to_dict()
+    assert payload["per_step_anchor"] == [8]
+    assert payload["per_step_draft_token_ids"] == [[4, 5, 6]]
+    assert payload["per_step_accepted"] == [1]
 
     without = EngineCoreOutput(request_id="r2", new_token_ids=[1])
     decoded_without = decoder.decode(msgspec.msgpack.encode(without))
