@@ -697,7 +697,7 @@ def num_prompt_embeds_hash_threads(vllm_config: VllmConfig) -> int:
     if not vllm_config.model_config.enable_prompt_embeds:
         return 1
     num_local_engines = max(1, vllm_config.parallel_config.data_parallel_size_local)
-    num_cpus = available_cpu_count() // num_local_engines
+    num_cpus = available_cpu_count() // (2 * num_local_engines)
     return max(1, min(MAX_PROMPT_EMBEDS_HASH_THREADS, num_cpus))
 
 
