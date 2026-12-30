@@ -33,7 +33,11 @@ from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_r
 )
 from vllm.model_executor.layers.quantization.experts_int8 import ExpertsInt8Config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+    ModelOptMxFp8Config,
+    ModelOptNvFp4Config,
+)
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.quantization.utils.config_utils import (
@@ -2123,6 +2127,51 @@ def test_modelopt_mxfp8_shared_expert_fse_compatibility(
             "MXFP8 excludes routed and shared experts inconsistently at "
             "model.layers.0.mlp.shared_experts"
         )
+
+
+@pytest.mark.parametrize("moe_backend", [None, "aiter_mega_moe"])
+@pytest.mark.parametrize(
+    ("config_cls", "hf_config"),
+    [
+        (ModelOptNvFp4Config, {"quant_algo": "NVFP4"}),
+        (
+            ModelOptMixedPrecisionConfig,
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.mlp.experts": {"quant_algo": "NVFP4"}
+                },
+            },
+        ),
+    ],
+)
+def test_online_shared_expert_fse_refuses_modelopt_nvfp4_checkpoints(
+    config_cls: type[ModelOptNvFp4Config | ModelOptMixedPrecisionConfig],
+    hf_config: dict[str, Any],
+    moe_backend: str | None,
+) -> None:
+    """FSE is not implemented for ModelOpt NVFP4 and mixed-precision
+    checkpoints, also when the routed and shared experts are re-quantized
+    online to MXFP4, as AITER MegaMoE requires."""
+    quant_config = config_cls.from_config(hf_config)
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"*.mlp.experts": "mxfp4", "*.shared_experts.*": "mxfp4"}
+        )
+    )
+
+    compatible, reason = is_shared_expert_quant_fse_compatible(
+        quant_config,
+        "model.layers.0.mlp.experts",
+        "model.layers.0.mlp.shared_experts",
+        moe_backend=moe_backend,
+    )
+
+    assert not compatible
+    assert reason == (
+        "shared-expert FSE quantization compatibility is not implemented for "
+        f"{config_cls.__name__}"
+    )
 
 
 def test_quark_shared_expert_fse_exclude_is_scoped_to_the_layer() -> None:
