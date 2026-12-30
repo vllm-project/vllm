@@ -41,6 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
+    PushChunk,
     ReqId,
     TransferId,
 )
@@ -116,6 +117,37 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             and current_platform.is_cuda_alike(),
         )
 
+        self._chunk_sizes: tuple[int, ...] = ()
+        self._chunk_requests: dict[str, Request] = {}
+        self._chunk_started: set[str] = set()
+        parallel = vllm_config.parallel_config
+        if (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "enable_chunk_push", False
+            )
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and not self.use_host_buffer
+            and not vllm_config.kv_transfer_config.enable_kv_checksum
+        ):
+            from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+            from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
+
+            # Sliding windows recycle pages and SSM state changes in place.
+            sizes = tuple(
+                group.block_size
+                if group.manager_cls is FullAttentionManager
+                and not group.prefix_replay_tokens
+                and all(
+                    type(spec) in (AttentionSpec, MLAAttentionSpec)
+                    for spec in group.kv_cache_specs.values()
+                )
+                else 0
+                for group in kv_cache_config.transfer_groups
+            )
+            if any(sizes):
+                self._chunk_sizes = sizes
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int, bool]:
@@ -177,6 +209,13 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._reqs_in_batch.add(request.request_id)
             if get_transfer_id(params) is not None:
                 self.far.track(request)
+                if (
+                    self._chunk_sizes
+                    and self.far.enabled
+                    and request.max_tokens == 1
+                    and not request.resumable
+                ):
+                    self._chunk_requests[request.request_id] = request
 
         # P side with host-buffer offload: defer save to the worker.
         if self.use_host_buffer and params.get("do_remote_decode"):
@@ -219,6 +258,34 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "remote_tp_size": params["tp_size"],
             "remote_pp_size": params.get("pp_size", 1),
         }
+        if self._chunk_sizes:
+            end = self._get_remote_prefill_token_count(request)
+            layout = []
+            for size, group, dest in zip(
+                self._chunk_sizes,
+                self.kv_cache_config.transfer_group_ids,
+                local_block_ids,
+                strict=True,
+            ):
+                # Prefix hits can differ by group. Verify the actual suffix.
+                first = (end + size - 1) // size - len(dest) if size else -1
+                if (
+                    first >= 0
+                    and len(dest) > 1
+                    and [
+                        b.block_id
+                        for b in blocks.blocks[group][first : first + len(dest)]
+                        if not b.is_null
+                    ]
+                    == dest
+                ):
+                    layout.append((size, first))
+                else:
+                    layout.append(None)
+            if any(layout):
+                reg = self._push_pending_registrations[request.request_id]
+                reg["early_push_groups"] = layout
+                reg["early_push_range"] = (end - num_external_tokens, end)
         self._push_registration_deadlines[request.request_id] = (
             time.perf_counter() + self._push_registration_timeout
         )
@@ -281,6 +348,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         if not is_p_node:
             return False, None
 
+        self._chunk_requests.pop(request.request_id, None)
         was_armed = self.far.finish(request)
         transfer_id = None
         if request.status in (
@@ -307,6 +375,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 self._finished_request_blocks[request.request_id] = ()
             return was_armed, None
 
+        self._chunk_started.discard(request.request_id)
         delay_free_blocks = any(len(group) > 0 for group in block_ids)
         remote_num_tokens = 0
         if delay_free_blocks:
@@ -395,6 +464,14 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 scheduler_output.kv_checksums_to_send or {}
             )
 
+        if self._chunk_started:
+            meta.cancelled_chunks = self._chunk_started.intersection(
+                meta.reqs_not_processed | (scheduler_output.preempted_req_ids or set())
+            )
+            self._chunk_started.difference_update(meta.cancelled_chunks)
+        if self._chunk_requests:
+            self._schedule_chunks(scheduler_output, meta)
+
         for req, prompt_blocks in self.far.arm(
             scheduler_output, getattr(self, "_kv_cache_manager", None)
         ):
@@ -408,12 +485,59 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
         return meta
 
+    def _schedule_chunks(
+        self, output: SchedulerOutput, meta: NixlConnectorMetadata
+    ) -> None:
+        state = output.kv_connector_block_state
+        if output.has_sync_kv_loads or (state and state.has_inflight_sync_kv_loads):
+            self._chunk_requests.clear()
+            return
+        for rid, count in output.num_scheduled_tokens.items():
+            req = self._chunk_requests.get(rid)
+            if req is None:
+                continue
+            end = req.num_computed_tokens + count
+            if end >= req.num_prompt_tokens:
+                del self._chunk_requests[rid]
+                continue
+            if not any(
+                size and end // size > req.num_computed_tokens // size
+                for size in self._chunk_sizes
+            ):
+                continue
+            assert req.kv_transfer_params is not None
+            table = self._kv_cache_manager.get_blocks(rid).blocks
+            blocks = tuple(
+                [
+                    b.block_id if not b.is_null else -1
+                    for b in table[group][: end // size]
+                ]
+                if size
+                else []
+                for group, size in zip(
+                    self.kv_cache_config.transfer_group_ids,
+                    self._chunk_sizes,
+                    strict=True,
+                )
+            )
+            meta.push_chunks[rid] = PushChunk(
+                req.kv_transfer_params["transfer_id"],
+                req.num_prompt_tokens,
+                self._chunk_sizes,
+                blocks,
+            )
+            self._chunk_started.add(rid)
+
     def has_pending_push_work(self) -> bool:
         # Keep the engine main loop alive while we have:
         # - finished P blocks awaiting WRITE completion, or
         # - pending D registrations the worker has not yet shipped, or
         # - newly finished blocks not yet shipped to P workers.
-        return bool(self._finished_request_blocks or self._push_pending_registrations)
+        return bool(
+            self._finished_request_blocks
+            or self._push_pending_registrations
+            or self._chunk_started.intersection(self._reqs_not_processed)
+        )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Clean up finished request blocks after push completes."""

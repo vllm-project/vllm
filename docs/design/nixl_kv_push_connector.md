@@ -78,6 +78,29 @@ sequenceDiagram
     Proxy-->>Client: response
 ```
 
+## Overlapping chunked prefill with KV writes
+
+Set `"enable_chunk_push": true` in `kv_connector_extra_config` on both
+`NixlPushConnector` endpoints. The default is off. Use chunked prefill on the
+producer and a router that supplies the same `transfer_id` to P and D.
+
+D advertises the prompt range and the first uncached logical block per
+eligible group. After each non-final forward, P's writer checks the forward
+event and writes only complete full-attention or MLA blocks. It keeps at
+least one block per group for the final WRITE. Intermediate writes have no
+completion notification. P advances its cursor only when every submitted
+WRITE succeeds.
+
+For the same request, a newer ready snapshot supersedes an earlier ready
+snapshot only if it covers every group of the earlier prefix. Other snapshots
+remain queued. The final push waits for queued chunks and outstanding writes
+and transfers the remaining suffix, including any partial block.
+
+This optimization uses the forward-anchored producer path with one output
+token, device KV buffers, no KV checksums and no context parallelism. Groups
+with recyclable blocks or mutable state, unmatched layouts and requests
+whose peer does not advertise chunk support use the normal final push.
+
 ## Threads
 
 ``NixlPushConnectorWorker`` introduces a single dedicated background
@@ -97,7 +120,7 @@ existing base-worker ``_send_heartbeats`` plumbing inside
 ### Wake model
 
 The writer thread blocks on ``_push_writer_wake`` (a
-``threading.Event``) when it has no work. Three callers set the
+``threading.Event``) when it has no work. Four callers set the
 event:
 
 1. **``start_load_kv``** (worker main thread, called once per engine
@@ -127,9 +150,12 @@ event:
    the request instead of re-enqueuing, so there is no retry loop (see
    Failure handling).
 
+4. **Forward and cancellation hooks** enqueue ready events and cancellation
+   fences respectively. A fence waits for outstanding WRITEs before page reuse.
+
 In addition to event-driven wakes, the writer self-polls at
 ``_PUSH_WRITER_POLL_INTERVAL_MS = 1.0`` ms while there are P-side
-finished blocks waiting for an unmatched ``PUSH_REG``.
+blocks waiting for a ``PUSH_REG``, pending chunk events or in-flight chunk WRITEs.
 
 When a request completes on P (lease expires or the WRITE finishes),
 ``get_finished`` enqueues the request id onto ``_evict_finished_inbox``,
@@ -172,6 +198,8 @@ Fields in the dict:
 | ``decode_port``      | D      | D's NIXL side-channel port                                             |
 | ``decode_tp_size``   | D      | D's tensor-parallel size                                               |
 | ``local_block_ids``  | D      | per-group lists of D's *logical* block ids (preallocated)              |
+| ``early_push_range``  | D      | optional token range requested for chunk push, end exclusive |
+| ``early_push_groups`` | D      | optional per-group (block size, first block index) or null |
 | ``remote_engine_id`` | D      | P's engine id (for the existing P-side handshake)                      |
 | ``remote_host``      | D      | P's NIXL side-channel host                                             |
 | ``remote_port``      | D      | P's NIXL side-channel port                                             |
