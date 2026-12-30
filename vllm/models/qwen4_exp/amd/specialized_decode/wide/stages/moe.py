@@ -455,8 +455,8 @@ def piece(lds, p, whole):
     """Piece `p` of the schedule, of `whole` whole units and then the split units'
     halves: its expert, its first assignment, their count, and 0 or which half."""
     late = p >= whole
-    u = late.select(whole + (p - whole) // 2, p)  # ty: ignore[missing-attribute]
-    half = late.select(1 + (p - whole) % 2, i32(0))  # ty: ignore[missing-attribute]
+    u = late.select(whole + (p - whole) // 2, p)
+    half = late.select(1 + (p - whole) % 2, i32(0))
     expert = uniform(lds_ld(lds.units + u * 3))
     start = uniform(lds_ld(lds.units + u * 3 + 1))
     count = uniform(lds_ld(lds.units + u * 3 + 2))

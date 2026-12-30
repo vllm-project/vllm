@@ -91,14 +91,15 @@ class UpLoads(hc.UpLoads):
         self.sh, self.eps = g.sh, eps
         super().__init__(g, gemm, w_up, state, rsq, norm_w, rows)
 
-    def rms_loads(self, g, rsq, token, live, rows: int):
+    def rms_loads(self, g, rrms, token, live, rows: int):
+        # `rrms`: `rsq` here
         # a quarter of the stream's sums for each of the wave's four lanes
         # `lane % 16 == token % 16`
         n = rsq_groups(self.sh)
         at = (token * i32(HC) + g.wave) * i32(n) + g.lane // i32(16) * i32(n // 4)
         nbytes = rows * HC * n * 4
         return [
-            ld(rsq, at + i32(4 * h), fx.Float32, 4, CM_DEV, nbytes, live)
+            ld(rrms, at + i32(4 * h), fx.Float32, 4, CM_DEV, nbytes, live)
             for h in range(n // 16)
         ]
 

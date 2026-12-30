@@ -125,7 +125,7 @@ def _one_config(vllm_config) -> DecodeConfig | None:
     reasons = unsupported(vllm_config, model)
     if piecewise_graphs_only(vllm_config):
         reasons.append("PIECEWISE-only CUDA graphs")
-    elif not widths:
+    elif len(widths) == 0:
         reasons.append(f"no FULL decode graph of {least}-{cap} requests")
     # a launch's first run loads its code and writes its table of pointers
     if envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME:

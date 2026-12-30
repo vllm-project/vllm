@@ -82,7 +82,7 @@ def route(g, part, route_buf, rows: int):
                 (index[p] == win_i).select(fx.Float32(NEG_INF), now[p])
                 for p in range(per)
             ]
-            top = (j == 0).select(win_v, top)
+            top = (j == 0).select(win_v, top)  # ty: ignore[missing-attribute]
             ex = exp(win_v - top)
             norm = norm + ex
             my_id = (g.lane == j).select(win_i, my_id)
@@ -270,8 +270,8 @@ def _gate_up(g, s, lds, w13, w13s, base_tile, whole, gather):
     for turn in range(i32(0), i32(TURNS), i32(1)):
         last = turn == TURNS - 1
         at, sat = w_at + turn * i32(256 * STEPS), s_at + turn * i32(64 * STEPS // 2)
-        nat = last.select(none, at + i32(256 * STEPS))
-        nsat = last.select(none, sat + i32(64 * STEPS // 2))
+        nat = last.select(none, at + i32(256 * STEPS))  # ty: ignore[missing-attribute]
+        nsat = last.select(none, sat + i32(64 * STEPS // 2))  # ty: ignore[missing-attribute]
         a, n, sn = (at, in_half(at)), (nat, in_half(nat)), (nsat, in_half(nsat))
         w3 = weights(a, 3)
         sched_barrier()
