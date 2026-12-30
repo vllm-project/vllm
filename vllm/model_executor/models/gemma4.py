@@ -67,15 +67,15 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.models.common.ops.cuda.ag_gemm import ag_gemm
-from vllm.models.common.ops.cuda.gemm_rs import gemm_rs
-from vllm.models.common.ops.cuda.sequence_parallel import (
-    init_fused_sp_min_tokens,
-    use_fused_sp,
-)
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather_packed,
     sp_shard,
+)
+from vllm.models.gemma4.nvidia.ops.ag_gemm import ag_gemm
+from vllm.models.gemma4.nvidia.ops.gemm_rs import gemm_rs
+from vllm.models.gemma4.nvidia.sequence_parallel import (
+    init_fused_sp_min_tokens,
+    use_fused_sp,
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
