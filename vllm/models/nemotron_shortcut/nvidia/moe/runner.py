@@ -90,6 +90,7 @@ class _Combined:
     # Set while the side stream reduce-scatters it into `output`: it must live
     # until the compute stream waits for that.
     fused_output: torch.Tensor | None = None
+    dispatch_inputs: tuple | None = None
 
 
 class StagedDispatch(NamedTuple):
@@ -123,6 +124,10 @@ def _launch_on_side_stream(
     side = _side_streams.get(device)
     if side is None:
         side = _side_streams[device] = torch.cuda.Stream(device)
+    if side == current_stream():
+        result = launch()
+        done.record(side)
+        return result
     done.record(current_stream())
     side.wait_event(done)
     with torch.cuda.stream(side):
@@ -164,6 +169,7 @@ class NemotronShortcutMoERunner(MoERunner):
             raise ValueError("pass the shared experts output to finish_staged")
         if self.moe_config.is_sequence_parallel:
             raise NotImplementedError("staged MoE does not support sequence parallel")
+        self.early_experts = False
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
@@ -302,6 +308,11 @@ class NemotronShortcutMoERunner(MoERunner):
             )
             kernel = self._quant_method.moe_kernel
             assert kernel is not None
+            early = (
+                self.early_experts
+                and torch.cuda.is_current_stream_capturing()
+                and not in_piecewise_cudagraph()
+            )
             if _dispatch_quantizes(kernel.fused_experts):
                 # With the entire NVFP4 dispatch on the side stream, CUDA
                 # graph capture hit an illegal memory access. Keep routing
@@ -325,13 +336,27 @@ class NemotronShortcutMoERunner(MoERunner):
                 )
                 routed.quantized = quantized
             else:
-                # The mixer reads neither the routing nor the dispatch.
+                if early:
+                    # Inductor can reuse both inputs before the combine joins.
+                    hidden_states = hidden_states.clone()
+                    router_logits = router_logits.clone()
                 routed = _launch_on_side_stream(
                     hidden_states.device,
                     self._dispatch_done,
                     lambda: self._route(hidden_states, router_logits, dispatch=True),
                 )
-            routed.dispatch_pending = True
+            if early:
+                assert routed.tokens is not None
+                side = _side_streams[hidden_states.device]
+                with torch.cuda.stream(side), self._sequence_parallel_context():
+                    # Keep the PDL expert kernel from starting before NCCL finishes.
+                    routed.tokens.topk_ids.new_full((1,), 1)
+                    combined = self._run_dispatched_experts(routed, routed.tokens)
+                routed.tokens = None
+                combined.dispatch_inputs = (routed, hidden_states, router_logits)
+                self._combined[slot] = combined
+            else:
+                routed.dispatch_pending = True
         else:
             routed = self._route(
                 hidden_states,
@@ -421,6 +446,8 @@ class NemotronShortcutMoERunner(MoERunner):
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
         self._routed[slot] = None
+        if self._combined[slot] is not None:
+            return torch.empty_like(dependency)
         with self._sequence_parallel_context():
             if routed.tokens is None:
                 combined = self._run_experts(routed)
