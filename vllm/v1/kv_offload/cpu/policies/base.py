@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 
 import msgspec
 
@@ -142,6 +142,16 @@ class CachePolicy(ABC):
         For ARC: ghost list cleanup (trimming to cache_capacity) is performed
         at the end of a successful eviction.
         """
+
+    def evict_before(
+        self, keys: Container[OffloadKey], n: int, protected: set[OffloadKey]
+    ) -> list[tuple[OffloadKey, ChunkStatus]]:
+        """Evict like evict(n, protected), but end at the first chunk of `keys`,
+        even with fewer than n slots.
+
+        Optional: the default is evict(), which may take chunks of `keys`.
+        """
+        return self.evict(n, protected) or []
 
     @abstractmethod
     def clear(self) -> None:

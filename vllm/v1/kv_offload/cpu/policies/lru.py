@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 
 from typing_extensions import override
@@ -245,14 +245,32 @@ class LRUCachePolicy(CachePolicy):
                     break
         if num_slots < n:
             return None
+        return self._evict_keys(selected)
 
-        candidates = []
-        for key in selected:
-            chunk = chunks.pop(key)
+    @override
+    def evict_before(
+        self, keys: Container[OffloadKey], n: int, protected: set[OffloadKey]
+    ) -> list[tuple[OffloadKey, ChunkStatus]]:
+        selected: list[OffloadKey] = []
+        num_slots = 0
+        for _, key in self._iter_evictable():
+            if num_slots >= n or key in keys:
+                break
+            if key not in protected:
+                selected.append(key)
+                num_slots += self.chunks[key].num_slots
+        return self._evict_keys(selected)
+
+    def _evict_keys(
+        self, keys: Iterable[OffloadKey]
+    ) -> list[tuple[OffloadKey, ChunkStatus]]:
+        evicted = []
+        for key in keys:
+            chunk = self.chunks.pop(key)
             self._unindex(key)
-            del ranks[key]
-            candidates.append((key, chunk))
-        return candidates
+            del self._ranks[key]
+            evicted.append((key, chunk))
+        return evicted
 
     @override
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:

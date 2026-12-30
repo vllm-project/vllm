@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -670,6 +671,130 @@ def test_drain_store_does_not_evict_the_requests_own_prefix(num_slots):
     assert output is not None
     assert output.evicted_keys == to_keys([2])
     assert manager.lookup([to_key(2)], ctx)[0] is LookupResult.MISS
+
+
+@pytest.mark.parametrize("num_slots,spare_slots", [(1, 0), (3, 2)])
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_store_keeps_the_requests_own_prefix(cache_policy, num_slots, spare_slots):
+    """With keep_request_prefix, a request larger than the cache evicts what
+    other requests stored, but not its own leading chunks. The chunks after them
+    can't be hit, so they are neither stored nor offered again."""
+    manager = CPUOffloadingManager(
+        4 * num_slots + spare_slots,
+        cache_policy,
+        group_slot_layouts=slot_layouts({0: num_slots}),
+        keep_request_prefix=True,
+    )
+    store_independent_keys(manager, to_keys([9]))
+
+    ctx = make_req_context("large")
+    for chunks, stored, evicted in (
+        ([1, 2], [1, 2], []),
+        ([3, 4, 5], [3, 4], [9]),
+        ([6, 7], [], []),
+    ):
+        positions = [16 * chunk for chunk in chunks]
+        output = manager.prepare_store(
+            to_keys(chunks), positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert output is not None
+        assert output.keys_to_store == to_keys(stored)
+        assert output.evicted_keys == to_keys(evicted)
+        assert output.keys_to_retry == []
+        manager.complete_store(
+            to_keys(stored), positions, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+    prefix = to_keys([1, 2, 3, 4])
+    assert manager.lookup(prefix, ctx) == [LookupResult.HIT] * 4
+
+
+def test_store_ends_before_it_evicts_reused_chunks_with_arc():
+    """ARC gives up a request's own recent chunks before chunks that others have
+    reused. A store that ends there keeps both."""
+    manager = CPUOffloadingManager(3, "arc", keep_request_prefix=True)
+    store_independent_keys(manager, to_keys([9]))
+    reuse_keys(manager, to_keys([9]))
+
+    ctx, trigger = make_req_context("large"), StoreTrigger.ON_COMPUTE
+    manager.prepare_store(to_keys([1, 2]), [16, 32], ctx, trigger=trigger)
+    manager.complete_store(to_keys([1, 2]), [16, 32], ctx, trigger=trigger)
+    output = manager.prepare_store(to_keys([3]), [48], ctx, trigger=trigger)
+    assert output is not None
+    assert (output.keys_to_store, output.keys_to_retry) == ([], [])
+    assert manager.lookup(to_keys([1, 2, 9]), ctx) == [LookupResult.HIT] * 3
+
+
+def test_store_is_retried_while_another_request_stores():
+    """With keep_request_prefix, a store that is cut because of another
+    request's transfer is offered again, as that room comes back."""
+    manager = CPUOffloadingManager(3, "lru", keep_request_prefix=True)
+    other, ctx = make_req_context("other"), make_req_context("large")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store(to_keys([9]), [16], other, trigger=trigger)
+
+    output = manager.prepare_store(
+        to_keys([1, 2, 3]), [16, 32, 48], ctx, trigger=trigger
+    )
+    assert output is not None
+    assert output.keys_to_store == to_keys([1, 2])
+    assert output.keys_to_retry == to_keys([3])
+
+    manager.complete_store(to_keys([9]), [16], other, trigger=trigger)
+    output = manager.prepare_store(to_keys([3]), [48], ctx, trigger=trigger)
+    assert output is not None
+    assert output.keys_to_store == to_keys([3])
+    assert output.evicted_keys == to_keys([9])
+
+
+def test_preempted_request_stores_again():
+    """A request whose stores have ended starts again after a preemption, as its
+    next run offers the whole prefix and there may be room by then."""
+    manager = CPUOffloadingManager(2, "lru", keep_request_prefix=True)
+    store_independent_keys(manager, to_keys([9]))
+    reader, ctx = make_req_context("reader"), make_req_context("large")
+    trigger = StoreTrigger.ON_COMPUTE
+    # A load pins chunk 9, so chunk 2 could only replace chunk 1.
+    manager.prepare_load(to_keys([9]), [16], reader)
+    manager.prepare_store(to_keys([1]), [16], ctx, trigger=trigger)
+    manager.complete_store(to_keys([1]), [16], ctx, trigger=trigger)
+    output = manager.prepare_store(to_keys([2]), [32], ctx, trigger=trigger)
+    assert output is not None
+    assert (output.keys_to_store, output.keys_to_retry) == ([], [])
+    manager.complete_load(to_keys([9]), reader)
+    output = manager.prepare_store(to_keys([3]), [48], ctx, trigger=trigger)
+    assert output is not None and output.keys_to_store == []
+
+    manager.on_schedule_end(
+        ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=("large",), live_plan_req_ids=set()
+        )
+    )
+    output = manager.prepare_store(to_keys([1, 2]), [16, 32], ctx, trigger=trigger)
+    assert output is not None
+    assert output.keys_to_store == to_keys([2])
+    assert output.evicted_keys == to_keys([9])
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_evict_before_takes_the_same_chunks_as_evict(cache_policy):
+    """evict_before() ends at the first chunk it must not take, and otherwise
+    follows evict(), for chunks of finished, reused and running requests."""
+    manager = make_cpu_manager(num_chunks=9, cache_policy=cache_policy)
+    store_independent_keys(manager, to_keys([1, 2, 3]))
+    reuse_keys(manager, to_keys([2]))
+    for req_id, chunks in (("a", [4, 5, 6]), ("b", [7, 8])):
+        keys, ctx = to_keys(chunks), make_req_context(req_id)
+        positions, trigger = positions_for(keys), StoreTrigger.ON_COMPUTE
+        manager.prepare_store(keys, positions, ctx, trigger=trigger)
+        manager.complete_store(keys, positions, ctx, trigger=trigger)
+
+    policy, protected = manager._policy, {to_key(3)}
+    evicted = [key for key, _ in copy.deepcopy(policy).evict(7, protected) or []]
+    assert len(evicted) == 7
+    for end in range(8):
+        victims = copy.deepcopy(policy).evict_before(evicted[end:], 9, protected)
+        assert [key for key, _ in victims] == evicted[:end]
 
 
 @pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])

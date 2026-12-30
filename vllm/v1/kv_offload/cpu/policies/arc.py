@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import bisect
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from typing_extensions import override
@@ -368,7 +368,25 @@ class ARCCachePolicy(CachePolicy):
     ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
         if n <= 0:
             return []
+        candidates, num_slots = self._select_victims(n, protected)
+        if num_slots < n:
+            return None
+        return self._evict_candidates(candidates)
 
+    @override
+    def evict_before(
+        self, keys: Container[OffloadKey], n: int, protected: set[OffloadKey]
+    ) -> list[tuple[OffloadKey, ChunkStatus]]:
+        return self._evict_candidates(self._select_victims(n, protected, keys)[0])
+
+    def _select_victims(
+        self,
+        n: int,
+        protected: set[OffloadKey],
+        stop_at: Container[OffloadKey] = (),
+    ) -> tuple[list[tuple[OffloadKey, ChunkStatus, bool]], int]:
+        """Return the next (key, chunk, from_t1) to evict and their slots: at
+        least n, or fewer if nothing is left or a chunk of stop_at is next."""
         # Collect candidates atomically: simulate T1 size changes as we select,
         # but do not modify actual data structures until enough slots are found.
         candidates: list[
@@ -515,6 +533,8 @@ class ARCCachePolicy(CachePolicy):
                     break
 
                 key, chunk = entry
+                if key in stop_at:
+                    return candidates, num_slots
                 candidates.append((key, chunk, from_t1))
                 num_slots += chunk.num_slots
                 if from_t1:
@@ -522,11 +542,11 @@ class ARCCachePolicy(CachePolicy):
 
             if num_slots >= n:
                 break
+        return candidates, num_slots
 
-        if num_slots < n:
-            return None
-
-        # Apply all evictions now that we have enough slots.
+    def _evict_candidates(
+        self, candidates: list[tuple[OffloadKey, ChunkStatus, bool]]
+    ) -> list[tuple[OffloadKey, ChunkStatus]]:
         result: list[tuple[OffloadKey, ChunkStatus]] = []
         for key, chunk, from_t1 in candidates:
             self._unindex(key)
