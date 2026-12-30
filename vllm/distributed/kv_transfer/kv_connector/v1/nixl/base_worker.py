@@ -67,6 +67,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     _NIXL_SUPPORTED_DEVICE,
     _is_ssm_spec,
+    get_cuda_gpu_uuids,
     get_dcp_replicated_group_ids,
     get_representative_spec_type,
     kv_lease_extension,
@@ -924,6 +925,8 @@ class NixlBaseConnectorWorker:
                 )
         # Keep heartbeat handshakes notif-only.
         self._hb_handshake_notif_only = False
+        self._gpu_uuids: list[str] = []
+        self._visible_gpu_uuids: list[str] = []
 
         # Local desc lists, keyed by the byte ranges they hold so stages
         # moving the same ranges share one.
@@ -1715,6 +1718,11 @@ class NixlBaseConnectorWorker:
             self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
             self._registered_descs.append(descs)
 
+        if not self.use_host_buffer:
+            self._gpu_uuids, self._visible_gpu_uuids = get_cuda_gpu_uuids(
+                self.device_id
+            )
+
         # After KV Caches registered, listen for new connections.
         agent_metadata = NixlAgentMetadata(
             engine_id=self.engine_id,
@@ -1743,6 +1751,8 @@ class NixlBaseConnectorWorker:
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
             },
+            gpu_uuids=self._gpu_uuids,
+            visible_gpu_uuids=self._visible_gpu_uuids,
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
