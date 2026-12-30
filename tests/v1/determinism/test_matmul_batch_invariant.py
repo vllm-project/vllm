@@ -216,11 +216,13 @@ def test_ada_generic_matmul_config_fallback(monkeypatch):
     expected_by_m = {
         1: (16, 32, 4, 5),
         32: (32, 32, 4, 5),
+        64: (64, 32, 4, 5),
         100: (128, 128, 8, 3),
         16384: (128, 128, 8, 3),
     }
+    default = {"BLOCK_SIZE_M": 128}
     for m, (block_m, block_n, warps, stages) in expected_by_m.items():
-        result = bi_configs._get_matmul_config(m, 12345, 6789, torch.bfloat16, {})
+        result = bi_configs._get_matmul_config(m, 12345, 6789, torch.bfloat16, default)
         assert result == {
             "BLOCK_SIZE_M": block_m,
             "BLOCK_SIZE_N": block_n,
@@ -230,10 +232,13 @@ def test_ada_generic_matmul_config_fallback(monkeypatch):
             "num_stages": stages,
         }
 
-    tuned = bi_configs._get_matmul_config(1, 12288, 2048, torch.bfloat16, {})
+    tuned = bi_configs._get_matmul_config(1, 12288, 2048, torch.bfloat16, default)
     assert (
         tuned["BLOCK_SIZE_K"]
         == _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["ada"][(12288, 2048)].block_k
+    )
+    assert (
+        bi_configs._get_matmul_config(1, 12345, 6789, torch.float16, default) is default
     )
 
 

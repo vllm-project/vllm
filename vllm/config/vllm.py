@@ -973,7 +973,9 @@ class VllmConfig:
         if family is None or family not in bi._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS:
             return False
         table = bi._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS[family]
-        if family in bi._GENERIC_MATMUL_CONFIGS:
+        # Measured and opted in per family: having a generic fallback alone must
+        # not change a family's graph mode.
+        if family in ("hopper", "ada"):
             return True
         parallel = self.parallel_config
         tp = parallel.tensor_parallel_size

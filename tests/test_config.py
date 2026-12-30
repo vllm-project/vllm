@@ -1702,6 +1702,7 @@ def test_breakable_cudagraph_platform_default(
         ("qcfg-targets", 2048, (16, 8), 6144, 1, False),
         ("qcfg-moe", 2048, (16, 8), 6144, 1, True),
         ("untuned", 4096, (32, 32), 11008, 1, False),
+        ("untuned-generic", 4096, (32, 32), 11008, 1, False),
         ("hopper-untuned", 4096, (32, 32), 11008, 1, True),
         ("ada-untuned", 4096, (32, 32), 11008, 1, True),
         ("tp4-tuned", 4096, (8, 2), 12288, 4, True),
@@ -1730,6 +1731,12 @@ def test_batch_invariant_breakable_cudagraph(
         "_BATCH_INVARIANT_MATMUL_TUNED_CONFIGS",
         {family: table} if table else {},
     )
+    if case == "untuned-generic":
+        monkeypatch.setitem(
+            bi_configs._GENERIC_MATMUL_CONFIGS,
+            family,
+            bi_configs._ADA_GENERIC_MATMUL_CONFIG,
+        )
     default_breakable_cudagraph_architectures.cache_clear()
     config = object.__new__(VllmConfig)
     config.model_config = SimpleNamespace(
