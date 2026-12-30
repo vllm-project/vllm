@@ -35,7 +35,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.kv_offload.base import (
     LookupResult,
-    NoRoom,
+    NoSpace,
     OffloadKey,
     OffloadPolicy,
     ReqContext,
@@ -924,7 +924,7 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     assert prefix_lookup() == pending
     # The primary takes two chunks: the whole prompt is refused, and its
     # prefix commits and issues the single PD fetch.
-    assert tiering.commit_hits(prompt, [16, 32, 48], ctx) == NoRoom(47, 1)
+    assert tiering.commit_hits(prompt, [16, 32, 48], ctx) == NoSpace(47, 1)
     assert tiering.commit_hits(prompt[:2], [16, 32], ctx)
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())

@@ -150,7 +150,7 @@ from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
     Medium,
-    NoRoom,
+    NoSpace,
     OffloadingEvent,
     OffloadingKVEventsConfig,
     OffloadingManager,
@@ -2614,7 +2614,7 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("commit_readable_hits", [True, False])
 def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
-    """A commit refused for lack of room to promote its secondary-tier chunks
+    """A commit refused for lack of space to promote its secondary-tier chunks
     falls back to the hit below the first of them."""
     scheduler = _make_partial_tail_scheduler()
     request, req_status = _make_anchored_partial_tail_request(
@@ -2637,7 +2637,7 @@ def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
             if resident(key, req_context) is not LookupResult.HIT
         ]
         if absent:
-            return NoRoom(min(absent) - 1, len(absent))
+            return NoSpace(min(absent) - 1, None)
         return CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
 
     manager = scheduler.manager
@@ -2651,7 +2651,7 @@ def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
     assert hit[0] == 28
     calls = commit.call_args_list
     if not commit_readable_hits:
-        assert not any(commit_hits(*call.args) for call in calls)
+        assert [commit_hits(*call.args) for call in calls] == [NoSpace(31, None)]
         return
     refused, committed = calls
     for attempt in calls:

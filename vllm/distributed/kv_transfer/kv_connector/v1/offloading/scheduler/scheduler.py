@@ -68,7 +68,7 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LoadStoreSpec,
     LookupResult,
-    NoRoom,
+    NoSpace,
     OffloadingEvent,
     OffloadingManager,
     OffloadingParent,
@@ -1670,7 +1670,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> int | None:
         """Commit a waiting plan again while its keys are pending; otherwise
         walk and commit a new one, as the tiers may have changed meanwhile.
-        A hit the manager has no room for is walked again with fewer chunks.
+        A hit the manager has no space for is walked again with fewer chunks.
 
         Returns the hit count once the committed set is readable, None while
         pending, and 0 if nothing can be committed. Unless
@@ -1688,13 +1688,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             elif self._recommit_pending_plan(req_status, plan):
                 return None
         start = req_status.num_locally_computed_tokens
-        upper_boundary = None
         while True:
             num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
-            if num_hit_tokens == 0 and upper_boundary is not None:
-                # The cut by count left no complete window.
-                max_num_new_tokens, upper_boundary = upper_boundary - start, None
-                continue
             if not num_hit_tokens:
                 return num_hit_tokens
             end = start + num_hit_tokens
@@ -1709,28 +1704,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.committed_plan = None
                 return num_hit_tokens
             result = self._commit_load(req_status, num_hit_tokens, batch, probe, inputs)
-            if not isinstance(result, NoRoom):
+            if not isinstance(result, NoSpace):
                 return result
-            if upper_boundary is not None:
-                # The chunks cut off by count took no slot, as another request
-                # promotes them too.
-                max_num_new_tokens, upper_boundary = upper_boundary - start, None
-                continue
-            # Walk again below the first chunk without room, which may end past
+            # Walk again below the first chunk without space, which may end past
             # this hit. Only a partial tail can end inside it without reading it.
-            boundary = min(result.max_position, end - 1)
+            end = min(result.max_position, end - 1)
             if not self.config.supports_partial_tail:
                 groups = self.config.kv_group_configs
-                chunk_size = min(group.tokens_per_chunk for group in groups)
-                boundary = round_down(boundary, chunk_size)
-            # The windows below that chunk need slots too. Usually each chunk that
-            # is cut off leaves one.
-            fitting = self._largest_load_of(
-                req_status, boundary, len(batch.keys) - result.num_missing_slots
-            )
-            if start < fitting < boundary:
-                boundary, upper_boundary = fitting, boundary
-            max_num_new_tokens = boundary - start
+                end = round_down(end, min(group.tokens_per_chunk for group in groups))
+            if result.num_missing_slots is not None:
+                # The windows below that chunk need slots too, one for each key.
+                max_num_keys = len(batch.keys) - result.num_missing_slots
+                end = self._largest_load_of(req_status, end, max_num_keys)
+            max_num_new_tokens = end - start
 
     def _recommit_pending_plan(
         self, req_status: RequestOffloadState, plan: CommittedLoadPlan
@@ -1758,11 +1744,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         batch: KeyBatch,
         probe: _LookupProbe,
         inputs: LoadPlanInputs,
-    ) -> int | NoRoom | None:
+    ) -> int | NoSpace | None:
         """Commit `batch`, the keys the load will read.
 
         Returns the hit count once the committed set is readable, None while
-        pending, 0 if a key cannot be served, and NoRoom if the set does not
+        pending, 0 if a key cannot be served, and NoSpace if the set does not
         fit.
         """
         keys, positions = batch

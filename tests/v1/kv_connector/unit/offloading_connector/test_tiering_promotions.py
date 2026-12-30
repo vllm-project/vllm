@@ -50,7 +50,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_offload.base import (
     LookupResult,
-    NoRoom,
+    NoSpace,
     ReqContext,
     StoreTrigger,
     make_offload_key,
@@ -130,18 +130,17 @@ def _groups(layout):
     return [new_kv_cache_group([f"layer{i}"], s) for i, s in enumerate(specs)]
 
 
-def _serve(scheduler, prompt_chunks, num_requests=1):
-    """Run requests with the same prompt and their stores to completion; return
-    the hit tokens of each."""
-    num_tokens = prompt_chunks * BS + 1
+def _serve(scheduler, *prompt_chunks):
+    """Run a request for each prompt length, all with the same prefix, and their
+    stores to completion; return the hit tokens of each."""
     requests = [
         create_request(
-            num_tokens=num_tokens,
-            common_prefix_len=num_tokens,
+            num_tokens=num_chunks * BS + 1,
+            common_prefix_len=num_chunks * BS + 1,
             block_size=BS,
             max_tokens=1,
         )
-        for _ in range(num_requests)
+        for num_chunks in prompt_chunks
     ]
     for request in requests:
         scheduler.add_request(request)
@@ -188,14 +187,17 @@ def _run(
     empty_cpu_tier=False,
     retention_interval=0,
     tier=None,
+    second_prompt_chunks=None,
 ):
+    """Check the hit tokens and return the commits, each as its number of chunks
+    and whether they fit."""
     commit_hits = TieringOffloadingManager.commit_hits
-    refused = []
+    commits = []
 
-    def record_refusal(self, keys, *args):
+    def record_commit(self, keys, *args):
         committed = commit_hits(self, keys, *args)
-        if isinstance(committed, NoRoom):
-            refused.append(len(keys))
+        if keys:
+            commits.append((len(keys), not isinstance(committed, NoSpace)))
         return committed
 
     mixed = layout == "full/full8"
@@ -251,16 +253,19 @@ def _run(
                     ReqContext("other"),
                     trigger=StoreTrigger.ON_COMPUTE,
                 )
-            with patch.object(TieringOffloadingManager, "commit_hits", record_refusal):
-                hits = _serve(scheduler, prompt_chunks, len(expected_hit_tokens))
+            with patch.object(TieringOffloadingManager, "commit_hits", record_commit):
+                others = [second_prompt_chunks] if second_prompt_chunks else []
+                hits = _serve(scheduler, prompt_chunks, *others)
                 assert hits == expected_hit_tokens
             if len(hits) == 1:
                 # A load is refused only if it does not fit.
-                assert not [n for n in refused if n <= cpu_chunks - taken_chunks]
+                space = cpu_chunks - taken_chunks
+                assert all(fits or n > space for n, fits in commits)
         finally:
             scheduler.shutdown()
     finally:
         worker_region.cleanup()
+    return commits
 
 
 @pytest.mark.parametrize(
@@ -296,18 +301,8 @@ def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
 @pytest.mark.parametrize("layout,hit_tokens", [("full", 48), ("full/swa3", 36)])
 def test_hit_is_refused_once_per_plan(layout, hit_tokens):
     """The refusal says how much fits, so the next commit takes it."""
-    commit_hits = TieringOffloadingManager.commit_hits
-    refusals = []
-
-    def record(self, keys, *args):
-        committed = commit_hits(self, keys, *args)
-        if keys:
-            refusals.append(isinstance(committed, NoRoom))
-        return committed
-
-    with patch.object(TieringOffloadingManager, "commit_hits", record):
-        _run(layout, 16, hit_tokens)
-    assert refusals[:2] == [True, False]
+    commits = _run(layout, 16, hit_tokens)
+    assert [fits for _, fits in commits[:2]] == [False, True]
 
 
 @pytest.mark.parametrize(
@@ -316,7 +311,22 @@ def test_hit_is_refused_once_per_plan(layout, hit_tokens):
 def test_second_request_waits_for_the_chunks_the_first_promotes(layout, hit_tokens):
     """Two requests with the same prompt arrive together. The first promotes all
     that fits, so cutting chunks off the second one's hit frees no slot."""
-    _run(layout, 16, hit_tokens, 64, cpu_chunks=24, taken_chunks=12)
+    _run(
+        layout,
+        16,
+        hit_tokens,
+        64,
+        cpu_chunks=24,
+        taken_chunks=12,
+        second_prompt_chunks=16,
+    )
+
+
+def test_second_request_adds_to_the_chunks_the_first_promotes():
+    """The first request promotes 7 + 2 chunks and leaves two slots free. The
+    second one shares them, so 8 + 2 chunks fit."""
+    commits = _run("full/swa2", 7, 28, 64, cpu_chunks=11, second_prompt_chunks=16)
+    assert commits[:4] == [(9, True), (18, False), (11, False), (10, True)]
 
 
 def test_longer_load_can_read_fewer_chunks():

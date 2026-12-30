@@ -207,14 +207,15 @@ class CommittedHits(NamedTuple):
     readable: bool
 
 
-class NoRoom(NamedTuple):
+class NoSpace(NamedTuple):
     """A set that OffloadingManager.commit_hits() refused because it does not
     fit. False, as nothing is committed."""
 
     # No load that ends past this token position fits.
     max_position: int
-    # How many slots the set lacks.
-    num_missing_slots: int
+    # How many slots the set lacks, if each of its keys has to be promoted. None
+    # otherwise, as a smaller set may then need just as many.
+    num_missing_slots: int | None
 
     def __bool__(self) -> Literal[False]:
         return False
@@ -485,7 +486,7 @@ class OffloadingManager(ABC):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> CommittedHits | NoRoom | None:
+    ) -> CommittedHits | NoSpace | None:
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
@@ -511,7 +512,7 @@ class OffloadingManager(ABC):
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
-            The committed set, or NoRoom if the manager cannot make room for
+            The committed set, or NoSpace if the manager cannot make space for
             all of it, so the caller may look for a smaller one. None means
             that a key cannot be served and the caller prefills; a committed
             set is never empty, so an empty `keys` returns None.

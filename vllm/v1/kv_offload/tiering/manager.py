@@ -37,7 +37,7 @@ from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
-    NoRoom,
+    NoSpace,
     OffloadingEvent,
     OffloadingManager,
     OffloadingParent,
@@ -1150,7 +1150,7 @@ class TieringOffloadingManager(OffloadingManager):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> CommittedHits | NoRoom | None:
+    ) -> CommittedHits | NoSpace | None:
         """Record the set a request will read and return its provenance.
 
         Promotes every key held only by a secondary tier, all or nothing: if
@@ -1174,7 +1174,7 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context.
 
         Returns:
-            The committed set, readable once every key is pinned, NoRoom if
+            The committed set, readable once every key is pinned, NoSpace if
             the primary tier cannot fit it, or None if part of it cannot be
             served from offloaded cache.
 
@@ -1202,7 +1202,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._release_plan(req_id)
             return None
         if len(wanted) > self.primary_tier._num_chunks:
-            return self._refuse_for_room(req_id, position_of)
+            return self._refuse_for_space(req_id, position_of)
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
         # A key the re-commit dropped needs no protection or promotion.
@@ -1238,10 +1238,10 @@ class TieringOffloadingManager(OffloadingManager):
             return None
         if (
             to_promote or adds_keys_among_pending_promotions
-        ) and not self._has_promotion_room(
+        ) and not self._has_promotion_space(
             len(to_promote), len(self._pending_evictable_residents(to_pin))
         ):
-            return self._refuse_for_room(req_id, position_of)
+            return self._refuse_for_space(req_id, position_of)
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, position_of[key], req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
@@ -1261,11 +1261,11 @@ class TieringOffloadingManager(OffloadingManager):
             readable=len(state.commit_pins) == len(wanted),
         )
 
-    def _refuse_for_room(
+    def _refuse_for_space(
         self, req_id: str, position_of: Mapping[OffloadKey, int]
-    ) -> NoRoom:
+    ) -> NoSpace:
         """Release the request's plan, count the slots its keys lack and find
-        the first key that has no room.
+        the first key that has no space.
 
         Any load that reaches that key also reads the ones before it, so it
         does not fit either. Without a key to promote, a load always fits.
@@ -1278,20 +1278,22 @@ class TieringOffloadingManager(OffloadingManager):
             - len(others)
         )
         promotes = False
-        first_without_room = None
+        only_new_promotions = True
+        first_without_space = None
         for key in sorted(position_of, key=position_of.__getitem__):
             evictable = self.primary_tier.is_evictable(key)
             if evictable is None:
                 promotes = True
-                takes_room = key not in self._unallocated_promotion_keys
+                takes_slot = key not in self._unallocated_promotion_keys
             else:
-                takes_room = evictable and key not in others
-            num_free -= takes_room
-            if first_without_room is None and promotes and num_free < 0:
-                first_without_room = key
-        return NoRoom(
-            max_position=position_of[first_without_room or key] - 1,
-            num_missing_slots=-num_free,
+                takes_slot = evictable and key not in others
+            only_new_promotions &= evictable is None and takes_slot
+            num_free -= takes_slot
+            if first_without_space is None and promotes and num_free < 0:
+                first_without_space = key
+        return NoSpace(
+            max_position=position_of[first_without_space or key] - 1,
+            num_missing_slots=-num_free if only_new_promotions else None,
         )
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
@@ -1429,7 +1431,7 @@ class TieringOffloadingManager(OffloadingManager):
         if key in self._inflight_promotion_keys:
             return True
         state = self._req_state[req_context.req_id]
-        if not self._may_promote(state, [key]) or not self._has_promotion_room(
+        if not self._may_promote(state, [key]) or not self._has_promotion_space(
             1, num_pending_residents
         ):
             return False
@@ -1484,7 +1486,7 @@ class TieringOffloadingManager(OffloadingManager):
             return False
         return not any(self._promotion_cannot_hit(key) for key in keys)
 
-    def _has_promotion_room(
+    def _has_promotion_space(
         self, num_promotions: int, num_pending_residents: int
     ) -> bool:
         """Whether the primary tier fits `num_promotions` more promotions besides

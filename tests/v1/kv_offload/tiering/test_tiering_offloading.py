@@ -40,7 +40,7 @@ from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
     Medium,
-    NoRoom,
+    NoSpace,
     OffloadingCounterMetadata,
     OffloadingEvent,
     OffloadingGaugeMetadata,
@@ -1639,7 +1639,7 @@ class TestTieringOffloadingManager:
         with patch.object(
             self.secondary_tier1, "lookup", wraps=self.secondary_tier1.lookup
         ) as lookup:
-            assert self.manager.commit_hits(keys, positions_for(keys), _CTX) == NoRoom(
+            assert self.manager.commit_hits(keys, positions_for(keys), _CTX) == NoSpace(
                 95, 10
             )
             lookup.assert_not_called()
@@ -1760,7 +1760,7 @@ class TestTieringOffloadingManager:
         self._start_request(other)
 
         assert self.manager.commit_hits(first, [16, 32, 48], _CTX)
-        assert self.manager.commit_hits(second, [16, 32, 48], other) == NoRoom(47, 1)
+        assert self.manager.commit_hits(second, [16, 32, 48], other) == NoSpace(47, 1)
         assert self.manager.commit_hits(second[:2], [16, 32], other)
 
     def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
@@ -1777,7 +1777,7 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(first, [16, 32, 48], _CTX)
         assert self.manager.commit_hits(
             combined, positions_for(combined), _CTX
-        ) == NoRoom(95, 4)
+        ) == NoSpace(95, 4)
         assert self.manager.commit_hits(more[:5], [16, 32, 48, 64, 80], other)
 
     @pytest.mark.parametrize("req_id", [_CTX.req_id, "other"])
@@ -1796,8 +1796,8 @@ class TestTieringOffloadingManager:
         # The primary has 5 slots.
         assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX)
         plan = secondary + resident
-        assert self.manager.commit_hits(plan, positions_for(plan), waiter) == NoRoom(
-            95, 1
+        assert self.manager.commit_hits(plan, positions_for(plan), waiter) == NoSpace(
+            95, None
         )
         plan = secondary + resident[:2]
         assert self.manager.commit_hits(plan, positions_for(plan), waiter)
@@ -1849,7 +1849,7 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(first[:1], [16], other)
         assert self.manager.commit_hits(
             combined, positions_for(combined), _CTX
-        ) == NoRoom(95, 4)
+        ) == NoSpace(95, None)
         self._simulate_on_schedule_end()
         assert self.primary_tier.lookup([first[0]], other)[0] is not LookupResult.MISS
 
@@ -2945,8 +2945,8 @@ class TestTieringOffloadingManager:
         self.secondary_tier1.chunks[secondary] = True
 
         plan = [*residents, secondary]
-        assert self.manager.commit_hits(plan, positions_for(plan), _CTX) == NoRoom(
-            79, 1
+        assert self.manager.commit_hits(plan, positions_for(plan), _CTX) == NoSpace(
+            79, None
         )
         assert not self.manager._pending_load_submissions
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
@@ -2989,9 +2989,9 @@ class TestTieringOffloadingManager:
         # Request B needs 2 distinct residents + 1 promotion. Together A and B
         # would require 3 + 1 + 2 + 1 = 7 > 5 slots, so B must not be admitted.
         plan_b = [*residents_b, secondary_b]
-        assert self.manager.commit_hits(plan_b, positions_for(plan_b), ctx_b) == NoRoom(
-            47, 2
-        )
+        assert self.manager.commit_hits(
+            plan_b, positions_for(plan_b), ctx_b
+        ) == NoSpace(47, None)
         assert self.manager._req_state[ctx_b.req_id].commit_pins == set()
         assert secondary_b not in self.manager._inflight_promotion_keys
 
@@ -3631,8 +3631,8 @@ class TestTieringOffloadingManager:
 
         assert self.manager.lookup([resident], _CTX)[0] is LookupResult.HIT
         plan = [resident, *secondary]
-        assert self.manager.commit_hits(plan, positions_for(plan), _CTX) == NoRoom(
-            79, 1
+        assert self.manager.commit_hits(plan, positions_for(plan), _CTX) == NoSpace(
+            79, None
         )
         assert not self.manager._pending_load_submissions
         assert not self.manager._inflight_promotion_keys
@@ -3646,7 +3646,7 @@ class TestTieringOffloadingManager:
 
     @pytest.mark.parametrize("taken", ["pinned", "promised"])
     def test_refusal_returns_where_the_set_stops_fitting(self, manager_setup, taken):
-        """Residents cost no room if another request pins them, or as long as
+        """Residents take no slot if another request pins them, or as long as
         nothing after them is promoted."""
         residents, secondary = to_keys(range(2)), to_keys(range(2, 10))
         for key in secondary:
@@ -3655,17 +3655,17 @@ class TestTieringOffloadingManager:
         self._start_request(other)
         self._write_primary(residents, other)
         if taken == "pinned":
-            theirs, num_fitting, num_missing = residents, 5, 2
+            theirs, num_fitting = residents, 5
         else:
             # Its promotions will take every chunk but the two residents.
-            theirs, num_fitting, num_missing = secondary[5:], 2, 5
+            theirs, num_fitting = secondary[5:], 2
         assert self.manager.commit_hits(theirs, positions_for(theirs), other)
 
         self._start_request()
         plan = residents + secondary[:5]
         positions = positions_for(plan)
         refused = self.manager.commit_hits(plan, positions, _CTX)
-        assert refused == NoRoom(positions[num_fitting] - 1, num_missing)
+        assert refused == NoSpace(positions[num_fitting] - 1, None)
         fitting = plan[:num_fitting]
         assert self.manager.commit_hits(fitting, positions[:num_fitting], _CTX)
 
