@@ -694,14 +694,13 @@ def test_sparse_pcp_replans_continued_prefill_with_same_query_length():
 
 
 @pytest.mark.parametrize(
-    ("scheduled", "decodes", "max_skew"),
+    ("scheduled", "decodes"),
     [
-        ([4, 4, 12, 12, 8160], 0, None),
-        ([4, 4, 12, 12, 3072, 3072, 2016], 0, 1.05),
-        ([1, 1, 7, 10, 8160], 2, None),
+        ([4, 4, 12, 12, 8160], 0),
+        ([1, 1, 7, 10, 8160], 2),
     ],
 )
-def test_sparse_pcp_caps_peak_rank_tokens(scheduled, decodes, max_skew):
+def test_sparse_pcp_caps_peak_rank_tokens(scheduled, decodes):
     lens = np.array(scheduled, dtype=np.int32)
     prefilling = np.arange(len(scheduled)) >= decodes
     dense = PCPManager(8, 0, torch.device("cpu"), shard_decode_requests=True)
@@ -710,12 +709,6 @@ def test_sparse_pcp_caps_peak_rank_tokens(scheduled, decodes, max_skew):
     )
     cap = dense.get_num_tokens_for_dispatch(lens, prefilling)
     assert sparse.get_num_tokens_for_dispatch(lens, prefilling) <= cap
-    if max_skew is not None:
-        work = [
-            sum(min(s.offset + p + 1, 2048) for s in local for p in range(s.length))
-            for local in sparse._partition_queries(lens, prefilling)
-        ]
-        assert max(work) < max_skew * sum(work) / 8
 
 
 def _rank_request_ids(

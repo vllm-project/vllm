@@ -122,21 +122,16 @@ def sparse_zigzag_partition(
     rank_tokens = tokens[:, ~movable].sum(axis=1) + decode_tokens
     order = np.lexsort((-spread, -skew))
     order = order[movable[order]]
-    min_tokens = tokens.min(axis=0)
-    rem_floor = min_tokens[order].sum()
     # With an odd number of similarly skewed queries, matching the first two
     # exactly leaves the third unopposed. Stagger the second by half a world.
     heavy = np.count_nonzero(2 * skew[order] > skew[order[0]])
     stagger = heavy >= 3 and heavy % 2 == 1
     for j, i in enumerate(order):
-        rem_floor -= min_tokens[i]
         pairs = np.lexsort((tokens[:, i], work[:, i]))
         if stagger and j == 1:
             ranks = np.roll(np.lexsort((rank_tokens, rank_work)), -(world // 2))
         else:
             ranks = np.lexsort((-rank_tokens, -rank_work))
-        if (rank_tokens[ranks] + tokens[pairs, i]).max() > token_cap - rem_floor:
-            ranks = np.lexsort((-rank_work, -rank_tokens))
         starts[ranks, i] = starts[pairs, i]
         ends[ranks, i] = ends[pairs, i]
         rank_work[ranks] += work[pairs, i]
