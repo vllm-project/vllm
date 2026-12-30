@@ -726,6 +726,25 @@ class PCPManager:
         gathered = get_pcp_group().all_gather(hidden_states, dim=0)
         return gathered[self._hidden_restore_idx]
 
+    def reset_draft_padding(self) -> None:
+        """Reset persistent draft padding buffers to all-padding before capture."""
+        if self._input_buffers is not None:
+            self._input_buffers.is_padding.fill_(True)
+        if self._moe_is_padding is not None:
+            self._moe_is_padding.fill_(True)
+
+    def set_unpartitioned_draft_padding(self, is_padding: torch.Tensor) -> None:
+        """Mirror an unpartitioned draft token padding mask into PCP buffers."""
+        if self.draft_prefill_batch is not None:
+            return
+        n = is_padding.shape[0]
+        if (
+            self._input_buffers is not None
+            and n <= self._input_buffers.is_padding.shape[0]
+        ):
+            self._input_buffers.is_padding[:n].copy_(is_padding)
+        self.moe_is_padding(is_padding)
+
     def get_draft_input_buffers(
         self, input_buffers: InputBuffers, num_tokens: int
     ) -> tuple[InputBatch | InputBuffers, torch.Tensor]:

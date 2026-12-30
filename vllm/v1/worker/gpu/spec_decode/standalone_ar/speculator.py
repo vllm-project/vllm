@@ -55,6 +55,9 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         self.expanded_positions = torch.zeros(
             _expanded_max, dtype=torch.int64, device=device
         )
+        self.input_buffers.is_padding = torch.zeros(
+            _expanded_max, dtype=torch.bool, device=device
+        )
         self.expanded_slot_mappings: torch.Tensor
         self.supports_mm_inputs = False
 
@@ -151,6 +154,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             slot_mapping=slot_mappings,
             batch_descriptor=batch_descriptor,
+            is_padding=self.input_buffers.is_padding[:num_tokens],
         ):
             model_inputs = dict(input_ids=input_ids, positions=positions)
             if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
@@ -346,6 +350,12 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
 
         if skip_attn:
             src_tokens = input_batch.num_tokens
+            self._set_is_padding(
+                src_tokens,
+                src_tokens,
+                dummy_run=dummy_run,
+                is_profile=is_profile,
+            )
             self.last_token_indices[:num_reqs] = self._accepted_last_indices(
                 input_batch, num_rejected, num_reqs
             )
@@ -422,6 +432,12 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             prefill_slot_maps_by_layer = build_slot_mappings_by_layer(
                 slot_mappings, self.kv_cache_config
             )
+            self._set_is_padding(
+                total_expanded,
+                num_tokens,
+                dummy_run=dummy_run,
+                is_profile=is_profile,
+            )
             if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.prefill_cudagraph_manager is not None
                 self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
@@ -449,6 +465,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             draft_seq_lens_cpu_upper_bound,
             is_profile,
             num_speculative_tokens,
+            dummy_run=dummy_run,
         )
 
         return self.draft_tokens[:num_reqs]

@@ -10,8 +10,16 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 
-from vllm.config import ParallelConfig
+from tests.config_utils import create_test_model_config, create_test_vllm_config
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.config import (
+    DeviceConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+)
 from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.model_executor.models.exaone4_5_mtp import Exaone4_5_MTP
 from vllm.model_executor.models.llama4_eagle import EagleLlama4ForCausalLM
@@ -37,6 +45,9 @@ from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     prepare_input_hidden_states_and_embeddings,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import (
+    StandaloneARSpeculator,
+)
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as spec_module
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
@@ -168,6 +179,7 @@ def _make_speculator(
     speculator.input_buffers = SimpleNamespace(
         input_ids=torch.arange(4),
         positions=torch.arange(4),
+        is_padding=torch.zeros(4, dtype=torch.bool),
     )
     speculator.hidden_states = torch.zeros(4, 3)
     speculator.model = _DraftModel(output)
@@ -375,7 +387,7 @@ def test_multi_module_mtp_reprefill_uses_only_cached_request_history(
     batch.seq_lens.fill_(7)
     buffers = InputBuffers(max_reqs, max_tokens, device)
     buffers.query_start_loc.copy_(target_buffers.query_start_loc)
-    hidden_states = torch.zeros(max_tokens, hidden_size, device=device)
+    hidden_states = torch.full((max_tokens, hidden_size), float("nan"), device=device)
     embeds = torch.full_like(hidden_states, 30.0) if use_input_embeds else None
     cached_ids = torch.tensor([[0, 0, 0], [9005, 5001, 5100]], device=device)
     cached_hidden = torch.full((max_reqs, steps - 1, hidden_size), 3.0, device=device)
@@ -419,6 +431,12 @@ def test_multi_module_mtp_reprefill_uses_only_cached_request_history(
     torch.testing.assert_close(
         hidden_states[:3],
         torch.full_like(hidden_states[:3], 3.0),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        hidden_states[3:5],
+        torch.zeros_like(hidden_states[3:5]),
         rtol=0,
         atol=0,
     )
@@ -1074,3 +1092,176 @@ def test_pcp_draft_steps_mask_only_padding(monkeypatch, dummy_run, cg_mode):
 
     assert prefill_mask == [dummy_run] * 6 + [True] * 2
     assert seen == [[dummy_run, dummy_run, True, True]] * 2
+
+
+class _ContextRecordingDraftModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen_is_padding: torch.Tensor | None = None
+
+    def forward(self, **kwargs) -> torch.Tensor:
+        is_padding = get_forward_context().is_padding
+        assert is_padding is not None
+        self.seen_is_padding = is_padding.clone()
+        return torch.zeros(kwargs["input_ids"].shape[0], 256)
+
+
+def _make_real_ar_vllm_config():
+    target_model_config = create_test_model_config(max_model_len=64)
+    parallel_config = ParallelConfig()
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=16,
+        max_model_len=64,
+        is_encoder_decoder=False,
+    )
+    return create_test_vllm_config(
+        model_config=target_model_config,
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=parallel_config,
+        scheduler_config=scheduler_config,
+        speculative_config=SpeculativeConfig(
+            target_model_config=target_model_config,
+            target_parallel_config=parallel_config,
+            method="draft_model",
+            model=target_model_config.model,
+            num_speculative_tokens=2,
+        ),
+    )
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_set_is_padding_and_pcp_draft_buffers_in_place():
+    """Verify `_set_is_padding` and `_reset_capture_padding` update PCP buffers."""
+    vllm_config = _make_real_ar_vllm_config()
+    device = torch.device("cpu")
+    speculator = _TestSpeculator(vllm_config, device)
+    speculator.model = _ContextRecordingDraftModel()
+    buf_ptr = speculator.input_buffers.is_padding.data_ptr()
+
+    pcp = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=1,
+        device=device,
+        shard_decode_requests=True,
+        max_num_reqs=4,
+        max_num_tokens=8,
+        moe_gathers_tokens=True,
+    )
+    speculator.pcp_manager = pcp
+    _, gathered_before = pcp.get_draft_input_buffers(speculator.input_buffers, 4)
+    pcp_ptr = gathered_before.data_ptr()
+
+    speculator._set_is_padding(3, 4)
+    assert speculator.input_buffers.is_padding.data_ptr() == buf_ptr
+    assert speculator.input_buffers.is_padding[:4].tolist() == [
+        False,
+        False,
+        False,
+        True,
+    ]
+    _, pw_mask = pcp.get_draft_input_buffers(pcp.input_buffers, 4)
+    assert pcp.input_buffers.is_padding[:4].tolist() == [False, False, False, True]
+    assert pw_mask.data_ptr() == pcp_ptr
+    assert pw_mask.tolist() == [False, False, False, True] * 2
+
+    speculator._run_model(
+        4,
+        attn_metadata=None,
+        slot_mappings=None,
+        num_tokens_across_dp=None,
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+    assert speculator.model.seen_is_padding is not None
+    assert speculator.model.seen_is_padding.tolist() == [False, False, False, True] * 2
+
+    speculator._set_is_padding(3, 4, dummy_run=True, is_profile=False)
+    _, dummy_mask = pcp.get_draft_input_buffers(pcp.input_buffers, 4)
+    assert dummy_mask.tolist() == [True] * 8
+
+    speculator._set_is_padding(3, 4, dummy_run=True, is_profile=True)
+    _, prof_mask = pcp.get_draft_input_buffers(pcp.input_buffers, 4)
+    assert prof_mask.tolist() == [False, False, False, True] * 2
+
+    speculator._reset_capture_padding()
+    assert speculator.input_buffers.is_padding.all()
+    assert pcp.input_buffers.is_padding.all()
+    assert (speculator.idx_mapping == -1).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
+@override_parallel_groups(SingleRankGroup())
+def test_sample_draft_derives_request_padding_from_idx_mapping():
+    """`sample_draft` masks `QuantFP8` `lm_head` by per-request `idx_mapping < 0`."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
+    from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
+
+    vllm_config = _make_real_ar_vllm_config()
+    device = torch.device("cuda")
+    speculator = _TestSpeculator(vllm_config, device)
+    with set_current_vllm_config(vllm_config):
+        quant = QuantFP8(static=False, group_shape=GroupShape.PER_TENSOR)
+    weight = torch.randn(32, 16, device=device)
+    seen_masks: list[list[bool]] = []
+
+    def quantized_lm_head(hidden_states: torch.Tensor) -> torch.Tensor:
+        pad = get_forward_context().is_padding
+        assert pad is not None
+        seen_masks.append(pad.tolist())
+        q_x, scale = quant.forward_native(hidden_states)
+        return (q_x.float() * scale) @ weight.T
+
+    speculator.model = SimpleNamespace(compute_logits=quantized_lm_head)
+
+    # Simulate BOTH failure modes at once:
+    # 1) Token buffer has `[False, True, True, True]` (e.g. PCP local shard = 1
+    #    token while global active requests = 3);
+    # 2) Request slot 3 is FULL-graph padding (`idx_mapping == -1`) holding `NaN`.
+    speculator._set_is_padding(1, 4)
+    hidden = torch.ones(4, 16, dtype=torch.bfloat16, device=device)
+    hidden[3].fill_(float("nan"))
+    idx_mapping = torch.tensor([0, 1, 2, -1], dtype=torch.int32, device=device)
+
+    with set_current_vllm_config(vllm_config):
+        tokens = speculator.sample_draft(
+            hidden,
+            torch.zeros(4, dtype=torch.int64, device=device),
+            idx_mapping,
+            torch.zeros(4, dtype=torch.float32, device=device),
+            torch.zeros(4, dtype=torch.int64, device=device),
+            torch.zeros((), dtype=torch.int32, device=device),
+            draft_logits=None,
+        )
+    assert seen_masks == [[False, False, False, True]]
+    assert (tokens[:3] >= 0).all() and (tokens[:3] < 32).all()
+    assert tokens[0] == tokens[1] == tokens[2]
+
+
+@pytest.mark.parametrize("spec_cls", [StandaloneARSpeculator, MultiModuleMTPSpeculator])
+@override_parallel_groups(SingleRankGroup())
+def test_speculator_capture_resets_padding_and_idx_mapping(monkeypatch, spec_cls):
+    """`capture()` resets `is_padding` and `idx_mapping` before graph capture."""
+    from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
+        SpeculatorCudaGraphManager,
+    )
+
+    monkeypatch.setattr(
+        SpeculatorCudaGraphManager, "capture", lambda self, *args, **kwargs: None
+    )
+    vllm_config = _make_real_ar_vllm_config()
+    spec = spec_cls(vllm_config, torch.device("cpu"))
+    spec.model = _ContextRecordingDraftModel()
+    spec.model_state = None  # type: ignore[assignment]
+    spec.block_tables = None  # type: ignore[assignment]
+    spec.attn_groups = []
+    spec.kv_cache_config = None  # type: ignore[assignment]
+    if isinstance(spec, StandaloneARSpeculator):
+        spec.expanded_slot_mappings = torch.zeros((1, 18), dtype=torch.int64)
+    spec.init_cudagraph_manager(CUDAGraphMode.NONE)
+
+    spec.input_buffers.is_padding.fill_(False)
+    spec.idx_mapping.zero_()
+    spec.capture()
+    assert spec.input_buffers.is_padding.all()
+    assert (spec.idx_mapping == -1).all()
