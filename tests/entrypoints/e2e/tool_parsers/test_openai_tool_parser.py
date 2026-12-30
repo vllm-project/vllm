@@ -11,7 +11,9 @@ from rapidfuzz import fuzz
 
 from tests.utils import RemoteOpenAIServer
 
-pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+pytestmark = pytest.mark.skip_rust_frontend(
+    "requires the gpt-oss tool and reasoning parsers to be set together"
+)
 
 MODEL_NAME = "openai/gpt-oss-20b"
 
