@@ -506,9 +506,28 @@ def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     assert kv_cache.torch_memory_limit is None
 
 
+@pytest.mark.parametrize("cuda_alike", [False, True])
+def test_sizing_uses_expandable_segments_on_cuda_and_rocm(
+    monkeypatch, cuda_alike: bool
+) -> None:
+    calls: list[bool] = []
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: cuda_alike)
+    monkeypatch.setattr(
+        ExtensibleKVCache,
+        "_set_expandable_segments",
+        staticmethod(calls.append),
+    )
+    kv_cache = object.__new__(ExtensibleKVCache)
+
+    with kv_cache.expandable_torch_segments():
+        assert calls == ([True] if cuda_alike else [])
+
+    assert calls == ([True, False] if cuda_alike else [])
+
+
 @pytest.mark.skipif(
-    not current_platform.is_rocm(),
-    reason="Only ROCm allocates from expandable segments under the cap.",
+    not current_platform.is_cuda_alike(),
+    reason="Capped CUDA and ROCm allocators use expandable segments.",
 )
 def test_capped_torch_serves_a_tensor_whose_cached_block_was_split(vmm):
     """Under the torch memory cap, a small tensor placed in the cached block
