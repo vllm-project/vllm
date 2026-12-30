@@ -1333,6 +1333,24 @@ steps:
   commands:
   - pytest -v -s tests/kernels/moe/test_moe.py
 
+- label: ":amd: (Strix Halo) [Nightly] MoE Kernels"
+  key: amd-moe-kernels-strix-halo
+  automatic_shard: true
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/model_executor/layers/fused_moe/fused_moe.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/moe/test_moe.py
+  commands:
+  - pytest -v -s tests/kernels/moe/test_moe.py
+
 # test_cutlass_moe.py LARGE_MNK_FACTORS allocates ~75 GiB simultaneously (needs
 # 80GB H100), and test_modular_oai_triton_moe.py queries NVML memory directly
 # (fails with NVMLError_NoPermission on MIG); the other 6 files fit on 35GB MIG.
