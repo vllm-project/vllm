@@ -37,9 +37,9 @@ def _make_seeded_tensor(
     scale: float = 0.05,
 ) -> torch.Tensor:
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).to(
-        device=device, dtype=dtype
-    )
+    return (
+        torch.randn(shape, generator=gen, device="cpu", dtype=torch.float32) * scale
+    ).to(device=device, dtype=dtype)
 
 
 def _load_bf16_moe_weights(
@@ -298,11 +298,10 @@ def _xpu_experts_apply_experts_worker(
     tp_size: int,
     distributed_init_port: str,
 ) -> None:
+    from tests.config_utils import create_test_vllm_config
     from vllm.config import (
-        ModelConfig,
         ParallelConfig,
         SchedulerConfig,
-        VllmConfig,
         set_current_vllm_config,
     )
     from vllm.distributed import cleanup_dist_env_and_memory, get_tp_group
@@ -310,17 +309,20 @@ def _xpu_experts_apply_experts_worker(
     from vllm.model_executor.layers.fused_moe import FusedMoEFactory
     from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExperts
     from vllm.models.common.xpu.sp_moe import DeepSymmSPMoEManager
+    from vllm.v1.worker.workspace import init_workspace_manager
 
     device = torch.device(current_platform.device_type, rank)
     torch.accelerator.set_device_index(device)
     init_test_distributed_environment(tp_size, 1, rank, distributed_init_port)
+    init_workspace_manager(device)
 
     total_tokens = TOKENS_PER_RANK * tp_size
-    vllm_config = VllmConfig(
-        model_config=ModelConfig(dtype="bfloat16"),
+    vllm_config = create_test_vllm_config(
+        model_config_kwargs={"dtype": "bfloat16"},
         parallel_config=ParallelConfig(tensor_parallel_size=tp_size),
         scheduler_config=SchedulerConfig(
             max_num_batched_tokens=total_tokens,
+            max_num_seqs=total_tokens,
             max_model_len=total_tokens,
             is_encoder_decoder=False,
         ),
@@ -449,11 +451,10 @@ def _sp_moe_module_worker(
     routed_scaling_factor: float,
     use_block_fp8: bool,
 ) -> None:
+    from tests.config_utils import create_test_vllm_config
     from vllm.config import (
-        ModelConfig,
         ParallelConfig,
         SchedulerConfig,
-        VllmConfig,
         set_current_vllm_config,
     )
     from vllm.distributed import cleanup_dist_env_and_memory, get_tp_group
@@ -463,10 +464,12 @@ def _sp_moe_module_worker(
     from vllm.model_executor.layers.linear import ReplicatedLinear
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
     from vllm.models.common.xpu.sp_moe import DeepSymmSPMoE, init_sp_moes
+    from vllm.v1.worker.workspace import init_workspace_manager
 
     device = torch.device(current_platform.device_type, rank)
     torch.accelerator.set_device_index(device)
     init_test_distributed_environment(tp_size, 1, rank, distributed_init_port)
+    init_workspace_manager(device)
 
     tp_comm = get_tp_group().device_communicator
     assert isinstance(tp_comm, XpuCommunicator)
@@ -477,11 +480,12 @@ def _sp_moe_module_worker(
         if use_block_fp8
         else None
     )
-    vllm_config = VllmConfig(
-        model_config=ModelConfig(dtype="bfloat16"),
+    vllm_config = create_test_vllm_config(
+        model_config_kwargs={"dtype": "bfloat16"},
         parallel_config=ParallelConfig(tensor_parallel_size=tp_size),
         scheduler_config=SchedulerConfig(
             max_num_batched_tokens=total_tokens,
+            max_num_seqs=total_tokens,
             max_model_len=total_tokens,
             is_encoder_decoder=False,
         ),
@@ -650,11 +654,10 @@ def test_deepsymm_sp_moe_matches_moe_runner(
 def test_deepsymm_sp_moe_rejects_unsupported_config() -> None:
     """DeepSymmSPMoE fails fast on TP=1 or missing router gate instead of
     silently falling back to an unfused path."""
+    from tests.config_utils import create_test_vllm_config
     from vllm.config import (
-        ModelConfig,
         ParallelConfig,
         SchedulerConfig,
-        VllmConfig,
         set_current_vllm_config,
     )
     from vllm.distributed import cleanup_dist_env_and_memory
@@ -666,11 +669,12 @@ def test_deepsymm_sp_moe_rejects_unsupported_config() -> None:
     init_test_distributed_environment(1, 1, 0, str(get_open_port()))
 
     try:
-        vllm_config = VllmConfig(
-            model_config=ModelConfig(dtype="bfloat16"),
+        vllm_config = create_test_vllm_config(
+            model_config_kwargs={"dtype": "bfloat16"},
             parallel_config=ParallelConfig(tensor_parallel_size=1),
             scheduler_config=SchedulerConfig(
                 max_num_batched_tokens=64,
+                max_num_seqs=64,
                 max_model_len=64,
                 is_encoder_decoder=False,
             ),
