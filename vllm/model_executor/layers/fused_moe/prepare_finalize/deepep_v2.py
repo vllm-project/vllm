@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable
+from __future__ import annotations
 
-import deep_ep
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -26,6 +28,9 @@ from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_enabled,
 )
+
+if TYPE_CHECKING:
+    import deep_ep
 
 
 def _quantize_before_dispatch(
@@ -175,7 +180,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         defer_input_quant: bool,
     ) -> Callable:
         if self.do_cpu_sync and torch.cuda.is_current_stream_capturing():
-            raise ValueError("DeepEP CPU count synchronization cannot be captured")
+            raise ValueError("CPU count synchronization cannot be captured")
         token_data = tokens
         if token_scales is not None:
             token_data = (tokens, token_scales)
