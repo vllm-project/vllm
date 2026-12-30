@@ -11,6 +11,7 @@ from typing import (
     Any,
     ClassVar,
     Generic,
+    Literal,
     NamedTuple,
     NewType,
     Protocol,
@@ -181,6 +182,8 @@ class OffloadPolicy(Enum):
 @dataclass(slots=True)
 class RequestOffloadingContext:
     policy: OffloadPolicy = OffloadPolicy.CHUNK_LEVEL
+    # The most keys one load of the request may read, if the manager has a limit.
+    max_load_keys: int | None = None
 
 
 class ScheduleEndContext(NamedTuple):
@@ -204,6 +207,20 @@ class CommittedHits(NamedTuple):
     # Every key can be read now. Otherwise the caller commits the same keys
     # again later and loads them once they are.
     readable: bool
+
+
+class NoSpace(NamedTuple):
+    """A set that OffloadingManager.commit_hits() refused because it does not
+    fit. False, as nothing is committed."""
+
+    # No load that ends past this token position fits.
+    max_position: int
+    # How many slots the set lacks, if each of its keys has to be promoted. None
+    # otherwise, as a smaller set may then need just as many.
+    num_missing_slots: int | None
+
+    def __bool__(self) -> Literal[False]:
+        return False
 
 
 class LoadStoreSpec:
@@ -471,7 +488,7 @@ class OffloadingManager(ABC):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> CommittedHits | None:
+    ) -> CommittedHits | NoSpace | None:
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
@@ -497,9 +514,10 @@ class OffloadingManager(ABC):
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
-            The committed set, or None if it cannot be committed. None means
-            the caller prefills; a committed set is never empty, so an empty
-            `keys` returns None.
+            The committed set, or NoSpace if the manager cannot make space for
+            all of it, so the caller may look for a smaller one. None means
+            that a key cannot be served and the caller prefills; a committed
+            set is never empty, so an empty `keys` returns None.
 
         """
         pass
