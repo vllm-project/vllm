@@ -77,6 +77,7 @@ def make_offloading_config(
     single_host: bool = False,
     replicated_layout: bool = False,
     canonical_layout: bool = False,
+    canonical_kv_replicas: int = 1,
     extra_config: dict[str, Any] | None = None,
     default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
@@ -122,6 +123,7 @@ def make_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout="LBNHC",
         default_num_blocks=default_num_blocks,
     )

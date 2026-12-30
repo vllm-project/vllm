@@ -49,6 +49,7 @@ Native offload core
 | Store triggers (`on_compute`, `on_hit`, `on_handoff`, `on_preemption`) | When finished/prompt/hit/preempted chunks become store jobs. | Other triggers, transfer backends. |
 | `StoreFile` | One file that the direct path stores: temp file, marks of the ranks that write it, publishing. Workers run it on their I/O threads. `FSOffloadingManager` removes temp files that they leave. | How a backend writes the bytes. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
+| `canonical_layout` | What specs and workers need from canonical byte mappings: validation, page sizes, fragments. | How the mappings are derived. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 
 ## Boundary rules

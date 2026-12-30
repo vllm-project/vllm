@@ -10,8 +10,7 @@ from abc import abstractmethod
 from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from itertools import accumulate
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import torch
 
@@ -19,12 +18,19 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    CanonicalPageMapping,
     DevicePointers,
     IOCompletion,
     KVCacheAccess,
     LoadStoreSpec,
     OffloadingWorker,
     TransferResult,
+    get_offload_block_hash,
+)
+from vllm.v1.kv_offload.canonical_layout import (
+    PageFragment,
+    canonical_tensor_layout,
+    page_fragments,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.common import (
@@ -65,6 +71,16 @@ class _Transfer:
     start_time: float
 
 
+class _FilePages(NamedTuple):
+    """Where a data ref's pages are in a file, and the bytes of them that this
+    worker holds."""
+
+    mapping: CanonicalPageMapping
+    offset: int
+    stride: int
+    fragments: list[PageFragment]
+
+
 class FSOffloadingWorker(OffloadingWorker):
     """Abstract base for device <-> filesystem offloading workers.
 
@@ -90,17 +106,29 @@ class FSOffloadingWorker(OffloadingWorker):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
         self._file_layout = file_layout
-        self._kv_caches = kv_caches
         self._transfers: dict[int, _Transfer] = {}
-        # This worker's slot in a file is laid out like its slot in a CPU row
-        # (SharedOffloadRegion.create_next_worker_view): each tensor's padded
-        # pages, one tensor after another.
-        self._tensor_offsets = list(
-            accumulate(
-                (blocks_per_file * t.page_size_bytes for t in kv_caches.tensors),
-                initial=file_layout.slot_offset,
-            )
+        # The tensors' pages are where a CPU row has them
+        # (SharedOffloadRegion.create_next_worker_view, or for canonical pages
+        # create_canonical_view).
+        tensor_layout = canonical_tensor_layout(
+            kv_caches.group_data_refs, len(kv_caches.tensors), packed=kv_caches.packed
         )
+        # Per group, for each data ref.
+        self._file_pages: list[list[_FilePages]] = []
+        for refs in kv_caches.group_data_refs:
+            group_pages = []
+            for ref in refs:
+                assert ref.mapping is not None
+                offset, stride = tensor_layout[ref.tensor_idx]
+                group_pages.append(
+                    _FilePages(
+                        ref.mapping,
+                        file_layout.slot_offset + offset * blocks_per_file,
+                        stride,
+                        page_fragments(ref.mapping),
+                    )
+                )
+            self._file_pages.append(group_pages)
 
     def _completions(self, job_ids: set[int]) -> Generator[IOCompletion]:
         for job_id in job_ids:
@@ -127,7 +155,8 @@ class FSOffloadingWorker(OffloadingWorker):
             file_ops: list of (file, ops) pairs. A load gets file paths. A store
                 gets StoreFiles: on an I/O thread, call begin(). If it returns
                 True, write the ops to tmp_path, which exists already, and
-                call finish(), or discard() after a failure.
+                call finish(), or discard() after a failure. A file without ops
+                also needs begin() and finish().
             is_store: True for device->file, False for file->device.
             ready_event: device data is not valid until this event
                 completes. Honor it with ready_event.synchronize() on an
@@ -267,21 +296,27 @@ class FSOffloadingWorker(OffloadingWorker):
                 n_blks = min(capacity, g.group_size - dev_blk)
 
                 ops: list[FileOp] = []
-                for d, ref in enumerate(self._kv_caches.group_data_refs[g.group_idx]):
+                block_hash = int.from_bytes(get_offload_block_hash(key), "big")
+                for d, (mapping, tensor_offset, page_stride, fragments) in enumerate(
+                    self._file_pages[g.group_idx]
+                ):
+                    # Ranks that hold the same bytes take turns by file, not by block as
+                    # in the CPU tier: their pages can share a disk sector.
+                    if is_store and not mapping.is_writer(block_hash):
+                        continue
                     base = g.dev_ptr_offset + d * g.group_size + dev_blk
-                    tensor_offset = self._tensor_offsets[ref.tensor_idx]
-                    page_size = self._kv_caches.tensors[ref.tensor_idx].page_size_bytes
                     for b in range(n_blks):
-                        idx = base + b
-                        ops.append(
-                            FileOp(
-                                device_ptr=int(device_ptrs.ptrs[idx]),
-                                size_bytes=int(device_ptrs.sizes[idx]),
-                                file_offset=tensor_offset
-                                + (file_blk_start + b) * page_size,
+                        page_ptr = int(device_ptrs.ptrs[base + b])
+                        page_offset = tensor_offset + (file_blk_start + b) * page_stride
+                        for local_offset, canonical_offset, size in fragments:
+                            ops.append(
+                                FileOp(
+                                    device_ptr=page_ptr + local_offset,
+                                    size_bytes=size,
+                                    file_offset=page_offset + canonical_offset,
+                                )
                             )
-                        )
-                        total_bytes += int(device_ptrs.sizes[idx])
+                            total_bytes += size
 
                 file_path = self._file_mapper.get_file_name(key)
                 file_ops.append((file_path, ops))

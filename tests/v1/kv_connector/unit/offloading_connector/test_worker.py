@@ -1511,25 +1511,15 @@ def _canonical_endpoint(canonical: CanonicalKVCaches, row_bytes: int, mmap_path)
         _cleanup_file(str(mmap_path))
 
 
-def _validate_tiering_canonical(
+def _validate_canonical(
     canonical: CanonicalKVCaches, *, is_parallelism_agnostic: bool = True
 ) -> bool:
-    from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+    from vllm.v1.kv_offload.canonical_layout import validate_canonical_refs
 
     cfg = _offloading_config(rank=0)
-    tiering = TieringOffloadingSpec(
-        replace(
-            cfg,
-            extra_config={"cpu_bytes_to_use": 1 << 20},
-            canonical_layout=True,
-            parallel=replace(
-                cfg.parallel, is_parallelism_agnostic=is_parallelism_agnostic
-            ),
-        )
-    )
-    tiering._validate_canonical_refs(canonical)
-    assert tiering.all_layers_portable is not None
-    return tiering.all_layers_portable
+    parallel = replace(cfg.parallel, is_parallelism_agnostic=is_parallelism_agnostic)
+    mappings = validate_canonical_refs(replace(cfg, parallel=parallel), canonical)
+    return all(mapping.parallelism_agnostic for mapping in mappings)
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC])
@@ -1561,7 +1551,7 @@ def test_register_packed_canonical_cross_tp_roundtrip(layout: KVCacheLayout, tmp
         device=cpu,
     )
     assert len(tp1_canon.tensors) == 2
-    assert _validate_tiering_canonical(tp1_canon) is True
+    assert _validate_canonical(tp1_canon) is True
     gen = torch.Generator().manual_seed(7)
     for layer in layers:
         tp1_views[layer].copy_(
@@ -1623,7 +1613,7 @@ def test_register_packed_canonical_mixed_groups(tmp_path):
     _, canonical = _register_packed_canonical(
         cfg, KVCacheLayout.BLHNC, total_kv_heads=2
     )
-    assert _validate_tiering_canonical(canonical) is True
+    assert _validate_canonical(canonical) is True
     with _canonical_endpoint(canonical, page_b, tmp_path / "m.mmap") as (region, ep):
         base = region.base_tensor.data_ptr()
         assert [row.base - base for row in ep.cpu_rows] == [0, page_a, 0]
@@ -1641,7 +1631,7 @@ def test_register_packed_canonical_mla():
         rank=1,
         total_kv_heads=1,
     )
-    assert _validate_tiering_canonical(canon) is True
+    assert _validate_canonical(canon) is True
     assert all(
         r.mapping and r.mapping.num_writers == 2 for r in canon.group_data_refs[0]
     )
@@ -1704,7 +1694,7 @@ def test_canonical_lbnhc_preserves_legacy_aliased_row_offsets(
     assert len(canonical.tensors) == 3
     assert [r.tensor_idx for r in canonical.group_data_refs[0]] == [0, 1, 2]
     assert [r.tensor_idx for r in canonical.group_data_refs[1]] == [0, 2, 1]
-    assert _validate_tiering_canonical(canonical) is True
+    assert _validate_canonical(canonical) is True
     with _canonical_endpoint(canonical, 3 * page, tmp_path / "l.mmap") as (region, ep):
         base = region.base_tensor.data_ptr()
         assert [row.base - base for row in ep.cpu_rows] == [0, page, 2 * page]
@@ -1751,25 +1741,18 @@ def test_register_packed_canonical_layout_boundaries():
         return canon
 
     with pytest.raises(RuntimeError, match="could not be certified"):
-        _validate_tiering_canonical(register(KVCacheLayout.BHLNC, spec, 2))
+        _validate_canonical(register(KVCacheLayout.BHLNC, spec, 2))
 
     single_bhlnc = register(KVCacheLayout.BHLNC, replace(spec, num_kv_heads=1), 1)
-    assert (
-        _validate_tiering_canonical(single_bhlnc, is_parallelism_agnostic=False)
-        is False
-    )
+    assert _validate_canonical(single_bhlnc, is_parallelism_agnostic=False) is False
     with pytest.raises(RuntimeError, match="parallelism-agnostic"):
-        _validate_tiering_canonical(single_bhlnc, is_parallelism_agnostic=True)
+        _validate_canonical(single_bhlnc, is_parallelism_agnostic=True)
 
-    assert _validate_tiering_canonical(register(KVCacheLayout.BHLNC, mla, 1)) is True
+    assert _validate_canonical(register(KVCacheLayout.BHLNC, mla, 1)) is True
 
     split_attn = register(KVCacheLayout.LBNHC, spec, 2, [2])
-    assert (
-        _validate_tiering_canonical(split_attn, is_parallelism_agnostic=False) is False
-    )
+    assert _validate_canonical(split_attn, is_parallelism_agnostic=False) is False
     with pytest.raises(RuntimeError, match="parallelism-agnostic"):
-        _validate_tiering_canonical(split_attn, is_parallelism_agnostic=True)
+        _validate_canonical(split_attn, is_parallelism_agnostic=True)
 
-    assert (
-        _validate_tiering_canonical(register(KVCacheLayout.LBNHC, mla, 1, [2])) is True
-    )
+    assert _validate_canonical(register(KVCacheLayout.LBNHC, mla, 1, [2])) is True

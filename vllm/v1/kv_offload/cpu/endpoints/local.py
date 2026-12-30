@@ -15,6 +15,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
+from vllm.v1.kv_offload.canonical_layout import canonical_tensor_layout
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.cpu.common import GroupSlotLayout
 from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
@@ -36,63 +37,6 @@ _DEFERRED_PIN_CHUNK_BYTES = 8 << 20
 MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 # Amortize per-call overhead with the bytes not registered in each row.
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
-
-
-def _canonical_block_sizes(
-    layer_refs_per_group: list[list[CanonicalKVCacheRef]], num_tensors: int
-) -> list[int]:
-    """Canonical CPU bytes per device block for each tensor, taken from the refs'
-    mappings. Requires every ref to carry a mapping."""
-    canonical_bytes_per_block = [0] * num_tensors
-    for layer_refs in layer_refs_per_group:
-        for ref in layer_refs:
-            assert ref.mapping is not None
-            canonical_bytes_per_block[ref.tensor_idx] = max(
-                canonical_bytes_per_block[ref.tensor_idx],
-                ref.mapping.canonical_page_size_bytes,
-            )
-    assert all(size > 0 for size in canonical_bytes_per_block)
-    return canonical_bytes_per_block
-
-
-def _canonical_tensor_layout(
-    layer_refs_per_group: list[list[CanonicalKVCacheRef]],
-    num_tensors: int,
-    *,
-    packed: bool = False,
-) -> list[tuple[int, int]]:
-    """Per-tensor `(row_offset, canonical_block_bytes)` within a chunk row.
-
-    Non-packed layouts (`packed=False`) place tensors consecutively from byte 0
-    in ascending `tensor_idx` order across all groups, keeping row offsets
-    contiguous even when groups are disjoint. Packed layouts (`packed=True`)
-    have disjoint per-layer tensors per group and reset each group to byte 0 so
-    mixed-page-size groups fit within `row_stride`.
-    """
-    sizes = _canonical_block_sizes(layer_refs_per_group, num_tensors)
-    if not packed:
-        offset = 0
-        result: list[tuple[int, int]] = []
-        for size in sizes:
-            result.append((offset, size))
-            offset += size
-        return result
-
-    offsets: list[int | None] = [None] * num_tensors
-    for layer_refs in layer_refs_per_group:
-        group_offset = 0
-        for ref in layer_refs:
-            assert offsets[ref.tensor_idx] is None, (
-                f"Duplicate canonical tensor {ref.tensor_idx}"
-            )
-            offsets[ref.tensor_idx] = group_offset
-            group_offset += sizes[ref.tensor_idx]
-
-    result = []
-    for off, size in zip(offsets, sizes):
-        assert off is not None
-        result.append((off, size))
-    return result
 
 
 def _should_pin_worker_slots(
@@ -263,7 +207,7 @@ class LocalCPUEndpoint(CPUEndpoint):
             else:
                 self._ready.set()
             canonical_layout_views = (
-                _canonical_tensor_layout(
+                canonical_tensor_layout(
                     kv_caches.group_data_refs,
                     len(kv_caches.tensors),
                     packed=kv_caches.packed,

@@ -10,9 +10,12 @@ import torch
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CanonicalPageMapping,
     CompletedTransfer,
+    CopyRun,
     Locality,
     Medium,
     OffloadingEvent,
@@ -22,9 +25,8 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.file_mapper import FileMapper
-from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec, map_pages_as_is
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
@@ -72,6 +74,11 @@ _ALONE = (0, 1, 0)
             True,
             [_ALONE] * 2,
         ),
+        (
+            {"canonical_layout": True, "canonical_kv_replicas": 2},
+            True,
+            [(0, 2, 0), (0, 2, 1)],
+        ),
         ({"world_size": 1, "rank": 1, "per_rank_engine": True}, True, [_ALONE]),
         ({"worker_kv_bytes_per_block": 4096 + 512}, False, [_ALONE] * 2),
     ],
@@ -111,35 +118,44 @@ def test_ranks_write_the_tier_file_or_one_file_each(
     assert probed == list(dict.fromkeys(names))
 
 
-def test_worker_must_fit_its_slot_in_a_shared_file(tmp_path):
+@pytest.mark.parametrize("canonical_layout, slot", [(False, 4096), (True, 2 * 4096)])
+def test_worker_must_fit_its_slot_in_a_shared_file(tmp_path, canonical_layout, slot):
     config = make_offloading_config(
         worker_kv_bytes_per_block=4096,
         world_size=2,
         single_host=True,
+        canonical_layout=canonical_layout,
         extra_config={"root_dir": str(tmp_path)},
     )
-    tensor = CanonicalKVCacheTensor(torch.empty(0), 4096 + 512)
-    with pytest.raises(ValueError, match="its slot has 4096"):
-        FSOffloadingSpec(config).get_worker(CanonicalKVCaches([tensor], []))
+    tensor = CanonicalKVCacheTensor(torch.empty(0), slot + 4096)
+    kv_caches = CanonicalKVCaches([tensor], [[CanonicalKVCacheRef(0, slot + 4096)]])
+    with pytest.raises(ValueError, match=f"room for {slot}"):
+        FSOffloadingSpec(config).get_worker(map_pages_as_is(kv_caches))
 
 
-def test_rejects_canonical_layout(tmp_path):
-    """FS workers write local per-rank pages, so a canonical namespace shared
-    by all TP ranks would let ranks load each other's KV; fail at startup."""
-    config = dataclasses.replace(
-        make_offloading_config(
-            spec_name="FSOffloadingSpec",
-            cpu_bytes_to_use=None,
-            rank=1,
-            world_size=2,
-            canonical_layout=True,
-            is_parallelism_agnostic=True,
-            extra_config={"root_dir": str(tmp_path)},
-        ),
-        kv_cache_layout="LBHNC",
+def test_canonical_layout_needs_all_ranks_on_one_host(tmp_path):
+    """All ranks write one file."""
+    config = make_offloading_config(
+        world_size=2, canonical_layout=True, extra_config={"root_dir": str(tmp_path)}
     )
-    with pytest.raises(ValueError, match="canonical_layout is not supported"):
-        OffloadingSpecFactory.create_spec(config)
+    with pytest.raises(ValueError, match="on one host"):
+        FSOffloadingSpec(config)
+
+
+def test_canonical_layout_needs_portable_pages(tmp_path):
+    """Files under the name that all TP sizes share must not depend on one."""
+    config = make_offloading_config(
+        canonical_layout=True,
+        is_parallelism_agnostic=True,
+        extra_config={"root_dir": str(tmp_path)},
+    )
+    mapping = CanonicalPageMapping(8, 8, (CopyRun(0, 0, 8, 1, 8, 8),), 1, 0, False)
+    kv_caches = CanonicalKVCaches(
+        [CanonicalKVCacheTensor(torch.empty(1, 8), 8)],
+        [[CanonicalKVCacheRef(0, 8, mapping)]],
+    )
+    with pytest.raises(RuntimeError, match="could not certify every layer"):
+        FSOffloadingSpec(config).get_worker(kv_caches)
 
 
 @pytest.mark.parametrize(

@@ -23,12 +23,14 @@ from vllm.v1.kv_offload.base import (
     CanonicalPageMapping,
     CopyRun,
 )
+from vllm.v1.kv_offload.canonical_layout import (
+    _canonical_block_sizes,
+    canonical_tensor_layout,
+)
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
 from vllm.v1.kv_offload.cpu.endpoints import local as endpoint_module
 from vllm.v1.kv_offload.cpu.endpoints.local import (
     LocalCPUEndpoint,
-    _canonical_block_sizes,
-    _canonical_tensor_layout,
     pin_mmap_region,
 )
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -213,12 +215,12 @@ def test_canonical_tensor_layout_resets_offsets_only_for_packed():
         8192, 8192, (CopyRun(0, 0, 8192, 1, 8192, 8192),), 1, 0, True
     )
     r8k = _ref(big_map, 2)
-    assert _canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3) == [
+    assert canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3) == [
         (0, 4096),
         (4096, 4096),
         (8192, 8192),
     ]
-    assert _canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3, packed=True) == [
+    assert canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3, packed=True) == [
         (0, 4096),
         (4096, 4096),
         (0, 8192),

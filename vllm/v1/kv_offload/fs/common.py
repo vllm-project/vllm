@@ -45,7 +45,7 @@ class FileLayout:
     # the exact size, and their marks follow. It must then be a multiple of the host
     # page size, because direct I/O must not touch the page with the marks.
     min_size: int = 0
-    # Where this worker's KV starts.
+    # Where this worker's slot starts. Canonical pages start at 0 on every rank.
     slot_offset: int = 0
     # Ranks that write a file together, and this worker's index among them.
     num_ranks: int = 1
