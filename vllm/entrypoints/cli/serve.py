@@ -272,6 +272,12 @@ def run_headless(args: argparse.Namespace):
     if parallel_config.node_rank_within_dp > 0:
         from vllm.version import __version__ as VLLM_VERSION
 
+        if (
+            vllm_config.model_config is not None
+            and not vllm_config.model_config.is_moe
+        ):
+            vllm_config.reconfigure_for_independent_dp_rank()
+
         # Run headless workers (for multi-node PP/TP).
         host = parallel_config.master_addr
         head_node_address = f"{host}:{parallel_config.master_port}"

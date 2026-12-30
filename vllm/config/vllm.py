@@ -1285,6 +1285,15 @@ class VllmConfig:
         ):
             draft.all2all_backend = self.parallel_config.all2all_backend
 
+    def reconfigure_for_independent_dp_rank(self) -> None:
+        """Reconfigure target and distinct draft ParallelConfigs for a single
+        independent non-MoE DP rank."""
+        self.parallel_config.reconfigure_for_independent_dp_rank()
+        spec = self.speculative_config
+        draft = spec.draft_parallel_config if spec is not None else None
+        if draft is not None and draft is not self.parallel_config:
+            draft.reconfigure_for_independent_dp_rank()
+
     def _maybe_disable_dynamic_sd_for_data_parallel(self) -> None:
         speculative_config = self.speculative_config
         if (
