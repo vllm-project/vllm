@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -221,8 +222,9 @@ fn rejects_tool_response_video() {
         ..ChatRequest::for_test()
     };
     let error = renderer().render(&request).unwrap_err();
-    assert!(
-        matches!(error, Error::UnsupportedMultimodalContent("video_url")),
+    assert_matches!(
+        error,
+        Error::UnsupportedMultimodalContent("video_url"),
         "{}",
         error.as_report()
     );
@@ -410,12 +412,12 @@ fn rejects_continue_final_message() {
     };
 
     let error = renderer().render(&request).unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::UnsupportedContinueFinalMessage {
             renderer: "Inkling"
         }
-    ));
+    );
     assert_eq!(
         error.kind(),
         crate::ErrorKind::invalid_param("continue_final_message")
