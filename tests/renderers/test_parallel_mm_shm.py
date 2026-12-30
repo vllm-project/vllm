@@ -7,6 +7,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ from tests.config_utils import create_test_vllm_config
 from vllm.config import VllmConfig
 from vllm.multimodal.cache import (
     LruKeyReplicatedSenderCache,
+    MultiModalCountingCache,
     MultiModalProcessorOnlyCache,
     ShmObjectStoreReceiverCache,
     ShmObjectStoreSenderCache,
@@ -315,6 +317,45 @@ def test_shm_sender_cache_pin_prevents_concurrent_toctou_eviction():
         assert torch.equal(
             fetched["pixel_values"].data, target_item["pixel_values"].data
         )
+    finally:
+        receiver._shm_cache.close()
+        sender.close()
+
+
+def test_counting_cache_pin_prevents_concurrent_eviction():
+    """Other workers may evict an item from either cache while it is counted."""
+    config = _make_vllm_config(cache_gb=1.5 / 1024)
+    sender = ShmObjectStoreSenderCache(config)
+    receiver = ShmObjectStoreReceiverCache(
+        config, shared_worker_lock=multiprocessing.Lock()
+    )
+    processor_only = MultiModalProcessorOnlyCache(config.model_config)
+    counting = MultiModalCountingCache(sender, processor_only)
+
+    def add_items(name: str) -> None:
+        for idx in range(5):
+            item = _dummy_mm_item(512 * 1024), ()
+            handle, _ = sender.get_and_update_item(item, f"{name}-{idx}")
+            # An item can be evicted once the engine core has read it.
+            receiver.get_and_update_item(handle, f"{name}-{idx}")
+            processor_only.get_and_update_item(item, f"{name}-{idx}")
+
+    try:
+        sent, counted = [Mock()], [Mock()]
+        handle, _ = sender.get_and_update_item((_dummy_mm_item(1024), sent), "sent")
+        receiver.get_and_update_item(handle, "sent")
+        counted_item = _dummy_mm_item(1024), counted
+        processor_only.get_and_update_item(counted_item, "counted")
+
+        assert counting.pin_cached(["sent", "counted"]) == [True, True]
+        with ThreadPoolExecutor(max_workers=1) as other_worker:
+            other_worker.submit(add_items, "pinned").result()
+        assert counting.get_and_update_item(None, "sent") == (None, sent)
+        assert counting.get_and_update_item(None, "counted") == counted_item
+
+        counting.release_sender_touches()
+        add_items("released")
+        assert counting.is_cached(["sent", "counted"]) == [False, False]
     finally:
         receiver._shm_cache.close()
         sender.close()

@@ -528,6 +528,12 @@ class MultiModalCountingCache(BaseMultiModalProcessorCache):
         )
 
     @override
+    def pin_cached_item(self, mm_hash: str) -> bool:
+        return self._sender_cache.pin_cached_item(
+            mm_hash
+        ) or self._cache.pin_cached_item(mm_hash)
+
+    @override
     def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
         return self._cache.get_cached_item(mm_hash)
 
@@ -546,7 +552,8 @@ class MultiModalCountingCache(BaseMultiModalProcessorCache):
         mm_item: MultiModalProcessorCacheInItem,
         mm_hash: str,
     ) -> MultiModalProcessorCacheOutItem:
-        if self._sender_cache.is_cached_item(mm_hash):
+        # Pin it, as another worker may evict it before its updates are read.
+        if self._sender_cache.pin_cached_item(mm_hash):
             return None, self._sender_cache.get_cached_prompt_updates(mm_hash)
 
         return self._cache.get_and_update_item(mm_item, mm_hash)
@@ -554,6 +561,11 @@ class MultiModalCountingCache(BaseMultiModalProcessorCache):
     @override
     def touch_sender_cache_item(self, mm_hash: str) -> None:
         self._cache.touch_sender_cache_item(mm_hash)
+
+    @override
+    def release_sender_touches(self) -> None:
+        self._sender_cache.release_sender_touches()
+        self._cache.release_sender_touches()
 
     @override
     def clear_cache(self) -> None:
