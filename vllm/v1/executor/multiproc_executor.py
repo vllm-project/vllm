@@ -145,7 +145,6 @@ class FutureWrapper(Future):
 
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
-    supports_checkpoint_release_weights: bool = True
     _next_rpc_id: int = 0
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):

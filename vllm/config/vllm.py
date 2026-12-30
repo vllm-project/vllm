@@ -1505,36 +1505,40 @@ class VllmConfig:
             )
 
     def _verify_checkpoint_release_weights_compat(self) -> None:
-        """Reject configurations that are not validated with it, or whose
-        weights a checkpoint restore would not bring back: it reloads them
-        through the model loader, as at startup."""
+        """Reject what is not validated with it, and weights that level 2 sleep
+        discards but `reload_weights` does not bring back."""
         model_config = self.model_config
         if model_config is None or not model_config.checkpoint_release_weights:
             return
-        if self.parallel_config.data_parallel_size > 1:
-            raise ValueError(
-                "checkpoint_release_weights does not support data parallel"
-            )
-        if self.weight_transfer_config is not None:
-            raise ValueError(
-                "checkpoint_release_weights does not support weight transfer"
-            )
-        if self.load_config.load_format == "dummy":
-            raise ValueError(
-                "checkpoint_release_weights does not support the dummy load format"
-            )
-        # Level 2 sleep discards the draft weights, and the reload restores
-        # only the target. Without a draft model, its config is the target's.
         spec = self.speculative_config
-        if (
+        backend = self.parallel_config.distributed_executor_backend
+        reason = None
+        if not model_config.enable_sleep_mode:
+            reason = "requires enable_sleep_mode"
+        elif backend not in ("mp", "uni"):
+            reason = "requires a local executor (mp or uni)"
+        elif self.parallel_config.data_parallel_size > 1:
+            reason = "does not support data parallel"
+        # Sleep would suspend the communicators that preparing releases.
+        elif model_config.enable_nccl_comm_suspend:
+            reason = "does not support enable_nccl_comm_suspend"
+        elif self.weight_transfer_config is not None:
+            reason = "does not support weight transfer"
+        elif self.load_config.load_format == "dummy":
+            reason = "does not support the dummy load format"
+        # The reload restores only a draft stored in the target's checkpoint.
+        elif (
             spec is not None
-            and spec.draft_model_config is not spec.target_model_config
+            and (draft := spec.draft_model_config) is not None
+            and (draft.model != model_config.model or spec.prefill_context_kv_only)
             and "draft.*" not in model_config.sleep_preserve_parameter_names
         ):
-            raise ValueError(
-                "checkpoint_release_weights with a draft model requires "
-                "'draft.*' in sleep_preserve_parameter_names"
+            reason = (
+                "requires 'draft.*' in sleep_preserve_parameter_names with a "
+                "draft model that reload_weights does not restore"
             )
+        if reason is not None:
+            raise ValueError(f"checkpoint_release_weights {reason}")
 
     def _verify_kv_transfer_compat(self) -> None:
         """Reject configurations that silently corrupt KV transfers."""
