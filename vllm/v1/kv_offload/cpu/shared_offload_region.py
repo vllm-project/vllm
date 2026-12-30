@@ -703,7 +703,9 @@ class SharedOffloadRegion:
             raise RuntimeError("Shared offload region has been released.")
         return self._base
 
-    def create_next_worker_view(self, tensor_page_size: int) -> torch.Tensor:
+    def create_next_worker_view(
+        self, tensor_page_size: int, *, offset: int | None = None
+    ) -> torch.Tensor:
         """Allocate a strided int8 view for this worker, one canonical tensor.
 
         Must be called once per canonical tensor.
@@ -717,6 +719,7 @@ class SharedOffloadRegion:
         Each worker_chunk cell is cpu_page_size bytes and holds all canonical
         tensors for that worker and chunk concatenated. Returns shape
         (num_chunks, tensor_page_size) with stride (row_stride, 1).
+        Direct FS files (fs/worker.py) use the same cell layout.
 
         In layer-major layout (`layer_major=True`), each worker owns one
         contiguous slab and each tensor occupies a contiguous sub-slab of
@@ -729,10 +732,12 @@ class SharedOffloadRegion:
 
         Args:
             tensor_page_size: Bytes per chunk for this tensor.
+            offset: Start a group at this byte offset within the worker's slot.
 
         """
         assert self.rank is not None
         if self.layer_major:
+            assert offset is None
             align = (
                 math.gcd(self.page_size, tensor_page_size)
                 if tensor_page_size > 0
@@ -741,7 +746,11 @@ class SharedOffloadRegion:
             start_offset = round_up(self._worker_offset, align)
             advance = self.num_chunks * tensor_page_size
         else:
-            start_offset = self._worker_offset
+            if offset is None:
+                start_offset = self._worker_offset
+            else:
+                assert 0 <= offset <= self.cpu_page_size
+                start_offset = self.rank * self.cpu_page_size + offset
             advance = tensor_page_size
         new_offset = start_offset + advance
         assert new_offset <= self._worker_area_end, (
