@@ -56,12 +56,6 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         self.lookup_groups = full + limited
         # A longer full-attention match tells prefill where to save window state.
         self._detect_shared_prefix = bool(full and limited)
-        # Like block-based caching, don't retain decode windows. Offloading would
-        # copy them to CPU, where they push out prompt windows.
-        # TODO: Keep them on GPU and have the connectors skip them.
-        self._retain_prompt_only = self.retention_interval == 0 and any(
-            g.manager_cls.sliding_window_reach(g.manager_config) for g in limited
-        )
         # Per request, how far we have checked completed tokens for snapshots.
         self._snapshot_cursor: dict[str, int] = {}
 
@@ -94,26 +88,14 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 [weakref.proxy(m.block_pool) for m in self.single_type_managers],
             )
 
-    def get_replay_boundaries(
-        self, request: Request, start: int, end: int
-    ) -> tuple[int, ...]:
-        """Prompt positions to resume from, and the retained positions from
-        `start` through the first one past `end`."""
-        boundaries: tuple[int, ...] = replay_boundaries(
-            request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
-        )
-        if request.shared_prefix_boundary:
-            boundaries = (*boundaries, request.shared_prefix_boundary)
-        if not self._retain_prompt_only:
-            if self.retention_interval == 0:
-                # Keep each state completed during decode.
-                step = self.scheduler_block_size
-                start = max(start, request.num_prompt_tokens)
-            else:
-                step = self.retention_interval or self.hit_granularity
-            steps = range(round_down(start, step), end + step, step)
-            boundaries = (*boundaries, *steps)
-        return boundaries
+    def _retained_steps(self, request: Request, start: int, end: int) -> range:
+        """Positions from `start` to `end` retained besides the prompt boundaries."""
+        step = self.retention_interval or self.hit_granularity
+        if self.retention_interval == 0:
+            # Keep the recurrent states completed during decode.
+            step = self.scheduler_block_size
+            start = max(start, request.num_prompt_tokens)
+        return range(round_down(start, step), end + 1, step)
 
     def cache_blocks(
         self,
@@ -133,15 +115,20 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         # Recheck optimistic prompt hits on completion in case a duplicate
         # was invalidated between scheduling and execution.
         start = previous if scheduled_from is None else scheduled_from
-        boundaries = self.get_replay_boundaries(request, start, tokens)
+        boundaries = replay_boundaries(
+            request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
+        )
         # A resumed request may need to publish its own partial prompt hashes.
         if tokens != previous or request.status != RequestStatus.RUNNING:
+            steps = self._retained_steps(request, start, tokens)
             for manager in self.single_type_managers:
+                # Windows are only kept for the prompt, as in block-based caching.
+                kept = steps if isinstance(manager, MambaManager) else ()
                 manager.cache_blocks(
                     request,
                     tokens,
                     retention_interval=self.retention_interval,
-                    replay_boundaries=boundaries,
+                    replay_boundaries=(*boundaries, *kept),
                 )
 
         end = min(tokens, len(request.block_hashes) * self.hash_block_size)
@@ -164,7 +151,13 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         cache = self.snapshot_cache
         if cache is None or round_down(end, cache.hit_granularity) <= start:
             return
-        boundaries = self.get_replay_boundaries(request, start, end)
+        boundaries = (
+            *replay_boundaries(
+                request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
+            ),
+            request.shared_prefix_boundary,
+            *self._retained_steps(request, start, end),
+        )
         # A prefill chunk can leave a full block before a partial snapshot.
         sizes = (cache.hit_granularity, self.scheduler_block_size)
         for pos in sorted({round_down(n, size) for n in boundaries for size in sizes}):

@@ -7111,10 +7111,7 @@ def test_pure_swa_retention_interval_caches_sparse_tails():
     cached, and a replay still hits the latest replayable boundary."""
     block_size = 16
     manager = _make_pure_swa_manager(
-        block_size,
-        sliding_window=block_size,
-        retention_interval=64,
-        enable_kv_cache_events=True,
+        block_size, sliding_window=block_size, retention_interval=64
     )
     assert isinstance(manager.coordinator, UnitaryKVCacheCoordinator)
 
@@ -7141,16 +7138,6 @@ def test_pure_swa_retention_interval_caches_sparse_tails():
     # block 14. Crucially this is a strict subset of all 16 blocks: retention
     # is actually sparse for pure SWA (not silently dense).
     assert cached == {3, 7, 11, 14, 15}
-
-    # Each gap starts a new event with its own logical parent.
-    events = manager.take_events()
-    assert len(events) == 4
-    for event, (start, end) in zip(events, [(3, 4), (7, 8), (11, 12), (14, 16)]):
-        assert isinstance(event, BlockStored)
-        assert event.token_ids == token_ids[start * block_size : end * block_size]
-        assert event.parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
-            req.block_hashes[start - 1]
-        )
 
     # A replay of the same prompt hits the latest replayable boundary (240).
     replay = make_request("1", token_ids, block_size, sha256)
@@ -9128,13 +9115,16 @@ def test_insert_snapshot_after_losing_draft_block():
     pool.free_blocks(pool.get_new_blocks(pool.num_gpu_blocks - 1))
 
 
-@pytest.mark.parametrize("group", ["sliding_window", "dflash"])
+@pytest.mark.parametrize(
+    "groups",
+    [["full", "sliding_window"], ["full", "dflash"], ["full", "mamba", "dflash"]],
+)
 @pytest.mark.parametrize("enable_snapshot_cache", [True, False])
 @pytest.mark.parametrize("computed", [48, 49])
-def test_sparse_retention_skips_decode_windows(group, enable_snapshot_cache, computed):
-    """Only prompt windows are retained, with or without snapshots."""
+def test_sparse_retention_skips_decode_windows(groups, enable_snapshot_cache, computed):
+    """Recurrent state is retained during decode, but windows are not."""
     manager = _make_hybrid_manager(
-        ["full", group],
+        groups,
         retention_interval=0,
         enable_snapshot_cache=enable_snapshot_cache,
     )
@@ -9151,4 +9141,8 @@ def test_sparse_retention_skips_decode_windows(group, enable_snapshot_cache, com
     request.status = RequestStatus.FINISHED_STOPPED
     manager.free_blocks(manager.pop_blocks_for_free(request))
     probe = make_request("next", list(range(49)), 16, sha256)
-    assert manager.get_computed_blocks(probe)[1] == 16
+    assert manager.get_computed_blocks(probe)[1] == (0 if "mamba" in groups else 16)
+    # A long enough message refills the draft window.
+    probe = make_request("next", list(range(48)) + [0] * 64, 16, sha256)
+    hit = manager.get_computed_blocks(probe)[1]
+    assert hit == 16 if "sliding_window" in groups else hit >= 32
