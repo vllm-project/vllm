@@ -3922,6 +3922,77 @@ async fn render_chat_accepts_empty_message_content() {
     }
 }
 
+/// Mixed formats must not move the last user boundary backwards and replay
+/// an assistant's stale thoughts. Preserve active tool-call history instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_preserves_reasoning_boundary_with_text_parts() {
+    let backend = hf_chat_backend(concat!(
+        "{% set ns = namespace(last=messages|length-1, found=false) %}",
+        "{% for m in messages|reverse %}",
+        "{% if not ns.found and m.role == 'user' and m.content is string %}",
+        "{% set ns.last=messages|length-loop.index %}{% set ns.found=true %}{% endif %}{% endfor %}",
+        "{% for m in messages %}",
+        "{% if m.role == 'assistant' %}",
+        "{% if loop.index0 > ns.last and m.reasoning_content %}{{ m.reasoning_content }}|{% endif %}",
+        "{{ m.content }}{% if m.tool_calls %}{{ m.tool_calls[0].id }}{% endif %}",
+        "{% elif m.content is string %}{{ m.content }}",
+        "{% else %}{% for p in m.content %}[{{ p.text }}]{% endfor %}{% endif %};{% endfor %}",
+    ))
+    .await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(backend, None, None),
+        ..test_render_state(Some(128))
+    }));
+    let parts = |text: &str| json!([{"type":"text","text":text}]);
+    for (first, last, expected) in [
+        (json!("a"), parts("c"), "a;b;c;"),
+        (parts("a"), json!("c"), "a;b;c;"),
+        (
+            parts("a"),
+            json!([{"type":"text","text":"c"},{"type":"text","text":""},{"type":"text","text":"d"}]),
+            "a;b;c\nd;",
+        ),
+        (json!("a"), json!([]), "a;b;;"),
+    ] {
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions/render",
+            json!({
+                "model":"render-model",
+                "messages":[
+                    {"role":"user","content":first},
+                    {"role":"assistant","content":"b","reasoning":"OLD"},
+                    {"role":"user","content":last}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["token_ids"], json!(token_ids(expected)));
+    }
+    for (content, expected) in [
+        (json!("weather?"), "weather?;ACTIVE|call_1;sunny;"),
+        (parts("weather?"), "weather?;ACTIVE|call_1;sunny;"),
+        (
+            json!([{"type":"text","text":"weather"},{"type":"text","text":"?"}]),
+            "weather\n?;ACTIVE|call_1;sunny;",
+        ),
+    ] {
+        let (status, body) = post_json(&mut app, "/v1/chat/completions/render", json!({
+            "model":"render-model",
+            "messages":[
+                {"role":"user","content":content},
+                {"role":"assistant","content":null,"reasoning":"ACTIVE",
+                    "tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_1","content":"sunny"}
+            ]
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["token_ids"], json!(token_ids(expected)));
+    }
+}
+
 /// Python passes a deprecated `function` role message to the chat template
 /// under its own role, like any custom role.
 #[tokio::test]
