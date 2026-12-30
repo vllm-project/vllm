@@ -74,7 +74,7 @@ fn tool_request(count: usize) -> ChatRequest {
             AssistantContentBlock::ToolCall(AssistantToolCall {
                 id: format!("call_{index}"),
                 name: "lookup".into(),
-                arguments: json!({"q": format!("城市 {index}"), "values": [true, null, 1.5]})
+                arguments: json!({"q": format!("城市 {index}"), "values": [true, null, 1.5, 1.0000076293945312]})
                     .to_string(),
             })
         })
@@ -577,7 +577,7 @@ fn later_empty_developer_messages_match_existing_hf_renderer() {
         </tools>
 
         For each function call, output the function name and arguments within the following XML format:
-        <tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|system|>助手<|user|>查询天气<|assistant|><think></think><tool_call>lookup<arg_key>q</arg_key><arg_value>城市 0</arg_value><arg_key>values</arg_key><arg_value>[true, null, 1.5]</arg_value></tool_call><tool_call>lookup<arg_key>q</arg_key><arg_value>城市 1</arg_value><arg_key>values</arg_key><arg_value>[true, null, 1.5]</arg_value></tool_call><|observation|><tool_response>结果 0</tool_response><tool_response>结果 1</tool_response><|assistant|><think>
+        <tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|system|>助手<|user|>查询天气<|assistant|><think></think><tool_call>lookup<arg_key>q</arg_key><arg_value>城市 0</arg_value><arg_key>values</arg_key><arg_value>[true, null, 1.5, 1.0000076293945312]</arg_value></tool_call><tool_call>lookup<arg_key>q</arg_key><arg_value>城市 1</arg_value><arg_key>values</arg_key><arg_value>[true, null, 1.5, 1.0000076293945312]</arg_value></tool_call><|observation|><tool_response>结果 0</tool_response><tool_response>结果 1</tool_response><|assistant|><think>
 
         [gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi<|assistant|><think></think>Hello<|user|>Thanks<|assistant|><think>"#]].assert_eq(&prompts.join("\n\n"));
 }
