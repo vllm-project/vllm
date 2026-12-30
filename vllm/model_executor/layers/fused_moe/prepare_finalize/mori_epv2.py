@@ -307,9 +307,10 @@ class MoriEPv2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         defer_input_quant: bool = False,
     ) -> mk.PrepareResultType:
         del num_experts, expert_map, defer_input_quant
-        assert not apply_router_weight_on_input, (
-            "MORI EPv2 does not support apply_router_weight_on_input=True"
-        )
+        if apply_router_weight_on_input:
+            raise NotImplementedError(
+                "MORI EPv2 does not support apply_router_weight_on_input=True"
+            )
         if a1.dtype != torch.bfloat16:
             raise ValueError(f"MORI EPv2 requires BF16 dispatch input, got {a1.dtype}")
 

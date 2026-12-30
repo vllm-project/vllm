@@ -159,19 +159,14 @@ def rank_worker(
             # inputs for rank
             rank_tensors = RankTensors.make(config, pgi)
 
-            # Skip unsupported: AITER block-scaled MoE does not
-            # support apply_router_weight_on_input (topk=1 path). The W4A16
-            # MXFP4 AITER kernel (unquantized activation, mxfp4 weight) hits
-            # this same gap -- observed to hang/fault the GPU at topk=1 on
-            # gfx950 -- even though it isn't represented via
-            # config.quant_block_shape. W4A4 (mxfp4 activation too) is
-            # unaffected, so this is scoped to the W4A16 case specifically.
+            # Skip unsupported: AITER 128x128 block-scaled MoE does not support
+            # apply_router_weight_on_input (topk=1 path).
             # https://github.com/ROCm/aiter/issues/2418
             if (
                 topk == 1
                 and config.supports_apply_weight_on_input()
                 and issubclass(config.fused_experts_type, AiterExperts)
-                and (config.quant_block_shape is not None or config.is_w4a16_mxfp4)
+                and config.quant_block_shape is not None
             ):
                 print(
                     f"Skipping[{pgi.rank}]: m={m}, topk={topk}"
@@ -246,9 +241,8 @@ def rank_worker(
             elif is_aiter_fp8:
                 # MXFP4's small output magnitude lets an all-zero output pass
                 # the tolerance below outright; guard against a degenerate
-                # real output doing the same. Excludes topk==1, a separate,
-                # pre-existing apply_router_weight_on_input/reference gap.
-                if config.weight_dtype == "mxfp4" and config.topk != 1:
+                # real output doing the same.
+                if config.weight_dtype == "mxfp4":
                     ref_scale = ref_out.abs().mean()
                     mk_scale = mk_out.abs().mean()
                     assert mk_scale > 0.5 * ref_scale, (

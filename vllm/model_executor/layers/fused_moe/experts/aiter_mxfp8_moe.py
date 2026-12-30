@@ -31,6 +31,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.mxfp8_emulation_moe import (
     Mxfp8TritonExpertsBase,
 )
+from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    resolve_aiter_router_weight_on_input,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     mxfp8_e4m3fn_to_e4m3fnuz,
@@ -179,6 +182,12 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
                 "AITER MXFP8 MoE supports only SiLU or packed SwiGLU-OAI; "
                 f"got activation={activation_name!r}"
             )
+
+        topk_weights, apply_router_weight_on_input = (
+            resolve_aiter_router_weight_on_input(
+                self, topk_weights, apply_router_weight_on_input
+            )
+        )
 
         # RoutedExperts.expert_map hands AITER experts the precomputed 0/1
         # expert_mask (with trailing sentinel) instead of the vLLM expert_map.

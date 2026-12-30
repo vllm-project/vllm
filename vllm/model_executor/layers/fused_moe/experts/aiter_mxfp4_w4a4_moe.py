@@ -693,6 +693,10 @@ class AiterW4A4Experts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ) -> None:
+        if apply_router_weight_on_input:
+            raise NotImplementedError(
+                "AiterW4A4Experts does not support apply_router_weight_on_input"
+            )
         assert expert_map is not None, "AiterW4A4Experts expects an expert_map"
         assert self.moe_config.intermediate_size_per_partition_unpadded is not None
         num_local_experts = _aiter_raw(w1).shape[0]
