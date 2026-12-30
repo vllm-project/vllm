@@ -274,9 +274,19 @@ def test_checkpoint_metadata_follows_the_bound_page(forward_context):
     assert trackers.pools[layer].tensors[-1] is scale
     with pytest.raises(ValueError, match="device and block count"):
         trackers.bind_pools(layer, states, checkpoint_metadata=(scale[:-1],))
+    pages = trackers._page_metadata()
+    assert pages[1, -1].item() == scale.data_ptr()
+    trackers.bind_pools(layer, states, checkpoint_metadata=(scale,))
+    assert trackers._page_metadata() is pages
     replacement = scale.clone()
     trackers.bind_pools(layer, states, checkpoint_metadata=(replacement,))
-    assert trackers.pools[layer].tensors[-1] is replacement
+    updated = trackers._page_metadata()
+    assert updated is not pages
+    assert updated[1, -1].item() == replacement.data_ptr()
+    # Reuse the address with different row widths and block strides.
+    narrow = replacement.flatten(1)[:, :1]
+    trackers.bind_pools(layer, states, checkpoint_metadata=(narrow,))
+    assert trackers._page_metadata()[3, -1].item() == narrow.element_size()
 
 
 def _bind(mixers: list[NemotronShortcutGDPMixer]) -> None:

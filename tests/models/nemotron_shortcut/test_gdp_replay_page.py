@@ -24,6 +24,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     validate_gdp_replay,
 )
+from vllm.models.nemotron_shortcut.nvidia.model import check_supported
 
 # The geometry the op supports: K / Q 128, V 64, 3 householder steps, width 4.
 KEY_DIM, VALUE_DIM, HOUSEHOLDER, CONV_KERNEL = 128, 64, 3, 4
@@ -174,6 +175,24 @@ def sm100(monkeypatch):
         "is_device_capability_family",
         lambda capability: capability == 100,
     )
+
+
+@pytest.mark.parametrize("dtype", ["auto", "float16", "bfloat16", "float32"])
+def test_invalid_replay_never_falls_back_to_native_decode(sm100, dtype):
+    config = _vllm_config(num_spec=0)
+    config.cache_config.mamba_ssm_cache_dtype = dtype
+    with pytest.raises(ValueError, match="needs speculative decoding"):
+        check_supported(config)
+
+
+def test_fp32_replay_rejects_pipeline_parallelism(sm100):
+    config = _vllm_config()
+    config.parallel_config.pipeline_parallel_size = 2
+    config.cache_config.mamba_ssm_cache_dtype = "float32"
+    config.cache_config.kv_cache_dtype_skip_layers = []
+    config.attention_config = SimpleNamespace(hisparse_config=None)
+    with pytest.raises(ValueError, match="Pipeline parallelism"):
+        check_supported(config)
 
 
 @pytest.mark.parametrize("prefix_caching", [False, True])

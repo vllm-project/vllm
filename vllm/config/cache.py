@@ -351,7 +351,7 @@ class CacheConfig:
     still be controlled by mamba_cache_dtype). If set to 'auto', the data type
     for the ssm state normally follows mamba_cache_dtype. Nemotron Shortcut
     GDP defaults to FP16 with --use-replayssm and FP32 without it. Explicit
-    'float16' requires --use-replayssm on this model. 'int8' and 'fp8'
+    'float16' and 'bfloat16' require --use-replayssm on this model. 'int8' and 'fp8'
     (E4M3FN) store one FP32 scale per state row; only Mamba2 decode and prefill
     backends that declare these dtypes accept them (currently FlashInfer
     ReplaySSM with Triton prefill). For these 8-bit dtypes, decode writes
@@ -378,8 +378,9 @@ class CacheConfig:
     mamba_block_size is a multiple of replayssm_buffer_len, but this is not
     required. Nemotron Shortcut GDP uses cuDNN prefill and FlashInfer replay
     decode with 1 to 7 speculative tokens. It manages its own buffer length
-    and always uses shared-seed stochastic rounding for FP16 decode,
-    regardless of the Mamba rounding options."""
+    and uses shared-seed stochastic rounding for FP16 and BF16 decode.
+    FP32 uses no stochastic rounding. Mamba rounding options do not
+    change the GDP policy."""
     use_kda_recoverssm: bool = field(default=False, init=False)
     """Whether Kimi-K3 KDA uses RecoverSSM speculative decode."""
 

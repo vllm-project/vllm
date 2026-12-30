@@ -913,6 +913,56 @@ def _assert_rows_match(outputs, expected: torch.Tensor) -> None:
 
 
 @pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "float32"])
+def test_rejected_drafts_and_zero_draft_steps(forward_context, ssm_dtype):
+    """Only the kept rows may affect subsequent windows, including after folds."""
+    torch.manual_seed(14)
+    weights = _shared_weights(HEADS)
+    mixer = _replay_mixer(HEADS, "accept", weights, 2, ssm_dtype=ssm_dtype)
+    trackers = mixer.gdp_replay_trackers
+    assert trackers is not None
+    slot = torch.ones(1, dtype=torch.int32, device="cuda")
+    blocks = slot[:, None].repeat(1, TOKENS)
+    accepted = torch.ones_like(slot)
+    # A fresh prompt reuses the slot of a cancelled request.
+    for state in mixer.kv_cache:
+        state[2].fill_(7)
+    trackers.trackers[:, 1].fill_(3)
+    trackers.reset(slot)
+
+    def rows(n):
+        return torch.randn(n, _width(HEADS), device="cuda", dtype=torch.bfloat16)
+
+    prompt = rows(35)
+    mixer._replay_prefill(
+        prompt.clone(), _loc([len(prompt)]), slot, torch.zeros_like(slot).bool(), None
+    )
+    inputs, outputs = [], []
+    for width, keep in [(TOKENS, 1), (TOKENS, 2), (1, 1), (TOKENS, TOKENS)] * 4:
+        window = rows(width)
+        if width == 1:
+            md = SimpleNamespace(
+                num_actual_tokens=1,
+                spec_sequence_masks=None,
+                num_decodes=1,
+                num_decode_tokens=1,
+                non_spec_state_indices_tensor=slot,
+            )
+        else:
+            md = _metadata(blocks, accepted)
+        mixer._gdn_metadata = _returning(md)
+        out = window.new_empty((width, HEADS, 64))
+        run_replay(mixer, window, out)
+        accepted.fill_(keep)
+        trackers.commit_sampled(accepted, 1)
+        inputs.append(window[:keep])
+        outputs.append(out[:keep])
+    ref = _prefilled("accept", weights, torch.cat([prompt, *inputs]))
+    _assert_rows_match(outputs, ref[len(prompt) :])
+    for state in mixer.kv_cache:
+        assert (state[2] == 7).all()
+
+
+@pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "float32"])
 def test_chunked_prefill_reuses_a_recycled_page(forward_context, ssm_dtype):
     """A new request inherits neither the old checkpoint nor the old conv taps."""
     torch.manual_seed(42)

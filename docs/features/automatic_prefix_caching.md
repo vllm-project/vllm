@@ -121,14 +121,20 @@ With `--prefix-match-unit`, a request can resume inside a Mamba block, so Replay
 
 ### Nemotron Shortcut GDP ReplaySSM
 
-On Nemotron Shortcut, `--use-replayssm` enables speculative decoding with a shared FP16 state for Gated DeltaProduct (GDP) prefill and decode. cuDNN writes the state directly to the checkpoint that FlashInfer reads during decode. Prefix caching is optional.
+On Nemotron Shortcut, `--use-replayssm` uses one Gated DeltaProduct (GDP) checkpoint for prefill and speculative decode. cuDNN writes the state directly to the checkpoint that FlashInfer reads during decode. Prefix caching is optional.
 
-Use an SM100-class GPU, BF16 activations and convolution state, and 1 to 7 speculative tokens. Install cuDNN frontend 1.33.0 or newer and a FlashInfer build that includes [GDP replay](https://github.com/flashinfer-ai/flashinfer/pull/10771). FlashInfer 0.7.7 lacks these kernels.
+Use an SM100-class GPU, BF16 activations and convolution state, and 1 to 7 speculative tokens. Install cuDNN frontend 1.33.0 or newer and a FlashInfer build that includes [GDP replay](https://github.com/flashinfer-ai/flashinfer/pull/10771). The pinned FlashInfer 0.7.7 package lacks these kernels. To try a tested nightly without changing the packages in your vLLM environment, install the two wheels in a separate directory and use it for this server process.
+
+```bash
+GDP_DEPS=$(mktemp -d)
+uv pip install --target "$GDP_DEPS" --no-deps --index-url https://flashinfer.ai/whl/nightly/ flashinfer-python==0.7.8.dev20261230
+uv pip install --target "$GDP_DEPS" --no-deps nvidia-cudnn-frontend==1.34.0
+```
 
 Set `MODEL` to a Nemotron Shortcut checkpoint with an MTP head.
 
 ```bash
-vllm serve "$MODEL" \
+PYTHONPATH="$GDP_DEPS${PYTHONPATH:+:$PYTHONPATH}" vllm serve "$MODEL" \
     --dtype bfloat16 \
     --use-replayssm \
     --mamba-ssm-cache-dtype float16 \
@@ -136,9 +142,9 @@ vllm serve "$MODEL" \
     --enable-prefix-caching
 ```
 
-With GDP replay, `--mamba-ssm-cache-dtype auto` selects FP16. You can also select `float32` or `bfloat16` for both phases. Without replay, GDP defaults to FP32 and rejects `float16`.
+With GDP replay, `--mamba-ssm-cache-dtype auto` selects FP16. You can also select `float32` or `bfloat16` for both phases. Without replay, GDP uses FP32 and rejects both `float16` and `bfloat16`.
 
-FP16 decode uses shared-seed stochastic rounding for checkpoint writes. The Mamba rounding flags and `--replayssm-buffer-len` have no effect on GDP replay. KV connectors, microbatching and adaptive verification are unsupported.
+FP16 and BF16 replay use shared-seed stochastic rounding when folding history into the checkpoint and publishing prefix states. FP32 uses no stochastic rounding. Prefill uses the native cuDNN store for each dtype. The Mamba rounding flags and `--replayssm-buffer-len` have no effect on GDP replay. KV connectors, microbatching and adaptive verification are unsupported.
 
 ## Example workloads
 
