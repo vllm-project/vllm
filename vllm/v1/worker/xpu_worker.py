@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 import os
 
 import torch
 
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.device_allocator import DEFERRABLE_TAGS
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -39,6 +41,70 @@ class XPUWorker(Worker):
         device_config = self.device_config
         assert device_config.device_type == "xpu"
         assert current_platform.is_xpu()
+        self._graph_wake_tags: set[str] = set()
+
+    # Once XPU graphs can replay across VMM remaps,
+    # remove this helper, _graph_wake_tags, and the sleep/discard/wake_up
+    # overrides below. Remapping at the same address can still crash replay
+    # even when the graph pool itself is not offloaded.
+    def _release_graphs_for_sleep(self, tags: tuple[str, ...]) -> None:
+        if self.model_config.enforce_eager or not tags:
+            return
+        manager = getattr(self.model_runner, "cudagraph_manager", None)
+        if manager is None or not manager.needs_capture():
+            return
+        if self._graph_wake_tags:
+            self._graph_wake_tags.update(tags)
+            return
+
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+        from vllm.compilation.cuda_graph import CUDAGraphWrapper
+        from vllm.device_allocator.xpumem import XpuMemAllocator
+
+        self.synchronize_device()
+        manager.release_graphs()
+        CUDAGraphWrapper.clear_all_graphs()
+        BreakableCUDAGraphWrapper.clear_all_graphs()
+        # PyTorch rejects a pool ID whose last graph was released. Update
+        # both the global default and wrappers that already cached the old ID.
+        pool = current_platform.graph_pool_handle()
+        type(current_platform)._global_graph_pool = pool
+        manager.pool = pool
+        for wrapper in (
+            *CUDAGraphWrapper._all_instances,
+            *BreakableCUDAGraphWrapper._all_instances,
+        ):
+            wrapper.graph_pool = pool
+        if self.vllm_config.use_cumem_cudagraph_pool:
+            XpuMemAllocator.get_instance().release_cudagraph_pool()
+        gc.collect()
+        torch.xpu.empty_cache()
+        self._graph_wake_tags.update(tags)
+
+    def sleep(self, level: int = 1) -> None:
+        self._release_graphs_for_sleep(DEFERRABLE_TAGS)
+        super().sleep(level)
+
+    def discard(self, tags: tuple[str, ...]) -> None:
+        self._release_graphs_for_sleep(tags)
+        super().discard(tags)
+
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        super().wake_up(tags)
+        if not self._graph_wake_tags:
+            return
+        # Selective wake can restore weights before the KV cache. Capture
+        # executes the model, so all discarded mappings must be back first.
+        if tags is not None:
+            self._graph_wake_tags.difference_update(tags)
+            if self._graph_wake_tags:
+                return
+        with (
+            set_current_vllm_config(self.vllm_config),
+            self._get_cudagraph_capture_context(),
+        ):
+            self.model_runner.capture_model()
+        self._graph_wake_tags.clear()
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         # XPU FlashAttention's supported kernel block sizes depend on the current

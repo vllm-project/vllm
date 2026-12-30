@@ -409,6 +409,9 @@ class CuMemAllocator:
                 "already-asleep allocations; the existing policy was kept."
             )
 
+    def _restore_cpu_backup(self, handle: HandleType, cpu_ptr: int) -> None:
+        self._copy(cpu_ptr, handle[2], handle[1])
+
     def wake_up(self, tags: list[str] | None = None) -> None:
         """Wake up the allocator from sleep mode.
         All data that is previously offloaded will be loaded back to GPU
@@ -438,7 +441,7 @@ class CuMemAllocator:
                     torch.accelerator.synchronize(handle[0])
                 if data.cpu_backup_tensor is not None:
                     cpu_ptr = data.cpu_backup_tensor.data_ptr()
-                    self._copy(cpu_ptr, ptr, handle[1])
+                    self._restore_cpu_backup(handle, cpu_ptr)
                 elif current_platform.is_rocm():
                     # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
                     libcudart.cudaMemset(ptr, 0, handle[1])
