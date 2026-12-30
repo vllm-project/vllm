@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_offload.base import OffloadingSpec, make_offload_key
 from vllm.v1.kv_offload.config import (
@@ -46,6 +47,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         cache=OffloadingCacheConfig(
             tokens_per_hash=kwargs.get("tokens_per_hash", 16),
             blocks_per_chunk=kwargs.get("blocks_per_chunk", 1),
+            hash_algo=TEST_HASH_ALGO,
         ),
         parallel=OffloadingParallelConfig(
             rank=kwargs.get("rank", 0),
@@ -96,7 +98,7 @@ def test_get_file_name_full_structure():
     path = fm.get_file_name(key)
 
     expected_path = (
-        "/tmp/cache/test-model_7009c7b2fce1_r3/000/10_g2/0001020304050607.bin"
+        "/tmp/cache/test-model_a469a92f9c3a_r3/000/10_g2/0001020304050607.bin"
     )
     assert path == expected_path
 
@@ -124,6 +126,7 @@ def test_get_run_config_fields():
         "dcp_size": 2,
         "dtype": "bfloat16",
         "kv_cache_layout": "LBNHC",
+        "file_layout_version": 1,
         "kv_cache_groups": [
             {
                 "tokens_per_block": 64,
