@@ -126,6 +126,30 @@ class LlavaOnevision2_5MultiModalDataParser(LlavaOnevision2MultiModalDataParser)
         self.model_config = model_config
 
     def _parse_image_data(self, data):
+        # Disaggregated consumers may receive only the metadata of an image.
+        if (
+            self.allow_missing_mm_embeddings
+            and isinstance(data, dict)
+            and data.keys() == {"image_grid_thw"}
+        ):
+            grid, merge = data["image_grid_thw"], self._spatial_merge_size
+            max_patches = self.model_config.max_model_len * merge**2
+            if (
+                not isinstance(grid, torch.Tensor)
+                or grid.dtype not in (torch.int32, torch.int64)
+                or grid.ndim != 2
+                or grid.shape[1] != 3
+                or not torch.all(grid > 0)
+                or torch.any(grid[:, 1:] % merge)
+                # Exact sizes, since a tensor product can overflow to a valid one.
+                or any(math.prod(row) > max_patches for row in grid.tolist())
+            ):
+                raise VLLMValidationError(
+                    "image_grid_thw must contain positive integer [t, h, w] rows that "
+                    f"fit the model length, with h and w divisible by {merge}.",
+                    parameter="image_grid_thw",
+                )
+            return super()._parse_image_data(data)
         if not isinstance(data, dict):
             items = super()._parse_image_data(data)
             if not isinstance(items, ImageEmbeddingItems):
@@ -704,18 +728,27 @@ def get_mrope_positions(
             if feature.modality == "video"
             else "patch_positions"
         )
-        patches = cast(torch.Tensor, feature.data[key].data)
-        blocks = patches.long().reshape(-1, merge * merge, 3).clone()
-        blocks[:, :, 1:] //= merge
-        if not torch.all(blocks == blocks[:, :1]):
-            raise ValueError("A merge block must belong to one source spatial cell")
+        if key in feature.data:
+            patches = cast(torch.Tensor, feature.data[key].data)
+            blocks = patches.long().reshape(-1, merge * merge, 3).clone()
+            blocks[:, :, 1:] //= merge
+            if not torch.all(blocks == blocks[:, :1]):
+                raise ValueError("A merge block must belong to one source spatial cell")
+            cells = blocks[:, 0]
+        else:
+            # A metadata-only image has just its grid, which it covers completely.
+            grid = cast(torch.Tensor, feature.data["image_grid_thw"].data)
+            t, h, w = grid.tolist()
+            cells = torch.cartesian_prod(
+                torch.arange(t), torch.arange(h // merge), torch.arange(w // merge)
+            )
         location = feature.mm_position
         indices = (
             torch.arange(location.length)
             if location.is_embed is None
             else location.is_embed.nonzero().flatten()
         ) + location.offset
-        visual.update(zip(indices.tolist(), blocks[:, 0].tolist(), strict=True))
+        visual.update(zip(indices.tolist(), cells.tolist(), strict=True))
     positions = []
     cursor, base, first_time, maximum = 0, None, None, 0
     ranks: dict[int, int] = {}
