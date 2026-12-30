@@ -247,6 +247,18 @@ Traces keep the breakdown that these intervals fold away: the
 (`vllm.queue`, `vllm.prefill`, `vllm.decode`), so a preemption shows up
 as the interrupted phase tagged `vllm.preempted`, followed by another
 queue span and a prefill span tagged `vllm.prefill.recompute`.
+
+| Span | Starts at | Ends at |
+| --- | --- | --- |
+| `vllm.queue` | `QUEUED` or `PREEMPTED` | `SCHEDULED` |
+| `vllm.prefill` | `SCHEDULED` | first output, or `PREEMPTED` |
+| `vllm.decode` | first output | last output, or `PREEMPTED` |
+
+A phase span covers the time the request spent in that phase, which is
+not GPU execution time. With chunked prefill, for example, `vllm.prefill`
+includes the time between chunks, and `vllm.decode` includes the time the
+request waits between decode steps.
+
 With disaggregated prefill, a decode instance emits `SCHEDULED` only once
 the remote KV cache has arrived, so its queue span (and queue interval)
 includes the KV transfer and its prefill span covers just the first step.
