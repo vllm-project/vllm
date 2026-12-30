@@ -1061,6 +1061,21 @@ def test_nixl_dcp_check_skipped_for_submodel_config():
     assert submodel_config.model_config.use_mla is False
 
 
+def test_nixl_accepts_dcp_smaller_than_tp(nixl_kv_transfer_config):
+    """A NIXL side may shard KV over DCP groups smaller than its TP size,
+    replicating it across the groups."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=2,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=nixl_kv_transfer_config,
+    )
+    assert config.parallel_config.decode_context_parallel_size == 2
+
+
 @pytest.mark.parametrize("connector", ["NixlConnector", "NixlPullConnector"])
 def test_nixl_dcp_check_rejects_non_mla_model_with_dcp(connector):
     """Reject unsupported NIXL DCP settings before loading model weights."""
@@ -4364,6 +4379,20 @@ def test_draft_runner(model_id, expected_runner_type, expected_convert_type):
     assert config.convert_type == expected_convert_type
 
 
+@pytest.mark.parametrize("runner", ["generate", "draft"])
+@pytest.mark.parametrize("convert", ["embed", "classify"])
+def test_convert_requires_pooling_runner(runner, convert):
+    """A non-`none` --convert must be rejected early when the runner is not
+    pooling, so pooler_config cannot be left unresolved until model loading."""
+    with pytest.raises(ValueError, match="requires `--runner pooling`"):
+        ModelConfig(
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            runner=runner,
+            convert=convert,
+            pooler_config=PoolerConfig(),
+        )
+
+
 MODEL_IDS_EXPECTED = [
     ("Qwen/Qwen1.5-7B", 32768),
     ("mistralai/Mistral-7B-v0.1", 4096),
@@ -5760,6 +5789,8 @@ def test_fusion_pass_op_priority():
     [
         ("deepep_v2", False, True),
         ("deepep_v2", True, False),
+        ("mooncake_ep_v2", False, True),
+        ("mooncake_ep_v2", True, False),
         ("deepep_low_latency", False, False),
     ],
 )

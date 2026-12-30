@@ -748,6 +748,8 @@ impl TextLlm {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
 
     use super::*;
@@ -1096,9 +1098,9 @@ mod tests {
 
         let mut request = TextRequest::for_test();
         request.decode_options.stop_strings = Some(vec!["x".to_string()]);
-        assert!(matches!(
+        assert_matches!(
             validate_beam_search_request(&request.sampling_params, &request.decode_options),
             Err(Error::UnsupportedWithBeamSearch { param: "stop" })
-        ));
+        );
     }
 }
