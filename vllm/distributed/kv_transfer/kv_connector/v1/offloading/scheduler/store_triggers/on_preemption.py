@@ -25,8 +25,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
     add_store_job,
     iter_store_chunks,
     store_boundaries,
+    window_is_masked,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -83,24 +85,35 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         num_tokens = req_status.num_offloadable_tokens(
             _committed_tokens(req, req.num_computed_tokens)
         )
-        start_chunk, _ = self._spill_range(req_status, config_group_idx, num_tokens)
-        # The tokens only grow until the spill, but its window can start one
-        # chunk earlier when it does not end at a chunk boundary.
-        return max(0, start_chunk - 1)
-
-    def _spill_range(
-        self,
-        req_status: RequestOffloadState,
-        config_group_idx: int,
-        num_offloadable: int,
-    ) -> tuple[int, int]:
-        """The first and the end chunk of a group that a spill may read."""
-        group_config = self._config.kv_group_configs[config_group_idx]
-        num_chunks = req_status.storable_chunks(
-            group_config, req_status.group_states[config_group_idx], num_offloadable
+        storable_chunks = self._storable_chunks(req_status, num_tokens)
+        if not storable_chunks:
+            return 0
+        window_anchor = self._window_anchor(storable_chunks)
+        if (alignment := self._config.alignment_tokens) is not None:
+            window_anchor = round_down(window_anchor, alignment)
+        start_chunk = self._config.kv_group_configs[config_group_idx].load_start_chunk(
+            window_anchor, req.num_tokens
         )
-        window = group_config.load_window_size_in_chunks(num_offloadable)
-        return 0 if window is None else max(0, num_chunks - window), num_chunks
+        # The tokens only grow until the spill, but its window can start up to
+        # two chunks earlier when it does not end at a chunk boundary.
+        return max(0, start_chunk - 2)
+
+    def _storable_chunks(
+        self, req_status: RequestOffloadState, num_offloadable: int
+    ) -> list[tuple[int, int]]:
+        """The groups a spill reads, with their number of storable chunks."""
+        groups = self._config.kv_group_configs
+        return [
+            (i, count)
+            for i, (group, state) in enumerate(zip(groups, req_status.group_states))
+            if not group.requires_cow_source
+            and (count := req_status.storable_chunks(group, state, num_offloadable)) > 0
+        ]
+
+    def _window_anchor(self, storable_chunks: list[tuple[int, int]]) -> int:
+        """The last position up to which all of these groups have chunks."""
+        groups = self._config.kv_group_configs
+        return min(count * groups[i].tokens_per_chunk for i, count in storable_chunks)
 
     @override
     def build_store_jobs(
@@ -171,22 +184,60 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 sink,
             )
 
+        groups = self._config.kv_group_configs
+        storable_chunks = self._storable_chunks(req_status, num_offloadable)
+        if not storable_chunks:
+            return
+        window_anchor = self._window_anchor(storable_chunks)
         boundaries = store_boundaries(
             self._config, req_status.req, resume_tokens=num_offloadable
         )
+        if self._config.retention_interval is not None:
+            # Only sparse retention needs this explicit resume point mid-prefill.
+            boundaries += (window_anchor,)
+
+        # Fall back to an aligned tail, if any, only when a group masks the
+        # unaligned window. Otherwise older chunks can crowd out the hit at
+        # capacity.
+        num_tokens = req_status.req.num_tokens
+        alignment = self._config.alignment_tokens
+        if alignment is not None and window_anchor % alignment:
+            for i, count in storable_chunks:
+                if window_is_masked(
+                    self._config,
+                    groups[i],
+                    window_anchor,
+                    num_tokens,
+                    count,
+                    boundaries,
+                ):
+                    window_anchor = round_down(window_anchor, alignment)
+                    break
+
         candidate_keys: list[OffloadKey] = []
         positions: list[int] = []
         key_chunks: list[KeyChunk] = []
-        for group_idx, (group_config, group_state) in enumerate(
-            zip(self._config.kv_group_configs, req_status.group_states)
-        ):
-            if group_config.requires_cow_source:
-                continue
-            start_chunk, num_chunks = self._spill_range(
-                req_status, group_idx, num_offloadable
+        for group_idx, num_chunks in storable_chunks:
+            group_config = groups[group_idx]
+            group_state = req_status.group_states[group_idx]
+            tokens_per_chunk = group_config.tokens_per_chunk
+            # Spill as many chunks as a hit at the last computed token reads. A
+            # partial chunk is not stored, so they start earlier, which a resend
+            # of the prompt needs. Also cover the shared resume window; later
+            # spills can complete reachable windows past it.
+            window = cdiv(
+                num_offloadable, tokens_per_chunk
+            ) - group_config.load_start_chunk(num_offloadable, num_tokens)
+            start_chunk = min(
+                max(0, num_chunks - window),
+                # The attention chunk that the last stored chunk ends in.
+                group_config.load_start_chunk(
+                    num_chunks * tokens_per_chunk, num_tokens
+                ),
             )
-            if num_chunks <= 0:
-                continue
+            anchor_start = group_config.load_start_chunk(window_anchor, num_tokens)
+            if anchor_start < cdiv(window_anchor, tokens_per_chunk):
+                start_chunk = min(start_chunk, anchor_start)
             for chunk_idx in iter_store_chunks(
                 self._config,
                 group_config,
