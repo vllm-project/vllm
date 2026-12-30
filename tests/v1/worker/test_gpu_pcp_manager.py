@@ -7,18 +7,10 @@ import numpy as np
 import pytest
 import torch
 
-from tests.config_utils import create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import (
-    CUDAGraphMode,
-    ParallelConfig,
-    SchedulerConfig,
-    SpeculativeConfig,
-    VllmConfig,
-)
+from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
-from vllm.platforms.cpu import CpuPlatform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops import pcp as attention_pcp
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
@@ -598,68 +590,25 @@ def test_profile_partition_locks_workspace_for_worst_case_local_batches(
     monkeypatch.setattr(pcp_manager_module, "get_dcp_group", lambda: group)
     if not torch.accelerator.is_available():
         monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
-    if not torch.cuda.is_available():
-        monkeypatch.setattr("vllm.platforms.current_platform", CpuPlatform())
-        monkeypatch.setattr(
-            CpuPlatform,
-            "uses_standalone_cpu_model_runner",
-            classmethod(lambda cls: False),
-        )
 
-    hf_cfg = {
-        "model_type": "deepseek_v3",
-        "architectures": ["DeepseekV3ForCausalLM"],
-        "hidden_size": 256,
-        "num_hidden_layers": 2,
-        "num_attention_heads": 4,
-        "kv_lora_rank": 64,
-        "q_lora_rank": 64,
-        "qk_nope_head_dim": 32,
-        "qk_rope_head_dim": 32,
-        "v_head_dim": 32,
-        "n_routed_experts": 8,
-        "num_experts_per_tok": 2,
-        "moe_intermediate_size": 128,
-        "intermediate_size": 256,
-        "index_topk": 64,
-        "max_position_embeddings": 16384,
-        "num_nextn_predict_layers": 1,
-    }
-    model_cfg = create_test_vllm_config(
-        hf_cfg, model_config_kwargs={"max_model_len": max_tokens, "enforce_eager": True}
-    ).model_config
-    parallel_cfg = ParallelConfig(
-        prefill_context_parallel_size=pcp_size,
-        decode_context_parallel_size=dcp_size,
-        enable_expert_parallel=True,
-        dcp_comm_backend="ag_rs",
-        distributed_executor_backend="mp",
+    cfg = _make_config(CUDAGraphMode.FULL_AND_PIECEWISE)
+    cfg.parallel_config.prefill_context_parallel_size = pcp_size
+    cfg.parallel_config.max_dcp_size = dcp_size
+    cfg.parallel_config.pcp_shard_decode_requests = dcp_size == 1
+    cfg.parallel_config.cp_kv_cache_interleave_size = 1
+    cfg.parallel_config.enable_expert_parallel = True
+    cfg.model_config.hf_text_config.index_topk = 64
+    cfg.scheduler_config = SimpleNamespace(
+        max_num_seqs=max_reqs, max_num_batched_tokens=max_tokens
     )
-    spec_cfg = (
-        SpeculativeConfig(
-            model=model_cfg.model,
+    if num_spec_tokens:
+        cfg.speculative_config = fake_speculative_config(
             method="mtp",
             num_speculative_tokens=num_spec_tokens,
-            target_model_config=model_cfg,
-            target_parallel_config=parallel_cfg,
+            max_num_new_slots_for_drafting=0,
         )
-        if num_spec_tokens > 0
-        else None
-    )
-    vllm_cfg = VllmConfig(
-        model_config=model_cfg,
-        parallel_config=parallel_cfg,
-        speculative_config=spec_cfg,
-        scheduler_config=SchedulerConfig(
-            is_encoder_decoder=False,
-            enable_chunked_prefill=True,
-            max_model_len=max_tokens,
-            max_num_batched_tokens=max_tokens,
-            max_num_seqs=max_reqs,
-        ),
-    )
     manager = pcp_manager_module.maybe_build_pcp_manager(
-        vllm_cfg, torch.device("cpu"), supports_mm_inputs=False
+        cfg, torch.device("cpu"), supports_mm_inputs=False
     )
     assert manager is not None and manager.should_partition_profile(is_profile=True)
 

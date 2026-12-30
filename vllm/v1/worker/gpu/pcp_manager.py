@@ -340,49 +340,13 @@ class PCPManager:
     def get_profile_num_tokens(self, num_tokens: int, num_reqs: int) -> int:
         """Return the worst-case rank-local token count for `(num_tokens, num_reqs)`."""
         pcp_size = self.pcp_world_size
-        num_reqs = min(num_tokens, num_reqs)
-        max_replicated_query = max(
-            (2 * pcp_size - 1) ** 2 if self.dcp_world_size > 1 else 0,
-            0 if self.shard_decode_requests else self.max_decode_query_len,
+        overhead = max(2 * pcp_size - 1, (pcp_size - 1) * self.max_decode_query_len)
+        if self.dcp_world_size > 1:
+            overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
+        return min(
+            num_tokens,
+            (num_tokens + min(num_tokens, num_reqs) * overhead) // pcp_size,
         )
-        sharded_overhead = 2 * pcp_size - 1
-        decode_remainder = 0
-        if self.shard_decode_requests:
-            sharded_overhead = max(
-                sharded_overhead,
-                (pcp_size - 1) * (self.max_decode_query_len - 1),
-            )
-            decode_remainder = max(
-                0, (pcp_size - 1) * self.max_decode_query_len - sharded_overhead
-            )
-
-        candidates = {0}
-        if max_replicated_query > 0:
-            full_replicated = min(num_reqs, num_tokens // max_replicated_query)
-            candidates.update(
-                (
-                    max(0, full_replicated - 1),
-                    full_replicated,
-                    min(
-                        num_reqs,
-                        (num_tokens + max_replicated_query - 1) // max_replicated_query,
-                    ),
-                )
-            )
-
-        best = 0
-        for num_replicated in candidates:
-            replicated_tokens = min(num_tokens, num_replicated * max_replicated_query)
-            rem_tokens = num_tokens - replicated_tokens
-            rem_reqs = num_reqs - num_replicated
-            sharded_tokens = (
-                (rem_tokens + rem_reqs * sharded_overhead + decode_remainder)
-                // pcp_size
-                if rem_tokens > 0 and rem_reqs > 0
-                else 0
-            )
-            best = max(best, min(num_tokens, replicated_tokens + sharded_tokens))
-        return best
 
     @staticmethod
     def _resolve_num_reqs_after_padding(
