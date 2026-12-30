@@ -353,12 +353,7 @@ class KVCacheCoordinator(ABC):
         """Return the prefix eligible for hashing."""
         return num_computed_tokens
 
-    def cache_blocks(
-        self,
-        request: Request,
-        num_computed_tokens: int,
-        scheduled_from: int | None = None,
-    ) -> None:
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """Cache the blocks for the request.
 
         Args:
@@ -366,8 +361,6 @@ class KVCacheCoordinator(ABC):
             num_computed_tokens: The total number of tokens
                 that need to be cached
                 (including tokens that are already cached).
-            scheduled_from: Start of a scheduled chunk. When omitted, cache
-                completed tokens since the last model output.
 
         """
         boundaries = replay_boundaries(

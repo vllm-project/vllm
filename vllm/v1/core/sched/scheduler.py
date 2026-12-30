@@ -2902,7 +2902,6 @@ class Scheduler(SchedulerInterface):
                     and status_before_stop == RequestStatus.RUNNING
                     and (
                         has_output_placeholders
-                        or self.kv_cache_manager.uses_snapshots
                         or self.num_spec_tokens > 0
                         or (
                             self.has_mamba_layers
@@ -2931,18 +2930,6 @@ class Scheduler(SchedulerInterface):
                 # a consumed prompt also means every item in it was encoded.
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
-
-            if (
-                self.kv_cache_manager.uses_snapshots
-                and not generated_token_ids
-                and not output_is_stale
-                and status_before_stop == RequestStatus.RUNNING
-            ):
-                # Index prefill chunks that finish without an output token.
-                self.kv_cache_manager.cache_blocks(
-                    request,
-                    request.num_computed_tokens - request.num_in_flight_tokens,
-                )
 
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids

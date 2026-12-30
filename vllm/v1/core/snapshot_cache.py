@@ -229,15 +229,13 @@ class SnapshotCache:
             self.remove(parent.key)
             parent = node.parent or self.root
 
-        # Evict decode snapshots first, but keep KV that the next turn extends.
-        if pos <= request.num_prompt_tokens or kv_only:
-            self.lru[key] = None
-            return
-        self._evict_first[key] = None
-        if parent.num_tokens <= request.num_prompt_tokens:
-            self.touch(parent.key)
-        else:
-            self._deprioritize(parent.key)
+        self.lru[key] = None
+        if pos > request.num_prompt_tokens and not kv_only:
+            # Keep the prompt and the latest decode snapshot; evict earlier ones first.
+            if parent.num_tokens <= request.num_prompt_tokens:
+                self.touch(parent.key)
+            else:
+                self._deprioritize(parent.key)
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview lazy offload candidates without changing snapshot ownership."""

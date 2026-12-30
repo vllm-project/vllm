@@ -56,21 +56,20 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         self.lookup_groups = full + limited
         # A longer full-attention match tells prefill where to save window state.
         self._detect_shared_prefix = bool(full and limited)
-        # Per request, how far we have checked completed tokens for snapshots.
-        self._snapshot_cursor: dict[str, int] = {}
+        # The first manager to fill another block.
+        self._smallest_block_manager = min(
+            (
+                m
+                for m in self.single_type_managers
+                if m.prefix_cacheable(m.manager_config)
+            ),
+            key=lambda m: m.block_size,
+        )
 
-    def index_snapshots(self) -> None:
-        """Index snapshots where a direct block lookup isn't enough.
-
-        Full attention and single sliding windows already index every block.
-        Dense overlapping windows are cheaper to look up directly.
-        """
-        windows = [
-            g
-            for g in self.lookup_groups
-            if not g.manager_cls.requires_full_context
-            and not g.manager_cls.can_refill_context
-        ]
+        # Index snapshots only where a direct block lookup isn't enough: full
+        # attention and single sliding windows already index every block, and
+        # dense overlapping windows are cheaper to look up directly.
+        windows = [g for g in limited if not g.manager_cls.can_refill_context]
         single_window = len(self.single_type_managers) == 1 and isinstance(
             self.single_type_managers[0], SlidingWindowManager
         )
@@ -97,54 +96,43 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             start = max(start, request.num_prompt_tokens)
         return range(round_down(start, step), end + 1, step)
 
-    def cache_blocks(
-        self,
-        request: Request,
-        num_computed_tokens: int,
-        scheduled_from: int | None = None,
-    ) -> None:
-        """Cache the request's blocks and index its snapshots.
-
-        Prompt snapshots are indexed when scheduled, for same-step reuse. Decode
-        snapshots wait for the model output to confirm the accepted tokens.
-        """
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        """Cache the request's blocks and index the snapshots they complete."""
         tokens = self.get_num_cacheable_tokens(num_computed_tokens)
-        previous = self._snapshot_cursor.setdefault(
-            request.request_id, scheduled_from or 0
-        )
-        # Recheck optimistic prompt hits on completion in case a duplicate
-        # was invalidated between scheduling and execution.
-        start = previous if scheduled_from is None else scheduled_from
+        end = min(tokens, len(request.block_hashes) * self.hash_block_size)
         boundaries = replay_boundaries(
             request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
         )
-        # A resumed request may need to publish its own partial prompt hashes.
-        if tokens != previous or request.status != RequestStatus.RUNNING:
-            steps = self._retained_steps(request, start, tokens)
-            for manager in self.single_type_managers:
-                # Windows are only kept for the prompt, as in block-based caching.
-                kept = steps if isinstance(manager, MambaManager) else ()
-                manager.cache_blocks(
-                    request,
-                    tokens,
-                    retention_interval=self.retention_interval,
-                    replay_boundaries=(*boundaries, *kept),
+        if self.snapshot_cache is not None and self.retention_interval is not None:
+            # Refresh the shared prefix or the resend boundary while in use.
+            pos = round_down(request.shared_prefix_boundary, self.hit_granularity)
+            pos = pos or round_down(boundaries[0], self.hit_granularity)
+            if 0 < pos <= end:
+                self.snapshot_cache.touch(
+                    request.block_hashes[pos // self.hash_block_size - 1]
                 )
 
-        end = min(tokens, len(request.block_hashes) * self.hash_block_size)
-        if scheduled_from is not None:
-            end = min(end, request.num_prompt_tokens)
-        else:
-            self._snapshot_cursor[request.request_id] = end
-            if self.snapshot_cache is not None and self.retention_interval is not None:
-                # Refresh the shared prefix or the resend boundary while in use.
-                pos = round_down(request.shared_prefix_boundary, self.hit_granularity)
-                pos = pos or round_down(boundaries[0], self.hit_granularity)
-                if 0 < pos <= end:
-                    self.snapshot_cache.touch(
-                        request.block_hashes[pos // self.hash_block_size - 1]
-                    )
-        self.cache_snapshots(request, start, end)
+        # Continue after the last cached block. Decode steps rarely fill another.
+        smallest = self._smallest_block_manager
+        num_cached_blocks = smallest.num_cached_block.get(request.request_id, 0)
+        num_cached_tokens = num_cached_blocks * smallest.block_size
+        if (
+            num_computed_tokens > request.num_prompt_tokens
+            and tokens < num_cached_tokens + smallest.block_size
+        ):
+            return
+        steps = self._retained_steps(request, num_cached_tokens, tokens)
+        for manager in self.single_type_managers:
+            # Windows are only kept for the prompt, as in block-based caching.
+            kept = steps if isinstance(manager, MambaManager) else ()
+            manager.cache_blocks(
+                request,
+                tokens,
+                retention_interval=self.retention_interval,
+                replay_boundaries=(*boundaries, *kept),
+            )
+
+        self.cache_snapshots(request, num_cached_tokens, end)
 
     def cache_snapshots(self, request: Request, start: int, end: int) -> None:
         """Index the retained prefixes that end after `start`, up to `end`."""
@@ -197,7 +185,6 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     )
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        self._snapshot_cursor.pop(request.request_id, None)
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
         if self.snapshot_cache is not None:

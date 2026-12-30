@@ -3691,16 +3691,17 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit(enable_snapshot_cache
         assert num_computed == 2 * block_size
         warm_block_ids = manager.get_block_ids(warm.request_id)[1]
         assert blocks.get_block_ids()[1][-1] == warm_block_ids[1]
-    else:
-        # Block lookup finds the duplicate, so allocation must wait.
-        assert num_computed == 3 * block_size
-        assert blocks.get_block_ids()[1][-1] == dup_conv_block_id
-        assert (
-            manager.allocate_slots(
-                deferred, len(prompt) - num_computed, num_computed, blocks
-            )
-            is None
+        return
+
+    # Block lookup finds the duplicate, so allocation must wait.
+    assert num_computed == 3 * block_size
+    assert blocks.get_block_ids()[1][-1] == dup_conv_block_id
+    assert (
+        manager.allocate_slots(
+            deferred, len(prompt) - num_computed, num_computed, blocks
         )
+        is None
+    )
 
     # Step 3: once the duplicate has been computed, it is safe to hit.
     skip_read.num_computed_tokens = len(prompt)
@@ -8874,9 +8875,8 @@ def test_evict_superseded_prompts_in_order(reuse):
     assert hits == ([32, 32, 64, 80] if reuse else [0, 48, 64, 80])
 
 
-@pytest.mark.parametrize("reuse", [False, True])
-def test_sparse_decode_tail_eviction(reuse):
-    """Reusing a decode tail promotes it to the regular LRU."""
+def test_sparse_decode_tail_eviction():
+    """A finished request's latest decode state is evicted in LRU order."""
     manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
     rollout_a = make_request("a", [1] * 32, 16, sha256)
     assert manager.allocate_slots(rollout_a, 32)
@@ -8896,15 +8896,13 @@ def test_sparse_decode_tail_eviction(reuse):
 
     replay_a = make_request("a_next", [1] * 32 + output, 16, sha256)
     assert manager.get_computed_blocks(replay_a)[1] == 48
-    if reuse:
-        assert _run_finished_request(manager, replay_a, [49]) == 48
     _allocate_past_uncached_blocks(manager.block_pool)
-    assert manager.get_computed_blocks(older)[1] == (0 if reuse else 32)
+    assert manager.get_computed_blocks(older)[1] == 0
 
-    # Branching from the same prompt must not discard the reused continuation.
+    # Branching from the same prompt must not discard the continuation.
     rollout_b = make_request("b", [1] * 32 + [200] * 16, 16, sha256)
     assert _run_finished_request(manager, rollout_b, [48]) == 32
-    assert manager.get_computed_blocks(replay_a)[1] == (48 if reuse else 32)
+    assert manager.get_computed_blocks(replay_a)[1] == 48
 
 
 @pytest.mark.parametrize(

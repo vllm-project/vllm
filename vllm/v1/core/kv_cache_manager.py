@@ -230,8 +230,6 @@ class KVCacheManager:
             metrics_collector=self.metrics_collector,
             enable_snapshot_cache=enable_snapshot_cache,
         )
-        if isinstance(self.coordinator, SnapshotKVCacheCoordinator):
-            self.coordinator.index_snapshots()
         self.uses_snapshots = self.coordinator.snapshot_cache is not None
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
@@ -913,9 +911,7 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
-        self.coordinator.cache_blocks(
-            request, num_tokens_to_cache, scheduled_from=num_local_computed_tokens
-        )
+        self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
 

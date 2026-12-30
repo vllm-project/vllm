@@ -628,7 +628,7 @@ class SimpleCPUOffloadScheduler:
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
         target = self._target_free
-        snapshots = self.vllm_config.cache_config.enable_snapshot_cache
+        snapshots = kv_cache_manager.uses_snapshots
         if snapshots:
             # Steps draining transfers during reset must not pin more blocks.
             if self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load:
