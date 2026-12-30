@@ -62,8 +62,6 @@ class Moondream3TextConfig(PreTrainedConfig):
         moe: dict | None = None,
         **kwargs,
     ):
-        super().__init__(**kwargs)
-
         # Store original moondream3 config names
         self.dim = dim
         self.ff_dim = ff_dim
@@ -74,12 +72,13 @@ class Moondream3TextConfig(PreTrainedConfig):
         self.max_context = max_context
         self.rope_theta = rope_theta
 
-        # MoE config
+        # Saved text configs carry the resolved MoE fields in kwargs.
         moe = moe or {}
         self.moe_start_layer = moe.get("start_layer", 4)
         self.moe_num_experts = moe.get("n_experts", 64)
         self.moe_experts_per_token = moe.get("n_experts_per_tok", 8)
         self.moe_expert_inner_dim = moe.get("expert_inner_dim", 1024)
+        super().__init__(**kwargs)
 
         # Standard HuggingFace attributes (required by vLLM)
         self.hidden_size = dim
@@ -110,17 +109,23 @@ class Moondream3Config(PreTrainedConfig):
     def __init__(
         self,
         config: dict | None = None,
+        text_config: dict | Moondream3TextConfig | None = None,
+        vision_config: dict | Moondream3VisionConfig | None = None,
         **kwargs,
     ):
         config = config or {}
 
-        # Parse text config
-        text_config = config.get("text", {})
-        self.text_config: Moondream3TextConfig = Moondream3TextConfig(**text_config)
-
-        # Parse vision config
-        vision_config = config.get("vision", {})
-        self.vision_config = Moondream3VisionConfig(**vision_config)
+        # The original checkpoint nests both configs under `config`.
+        if not isinstance(text_config, Moondream3TextConfig):
+            text_config = Moondream3TextConfig(
+                **(text_config or config.get("text", {}))
+            )
+        if not isinstance(vision_config, Moondream3VisionConfig):
+            vision_config = Moondream3VisionConfig(
+                **(vision_config or config.get("vision", {}))
+            )
+        self.text_config = text_config
+        self.vision_config = vision_config
 
         # Store the original config dict for model access
         self.config = config

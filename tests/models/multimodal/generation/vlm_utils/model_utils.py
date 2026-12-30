@@ -1234,6 +1234,13 @@ def voxtral_patch_hf_runner(hf_model: "HfRunner") -> "HfRunner":
     return hf_model
 
 
+def moondream3_reload_config(config):
+    """Exercise the serialized config with real weights during generation."""
+    if config.model_type != "moondream3":
+        return config  # The parser also probes overrides with a dummy config.
+    return type(config).from_dict(config.to_dict())
+
+
 def moondream3_processor(model: str):
     from vllm.transformers_utils.processors.moondream3 import Moondream3Processor
 

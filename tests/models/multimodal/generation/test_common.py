@@ -857,6 +857,7 @@ VLM_TEST_SETTINGS = {
         hf_runner_kwargs={"trust_remote_code": True},
         hf_processor=model_utils.moondream3_processor,
         patch_hf_runner=model_utils.moondream3_patch_hf_runner,
+        vllm_runner_kwargs={"hf_overrides": model_utils.moondream3_reload_config},
         # Single size factor to avoid GPU OOM when running multiple test
         # cases sequentially (9B MoE model uses ~18 GiB per instance).
         image_size_factors=[(1.0,)],
