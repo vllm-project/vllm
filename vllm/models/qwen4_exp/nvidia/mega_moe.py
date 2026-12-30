@@ -199,11 +199,7 @@ class _CheckLoaded(QuantizeMethodBase):
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         assert isinstance(layer, Qwen4ExpMegaMoEExperts)
-        if layer.pending_shards:
-            raise ValueError(
-                f"{layer.prefix}: expert shards without both weight and scale: "
-                f"{sorted(layer.pending_shards)[:4]}"
-            )
+        layer._check_pending_shards()
 
 
 class Qwen4ExpMegaMoEExperts(DeepGemmMegaMoEExperts):
@@ -303,6 +299,19 @@ class Qwen4ExpMegaMoEExperts(DeepGemmMegaMoEExperts):
         # The parameter's own loader: layerwise reload wraps it.
         param.weight_loader(param, tensor, name, shard_id=shard_id, expert_id=expert_id)
         return name
+
+    def _check_pending_shards(self) -> None:
+        if self.pending_shards:
+            raise ValueError(
+                f"{self.prefix}: expert shards without both weight and scale: "
+                f"{sorted(self.pending_shards)[:4]}"
+            )
+
+    def process_weights_after_loading(self) -> None:
+        """Fail if an expert shard lacks its weight or scale even when a
+        partial direct reload skips `_CheckLoaded`, then run base checks."""
+        self._check_pending_shards()
+        super().process_weights_after_loading()
 
 
 class Qwen4ExpMegaMoeBlock(nn.Module):
