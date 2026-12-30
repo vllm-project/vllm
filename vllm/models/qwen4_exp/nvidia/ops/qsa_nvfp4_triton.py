@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton QSA attention with the NVFP4 KV cache, used on SM11x-12x and for
-HiSparse. The cache layout is from `qsa_nvfp4._store_qat_row`: packed E2M1,
-then one E4M3 scale per 16 values."""
+"""Triton QSA attention with the NVFP4 KV cache, used on SM11x-12x. The cache
+layout is from `qsa_nvfp4._store_qat_row`: packed E2M1, then one E4M3 scale per
+16 values."""
 
 import functools
 
 import torch
 
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
-from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_merge_splitk_kernel
+from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+    _qsa_merge_splitk_kernel,
+    alloc_qsa_splitk_partials,
+)
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selected_tokens,
     qsa_selection_count,
@@ -89,14 +92,14 @@ def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr, NATIVE_E2M1: tl.constexp
 # at any offset (e.g. prefill rows after decode): no alignment specialization.
 @triton.jit(
     do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"],
-    do_not_specialize_on_alignment=["positions_or_counts_ptr", "token_to_req_ptr"],
+    do_not_specialize_on_alignment=["positions_ptr", "token_to_req_ptr"],
 )
 def _qsa_nvfp4_splitk_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
     indices_ptr,
-    positions_or_counts_ptr,
+    positions_ptr,
     block_table_ptr,
     token_to_req_ptr,
     partial_output_ptr,
@@ -128,19 +131,12 @@ def _qsa_nvfp4_splitk_kernel(
     NUM_SPLITS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    PHYSICAL_BLOCK_STRIDE: tl.constexpr,
     NATIVE_E2M1: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
     """Split-K sparse GQA over an NVFP4 cache in even/odd-dim halves: scores =
     Q_even K_even + Q_odd K_odd, O = [P V_even, P V_odd]. Joining the halves
-    before tl.dot(P, V) miscompiles in Triton 3.8 at BLOCK_N 16.
-
-    With PHYSICAL_BLOCK_STRIDE, `indices` holds BLOCK_TOPK resolved cache rows
-    (block * PHYSICAL_BLOCK_STRIDE + offset, as HiSparse encodes them) and
-    `positions_or_counts` each row's valid count; the block table is unused.
-    Otherwise `indices` holds compressed block IDs and `positions_or_counts`
-    query positions."""
+    before tl.dot(P, V) miscompiles in Triton 3.8 at BLOCK_N 16."""
     HALF: tl.constexpr = HEAD_DIM // 2
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -149,11 +145,8 @@ def _qsa_nvfp4_splitk_kernel(
         tl.extra.cuda.gdc_wait()
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
-    if PHYSICAL_BLOCK_STRIDE:
-        valid_count = tl.minimum(tl.load(positions_or_counts_ptr + row), BLOCK_TOPK)
-    else:
-        position = tl.load(positions_or_counts_ptr + row)
-        valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
+    position = tl.load(positions_ptr + row)
+    valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
 
     head_offsets = tl.arange(0, BLOCK_M)
     pair_offsets = tl.arange(0, HALF)
@@ -180,37 +173,25 @@ def _qsa_nvfp4_splitk_kernel(
     v_head_ptr = v_cache_ptr + kv_head * stride_kv_head
     for tile in range(split_id, tl.cdiv(valid_count, BLOCK_N), NUM_SPLITS):
         columns = tile * BLOCK_N + column_offsets
-        if PHYSICAL_BLOCK_STRIDE:
-            selected_token = tl.load(
-                indices_ptr + row * stride_indices_row + columns,
-                mask=columns < valid_count,
-                other=-1,
-            )
-        else:
-            selected_token = qsa_selected_tokens(
-                indices_ptr + row * stride_indices_row,
-                position,
-                columns,
-                BLOCK_TOPK,
-                COMPRESS_RATIO,
-            )
+        selected_token = qsa_selected_tokens(
+            indices_ptr + row * stride_indices_row,
+            position,
+            columns,
+            BLOCK_TOPK,
+            COMPRESS_RATIO,
+        )
         safe_token = tl.maximum(selected_token, 0)
         valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
-        if PHYSICAL_BLOCK_STRIDE:
-            physical_page = safe_token // PHYSICAL_BLOCK_STRIDE
-            page_offset = safe_token % PHYSICAL_BLOCK_STRIDE
-            valid &= page_offset < PAGE_SIZE
-        else:
-            selected_page = safe_token // PAGE_SIZE
-            page_offset = safe_token % PAGE_SIZE
-            valid &= selected_page < PAGE_TABLE_WIDTH
-            physical_page = tl.load(
-                block_table_ptr
-                + safe_request * stride_table_req
-                + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
-                mask=valid,
-                other=-1,
-            )
+        selected_page = safe_token // PAGE_SIZE
+        page_offset = safe_token % PAGE_SIZE
+        valid &= selected_page < PAGE_TABLE_WIDTH
+        physical_page = tl.load(
+            block_table_ptr
+            + safe_request * stride_table_req
+            + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
+            mask=valid,
+            other=-1,
+        )
         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
         # int64: the block stride spans every layer of the KV pool.
         token_offset = (
@@ -312,6 +293,21 @@ def _launch_config(
     )
 
 
+def max_nvfp4_splitk_partial_rows(
+    max_rows: int, *, num_kv_heads: int, block_topk: int, compress_ratio: int
+) -> int:
+    """Largest num_splits * num_rows that qsa_nvfp4_triton allocates partials
+    for, over batches of 1..max_rows rows."""
+    selection_width = qsa_selection_width(block_topk, compress_ratio)
+    max_partial_rows = 0
+    for num_rows in range(1, max_rows + 1):
+        num_splits = _launch_config(num_rows, num_kv_heads, selection_width)[1]
+        # A single split writes the output directly, without partials.
+        if num_splits > 1:
+            max_partial_rows = max(max_partial_rows, num_rows * num_splits)
+    return max_partial_rows
+
+
 def _launch(
     q,
     k,
@@ -319,12 +315,11 @@ def _launch(
     indices,
     table,
     token_to_req,
-    positions_or_counts,
+    positions,
     compress_ratio,
     out,
     gate,
     config: tuple[int, int],
-    physical_indices: bool = False,
     warmup: bool = False,
 ) -> None:
     """Run (or, with TritonWarmupTensor inputs and `warmup`, only compile) the
@@ -335,15 +330,15 @@ def _launch(
     GROUP_SIZE = NUM_QUERY_HEADS // num_kv_heads
     partial_output = partial_lse = out
     if NUM_SPLITS > 1:
-        partial_output, partial_lse = (
-            TritonWarmupTensor(torch.float32, shape=shape)
-            if warmup
-            else torch.empty(shape, dtype=torch.float32, device=q.device)
-            for shape in (
-                (NUM_SPLITS, *q.shape),
-                (NUM_SPLITS, num_rows, NUM_QUERY_HEADS),
+        if warmup:
+            partial_output = TritonWarmupTensor(
+                torch.float32, shape=(NUM_SPLITS, *q.shape)
             )
-        )
+            partial_lse = TritonWarmupTensor(
+                torch.float32, shape=(NUM_SPLITS, num_rows, NUM_QUERY_HEADS)
+            )
+        else:
+            partial_output, partial_lse = alloc_qsa_splitk_partials(NUM_SPLITS, q)
 
     def launcher(kernel, grid):
         return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
@@ -354,7 +349,7 @@ def _launch(
         k,
         v,
         indices,
-        positions_or_counts,
+        positions,
         table,
         token_to_req,
         partial_output,
@@ -375,7 +370,7 @@ def _launch(
         k.shape[0],
         table.shape[0],
         BLOCK_TOPK=indices.shape[1],
-        COMPRESS_RATIO=0 if physical_indices else compress_ratio,
+        COMPRESS_RATIO=compress_ratio,
         PAGE_SIZE=k.shape[1],
         PAGE_TABLE_WIDTH=table.shape[1],
         GROUP_SIZE=GROUP_SIZE,
@@ -384,7 +379,6 @@ def _launch(
         NUM_SPLITS=NUM_SPLITS,
         BLOCK_M=triton.next_power_of_2(GROUP_SIZE),
         BLOCK_N=BLOCK_N,
-        PHYSICAL_BLOCK_STRIDE=k.stride(0) // k.stride(1) if physical_indices else 0,
         NATIVE_E2M1=current_platform.has_device_capability(100),
         num_warps=_NUM_WARPS,
         num_stages=2,
@@ -419,31 +413,20 @@ def qsa_nvfp4_triton(
     indices: torch.Tensor,
     table: torch.Tensor,
     token_to_req: torch.Tensor,
-    positions: torch.Tensor | None,
+    positions: torch.Tensor,
     compress_ratio: int,
     out: torch.Tensor,
     gate: torch.Tensor,
-    valid_counts: torch.Tensor | None = None,
 ) -> None:
     """NVFP4 QSA paged attention with the Triton split-K kernel.
 
     `indices` holds `[rows, block_topk]` compressed block IDs, resolved
-    through `table` at `positions`. With `valid_counts` (HiSparse), it instead
-    holds resolved cache rows, `block * (k.stride(0) // k.stride(1)) + offset`,
-    of which each row's first `valid_counts` are read; `table` and `positions`
-    are unused."""
+    through `table` at `positions`."""
     assert k.stride() == v.stride() and k.stride(3) == 1
     if not q.shape[0]:
         return
-    if valid_counts is None:
-        assert positions is not None and positions.dtype == torch.int64
-        positions_or_counts = positions
-        selection_width = qsa_selection_width(indices.shape[1], compress_ratio)
-    else:
-        assert valid_counts.shape == (q.shape[0],)
-        assert valid_counts.dtype == torch.int32
-        positions_or_counts = valid_counts
-        selection_width = indices.shape[1]
+    assert positions.dtype == torch.int64
+    selection_width = qsa_selection_width(indices.shape[1], compress_ratio)
     config = _launch_config(q.shape[0], k.shape[2], selection_width)
     gate = gate.view_as(q)
     _launch(
@@ -453,12 +436,11 @@ def qsa_nvfp4_triton(
         indices,
         table,
         token_to_req,
-        positions_or_counts,
+        positions,
         compress_ratio,
         out,
         gate,
         config,
-        physical_indices=valid_counts is not None,
     )
 
 
@@ -469,15 +451,12 @@ def warmup_qsa_nvfp4_triton(
     num_query_heads: int,
     block_topk: int,
     compress_ratio: int,
-    physical_indices: bool = False,
 ) -> tuple[int, ...]:
-    """Compile every split count qsa_nvfp4_triton can pick. With
-    `physical_indices`, compile HiSparse's resolved-row variant instead."""
+    """Compile every split count qsa_nvfp4_triton can pick."""
     cache_head_size = kv_cache.shape[-1] // 2
     head_dim = cache_head_size * 16 // 9  # inverts nvfp4_kv_cache_full_dim
     key_cache = kv_cache.transpose(1, 2)[..., :cache_head_size]
     selection_width = qsa_selection_width(block_topk, compress_ratio)
-    indices_width = selection_width if physical_indices else block_topk
     configs = sorted(
         {
             _launch_config(num_rows, key_cache.shape[2], selection_width)
@@ -501,23 +480,21 @@ def warmup_qsa_nvfp4_triton(
             q,
             cache,
             cache,
-            TritonWarmupTensor(torch.int32, shape=(num_rows, indices_width)),
+            TritonWarmupTensor(torch.int32, shape=(num_rows, block_topk)),
             table,
             TritonWarmupTensor(torch.int32, shape=(num_rows,)),
-            TritonWarmupTensor(
-                torch.int32 if physical_indices else torch.int64, shape=(num_rows,)
-            ),
+            TritonWarmupTensor(torch.int64, shape=(num_rows,)),
             compress_ratio,
             q,
             q,
             config,
-            physical_indices=physical_indices,
             warmup=True,
         )
     return tuple(NUM_SPLITS for _, NUM_SPLITS in configs)
 
 
 __all__ = [
+    "max_nvfp4_splitk_partial_rows",
     "qsa_nvfp4_triton",
     "warmup_qsa_nvfp4_triton",
 ]

@@ -22,6 +22,10 @@ class _MatmulMConfig(NamedTuple):
 class _MatmulShapeConfig(NamedTuple):
     block_k: int
     m_buckets: tuple[tuple[int, _MatmulMConfig], ...]
+    # K is summed as split_k fixed chunks added in order, so M never changes bits.
+    split_k: int = 1
+    # Up to this M, each chunk gets its own CTA and a second kernel adds them.
+    m_split: int = 64
 
 
 _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
@@ -123,17 +127,13 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
         (2048, 6144): _MatmulShapeConfig(
             block_k=128,
             m_buckets=(
-                (1, _MatmulMConfig(16, 32, 4, 4)),
-                (4, _MatmulMConfig(16, 64, 4, 4)),
-                (8, _MatmulMConfig(16, 64, 4, 4)),
-                (16, _MatmulMConfig(16, 32, 4, 3)),
-                (32, _MatmulMConfig(32, 32, 8, 3)),
-                (64, _MatmulMConfig(64, 32, 4, 5)),
-                (256, _MatmulMConfig(64, 128, 4, 3)),
-                (512, _MatmulMConfig(128, 128, 4, 3)),
-                (1024, _MatmulMConfig(64, 64, 4, 5)),
-                (2048, _MatmulMConfig(64, 128, 4, 4)),
+                (16, _MatmulMConfig(16, 64, 4, 4)),
+                (32, _MatmulMConfig(32, 64, 4, 4)),
+                (256, _MatmulMConfig(64, 64, 4, 4)),
+                (512, _MatmulMConfig(64, 128, 4, 4)),
+                (2048, _MatmulMConfig(128, 128, 8, 3)),
             ),
+            split_k=4,
         ),
         (4096, 2048): _MatmulShapeConfig(
             block_k=128,
@@ -168,17 +168,13 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
         (2048, 2048): _MatmulShapeConfig(
             block_k=128,
             m_buckets=(
-                (1, _MatmulMConfig(16, 64, 4, 5)),
-                (4, _MatmulMConfig(16, 128, 8, 3)),
-                (8, _MatmulMConfig(16, 32, 4, 3)),
-                (16, _MatmulMConfig(32, 64, 8, 5)),
-                (32, _MatmulMConfig(16, 128, 4, 5)),
-                (64, _MatmulMConfig(32, 64, 4, 2)),
-                (256, _MatmulMConfig(128, 64, 4, 4)),
-                (512, _MatmulMConfig(64, 256, 4, 2)),
-                (1024, _MatmulMConfig(64, 64, 4, 3)),
-                (2048, _MatmulMConfig(64, 128, 4, 3)),
+                (16, _MatmulMConfig(16, 64, 4, 4)),
+                (32, _MatmulMConfig(32, 64, 4, 4)),
+                (256, _MatmulMConfig(64, 64, 4, 4)),
+                (512, _MatmulMConfig(64, 128, 4, 3)),
+                (2048, _MatmulMConfig(128, 128, 8, 3)),
             ),
+            split_k=4,
         ),
         (24576, 4096): _MatmulShapeConfig(  # Qwen3-8B gate_up_proj
             block_k=128,
@@ -492,11 +488,14 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
         (3840, 8192): _MatmulShapeConfig(  # Gemma-4-12B o_proj (full)
             block_k=128,
             m_buckets=(
-                (32, _MatmulMConfig(16, 64, 4, 5)),
+                (16, _MatmulMConfig(16, 64, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 4, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 4)),
                 (128, _MatmulMConfig(64, 64, 4, 5, group_m=4)),
                 (256, _MatmulMConfig(64, 128, 4, 4, group_m=4)),
-                (8192, _MatmulMConfig(128, 128, 4, 3)),
+                (8192, _MatmulMConfig(128, 128, 8, 3)),
             ),
+            split_k=2,
         ),
         (30720, 3840): _MatmulShapeConfig(  # Gemma-4-12B gate_up_proj
             block_k=64,
@@ -511,13 +510,14 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
         (3840, 15360): _MatmulShapeConfig(  # Gemma-4-12B down_proj
             block_k=128,
             m_buckets=(
-                (4, _MatmulMConfig(16, 64, 4, 5)),
-                (16, _MatmulMConfig(16, 32, 4, 5)),
-                (32, _MatmulMConfig(16, 64, 4, 5)),
+                (16, _MatmulMConfig(16, 64, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 4, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
                 (128, _MatmulMConfig(64, 64, 4, 5)),
                 (256, _MatmulMConfig(64, 128, 4, 4)),
-                (8192, _MatmulMConfig(128, 128, 4, 3)),
+                (8192, _MatmulMConfig(128, 128, 8, 3)),
             ),
+            split_k=2,
         ),
         (262144, 3840): _MatmulShapeConfig(  # Gemma-4-12B lm_head
             block_k=64,
@@ -1589,6 +1589,18 @@ def _get_matmul_config(
         "num_warps": m_config.num_warps,
         "num_stages": m_config.num_stages,
     }
+
+
+def _get_matmul_split_k(M: int, N: int, K: int, dtype: torch.dtype) -> tuple[int, bool]:
+    """Return (K chunks, whether M takes the two-pass split-K kernels)."""
+    if not _TUNED_MATMUL_CONFIGS_RESOLVED:
+        resolve_tuned_matmul_configs()
+    configs = _TUNED_MATMUL_CONFIGS_FOR_DEVICE
+    shape_config = configs.get((N, K)) if configs and dtype == torch.bfloat16 else None
+    if shape_config is None or shape_config.split_k == 1:
+        return 1, False
+    assert K % (shape_config.split_k * shape_config.block_k) == 0
+    return shape_config.split_k, shape_config.m_split >= M
 
 
 def _get_descriptor_matmul_config(

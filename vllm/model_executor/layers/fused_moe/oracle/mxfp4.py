@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from enum import Enum
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Union
 
 import torch
 
@@ -110,6 +110,8 @@ class Mxfp4MoeBackend(Enum):
     # FlashInfer CUTLASS backends
     FLASHINFER_CUTLASS_MXFP4_MXFP8 = "FLASHINFER_CUTLASS_MXFP4_MXFP8"
     FLASHINFER_CUTLASS_MXFP4_BF16 = "FLASHINFER_CUTLASS_MXFP4_BF16"
+    # FlashInfer CuTe-DSL backend
+    FLASHINFER_CUTEDSL_MXFP4_MXFP8 = "FLASHINFER_CUTEDSL_MXFP4_MXFP8"
     # vLLM's own CUTLASS W4A4 kernel (not the FlashInfer CUTLASS ones above)
     CUTLASS_MXFP4_MXFP4 = "CUTLASS_MXFP4_MXFP4"
     # Marlin
@@ -125,10 +127,15 @@ class Mxfp4MoeBackend(Enum):
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
     # W4A16 interface: aiter FlyDSL SiTU MoE (gfx1250), fp8/fp4 acts internally
     AITER_FLYDSL_MXFP4_BF16 = "AITER_FLYDSL_MXFP4_BF16"
+    # W4A16: the same kernel with the activation unfused (gfx942). A member of
+    # its own, as it reads the checkpoint layout, not the TRITON_BACKENDS one.
+    AITER_TRITON_MXFP4_BF16_UNFUSED = "AITER_TRITON_MXFP4_BF16_UNFUSED"
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel (gfx950)
     # W4A4: aiter Triton/Gluon moe_gemm_a4w4 kernel (gfx1250)
     AITER_TRITON_MXFP4_MXFP4 = "AITER_TRITON_MXFP4_MXFP4"
+    # MXFP8 activations: aiter Triton/Gluon moe_gemm_a8w4 kernel (gfx1250)
+    AITER_TRITON_MXFP4_MXFP8 = "AITER_TRITON_MXFP4_MXFP8"
     # Triton
     TRITON = "TRITON"
     TRITON_UNFUSED = "TRITON_UNFUSED"
@@ -136,6 +143,7 @@ class Mxfp4MoeBackend(Enum):
     XPU = "XPU"
     # CPU
     CPU = "CPU"
+    ZEN_CPU = "ZEN_CPU"
     # Emulation
     EMULATION = "EMULATION"
     # Humming
@@ -154,8 +162,9 @@ TRTLLM_BACKENDS = (
 TRITON_BACKENDS = (
     Mxfp4MoeBackend.TRITON,
     Mxfp4MoeBackend.TRITON_UNFUSED,
-    # aiter Triton W4A16 shares the triton_kernels weight format
+    # These aiter Triton kernels share the triton_kernels weight format
     Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+    Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
 )
 
 
@@ -225,6 +234,13 @@ def backend_to_kernel_cls(
         )
 
         return [FlashInferExperts]
+
+    elif backend == Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
+            FlashInferCuteDSLMxfp4Experts,
+        )
+
+        return [FlashInferCuteDSLMxfp4Experts]
 
     elif backend == Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
@@ -304,12 +320,26 @@ def backend_to_kernel_cls(
 
         return [AiterW4A16ExpertsMonolithic]
 
+    elif backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+            AiterW4A16Experts,
+        )
+
+        return [AiterW4A16Experts]
+
     elif backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
         from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
             AiterW4A8ExpertsMonolithic,
         )
 
         return [AiterW4A8ExpertsMonolithic]
+
+    elif backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
+            AiterTritonMxfp4Mxfp8Experts,
+        )
+
+        return [AiterTritonMxfp4Mxfp8Experts]
 
     elif backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
@@ -330,6 +360,13 @@ def backend_to_kernel_cls(
         from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExpertsMxFp4
 
         return [XPUExpertsMxFp4]
+
+    elif backend == Mxfp4MoeBackend.ZEN_CPU:
+        from vllm.model_executor.layers.fused_moe.experts.zentorch_moe import (
+            ZentorchExpertsMxfp4,
+        )
+
+        return [ZentorchExpertsMxfp4]
 
     elif backend == Mxfp4MoeBackend.CPU:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import CPUExpertsMxfp4
@@ -374,6 +411,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         ],
         "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
+        "flashinfer_cutedsl": [Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8],
         "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
@@ -389,10 +427,13 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.AITER_MXFP4_FP8,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
         ],
         "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
         "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
         "aiter_triton_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4],
+        "aiter_triton_mxfp4_mxfp8": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8],
         "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
         "aiter_flydsl_mxfp4_bf16": [Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16],
         "xpu": [Mxfp4MoeBackend.XPU],
@@ -421,6 +462,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
         Mxfp4MoeBackend.TRITON,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
@@ -432,6 +474,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.MARLIN,
         Mxfp4MoeBackend.BATCHED_MARLIN,
         Mxfp4MoeBackend.HUMMING,
+        Mxfp4MoeBackend.ZEN_CPU,
         Mxfp4MoeBackend.CPU,
         Mxfp4MoeBackend.EMULATION,
     ]
@@ -448,6 +491,12 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
             _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.BATCHED_MARLIN) + 1,
             Mxfp4MoeBackend.TRITON,
         )
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        _AVAILABLE_BACKENDS.remove(Mxfp4MoeBackend.HUMMING)
+        _AVAILABLE_BACKENDS.insert(
+            _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.MARLIN),
+            Mxfp4MoeBackend.HUMMING,
+        )
     return prioritize_humming(_AVAILABLE_BACKENDS)
 
 
@@ -460,14 +509,16 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
         return [
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
             Mxfp4MoeBackend.EMULATION,
         ]
     if current_platform.is_xpu():
         return [Mxfp4MoeBackend.XPU]
     if current_platform.is_cpu():
-        return [Mxfp4MoeBackend.CPU]
+        return [Mxfp4MoeBackend.ZEN_CPU, Mxfp4MoeBackend.CPU]
     _AVAILABLE_BACKENDS = [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
         Mxfp4MoeBackend.DEEPGEMM_MXFP4,
         # TRITON_UNFUSED has bug with MTP support
         # TODO re-enable after kernel is fixed
@@ -491,6 +542,8 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
     if backend in (
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         return kMxfp8Dynamic
     if backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
@@ -1036,6 +1089,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     elif backend in (
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
@@ -1665,6 +1719,21 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w13_bias,
             w2_bias,
         )
+    elif mxfp4_backend == Mxfp4MoeBackend.ZEN_CPU:
+        from vllm.model_executor.layers.fused_moe.experts.zentorch_moe import (
+            ZentorchExpertsMxfp4,
+        )
+
+        return ZentorchExpertsMxfp4.prepare_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            activation_quant_key,
+        )
     elif mxfp4_backend == Mxfp4MoeBackend.CPU:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
             prepare_mxfp4_moe_layer_for_cpu,
@@ -1871,7 +1940,10 @@ def make_mxfp4_moe_quant_config(
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
-    if mxfp4_backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
+    if mxfp4_backend in (
+        Mxfp4MoeBackend.B12X_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
+    ):
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
@@ -1899,8 +1971,12 @@ def make_mxfp4_moe_quant_config(
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
         )
-    elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
-        # TRTLLM kernel expects non-swizzled mxfp8 activation scales.
+    elif mxfp4_backend in (
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+    ):
+        # These kernels expect non-swizzled mxfp8 activation scales.
+        is_trtllm = mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
@@ -1909,7 +1985,7 @@ def make_mxfp4_moe_quant_config(
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
-            mx_alignment=256,
+            mx_alignment=256 if is_trtllm else 128,
             is_scale_swizzled=False,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8:
@@ -1963,7 +2039,9 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
         Mxfp4MoeBackend.CPU,
+        Mxfp4MoeBackend.ZEN_CPU,
     ) or (
         mxfp4_backend == Mxfp4MoeBackend.XPU
         and _backend_activation_key(mxfp4_backend) is None
@@ -2057,6 +2135,17 @@ def _validate_mxfp4_experts_config(
         )
 
 
+def mxfp4_backend_supports_csf_scales(
+    backend: Mxfp4MoeBackend, config: FusedMoEConfig
+) -> bool:
+    """Whether the selected MXFP4 backend can keep scales compressed."""
+    if backend != Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
+        return False
+    from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
+
+    return B12xExperts.supports_mxfp4_csf_scales(config)
+
+
 def make_mxfp4_moe_kernel(
     moe_quant_config: FusedMoEQuantConfig,
     moe_config: FusedMoEConfig,
@@ -2073,6 +2162,22 @@ def make_mxfp4_moe_kernel(
 
         expert_input_alignment = get_mk_alignment_for_contiguous_layout()[0]
 
+    experts_kwargs: dict[str, Any] = {}
+    vllm_config = get_current_vllm_config_or_none()
+    if (
+        vllm_config is not None
+        and vllm_config.kernel_config.compressed_scales_enabled(backend_default=False)
+        and mxfp4_backend in B12X_BACKENDS
+    ):
+        if mxfp4_backend_supports_csf_scales(mxfp4_backend, moe_config):
+            experts_kwargs["csf_scales"] = True
+        else:
+            logger.warning_once(
+                "--kernel-config.enable_compressed_scales is set, but "
+                "the selected b12x backend or layer geometry does not support "
+                "compressed MXFP4 scales. Keeping uncompressed scales."
+            )
+
     return make_moe_kernel(
         moe_quant_config,
         moe_config,
@@ -2082,4 +2187,5 @@ def make_mxfp4_moe_kernel(
             "expert_input_alignment": expert_input_alignment,
         },
         experts_log="Using %s",
+        experts_kwargs=experts_kwargs,
     )

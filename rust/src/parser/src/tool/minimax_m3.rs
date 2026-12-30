@@ -243,7 +243,7 @@ impl MinimaxM3ToolParser {
     fn apply_event(&mut self, event: MinimaxM3Event, output: &mut ToolParserOutput) -> Result<()> {
         match event {
             MinimaxM3Event::Text { len: consumed_len } => {
-                output.push_text(&self.buffer.text[..consumed_len]);
+                output.push_text_prefix(&self.buffer, consumed_len);
             }
             MinimaxM3Event::ToolBlockStart => self.mode = MinimaxM3Mode::ToolBlock,
             MinimaxM3Event::InvokeStart { name } => {
@@ -332,7 +332,7 @@ impl ToolParser for MinimaxM3ToolParser {
             })?
         {
             self.apply_event(event, output)?;
-            let _ = self.buffer.drain_prefix(consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -342,7 +342,7 @@ impl ToolParser for MinimaxM3ToolParser {
         let mut output = ToolParserOutput::default();
         match self.mode {
             MinimaxM3Mode::Text => {
-                output.push_text(&self.buffer.text);
+                output.push_text(self.buffer.take());
             }
             MinimaxM3Mode::ToolBlock => {
                 if !self.buffer.text.trim_start().is_empty() {
@@ -362,10 +362,10 @@ impl ToolParser for MinimaxM3ToolParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = MinimaxM3Mode::Text;
         self.emitted_tool_count = 0;
-        std::mem::take(&mut self.buffer).text
+        std::mem::take(&mut self.buffer)
     }
 }
 
@@ -657,6 +657,8 @@ fn malformed<T>() -> ModalResult<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use serde_json::{Value, json};
     use thiserror_ext::AsReport;
@@ -850,8 +852,8 @@ mod tests {
         let parse = |depth| {
             parser().parse_complete(&build_tool_block(&[("convert", nested_element(depth))]))
         };
-        assert!(parse(MAX_PARSER_RECURSION_DEPTH).is_ok());
-        assert!(parse(MAX_PARSER_RECURSION_DEPTH + 1).is_err());
+        parse(MAX_PARSER_RECURSION_DEPTH).unwrap();
+        parse(MAX_PARSER_RECURSION_DEPTH + 1).unwrap_err();
     }
 
     #[test]
@@ -1087,10 +1089,8 @@ mod tests {
         );
 
         assert_eq!(output.events.len(), 2);
-        assert_eq!(
-            output.events[0],
-            ToolParserEvent::Text("Let me check. ".to_string())
-        );
+        assert_eq!(output.normal_text(), "Let me check. ");
+        assert_matches!(output.events[0], ToolParserEvent::Text(_));
         let ToolParserEvent::ToolCall(call) = &output.events[1] else {
             panic!("expected tool-call event");
         };
@@ -1173,7 +1173,7 @@ mod tests {
         let mut parser = parser();
         let body = element("note", &format!("text {}", element("child", "value")));
 
-        assert!(parser.parse_complete(&build_tool_block(&[("create_order", body)])).is_err());
+        parser.parse_complete(&build_tool_block(&[("create_order", body)])).unwrap_err();
     }
 
     #[test]
@@ -1210,7 +1210,7 @@ mod tests {
             ))
             .unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]
@@ -1252,7 +1252,7 @@ mod tests {
         let mut parser = parser();
         parser.parse_into(partial, &mut ToolParserOutput::default()).unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]
