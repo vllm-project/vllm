@@ -1490,23 +1490,25 @@ def process_eagle_weight(
         model.has_own_embed_tokens = True
 
 
-def repair_rounded_d2t(
+def load_draft_vocab_map(
     weights: Iterable[tuple[str, torch.Tensor]],
 ) -> Iterable[tuple[str, torch.Tensor]]:
-    """Undo an EAGLE-3 draft vocab map `d2t` that was saved through bfloat16.
+    """Rename a draft's `d2t` to `draft_id_to_target_id` and drop its `t2d`.
 
     `t2d` marks the target ids that `d2t` lists in ascending order, so it still
-    holds the exact map. Any other `d2t` is left as it is.
+    holds the exact map when `d2t` was rounded by a cast to bfloat16.
     """
     tensors = dict(weights)
-    d2t, t2d = tensors.get("d2t"), tensors.get("t2d")
+    d2t, t2d = tensors.pop("d2t", None), tensors.pop("t2d", None)
     if d2t is not None and t2d is not None:
         exact = t2d.flatten().bool().nonzero().squeeze(-1)
         exact -= torch.arange(exact.numel(), device=exact.device)
         rounded = exact.to(torch.bfloat16).long()
         if torch.equal(d2t.long(), rounded) and not torch.equal(rounded, exact):
             logger.warning("The draft's d2t was rounded to bfloat16; using t2d.")
-            tensors["d2t"] = exact
+            d2t = exact
+    if d2t is not None:
+        tensors["draft_id_to_target_id"] = d2t
     return tensors.items()
 
 

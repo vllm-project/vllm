@@ -33,6 +33,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
     get_draft_quant_config,
+    load_draft_vocab_map,
     maybe_prefix,
 )
 from vllm.model_executor.utils import refill_derived
@@ -646,12 +647,8 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         model_weights = {}
-        for name, loaded_weight in weights:
-            if name == "t2d":
-                continue
-            if name == "d2t":
-                name = "draft_id_to_target_id"
-            elif "lm_head" not in name:
+        for name, loaded_weight in load_draft_vocab_map(weights):
+            if name != "draft_id_to_target_id" and "lm_head" not in name:
                 name = "model." + name
             model_weights[name] = loaded_weight
         mapper = WeightsMapper(

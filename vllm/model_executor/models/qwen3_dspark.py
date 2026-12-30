@@ -38,6 +38,7 @@ from .qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
+    load_draft_vocab_map,
     maybe_prefix,
     process_eagle_weight,
 )
@@ -323,12 +324,8 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         includes_embed_tokens = False
         includes_lm_head = False
         includes_draft_id_mapping = False
-        for name, loaded_weight in weights:
-            # t2d is training-only; the draft remaps via d2t at sampling time.
-            if "t2d" in name:
-                continue
-            if "d2t" in name:
-                name = name.replace("d2t", "draft_id_to_target_id")
+        for name, loaded_weight in load_draft_vocab_map(weights):
+            if name == "draft_id_to_target_id":
                 includes_draft_id_mapping = True
             elif "lm_head" not in name:
                 name = "model." + name

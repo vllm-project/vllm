@@ -15,7 +15,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
     _merge_multimodal_embeddings,
-    repair_rounded_d2t,
+    load_draft_vocab_map,
 )
 from vllm.platforms import current_platform
 
@@ -383,21 +383,16 @@ def test_cache_scale_rules_run_before_stacked_rules(quant_config, name, expected
 
 
 @pytest.mark.cpu_test
-def test_repair_rounded_d2t():
-    """Only a d2t that is t2d's map rounded to bfloat16 is replaced."""
+def test_load_draft_vocab_map_repairs_rounded_d2t():
+    """A d2t rounded to bfloat16 would send most draft tokens to wrong target ids."""
     draft_ids = torch.arange(5, 4096, 8)
     t2d = torch.zeros(4096, dtype=torch.bool)
     t2d[draft_ids] = True
     exact = draft_ids - torch.arange(draft_ids.numel())
-    rounded = exact.to(torch.bfloat16).long()
-    assert not torch.equal(rounded, exact)
-
-    loaded = dict(repair_rounded_d2t([("d2t", rounded), ("t2d", t2d)]))
-    assert torch.equal(loaded["d2t"], exact)
-
-    # A valid map in another order, and a map without t2d, stay as they are.
+    # Valid too: the checkpoint may order its draft vocab differently.
     permuted = draft_ids.flip(0) - torch.arange(draft_ids.numel())
-    assert (
-        dict(repair_rounded_d2t([("d2t", permuted), ("t2d", t2d)]))["d2t"] is permuted
-    )
-    assert dict(repair_rounded_d2t([("d2t", rounded)]))["d2t"] is rounded
+
+    for d2t, expected in ((exact.bfloat16().long(), exact), (permuted, permuted)):
+        loaded = dict(load_draft_vocab_map([("d2t", d2t), ("t2d", t2d)]))
+        assert loaded.keys() == {"draft_id_to_target_id"}
+        assert torch.equal(loaded["draft_id_to_target_id"], expected)
