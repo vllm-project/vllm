@@ -4021,6 +4021,7 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
         ("on_compute", "finish"),
         ("on_compute", "reset"),
         ("on_compute", "preempt"),
+        ("on_compute", "resume"),
         ("on_preemption", "preempt"),
     ],
 )
@@ -4058,17 +4059,21 @@ def test_nixl_cannot_overwrite_a_pending_store(
     config.scheduler_config.async_scheduling = False
     config.parallel_config.tensor_parallel_size = 2
     config.parallel_config.world_size = 2
-    scheduler = create_scheduler(config, num_blocks=5)
+    # On resume the writer needs five fresh blocks, leaving only its four
+    # old store sources available for the receive.
+    resume = release == "resume"
+    scheduler = create_scheduler(config, num_blocks=10 if resume else 5)
     try:
-        # Fill all four usable blocks. Finish or preempt without acknowledging
-        # the store, so any remote prefill would overwrite a source block.
-        preempt = release == "preempt"
+        preempt = release in ("preempt", "resume")
         writer = create_request(
-            request_id=1, num_tokens=16, block_size=4, max_tokens=2 if preempt else 1
+            request_id=1, num_tokens=16, block_size=4, max_tokens=4 if preempt else 1
         )
+        if resume:
+            # Skipping external reads lets the writer restart before the ack.
+            writer.prefix_cache_hit_limit = 0
         scheduler.add_request(writer)
         jobs: set[int] = set()
-        steps = [[writer], []] if preempt else [[writer]]
+        steps = [[writer], []] if release == "preempt" else [[writer]]
         for running in steps:
             output = scheduler.schedule()
             meta = output.kv_connector_metadata
@@ -4077,6 +4082,8 @@ def test_nixl_cannot_overwrite_a_pending_store(
             assert isinstance(offload, OffloadingConnectorMetadata)
             jobs.update(offload.store_jobs)
             scheduler.update_from_output(output, create_model_runner_output(running))
+        if resume:
+            assert scheduler.reset_prefix_cache(reset_running_requests=True)
         assert writer.status == (
             RequestStatus.PREEMPTED if preempt else RequestStatus.FINISHED_LENGTH_CAPPED
         )
@@ -4097,6 +4104,8 @@ def test_nixl_cannot_overwrite_a_pending_store(
         # Either D rank can authorize the peer to write both ranks.
         for _ in range(2):
             output = scheduler.schedule()
+            if resume:
+                assert writer.status == RequestStatus.RUNNING
             meta = output.kv_connector_metadata
             assert isinstance(meta, MultiKVConnectorMetadata)
             nixl = meta.metadata[1 - offload_idx]
@@ -4108,11 +4117,12 @@ def test_nixl_cannot_overwrite_a_pending_store(
             scheduler.update_from_output(
                 output,
                 create_model_runner_output(
-                    [], kv_connector_worker_meta=MultiKVConnectorWorkerMetadata(reports)
+                    [writer] if resume else [],
+                    kv_connector_worker_meta=MultiKVConnectorWorkerMetadata(reports),
                 ),
             )
 
-        if preempt:
+        if release == "preempt":
             scheduler.finish_requests(writer.request_id, RequestStatus.FINISHED_ABORTED)
         meta = scheduler.schedule().kv_connector_metadata
         assert isinstance(meta, MultiKVConnectorMetadata)

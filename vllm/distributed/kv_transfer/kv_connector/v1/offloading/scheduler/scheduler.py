@@ -14,6 +14,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -568,16 +569,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         assert self._step_region is not None
         self._stores_protected = True
 
-        # A preemption can release an ON_COMPUTE source before request_finished
-        # registers its deferred fences. A reset also clears the reuse index.
-        sources = set(self._block_id_to_pending_jobs)
-        for job in self._job_statuses.values():
-            if (
-                job.deferred_fence_block_ids
-                and self._req_status[job.req_id].req.status is RequestStatus.PREEMPTED
-            ):
-                sources.update(job.deferred_fence_block_ids)
-        for job in self._reset_fence.values():
+        # A preempted request can resume on different blocks while its old
+        # store is still reading the original sources.
+        sources: set[int] = set()
+        for job in chain(self._job_statuses.values(), self._reset_fence.values()):
             sources.update(job.fenced_block_ids or ())
             sources.update(job.deferred_fence_block_ids or ())
 

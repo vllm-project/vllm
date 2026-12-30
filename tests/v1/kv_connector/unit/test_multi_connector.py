@@ -1934,9 +1934,10 @@ def test_multi_example_connector_consistency():
     storage2_scheduler_events = _events_from_request(
         _ignore_event_collection(events["storage2-SCHEDULER"])
     )
-    assert storage1_scheduler_events[:5] == [
+    chosen_events = [
         "on_new_request",
         "get_num_new_matched_tokens 0",
+        "protect_pending_stores",
         f"get_loaded_kv_cache_group_ids_for_prefix {expected_num_matched_tokens}",
         (
             "update_state_after_alloc "
@@ -1944,12 +1945,15 @@ def test_multi_example_connector_consistency():
         ),
         "build_connector_meta",
     ]
-    assert storage2_scheduler_events[:4] == [
+    other_events = [
         "on_new_request",
         "get_num_new_matched_tokens 0",
+        "protect_pending_stores",
         f"update_state_after_alloc num_blocks=[{expected_num_blocks}] 0",
         "build_connector_meta",
     ]
+    assert storage1_scheduler_events[: len(chosen_events)] == chosen_events
+    assert storage2_scheduler_events[: len(other_events)] == other_events
 
     # Delete storage1 connector state
     shutil.rmtree(storage_1_path)
@@ -1957,8 +1961,7 @@ def test_multi_example_connector_consistency():
     # Reset prefix cache or else we'll just get the tokens back from there.
     llm.reset_prefix_cache()
 
-    # Run generation again - this should trigger loading from the first
-    # connector.
+    # Only the second connector still has the prefix.
     _ = llm.generate(PROMPTS[0], SAMPLING_PARAMS)
 
     events = get_connector_events()
@@ -1972,22 +1975,8 @@ def test_multi_example_connector_consistency():
     storage2_scheduler_events = _events_from_request(
         _ignore_event_collection(events["storage2-SCHEDULER"])
     )
-    assert storage1_scheduler_events[:4] == [
-        "on_new_request",
-        "get_num_new_matched_tokens 0",
-        f"update_state_after_alloc num_blocks=[{expected_num_blocks}] 0",
-        "build_connector_meta",
-    ]
-    assert storage2_scheduler_events[:5] == [
-        "on_new_request",
-        "get_num_new_matched_tokens 0",
-        f"get_loaded_kv_cache_group_ids_for_prefix {expected_num_matched_tokens}",
-        (
-            "update_state_after_alloc "
-            f"num_blocks=[{expected_num_blocks}] {expected_num_matched_tokens}"
-        ),
-        "build_connector_meta",
-    ]
+    assert storage1_scheduler_events[: len(other_events)] == other_events
+    assert storage2_scheduler_events[: len(chosen_events)] == chosen_events
 
     # Clean up
     shutil.rmtree(storage_1_path)
