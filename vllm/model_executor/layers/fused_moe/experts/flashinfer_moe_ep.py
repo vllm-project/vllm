@@ -53,7 +53,9 @@ _supported_weight_quant_schemes: frozenset[QuantKey] = frozenset(
     (kNvfp4Static, kMxfp4Static, kFp8Static128BlockSym)
 )
 
-_supported_activations: frozenset[MoEActivation] = frozenset((MoEActivation.SILU,))
+_supported_activations: frozenset[MoEActivation] = frozenset(
+    (MoEActivation.SILU, MoEActivation.SITU)
+)
 
 
 class FlashInferMoeEpExperts(SelfDispatchingExperts):
@@ -68,24 +70,12 @@ class FlashInferMoeEpExperts(SelfDispatchingExperts):
         w2_bias: torch.Tensor | None,
         activation_key: QuantKey | None,
     ) -> mk.Mxfp4MoEWeights:
-        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
-            mxfp4_moe_ep_weights,
-        )
-
-        # DeepGEMM and the Hopper/SM107 CuTeDSL kernels consume MXFP4 as
-        # stored; CuTeDSL on SM100/SM103 gets bf16 and requantizes.
-        weights = mxfp4_moe_ep_weights(
-            layer.moe_config.moe_backend,
+        # Every FlashInfer MoE-EP kernel runs MXFP4 weights as stored.
+        return (
             w13_weight,
             w2_weight,
             w13_weight_scale,
             w2_weight_scale,
-        )
-        return (
-            weights.w13,
-            weights.w2,
-            weights.w13_scale,
-            weights.w2_scale,
             w13_bias,
             w2_bias,
         )

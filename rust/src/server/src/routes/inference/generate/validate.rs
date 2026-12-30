@@ -144,7 +144,7 @@ mod tests {
             stream: true,
             ..base_request()
         };
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     /// Python's generate route has no `stream_options` check and ignores the
@@ -195,7 +195,7 @@ mod tests {
                     "sampling_params": {(field): value},
                 }));
                 if value == json!(-1) {
-                    assert!(parsed.is_err());
+                    parsed.unwrap_err();
                 } else {
                     assert_eq!(validate_request(&parsed.unwrap()).is_ok(), value.is_null());
                 }
@@ -266,6 +266,6 @@ mod tests {
             }
         }))
         .expect("parse request");
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 }
