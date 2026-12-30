@@ -9,7 +9,11 @@ from collections.abc import Iterable
 
 import pytest
 
-from vllm.v1.kv_offload.async_lookup import AsyncLookupManager, LookupPhase
+from vllm.v1.kv_offload.async_lookup import (
+    _LOOKUP_TIMEOUT_S,
+    AsyncLookupManager,
+    LookupPhase,
+)
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext, make_offload_key
 
 
@@ -474,6 +478,37 @@ class TestAsyncLookupManager:
         assert mgr.lookup([_key(2)], ctx)[0] is True
         assert mgr.lookup([_key(3)], ctx)[0] is True
         mgr.shutdown()
+
+    def test_stuck_probe_reads_as_miss_until_it_lands(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A request stops waiting for a probe the worker holds too long."""
+        key, ctx = _key(1), _ctx()
+        mgr = InMemoryLookupManager(existing_keys={key})
+        release = threading.Event()
+        batch_lookup = mgr.batch_lookup
+
+        def blocking_lookup(keys):
+            if not release.wait(timeout=5):
+                raise TimeoutError("Test did not release the blocked probe")
+            return batch_lookup(keys)
+
+        monkeypatch.setattr(mgr, "batch_lookup", blocking_lookup)
+        try:
+            assert mgr.lookup([key], ctx)[0] is None
+            mgr.flush()
+            assert mgr.lookup([key], ctx)[0] is None
+
+            mgr._lookup_state[key].submitted_at -= _LOOKUP_TIMEOUT_S
+            assert mgr.lookup([key], ctx)[0] is False
+
+            release.set()
+            assert mgr._results_ready.wait(timeout=5)
+            mgr.drain_results()
+            assert mgr.lookup([key], ctx)[0] is True
+        finally:
+            release.set()
+            mgr.shutdown()
 
     def test_shutdown_unblocks_worker(self):
         mgr = InMemoryLookupManager()

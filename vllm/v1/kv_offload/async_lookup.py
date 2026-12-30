@@ -45,8 +45,10 @@ the same probe; a successful store drops such an orphan instead (see
 mark_present()).
 """
 
+import math
 import queue
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Sequence
@@ -57,6 +59,8 @@ from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
 logger = init_logger(__name__)
+
+_LOOKUP_TIMEOUT_S = 8.0
 
 
 class LookupPhase(Enum):
@@ -76,6 +80,7 @@ class LookupState:
     # marked missing after a failed load.
     result: bool | None = None
     request_ids: set[str] = field(default_factory=set)  # requests asking for the lookup
+    submitted_at: float = math.inf  # monotonic time the worker got the probe
 
 
 class AsyncLookupManager(ABC):
@@ -165,7 +170,8 @@ class AsyncLookupManager(ABC):
         Returns:
             One result per key, in order: True if the block is present in
             this tier, False if it is not, None while its probe is
-            outstanding (retry next step).
+            outstanding (retry next step). A probe the worker has held for
+            `_LOOKUP_TIMEOUT_S` reads as False until its result lands.
 
         """
         if self._need_to_drain:
@@ -174,6 +180,7 @@ class AsyncLookupManager(ABC):
         req_id = req_context.req_id
         results: list[bool | None] = []
         req_keys = self._req_keys.setdefault(req_id, set())
+        stale_before = time.monotonic() - _LOOKUP_TIMEOUT_S
         for key in keys:
             state = self._lookup_state.get(key)
             if state is None:
@@ -183,7 +190,16 @@ class AsyncLookupManager(ABC):
                 self._lookup_batch.append((key, req_id, state.generation))
             state.request_ids.add(req_id)
             req_keys.add(key)
-            results.append(state.result)
+            result = state.result
+            if result is None and state.submitted_at < stale_before:
+                logger.warning_once(
+                    "Lookups on tier %s got no answer for %.0f s; "
+                    "requests stop waiting for them.",
+                    self._tier_type,
+                    _LOOKUP_TIMEOUT_S,
+                )
+                result = False
+            results.append(result)
         return results
 
     def flush(self) -> None:
@@ -200,6 +216,7 @@ class AsyncLookupManager(ABC):
         batch = self._lookup_batch
         self._lookup_batch = []
         in_flight_batch = []
+        now = time.monotonic()
         for entry in batch:
             key, _, generation = entry
             state = self._lookup_state.get(key)
@@ -207,6 +224,7 @@ class AsyncLookupManager(ABC):
                 continue
             assert state.phase is LookupPhase.PENDING
             state.phase = LookupPhase.IN_FLIGHT
+            state.submitted_at = now
             in_flight_batch.append(entry)
         if in_flight_batch:
             self._lookup_queue.put(in_flight_batch)
