@@ -1604,14 +1604,12 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> None:
         """Filter tiers once per commit and stop at the first unavailable key."""
         tiers: list[int] = []
-        window = 1
         for i, tier in enumerate(self.secondary_tiers):
             if i == exclude_tier_idx or not tier.access_mode.can_read:
                 continue
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
             tiers.append(i)
-            window = max(window, tier.commit_batch_size)
         if not tiers:
             return
 
@@ -1624,9 +1622,8 @@ class TieringOffloadingManager(OffloadingManager):
                 results[idx] = result
             return False
 
-        # Avoid building a generator per tier for single-key probes.
-        window = min(window, len(keys))
-        if window == 1:
+        # A single-key first tier also limits every later tier to one key.
+        if len(keys) == 1 or self.secondary_tiers[tiers[0]].commit_batch_size == 1:
             for idx in misses:
                 for i in tiers:
                     (result,) = self.secondary_tiers[i].lookup([keys[idx]], req_context)
@@ -1636,22 +1633,28 @@ class TieringOffloadingManager(OffloadingManager):
                     return
             return
 
-        def unresolved(i: int, indices: Iterator[int]) -> Iterator[int]:
+        def unresolved(i: int, batches: Iterable[Iterable[int]]) -> Iterator[list[int]]:
             tier = self.secondary_tiers[i]
-            size = min(tier.commit_batch_size, window)
-            while batch := list(islice(indices, size)):
-                answers = tier.lookup([keys[idx] for idx in batch], req_context)
-                for idx, result in zip(batch, answers, strict=True):
-                    if not record_hit(i, idx, result):
-                        yield idx
+            size = min(tier.commit_batch_size, len(keys))
+            for indices in batches:
+                remaining = iter(indices)
+                while batch := list(islice(remaining, size)):
+                    answers = tier.lookup([keys[idx] for idx in batch], req_context)
+                    pending = [
+                        idx
+                        for idx, result in zip(batch, answers, strict=True)
+                        if not record_hit(i, idx, result)
+                    ]
+                    if pending:
+                        yield pending
 
-        # Bound lookahead even when a downstream tier sees only sparse misses.
-        while batch := list(islice(misses, window)):
-            pending: Iterator[int] = iter(batch)
-            for i in tiers:
-                pending = unresolved(i, pending)
-            if next(pending, None) is not None:
-                break
+        # Pass misses downstream one batch at a time. A larger downstream
+        # batch must never pull in the next batch from an earlier tier.
+        batches: Iterator[Iterable[int]] = iter((misses,))
+        for i in tiers:
+            batches = unresolved(i, batches)
+        # Stop as soon as a batch still has misses after the last tier.
+        next(batches, None)
 
     def _locate(
         self,

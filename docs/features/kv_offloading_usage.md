@@ -537,11 +537,17 @@ A custom tier can set its own `commit_batch_size` class attribute. To support
 overrides, accept the optional `commit_batch_size` keyword and forward it to
 `super().__init__()`. The factory omits this keyword when `batch.size` is unset.
 
-Batching starts with the first primary miss. Each group contains at most
-as many keys as the largest batch size among eligible tiers. Each tier checks
-only keys the earlier tiers could not serve. The commit stops when no tier
-can serve a key. Larger batches can reduce calls but may trigger extra I/O
-for later keys in that group. Discovery and peer claims are unchanged.
+Each eligible tier passes only the unresolved keys from its current batch
+to the next tier. A later tier can split that batch but cannot combine it
+with the next one. The commit stops at the first key no tier can serve.
+Larger batches can reduce calls but may trigger extra I/O within a batch.
+Discovery and peer claims are unchanged.
+
+Batch sizes can increase or decrease across tiers. For example, with `obj`
+first at `4` and `fs` second at `16`, `fs` checks at most four keys per call.
+If only two of those four keys miss on `obj`, `fs` checks just those two.
+If a request's tier filter excludes `obj`, `fs` can use its full batch of
+16 keys. The configured sizes stay the same across requests.
 
 The filesystem and object-store tiers can publish hash-only `BlockStored` KV events for blocks they successfully store. Both tiers use the coarse-grained wire medium value `STORAGE`; the medium does not distinguish filesystem from object-store storage. To recover location semantics, set the optional `locality` field (`LOCAL` / `REMOTE`) on the tier entry — that field, not the medium, tells consumers whether the tier's blocks are local to the publishing vLLM instance. Set `enable_kv_events: true` in the tier's entry to opt in; events are published only when KV cache events are also enabled globally via `--kv-events-config`.
 

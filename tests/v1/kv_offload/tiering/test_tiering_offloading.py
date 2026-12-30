@@ -546,8 +546,10 @@ def recording_tiers(manager_lock, request, commit_batch_sizes):
             return super().lookup(keys, req_context, **kwargs)
 
     class RecordingTier(MetricsSecondaryTierManager):
-        def __init__(self, name, batch_size):
-            super().__init__(spec, parent_ctx, name, commit_batch_size=batch_size)
+        def __init__(self, name, batch_size, locality=None):
+            super().__init__(
+                spec, parent_ctx, name, locality=locality, commit_batch_size=batch_size
+            )
             self.batches: list[list[OffloadKey]] = []
             self.answers: dict[OffloadKey, LookupResult] = {}
 
@@ -561,8 +563,8 @@ def recording_tiers(manager_lock, request, commit_batch_sizes):
     primary = RecordingPrimary()
     spec = TieringOffloadingSpec(make_offloading_config())
     parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
-    first = RecordingTier("first", commit_batch_sizes[0])
-    second = DiskTier("second", commit_batch_sizes[1])
+    first = RecordingTier("first", commit_batch_sizes[0], Locality.REMOTE)
+    second = DiskTier("second", commit_batch_sizes[1], Locality.LOCAL)
     peer = RecordingTier("peer", commit_batch_sizes[2])
     manager = TieringOffloadingManager(manager_lock, primary, [first, second, peer])
     try:
@@ -588,6 +590,41 @@ def test_commit_stops_at_unavailable_first_key(
     assert second.batches == peer.batches == [[a]]
 
 
+@pytest.mark.parametrize("recording_tiers", [16], indirect=True)
+@pytest.mark.parametrize(
+    "commit_batch_sizes", [(1, 16, 1), (4, 16, 1), (16, 4, 16), (16, 1, 16)]
+)
+def test_commit_bounds_lookahead_at_each_tier(recording_tiers, commit_batch_sizes):
+    manager, _, first, second, peer = recording_tiers
+    keys = to_keys(range(16))
+    manager.on_new_request(_CTX)
+
+    assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
+    assert first.batches == [keys[: commit_batch_sizes[0]]]
+    assert second.batches == [keys[: min(commit_batch_sizes[:2])]]
+    assert peer.batches == [keys[: min(commit_batch_sizes)]]
+
+
+@pytest.mark.parametrize("recording_tiers", [16], indirect=True)
+@pytest.mark.parametrize("commit_batch_sizes", [(4, 16, 1)])
+def test_commit_batches_use_full_size_when_first_tier_is_filtered(recording_tiers):
+    manager, _, first, disk, _ = recording_tiers
+    keys = to_keys(range(16))
+    manager.on_new_request(_CTX)
+    assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
+    assert first.batches == disk.batches == [keys[:4]]
+
+    ctx = ReqContext(
+        req_id="local-only",
+        load_tier_filter=TierFilter(matchers=(TierMatcher(locality=Locality.LOCAL),)),
+    )
+    manager.on_new_request(ctx)
+    disk.answers = dict.fromkeys(keys, LookupResult.HIT)
+    assert manager.commit_hits(keys, positions_for(keys), ctx) is not None
+    assert first.batches == [keys[:4]]
+    assert disk.batches == [keys[:4], keys]
+
+
 @pytest.mark.parametrize("recording_tiers", [6], indirect=True)
 @pytest.mark.parametrize("commit_batch_sizes", [(4, 2, 1), (2, 4, 1)])
 def test_commit_batches_each_tier_independently(recording_tiers, commit_batch_sizes):
@@ -608,11 +645,11 @@ def test_commit_batches_each_tier_independently(recording_tiers, commit_batch_si
         assert second.batches == [[b, c], [d], [e, f]]
     else:
         assert first.batches == [[a, b], [c, d], [e, f]]
-        assert second.batches == [[b, c, d], [e, f]]
+        assert second.batches == [[b], [c, d], [e, f]]
     assert not peer.batches
 
 
-@pytest.mark.parametrize("commit_batch_sizes", [(1, 4, 2)])
+@pytest.mark.parametrize("commit_batch_sizes", [(2, 1, 4)])
 @pytest.mark.parametrize("available", [True, False])
 def test_commit_batches_only_eligible_tiers(recording_tiers, available):
     manager, _, first, disk, peer = recording_tiers
@@ -625,8 +662,7 @@ def test_commit_batches_only_eligible_tiers(recording_tiers, available):
     if available:
         peer.answers = dict.fromkeys(keys, LookupResult.HIT)
     else:
-        # Filling the peer's batch must not probe a third key just because
-        # the excluded disk tier allows a larger window.
+        # A sparse miss must not pull in the next batch from the first tier.
         first.answers = {keys[1]: LookupResult.HIT}
 
     plan = manager.commit_hits(keys, positions_for(keys), ctx)
@@ -634,11 +670,11 @@ def test_commit_batches_only_eligible_tiers(recording_tiers, available):
     assert not disk.batches
     if available:
         assert plan is not None
-        assert first.batches == [[key] for key in keys]
+        assert first.batches == [keys[:2], keys[2:]]
         assert peer.batches == [keys[:2], keys[2:]]
     else:
         assert plan is None
-        assert first.batches == [[keys[0]], [keys[1]]]
+        assert first.batches == [keys[:2]]
         assert peer.batches == [[keys[0]]]
 
 
