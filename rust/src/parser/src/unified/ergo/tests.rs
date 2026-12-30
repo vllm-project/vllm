@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::sync::Arc;
 
 use expect_test::{Expect, expect};
@@ -454,11 +455,9 @@ fn ergo_malformed_calls_fail_parsing() {
         .map(|(name, ids)| {
             let (output, result) = run(&mut not_thinking(), token_deltas(&ids, 1));
             let error = result.unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    UnifiedParserError::Tool(ToolParserError::ParsingFailed { .. })
-                ),
+            assert_matches!(
+                error,
+                UnifiedParserError::Tool(ToolParserError::ParsingFailed { .. }),
                 "{name}: {error:?}"
             );
             format!("{name}:\n{}", render(&merged(&output)))
@@ -558,8 +557,9 @@ fn ergo_create_requires_every_framing_token() {
                 tokenizer.with_special_token(token, id)
             });
         let error = ErgoUnifiedParser::new(&[], Arc::new(tokenizer)).err().unwrap();
-        assert!(
-            matches!(&error, UnifiedParserError::MissingToken { token } if token == missing),
+        assert_matches!(
+            &error,
+            UnifiedParserError::MissingToken { token } if token == missing,
             "{error:?}"
         );
     }

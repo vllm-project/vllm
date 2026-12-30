@@ -711,8 +711,7 @@ roundtrip_tests! {
     gemma4_hf => [tool_call_mix],
     kimi_k25 => [continue_final_message, tool_call_mix], // Kimi K2.5 strips reasoning in history
     // K3 drops plain-assistant reasoning in history; tool-call turns keep it.
-    // TODO: enable `continue_final_message` once the renderer supports it.
-    kimi_k3 => [tool_call_mix],
+    kimi_k3 => [continue_final_message, tool_call_mix],
     // HY3's final plain-assistant history omits EOS; tool-call history keeps it
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
