@@ -104,8 +104,8 @@ Default-deny, in three stages, each reporting every reason in one error
   `STOCK_TORCH_COMPILE`, decode without FULL CUDA graphs, no capture size in
   1-64 (MI350P: 1-128), batch-invariant mode (`VLLM_BATCH_INVARIANT=1`), other
   model shapes, more than 48 layers, router weights without top-k
-  renormalization, a GDN output gate other than sigmoid, and a GPU other than
-  gfx950 with 128 or 256 CUs;
+  renormalization, a GDN output gate other than sigmoid, a scaled GDN beta
+  (`linear_allow_neg_eigval`), and a GPU other than gfx950 with 128 or 256 CUs;
 - the loaded model: every layer's modules, quantization methods, weight layouts
   and shapes;
 - the GDN caches at every bind: dtypes, shapes, dense slots.
@@ -141,8 +141,9 @@ after 10 s: the CTA records it in the rank's health words (site, value seen
 and waited for, layer, launch kind and width, a grid barrier's stripes still
 behind, clock; `wide/abi.py`) and sets FAILED, so the launch runs to its end.
 `wide/runtime/guards.FailStop` reads
-FAILED after every step and the ranks raise together every 16 steps; the
-error names the earliest records of the rank's CTAs.
+FAILED after every step without blocking. A single rank raises as soon as it sees
+it, several ranks together every 16 steps; the error names the earliest records
+of the rank's CTAs.
 
 ### Code
 

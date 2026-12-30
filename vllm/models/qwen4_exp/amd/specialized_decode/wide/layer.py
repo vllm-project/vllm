@@ -362,6 +362,8 @@ def build(key: LayerBuild):
 
         def exchange(kind: int):
             slot = (layer % 2) * 2 + kind
+            # repeats after 2^25 steps, days of decoding: only a flag or split mark
+            # not written since could then pass for this step's
             tag = ep * 128 + layer * 2 + kind + 1
             return ex_.Exchange(bases, own, rank, tp, slot, tag, S)
 

@@ -183,6 +183,8 @@ def unsupported(vllm_config) -> list[str]:
     gate = getattr(text, "output_gate_type", "sigmoid")
     if gate != "sigmoid":
         reasons.append(f"GDN output gate {gate!r} (sigmoid only)")
+    if getattr(text, "linear_allow_neg_eigval", False):
+        reasons.append("a scaled GDN beta (linear_allow_neg_eigval)")
     layers = getattr(text, "num_hidden_layers", 0)
     if layers > L.MAX_LAYERS:
         reasons.append(f"{layers} decoder layers (at most {L.MAX_LAYERS})")
@@ -213,5 +215,8 @@ def full_decode_graphs(vllm_config) -> bool:
     """Decode steps run as FULL graphs, or the mode is not resolved yet."""
     from vllm.config import CUDAGraphMode
 
+    # plain FULL, whose graphs also replay prefills, passes here but is never
+    # captured: GDN attention supports UNIFORM_BATCH only, so vLLM resolves it to
+    # FULL_AND_PIECEWISE or FULL_DECODE_ONLY
     mode = vllm_config.compilation_config.cudagraph_mode
     return mode is None or mode.decode_mode() == CUDAGraphMode.FULL

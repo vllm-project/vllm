@@ -252,7 +252,8 @@ class FailStop:
     """Stops every TP rank at the same step once an in-kernel wait gave up on any.
     Each step queues a copy of this rank's FAILED word without blocking; every
     CHECK_EVERY steps the ranks agree on the newest ones and raise together, since a
-    rank that raised alone would leave the others in the next collective."""
+    rank that raised alone would leave the others in the next collective. A single
+    rank raises as soon as it sees the word."""
 
     CHECK_EVERY = 16
 
@@ -273,7 +274,10 @@ class FailStop:
             self.copied = torch.cuda.Event()
             self.copied.record()
         self.steps += 1
-        if self.steps % self.CHECK_EVERY:
+        if self.world == 1:
+            if not self.seen:
+                return
+        elif self.steps % self.CHECK_EVERY:
             return
         votes = torch.zeros(self.world, dtype=torch.int32)
         votes[self.rank] = int(self.seen)
