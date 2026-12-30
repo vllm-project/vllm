@@ -400,8 +400,8 @@ class ServingGenerativeScoring(BaseServing):
             kept_tail = tail[: max(max_prompt_len - len(head), 0)]
             if len(kept_tail) < len(tail) and special_ids.issuperset(kept_tail):
                 cut = "query" if request.item_first else "item"
-                raise ValueError(
-                    f"The prompt for item at index {i} is truncated to "
+                raise VLLMValidationError(
+                    f"request.items[{i}] is truncated to "
                     f"{max_prompt_len} tokens, which leaves no room for the {cut}."
                 )
             prompt_token_ids = (head + tail)[:max_prompt_len]

@@ -1780,9 +1780,9 @@ async fn generative_scoring_rejects_prompts_truncated_to_one_part() {
     }
     expect_test::expect![[r#"
         [
-            "{\"query\":[1,2,3,4,5],\"items\":[[6],[7]]} -> 400 Bad Request: \"The prompt for item at index 0 is truncated to 5 tokens, which leaves no room for the item.\"",
-            "{\"query\":[1],\"items\":[[2],[3,4,5,6,7]],\"item_first\":true} -> 400 Bad Request: \"The prompt for item at index 1 is truncated to 5 tokens, which leaves no room for the query.\"",
-            "{\"query\":\"ab\",\"items\":[\"c\",\"cdef\"],\"item_first\":true} -> 400 Bad Request: \"The prompt for item at index 1 is truncated to 5 tokens, which leaves no room for the query.\"",
+            "{\"query\":[1,2,3,4,5],\"items\":[[6],[7]]} -> 400 Bad Request: \"request.items[0] is truncated to 5 tokens, which leaves no room for the item.\"",
+            "{\"query\":[1],\"items\":[[2],[3,4,5,6,7]],\"item_first\":true} -> 400 Bad Request: \"request.items[1] is truncated to 5 tokens, which leaves no room for the query.\"",
+            "{\"query\":\"ab\",\"items\":[\"c\",\"cdef\"],\"item_first\":true} -> 400 Bad Request: \"request.items[1] is truncated to 5 tokens, which leaves no room for the query.\"",
         ]
     "#]].assert_debug_eq(&errors);
 }

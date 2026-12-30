@@ -108,7 +108,7 @@ pub async fn generative_scoring(
                 let (param, cut) = if item_first { ("items", "query") } else { ("query", "item") };
                 bail_invalid_request!(
                     param = param,
-                    "The prompt for item at index {index} is truncated to {max_prompt_len} tokens, which leaves no room for the {cut}."
+                    "request.items[{index}] is truncated to {max_prompt_len} tokens, which leaves no room for the {cut}."
                 );
             }
             let prompt_token_ids = [&head[..], tail].concat();

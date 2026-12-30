@@ -321,7 +321,10 @@ class TestPromptBuilding:
             label_token_ids=[500, 501],
             item_first=item_first,
         )
-        with pytest.raises(ValueError, match=f"leaves no room for the {cut}"):
+        with pytest.raises(
+            VLLMValidationError,
+            match=rf"^request\.items\[0\] is truncated .* no room for the {cut}\.$",
+        ):
             await serving._build_prompts(request, tokenizer, max_model_len)
 
 
