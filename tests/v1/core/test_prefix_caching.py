@@ -4543,6 +4543,43 @@ def test_null_parent_block_hash(block_mask, stored):
     assert [i for i, b in enumerate(blocks) if b.block_hash is not None] == stored
 
 
+def test_block_stored_event_mm_extra_keys_after_cached_blocks():
+    """Extra keys skip items before the new blocks but keep one spanning in."""
+    block_size = 4
+    pool = BlockPool(
+        num_gpu_blocks=4,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    req = make_request(
+        "req_mm",
+        prompt_token_ids=list(range(12)),
+        block_size=block_size,
+        hash_fn=sha256,
+        mm_positions=[
+            PlaceholderRange(offset=0, length=2),
+            PlaceholderRange(offset=3, length=3),
+            PlaceholderRange(offset=9, length=2),
+        ],
+        mm_hashes=["A", "B", "C"],
+    )
+
+    pool.cache_full_blocks(
+        request=req,
+        blocks=pool.get_new_blocks(3),
+        num_cached_blocks=1,
+        num_full_blocks=3,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+
+    (event,) = pool.take_events()
+    assert isinstance(event, BlockStored)
+    assert event.token_ids == list(range(4, 12))
+    assert event.extra_keys == [(("B", -1),), (("C", 1),)]
+
+
 @pytest.mark.parametrize("blocks_to_cache", [2, 3, 10])
 def test_kv_cache_events_with_lora(make_manager, blocks_to_cache: int):
     """Test BlockStored events contain correct lora_id when using LoRA requests."""
