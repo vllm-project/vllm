@@ -5492,6 +5492,34 @@ def test_max_offload_tokens_zero_does_not_record_pending_lookups(request_runner)
     assert list(runner.connector_scheduler.take_events()) == []
 
 
+@pytest.mark.parametrize(
+    ("max_offload_tokens", "expected_stored"),
+    [(8, (0, 1)), (20, (0, 1, 2))],
+)
+def test_offload_prompt_only_and_max_offload_tokens_limit(
+    request_runner, max_offload_tokens: int, expected_stored: tuple[int, ...]
+):
+    """Per-request max_offload_tokens and offload_prompt_only bound stores."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        extra_config_overrides={"offload_prompt_only": True},
+    )
+    runner.manager.lookup.side_effect = _lookup_all(LookupResult.MISS)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(
+        token_ids=[1] * 12,
+        kv_transfer_params={"max_offload_tokens": max_offload_tokens},
+    )
+    runner.run(
+        decoded_tokens=[1] * 8 + [EOS_TOKEN_ID],
+        expected_stored=expected_stored,
+    )
+
+
 def test_abort_before_hit_uses_placeholder_then_later_hit_heals_removal(
     request_runner,
 ):
