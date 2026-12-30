@@ -44,7 +44,7 @@ def fake_children(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @contextlib.asynccontextmanager
 async def swap_app(
-    *models: dict,
+    *models: dict, api_keys: tuple[str, ...] = ()
 ) -> AsyncGenerator[tuple[SwapManager, httpx.AsyncClient]]:
     with tempfile.TemporaryDirectory() as runtime_dir:
         manager = SwapManager(
@@ -54,7 +54,8 @@ async def swap_app(
             ]
         )
         idle_task = asyncio.create_task(manager.sleep_idle_models())
-        transport = httpx.ASGITransport(app=build_swap_app(manager, []))
+        app = build_swap_app(manager, list(api_keys))
+        transport = httpx.ASGITransport(app=app)
         try:
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://swap", timeout=30
@@ -228,7 +229,7 @@ async def test_model_without_sleep_level_is_stopped_and_loaded_again():
         assert a.state is ModelState.UNLOADED
 
         await client.post(CHAT, json={"model": "model-a"})
-        assert events(a) == ["start", f"POST {CHAT}", "start", f"POST {CHAT}"]
+        assert events(a) == ["start", f"POST {CHAT}", "stop", "start", f"POST {CHAT}"]
 
 
 async def test_idle_model_is_put_to_sleep():
@@ -393,3 +394,28 @@ async def test_model_is_stopped_if_its_sleep_does_not_fit_in_host_memory(
         await client.post(CHAT, json={"model": "model-b"})
         assert a.state is ModelState.UNLOADED
         assert events(a).count("POST /sleep?level=1") == 1
+
+
+async def test_api_key_cannot_be_skipped_with_an_unnormalized_path():
+    async with swap_app(MODEL_A, api_keys=("secret",)) as (manager, client):
+        url = httpx.URL(scheme="http", host="swap", raw_path=b"//v1/chat/completions")
+        response = await client.post(url, json={"model": "model-a"})
+
+        assert response.status_code in (401, 404)
+        assert manager.servers[0].state is ModelState.UNLOADED
+
+
+async def test_requests_beyond_100_reach_an_awake_model_at_once():
+    async with swap_app(MODEL_A) as (manager, client):
+        a = manager.servers[0]
+        await client.post(CHAT, json={"model": "model-a"})
+        held = [
+            asyncio.create_task(
+                client.post(CHAT, json={"model": "model-a", "hold": True})
+            )
+            for _ in range(101)
+        ]
+        await wait_until(lambda: events(a).count(f"POST {CHAT}") == 102)
+
+        await a.session.post("/release")
+        assert {r.status_code for r in await asyncio.gather(*held)} == {200}

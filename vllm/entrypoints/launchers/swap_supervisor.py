@@ -170,6 +170,7 @@ class ModelServer:
         # memory that the last sleep took (negative where it released memory).
         self.load_host_memory = 0
         self.sleep_memory: dict[str, int] = {}
+        self._asleep = False
         self._process: asyncio.subprocess.Process | None = None
         self._session: aiohttp.ClientSession | None = None
 
@@ -178,7 +179,8 @@ class ModelServer:
         if self._session is None:
             self._session = aiohttp.ClientSession(
                 base_url="http://localhost",
-                connector=aiohttp.UnixConnector(path=self.uds),
+                # Requests are admitted by the engine, not held back here.
+                connector=aiohttp.UnixConnector(path=self.uds, limit=0),
                 timeout=aiohttp.ClientTimeout(total=None),
                 auto_decompress=False,
             )
@@ -258,7 +260,7 @@ class ModelServer:
         except BaseException:
             await self.stop()
             raise
-        self.state = ModelState.AWAKE
+        self.state, self._asleep = ModelState.AWAKE, False
         self.awake_since = self.last_used = time.monotonic()
         elapsed = self.awake_since - started
         logger.info("%s is awake after %.1fs", self.names[0], elapsed)
@@ -268,7 +270,7 @@ class ModelServer:
         if self.config.sleep_level is not None:
             try:
                 await self._post("/sleep", params={"level": self.config.sleep_level})
-                self.state = ModelState.SLEEPING
+                self.state, self._asleep = ModelState.SLEEPING, True
                 return
             except Exception:
                 logger.exception("%s failed to sleep; stopping it", self.names[0])
@@ -276,13 +278,13 @@ class ModelServer:
 
     async def stop(self) -> None:
         process, self._process = self._process, None
-        # A sleeping server has no requests to finish, and may not exit.
-        wait = self.state is not ModelState.SLEEPING
+        # A server that is asleep has no requests to finish, and may not exit.
+        asleep, self._asleep = self._asleep, False
         self.state = ModelState.UNLOADED
         if process is None:
             return
         try:
-            if process.returncode is None and wait:
+            if process.returncode is None and not asleep:
                 process.terminate()
                 await asyncio.wait_for(process.wait(), CHILD_EXIT_GRACE_S)
         except TimeoutError:
@@ -578,9 +580,11 @@ def build_swap_app(manager: SwapManager, api_keys: list[str]) -> FastAPI:
 
     @app.post("/{path:path}")
     async def proxy(request: Request, path: str) -> Response:
-        # Match and forward the same normalized path.
-        path = posixpath.normpath("/" + path.lstrip("/"))
-        if any(route.path_regex.match(path) for route in blocked_routes):
+        # Only the path that the API key check and the routes above saw.
+        path = "/" + path
+        if path != posixpath.normpath("/" + path.lstrip("/")) or any(
+            route.path_regex.match(path) for route in blocked_routes
+        ):
             return Response(status_code=HTTPStatus.NOT_FOUND)
         body = await request.body()
         name = await _requested_model(request)

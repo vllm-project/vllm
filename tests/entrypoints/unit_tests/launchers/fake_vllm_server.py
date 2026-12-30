@@ -4,7 +4,8 @@
 
 Serves the endpoints the supervisor uses on the Unix socket named in its
 config file, appends each event to `<uds>.log` and writes its PID to
-`<uds>.pid`. A model named `fail-*` exits instead of loading.
+`<uds>.pid`. It logs `stop` when it is asked to exit, but not when it is
+killed. A model named `fail-*` exits instead of loading.
 """
 
 import argparse
@@ -59,7 +60,11 @@ def main() -> None:
             await response.write(chunk.encode())
         return response
 
+    async def on_shutdown(app: web.Application) -> None:
+        log("stop")
+
     app = web.Application()
+    app.on_shutdown.append(on_shutdown)
     app.router.add_get("/health", health)
     app.router.add_post("/release", release)
     for path in ("/sleep", "/wake_up", "/collective_rpc"):
