@@ -76,6 +76,7 @@ llm = LLM(
 The drafter's KV cache still keeps every token, so this saves attention work and not memory.
 To see the effect, compare `vllm:spec_decode_num_accepted_tokens` over `vllm:spec_decode_num_drafts` in `/metrics`, with and without the option.
 It applies to drafters that use the Llama EAGLE-3 model code, and vLLM raises an error at load time for other drafters.
+On Hopper GPUs, FlashAttention schedules ahead of time only when all layers share one window, so the option turns that off for the target model too.
 
 ## Eagle3 Draft Bundled With the Target Checkpoint
 
