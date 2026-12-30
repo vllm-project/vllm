@@ -1118,6 +1118,30 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("num_slots", [1, 2])
+def test_eviction_batch_counts_used_and_unused_slots(monkeypatch, num_slots):
+    clock = 10.0
+    monkeypatch.setattr(manager_module, "monotonic", lambda: clock)
+    manager = CPUOffloadingManager(
+        5 * num_slots, group_slot_layouts=slot_layouts({0: num_slots})
+    )
+    _store_ready(manager, to_keys([1, 2, 3, 4, 5]))
+    clock = 20.0
+    reuse_keys(manager, to_keys([2, 4]))
+    clock = 50.0
+    _store_ready(manager, to_keys([6, 7, 8, 9, 10]))
+
+    stats = manager.get_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_LIFETIME][("eviction",)] == [40] * 5
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT][()] == [30] * 2
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
+        ("false",): 3 * num_slots,
+        ("true",): 2 * num_slots,
+    }
+
+
 def test_mixed_cpu_eviction_metric_counts_physical_slots():
     manager = CPUOffloadingManager(5, group_slot_layouts=slot_layouts({0: 1, 1: 4}))
     trigger = StoreTrigger.ON_COMPUTE
