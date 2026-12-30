@@ -10030,6 +10030,76 @@ def _anchored_groups() -> list[KVCacheGroup]:
     ]
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "draft",
+    [
+        pytest.param(_full_and_swa_groups(16, 4, sliding_window=16)[1], id="swa"),
+        pytest.param(_anchored_groups()[1], id="dflash"),
+        pytest.param(
+            _full_and_swa_groups(16, 16, sliding_window=16)[1], id="equal_blocks"
+        ),
+    ],
+)
+def test_mamba_state_is_loaded_only_at_the_hit_boundary(draft):
+    """A draft group with smaller blocks can end the hit inside a Mamba block.
+    The state at the end of that block is past the hit."""
+    config = create_vllm_config(
+        block_size=16,
+        max_num_batched_tokens=160,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+    )
+    caches = make_kv_cache_config(
+        block_size=16, mamba_enabled=True, enable_prefix_caching=True
+    )
+    caches = as_single_stage(
+        KVCacheConfig(
+            num_blocks=100,
+            kv_cache_tensors=[],
+            kv_cache_groups=[*caches.kv_cache_groups, draft],
+        )
+    )
+    unit = draft.block_size
+    init_none_hash(sha256)
+    engine = create_scheduler(
+        config, kv_cache_config=caches, hash_block_size=unit, scheduler_block_size=16
+    )
+    try:
+        request = Request(
+            "request",
+            list(range(100)),
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=get_request_block_hasher(unit, sha256),
+        )
+        # The CPU tier holds everything up to 96 except the draft's last block.
+        stored = {
+            make_offload_key(request.block_hashes[end // unit - 1], group): end
+            for group, block_size, stop in ((0, 16, 97), (1, 16, 97), (2, unit, 96))
+            for end in range(block_size, stop, block_size)
+        }
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+        scheduler = connector.scheduler
+        manager = scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        store = (list(stored), list(stored.values()), ReqContext(req_id="producer"))
+        for step in (manager.prepare_store, manager.complete_store):
+            step(*store, trigger=StoreTrigger.ON_COMPUTE)
+
+        engine.add_request(request)
+        engine.schedule()
+        [load] = scheduler._job_statuses.values()
+        [state_key] = [k for k in load.keys if get_offload_group_idx(k) == 1]
+        assert request.prefill_stats is not None
+        hit = request.prefill_stats.num_external_cached_tokens
+        assert (hit, stored[state_key]) == (80, 80)
+    finally:
+        engine.shutdown()
+
+
 def _captured_request_state(runner, num_tokens: int = 32):
     """Run one request step and return its captured offload state."""
     captured: list = []
