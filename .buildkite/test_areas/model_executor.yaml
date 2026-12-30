@@ -144,9 +144,9 @@ steps:
     -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread
   mirror:
     amd:
-      label: ":amd: (MI300) Model Loading and Weight Reload"
+      label: ":amd: (MI355) Model Loading and Weight Reload"
       dind: false
-      device: mi300_1
+      device: mi355_1
       automatic_shard: true
       timeout_in_minutes: 60
       depends_on:
@@ -222,9 +222,9 @@ steps:
     -m "slow_test and not distributed" --timeout=900 --timeout-method=thread
   mirror:
     amd:
-      label: ":amd: (MI300) [Nightly] Weight Reload Refit Extra Cases"
+      label: ":amd: (MI355) [Nightly] Weight Reload Refit Extra Cases"
       dind: false
-      device: mi300_1
+      device: mi355_1
       automatic_shard: true
       timeout_in_minutes: 45
       depends_on:
@@ -250,9 +250,9 @@ steps:
     -m distributed --timeout=1500 --timeout-method=thread
   mirror:
     amd:
-      label: ":amd: (MI300) [Nightly] Weight Reload Refit"
+      label: ":amd: (MI355) [Nightly] Weight Reload Refit"
       dind: false
-      device: mi300_2
+      device: mi355_2
       num_devices: 2
       automatic_shard: true
       timeout_in_minutes: 60
