@@ -619,6 +619,7 @@ def triton_turboquant_decode_attention(
         output.stride(0),
         output.stride(1),
         lse.stride(0),
+        min_kv_per_split=1,
         NUM_KV_SPLITS=NUM_KV_SPLITS,
         BLOCK_DV=cfg["BLOCK_D"],
         Lv=D,
