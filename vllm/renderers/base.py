@@ -970,33 +970,48 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return prompt
 
+    def _cached_prompt_tokens(
+        self,
+        prompt: TextPrompt,
+        params: TokenizeParams,
+    ) -> TokensPrompt | None:
+        """The prompt's ids from the prefix token cache, or None when the cache
+        does not serve it (no cache, offsets wanted, special tokens added, or a
+        prompt below its minimum length)."""
+        cache = self._prefix_token_cache
+        text = prompt["prompt"]
+        kwargs = params.get_encode_kwargs()
+        if (
+            cache is None
+            or self._wants_offsets(prompt, params)
+            or kwargs.get("add_special_tokens") is not False
+            or not cache.applies(text)
+        ):
+            return None
+        ids = cache.encode(text)
+        max_length = kwargs.get("max_length")
+        if (
+            kwargs.get("truncation")
+            and max_length is not None
+            and len(ids) > max_length
+        ):
+            tokenizer = self.get_tokenizer()
+            right = getattr(tokenizer, "truncation_side", "right") == "right"
+            ids = ids[:max_length] if right else ids[-max_length:]
+        return self._build_tokens_prompt(ids, prompt, offset_mapping=None)
+
     def _tokenize_prompt(
         self,
         prompt: TextPrompt,
         params: TokenizeParams,
     ) -> TokensPrompt:
+        if (cached := self._cached_prompt_tokens(prompt, params)) is not None:
+            return cached
         tokenizer = self.get_tokenizer()
         text = prompt["prompt"]
         want_offsets = self._wants_offsets(prompt, params)
         explicit = want_offsets and params.return_token_offsets
         kwargs = params.get_encode_kwargs()
-        cache = self._prefix_token_cache
-        if (
-            cache is not None
-            and not want_offsets
-            and kwargs.get("add_special_tokens") is False
-            and cache.applies(text)
-        ):
-            ids = cache.encode(text)
-            max_length = kwargs.get("max_length")
-            if (
-                kwargs.get("truncation")
-                and max_length is not None
-                and len(ids) > max_length
-            ):
-                right = getattr(tokenizer, "truncation_side", "right") == "right"
-                ids = ids[:max_length] if right else ids[-max_length:]
-            return self._build_tokens_prompt(ids, prompt, offset_mapping=None)
         if explicit:
             kwargs["return_offsets_mapping"] = True
         encoding = tokenizer(text, **kwargs)

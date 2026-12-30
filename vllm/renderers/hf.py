@@ -1204,6 +1204,14 @@ class BaseHfRenderer(BaseRenderer[_T]):
     def _tokenize_prompt(
         self, prompt: TextPrompt, params: TokenizeParams
     ) -> TokensPrompt:
+        # Chat renders text first (`tokenize=False`), so long multi-turn chats
+        # reach the prefix token cache here. Truncation keeps the HF path: it
+        # may need the special-tokens mask that `tokenize_prompt` builds.
+        if (
+            params.truncate_prompt_tokens is None
+            and (cached := self._cached_prompt_tokens(prompt, params)) is not None
+        ):
+            return cached
         return tokenize_prompt(
             self.get_tokenizer(),
             prompt,
