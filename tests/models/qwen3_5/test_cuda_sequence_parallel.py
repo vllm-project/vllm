@@ -20,11 +20,33 @@ def _observe_prefill(worker):
     model = worker.get_model().model
 
     def record_rows(layer, args, kwargs):
-        worker.prefill_rows = (
+        caller = torch.cuda.current_stream()
+        projections = []
+        worker.prefill_rows = [
             kwargs["hidden_states"].shape[0],
             kwargs["positions"].shape[-1],
-        )
+            projections,
+        ]
         handle.remove()
+
+        def record_projection(module, inputs):
+            on_aux = torch.cuda.current_stream() != caller
+            if on_aux:
+                # The caller reduces each MLP slice exactly once.
+                assert not module.reduce_results
+                assert not model.mlp_output_is_partial
+            projections.append([inputs[0].shape[0], on_aux])
+
+        def remove_hooks(*_):
+            for hook in hooks:
+                hook.remove()
+
+        # Observe both GDN and full attention. Fused SP bypasses down_proj.
+        hooks = [
+            block.mlp.down_proj.register_forward_pre_hook(record_projection)
+            for block in (layer, model.layers[-1])
+        ]
+        hooks.append(model.layers[-1].register_forward_hook(remove_hooks))
 
     handle = model.layers[0].register_forward_pre_hook(record_rows, with_kwargs=True)
     comm = getattr(get_tp_group().device_communicator, "symm_mem_comm", None)
@@ -44,7 +66,7 @@ def _observe_prefill(worker):
 def test_cuda_tp_sp_generation(
     vllm_runner, monkeypatch, num_gpus_available, enable_pickle
 ):
-    """TP and SP match with decode CUDA graphs and long eager prefills."""
+    """Fused SP takes precedence over TP MLP overlap on eligible prefills."""
     if num_gpus_available < 2:
         pytest.skip("Need at least 2 GPUs")
     model_info = _HfExamplesInfo(MODEL_ID)
@@ -57,7 +79,7 @@ def test_cuda_tp_sp_generation(
     ]
     capture_sizes = [1, 2, 4, 8]
     outputs = []
-    for min_tokens in ("0", "1"):
+    for min_tokens, overlap in (("0", False), ("1", False), ("1", True)):
         monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", min_tokens)
         with vllm_runner(
             MODEL_ID,
@@ -67,6 +89,7 @@ def test_cuda_tp_sp_generation(
             max_num_seqs=8,
             enforce_eager=False,
             enable_prefix_caching=False,
+            additional_config={"qwen3_5_tp_mlp_overlap": True} if overlap else {},
             compilation_config=CompilationConfig(
                 mode=CompilationMode.NONE,
                 cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -76,22 +99,36 @@ def test_cuda_tp_sp_generation(
             distributed_executor_backend="mp",
         ) as llm:
             # On TP2, padding 2047 tokens gives the first 1024-token shards.
-            for num_tokens in (2046, 2047):
+            for num_tokens in (512, 513, 2046, 2047):
                 supported = all(llm.collective_rpc(_observe_prefill))
                 llm.generate_greedy([[123] * num_tokens], max_tokens=1)
                 rows = llm.collective_rpc(lambda worker: worker.prefill_rows)
-                expected_local = (
-                    1024
-                    if min_tokens == "1" and supported and num_tokens == 2047
-                    else num_tokens
+                fused = min_tokens == "1" and supported and num_tokens == 2047
+                local = 1024 if fused else num_tokens
+                if fused:
+                    calls = []
+                elif overlap and num_tokens > 512:
+                    cut = num_tokens // 2
+                    calls = [[cut, True], [num_tokens - cut, True]]
+                else:
+                    calls = [[num_tokens, False]]
+                expected = [[local, num_tokens, calls * 2]] * 2
+                assert rows == expected, (
+                    f"{num_tokens=} {overlap=} {fused=} {rows=} {expected=}"
                 )
-                assert rows == [(expected_local, num_tokens)] * 2
+            # Exercise the split even on machines that fuse the longer prefill.
             outputs.append(
                 llm.generate_greedy_logprobs(prompts, max_tokens=8, num_logprobs=5)
+                + llm.generate_greedy_logprobs(
+                    ["The quick brown fox jumps over the lazy dog. " * 100],
+                    max_tokens=8,
+                    num_logprobs=5,
+                )
             )
-    check_logprobs_close(
-        outputs_0_lst=outputs[0],
-        outputs_1_lst=outputs[1],
-        name_0="tp",
-        name_1="tp+sp",
-    )
+    for name, output in zip(("tp+sp", "tp+sp+overlap"), outputs[1:], strict=True):
+        check_logprobs_close(
+            outputs_0_lst=outputs[0],
+            outputs_1_lst=output,
+            name_0="tp",
+            name_1=name,
+        )

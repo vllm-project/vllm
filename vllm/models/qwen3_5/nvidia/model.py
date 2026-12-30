@@ -37,7 +37,8 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
-from vllm.config import MultiModalConfig, VllmConfig
+import vllm.envs as envs
+from vllm.config import CompilationMode, MultiModalConfig, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
@@ -129,6 +130,8 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
+from vllm.utils.torch_utils import aux_stream, current_stream
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 from .ops.ag_gemm import ag_gemm
@@ -301,6 +304,29 @@ class Qwen3_5RMSNorm(nn.Module):
         return qa, y, x if residual is None else residual
 
 
+def _use_tp_mlp_overlap(vllm_config: VllmConfig) -> bool:
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict) or extra.get("qwen3_5_tp_mlp_overlap") is not True:
+        return False
+    model = vllm_config.model_config
+    parallel = vllm_config.parallel_config
+    return (
+        model.hf_text_config.model_type == "qwen3_5_text"
+        and not getattr(model.hf_text_config, "layer_scale", False)
+        and model.dtype == torch.bfloat16
+        and parallel.tensor_parallel_size > 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and not parallel.use_ubatching
+        and vllm_config.quant_config is None
+        and vllm_config.lora_config is None
+        and vllm_config.speculative_config is None
+        and vllm_config.compilation_config.mode == CompilationMode.NONE
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
     def __init__(
         self,
@@ -322,12 +348,21 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         self.use_attn_reduce_scatter_for_moe = (
             parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
+        self.mlp_stream = aux_stream() if _use_tp_mlp_overlap(vllm_config) else None
+        if self.mlp_stream is not None:
+            self.mlp_events = (torch.cuda.Event(), torch.cuda.Event())
+            # Keep small GEMMs and graph buckets intact.
+            self.mlp_overlap_threshold = max(
+                512, vllm_config.compilation_config.max_cudagraph_capture_size or 0
+            )
+
         # Defer row-parallel all-reduces to the following norm
         # (deepseek_v32 pattern); exclude PP and SP.
         self.use_fused_allreduce_norm = (
             get_tensor_model_parallel_world_size() > 1
             and parallel_config.pipeline_parallel_size == 1
             and not self.use_attn_reduce_scatter_for_moe
+            and self.mlp_stream is None
         )
         if self.use_fused_allreduce_norm:
             from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
@@ -341,7 +376,9 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         # whether the *next* norm (or the final norm) must do the all-reduce.
         self.mlp_output_is_partial = self.use_fused_allreduce_norm
         reduce_results = not (
-            self.use_attn_reduce_scatter_for_moe or self.use_fused_allreduce_norm
+            self.use_attn_reduce_scatter_for_moe
+            or self.use_fused_allreduce_norm
+            or self.mlp_stream is not None
         )
 
         if self.layer_type == "linear_attention":
@@ -402,7 +439,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
-                reduce_results=not self.use_fused_allreduce_norm,
+                reduce_results=reduce_results,
             )
         else:
             raise ValueError(f"Invalid model_type {config.model_type}")
@@ -437,6 +474,52 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     config.hidden_size,
                 ),
             )
+
+    def _overlap_mlp(
+        self, x: torch.Tensor, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Overlap each slice's dense MLP with the other slice's TP reduction."""
+        stream = self.mlp_stream
+        assert stream is not None
+        reduce = tensor_model_parallel_all_reduce
+        mlp = self.mlp
+        assert isinstance(mlp, Qwen3NextMLP)
+        if (
+            x.shape[0] <= self.mlp_overlap_threshold
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            hidden, residual = self.post_attention_layernorm(reduce(x), residual)
+            hidden = mlp(hidden)
+            return reduce(hidden), residual
+
+        def run_mlp(inp: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+            # RMSNorm updates disjoint residual views in place.
+            hidden, _ = self.post_attention_layernorm(inp, res)
+            gate_up, _ = mlp.gate_up_proj(hidden)
+            hidden = mlp.act_fn(gate_up)
+            del gate_up  # Let down_proj reuse this stream's storage.
+            return mlp.down_proj(hidden)[0]
+
+        cut = x.shape[0] // 2
+        head = reduce(x[:cut])
+        # Keep all collectives on the caller stream. Reuse the out-of-place
+        # reduction buffer to release the head output before the tail MLP.
+        tail, head_out = maybe_execute_in_parallel(
+            lambda: reduce(x[cut:]),
+            lambda: head.copy_(run_mlp(head, residual[:cut])),
+            *self.mlp_events,
+            aux_stream=stream,
+        )
+        first, tail_out = maybe_execute_in_parallel(
+            lambda: reduce(head_out),
+            lambda: run_mlp(tail, residual[cut:]),
+            *self.mlp_events,
+            aux_stream=stream,
+        )
+        last = reduce(tail_out)
+        # Order auxiliary stream reuse after the caller's last read of tail_out.
+        stream.wait_stream(current_stream())
+        return torch.cat((first, last)), residual
 
     def _gdn_sp_output(self, x: torch.Tensor) -> torch.Tensor:
         return gemm_rs(self.linear_attn.out_proj, x)
@@ -539,6 +622,9 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 hidden_states = hidden_states * (
                     self.attn_layer_scale.to(hidden_states.dtype) + 1
                 )
+
+        if self.mlp_stream is not None:
+            return self._overlap_mlp(hidden_states, residual)
 
         # The MoE router needs the unquantized activation.
         gate_up = self.mlp.gate_up_proj if isinstance(self.mlp, Qwen3NextMLP) else None

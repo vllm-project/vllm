@@ -153,6 +153,23 @@ from vllm import LLM
 llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 ```
 
+#### Overlapping TP communication with the Qwen3.5 MLP
+
+If TP all-reduces limit prefill performance on NVIDIA GPUs, dense BF16 Qwen3.5 can overlap them with MLP computation. The option is off by default.
+
+```bash
+vllm serve Qwen/Qwen3.5-27B --language-model-only --dtype bfloat16 \
+    --tensor-parallel-size 4 --max-model-len 131072 \
+    --additional-config '{"qwen3_5_tp_mlp_overlap":true}'
+```
+
+This requires TP greater than one, no pipeline or context parallelism, and `torch.compile` disabled.
+Quantization, LoRA, layer scaling, microbatching, speculative decoding and batch invariance disable the option.
+Fused sequence parallelism takes priority when available for a batch.
+
+Benchmark your workload with and without the option. Splitting large batches can change BF16 rounding and generated tokens.
+Small batches stay intact but can lose all-reduce and normalization fusion, increasing latency.
+
 ### Pipeline Parallelism (PP)
 
 Pipeline parallelism distributes model layers across multiple GPUs. Each GPU processes different parts of the model in sequence.
