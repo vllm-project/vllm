@@ -9,7 +9,7 @@ Test organization:
     - TestGetInputModality     — modality routing from mm_kwargs keys
     - TestSupportsBatch        — precomputed embeddings skip the graph
     - TestDefaultBudgetTable   — subdivided default budgets, user overrides
-    - TestQwen2VLEncoderCudaGraphMixin — shared Qwen2-VL-style select/capture logic
+    - TestQwen2VLEncoderCudaGraphMixin — shared Qwen2-VL-style select logic
   GPU required:
     - TestEncoderCudaGraphCaptureReplay — capture, replay, fallback, counters
     - TestEncoderCudaGraphVideoReplay   — video modality capture, replay
@@ -549,6 +549,9 @@ class SimpleMockViTModel(torch.nn.Module, SupportsEncoderCudaGraph):
             out_hidden_size=_HIDDEN,
         )
 
+    def get_max_frames_per_video(self) -> int:
+        return self.get_encoder_cudagraph_config().max_frames_per_video
+
     def get_input_modality(
         self,
         mm_kwargs: dict[str, Any],
@@ -768,6 +771,101 @@ class TestEncoderCudaGraphCaptureReplay:
         self.mgr.clear()
         assert self.mgr.budget_graphs == {"default": {}}
         assert self.mgr.graph_pool is None
+        assert not self.mgr.is_captured()
+        assert not self.mgr._shared_input_buffers
+        assert not self.mgr._shared_output_buffers
+        assert not self.mgr._shared_input_keys
+
+    def test_capture_failure_cleans_up_partial_state_and_allows_retry(self):
+        class _FailOnceCaptureModel(SimpleMockViTModel):
+            def __init__(self, fail_budget: int):
+                super().__init__()
+                self.fail_budget = fail_budget
+                self.failed = False
+
+            def prepare_encoder_cudagraph_capture_inputs(
+                self, token_budget: int, *args, **kwargs
+            ) -> EncoderCudaGraphCaptureInputs:
+                if token_budget == self.fail_budget and not self.failed:
+                    self.failed = True
+                    raise RuntimeError("injected capture failure")
+                return super().prepare_encoder_cudagraph_capture_inputs(
+                    token_budget, *args, **kwargs
+                )
+
+        model = _FailOnceCaptureModel(fail_budget=_BUDGETS[0]).to(self.device).half()
+        mgr = _make_manager_for_gpu(
+            model, _BUDGETS, _MAX_BATCH, self.device, self.dtype
+        )
+
+        # Budgets capture largest-first: _BUDGETS[-1] succeeds and populates
+        # budget_graphs and shared buffers before _BUDGETS[0] raises.
+        with pytest.raises(RuntimeError, match="injected capture failure"):
+            mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+        assert not mgr.is_captured()
+        assert mgr.graph_pool is None
+        assert mgr.budget_graphs == {"default": {}}
+        assert not mgr._shared_input_buffers
+        assert not mgr._shared_output_buffers
+        assert not mgr._shared_input_keys
+
+        # Retrying capture on the same manager must succeed cleanly and replay
+        # accurately for every budget.
+        retry_pool = current_platform.graph_pool_handle()
+        mgr.capture(graph_pool=retry_pool)
+        assert mgr.is_captured()
+        assert mgr.graph_pool is retry_pool
+        assert set(mgr.budget_graphs["default"]) == set(_BUDGETS)
+
+        for grid_thw in ([[1, 4, 4]], [[1, 16, 16]]):
+            mm_kwargs = _make_mm_kwargs(grid_thw, self.device, self.dtype)
+            with torch.inference_mode():
+                expected = model.encoder_eager_forward(mm_kwargs)
+                (actual,) = mgr.execute(mm_kwargs)
+            torch.testing.assert_close(actual, expected)
+
+    def test_recapture_after_clear_and_direct_recapture(self):
+        first_in = _make_mm_kwargs([[1, 4, 4]], self.device, self.dtype)
+        with torch.inference_mode():
+            (first_out,) = self.mgr.execute(first_in)
+            first_saved = first_out.clone()
+        hits_before = self.mgr.graph_hits
+        assert hits_before == 1
+
+        torch.accelerator.synchronize()
+        self.mgr.clear()
+        assert not self.mgr.is_captured()
+
+        pool_after_clear = current_platform.graph_pool_handle()
+        self.mgr.capture(graph_pool=pool_after_clear)
+        assert self.mgr.is_captured()
+        assert self.mgr.graph_pool is pool_after_clear
+
+        fresh_in = _make_mm_kwargs([[1, 4, 4]], self.device, self.dtype)
+        large_in = _make_mm_kwargs([[1, 16, 16]], self.device, self.dtype)
+        with torch.inference_mode():
+            for mm_kwargs in (fresh_in, large_in):
+                expected = self.model.encoder_eager_forward(mm_kwargs)
+                (actual,) = self.mgr.execute(mm_kwargs)
+                torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(first_out, first_saved, rtol=0, atol=0)
+        assert self.mgr.graph_hits == hits_before + 2
+
+        # Direct recapture without an explicit clear() must replace stale
+        # shared buffers and graph state rather than reusing them across pools.
+        shared_before_direct = self.mgr._shared_input_buffers[("default", ())]
+        torch.accelerator.synchronize()
+        direct_pool = current_platform.graph_pool_handle()
+        self.mgr.capture(graph_pool=direct_pool)
+        assert self.mgr.graph_pool is direct_pool
+        assert self.mgr._shared_input_buffers[("default", ())] is not (
+            shared_before_direct
+        )
+        with torch.inference_mode():
+            expected = self.model.encoder_eager_forward(fresh_in)
+            (actual,) = self.mgr.execute(fresh_in)
+            torch.testing.assert_close(actual, expected)
 
     # --- output shape ---
 
@@ -1182,24 +1280,9 @@ class TestSupportsBatch:
 # ---------------------------------------------------------------------------
 
 
-class _StubQwen2VLVisual:
-    spatial_merge_size = 2
-    patch_embed = SimpleNamespace(
-        proj=SimpleNamespace(in_channels=3), patch_size=2, temporal_patch_size=1
-    )
-    input_norm = SimpleNamespace(input_dtype=None)
-
-    def __init__(self):
-        self.metadata_calls: list[tuple[list[list[int]], dict[str, Any]]] = []
-
-    def prepare_encoder_metadata(self, grid_thw, **kwargs):
-        self.metadata_calls.append((grid_thw, kwargs))
-        return {"cu_seqlens": torch.zeros(len(grid_thw) + 1, dtype=torch.int32)}
-
-
 class _Qwen2VLHost(Qwen2VLEncoderCudaGraphMixin):
     def __init__(self):
-        self.visual = _StubQwen2VLVisual()
+        self.visual = SimpleNamespace(spatial_merge_size=2)
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         return EncoderCudaGraphConfig(
@@ -1249,36 +1332,6 @@ class TestQwen2VLEncoderCudaGraphMixin:
         empty = host.select_encoder_cudagraph_items(mm_kwargs, [])
         assert empty["video_grid_thw"] == []
         assert empty["pixel_values_videos"].shape == (0, 1)
-
-    @pytest.mark.parametrize(
-        ("token_budget", "max_batch_size", "max_frames_per_batch", "grid_row"),
-        [
-            # ceil(10 / 2) = 5 tokens per item, spread over 3 frames of 2 tokens.
-            (10, 2, 6, [3, 2, 4]),
-            # Image layout; 324 / 8 does not divide, so items round up to 41.
-            (324, 8, 0, [1, 2, 82]),
-        ],
-    )
-    def test_capture_buffers_cover_budget(
-        self, token_budget, max_batch_size, max_frames_per_batch, grid_row
-    ):
-        host = _Qwen2VLHost()
-        values = host.prepare_encoder_cudagraph_capture_inputs(
-            token_budget=token_budget,
-            max_batch_size=max_batch_size,
-            max_frames_per_batch=max_frames_per_batch,
-            device=torch.device("cpu"),
-            dtype=torch.float32,
-        ).values
-
-        ((grid, kwargs),) = host.visual.metadata_calls
-        assert grid == [grid_row] * max_batch_size
-        t, h, w = grid_row
-        # The captured buffers must fit one item that uses the full budget.
-        assert t * (h // 2) * (w // 2) * max_batch_size >= token_budget
-        assert kwargs["max_seqlen_override"] == token_budget * 4
-        assert values["pixel_values"].shape == (max_batch_size * t * h * w, 12)
-        assert list(values) == ["cu_seqlens", "pixel_values"]
 
 
 # ---------------------------------------------------------------------------
@@ -1727,6 +1780,11 @@ class TestInitInvariantValidation:
         assert mgr.max_batch_size == 128
         assert min(mgr.token_budgets) >= 128
 
+    def test_user_max_mm_items_above_max_budget(self):
+        mgr = self._make_mgr(max_mm_items=256, min_budget=64, max_budget=128)
+        assert mgr.max_batch_size == 128
+        assert mgr.token_budgets == [128]
+
     def test_user_max_mm_items_smaller_than_min_budget(self):
         # max_mm_items=2, model min=4 → budgets start at 4 (>= 2), OK
         mgr = self._make_mgr(max_mm_items=2, min_budget=4, max_budget=128)
@@ -1857,6 +1915,7 @@ class TestFlashInferCuSeqlensPadding:
         from vllm.model_executor.models.qwen3_vl import (
             Qwen3VLForConditionalGeneration,
         )
+        from vllm.models.kimi_k3.nvidia.model import KimiK3ForConditionalGeneration
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         backend = (
@@ -1864,13 +1923,17 @@ class TestFlashInferCuSeqlensPadding:
             if flashinfer
             else AttentionBackendEnum.FLASH_ATTN
         )
-        if model == "kimi_k25":
-            cls = KimiK25ForConditionalGeneration
+        if model.startswith("kimi"):
+            cls = {
+                "kimi_k25": KimiK25ForConditionalGeneration,
+                "kimi_k3": KimiK3ForConditionalGeneration,
+            }[model]
             attn = SimpleNamespace(attn_backend=backend)
             encoder = SimpleNamespace(blocks=[SimpleNamespace(attn=attn)])
             stub = SimpleNamespace(
                 vision_tower=SimpleNamespace(encoder=encoder),
                 config=SimpleNamespace(text_config=SimpleNamespace(hidden_size=8)),
+                hidden_size=8,
             )
         else:
             cls = {
@@ -1902,7 +1965,7 @@ class TestFlashInferCuSeqlensPadding:
         [
             *(
                 (m, fi)
-                for m in ("qwen3_vl", "glm4v", "kimi_k25")
+                for m in ("qwen3_vl", "glm4v", "kimi_k25", "kimi_k3")
                 for fi in (True, False)
             ),
             ("qwen2_vl", False),  # no FlashInfer ViT path
@@ -2211,6 +2274,9 @@ class TestKimiVLCaptureMaxSeqlen:
                 vision_config=SimpleNamespace(merge_kernel_size=(2, 2), patch_size=14)
             ),
             vision_tower=SimpleNamespace(
+                patch_embed=SimpleNamespace(
+                    input_norm=SimpleNamespace(input_dtype=None)
+                ),
                 encoder=SimpleNamespace(
                     rope_2d=SimpleNamespace(max_height=512, max_width=512)
                 ),

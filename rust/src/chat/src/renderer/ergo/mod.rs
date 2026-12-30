@@ -16,14 +16,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{AddedTokens, DynTokenizer, Tokenizer};
 
 use super::{
-    ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext, tool_call_arguments_or_empty,
+    ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext, python_json,
+    tool_call_arguments_or_empty,
 };
-use crate::error::{Error, Result, bail_chat_template_render, chat_template_render};
+use crate::error::{Error, Result, bail_chat_template_render};
 use crate::reasoning::ReasoningControl;
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ResolvedToolContext,
@@ -129,8 +129,7 @@ impl ErgoChatRenderer {
         let mut tool_block = if tool_definitions.is_empty() {
             None
         } else {
-            let payload = serde_json::to_string(&Value::Array(tool_definitions))
-                .map_err(|error| chat_template_render!("{}", error.as_report()))?;
+            let payload = python_json::dumps_compact(&Value::Array(tool_definitions));
             Some(format!(
                 "\nThe tool definition is:\n\n```json\n{payload}\n```"
             ))
@@ -160,7 +159,7 @@ impl ErgoChatRenderer {
                     out.text(&text)?;
                     for call in tool_calls {
                         out.control(control.function_start);
-                        out.text(&tool_call_payload(call)?)?;
+                        out.text(&tool_call_payload(call))?;
                         out.control(control.function_end);
                     }
                 }
@@ -343,8 +342,7 @@ fn tool_definition(tool: &ChatTool) -> Result<Value> {
 }
 
 /// The compact JSON payload of a tool call in the history.
-fn tool_call_payload(call: &AssistantToolCall) -> Result<String> {
+fn tool_call_payload(call: &AssistantToolCall) -> String {
     let arguments = tool_call_arguments_or_empty(&call.arguments);
-    serde_json::to_string(&json!({"name": call.name, "arguments": arguments}))
-        .map_err(|error| chat_template_render!("{}", error.as_report()))
+    python_json::dumps_compact(&json!({"name": call.name, "arguments": arguments}))
 }
