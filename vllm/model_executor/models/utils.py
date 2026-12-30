@@ -1495,18 +1495,26 @@ def load_draft_vocab_map(
 ) -> Iterable[tuple[str, torch.Tensor]]:
     """Rename a draft's `d2t` to `draft_id_to_target_id` and drop its `t2d`.
 
-    A `d2t` that a cast to bfloat16 rounded is replaced by the exact map, which is
-    the target ids that `t2d` marks, in ascending order. Any other `d2t` is kept.
+    Draft id `i` stands for target id `i + d2t[i]`. If `t2d` is a 0/1 mask of these
+    target ids, a `d2t` that a cast to bfloat16 rounded is rebuilt from it, in
+    ascending order. Any other `d2t` is kept, with a warning if it contradicts `t2d`.
     """
     tensors = dict(weights)
     d2t, t2d = tensors.pop("d2t", None), tensors.pop("t2d", None)
-    if d2t is not None and t2d is not None:
-        exact = t2d.flatten().bool().nonzero().squeeze(-1)
-        exact -= torch.arange(exact.numel(), device=exact.device)
+    # Some drafts ship t2d as an index map instead of a 0/1 mask.
+    if d2t is not None and t2d is not None and t2d.max() <= 1:
+        marked = t2d.flatten().bool().nonzero().squeeze(-1)
+        exact = marked - torch.arange(marked.numel(), device=marked.device)
         rounded = exact.to(torch.bfloat16).long()
-        if torch.equal(d2t.long(), rounded) and not torch.equal(rounded, exact):
+        offsets = d2t.flatten().long()
+        targets = offsets + torch.arange(offsets.numel(), device=offsets.device)
+        if torch.equal(offsets, rounded) and not torch.equal(rounded, exact):
             logger.warning("The draft's d2t was rounded to bfloat16; using t2d.")
             d2t = exact
+        elif not torch.equal(targets.sort().values, marked):
+            logger.warning(
+                "The draft's d2t contradicts its t2d; acceptance may be low."
+            )
     if d2t is not None:
         tensors["draft_id_to_target_id"] = d2t
     return tensors.items()
