@@ -543,6 +543,13 @@ def _connector(name: str, **kwargs) -> dict[str, Any]:
     return {"kv_connector": name, "kv_role": "kv_both", **kwargs}
 
 
+def _simple_cpu(backend: str) -> dict[str, Any]:
+    return _connector(
+        "SimpleCPUOffloadConnector",
+        kv_connector_extra_config={"kv_offload_backend": backend},
+    )
+
+
 def _external(name: str) -> dict[str, Any]:
     return _connector(name, kv_connector_module_path=__name__)
 
@@ -563,6 +570,12 @@ _MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
         pytest.param(
             _connector("SimpleCPUOffloadConnector"), None, id="simple-cpu-offload"
         ),
+        pytest.param(_simple_cpu("cpu"), None, id="simple-cpu-offload-cpu-backend"),
+        pytest.param(
+            _simple_cpu("disk"),
+            r"not supported by KV connector SimpleCPUOffloadConnector\.$",
+            id="simple-cpu-offload-disk-backend",
+        ),
         pytest.param(
             _connector("NixlConnector"),
             r"not supported by KV connector NixlConnector\.$",
@@ -582,6 +595,11 @@ _MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
             _multi(_connector("SimpleCPUOffloadConnector")),
             None,
             id="multi-simple-cpu-offload",
+        ),
+        pytest.param(
+            _multi(_simple_cpu("disk")),
+            _MULTI_ERROR,
+            id="multi-simple-cpu-offload-disk-backend",
         ),
         pytest.param(_multi(), _MULTI_ERROR, id="multi-empty"),
         pytest.param(

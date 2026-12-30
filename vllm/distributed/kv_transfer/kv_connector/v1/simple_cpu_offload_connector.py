@@ -101,7 +101,9 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_replayssm(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         # Copies whole pages of hashed blocks after step KV finalize, so a loaded
         # block is the canonical page a local prefix-cache hit would reuse.
-        return True
+        # Restrict to the CPU backend until disk offload is validated with ReplaySSM.
+        extra_config = kv_transfer_config.kv_connector_extra_config or {}
+        return extra_config.get("kv_offload_backend", "cpu") == "cpu"
 
     def __init__(
         self,
