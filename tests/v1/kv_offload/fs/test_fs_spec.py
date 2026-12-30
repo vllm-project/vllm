@@ -5,11 +5,17 @@
 import dataclasses
 
 import pytest
+import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
+    CanonicalPageMapping,
     CompletedTransfer,
+    CopyRun,
     Locality,
     Medium,
     OffloadingEvent,
@@ -19,8 +25,9 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
+from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec, map_pages_as_is
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
 def _make_spec(root_dir, **extra_config) -> FSOffloadingSpec:
@@ -54,23 +61,101 @@ def test_access_mode_sets_direction(tmp_path, access_mode, can_read, can_write):
     assert spec.access_mode.can_write is can_write
 
 
-def test_rejects_canonical_layout(tmp_path):
-    """FS workers write local per-rank pages, so a canonical namespace shared
-    by all TP ranks would let ranks load each other's KV; fail at startup."""
-    config = dataclasses.replace(
-        make_offloading_config(
-            spec_name="FSOffloadingSpec",
-            cpu_bytes_to_use=None,
-            rank=1,
-            world_size=2,
-            canonical_layout=True,
-            is_parallelism_agnostic=True,
-            extra_config={"root_dir": str(tmp_path)},
+# slot_offset, num_ranks and rank_index of a rank that writes its file alone
+_ALONE = (0, 1, 0)
+
+
+@pytest.mark.parametrize(
+    "changes, whole_row, layouts",
+    [
+        ({}, True, [(0, 2, 0), (2 * 4096, 2, 1)]),
+        (
+            {"replicated_layout": True, "worker_kv_bytes_per_block": 4096 + 512},
+            True,
+            [_ALONE] * 2,
         ),
-        kv_cache_layout="LBHNC",
+        (
+            {"canonical_layout": True, "canonical_kv_replicas": 2},
+            True,
+            [(0, 2, 0), (0, 2, 1)],
+        ),
+        ({"world_size": 1, "rank": 1, "per_rank_engine": True}, True, [_ALONE]),
+        ({"worker_kv_bytes_per_block": 4096 + 512}, False, [_ALONE] * 2),
+    ],
+)
+def test_ranks_write_the_tier_file_or_one_file_each(
+    tmp_path, changes, whole_row, layouts
+):
+    """The tier loads any file that has its name and is as long as its row. A file with
+    one rank's part must have neither."""
+    kwargs = {
+        "rank": 0,
+        "world_size": 2,
+        "single_host": True,
+        "worker_kv_bytes_per_block": 4096,
+        "blocks_per_chunk": 2,
+        "extra_config": {"root_dir": str(tmp_path)},
+    } | changes
+    specs = [
+        FSOffloadingSpec(make_offloading_config(**kwargs | {"rank": rank}))
+        for rank in range(kwargs["rank"], kwargs["rank"] + kwargs["world_size"])
+    ]
+    tier = TieringOffloadingSpec(make_offloading_config(**kwargs))
+    tier_mapper = FileMapper.from_offloading_spec(
+        str(tmp_path), tier, tier.blocks_per_chunk, parallel_agnostic=True
     )
-    with pytest.raises(ValueError, match="canonical_layout is not supported"):
-        OffloadingSpecFactory.create_spec(config)
+    key = make_offload_key(b"block-hash", 0)
+    names = [spec.file_mapper.get_file_name(key) for spec in specs]
+
+    actual = [spec.file_layout for spec in specs]
+    assert [(x.slot_offset, x.num_ranks, x.rank_index) for x in actual] == layouts
+    assert {x.min_size for x in actual} == {tier.kv_bytes_per_chunk if whole_row else 0}
+    assert (tier_mapper.get_file_name(key) in names) is whole_row
+    assert len(set(names)) == (1 if whole_row else 2)
+    # A disk hit needs exactly the files that the ranks write.
+    mapper = specs[0].file_mapper
+    probed = [mapper.get_file_names([key], rank)[0] for rank in mapper.ranks]
+    assert probed == list(dict.fromkeys(names))
+
+
+@pytest.mark.parametrize("canonical_layout, slot", [(False, 4096), (True, 2 * 4096)])
+def test_worker_must_fit_its_slot_in_a_shared_file(tmp_path, canonical_layout, slot):
+    config = make_offloading_config(
+        worker_kv_bytes_per_block=4096,
+        world_size=2,
+        single_host=True,
+        canonical_layout=canonical_layout,
+        extra_config={"root_dir": str(tmp_path)},
+    )
+    tensor = CanonicalKVCacheTensor(torch.empty(0), slot + 4096)
+    kv_caches = CanonicalKVCaches([tensor], [[CanonicalKVCacheRef(0, slot + 4096)]])
+    with pytest.raises(ValueError, match=f"room for {slot}"):
+        FSOffloadingSpec(config).get_worker(map_pages_as_is(kv_caches))
+
+
+def test_canonical_layout_needs_all_ranks_on_one_host(tmp_path):
+    """All ranks write one file."""
+    config = make_offloading_config(
+        world_size=2, canonical_layout=True, extra_config={"root_dir": str(tmp_path)}
+    )
+    with pytest.raises(ValueError, match="on one host"):
+        FSOffloadingSpec(config)
+
+
+def test_canonical_layout_needs_portable_pages(tmp_path):
+    """Files under the name that all TP sizes share must not depend on one."""
+    config = make_offloading_config(
+        canonical_layout=True,
+        is_parallelism_agnostic=True,
+        extra_config={"root_dir": str(tmp_path)},
+    )
+    mapping = CanonicalPageMapping(8, 8, (CopyRun(0, 0, 8, 1, 8, 8),), 1, 0, False)
+    kv_caches = CanonicalKVCaches(
+        [CanonicalKVCacheTensor(torch.empty(1, 8), 8)],
+        [[CanonicalKVCacheRef(0, 8, mapping)]],
+    )
+    with pytest.raises(RuntimeError, match="could not certify every layer"):
+        FSOffloadingSpec(config).get_worker(kv_caches)
 
 
 @pytest.mark.parametrize(

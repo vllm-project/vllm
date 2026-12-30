@@ -504,10 +504,11 @@ def test_pipeline_stages_agree_on_cpu_chunks_and_file_names():
 
 
 @pytest.mark.parametrize(
-    "tensor_parallel_size,pipeline_parallel_size", [(1, 1), (2, 1), (1, 2), (2, 2)]
+    "backend,tensor_parallel_size,pipeline_parallel_size",
+    [("ray", 1, 1), ("ray", 2, 1), ("ray", 1, 2), ("ray", 2, 2), ("mp", 1, 2)],
 )
 def test_fs_ranks_write_the_files_the_scheduler_probes(
-    tmp_path, tensor_parallel_size: int, pipeline_parallel_size: int
+    tmp_path, backend: str, tensor_parallel_size: int, pipeline_parallel_size: int
 ):
     """A Direct FS disk hit needs every rank's file, so each rank, which sees
     only its stage's layers, must name a chunk's file in every group as the
@@ -517,6 +518,7 @@ def test_fs_ranks_write_the_files_the_scheduler_probes(
         tensor_parallel_size=tensor_parallel_size,
         pipeline_parallel_size=pipeline_parallel_size,
     )
+    config.parallel_config.distributed_executor_backend = backend
     config.cache_config.kv_cache_layout = "LBNHC"
     layers = [
         [f"stage{s}.full", f"stage{s}.swa"] for s in range(pipeline_parallel_size)
@@ -543,11 +545,15 @@ def test_fs_ranks_write_the_files_the_scheduler_probes(
         file_mapper(stage_configs[rank // tensor_parallel_size], rank)
         for rank in range(tensor_parallel_size * pipeline_parallel_size)
     ]
+    # Ranks on one host write a file together.
+    num_files = 1 if backend == "mp" else len(rank_mappers)
     for key in [make_offload_key(h, g) for h in (b"a", b"b") for g in (0, 1)]:
+        written = [rank_mapper.get_file_name(key) for rank_mapper in rank_mappers]
+        assert len(set(written)) == num_files
         assert [
             scheduler_mapper.get_file_names([key], rank)[0]
             for rank in scheduler_mapper.ranks
-        ] == [rank_mapper.get_file_name(key) for rank_mapper in rank_mappers]
+        ] == written[:num_files]
 
 
 def test_offloading_skips_scratch_group():
@@ -1290,6 +1296,14 @@ def test_model_dtype_identity_keeps_knob_without_spec_dtype_str():
 )
 def test_replicated_layout_parallel_gate(kwargs: dict[str, Any], case: str):
     assert not _replicated_layout(_make_mla_kv_cache_config(), **kwargs), case
+
+
+def test_mp_on_two_nodes_is_no_single_host():
+    config = _make_vllm_config(tensor_parallel_size=2)
+    config.parallel_config.distributed_executor_backend = "mp"
+    config.parallel_config.nnodes = 2
+    kv_cache_config = as_single_stage(_make_kv_cache_config())
+    assert not build_offloading_config(config, kv_cache_config).parallel.single_host
 
 
 def test_multi_node_mla_replication_is_independent_of_backend():

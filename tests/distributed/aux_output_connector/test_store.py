@@ -2210,6 +2210,7 @@ def _offload_test_configs(
         parallel_config=SimpleNamespace(
             world_size=world_size,
             local_world_size=world_size,
+            nnodes_within_dp=1,
             tensor_parallel_size=world_size,
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,

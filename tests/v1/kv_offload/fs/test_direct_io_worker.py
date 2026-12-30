@@ -28,11 +28,12 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
-from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
+from vllm.v1.kv_offload.fs.common import FileLayout, FSLoadStoreSpec, StoreFile
 from vllm.v1.kv_offload.fs.gds import worker as gds_worker
 from vllm.v1.kv_offload.fs.gds.cufile_bindings import CUfileBoolConfigParameter
 from vllm.v1.kv_offload.fs.hipfile import worker as hipfile_worker
 from vllm.v1.kv_offload.fs.hipfile.hipfile_bindings import disable_compat_mode
+from vllm.v1.kv_offload.fs.spec import map_pages_as_is
 from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
 
 _PAGE_SIZE = 4096
@@ -198,8 +199,9 @@ def _make_worker(backend, mapper, kv_caches, root_dir) -> DirectIOFSWorker:
     return backend.worker_cls(
         file_mapper=mapper,
         blocks_per_file=2,
+        file_layout=FileLayout(min_size=3 * _PAGE_SIZE),
         device=kv_caches.tensors[0].tensor.device,
-        kv_caches=kv_caches,
+        kv_caches=map_pages_as_is(kv_caches),
         root_dir=str(root_dir),
         extra_config={backend.threads_key: 2},
     )
@@ -317,41 +319,52 @@ def test_driver_setup_failure_does_not_close_unopened_driver(
     assert not {"Write", "DriverClose"} & set(fake.op_names())
 
 
-def test_write_block_publishes_ops_at_their_offsets(worker, tmp_path):
-    """Each op is written at its file offset into a temp file that is renamed
-    into place, so only the final file remains."""
+def _store(worker, path: str, ops: list[FileOp]) -> None:
+    file = StoreFile(path, "id", worker._file_layout)
+    worker._store_block(file, ops)
+
+
+def test_store_block_publishes_ops_at_their_offsets(worker, tmp_path):
+    """Each op is written at its file offset into a temp file that is padded and
+    renamed into place, so only the final file remains."""
     path = str(tmp_path / "kv" / "block.bin")
     ops = [
         FileOp(device_ptr=0x11, size_bytes=_PAGE_SIZE, file_offset=_PAGE_SIZE),
         FileOp(device_ptr=0x22, size_bytes=_PAGE_SIZE, file_offset=0),
     ]
 
-    worker.write_block(path, ops)
+    _store(worker, path, ops)
 
     with open(path, "rb") as f:
-        assert f.read() == b"\x22" * _PAGE_SIZE + b"\x11" * _PAGE_SIZE
+        data = f.read()
+    assert data == b"\x22" * _PAGE_SIZE + b"\x11" * _PAGE_SIZE + bytes(_PAGE_SIZE)
     assert _files_under(tmp_path) == [os.path.join("kv", "block.bin")]
 
+    # A file that is longer than the minimum is not cut.
+    path = str(tmp_path / "kv" / "long.bin")
+    _store(worker, path, [FileOp(0x33, _PAGE_SIZE, 3 * _PAGE_SIZE)])
+    assert os.path.getsize(path) == 4 * _PAGE_SIZE
 
-def test_write_block_skips_existing_file(worker, fake, tmp_path):
+
+def test_store_block_skips_existing_file(worker, fake, tmp_path):
     """File names are content hashes, so an existing file is not rewritten."""
     path = tmp_path / "block.bin"
     path.write_bytes(b"existing")
 
-    worker.write_block(str(path), [FileOp(0x11, _PAGE_SIZE, 0)])
+    _store(worker, str(path), [FileOp(0x11, _PAGE_SIZE, 0)])
 
     assert path.read_bytes() == b"existing"
     assert "Write" not in fake.op_names()
 
 
 @pytest.mark.parametrize("fail, short", [("Write", None), (None, "Write")])
-def test_write_block_failure_leaves_no_file(worker, fake, tmp_path, fail, short):
+def test_store_block_failure_leaves_no_file(worker, fake, tmp_path, fail, short):
     """A failed or short write raises and removes the temp file, so no
     partial block is ever published."""
     fake.fail, fake.short = fail, short
 
     with pytest.raises(RuntimeError, match="Write"):
-        worker.write_block(str(tmp_path / "block.bin"), [FileOp(0x11, _PAGE_SIZE, 0)])
+        _store(worker, str(tmp_path / "block.bin"), [FileOp(0x11, _PAGE_SIZE, 0)])
 
     assert _files_under(tmp_path) == []
 
