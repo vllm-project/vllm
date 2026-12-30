@@ -536,7 +536,9 @@ def _wait_for_transfer_state(
 def test_abandon_after_ready_event_fails_fast_without_dispatching_load(live_consumer):
     c = live_consumer
     res = _reserve_and_complete(c.client, c.addr, "t-late-abandon", "h-late")
-    _wait_for_transfer_state(c.sched, "t-late-abandon", SchedulerTransferState.AVAILABLE)
+    _wait_for_transfer_state(
+        c.sched, "t-late-abandon", SchedulerTransferState.AVAILABLE
+    )
 
     cancel_reply = c.client.request(
         c.addr,
