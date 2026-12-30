@@ -1179,3 +1179,399 @@ def test_make_compute_wait_does_not_raise_for_a_failed_job() -> None:
 
     with pytest.raises(RuntimeError, match="transfer failed"):
         stream.done()
+
+
+def test_row_structured_remote_region() -> None:
+    agent = FakeAgent()
+    device = np.arange(4 * 8, dtype=np.uint8)
+    host = np.zeros(4 * 8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    regions = [
+        _local(device, count=4),
+        NixlRegion(
+            base=PEER_A_BASE,
+            stride=8,
+            entry_size=8,
+            count=4,
+            mem_type="DRAM",
+            peer="peer",
+            remote_base=host.ctypes.data,
+            row_stride=16,
+            entries_per_row=2,
+        ),
+    ]
+    engine = _engine(agent, regions, device_to_cpu=True)
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(4)],
+            [PEER_A_BASE + i * 8 for i in range(4)],
+            [8] * 4,
+        ),
+        4,
+    )
+    stream.synchronize()
+
+    np.testing.assert_array_equal(host, device)
+    assert agent.xfers[0]["remote_ids"] == [0, 1, 2, 3]
+
+
+def test_row_structured_region_vector_path() -> None:
+    agent = FakeAgent()
+    count, per_row, row_stride = 66, 2, 16
+    device = np.arange(count * 8, dtype=np.uint8)
+    host = np.zeros(count * 8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    regions = [
+        _local(device, count=count),
+        NixlRegion(
+            base=PEER_A_BASE,
+            stride=8,
+            entry_size=8,
+            count=count,
+            mem_type="DRAM",
+            peer="peer",
+            remote_base=host.ctypes.data,
+            row_stride=row_stride,
+            entries_per_row=per_row,
+        ),
+    ]
+    engine = _engine(agent, regions, device_to_cpu=True, max_descriptors=64)
+    remote = [
+        PEER_A_BASE + row * row_stride + entry * 8
+        for row in range(count // per_row)
+        for entry in range(per_row)
+    ]
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(count)],
+            remote,
+            [8] * count,
+        ),
+        count,
+    )
+    stream.synchronize()
+
+    np.testing.assert_array_equal(host, device)
+    assert [len(x["remote_ids"]) for x in agent.xfers] == [64, 2]
+
+
+def test_invalid_row_region_is_rejected() -> None:
+    agent = FakeAgent()
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(host)
+    with pytest.raises(ValueError, match="per row"):
+        _engine(
+            agent,
+            [
+                _local(host),
+                NixlRegion(
+                    base=PEER_A_BASE,
+                    stride=8,
+                    entry_size=8,
+                    count=5,
+                    mem_type="DRAM",
+                    peer="peer",
+                    remote_base=host.ctypes.data,
+                    row_stride=16,
+                    entries_per_row=2,
+                ),
+            ],
+            device_to_cpu=True,
+        )
+
+
+def test_row_region_with_a_padded_entry_stride() -> None:
+    """A padded page is addressed by its padded stride but copied at its
+    usable size."""
+    agent = FakeAgent()
+    device = np.arange(4 * 8, dtype=np.uint8)
+    host = np.zeros(4 * 16, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    regions = [
+        _local(device, count=4),
+        NixlRegion(
+            base=PEER_A_BASE,
+            stride=16,
+            entry_size=8,
+            count=4,
+            mem_type="DRAM",
+            peer="peer",
+            remote_base=host.ctypes.data,
+            row_stride=32,
+            entries_per_row=2,
+            entry_stride=16,
+        ),
+    ]
+    engine = _engine(agent, regions, device_to_cpu=True)
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(4)],
+            [PEER_A_BASE + i * 16 for i in range(4)],
+            [8] * 4,
+        ),
+        4,
+    )
+    stream.synchronize()
+
+    np.testing.assert_array_equal(host.reshape(4, 16)[:, :8], device.reshape(4, 8))
+    assert not host.reshape(4, 16)[:, 8:].any()
+
+
+def test_row_region_with_padding_between_rows() -> None:
+    """Rows repeat every row_stride, so addresses are not contiguous."""
+    agent = FakeAgent()
+    device = np.arange(4 * 8, dtype=np.uint8)
+    host = np.zeros(4 * 32, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    regions = [
+        _local(device, count=4),
+        NixlRegion(
+            base=PEER_A_BASE,
+            stride=8,
+            entry_size=8,
+            count=4,
+            mem_type="DRAM",
+            peer="peer",
+            remote_base=host.ctypes.data,
+            row_stride=32,
+            entries_per_row=1,
+        ),
+    ]
+    engine = _engine(agent, regions, device_to_cpu=True)
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(4)],
+            [PEER_A_BASE + i * 32 for i in range(4)],
+            [8] * 4,
+        ),
+        4,
+    )
+    stream.synchronize()
+
+    np.testing.assert_array_equal(host.reshape(4, 32)[:, :8], device.reshape(4, 8))
+    assert not host.reshape(4, 32)[:, 8:].any()
+
+
+def test_shared_index_survives_one_engine_close() -> None:
+    from vllm.v1.kv_offload.cpu.engines.nixl.planning import RegionIndex
+
+    agent = FakeAgent()
+    device = np.arange(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    regions = (_local(device), _remote(host, "peer", PEER_A_BASE))
+    nixl_agent = NixlAgent(agent=agent, lock=threading.Lock())
+    index = RegionIndex(regions, nixl_agent, 32 << 20, 8192)
+    config = NixlEngineConfig(
+        agent=nixl_agent, regions=regions, record_compute_fence=FakeFence
+    )
+    first = NixlCopyEngine(config, device_to_cpu=True, index=index)
+    second = NixlCopyEngine(config, device_to_cpu=True, index=index)
+
+    first.close()
+    assert not agent.released_dlists
+
+    stream = second.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    stream.synchronize()
+    np.testing.assert_array_equal(host, device)
+    second.close()
+    index.close()
+    assert agent.released_dlists
+
+
+def test_two_row_peers_are_two_address_spaces() -> None:
+    """Row regions of different peers may share a base; each peer is its own
+    address space."""
+    agent = FakeAgent()
+    device = np.arange(16, dtype=np.uint8)
+    host_a = np.zeros(16, dtype=np.uint8)
+    host_b = np.zeros(16, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(host_a, "a", PEER_A_BASE, count=2),
+            _remote(host_b, "b", PEER_B_BASE, count=2),
+        ],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    stream.synchronize()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
+    stream.synchronize()
+
+    np.testing.assert_array_equal(host_a[:8], device[:8])
+    np.testing.assert_array_equal(host_b[:8], device[8:])
+
+
+def test_row_regions_with_padded_scalar_and_vector_paths() -> None:
+    """The padded stride survives both the scalar (<=64 ops) and vector
+    (>64 ops) lookup paths."""
+    for count in (4, 66):
+        agent = FakeAgent()
+        device = np.arange(count * 8, dtype=np.uint8)
+        host = np.zeros(count * 16, dtype=np.uint8)
+        agent.register(device)
+        agent.register(host)
+        regions = [
+            _local(device, count=count),
+            NixlRegion(
+                base=PEER_A_BASE,
+                stride=8,
+                entry_size=8,
+                count=count,
+                mem_type="DRAM",
+                peer="peer",
+                remote_base=host.ctypes.data,
+                row_stride=32,
+                entries_per_row=2,
+                entry_stride=16,
+            ),
+        ]
+        engine = _engine(agent, regions, device_to_cpu=True)
+        stream = engine.new_stream()
+        stream.wait_for_compute()
+        stream.submit(
+            _batch(
+                [device.ctypes.data + i * 8 for i in range(count)],
+                [PEER_A_BASE + i * 16 for i in range(count)],
+                [8] * count,
+            ),
+            count,
+        )
+        stream.synchronize()
+
+        np.testing.assert_array_equal(
+            host.reshape(count, 16)[:, :8], device.reshape(count, 8)
+        )
+
+
+def test_closed_shared_index_rejects_planning() -> None:
+    from vllm.v1.kv_offload.cpu.engines.base import CopyShutdownError
+    from vllm.v1.kv_offload.cpu.engines.nixl.planning import RegionIndex
+
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    regions = (_local(device), _remote(host, "peer", PEER_A_BASE))
+    index = RegionIndex(
+        regions, NixlAgent(agent=agent, lock=threading.Lock()), 32 << 20, 8192
+    )
+    engine = NixlCopyEngine(
+        NixlEngineConfig(
+            agent=NixlAgent(agent=agent, lock=threading.Lock()),
+            regions=regions,
+            record_compute_fence=FakeFence,
+        ),
+        device_to_cpu=True,
+        index=index,
+    )
+    index.close()
+
+    with pytest.raises(CopyShutdownError, match="index closed"):
+        engine.plan(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+
+
+def test_shared_index_rejects_other_regions() -> None:
+    from vllm.v1.kv_offload.cpu.engines.nixl.planning import RegionIndex
+
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    regions = (_local(device), _remote(host, "peer", PEER_A_BASE))
+    nixl_agent = NixlAgent(agent=agent, lock=threading.Lock())
+    index = RegionIndex(regions, nixl_agent, 1 << 20, 64)
+    config = NixlEngineConfig(
+        agent=nixl_agent,
+        regions=(_local(device),),
+        record_compute_fence=FakeFence,
+    )
+
+    with pytest.raises(ValueError, match="other regions or bounds"):
+        NixlCopyEngine(config, device_to_cpu=True, index=index)
+
+
+@pytest.mark.parametrize(
+    ("row", "match"),
+    [
+        ({"row_stride": 16, "entries_per_row": None}, "positive entries_per_row"),
+        ({"row_stride": 0, "entries_per_row": 2}, "positive row_stride"),
+        (
+            {"row_stride": 16, "entries_per_row": 2, "entry_stride": 4},
+            "smaller than its entry size",
+        ),
+        (
+            {"row_stride": 16, "entries_per_row": 2, "entry_stride": 16},
+            "more than its row_stride",
+        ),
+    ],
+)
+def test_invalid_row_region_rules(row, match) -> None:
+    agent = FakeAgent()
+    host = np.zeros(64, dtype=np.uint8)
+    agent.register(host)
+    regions = [
+        _local(host),
+        NixlRegion(
+            base=PEER_A_BASE,
+            stride=8,
+            entry_size=8,
+            count=4,
+            mem_type="DRAM",
+            peer="peer",
+            remote_base=host.ctypes.data,
+            **row,
+        ),
+    ]
+
+    with pytest.raises(ValueError, match=match):
+        _engine(agent, regions, device_to_cpu=True)
+
+
+def test_plain_region_rejects_row_fields() -> None:
+    agent = FakeAgent()
+    host = np.zeros(64, dtype=np.uint8)
+    agent.register(host)
+
+    with pytest.raises(ValueError, match="row fields need a row_stride"):
+        _engine(
+            agent,
+            [
+                _local(host),
+                NixlRegion(
+                    base=PEER_A_BASE,
+                    stride=8,
+                    entry_size=8,
+                    count=4,
+                    mem_type="DRAM",
+                    peer="peer",
+                    remote_base=host.ctypes.data,
+                    entries_per_row=2,
+                ),
+            ],
+            device_to_cpu=True,
+        )
