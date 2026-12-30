@@ -11,6 +11,7 @@
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -215,7 +216,8 @@ def attn_res(
     # Tuned on GB300: source tiling helps decode, while one-source tiles scale
     # better for prefill.
     # Keep get_attn_res_triton_warmup_profiles in sync with these fallbacks.
-    if num_tokens >= 256 or num_blocks <= 1:
+    # Batch invariance needs one tiling for every batch size.
+    if num_tokens >= 256 or num_blocks <= 1 or envs.VLLM_BATCH_INVARIANT:
         block_l, num_warps = 1, 4
     else:
         block_l, num_warps = 4, 8
