@@ -657,7 +657,9 @@ class Gemma4Config(VerifyAndUpdateConfig):
         240K tokens on A100). Only chosen where FlashInfer can serve everything
         Triton would: an unquantized KV cache, no decode context parallelism,
         and no logits soft cap, which its multimodal-prefix prefill lacks.
-        Limited to SM8x, the only family this was measured on.
+        Limited to SM8x, the only family this was measured on. Also requires
+        FlashInfer's JIT toolchain: the 512-wide full-attention prefill kernel
+        is not in flashinfer-jit-cache, so it is compiled at warmup.
         """
         from vllm.utils.flashinfer import has_flashinfer
 
@@ -671,7 +673,21 @@ class Gemma4Config(VerifyAndUpdateConfig):
                 vllm_config.model_config.hf_text_config, "attn_logit_softcapping", None
             )
             and has_flashinfer()
+            and _flashinfer_jit_toolchain_available()
         )
+
+
+def _flashinfer_jit_toolchain_available() -> bool:
+    """Whether FlashInfer's JIT finds nvcc and `ninja` (from PATH).
+
+    `has_flashinfer()` is also true with only flashinfer-cubin installed, which
+    is not enough for kernels that FlashInfer has to compile.
+    """
+    import shutil
+
+    from vllm.utils.flashinfer import _flashinfer_nvcc_path
+
+    return _flashinfer_nvcc_path() is not None and shutil.which("ninja") is not None
 
 
 class Gemma4ForConditionalGenerationConfig(Gemma4Config):

@@ -50,6 +50,7 @@ def _resolve(
     *,
     capability_family: int = 80,
     flashinfer: bool = True,
+    jit_toolchain: bool = True,
     batch_invariant: bool = False,
 ) -> AttentionBackendEnum | None:
     with (
@@ -62,6 +63,11 @@ def _resolve(
         ),
         patch.object(fa_utils, "is_fa_version_supported", return_value=False),
         patch.object(flashinfer_utils, "has_flashinfer", return_value=flashinfer),
+        patch.object(
+            models_config,
+            "_flashinfer_jit_toolchain_available",
+            return_value=jit_toolchain,
+        ),
         patch.object(models_config.envs, "VLLM_BATCH_INVARIANT", batch_invariant),
     ):
         Gemma4Config.verify_and_update_config(vllm_config)
@@ -82,6 +88,7 @@ def test_sm8x_defaults_to_flashinfer(architecture: str):
         ({}, {"capability_family": 70}),
         ({}, {"capability_family": 120}),
         ({}, {"flashinfer": False}),
+        ({}, {"jit_toolchain": False}),
         ({}, {"batch_invariant": True}),
         ({"cache_dtype": "fp8"}, {}),
         ({"dcp": 2}, {}),
