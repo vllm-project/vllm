@@ -23,9 +23,76 @@ from vllm.model_executor.models.qwen3_dspine import (
     _candidate_logits,
 )
 from vllm.model_executor.models.utils import WeightsMapper
+from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.spec_decode.dspine.config import (
     DSpine2SpeculatorConfig,
 )
+
+
+@triton.jit
+def _candidate_dot_bf16_kernel(
+    x_ptr,
+    weight_ptr,
+    ids_ptr,
+    out_ptr,
+    k_cand,
+    stride_x,
+    stride_ids,
+    stride_out,
+    DIM: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    block = tl.program_id(1)
+    k_offs = block * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = k_offs < k_cand
+    ids = tl.load(ids_ptr + row * stride_ids + k_offs, mask=k_mask, other=0).to(
+        tl.int64
+    )
+    acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+    for d0 in range(0, DIM, BLOCK_D):
+        d = d0 + tl.arange(0, BLOCK_D)
+        x = tl.load(x_ptr + row * stride_x + d).to(tl.float32)
+        w = tl.load(
+            weight_ptr + ids[:, None] * DIM + d[None, :],
+            mask=k_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.sum(w * x[None, :], axis=1)
+    tl.store(out_ptr + row * stride_out + k_offs, acc, mask=k_mask)
+
+
+@triton.jit
+def _vocab_tile_topk_kernel(
+    logits_ptr,
+    out_vals_ptr,
+    out_ids_ptr,
+    vocab_size,
+    stride_lm,
+    N_TILES: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    TOP_T: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tl.arange(0, BLOCK_V)
+    sub_group = offs >> 2
+    lane = offs & 3
+    g_idx = (sub_group * N_TILES + tile) * 4 + lane
+    mask = g_idx < vocab_size
+    vals = tl.load(
+        logits_ptr + row * stride_lm + g_idx, mask=mask, other=-1.0e30
+    ).to(tl.float32)
+    out_v = out_vals_ptr + (row * N_TILES + tile) * TOP_T
+    out_i = out_ids_ptr + (row * N_TILES + tile) * TOP_T
+    for t in tl.static_range(TOP_T):
+        best_loc = tl.argmax(vals, axis=0)
+        best_val = tl.max(vals, axis=0)
+        best_ids = ((best_loc >> 2) * N_TILES + tile) * 4 + (best_loc & 3)
+        tl.store(out_v + t, best_val)
+        tl.store(out_i + t, tl.minimum(best_ids, vocab_size - 1))
+        vals = tl.where(offs == best_loc, -1.0e30, vals)
 
 
 def _rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -819,6 +886,32 @@ class Qwen4DSpine2DraftModel(nn.Module):
             None,
         )
 
+    def _candidate_scores(
+        self, x: torch.Tensor, cids: torch.Tensor
+    ) -> torch.Tensor:
+        if not x.is_cuda or x.shape[-1] != 2048:
+            return _candidate_logits(x[:, None], self.lm_head_w, cids).squeeze(1)
+        rows, k_cand = cids.shape
+        scores = torch.empty(
+            (rows, k_cand), device=x.device, dtype=torch.float32
+        )
+        block_k = 8
+        _candidate_dot_bf16_kernel[(rows, triton.cdiv(k_cand, block_k))](
+            x,
+            self.lm_head_w,
+            cids,
+            scores,
+            k_cand,
+            x.stride(0),
+            cids.stride(0),
+            scores.stride(0),
+            DIM=2048,
+            BLOCK_K=block_k,
+            BLOCK_D=256,
+            num_warps=4,
+        )
+        return scores
+
     @torch.no_grad()
     def forward_draft_step(
         self,
@@ -999,29 +1092,26 @@ class Qwen4DSpine2DraftModel(nn.Module):
         # Greedy CausalTailCorrector walk.
         cur_tok = anc_tok.long()
         out_toks = torch.empty((c, bsz), device=anc_tok.device, dtype=torch.int64)
-        k_tail = torch.empty(
-            (c, 16, bsz, 128), device=anc_tok.device, dtype=torch.float32
-        )
-        v_tail = torch.empty_like(k_tail)
         if self.new_schema:
             assert e_in_last is not None
+            hn_pre = _rmsnorm(h_raw, self.tail_hn_w, eps)
             for s in range(bsz):
                 e = self.embed_w[cur_tok]
-                cat = torch.cat(
-                    (
-                        _rmsnorm(h_raw[:, s], self.tail_hn_w, eps),
-                        _rmsnorm(e, self.tail_en_w, eps),
-                    ),
-                    dim=-1,
-                )
-                x = h_raw[:, s] + _mlp(cat, self.tail_w_gu, self.tail_down_w)
+                en = _rmsnorm(e, self.tail_en_w, eps)
+                cat = torch.cat((hn_pre[:, s], en), dim=-1)
+                delta = _mlp(cat, self.tail_w_gu, self.tail_down_w)
+                x = (h_raw[:, s] + delta).bfloat16()
                 cids = p1_cand_ids[:, s].long()
-                scores = _candidate_logits(x[:, None], self.lm_head_w, cids)
-                cur_tok = cids.gather(1, scores.argmax(-1)).squeeze(1)
+                scores = self._candidate_scores(x, cids)
+                cur_tok = cids.gather(1, scores.argmax(-1, keepdim=True)).squeeze(1)
                 out_toks[:, s] = cur_tok
             return out_toks, p1_cand_ids
         # The legacy checkpoint runs four QSP hops before the tail.
         assert e_in_last is not None and u_spine is not None
+        k_tail = torch.empty(
+            (c, 16, bsz, 128), device=anc_tok.device, dtype=torch.float32
+        )
+        v_tail = torch.empty_like(k_tail)
         spine = _rmsnorm(u_spine.bfloat16(), self.spine_norm_w, eps)
         for s in range(bsz):
             e, w = self.embed_w[cur_tok], self.lm_head_w[cur_tok]
@@ -1068,12 +1158,43 @@ class Qwen4DSpine2DraftModel(nn.Module):
         tile = 1024
         tiles = (vocab + tile - 1) // tile
         keep = 6 if k_cand <= 512 else 8 if k_cand <= 1024 else 12
+        if k_cand > tiles * keep or not logits.is_cuda:
+            return Qwen4DSpine2DraftModel._fast_vocab_topk_torch(
+                logits, k_cand, tile, tiles, keep
+            )
+        stage_v = torch.empty(
+            (rows, tiles * keep), device=logits.device, dtype=torch.float32
+        )
+        stage_i = torch.empty(
+            (rows, tiles * keep), device=logits.device, dtype=torch.int32
+        )
+        _vocab_tile_topk_kernel[(rows, tiles)](
+            logits,
+            stage_v,
+            stage_i,
+            vocab,
+            logits.stride(0),
+            N_TILES=tiles,
+            BLOCK_V=tile,
+            TOP_T=keep,
+            num_warps=4,
+        )
+        selected = stage_v.topk(k_cand, dim=-1).indices
+        return stage_i.gather(1, selected)
+
+    @staticmethod
+    def _fast_vocab_topk_torch(
+        logits: torch.Tensor,
+        k_cand: int,
+        tile: int,
+        tiles: int,
+        keep: int,
+    ) -> torch.Tensor:
+        rows, vocab = logits.shape
         if k_cand > tiles * keep:
             return logits.topk(k_cand).indices.int()
-
         out = logits.new_empty((rows, k_cand), dtype=torch.int32)
         for chunk, result in zip(logits.split(16), out.split(16)):
-            # Distribute groups of four adjacent tokens across tiles.
             padded = F.pad(chunk.float(), (0, tiles * tile - vocab), value=-torch.inf)
             blocks = (
                 padded.unflatten(1, (tile // 4, tiles, 4)).transpose(1, 2).flatten(2)
