@@ -10,13 +10,16 @@ use serde::de::DeserializeOwned;
 use thiserror_ext::AsReport;
 use tonic::Status;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::dtype::TensorDtype;
+use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
-use vllm_llm::PromptCacheUsage;
+use vllm_engine_core_client::protocol::tensor::WireTensor;
+use vllm_llm::{PromptCacheUsage, PromptEmbeds};
 use vllm_remote_llm::engine_error_to_status;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
@@ -78,6 +81,11 @@ pub fn to_text_request(
     let prompt = match req.prompt {
         Some(pb::generate_request::Prompt::Text(text)) => Prompt::Text(text),
         Some(pb::generate_request::Prompt::TokenIds(ids)) => Prompt::TokenIds(ids.ids),
+        Some(pb::generate_request::Prompt::PromptEmbeds(_)) => {
+            return Err(Status::internal(
+                "prompt_embeds must be lowered before text conversion",
+            ));
+        }
         None => return Err(Status::invalid_argument("prompt is required")),
     };
 
@@ -165,6 +173,94 @@ pub fn to_text_request(
         lora_request: None,
         arrival_time: None,
     })
+}
+
+const MAX_PROMPT_EMBEDS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Validate a `prompt_embeds` prompt and lower it to the token IDs the text
+/// layer sees, returning the embeddings to attach to the request.
+pub(super) fn prompt_embeds_from_proto(
+    embeds: pb::PromptEmbeds,
+    ready: &[&EngineCoreReadyResponse],
+    response: Option<&pb::ResponseOptions>,
+    truncate_prompt_tokens: u32,
+    has_media: bool,
+) -> Result<(Vec<u32>, PromptEmbeds), Status> {
+    let invalid = |message: &str| Status::invalid_argument(format!("prompt_embeds: {message}"));
+    if truncate_prompt_tokens != 0 {
+        return Err(invalid("truncate_prompt_tokens is not supported"));
+    }
+    if has_media {
+        return Err(invalid("media is not supported"));
+    }
+    if response
+        .is_some_and(|r| r.prompt_token_ids || r.prompt_logprobs || r.prompt_candidates.is_some())
+    {
+        return Err(invalid(
+            "prompt logprobs and prompt token IDs are not supported",
+        ));
+    }
+    let pb::PromptEmbeds {
+        num_tokens,
+        hidden_size,
+        bf16_le,
+        token_ids,
+        is_token_ids,
+    } = embeds;
+    let rows = num_tokens as usize;
+    let hidden = hidden_size as usize;
+    if rows == 0 || hidden == 0 {
+        return Err(invalid("num_tokens and hidden_size must be nonzero"));
+    }
+    if ready.is_empty() {
+        return Err(invalid("no engine is ready"));
+    }
+    for engine in ready {
+        engine
+            .validate_prompt_embeds(rows, hidden)
+            .map_err(|message| invalid(&message))?;
+    }
+    let expected_bytes = rows.checked_mul(hidden).and_then(|n| n.checked_mul(2));
+    if expected_bytes != Some(bf16_le.len()) {
+        return Err(invalid(&format!(
+            "bf16_le has {} bytes, expected {num_tokens} x {hidden} x 2",
+            bf16_le.len()
+        )));
+    }
+    if bf16_le.len() > MAX_PROMPT_EMBEDS_BYTES {
+        return Err(invalid("bf16_le exceeds 16 MiB"));
+    }
+
+    let (token_ids, is_token_ids) = match (token_ids.is_empty(), is_token_ids.is_empty()) {
+        (true, true) => (vec![0; rows], None),
+        (false, false)
+            if token_ids.len() == rows
+                && is_token_ids.len() == rows
+                && is_token_ids.contains(&false) =>
+        {
+            let mut token_ids = token_ids;
+            for (id, &is_token) in token_ids.iter_mut().zip(&is_token_ids) {
+                if !is_token {
+                    *id = 0;
+                }
+            }
+            (token_ids, Some(is_token_ids))
+        }
+        _ => {
+            return Err(invalid(&format!(
+                "token_ids and is_token_ids must both have {rows} entries with at least \
+                 one embedding row, or both be empty for pure embeddings"
+            )));
+        }
+    };
+    let tensor = WireTensor::from_raw(TensorDtype::Bf16, vec![rows, hidden], bf16_le);
+    Ok((
+        token_ids,
+        PromptEmbeds {
+            tensor,
+            is_token_ids,
+        },
+    ))
 }
 
 fn build_sampling_params(
@@ -655,7 +751,10 @@ impl ResponseOpts {
 mod tests {
     use std::assert_matches;
 
+    use super::prompt_embeds_from_proto;
     use prost::Message as _;
+    use vllm_engine_core_client::protocol::dtype::ModelDtype;
+    use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
     use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
     use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -1515,5 +1614,170 @@ mod tests {
             response.encode_to_vec(),
             vec![0x52, 0x04, 0x0a, 0x02, 0x07, 0x08]
         );
+    }
+
+    fn prompt_embeds_ready(width: Option<usize>) -> EngineCoreReadyResponse {
+        EngineCoreReadyResponse {
+            dtype: ModelDtype::BFloat16,
+            prompt_embeds_size: width,
+            max_model_len: 16,
+            ..vllm_engine_core_client::mock_engine::default_ready_response()
+        }
+    }
+
+    fn embeds_proto(rows: u32, hidden: u32, bf16_le: Vec<u8>) -> pb::PromptEmbeds {
+        pb::PromptEmbeds {
+            num_tokens: rows,
+            hidden_size: hidden,
+            bf16_le,
+            token_ids: Vec::new(),
+            is_token_ids: Vec::new(),
+        }
+    }
+
+    fn embeds_error(
+        ready: &EngineCoreReadyResponse,
+        proto: pb::PromptEmbeds,
+        response: Option<&pb::ResponseOptions>,
+        truncate_prompt_tokens: u32,
+        has_media: bool,
+    ) -> String {
+        prompt_embeds_from_proto(proto, &[ready], response, truncate_prompt_tokens, has_media)
+            .unwrap_err()
+            .message()
+            .to_string()
+    }
+
+    #[test]
+    fn prompt_embeds_pure_keeps_row_major_bytes_and_zero_ids() {
+        let payload: Vec<u8> = (0..16).collect();
+        let (ids, embeds) = prompt_embeds_from_proto(
+            embeds_proto(2, 4, payload.clone()),
+            &[&prompt_embeds_ready(Some(4))],
+            None,
+            0,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(ids, vec![0, 0]);
+        assert_eq!(embeds.is_token_ids, None);
+        assert_eq!(embeds.tensor.shape, vec![2, 4]);
+        assert!(matches!(
+            embeds.tensor.dtype,
+            vllm_engine_core_client::protocol::dtype::TensorDtype::Bf16
+        ));
+        let vllm_engine_core_client::protocol::tensor::WireArrayData::RawView(bytes) =
+            &embeds.tensor.data
+        else {
+            panic!("expected inline raw bytes");
+        };
+        assert_eq!(bytes.as_ref(), payload.as_slice());
+    }
+
+    #[test]
+    fn prompt_embeds_mixed_zeroes_ids_at_embedding_rows() {
+        let mut proto = embeds_proto(2, 4, vec![0; 16]);
+        proto.token_ids = vec![11, u32::MAX];
+        proto.is_token_ids = vec![true, false];
+
+        let (ids, embeds) =
+            prompt_embeds_from_proto(proto, &[&prompt_embeds_ready(Some(4))], None, 0, false)
+                .unwrap();
+
+        assert_eq!(ids, vec![11, 0]);
+        assert_eq!(embeds.is_token_ids, Some(vec![true, false]));
+    }
+
+    #[test]
+    fn prompt_embeds_rejects_invalid_requests() {
+        let ready = prompt_embeds_ready(Some(4));
+        let prompt_logprobs = pb::ResponseOptions {
+            prompt_logprobs: true,
+            ..Default::default()
+        };
+        let mut mask_len = embeds_proto(2, 4, vec![0; 16]);
+        mask_len.token_ids = vec![1];
+        mask_len.is_token_ids = vec![true];
+        let mut all_tokens = embeds_proto(2, 4, vec![0; 16]);
+        all_tokens.token_ids = vec![1, 2];
+        all_tokens.is_token_ids = vec![true, true];
+
+        let cases = [
+            (
+                embeds_error(
+                    &prompt_embeds_ready(None),
+                    embeds_proto(2, 4, vec![0; 16]),
+                    None,
+                    0,
+                    false,
+                ),
+                "--enable-prompt-embeds",
+            ),
+            (
+                embeds_error(
+                    &EngineCoreReadyResponse {
+                        dtype: ModelDtype::Float32,
+                        ..prompt_embeds_ready(Some(4))
+                    },
+                    embeds_proto(2, 4, vec![0; 16]),
+                    None,
+                    0,
+                    false,
+                ),
+                "bfloat16",
+            ),
+            (
+                embeds_error(&ready, embeds_proto(2, 8, vec![0; 32]), None, 0, false),
+                "does not match",
+            ),
+            (
+                embeds_error(&ready, embeds_proto(0, 4, Vec::new()), None, 0, false),
+                "nonzero",
+            ),
+            (
+                embeds_error(&ready, embeds_proto(2, 4, vec![0; 15]), None, 0, false),
+                "bytes",
+            ),
+            (
+                embeds_error(
+                    &prompt_embeds_ready(Some(4)),
+                    embeds_proto(32, 4, vec![0; 256]),
+                    None,
+                    0,
+                    false,
+                ),
+                "exceed the model context",
+            ),
+            (
+                embeds_error(&ready, mask_len, None, 0, false),
+                "must both have",
+            ),
+            (
+                embeds_error(&ready, all_tokens, None, 0, false),
+                "at least one embedding row",
+            ),
+            (
+                embeds_error(&ready, embeds_proto(2, 4, vec![0; 16]), None, 0, true),
+                "media",
+            ),
+            (
+                embeds_error(&ready, embeds_proto(2, 4, vec![0; 16]), None, 3, false),
+                "truncate_prompt_tokens",
+            ),
+            (
+                embeds_error(
+                    &ready,
+                    embeds_proto(2, 4, vec![0; 16]),
+                    Some(&prompt_logprobs),
+                    0,
+                    false,
+                ),
+                "prompt logprobs",
+            ),
+        ];
+        for (message, expected) in cases {
+            assert!(message.contains(expected), "{message:?} lacks {expected:?}");
+        }
     }
 }

@@ -26,6 +26,12 @@ You can pass prompt embeddings from Hugging Face Transformers models to the  `'p
 
 [examples/features/prompt_embed/prompt_embed_offline.py](../../examples/features/prompt_embed/prompt_embed_offline.py)
 
+## Rust gRPC generation
+
+For trusted clients, start `vllm-rs serve <model> --grpc-port 50051 -- --enable-prompt-embeds --dtype bfloat16`. Prompt embeddings are disabled by default. This enables `Generate` and `GenerateStream` with a local EngineCore, not the Rust frontend's OpenAI HTTP routes.
+
+Set `GenerateRequest.prompt_embeds` instead of `text` or `token_ids`. Supply `num_tokens`, `hidden_size` and `bf16_le` (the full row-major, little-endian BF16 matrix, at most 16 MiB). Leave both inner arrays empty for pure embeddings. For a mixed prompt, supply one `token_ids` and one `is_token_ids` entry per position. A `true` entry selects the token lookup and `false` selects the corresponding supplied row. Mixed requests do not share prefix-cache entries. Media, prompt truncation, prompt token echo, prompt logprobs and KV or EC transfer are not supported with this input.
+
 ## Online Serving
 
 Our OpenAI-compatible server accepts prompt embeddings inputs via both the [Completions API](https://platform.openai.com/docs/api-reference/completions) and the [Chat Completions API](https://platform.openai.com/docs/api-reference/chat). Both are enabled by the `--enable-prompt-embeds` flag in `vllm serve`.

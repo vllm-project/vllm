@@ -68,6 +68,37 @@ for repository `vllm-project/vllm`, workflow `proto-crate.yml`, and environment
 Only tag pushes in the upstream repository can publish; forks do not obtain
 publishing credentials.
 
+## Prompt embeddings
+
+`GenerateRequest.prompt_embeds` (oneof member 22) carries a `PromptEmbeds`
+message: `bf16_le` holds `num_tokens` rows of `hidden_size` BF16 values,
+row-major and little-endian, including rows the engine does not use. Pure
+embeddings leave `token_ids` and `is_token_ids` empty. Mixed prompts set both
+to `num_tokens` entries, where `is_token_ids[i]` true means row `i` is a token
+lookup of `token_ids[i]`.
+
+The feature is opt-in on the engine: start vLLM with `--enable-prompt-embeds`
+(for example `vllm-rs serve <model> -- --enable-prompt-embeds`). The frontend
+reads the embedding width from the engine's ready response and rejects the
+request with `INVALID_ARGUMENT` when the feature is off, the widths disagree,
+or the request is malformed. Older servers do not know oneof member 22 and
+reject the request, rather than silently ignoring the embeddings.
+
+Limits and scope of the prototype:
+
+- Rows are BF16 only. `bf16_le` must be exactly `num_tokens * hidden_size * 2`
+  bytes and at most 16 MiB, which is subject to the gRPC message limits too.
+- `num_tokens` must not exceed the smallest context length of the engine ranks.
+- Aggregated generation only. Requests with KV or EC transfer parameters or KV
+  hints are rejected.
+- Prompt token echo, prompt logprobs, `truncate_prompt_tokens`, and media are
+  rejected with embeddings.
+- Prefix caching: Python hashes the embedding bytes but not the token/embedding
+  mask, so mixed prompts (`is_token_ids` set) get a unique cache salt per
+  request and never share cache entries. Pure embeddings keep the supplied
+  `cache_salt`. Disable prefix caching with `--no-enable-prefix-caching` if
+  strict isolation is needed for all embeddings requests.
+
 ## KV cache events
 
 `KvEvents.SubscribeKvEvents` streams the KV cache events of an engine started

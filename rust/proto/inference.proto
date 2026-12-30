@@ -28,6 +28,11 @@ message GenerateRequest {
   oneof prompt {
     string text = 3;
     TokenIds token_ids = 4;
+    // Row-major BF16 little-endian embeddings of shape
+    // [num_tokens, hidden_size] (full rows, including rows the engine does not
+    // use). Rows at positions where is_token_ids is true are looked up from
+    // token_ids instead of taken from bf16_le.
+    PromptEmbeds prompt_embeds = 22;
   }
 
   // Temperature; omitted uses the model's default or 1.0, as in the HTTP API
@@ -377,6 +382,19 @@ message CandidateTokenInfo {
 // Token ids used for prompt
 message TokenIds {
   repeated uint32 ids = 1;
+}
+
+// Prompt given as embeddings. bf16_le holds all num_tokens rows, row-major and
+// BF16 little-endian, including rows the engine does not use.
+// token_ids and is_token_ids are either both empty (every row is an embedding)
+// or both have num_tokens entries, where a true is_token_ids[i] means row i is
+// looked up from token_ids[i] instead of taken from bf16_le.
+message PromptEmbeds {
+  uint32 num_tokens = 1;
+  uint32 hidden_size = 2;
+  bytes bf16_le = 3;
+  repeated uint32 token_ids = 4;
+  repeated bool is_token_ids = 5;
 }
 
 // ======================================================================================

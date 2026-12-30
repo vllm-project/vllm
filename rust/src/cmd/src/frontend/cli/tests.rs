@@ -561,7 +561,6 @@ fn serve_args_forward_python_flags_with_separator() {
                                 grpc: None,
                             },
                             engine: EngineUnsupportedArgs {
-                                enable_prompt_embeds: None,
                                 io_processor_plugin: None,
                                 reasoning_parser_plugin: None,
                                 enable_fault_tolerance: None,
@@ -3504,6 +3503,17 @@ fn frontend_args_json_marks_prompt_token_ids_unsupported() {
         );
 }
 
+#[test]
+fn prompt_embeds_require_grpc_in_frontend_selection() {
+    let error = read_args_json(r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_prompt_embeds":true}"#)
+        .unwrap_err();
+    assert!(error.contains("--grpc-port"));
+    read_args_json(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_prompt_embeds":true,"grpc_port":50051}"#,
+    )
+    .unwrap();
+}
+
 /// Python args that have no meaningful Rust equivalent are accepted on both the
 /// `vllm-rs serve` and the `--args-json` paths.
 #[test]
@@ -4704,7 +4714,6 @@ fn serve_args_accept_handshake_aliases() {
                                 grpc: None,
                             },
                             engine: EngineUnsupportedArgs {
-                                enable_prompt_embeds: None,
                                 io_processor_plugin: None,
                                 reasoning_parser_plugin: None,
                                 enable_fault_tolerance: None,

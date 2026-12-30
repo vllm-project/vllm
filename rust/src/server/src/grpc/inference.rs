@@ -82,12 +82,50 @@ impl InferenceServiceImpl {
 
         let mm_cache = self.state.chat.mm_cache_pins();
         let result = async {
+            let prompt_embeds = match proto_request.prompt.take() {
+                Some(pb::generate_request::Prompt::PromptEmbeds(embeds)) => {
+                    if self.state.engine_core_llm().is_none() {
+                        return Err(Status::invalid_argument(
+                            "prompt_embeds requires a local engine core",
+                        ));
+                    }
+                    let ready = self.state.engine_core_client().ready_responses();
+                    let (token_ids, prompt_embeds) = convert::prompt_embeds_from_proto(
+                        embeds,
+                        &ready,
+                        proto_request.response.as_ref(),
+                        proto_request.truncate_prompt_tokens,
+                        !proto_request.media.is_empty(),
+                    )?;
+                    proto_request.prompt =
+                        Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                            ids: token_ids,
+                        }));
+                    Some(prompt_embeds)
+                }
+                prompt => {
+                    proto_request.prompt = prompt;
+                    None
+                }
+            };
             let media = std::mem::take(&mut proto_request.media);
             let media_io_kwargs = proto_request.media_io_kwargs.take();
             let mut text_request =
                 convert::to_text_request(proto_request, stream, &self.state.base_model_names())?;
             text_request.arrival_time = Some(arrival_time);
             text_request.data_parallel_rank = data_parallel_rank;
+            text_request.prompt_embeds = prompt_embeds;
+            if text_request.prompt_embeds.is_some()
+                && (text_request.kv_hints.is_some()
+                    || text_request.sampling_params.vllm_xargs.as_ref().is_some_and(|args| {
+                        args.contains_key("kv_transfer_params")
+                            || args.contains_key("ec_transfer_params")
+                    }))
+            {
+                return Err(Status::invalid_argument(
+                    "prompt_embeds: KV or EC transfer parameters and KV hints are not supported",
+                ));
+            }
 
             if !lora_name.is_empty() {
                 if !self.state.llm().info().supports_lora {
