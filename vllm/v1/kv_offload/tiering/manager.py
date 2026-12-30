@@ -1449,11 +1449,7 @@ class TieringOffloadingManager(OffloadingManager):
     def _is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
         """Whether `key` is queued or being promoted, or written into the
         primary, so it lands without another claim."""
-        return (
-            key in self._inflight_promotion_keys
-            or self.primary_tier.lookup([key], req_context)[0]
-            is LookupResult.HIT_PENDING
-        )
+        return self._lookup_primary([key], req_context)[0] is LookupResult.HIT_PENDING
 
     def _promotion_cannot_hit(self, key: OffloadKey) -> bool:
         """An invalidated chunk stays in primary until its transfers finish
