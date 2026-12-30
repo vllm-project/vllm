@@ -1,0 +1,140 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: Qwen3.8-Flash-Next (Quark MXFP4 on MI350P)
+  slug: qwen3.8-flash-next-quark-mxfp4
+  provider: AMD
+  description: 'Qwen3.8-Flash-Next 176B-total / 6B-active MoE in the AMD Quark MXFP4 checkpoint, measured on AMD Instinct MI350P with vLLM on one GPU, FP8 KV and MTP3.'
+  date_added: 2026-12-30
+  date_updated: '2026-12-30'
+  tasks:
+  - text
+  - multimodal
+  performance_headline: 'One MI350P GPU serves 16 concurrent AgentX users at about 72,000 input plus output tokens/s, with about 103,000 input and 920 output tokens per request.'
+  related_recipes:
+  - Qwen/Qwen3.8-Flash-Next
+  hardware:
+    mi350p: verified
+  default_hardware: mi350p
+model:
+  model_id: amd/Qwen3.8-Flash-Next-Quark-MXFP4
+  min_vllm_version: '0.37.0'
+  nightly_required: true
+  architecture: moe
+  parameter_count: 176B
+  active_parameters: 6B
+  context_length: 262144
+  docker_image:
+    amd: vllm/vllm-openai-rocm@sha256:6d6e99247ff7741154c3234a06701196bed215aa778b3b94429f95b2f04b0b44
+  install:
+    docker:
+      note: 'Tested image: vllm/vllm-openai-rocm@sha256:6d6e99247ff7741154c3234a06701196bed215aa778b3b94429f95b2f04b0b44 (vLLM 0.36.0rc1.dev564+gfc6955592).'
+    pip: false
+  base_args:
+  - --trust-remote-code
+  - --max-model-len
+  - '262144'
+  - --kv-cache-dtype
+  - fp8
+  - --max-num-seqs
+  - '32'
+  - --gdn-prefill-backend
+  - aiter_flydsl
+  - --gpu-memory-utilization
+  - '0.9'
+  - --quantization_config.targets
+  - '{"*linear_attn.in_proj_qkv": "mxfp4", "*linear_attn.in_proj_z": "mxfp4", "*linear_attn.out_proj": "mxfp4", "mtp.layers.*.mlp.experts": "mxfp4", "mtp.layers.*.mlp.shared_expert.*": "mxfp4"}'
+  - --compilation-config
+  - '{"pass_config": {"fuse_norm_quant": true, "fuse_allreduce_rms": false}}'
+  - --enable-prefix-caching
+  - --enable-prompt-tokens-details
+  - --default-chat-template-kwargs
+  - '{"enable_thinking": false}'
+  base_env:
+    PYTHONUNBUFFERED: '1'
+    VLLM_ROCM_USE_AITER: '1'
+    VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: '1'
+    AITER_USE_FLYDSL_MOE_SORTING: '1'
+    SAFETENSORS_FAST_GPU: '1'
+    VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: NONE
+    VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '900'
+    VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+features:
+  tool_calling:
+    description: Enable automatic tool choice with the Qwen3 Coder parser.
+    args:
+    - --enable-auto-tool-choice
+    - --tool-call-parser
+    - qwen3_coder
+  reasoning:
+    description: Qwen3 reasoning parser.
+    args:
+    - --reasoning-parser
+    - qwen3
+  spec_decoding:
+    description: Use the checkpoint Multi-Token Prediction module with three draft tokens.
+    args:
+    - --speculative-config
+    - '{"method": "mtp", "num_speculative_tokens": 3}'
+opt_in_features: []
+variants:
+  default:
+    precision: mxfp4
+    vram_minimum_gb: 130
+    description: 'amd/Qwen3.8-Flash-Next-Quark-MXFP4 revision 71ba1321dbf6330448e8b05851186d01e0c70c77 (182.27 GB total file size).'
+    tp:
+      mi350p: 1
+compatible_strategies:
+- single_node_tp
+strategy_min_gpus:
+  single_node_tp: 1
+hardware_overrides: {}
+presets:
+  mi350p_tp1:
+    label: 'MI350P: one GPU per server'
+    hardware: mi350p
+    strategy: single_node_tp
+    variants:
+    - default
+    default: true
+    tp: 1
+    args:
+    - --engram-config
+    - '{"cpu_offload": true}'
+    description: 'Single-GPU configuration with FP8 KV, MTP3 and an n-gram PLE table pinned in host memory (95.37 GiB per server). It was measured with one server running alone on the host.'
+    runbook: 'One server per GPU (TP1). See the guide for the speed table and accuracy.'
+guide: |
+  ## Overview
+
+  This recipe records the single-GPU Qwen3.8-Flash-Next configuration measured on the AMD Quark MXFP4 checkpoint `amd/Qwen3.8-Flash-Next-Quark-MXFP4` revision 71ba1321dbf6330448e8b05851186d01e0c70c77 on the public image `vllm/vllm-openai-rocm@sha256:6d6e99247ff7741154c3234a06701196bed215aa778b3b94429f95b2f04b0b44` (vLLM 0.36.0rc1.dev564+gfc6955592). It uses one GPU per server. Thinking is off by default through the server chat template arguments (`--default-chat-template-kwargs '{"enable_thinking": false}'`). Two-GPU serving is not included in this recipe.
+
+  ## Prerequisites
+
+  - AMD Instinct MI350P (gfx950): one GPU and 95.37 GiB of pinned host memory per server. The results below were measured with one server running alone on the host. A host with 499 GiB of memory has room for the n-gram tables of at most 4 such servers.
+  - Image tested: `vllm/vllm-openai-rocm@sha256:6d6e99247ff7741154c3234a06701196bed215aa778b3b94429f95b2f04b0b44` (vLLM 0.36.0rc1.dev564+gfc6955592).
+  - Checkpoint `amd/Qwen3.8-Flash-Next-Quark-MXFP4` revision 71ba1321dbf6330448e8b05851186d01e0c70c77.
+  - FP8 KV cache, 262144 max model length, MTP3 draft and prefix caching.
+  - GPU memory: the measured server reserves 90 percent of a 144 GB GPU (about 130 GB). A lower minimum was not measured.
+
+  ## Measured single-GPU result
+
+  Each point is one 3600 s AgentX run with 0 request errors. Speeds are shown with the average input and output token counts per request. After-first-token speed is P90 tokens/s/user after the first token. End-to-end speed is P90 tokens/s/user including the first token. Total speed is input plus output tokens/s/GPU, and it includes input tokens that are served from the prefix cache.
+
+  | Concurrent users | After-first-token speed per user (tokens/s) | End-to-end speed per user including first token (tokens/s) | Total speed (tokens/s/GPU) | Input tokens/request | Output tokens/request |
+  |---:|---:|---:|---:|---:|---:|
+  | 1 | 188 | 111 | 14,700 | 90945 | 1018 |
+  | 4 | 153 | 104 | 23,600 | 86869 | 944 |
+  | 8 | 124 | 90 | 39,300 | 96874 | 939 |
+  | 16 | 48 | 32 | 72,000 | 102623 | 922 |
+  | 32 | 8.3 | 1.0 | 26,300 | 83685 | 682 |
+
+  The last row is the reason why the recipe does not recommend more than 16 concurrent users: at 32 users the end-to-end speed per user was 1 token/s. All five points emitted zero reasoning tokens.
+
+  ## Accuracy
+
+  Both tests ran on this image and this server configuration with thinking off. The model finds the answer in 898 of 900 questions of a long-document lookup test with documents of up to 131,000 tokens (greedy decoding). On GSM8K (5-shot, 1,319 questions, greedy decoding) it scores 96.3 percent. The checkpoint card gives 96.5 for GSM8K with thinking on. Use this recipe for finding information in long documents. For questions that need reasoning, turn thinking on.
+
+  ## References
+
+  - [Checkpoint amd/Qwen3.8-Flash-Next-Quark-MXFP4](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4)
+  - [Model card Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)
+  - [Existing public Qwen3.8-Flash-Next recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next)
