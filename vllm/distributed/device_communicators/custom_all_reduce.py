@@ -374,55 +374,76 @@ class CustomAllreduce:
     def _init_mnnvl_buffer(self, stage_size: int) -> None:
         if torch_symm_mem is None or not current_platform.is_cuda():
             return
+
+        buffer_size = stage_size * 6
+        buffer = None
         try:
-            buffer_size = stage_size * 6
             buffer = torch_symm_mem.empty(
                 buffer_size, dtype=torch.uint8, device=self.device
             )
+        except RuntimeError as error:
+            logger.debug("MNNVL AG/RS buffer allocation failed: %s", error)
+        if not _all_ranks_true(self.group, buffer is not None):
+            return
+        assert buffer is not None
+
+        local_ok = False
+        handle = None
+        peer_buffers = None
+        lamport_ag_ptrs = None
+        lamport_rs_ptrs = None
+        epochs = None
+        try:
             handle = torch_symm_mem.rendezvous(buffer, self.symm_mem_group.group_name)
-            if handle.multicast_ptr == 0:
-                return
-            peer_buffers = [
-                handle.get_buffer(
-                    peer,
-                    (buffer_size,),
-                    torch.uint8,
-                    storage_offset=0,
+            if handle.multicast_ptr != 0:
+                peer_buffers = [
+                    handle.get_buffer(
+                        peer,
+                        (buffer_size,),
+                        torch.uint8,
+                        storage_offset=0,
+                    )
+                    for peer in range(self.world_size)
+                ]
+                ptrs = [peer_buffer.data_ptr() for peer_buffer in peer_buffers]
+                lamport_ag_offset = 0
+                lamport_rs_offset = stage_size * 3
+                lamport_ag_ptrs = [ptr + lamport_ag_offset for ptr in ptrs]
+                lamport_rs_ptrs = [ptr + lamport_rs_offset for ptr in ptrs]
+                ops.register_buffer(self._ptr, lamport_ag_ptrs)
+                ops.register_buffer(self._ptr, lamport_rs_ptrs)
+
+                buffer.view(torch.int32).fill_(-2147483648)
+                epochs = torch.zeros(
+                    (2, 32),
+                    dtype=torch.int32,
+                    device=self.device,
                 )
-                for peer in range(self.world_size)
-            ]
-            ptrs = [peer_buffer.data_ptr() for peer_buffer in peer_buffers]
-            lamport_ag_offset = 0
-            lamport_rs_offset = stage_size * 3
-            lamport_ag_ptrs = [ptr + lamport_ag_offset for ptr in ptrs]
-            lamport_rs_ptrs = [ptr + lamport_rs_offset for ptr in ptrs]
-            ops.register_buffer(self._ptr, lamport_ag_ptrs)
-            ops.register_buffer(self._ptr, lamport_rs_ptrs)
-
-            buffer.view(torch.int32).fill_(-2147483648)
-            epochs = torch.zeros(
-                (2, 32),
-                dtype=torch.int32,
-                device=self.device,
-            )
-            torch.accelerator.synchronize()
-            dist.barrier(group=self.group)
-
-            self.mnnvl_buffer = buffer
-            self.mnnvl_handle = handle
-            self.mnnvl_peer_buffers = peer_buffers
-            self.mnnvl_multicast_ptr = handle.multicast_ptr
-            self.mnnvl_buffer_size = stage_size
-            self.mnnvl_lamport_ag_local_ptr = lamport_ag_ptrs[self.rank]
-            self.mnnvl_lamport_ag_multicast_ptr = (
-                handle.multicast_ptr + lamport_ag_offset
-            )
-            self.mnnvl_lamport_rs_local_ptr = lamport_rs_ptrs[self.rank]
-            self.mnnvl_lamport_epochs = epochs
-            self.mnnvl_lamport_ag_epoch_ptr = epochs[0].data_ptr()
-            self.mnnvl_lamport_rs_epoch_ptr = epochs[1].data_ptr()
+                torch.accelerator.synchronize()
+                local_ok = True
         except RuntimeError as error:
             logger.debug("MNNVL AG/RS initialization failed: %s", error)
+        if not _all_ranks_true(self.group, local_ok):
+            return
+        assert handle is not None
+        assert peer_buffers is not None
+        assert lamport_ag_ptrs is not None
+        assert lamport_rs_ptrs is not None
+        assert epochs is not None
+
+        dist.barrier(group=self.group)
+
+        self.mnnvl_buffer = buffer
+        self.mnnvl_handle = handle
+        self.mnnvl_peer_buffers = peer_buffers
+        self.mnnvl_multicast_ptr = handle.multicast_ptr
+        self.mnnvl_buffer_size = stage_size
+        self.mnnvl_lamport_ag_local_ptr = lamport_ag_ptrs[self.rank]
+        self.mnnvl_lamport_ag_multicast_ptr = handle.multicast_ptr + lamport_ag_offset
+        self.mnnvl_lamport_rs_local_ptr = lamport_rs_ptrs[self.rank]
+        self.mnnvl_lamport_epochs = epochs
+        self.mnnvl_lamport_ag_epoch_ptr = epochs[0].data_ptr()
+        self.mnnvl_lamport_rs_epoch_ptr = epochs[1].data_ptr()
 
     def _init_mnnvl_multimem_reduce_scatter_buffer(self) -> None:
         if self.mnnvl_multimem_rs_initialized:
