@@ -160,6 +160,10 @@ pub struct EngineCoreOutput {
     /// output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
     pub aux_objects: Option<Vec<AuxObject>>,
+    /// Prefill tokens the request still has to compute, while it prefills,
+    /// when `--enable-prefill-progress` is on. See [`Self::is_progress_only`].
+    #[serde(default)]
+    pub remaining_prefill_tokens: Option<u64>,
 }
 
 /// One entry of an auxiliary-output object listing: token positions
@@ -239,6 +243,18 @@ impl EngineCoreOutput {
     /// Returns whether this output is terminal for the request.
     pub fn finished(&self) -> bool {
         self.finish_reason.is_some()
+    }
+
+    /// Returns whether this output only reports prefill progress: it carries
+    /// `remaining_prefill_tokens` and no token, pooling output, or finish.
+    ///
+    /// The scheduler sends such an output for a prefill step that produces
+    /// nothing else.
+    pub fn is_progress_only(&self) -> bool {
+        self.remaining_prefill_tokens.is_some()
+            && self.new_token_ids.is_empty()
+            && self.pooling_output.is_none()
+            && self.finish_reason.is_none()
     }
 
     /// Move the large arrays of wire-format fields into the ordered
@@ -635,7 +651,7 @@ mod tests {
         ] {
             let wire = (0, vec![OpaqueValue::Array(fields)]);
             let frames = [Bytes::from(encode_msgpack(&wire).unwrap())];
-            assert!(EngineCoreOutputs::from_frames(&frames).is_err());
+            EngineCoreOutputs::from_frames(&frames).unwrap_err();
         }
         let wire = (0, vec![("req-1", vec![42_u32])]);
         let frames = [Bytes::from(encode_msgpack(&wire).unwrap())];
@@ -715,6 +731,7 @@ mod tests {
                             error: None,
                             watermarking: None,
                             aux_objects: None,
+                            remaining_prefill_tokens: None,
                         },
                     ],
                     scheduler_stats: None,
@@ -895,7 +912,7 @@ mod tests {
 
         // Start rows that do not split the batched rows across the outputs fail.
         for starts in [vec![1, 2, 2], vec![0, 2, 1], vec![0, 2, 4], vec![0, 2]] {
-            assert!(decode(&packed(starts)).is_err());
+            decode(&packed(starts)).unwrap_err();
         }
     }
 
@@ -941,7 +958,7 @@ mod tests {
             assert_eq!(EngineCoreOutputs::from_frames(&frames).unwrap(), sent);
         }
         // Every output's rows go in one batch, so they must have the same width.
-        assert!(batch([3, 2]).into_frames(usize::MAX).is_err());
+        batch([3, 2]).into_frames(usize::MAX).unwrap_err();
 
         // An engine hands over row slices of its step's arrays, in their own
         // dtypes (int32 here, as NumPy has them): they are packed as bytes, and

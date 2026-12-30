@@ -116,6 +116,8 @@ from vllm.config.parallel import (
     DCPCommBackend,
     DistributedExecutorBackend,
     ExpertPlacementStrategy,
+    ParallelGroup,
+    ParallelGroupSizes,
 )
 from vllm.config.scheduler import SchedulerPolicy
 from vllm.config.utils import get_field, is_runtime_default, replace
@@ -171,6 +173,21 @@ def parse_type(return_type: Callable[[str], T]) -> Callable[[str], T]:
             ) from e
 
     return _parse_type
+
+
+class _SizeOrGroupSizes(argparse.Action):
+    """Stores `--x-size N` as usual, and adds `--x-size.<group> N`, which reaches
+    argparse as `--x-size '{"<group>": N}'`, to the dict `x_group_sizes`."""
+
+    @staticmethod
+    def parse(value: str) -> int | dict[str, int]:
+        return json.loads(value) if value.lstrip().startswith("{") else int(value)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if not isinstance(values, dict):
+            return setattr(namespace, self.dest, values)
+        group_dest = self.dest.removesuffix("_size") + "_group_sizes"
+        setattr(namespace, group_dest, getattr(namespace, group_dest) | values)
 
 
 def optional_type(return_type: Callable[[str], T]) -> Callable[[str], T | None]:
@@ -527,8 +544,17 @@ class EngineArgs:
     numa_bind_cpus: list[str] | None = ParallelConfig.numa_bind_cpus
     device_ids: list[int | str] | None = None
     tensor_parallel_size: int = ParallelConfig.tensor_parallel_size
+    tensor_parallel_group_sizes: ParallelGroupSizes = get_field(
+        ParallelConfig, "tensor_parallel_group_sizes"
+    )
     prefill_context_parallel_size: int = ParallelConfig.prefill_context_parallel_size
+    prefill_context_parallel_group_sizes: ParallelGroupSizes = get_field(
+        ParallelConfig, "prefill_context_parallel_group_sizes"
+    )
     decode_context_parallel_size: int = ParallelConfig.decode_context_parallel_size
+    decode_context_parallel_group_sizes: ParallelGroupSizes = get_field(
+        ParallelConfig, "decode_context_parallel_group_sizes"
+    )
     dcp_comm_backend: DCPCommBackend | None = ParallelConfig.dcp_comm_backend
     dcp_q_replicate: bool | None = ParallelConfig.dcp_q_replicate
     dcp_kv_cache_interleave_size: int = ParallelConfig.dcp_kv_cache_interleave_size
@@ -607,6 +633,7 @@ class EngineArgs:
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
+    enable_prefill_progress: bool = SchedulerConfig.enable_prefill_progress
     max_num_seqs: int | None = None
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
     max_num_inflight_kv_loads: int | None = SchedulerConfig.max_num_inflight_kv_loads
@@ -827,6 +854,9 @@ class EngineArgs:
     kv_cache_dtype_skip_layers: list[str] = get_field(
         CacheConfig, "kv_cache_dtype_skip_layers"
     )
+    kv_cache_dtype_per_layer: dict[CacheDType, str] = get_field(
+        CacheConfig, "kv_cache_dtype_per_layer"
+    )
     mamba_cache_dtype: MambaDType = CacheConfig.mamba_cache_dtype
     mamba_ssm_cache_dtype: MambaSSMDType = CacheConfig.mamba_ssm_cache_dtype
     mamba_block_size: int | None = get_field(CacheConfig, "mamba_block_size")
@@ -932,6 +962,8 @@ class EngineArgs:
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
             )
+        if isinstance(self.logging_config, dict):
+            self.logging_config = LoggingConfig(**self.logging_config)
         if isinstance(self.model_share_config, dict):
             self.model_share_config = ModelShareConfig(**self.model_share_config)
         if isinstance(self.fault_tolerance_config, dict):
@@ -1202,6 +1234,11 @@ class EngineArgs:
         parallel_kwargs["all2all_backend"]["choices"].remove(
             PASSTHROUGH_ALL2ALL_BACKEND
         )
+        for axis in ("tensor", "prefill_context", "decode_context"):
+            parser.set_defaults(**{f"{axis}_parallel_group_sizes": {}})
+            parallel_kwargs[f"{axis}_parallel_size"].update(
+                action=_SizeOrGroupSizes, type=_SizeOrGroupSizes.parse
+            )
         parallel_group = parser.add_argument_group(
             title="ParallelConfig",
             description=ParallelConfig.__doc__,
@@ -1472,6 +1509,9 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--kv-cache-dtype-skip-layers", **cache_kwargs["kv_cache_dtype_skip_layers"]
+        )
+        cache_group.add_argument(
+            "--kv-cache-dtype-per-layer", **cache_kwargs["kv_cache_dtype_per_layer"]
         )
         cache_group.add_argument(
             "--kv-sharing-fast-prefill", **cache_kwargs["kv_sharing_fast_prefill"]
@@ -1845,6 +1885,10 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--pp-microbatch-min-tokens",
             **scheduler_kwargs["pp_microbatch_min_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--enable-prefill-progress",
+            **scheduler_kwargs["enable_prefill_progress"],
         )
         # multi-step scheduling has been removed; corresponding arguments
         # are no longer supported.
@@ -2275,6 +2319,18 @@ class EngineArgs:
         )
         return SpeculativeConfig(**self.speculative_config)
 
+    def _resolve_visible_device_ids(self) -> list[int] | None:
+        """Positions of --device-ids in the device-control env var, if known."""
+        visible = os.environ.get(current_platform.device_control_env_var)
+        if not self.device_ids or not visible:
+            return None
+        visible_ids = visible.split(",")
+        if all(i in visible_ids for i in self.device_ids):
+            return [visible_ids.index(cast(str, i)) for i in self.device_ids]
+        if all(isinstance(i, int) for i in self.device_ids):
+            return cast(list[int], self.device_ids)
+        return None
+
     def _resolve_device_ids(self) -> list[int] | None:
         if not self.device_ids:
             return None
@@ -2287,6 +2343,17 @@ class EngineArgs:
         if len(set(ids)) != len(ids):
             raise ValueError(f"--device-ids must not contain duplicates: {ids}")
         if all(isinstance(i, str) for i in ids):
+            env_var = current_platform.device_control_env_var
+            if (
+                any(cast(str, i).startswith("MIG-") for i in ids)
+                and not os.environ.get(env_var)
+                and current_platform.device_count() > 1
+            ):
+                # The slot of a MIG device does not tell which GPU it is on.
+                raise ValueError(
+                    f"Set {env_var} to select MIG devices by UUID on a machine "
+                    "with several GPUs."
+                )
             return [
                 current_platform.device_control_id_to_physical_device_id(i)
                 for i in cast(list[str], ids)
@@ -2449,6 +2516,7 @@ class EngineArgs:
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
+            kv_cache_dtype_per_layer=self.kv_cache_dtype_per_layer,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
             swa_bounded_replay=self.swa_bounded_replay,
             mamba_cache_dtype=self.mamba_cache_dtype,
@@ -2463,6 +2531,14 @@ class EngineArgs:
             kv_offloading_size=self.kv_offloading_size,
             kv_offloading_backend=self.kv_offloading_backend,
         )
+
+        if per_layer := cache_config.resolved_kv_cache_dtype_per_layer:
+            num_layers = model_config.get_total_num_hidden_layers()
+            if bad := [i for i in per_layer if i >= num_layers]:
+                raise ValueError(
+                    f"kv_cache_dtype_per_layer layer indices {bad} are out of "
+                    f"range for a model with {num_layers} layers."
+                )
 
         # TurboQuant and UltraQuant both keep boundary attention layers at the
         # native dtype, and compute those layers the same way.
@@ -2702,7 +2778,11 @@ class EngineArgs:
         parallel_config = ParallelConfig(
             pipeline_parallel_size=self.pipeline_parallel_size,
             tensor_parallel_size=self.tensor_parallel_size,
+            tensor_parallel_group_sizes=self.tensor_parallel_group_sizes,
             prefill_context_parallel_size=self.prefill_context_parallel_size,
+            prefill_context_parallel_group_sizes=(
+                self.prefill_context_parallel_group_sizes
+            ),
             data_parallel_size=self.data_parallel_size,
             data_parallel_rank=self.data_parallel_rank or 0,
             data_parallel_external_lb=data_parallel_external_lb,
@@ -2749,6 +2829,9 @@ class EngineArgs:
             worker_cls=self.worker_cls,
             worker_extension_cls=self.worker_extension_cls,
             decode_context_parallel_size=self.decode_context_parallel_size,
+            decode_context_parallel_group_sizes=(
+                self.decode_context_parallel_group_sizes
+            ),
             dcp_comm_backend=self.dcp_comm_backend,
             dcp_q_replicate=self.dcp_q_replicate,
             dcp_kv_cache_interleave_size=self.dcp_kv_cache_interleave_size,
@@ -2763,6 +2846,7 @@ class EngineArgs:
             _api_process_count=self._api_process_count,
             _api_process_rank=self._api_process_rank,
             assigned_physical_gpu_ids=self._resolve_device_ids(),
+            assigned_visible_device_ids=self._resolve_visible_device_ids(),
             enable_fault_tolerance=self.enable_fault_tolerance,
             fault_tolerance_config=self.fault_tolerance_config,
             numa_bind=self.numa_bind,
@@ -2824,6 +2908,7 @@ class EngineArgs:
                 self.long_prefill_token_threshold_adaptive
             ),
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
+            enable_prefill_progress=self.enable_prefill_progress,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
@@ -3075,6 +3160,15 @@ class EngineArgs:
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,
         )
+        if (
+            self.tensor_parallel_group_sizes
+            or self.prefill_context_parallel_group_sizes
+            or self.decode_context_parallel_group_sizes
+        ):
+            logger.info(
+                "Parallelism groups: %s",
+                {str(g): parallel_config.for_group(g) for g in ParallelGroup},
+            )
 
         return config
 
