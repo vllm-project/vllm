@@ -3611,24 +3611,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         out: torch.Tensor,
     ) -> None:
         from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
-            layer_norm_fwd,
+            rms_norm_gated_per_head,
         )
 
-        num_tokens, num_heads, head_dim = x.shape
-        assert output_gate.shape == x.shape
-        assert out.shape == x.shape
-        # A row per token, a group per head: reads the strided gate in place.
-        layer_norm_fwd(
-            x.view(num_tokens, num_heads * head_dim),
-            self.norm.weight.expand(num_heads, head_dim),
-            self.norm.bias,
+        rms_norm_gated_per_head(
+            x,
+            output_gate,
+            self.norm.weight,
             self.norm.eps,
-            z=output_gate.flatten(-2),
-            out=out.view(num_tokens, num_heads * head_dim),
-            group_size=head_dim,
-            norm_before_gate=self.norm.norm_before_gate,
-            is_rms_norm=True,
-            activation=self.norm.activation,
+            self.norm.norm_before_gate,
+            self.norm.activation,
+            bias=self.norm.bias,
+            out=out,
         )
 
     def _forward_core_fused_norm(
