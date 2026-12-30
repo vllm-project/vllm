@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The staged MoE overlaps the DP transport (all-gather and reduce-scatter, or
-the one-sided all-to-all) with the mixer and the shared experts, and in a GDP
-block's full CUDA graph the routed experts with the mixer, without changing
-the results."""
+the one-sided all-to-all) with the mixer and the shared experts, without
+changing the results."""
 
-from typing import NamedTuple
+from typing import NamedTuple, cast
 from unittest.mock import patch
 
 import pytest
@@ -31,9 +30,10 @@ from vllm.models.nemotron_shortcut.nvidia.moe import (
     NemotronShortcutMoERunner,
 )
 from vllm.models.nemotron_shortcut.nvidia.moe import runner as moe_runner
-from vllm.models.nemotron_shortcut.nvidia.moe.experts import run_experts
+from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import SdsaPagesMetadata
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from ..utils import build as _build
 from ..utils import make_config as _config
@@ -135,22 +135,7 @@ def group(dist_init, workspace_init, monkeypatch):
         yield group
 
 
-@pytest.fixture
-def experts_streams(monkeypatch) -> list[int]:
-    """The streams the dispatched routed experts are launched on."""
-    streams: list[int] = []
-
-    def spy(*args, **kwargs):
-        streams.append(torch.cuda.current_stream().cuda_stream)
-        return run_experts(*args, **kwargs)
-
-    monkeypatch.setattr(moe_runner, "run_experts", spy)
-    return streams
-
-
-def _moe(
-    dtype: torch.dtype, one_sided: bool = False, overlaps_mixer: bool = False
-) -> NemotronShortcutMoE:
+def _moe(dtype: torch.dtype, one_sided: bool = False) -> NemotronShortcutMoE:
     """A layer on the all-gather/reduce-scatter or the one-sided transport,
     sized so that BF16 may select FlashInfer's experts (the
     `FusedMoEKernel.apply` path)."""
@@ -161,7 +146,7 @@ def _moe(
         moe_shared_expert_intermediate_size=128,
     )
     with set_default_torch_dtype(dtype):
-        moe = _build(lambda: NemotronShortcutMoE(config, overlaps_mixer=overlaps_mixer))
+        moe = _build(lambda: NemotronShortcutMoE(config))
     kernel = moe.experts.routed_experts.quant_method.moe_kernel
     kernel.impl.prepare_finalize = (
         flashinfer_nvlink_one_sided.FlashInferNVLinkOneSidedPrepareAndFinalize(
@@ -173,9 +158,11 @@ def _moe(
     return moe
 
 
-def _forward(moe, routed, shared):
+def _forward(moe, routed, shared, group=None):
     """A shortcut block's stages, with a stand-in for the mixer."""
     dispatch = moe.begin_staged(routed)
+    if group is not None:
+        assert len(group.streams) == (2 if moe.runner.early_experts else 1)
     projection = shared * 0.5
     dispatch = moe.receive_staged(dispatch, (projection,))
     combine = moe.run_staged_experts(dispatch, projection)
@@ -254,28 +241,23 @@ def test_overlap_after_quantizing_matches_the_synchronous_transport(
     assert torch.cuda.current_stream().cuda_stream not in group.streams
 
 
-@pytest.mark.parametrize("overlaps_mixer", [False, True])
 @pytest.mark.parametrize("one_sided", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_full_graph_replays_the_overlap(
-    group, experts_streams, dtype, one_sided, overlaps_mixer
-):
+@pytest.mark.parametrize("early", [False, True])
+def test_full_graph_replays_the_overlap(group, dtype, early, one_sided):
     """One capture of all stages: the experts and the finish join the side
-    stream inside it. The routed experts run on the compute stream after the
-    mixer, or with `overlaps_mixer` on the side stream right after the
-    dispatch, beside the mixer."""
-    moe = _moe(dtype, one_sided, overlaps_mixer)
+    stream inside it."""
+    moe = _moe(dtype, one_sided)
     routed, shared = _inputs(moe)
     _warm_up(moe, routed, shared)
+    moe.runner.early_experts = early
     group.streams.clear()
-    experts_streams.clear()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        compute_stream = torch.cuda.current_stream().cuda_stream
-        output = _forward(moe, routed, shared)
-
-    side_stream = group.streams[0]
-    assert experts_streams == [side_stream if overlaps_mixer else compute_stream]
+        compute = torch.cuda.current_stream().cuda_stream
+        output = _forward(moe, routed, shared, group)
+    gather, combine = group.streams
+    assert gather == combine != compute
     routed.neg_()
     shared.mul_(-0.5)
 
@@ -286,48 +268,55 @@ def test_full_graph_replays_the_overlap(
     )
 
 
-@pytest.mark.parametrize("one_sided", [False, True])
-def test_full_graph_keeps_large_batches_after_the_mixer(
-    group, experts_streams, monkeypatch, one_sided
-):
-    """Above `_MAX_TOKENS_BESIDE_MIXER`, the routed experts run on the compute
-    stream after the mixer, even with `overlaps_mixer`."""
-    moe = _moe(torch.bfloat16, one_sided, overlaps_mixer=True)
-    routed, shared = _inputs(moe)
-    dp_size = moe.experts.moe_config.moe_parallel_config.dp_size
-    monkeypatch.setattr(
-        moe_runner, "_MAX_TOKENS_BESIDE_MIXER", routed.size(0) * dp_size**2 - 1
-    )
-    _warm_up(moe, routed, shared)
-    group.streams.clear()
-    experts_streams.clear()
+def test_mtp_routing_follows_rejections_on_replay(group):
+    moe = _moe(torch.bfloat16)
+    logits = torch.randn(304, moe.n_routed_experts, device="cuda", dtype=torch.float32)
+    rows = torch.zeros(300, device="cuda", dtype=torch.long)
+    moe.draft_prefill = ("draft", rows)
+    table = torch.zeros((300, 1), device="cuda", dtype=torch.int32)
+    slots = torch.arange(304, device="cuda")
+    # The routing reads only the token counts.
+    common = cast(CommonAttentionMetadata, None)
+    prefill = SdsaPagesMetadata(12, 3, table, slots, common)
+    decode = SdsaPagesMetadata(300, 1, table, slots, common)
+
+    def route(x):
+        return moe.route_logit_space(x, x, moe.top_k, True)
+
+    weights, ids = route(logits)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        compute_stream = torch.cuda.current_stream().cuda_stream
-        output = _forward(moe, routed, shared)
+    with set_forward_context({"draft": prefill}, get_current_vllm_config()):
+        route(logits)
+        with torch.cuda.graph(graph):
+            masked_weights, masked_ids = route(logits)
 
-    assert experts_streams == [compute_stream]
-    routed.neg_()
-    shared.mul_(-0.5)
+    # Decode pads 300 requests to 304 rows. No prefill mask may survive.
+    decode_graph = torch.cuda.CUDAGraph()
+    with (
+        set_forward_context({"draft": decode}, get_current_vllm_config()),
+        torch.cuda.graph(decode_graph),
+    ):
+        replay_weights, replay_ids = route(logits)
 
+    # Reject 0, 1, 2 and 0 tokens from four three-token queries.
+    rows[:4].copy_(torch.tensor([2, 4, 6, 11], device="cuda"))
     graph.replay()
+    unread = torch.ones(304, device="cuda", dtype=torch.bool)
+    unread[rows] = False
+    assert torch.equal(masked_weights, weights.masked_fill(unread[:, None], 0))
+    assert torch.equal(masked_ids, ids.masked_fill(unread[:, None], -1))
+    decode_graph.replay()
+    assert torch.equal(replay_weights, weights)
+    assert torch.equal(replay_ids, ids)
 
-    torch.testing.assert_close(
-        output, _synchronous(moe, routed, shared), atol=0, rtol=0
-    )
 
-
-@pytest.mark.parametrize("overlaps_mixer", [False, True])
 @pytest.mark.parametrize("one_sided", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_graph_pieces_join_the_dispatch_before_they_end(
-    group, dtype, one_sided, overlaps_mixer
-):
+def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype, one_sided):
     """Piecewise capture splits the stages at the mixer's attention op, here
     between the two graphs: the first must join the dispatch it forked, or
-    its capture fails. So the experts stay in the second, even with
-    `overlaps_mixer`."""
-    moe = _moe(dtype, one_sided, overlaps_mixer)
+    its capture fails."""
+    moe = _moe(dtype, one_sided)
     routed, shared = _inputs(moe)
     _warm_up(moe, routed, shared)
     pool = torch.cuda.graph_pool_handle()

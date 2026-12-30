@@ -60,6 +60,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from . import resid_fast as _resid_fast
@@ -455,7 +456,6 @@ class ShortcutMoELayer(nn.Module):
         parallel_config: ParallelConfig | None = None,
         prefix: str = "",
         wide_residual: bool = True,
-        overlaps_mixer: bool = False,
     ) -> None:
         super().__init__()
         # The MTP head reuses this block outside the residual streams, where the
@@ -482,7 +482,6 @@ class ShortcutMoELayer(nn.Module):
             quant_config=quant_config,
             parallel_config=parallel_config,
             prefix=f"{prefix}.moe",
-            overlaps_mixer=overlaps_mixer,
         )
         self.shortcut_post_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -525,6 +524,26 @@ class ShortcutMoELayer(nn.Module):
         return self.moe_residual_connection.write(streams, moe_output)
 
 
+def _supports_expert_overlap(
+    parallel: ParallelConfig | None, *, draft_mask: bool = False
+) -> bool:
+    if parallel is None or not parallel.enable_expert_parallel:
+        return False
+    dp = parallel.data_parallel_size
+    # The larger GB200 runs tested overlap with draft masking disabled.
+    sm100_dp = (2,) if draft_mask else (2, 4, 8)
+    return (
+        parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and not (parallel.use_ubatching or parallel.enable_eplb)
+        and (
+            (dp in sm100_dp and current_platform.is_device_capability(100))
+            or (dp == 4 and current_platform.is_device_capability(103))
+        )
+    )
+
+
 class ShortcutMoEAttentionLayer(ShortcutMoELayer):
     def __init__(
         self,
@@ -550,6 +569,12 @@ class ShortcutMoEAttentionLayer(ShortcutMoELayer):
         )
         self.self_attn = NemotronShortcutAttentionLayer.attention(
             config, cache_config, quant_config, f"{prefix}.self_attn", sdsa_buffers
+        )
+        # Converted SDSA can fault in KV compaction when experts run beside it.
+        self.moe.runner.early_experts = (
+            _supports_expert_overlap(parallel_config)
+            and isinstance(self.self_attn, NemotronShortcutSparseAttention)
+            and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
         )
 
     def mixer_projections(
@@ -619,15 +644,11 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
             quant_config,
             parallel_config,
             prefix=prefix,
-            # Full CUDA graphs run the routed experts beside the GDP op.
-            # Attention blocks keep them after the mixer: FlashInfer's SDSA
-            # token-sparse compact_number_kernel (<= 0.7.7) has an intra-CTA
-            # read-after-write race that a memory-heavy stream beside it exposes.
-            overlaps_mixer=True,
         )
         self.mixer = NemotronShortcutGDPMixer(
             config, model_config, cache_config, quant_config, prefix=f"{prefix}.mixer"
         )
+        self.moe.runner.early_experts = _supports_expert_overlap(parallel_config)
 
     def mixer_projections(
         self, hidden_states: torch.Tensor

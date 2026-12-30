@@ -11,10 +11,8 @@ With data parallelism on the all-gather/reduce-scatter or FlashInfer's NVLink
 one-sided all-to-all transport, the stages also take that transport off the
 compute stream. A side stream runs the routing and the dispatch while the
 mixer runs, and the combine while the caller's shared experts run; the experts
-stage and the finish wait for it. With `overlaps_mixer`, a full CUDA graph
-also runs the routed experts there, right after the dispatch, so they too
-overlap the mixer. The collectives, kernels and results are those of the
-synchronous path.
+stage and the finish wait for it. The collectives, kernels and results are
+those of the synchronous path.
 """
 
 from collections.abc import Callable, Sequence
@@ -68,12 +66,6 @@ logger = init_logger(__name__)
 
 _T = TypeVar("_T")
 
-# The routed experts run beside the mixer while the tokens across the
-# data-parallel ranks, times the number of ranks, stay within this bound. Above
-# it they run faster after the mixer (GB300, NVLink one-sided all-to-all: up to
-# 2,304 tokens at DEP16 and 4,608 at DEP8).
-_MAX_TOKENS_BESIDE_MIXER = 36864
-
 
 @dataclass
 class _Routed:
@@ -94,7 +86,7 @@ class _Routed:
 
 @dataclass
 class _Combined:
-    """Routed experts' output, kept from their launch to the finish."""
+    """Routed experts' output, kept from `run_staged_experts` to the finish."""
 
     output: torch.Tensor
     pre_transform_trunc_size: int | None
@@ -102,6 +94,7 @@ class _Combined:
     # Set while the side stream combines it into `output`: it must live
     # until the compute stream waits for that.
     fused_output: torch.Tensor | None = None
+    dispatch_inputs: tuple | None = None
 
 
 class StagedDispatch(NamedTuple):
@@ -135,6 +128,10 @@ def _launch_on_side_stream(
     side = _side_streams.get(device)
     if side is None:
         side = _side_streams[device] = torch.cuda.Stream(device)
+    if side == current_stream():
+        result = launch()
+        done.record(side)
+        return result
     done.record(current_stream())
     side.wait_event(done)
     with torch.cuda.stream(side):
@@ -169,28 +166,16 @@ class NemotronShortcutMoERunner(MoERunner):
     own input and passes their (unreduced) output to `finish_staged`.
     """
 
-    def __init__(self, *args, overlaps_mixer: bool = False, **kwargs) -> None:
+    def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         if self.shared_experts is not None:
             raise ValueError("pass the shared experts output to finish_staged")
         if self.moe_config.is_sequence_parallel:
             raise NotImplementedError("staged MoE does not support sequence parallel")
+        self.early_experts = False
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
-        # Whether the caller's mixer may run beside the routed experts.
-        self.overlaps_mixer = overlaps_mixer
-
-    def _experts_beside_mixer(self, num_tokens: int) -> bool:
-        """Whether the routed experts run beside the mixer: only in a full
-        CUDA graph, where every data-parallel rank pads to the same
-        `num_tokens`, so all ranks decide the same."""
-        dp_size = self.moe_config.moe_parallel_config.dp_size
-        return (
-            self.overlaps_mixer
-            and _capturing_full_graph()
-            and num_tokens * dp_size * dp_size <= _MAX_TOKENS_BESIDE_MIXER
-        )
 
     def _op_layer_name(self) -> _LayerNameType:
         # Always the real name: the shared "from_forward_context" counter
@@ -331,13 +316,16 @@ class NemotronShortcutMoERunner(MoERunner):
             )
             kernel = self._quant_method.moe_kernel
             assert kernel is not None
+            early = self.early_experts and _capturing_full_graph()
             if _dispatch_quantizes(kernel.fused_experts):
-                # Route and quantize on the compute stream: only the
-                # transport crosses streams.
+                # With the entire NVFP4 dispatch on the side stream, CUDA
+                # graph capture hit an illegal memory access. Keep routing
+                # and quantization together so only the transport crosses
+                # streams.
                 routed = self._route(hidden_states, router_logits, dispatch=False)
                 quantized = quantize_for_dispatch(kernel, routed.hidden_states)
 
-                def send() -> DispatchedTokens:
+                def dispatch() -> DispatchedTokens:
                     # The DP chunk sizes the collective takes.
                     with self._sequence_parallel_context():
                         return dispatch_quantized(
@@ -349,23 +337,31 @@ class NemotronShortcutMoERunner(MoERunner):
                         )
 
                 routed.tokens = _launch_on_side_stream(
-                    hidden_states.device, self._dispatch_done, send
+                    hidden_states.device, self._dispatch_done, dispatch
                 )
                 routed.quantized = quantized
             else:
-                # The mixer reads neither the routing nor the dispatch.
+                if early:
+                    # Inductor can reuse both inputs before the combine joins.
+                    hidden_states = hidden_states.clone()
+                    router_logits = router_logits.clone()
                 routed = _launch_on_side_stream(
                     hidden_states.device,
                     self._dispatch_done,
                     lambda: self._route(hidden_states, router_logits, dispatch=True),
                 )
-            routed.dispatch_pending = True
-            if self._experts_beside_mixer(hidden_states.size(0)):
+            if early:
                 assert routed.tokens is not None
-                with self._sequence_parallel_context():
-                    self._combined[slot] = self._run_dispatched_experts(
-                        routed, routed.tokens, beside_mixer=True
-                    )
+                side = _side_streams[hidden_states.device]
+                with torch.cuda.stream(side), self._sequence_parallel_context():
+                    # Keep the PDL expert kernel from starting before NCCL finishes.
+                    routed.tokens.topk_ids.new_full((1,), 1)
+                    combined = self._run_dispatched_experts(routed, routed.tokens)
+                routed.tokens = None
+                combined.dispatch_inputs = (routed, hidden_states, router_logits)
+                self._combined[slot] = combined
+            else:
+                routed.dispatch_pending = True
         else:
             routed = self._route(
                 hidden_states,
@@ -456,9 +452,6 @@ class NemotronShortcutMoERunner(MoERunner):
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
         self._routed[slot] = None
         if self._combined[slot] is not None:
-            # `begin_staged` launched them: wait only for the dispatch to have
-            # read the routing inputs, which may be freed after this op.
-            current_stream().wait_event(self._dispatch_done)
             return torch.empty_like(dependency)
         with self._sequence_parallel_context():
             if routed.tokens is None:
@@ -483,26 +476,15 @@ class NemotronShortcutMoERunner(MoERunner):
         )
 
     def _run_dispatched_experts(
-        self, routed: _Routed, tokens: DispatchedTokens, beside_mixer: bool = False
+        self, routed: _Routed, tokens: DispatchedTokens
     ) -> _Combined:
-        """Run the experts, then the combine on the side stream; with
-        `beside_mixer`, the experts too, right after the dispatch."""
+        if routed.dispatch_pending:
+            current_stream().wait_event(self._dispatch_done)
         kernel = self._quant_method.moe_kernel
         assert kernel is not None
-
-        def experts() -> torch.Tensor:
-            return run_experts(
-                kernel, self.routed_experts, tokens, self.routed_experts.activation
-            )
-
-        if beside_mixer:
-            fused_output = _launch_on_side_stream(
-                tokens.hidden_states.device, self._combine_done, experts
-            )
-        else:
-            if routed.dispatch_pending:
-                current_stream().wait_event(self._dispatch_done)
-            fused_output = experts()
+        fused_output = run_experts(
+            kernel, self.routed_experts, tokens, self.routed_experts.activation
+        )
         output = fused_output.new_empty(tokens.output_shape)
         # The caller's shared experts overlap the combine.
         _launch_on_side_stream(

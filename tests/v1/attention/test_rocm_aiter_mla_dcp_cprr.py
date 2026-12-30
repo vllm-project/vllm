@@ -41,8 +41,8 @@ def test_native_head_counts_are_used_as_is(n):
 
 
 def test_non_native_head_count_pads_up_to_the_next_native():
-    """K3 at TP8/DCP8 gathers 96 heads for the target; the kernel has no 96
-    variant, so it must run at 128, not silently fall out of the asm path."""
+    """K3 at TP8/DCP8 gathers 96 heads for the target; unless AITER reports 96
+    native it must run at 128, not silently fall out of the asm path."""
     assert _heads(96) == 128
     assert _heads(1) == 16
     assert _heads(17) == 32
@@ -116,7 +116,7 @@ def test_route_needs_gfx950(monkeypatch):
 DCP = 8
 
 
-def _build(monkeypatch, gathered_heads, segmented_supported=True):
+def _build(monkeypatch, gathered_heads, segmented_supported=True, planner=None):
     """Run the real builder __init__ on CPU at TP8/DCP8 with speculative decoding.
 
     Stubs only what needs a GPU, AITER, or a DCP group, so the route decision
@@ -166,9 +166,8 @@ def _build(monkeypatch, gathered_heads, segmented_supported=True):
             get_mla_metadata_info_v1=lambda *args, **kwargs: tuple(
                 (1, torch.int32) for _ in range(6)
             ),
-            get_mla_decode_shape_support=lambda *args, **kwargs: SimpleNamespace(
-                native=False, supported=None
-            ),
+            get_mla_decode_shape_support=planner
+            or (lambda *args, **kwargs: SimpleNamespace(native=False, supported=None)),
         ),
     )
     config = SimpleNamespace(
@@ -192,11 +191,78 @@ def _build(monkeypatch, gathered_heads, segmented_supported=True):
 
 
 def test_selects_cprr_for_k3_gathered_heads(on_gfx950, monkeypatch):
-    """K3 at TP8/DCP8 gathers 96 heads; the builder must take cprr padded to 128."""
+    """K3 at TP8/DCP8 gathers 96 heads; unless AITER's planner reports 96
+    native, the builder must take cprr padded to 128."""
     builder = _build(monkeypatch, gathered_heads=96)
     assert builder._asm_dcp_verify
     assert builder._asm_dcp_verify_heads == 128
     assert builder._num_attention_heads == 128
+
+
+def _fake_shape_support(monkeypatch, native_max_qlen=6, supported=True):
+    """AITER's planner as v0.1.27+ answers cprr queries, and the queries asked.
+    The builder's other planner queries get the same answer as in _build."""
+    asked: list[tuple] = []
+
+    def planner(num_heads, qlen, q_dtype, kv_dtype, **kwargs):
+        if not kwargs.get("cp_round_robin"):
+            return SimpleNamespace(native=False, supported=None)
+        asked.append((num_heads, qlen, q_dtype, kv_dtype, kwargs))
+        return SimpleNamespace(native=qlen <= native_max_qlen, supported=supported)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter",
+        SimpleNamespace(
+            dtypes=SimpleNamespace(fp8="fp8"), get_mla_decode_shape_support=planner
+        ),
+    )
+    return planner, asked
+
+
+@pytest.mark.parametrize("supported", [True, None], ids=["asm", "opus"])
+def test_selects_native_96_when_aiter_reports_it(on_gfx950, monkeypatch, supported):
+    """The fp8 cprr kernel runs 96 heads unpadded where AITER plans it native,
+    which skips the 96 -> 128 query pad and a quarter of the kernel's heads."""
+    planner, _ = _fake_shape_support(monkeypatch, supported=supported)
+    builder = _build(monkeypatch, gathered_heads=96, planner=planner)
+    assert builder._asm_dcp_verify
+    assert builder._asm_dcp_verify_heads == 96
+    assert builder._num_attention_heads == 96
+
+
+def test_native_96_asks_every_cprr_qlen(monkeypatch):
+    _, asked = _fake_shape_support(monkeypatch)
+    assert rocm_aiter_mla._aiter_native_fp8_cprr(96, "fp8", 6, DCP)
+    cprr = dict(return_lse=True, cp_world_size=DCP, cp_round_robin=True)
+    assert asked == [(96, q, "fp8", "fp8", cprr) for q in range(MIN_QLEN, 7)]
+
+
+@pytest.mark.parametrize(
+    "heads,kv_cache_dtype,max_qlen,native_max_qlen,supported",
+    [
+        (96, "fp8", 7, 6, True),  # AITER folds 96 heads past qlen 6
+        (96, "fp8", 5, 6, False),  # planned native, but no kernel
+        (96, "auto", 5, 6, True),  # bf16 KV is not probed
+        (112, "fp8", 5, 6, True),  # only 96 is probed
+    ],
+)
+def test_native_96_keeps_padding_otherwise(
+    monkeypatch, heads, kv_cache_dtype, max_qlen, native_max_qlen, supported
+):
+    _fake_shape_support(monkeypatch, native_max_qlen, supported)
+    assert not rocm_aiter_mla._aiter_native_fp8_cprr(
+        heads, kv_cache_dtype, max_qlen, DCP
+    )
+
+
+def test_native_96_needs_aiter_shape_planner(monkeypatch):
+    """Builds before get_mla_decode_shape_support keep padding: some of them
+    reject 96-head metadata on the OPUS route."""
+    monkeypatch.setitem(
+        sys.modules, "aiter", SimpleNamespace(dtypes=SimpleNamespace(fp8="fp8"))
+    )
+    assert not rocm_aiter_mla._aiter_native_fp8_cprr(96, "fp8", 5, DCP)
 
 
 @pytest.mark.parametrize(
