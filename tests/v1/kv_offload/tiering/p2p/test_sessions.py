@@ -615,6 +615,34 @@ class TestConnectHandshake:
         session.poll()
         assert session.ready
 
+    def test_replacement_connect_clears_stale_ready(self):
+        """A live replacement ConnectMsg resets ready until the live ack."""
+        session, conn, transport = _make_session()
+        stale = _peer_connect_msg()
+        stale[ConnectMsg.AGENT_METADATA] = b"stale"
+        conn.enqueue(stale)
+        conn.enqueue(
+            {TYPE_KEY: ConnectAckMsg.TYPE, ConnectAckMsg.PEER_ID: "peer:8000"}
+        )
+        session.poll()
+        assert session.ready
+
+        live = _peer_connect_msg()
+        live[ConnectMsg.AGENT_METADATA] = b"live"
+        conn.enqueue(live)
+        session.poll()
+        assert conn.alive
+        assert not session.ready
+        assert transport._remote_peers["peer:8000"][ConnectMsg.AGENT_METADATA] == (
+            b"live"
+        )
+
+        conn.enqueue(
+            {TYPE_KEY: ConnectAckMsg.TYPE, ConnectAckMsg.PEER_ID: "peer:8000"}
+        )
+        session.poll()
+        assert session.ready
+
     def test_connect_ack_makes_session_ready(self):
         """Session.ready becomes True after ConnectAckMsg."""
         session, conn, _ = _make_session()

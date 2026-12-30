@@ -742,11 +742,17 @@ class TestZmqReconnect:
             conn = transport_b.connect(peer_a)
             stale = dealer(1, 0)
             _send(stale, 1)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not conn._inbox:
+                transport_b.poll()
+                time.sleep(0.005)
+            assert conn._inbox == [{"n": 1}], "stale opener never reached the inbox"
+
             live = _reply_dealer(ctx, peer_a, port_b, 1, 1, conn._own_dealer)
             _send(live, 2)
-            # Let both frames reach the ROUTER before polling so the stale
-            # opener is still buffered when the reply takes over.
-            time.sleep(0.05)
+            poller = zmq.Poller()
+            poller.register(transport_b._router, zmq.POLLIN)
+            assert poller.poll(2000), "reply never reached the ROUTER"
             transport_b.poll()
             assert conn.recv() == [{"n": 2}]
         finally:

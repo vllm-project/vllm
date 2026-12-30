@@ -767,8 +767,7 @@ class P2PSession:
             self._transport.remove_remote_peer(self.peer_id)
         self._pending_registration = None
         self._peer_registered = False
-        if not had_registration:
-            self._send_ready = False
+        self._send_ready = False
 
     def _on_connect_ack(self) -> None:
         if self._queued:
