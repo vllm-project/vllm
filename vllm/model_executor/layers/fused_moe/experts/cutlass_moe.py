@@ -171,7 +171,7 @@ def run_cutlass_moe_fp8(
         )
         mm2_out = _resize_cache(workspace2, (M * topk, K))
 
-    use_pairs = False
+    paired_gemm = None
     if use_batched_format:
         assert expert_num_tokens is not None
 
@@ -221,7 +221,7 @@ def run_cutlass_moe_fp8(
             from . import sm90_fp8
 
             # Dynamic MM2 scales have the same FP32 per-row layout as MM1.
-            use_pairs = sm90_fp8.supports(
+            if sm90_fp8.supports(
                 mm1_out,
                 a1q,
                 w1,
@@ -237,8 +237,9 @@ def run_cutlass_moe_fp8(
                 w2_scale,
                 expert_first_token_offset,
                 down=True,
-            )
-        if not use_pairs:
+            ):
+                paired_gemm = sm90_fp8.run
+        if paired_gemm is None:
             problem_sizes1 = torch.empty((local_E, 3), dtype=torch.int32, device=device)
             problem_sizes2 = torch.empty_like(problem_sizes1)
             # Swapping A/B reduces padding for small groups.
@@ -256,8 +257,8 @@ def run_cutlass_moe_fp8(
         # rows. The dynamic per-tensor scale of act_out reduces over every row.
         mm1_out.fill_(0)
 
-    if use_pairs:
-        sm90_fp8.run(
+    if paired_gemm is not None:
+        paired_gemm(
             mm1_out,
             a1q,
             w1,
@@ -293,8 +294,8 @@ def run_cutlass_moe_fp8(
         act_out, a2_scale, use_per_token_if_dynamic=per_act_token, output=quant_out
     )
 
-    if use_pairs:
-        sm90_fp8.run(
+    if paired_gemm is not None:
+        paired_gemm(
             mm2_out,
             a2q,
             packed_w2,
@@ -475,22 +476,28 @@ class CutlassExpertsFp8(CutlassExpertsFp8Base):
     kept_constants = (*CutlassExpertsFp8Base.kept_constants, "packed_w2")
 
     def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
+        if envs.VLLM_SM90_FP8_EXPERT_PAIRS:
+            self.packed_w2 = self._prepare_packed_w2(layer)
+        super().keep_constants(layer, prefix)
+
+    def _prepare_packed_w2(self, layer: torch.nn.Module) -> torch.Tensor | None:
         cfg = self.moe_config
-        if (
-            envs.VLLM_SM90_FP8_EXPERT_PAIRS
-            and cfg.tp_size == cfg.ep_size == 1
-            and not cfg.moe_parallel_config.enable_eplb
-            and not cfg.is_lora_enabled
-            and cfg.experts_per_token == 8
-            and self.per_act_token_quant
-            and self.per_out_ch_quant
-            and self.out_dtype == torch.bfloat16
-            and layer.w13_weight.shape == (128, 1408, 2816)
-        ):
+        if cfg.tp_size != 1 or cfg.ep_size != 1 or cfg.moe_parallel_config.enable_eplb:
+            reason = "requires TP=1, EP=1 and EPLB disabled"
+        elif cfg.is_lora_enabled:
+            reason = "LoRA is not supported"
+        elif cfg.experts_per_token != 8 or layer.w13_weight.shape != (128, 1408, 2816):
+            reason = "requires top-8 routing and w13 shape (128, 1408, 2816)"
+        elif not self.per_act_token_quant or not self.per_out_ch_quant:
+            reason = "requires per-token activation and per-channel weight scales"
+        elif self.out_dtype != torch.bfloat16:
+            reason = "requires BF16 output"
+        else:
             from . import sm90_fp8
 
-            self.packed_w2 = sm90_fp8.prepare(layer.w2_weight)
-        super().keep_constants(layer, prefix)
+            return sm90_fp8.prepare(layer.w2_weight)
+        logger.warning_once("SM90 FP8 expert pairs: %s; using CUTLASS.", reason)
+        return None
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:

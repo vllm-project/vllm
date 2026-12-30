@@ -8,7 +8,11 @@ from pathlib import Path
 
 import torch
 
+from vllm.logger import init_logger
+
 from .codegen import DOWN, UP, Projection, source
+
+logger = init_logger(__name__)
 
 
 def _check(rc: int) -> None:
@@ -32,7 +36,7 @@ def _context() -> int:
 
 
 @cache
-def _compile(name: str, down: bool) -> bytes:
+def _compile(name: str, down: bool) -> bytes | None:
     from cuda.bindings import nvrtc
 
     def checked(result):
@@ -52,7 +56,21 @@ def _compile(name: str, down: bool) -> bytes:
         if int(rc[0]):
             log = b" " * checked(nvrtc.nvrtcGetProgramLogSize(prog))
             checked(nvrtc.nvrtcGetProgramLog(prog, log))
-            raise RuntimeError(f"NVRTC {name}: {log.decode(errors='replace')}")
+            if rc[0] not in (
+                nvrtc.nvrtcResult.NVRTC_ERROR_INVALID_OPTION,
+                nvrtc.nvrtcResult.NVRTC_ERROR_COMPILATION,
+            ):
+                raise RuntimeError(
+                    f"NVRTC {name}: {rc[0]}: {log.decode(errors='replace')}"
+                )
+            logger.warning_once(
+                "SM90 FP8 expert pairs: NVRTC could not compile %s (%s); "
+                "using CUTLASS. %s",
+                name,
+                rc[0],
+                log.rstrip(b"\0").decode(errors="replace"),
+            )
+            return None
         cubin = b" " * checked(nvrtc.nvrtcGetCUBINSize(prog))
         checked(nvrtc.nvrtcGetCUBIN(prog, cubin))
         return cubin
@@ -62,7 +80,7 @@ def _compile(name: str, down: bool) -> bytes:
 
 @cache
 def _kernel(context: int, projection: Projection | None):
-    """CUDA function handles belong to the context, not just the ordinal."""
+    """Cache handles and unsupported builds per context, not per layer."""
     from cuda.bindings import driver as cu
 
     if torch.cuda.is_current_stream_capturing():
@@ -70,6 +88,8 @@ def _kernel(context: int, projection: Projection | None):
     d = _driver()
     name = "expert" if projection else "plan"
     binary = _compile(name, projection == DOWN)
+    if binary is None:
+        return None
     module, fn = ct.c_void_p(), ct.c_void_p()
     _check(d.cuModuleLoadData(ct.byref(module), binary))
     _check(d.cuModuleGetFunction(ct.byref(fn), module, name.encode()))
@@ -84,10 +104,19 @@ def _kernel(context: int, projection: Projection | None):
             return value.value
 
         # setmaxnreg redistributes the CTA's register budget as 40/232/232.
-        regs = (get(attr.CU_FUNC_ATTRIBUTE_NUM_REGS) + 7) // 8 * 8 * 384
+        per_thread = get(attr.CU_FUNC_ATTRIBUTE_NUM_REGS)
+        regs = (per_thread + 7) // 8 * 8 * 384
         threads = get(attr.CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
         if not (40 + 2 * 232) * 128 <= regs <= 65536 or threads < 384:
-            raise RuntimeError(f"Unsafe SM90 FP8 launch: {regs=} {threads=}")
+            _check(d.cuModuleUnload(module))
+            logger.warning_once(
+                "SM90 FP8 expert pairs: incompatible NVRTC %s kernel "
+                "(%d registers/thread, max %d threads/block); using CUTLASS.",
+                "down" if projection.down else "up",
+                per_thread,
+                threads,
+            )
+            return None
     return fn
 
 
@@ -110,13 +139,25 @@ def prepare(w: torch.Tensor) -> torch.Tensor | None:
         and w.shape == (128, 2816, 704)
         and w.dtype == torch.float8_e4m3fn
     ):
+        logger.warning_once(
+            "SM90 FP8 expert pairs require contiguous CUDA E4M3 down weights "
+            "of shape (128, 2816, 704); using CUTLASS."
+        )
         return None
     gpu = torch.cuda.get_device_properties(w.device)
     if (gpu.major, gpu.minor, gpu.multi_processor_count) != (9, 0, 132):
+        logger.warning_once(
+            "SM90 FP8 expert pairs require a 132-SM Hopper GPU; "
+            "found %s with %d SMs, using CUTLASS.",
+            gpu.name,
+            gpu.multi_processor_count,
+        )
         return None
     with torch.accelerator.device_index(w.device.index):
+        ctx = _context()
         for projection in (None, UP, DOWN):
-            _kernel(_context(), projection)
+            if _kernel(ctx, projection) is None:
+                return None
         return pack_w2(w)
 
 
@@ -200,6 +241,10 @@ def run(y, x, w, xs, ws, offsets, *, down: bool) -> None:
         lists, tiles = scratch[: 132 * 4], scratch[132 * 4 :]
         ctx = _context()
         plan, expert = _kernel(ctx, None), _kernel(ctx, s)
+        if plan is None or expert is None:
+            raise RuntimeError(
+                "SM90 FP8 experts unavailable in the current CUDA context"
+            )
         raw, base = _maps(x, w, s)
         launch = _driver().cuLaunchKernel
         handle = ct.c_void_p(stream.cuda_stream)

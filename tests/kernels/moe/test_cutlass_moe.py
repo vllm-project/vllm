@@ -1116,6 +1116,17 @@ def test_sm90_fp8_expert_pairs(monkeypatch, workspace_init):
             graph.replay()
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+            if tokens == 7168:
+                # Unequal loads among active experts, including the last expert.
+                # Replay with fractional E4M3 inputs in the same graph buffers.
+                ids[:-1:3, -1] = 8
+                ids[:-1:7, -2] = e - 1
+                x.copy_(torch.randn(tokens, k, device="cuda"))
+                original.apply(expected, *args)
+                actual.fill_(float("nan"))
+                graph.replay()
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
 
 @pytest.mark.parametrize("m,n,k,topk", [(1, 8192, 5120, 31)])
 @pytest.mark.parametrize("e", [128])

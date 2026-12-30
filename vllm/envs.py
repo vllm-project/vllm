@@ -1793,7 +1793,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Allow use of DeepGemm kernels for fused moe ops.
     "VLLM_USE_DEEP_GEMM": lambda: bool(int(os.getenv("VLLM_USE_DEEP_GEMM", "1"))),
-    # Opt into paired-CTA SM90 FP8 projections with an extra packed down weight.
+    # Accelerate DiffusionGemma FP8 experts on 132-SM Hopper GPUs with
+    # --moe-backend cutlass. Packed weights cost 7.09 GiB across 30 layers.
     "VLLM_SM90_FP8_EXPERT_PAIRS": lambda: bool(
         int(os.getenv("VLLM_SM90_FP8_EXPERT_PAIRS", "0"))
     ),
