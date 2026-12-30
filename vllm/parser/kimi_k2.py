@@ -351,9 +351,10 @@ class KimiK2Parser(ParserEngine):
         rewriter = self._arg_rewriters.get(idx)
         return (rewriter.flush() or None) if rewriter else None
 
-    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+    def _fix_arg_types(self, args_json: str, func_name: str, streamed: str = "") -> str:
         rewriter = self._new_rewriter(func_name)
-        return rewriter.feed(args_json) + rewriter.flush()
+        fixed = rewriter.feed(args_json) + rewriter.flush()
+        return fixed if fixed.startswith(streamed) else args_json
 
     @staticmethod
     def _extract_tool_id_and_name(header: str | None) -> tuple[str | None, str | None]:

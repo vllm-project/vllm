@@ -2362,6 +2362,13 @@ def test_kimi_streaming_matches_non_streaming(raw_args, expected, size, mock_req
     assert streamed == _kimi_non_streamed(raw_args, mock_request).function.arguments
 
 
+def test_kimi_coercion_preserves_streamed_prefix():
+    parser = _kimi_parser(_KIMI_TOOLS)
+    raw = '{"count":"3"}'
+    assert parser._fix_arg_types(raw, "run", streamed='{"count":') == '{"count":3}'
+    assert parser._fix_arg_types(raw, "run", streamed='{"count":"') == raw
+
+
 @pytest.mark.parametrize("size", [1, 5])
 def test_kimi_streaming_without_tool_schema_keeps_value_types(size, mock_request):
     raw_args = '{"count":"3","nested":{"a":[1,2]},"n":12}'
