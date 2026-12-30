@@ -73,11 +73,10 @@ def events(server: ModelServer) -> list[str]:
 class FakeMemory:
     """Stands in for NVML and psutil, with 100 bytes of host memory and of
     device 0. A model takes its share of the device while awake and `asleep`
-    bytes of it while asleep, when a level 1 sleep also holds `backup` bytes of
-    host memory. `other` bytes are in use by other processes."""
+    bytes of it while asleep. `other` bytes are in use by other processes."""
 
-    def __init__(self, manager: SwapManager, asleep: int = 0, backup: int = 0):
-        self.manager, self.asleep, self.backup = manager, asleep, backup
+    def __init__(self, manager: SwapManager, asleep: int = 0):
+        self.manager, self.asleep = manager, asleep
         self.other = {swap.HOST: 0, "0": 0}
 
     def __call__(self, devices: frozenset[str] | None) -> dict[str, tuple[int, int]]:
@@ -86,10 +85,9 @@ class FakeMemory:
             pid_file = Path(server.uds + ".pid")
             if pid_file.exists() and psutil.pid_exists(int(pid_file.read_text())):
                 sleeps = [e.startswith("POST /sleep") for e in events(server)]
-                asleep = sleeps[::-1].index(True) == 0 if any(sleeps) else False
+                asleep = any(sleeps) and sleeps[::-1].index(True) == 0
                 awake = round((server.utilization or 1) * 100)
                 used["0"] += self.asleep if asleep else awake
-                used[swap.HOST] += self.backup if asleep else 0
         return {key: (100 - bytes_used, 100) for key, bytes_used in used.items()}
 
 
@@ -274,6 +272,21 @@ async def test_models_are_listed_and_routed_by_every_served_name():
         )
 
 
+async def test_multipart_request_is_routed_by_its_model_field():
+    async with swap_app(MODEL_A, MODEL_B) as (manager, client):
+        response = await client.post(
+            "/v1/audio/transcriptions",
+            data={"model": "model-b"},
+            files={"file": ("audio.wav", b"sound")},
+        )
+
+        assert response.json() == {
+            "served_by": "model-b",
+            "model": "model-b",
+            "upload": "sound",
+        }
+
+
 async def test_dev_endpoints_of_children_are_not_reachable():
     async with swap_app(MODEL_A) as (manager, client):
         for path in (b"/collective_rpc", b"//collective_rpc", b"/v1/../sleep"):
@@ -356,9 +369,12 @@ async def test_sleeping_model_is_kept_while_model_without_a_share_is_loaded(
         assert manager.servers[0].state is ModelState.SLEEPING
 
 
-async def test_model_stays_asleep_without_the_memory_to_wake_up(
+async def test_model_is_loaded_again_if_it_cannot_get_back_its_memory(
     monkeypatch: pytest.MonkeyPatch,
 ):
+    """A sleeping model whose memory was taken meanwhile cannot wake up. It
+    is loaded again, which succeeds or fails by what is free, rather than
+    left asleep until that exact amount is free again."""
     models = [
         {"serve": {"model": name, "gpu-memory-utilization": 0.9}}
         for name in ("model-a", "model-b")
@@ -371,29 +387,10 @@ async def test_model_stays_asleep_without_the_memory_to_wake_up(
         await client.post(CHAT, json={"model": "model-b"})
 
         memory.other["0"] = 50
-        assert (await client.post(CHAT, json={"model": "model-a"})).status_code == 503
-        assert a.state is ModelState.SLEEPING
-
-        memory.other["0"] = 0
         assert (await client.post(CHAT, json={"model": "model-a"})).status_code == 200
-        assert events(a).count("start") == 1
-
-
-async def test_model_is_stopped_if_its_sleep_does_not_fit_in_host_memory(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    async with swap_app(MODEL_A, MODEL_B) as (manager, client):
-        memory = FakeMemory(manager, backup=30)
-        monkeypatch.setattr(swap, "free_memory", memory)
-        a = manager.servers[0]
-        for name in ("model-a", "model-b", "model-a"):
-            await client.post(CHAT, json={"model": name})
-        assert events(a).count("POST /sleep?level=1") == 1
-
-        memory.other[swap.HOST] = 80
-        await client.post(CHAT, json={"model": "model-b"})
-        assert a.state is ModelState.UNLOADED
-        assert events(a).count("POST /sleep?level=1") == 1
+        assert [e for e in events(a) if e in ("start", "POST /wake_up")] == [
+            "start"
+        ] * 2
 
 
 async def test_api_key_cannot_be_skipped_with_an_unnormalized_path():
@@ -419,3 +416,40 @@ async def test_requests_beyond_100_reach_an_awake_model_at_once():
 
         await a.session.post("/release")
         assert {r.status_code for r in await asyncio.gather(*held)} == {200}
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+async def test_model_is_released_if_client_is_gone_before_the_response(
+    spec_version: str,
+):
+    """A client that gave up while its model was loading must not leave the
+    model busy, or no other model could ever replace it."""
+    async with swap_app(MODEL_A, MODEL_B) as (manager, client):
+        messages = [
+            {"type": "http.request", "body": b'{"model": "model-a"}'},
+            {"type": "http.disconnect"},
+        ]
+
+        async def receive() -> dict:
+            return messages.pop(0) if len(messages) > 1 else messages[0]
+
+        async def send(message: dict) -> None:
+            raise OSError("client disconnected")
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": spec_version},
+            "method": "POST",
+            "path": CHAT,
+            "raw_path": CHAT.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json")],
+        }
+        with contextlib.suppress(Exception):
+            await build_swap_app(manager, [])(scope, receive, send)
+
+        assert manager.servers[0].in_flight == 0
+        async with asyncio.timeout(10):
+            response = await client.post(CHAT, json={"model": "model-b"})
+        assert response.status_code == 200

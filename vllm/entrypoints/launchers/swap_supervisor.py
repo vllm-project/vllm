@@ -22,7 +22,7 @@ import sys
 import tempfile
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Literal
@@ -34,6 +34,7 @@ import yaml
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import Receive, Scope, Send
 
 import vllm.envs as envs
 from vllm.entrypoints.serve.engine.protocol import ModelCard, ModelList
@@ -42,13 +43,13 @@ from vllm.entrypoints.serve.exception_handling.error_response import (
 )
 from vllm.entrypoints.serve.middleware.authenticate import AuthenticationMiddleware
 from vllm.logger import init_logger
+from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
+from .dp_supervisor import CHILD_EXIT_GRACE_S
 from .launcher import NoSignalServer
 
 logger = init_logger(__name__)
 
-# Time a child gets to exit after SIGTERM before its process group is killed.
-CHILD_EXIT_GRACE_S = 30.0
 IDLE_CHECK_INTERVAL_S = 1.0
 SERVE_COMMAND = [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve"]
 # Key of the host's memory in memory readings, next to the device IDs.
@@ -147,9 +148,11 @@ class ModelServer:
             ["--config", self._config_path]
         )
         validate_parsed_serve_args(args)
-        if args.grpc or args.headless:
-            raise ValueError("vllm swap needs each model to run an HTTP server")
-        self.model: str = args.model_tag or args.model
+        if "model" not in config.serve:
+            raise ValueError("vllm swap needs a `model` under each `serve`")
+        if args.grpc or args.headless or args.data_parallel_multi_port_external_lb:
+            raise ValueError("vllm swap needs each model to run one HTTP server")
+        self.model: str = args.model
         self.names: list[str] = [
             *(args.served_model_name or [self.model]),
             *(module.name for module in args.lora_modules or []),
@@ -166,11 +169,18 @@ class ModelServer:
         self.awake_since = 0.0
         self.last_used = 0.0
         self.failure: tuple[float, Exception] | None = None
-        # Bytes of host memory that the last load took, and of host and device
-        # memory that the last sleep took (negative where it released memory).
+        # Bytes of host memory that the last load took, and of each device's
+        # memory that the last sleep released.
         self.load_host_memory = 0
-        self.sleep_memory: dict[str, int] = {}
+        self.released: dict[str, int] = {}
         self._asleep = False
+        # As for the servers of the DP supervisor.
+        self._exit_timeout = CHILD_EXIT_GRACE_S + (
+            get_engine_process_shutdown_timeout(
+                args.shutdown_timeout, args.shutdown_timeout
+            )
+            or 0
+        )
         self._process: asyncio.subprocess.Process | None = None
         self._session: aiohttp.ClientSession | None = None
 
@@ -285,8 +295,9 @@ class ModelServer:
             return
         try:
             if process.returncode is None and not asleep:
-                process.terminate()
-                await asyncio.wait_for(process.wait(), CHILD_EXIT_GRACE_S)
+                with contextlib.suppress(ProcessLookupError):
+                    process.terminate()
+                await asyncio.wait_for(process.wait(), self._exit_timeout)
         except TimeoutError:
             logger.warning("%s did not exit; force killing", self.names[0])
         finally:
@@ -389,21 +400,14 @@ class SwapManager:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _make_room(
-        self,
-        server: ModelServer,
-        needs: dict[str, int],
-        keep: list[ModelServer] | None = None,
-    ) -> bool:
+    async def _make_room(self, server: ModelServer, needs: dict[str, int]) -> bool:
         """Stop sleeping models, least recently used first, until `needs`
         bytes of memory are free for `server`. Returns whether they are."""
         sleeping = sorted(
             (
                 s
                 for s in self.servers
-                if s.state is ModelState.SLEEPING
-                and s is not server
-                and s not in (keep or ())
+                if s.state is ModelState.SLEEPING and s is not server
             ),
             key=lambda s: s.last_used,
         )
@@ -422,31 +426,28 @@ class SwapManager:
             sleeping.remove(holder)
             await holder.stop()
 
-    async def _sleep(self, server: ModelServer, evictions: list[ModelServer]) -> None:
-        """Put `server` to sleep. It is stopped instead if the host memory
-        that its last level 1 sleep took cannot be freed."""
-        needs = {HOST: server.sleep_memory.get(HOST, 0)}
-        if server.config.sleep_level == 1 and not await self._make_room(
-            server, needs, keep=evictions
-        ):
-            return await server.stop()
+    async def _sleep(self, server: ModelServer) -> None:
         before = free_memory(server.devices)
         await server.sleep()
         after = free_memory(server.devices)
-        server.sleep_memory = {
-            k: before[k][0] - after[k][0] for k in before.keys() & after.keys()
+        server.released = {
+            k: after[k][0] - before[k][0]
+            for k in before.keys() & after.keys()
+            if k != HOST
         }
 
     async def _wake(self, server: ModelServer) -> None:
-        """Wake `server` up, or load it, after freeing the memory it takes:
-        what its sleep released or, to load, the host memory of its last load
-        and the share of each device that it sets."""
+        """Wake `server` up after freeing the memory that its sleep released,
+        or load it after freeing the host memory that its last load took and
+        the share of each device that it sets."""
         if server.running:
-            needs = {k: -n for k, n in server.sleep_memory.items() if k != HOST}
-            if not await self._make_room(server, needs):
-                server.state = ModelState.SLEEPING
-                raise RuntimeError(f"Not enough memory to wake up {server.names[0]}")
-            return await server.wake()
+            if await self._make_room(server, server.released):
+                return await server.wake()
+            logger.warning(
+                "%s cannot get back the memory it released; loading it again",
+                server.names[0],
+            )
+            await server.stop()
         needs = {HOST: server.load_host_memory}
         if server.utilization is not None:
             needs |= {
@@ -466,7 +467,7 @@ class SwapManager:
         failure = None
         try:
             for server in evictions:
-                await self._sleep(server, evictions)
+                await self._sleep(server)
             if target is not None:
                 await self._wake(target)
         except Exception as e:
@@ -486,7 +487,8 @@ class SwapManager:
             server.queue.append(arrived)
             try:
                 while True:
-                    server.reap()
+                    for other in self.servers:
+                        other.reap()
                     if server.failure is not None and server.failure[0] >= arrived:
                         raise server.failure[1]
                     if server.state is ModelState.AWAKE:
@@ -500,6 +502,7 @@ class SwapManager:
                 server.in_flight += 1
             finally:
                 server.queue.remove(arrived)
+                self._cond.notify_all()
         try:
             yield
         finally:
@@ -550,14 +553,40 @@ def _error(message: str, err_type: str, status: HTTPStatus) -> JSONResponse:
 
 async def _requested_model(request: Request) -> str | None:
     """The `model` of a JSON or multipart (audio upload) request."""
-    body: Any = None
+    model = None
     if request.headers.get("content-type", "").startswith("multipart/form-data"):
-        body = await request.form()
+        async with request.form() as form:
+            model = form.get("model")
     else:
         with contextlib.suppress(ValueError):
             body = json.loads(await request.body())
-    model = body.get("model") if hasattr(body, "get") else None
+            model = body.get("model") if isinstance(body, dict) else None
     return model if isinstance(model, str) else None
+
+
+class _ForwardedResponse(StreamingResponse):
+    """The response of a model server, which stays in use until the client
+    has the response or is gone, also if that is before the body is read."""
+
+    def __init__(
+        self, stack: contextlib.AsyncExitStack, upstream: aiohttp.ClientResponse
+    ):
+        self._stack = stack
+        super().__init__(
+            upstream.content.iter_any(),
+            status_code=upstream.status,
+            headers={
+                k: v
+                for k, v in upstream.headers.items()
+                if k.lower() not in _HOP_BY_HOP_HEADERS
+            },
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._stack.aclose()
 
 
 def build_swap_app(manager: SwapManager, api_keys: list[str]) -> FastAPI:
@@ -596,15 +625,15 @@ def build_swap_app(manager: SwapManager, api_keys: list[str]) -> FastAPI:
                 HTTPStatus.NOT_FOUND,
             )
 
-        headers = {
-            k: v for k, v in request.headers.items() if k not in _HOP_BY_HOP_HEADERS
-        }
+        headers = [
+            (k, v) for k, v in request.headers.items() if k not in _HOP_BY_HOP_HEADERS
+        ]
         stack = contextlib.AsyncExitStack()
         try:
             await stack.enter_async_context(manager.use(server))
             upstream = await stack.enter_async_context(
                 server.session.post(
-                    path, params=request.query_params, data=body, headers=headers
+                    path, params=request.url.query, data=body, headers=headers
                 )
             )
         except Exception:
@@ -616,20 +645,7 @@ def build_swap_app(manager: SwapManager, api_keys: list[str]) -> FastAPI:
                 HTTPStatus.SERVICE_UNAVAILABLE,
             )
 
-        async def stream() -> AsyncIterator[bytes]:
-            async with stack:
-                async for chunk in upstream.content.iter_any():
-                    yield chunk
-
-        return StreamingResponse(
-            stream(),
-            status_code=upstream.status,
-            headers={
-                k: v
-                for k, v in upstream.headers.items()
-                if k.lower() not in _HOP_BY_HOP_HEADERS
-            },
-        )
+        return _ForwardedResponse(stack, upstream)
 
     return app
 

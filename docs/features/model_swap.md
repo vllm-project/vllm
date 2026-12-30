@@ -113,18 +113,18 @@ change fail:
   GPUs must have that share free. A model that does not set it takes what is
   free.
 - **Before waking a model up**, its GPUs must have free what its sleep released.
-  If they do not, for example because another program took the memory, the
-  model stays asleep and its requests fail with status 503 until they do.
-- **Host memory** is checked from the second time on: a load needs what the
-  model's last load took, and a level 1 sleep what its last sleep took.
+  If that cannot be freed, for example because another program took the
+  memory, the model is stopped and loaded again.
+- **Host memory** is checked from a model's second load on, which needs what
+  its last load took.
 
 To make room, sleeping models are stopped, least recently used first, until
 enough is free. A sleeping model still holds the part of its GPU memory that
 Sleep Mode does not release, such as its CUDA context and captured CUDA graphs
 (about 0.6 GiB for a 135M-parameter model), and with `sleep-level: 1` a copy
-of its weights in host memory. Stopping it frees both, and it is loaded from
-scratch when it is next requested. A model whose level 1 sleep would still not
-fit in host memory is stopped instead of put to sleep.
+of its weights in host memory, which its first sleep makes and it keeps while
+awake. Stopping it frees both, and it is loaded from scratch when it is next
+requested.
 
 Sleeping models are therefore kept for as long as their memory is not needed,
 so that they wake up quickly, and no longer. To never keep a model asleep, set
@@ -159,5 +159,10 @@ The next request tries again.
   it is started with `VLLM_SERVER_DEV_MODE=1` itself.
 - Free GPU memory is read through NVML. On other GPUs, only the configured
   shares are accounted for, and sleeping models are not stopped to make room.
-- The host memory that a model needs is not known before its first load and
-  its first sleep.
+- The host memory that a model needs is not known before its first load, and
+  the copy of its weights that its first level 1 sleep makes is not checked
+  against the free host memory.
+- One model at a time is loaded, woken up or put to sleep, also when the
+  models are on different GPUs. Requests for models that are awake are not
+  held up.
+- `vllm swap` has no options for TLS or CORS.

@@ -45,7 +45,11 @@ def main() -> None:
         return web.Response()
 
     async def inference(request: web.Request) -> web.StreamResponse:
-        body = await request.json()
+        if request.content_type == "application/json":
+            body = await request.json()
+        else:
+            form = await request.post()
+            body = {"model": form["model"], "upload": form["file"].file.read().decode()}
         log(f"POST {request.path}")
         if body.get("crash"):
             os._exit(1)
@@ -53,7 +57,10 @@ def main() -> None:
             await released.wait()
             log("released")
         if not body.get("stream"):
-            return web.json_response({"served_by": model, "model": body["model"]})
+            reply = {"served_by": model, "model": body["model"]}
+            return web.json_response(
+                reply | {k: body[k] for k in body.keys() & {"upload"}}
+            )
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
         for chunk in (f"data: {model}\n\n", "data: [DONE]\n\n"):
