@@ -140,7 +140,8 @@ def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(120),
     reason="SM120 BF16 fallback tiles",
 )
 def test_sm120_bf16_fallback_batch_invariance():
@@ -241,8 +242,9 @@ def test_sm120_generic_matmul_config_fallback(mock_cuda_capability, minor):
     )
 
 
-def test_generic_matmul_config_skips_ada(mock_cuda_capability):
-    mock_cuda_capability(8, 9)
+def test_generic_matmul_config_is_bf16_only_and_family_only(mock_cuda_capability):
+    # SM100 has tuned shapes but no generic fallback.
+    mock_cuda_capability(10, 0)
     default = {"BLOCK_SIZE_M": 128}
 
     assert (
