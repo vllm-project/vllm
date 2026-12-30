@@ -50,6 +50,9 @@ class ModelState(ABC):
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
 
+    postprocess_writes_kv: bool = False
+    """Whether `postprocess_state` writes to KV cache pages."""
+
     def __init__(
         self,
         vllm_config: VllmConfig,
