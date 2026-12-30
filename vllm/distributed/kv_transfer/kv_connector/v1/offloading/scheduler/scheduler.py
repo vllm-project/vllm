@@ -1714,12 +1714,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         committed = self.manager.commit_hits(
             plan.keys, plan.positions, req_status.make_req_context()
         )
-        if committed is None:
+        req_status.load_sources = dict(committed.sources) if committed else {}
+        if committed is None or committed.readable:
             req_status.committed_plan = None
-            req_status.load_sources = {}
             return False
-        req_status.load_sources = dict(committed.sources)
-        return not committed.readable
+        return True
 
     def _commit_load(
         self,
@@ -1770,13 +1769,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
 
         req_status.load_sources = dict(committed.sources)
-        req_status.committed_plan = CommittedLoadPlan(
-            tuple(keys), tuple(positions), inputs
-        )
         # The walk just looked up every committed key; one it saw pending is
         # still pending, so wait and commit the plan again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]
         if unreadable or not committed.readable:
+            req_status.committed_plan = CommittedLoadPlan(
+                tuple(keys), tuple(positions), inputs
+            )
             logger.debug(
                 "Offloading manager committed %d keys for %s with %d unreadable; "
                 "deferring until the committed set is readable",
@@ -1844,7 +1843,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             keys, positions = self._keys_to_commit(req_status, num_cached_tokens)
             committed = self.manager.commit_hits(keys, positions, req_context)
             if committed is None:
-                req_status.committed_plan = None
                 req_status.partial_tail_boundary = None
                 req_status.load_sources = {}
                 return 0
@@ -1854,11 +1852,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # The winner holds a commit: its own probe or the re-commit above.
         assert committed is not None
         num_hit_tokens = num_cached_tokens - local_tokens
-        req_status.committed_plan = CommittedLoadPlan(
-            tuple(keys), tuple(positions), inputs
-        )
         readable = self._confirm_readable(req_status, num_cached_tokens, probe)
         if not (readable and committed.readable):
+            req_status.committed_plan = CommittedLoadPlan(
+                tuple(keys), tuple(positions), inputs
+            )
             return None
         return num_hit_tokens
 
@@ -2231,7 +2229,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             positions,
             req_status.make_req_context(),
         )
-        req_status.committed_plan = None
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
