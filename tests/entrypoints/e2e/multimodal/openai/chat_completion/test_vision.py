@@ -756,6 +756,42 @@ async def test_completions_with_image_with_uuid(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
+@pytest.mark.parametrize("image_urls", [TEST_IMAGE_ASSETS[:1]], indirect=True)
+async def test_keep_instructions_with_image_given_by_uuid(
+    client: openai.AsyncOpenAI,
+    model_name: str,
+    image_urls: list[str],
+):
+    """A long chat can give an image that was sent before by uuid only. Dropping
+    its old turn leaves the same prompt as the chat that sent the image."""
+    fields = {"uuid": "keep_instructions"}
+    sent = await client.chat.completions.create(
+        model=model_name,
+        messages=describe_image_messages(image_urls[0], extra_image_fields=fields),
+        max_completion_tokens=1,
+    )
+
+    system, question = describe_image_messages(
+        image_urls[0], extra_image_fields={**fields, "image_url": {}}
+    )
+    old_turn = [
+        {"role": "user", "content": "tell me " * 500},
+        {"role": "assistant", "content": "Sure."},
+    ]
+    shortened = await client.chat.completions.create(
+        model=model_name,
+        messages=[system, *old_turn, question],
+        max_completion_tokens=1,
+        extra_body={
+            "truncation_mode": "keep_instructions",
+            "truncate_prompt_tokens": 1024,
+        },
+    )
+    assert shortened.usage.prompt_tokens == sent.usage.prompt_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_completions_with_empty_image_with_uuid_without_cache_hit(
     client: openai.AsyncOpenAI,
     model_name: str,

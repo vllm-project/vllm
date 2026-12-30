@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY as mm_registry
 from vllm.multimodal.cache import (
     BaseMultiModalProcessorCache,
+    MultiModalCountingCache,
     processor_cache_from_config,
     processor_only_cache_from_config,
 )
@@ -1211,6 +1212,7 @@ class BaseRenderer(ABC, Generic[_T]):
         media_io_kwargs: Mapping[str, Mapping[str, object]] | None = None,
         *,
         skip_mm_cache: bool = False,
+        count_only: bool = False,
     ) -> "MultiModalInput":
         self._drain_mm_cache_invalidations()
         mm_processor = self.get_mm_processor()
@@ -1224,17 +1226,21 @@ class BaseRenderer(ABC, Generic[_T]):
             mm_data, mm_data_items, mm_uuid_items, mm_req_id
         )
 
+        mm_cache = (
+            self._mm_processor_only_cache if skip_mm_cache else self._mm_processor_cache
+        )
+        if count_only and self._mm_processor_cache and self._mm_processor_only_cache:
+            mm_cache = MultiModalCountingCache(
+                self._mm_processor_cache, self._mm_processor_only_cache
+            )
+
         mm_processor_inputs = MMProcessorInputs(
             prompt,
             mm_data_items,
             mm_uuid_items,
             hf_processor_mm_kwargs=mm_processor_kwargs or {},
             media_io_kwargs=media_io_kwargs or {},
-            cache=(
-                self._mm_processor_only_cache
-                if skip_mm_cache
-                else self._mm_processor_cache
-            ),
+            cache=mm_cache,
         )
         mm_timing_ctx = self._mm_timing_registry.get(mm_req_id)
 
@@ -1331,6 +1337,7 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: TokensPrompt,
         *,
         skip_mm_cache: bool = False,
+        count_only: bool = False,
     ) -> TokensInput | MultiModalInput:
         prompt_token_ids = prompt["prompt_token_ids"]
 
@@ -1343,6 +1350,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 mm_uuids=prompt.get("multi_modal_uuids"),
                 media_io_kwargs=prompt.get("media_io_kwargs"),
                 skip_mm_cache=skip_mm_cache,
+                count_only=count_only,
             )
         else:
             engine_input = tokens_input(prompt_token_ids)
@@ -1435,6 +1443,7 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: SingletonTokPrompt,
         *,
         skip_mm_cache: bool = False,
+        count_only: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> SingletonInput:
         if "prompt_embeds" in prompt:
@@ -1443,6 +1452,7 @@ class BaseRenderer(ABC, Generic[_T]):
         engine_input = await self._process_tokens_async(  # type: ignore[arg-type]
             prompt,  # type: ignore[arg-type]
             skip_mm_cache=skip_mm_cache,
+            count_only=count_only,
         )
         self._truncate_expanded_prompt(engine_input, tok_params)
         return engine_input
@@ -1562,17 +1572,20 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: EncoderDecoderTokPrompt,
         *,
         skip_mm_cache: bool = False,
+        count_only: bool = False,
     ) -> EncoderDecoderInput:
         enc_prompt = prompt["encoder_prompt"]
         dec_prompt = prompt["decoder_prompt"]
 
         encoder_input, decoder_input = await asyncio.gather(
-            self._process_singleton_async(enc_prompt, skip_mm_cache=skip_mm_cache),
+            self._process_singleton_async(
+                enc_prompt, skip_mm_cache=skip_mm_cache, count_only=count_only
+            ),
             (
                 asyncio.sleep(0)
                 if dec_prompt is None
                 else self._process_singleton_async(
-                    dec_prompt, skip_mm_cache=skip_mm_cache
+                    dec_prompt, skip_mm_cache=skip_mm_cache, count_only=count_only
                 )
             ),
         )
@@ -1610,6 +1623,7 @@ class BaseRenderer(ABC, Generic[_T]):
         arrival_time: float,
         *,
         skip_mm_cache: bool = False,
+        count_only: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> EngineInput:
         engine_input: EngineInput
@@ -1617,10 +1631,14 @@ class BaseRenderer(ABC, Generic[_T]):
             engine_input = await self._process_enc_dec_async(
                 prompt,  # type: ignore[arg-type]
                 skip_mm_cache=skip_mm_cache,
+                count_only=count_only,
             )
         else:
             engine_input = await self._process_singleton_async(
-                prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+                prompt,
+                skip_mm_cache=skip_mm_cache,
+                count_only=count_only,
+                tok_params=tok_params,
             )
 
         engine_input["arrival_time"] = arrival_time
@@ -1763,7 +1781,13 @@ class BaseRenderer(ABC, Generic[_T]):
         *,
         prompt_extras: dict[str, Any] | None = None,
         skip_mm_cache: bool = False,
+        count_only: bool = False,
     ):
+        """Render conversations into engine inputs.
+
+        With `count_only`, the result is for measuring the prompt: multi-modal
+        items may have no data and are not added to the sender cache.
+        """
         arrival_time = time.time()
 
         if tok_params is None:
@@ -1792,7 +1816,11 @@ class BaseRenderer(ABC, Generic[_T]):
         eng_prompts = await asyncio.gather(
             *(
                 self.process_for_engine_async(
-                    p, arrival_time, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+                    p,
+                    arrival_time,
+                    skip_mm_cache=skip_mm_cache,
+                    count_only=count_only,
+                    tok_params=tok_params,
                 )
                 for p in tok_prompts
             )

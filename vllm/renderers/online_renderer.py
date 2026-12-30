@@ -951,14 +951,15 @@ class OnlineRenderer:
 
         async def count_tokens(messages: list[Any]) -> int:
             nonlocal fitted, tokens_before, tokens_after
-            # Media sent to the mm cache must reach the engine, so it is
-            # bypassed until the messages to send are known.
+            # Media added to the sender cache must reach the engine, so the
+            # cache is only read until the messages to send are known.
             rendered = await self.renderer.render_chat_async(
                 [messages],
                 chat_params,
                 full_params,
                 prompt_extras=prompt_extras,
-                skip_mm_cache=skip_mm_cache or has_media,
+                skip_mm_cache=skip_mm_cache,
+                count_only=has_media and not skip_mm_cache,
             )
             prompt = extract_prompt_components(self.model_config, rendered[1][0])
             num_tokens = len(prompt.token_ids or ())
