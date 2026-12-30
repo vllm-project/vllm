@@ -149,8 +149,8 @@ def test_boundary_type_fields_are_msgpack_native(boundary_type: type):
         ),
         (
             PrepareStoreOutput[FSLoadStoreSpec],
-            FSLoadStoreSpec(_KEYS),
-            lambda spec: spec.keys,
+            FSLoadStoreSpec(_KEYS, "id"),
+            lambda spec: (spec.keys, spec.store_id),
         ),
     ],
     ids=["CPULoadStoreSpec", "CPULoadStoreSpec-ranks", "FSLoadStoreSpec"],

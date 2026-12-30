@@ -12,22 +12,32 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CompletedTransfer,
     DevicePointers,
+    OffloadingWorker,
+    ReqContext,
+    StepEndContext,
+    StoreTrigger,
     make_offload_key,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
-from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
+from vllm.v1.kv_offload.fs.common import FileLayout, FSLoadStoreSpec, StoreFile
+from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.fs.worker import (
     FileOp,
     FileTiming,
     FSOffloadingWorker,
     ThreadPoolFSWorker,
 )
+from vllm.v1.kv_offload.tiering.fs.io import batch_load_block
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
 def _keys(n: int):
@@ -51,6 +61,19 @@ def _make_kv_caches(pages=(4,), refs=((0, 4),)) -> CanonicalKVCaches:
     )
 
 
+class _DoneEvent:
+    """torch.Event that has completed, for a host without an accelerator."""
+
+    def record(self) -> None: ...
+
+    def synchronize(self) -> None: ...
+
+
+class _FailedEvent(_DoneEvent):
+    def synchronize(self) -> None:
+        raise RuntimeError("device error")
+
+
 class RecordingFSWorker(FSOffloadingWorker):
     """Concrete FSOffloadingWorker that records I/O ops instead of doing I/O."""
 
@@ -72,10 +95,10 @@ class RecordingFSWorker(FSOffloadingWorker):
         super().__init__(
             file_mapper=mapper,
             blocks_per_file=blocks_per_file,
-            min_file_size=0,
+            file_layout=FileLayout(),
             kv_caches=kv_caches,
         )
-        self.recorded: list[tuple[str, list[FileOp]]] = []
+        self.recorded: list[tuple[StoreFile, list[FileOp]]] = []
 
     def submit_io(self, file_ops, is_store, ready_event):
         self.recorded.extend(file_ops)
@@ -122,9 +145,9 @@ def test_offset_within_single_file(monkeypatch):
     device_ptrs = _make_device_ptrs(
         n_blocks=2, n_data_refs=1, block_size=block_size, block_indices=(1,)
     )
-    keys = _keys(1)
+    spec = FSLoadStoreSpec(_keys(1))
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
+    completions, total_bytes = worker._submit_io(device_ptrs, spec, is_store=True)
     for c in completions:
         c.result()
 
@@ -149,9 +172,9 @@ def test_offset_spanning_two_files(monkeypatch):
     device_ptrs = _make_device_ptrs(
         n_blocks=3, n_data_refs=1, block_size=block_size, block_indices=(2,)
     )
-    keys = _keys(2)
+    spec = FSLoadStoreSpec(_keys(2))
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
+    completions, total_bytes = worker._submit_io(device_ptrs, spec, is_store=True)
     for c in completions:
         c.result()
 
@@ -169,27 +192,47 @@ def test_offset_spanning_two_files(monkeypatch):
     assert ops1[1].file_offset == 1 * block_size
 
 
+def test_ranks_that_store_on_their_own_use_different_temp_files(tmp_path, monkeypatch):
+    """With the same KV on each rank, all of them store the same file."""
+    monkeypatch.setattr(torch, "Event", _DoneEvent)
+    config = make_offloading_config(
+        world_size=2, replicated_layout=True, extra_config={"root_dir": str(tmp_path)}
+    )
+    manager = FSOffloadingSpec(config).get_manager(None)
+    output = manager.prepare_store(
+        _keys(1), [16], ReqContext("r"), trigger=StoreTrigger.ON_COMPUTE
+    )
+    worker = RecordingFSWorker(blocks_per_file=1)
+    for job_id in range(2):
+        ptrs = _make_device_ptrs(1, 1, 64, (0,))
+        worker.submit_store(job_id, ptrs, output.store_spec)
+    manager.shutdown()
+
+    [(first, _), (second, _)] = worker.recorded
+    assert first.path == second.path and first.tmp_path != second.tmp_path
+
+
 _OP = FileOp(device_ptr=0, size_bytes=4, file_offset=4)
 _FULL = b"12345678"
 _SHORT = b"12345"
 
 
 class PosixFSWorker(ThreadPoolFSWorker):
-    """ThreadPoolFSWorker that reads with POSIX calls and drops the data."""
+    """ThreadPoolFSWorker that uses POSIX calls. It writes the low byte of an op's
+    device pointer, and drops the data it reads."""
 
-    def __init__(self):
-        self.mapper = MagicMock()
-        super().__init__(
-            file_mapper=self.mapper,
-            blocks_per_file=2,
-            min_file_size=0,
-            kv_caches=_make_kv_caches(),
-            max_io_threads=1,
-        )
+    def __init__(self, device, root_dir, extra_config, **kwargs):
+        super().__init__(**kwargs, max_io_threads=1)
         self.before_read: Callable[[], None] = lambda: None
 
-    def write_block(self, file_path: str, ops: list[FileOp]) -> None:
-        raise NotImplementedError
+    def write_ops(self, file_path: str, ops: list[FileOp]) -> None:
+        fd = os.open(file_path, os.O_CREAT | os.O_WRONLY)
+        try:
+            for op in ops:
+                data = bytes([op.device_ptr & 0xFF]) * op.size_bytes
+                os.pwrite(fd, data, op.file_offset)
+        finally:
+            os.close(fd)
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         with open(file_path, "rb") as f:
@@ -201,9 +244,43 @@ class PosixFSWorker(ThreadPoolFSWorker):
                     raise RuntimeError("short read")
 
 
+def _make_spec(root_dir, rank: int, world_size: int) -> FSOffloadingSpec:
+    config = make_offloading_config(
+        worker_kv_bytes_per_block=4096,
+        rank=rank,
+        world_size=world_size,
+        single_host=True,
+        extra_config={
+            "root_dir": str(root_dir),
+            "fs_backend": "PosixFSWorker",
+            "fs_backend_module_path": __name__,
+        },
+    )
+    return FSOffloadingSpec(config)
+
+
+def _make_posix_worker(
+    root_dir, rank: int = 0, world_size: int = 1
+) -> OffloadingWorker:
+    kv_caches = _make_kv_caches(pages=(8,), refs=((0, 8),))
+    return _make_spec(root_dir, rank, world_size).get_worker(kv_caches)
+
+
+def _store_as_rank(root_dir, rank: int, spec: FSLoadStoreSpec) -> bool:
+    """Store a chunk as one of two ranks. Its KV is 8 times the byte rank + 1."""
+    ptrs = _make_device_ptrs(1, 1, 8, (0,))
+    ptrs.ptrs[:] = rank + 1
+    worker = _make_posix_worker(root_dir, rank, world_size=2)
+    worker.submit_store(1, ptrs, spec)
+    worker.make_compute_wait({1})
+    [result] = worker.get_finished()
+    worker.shutdown()
+    return result.success
+
+
 @pytest.fixture
-def posix_worker() -> Iterator[PosixFSWorker]:
-    worker = PosixFSWorker()
+def posix_worker(tmp_path) -> Iterator[OffloadingWorker]:
+    worker = _make_posix_worker(tmp_path)
     yield worker
     worker.shutdown()
 
@@ -229,7 +306,9 @@ def test_backend_transfer_time_requires_all_timings(monkeypatch, second, expecte
 def test_transfer_time_ends_at_last_io_not_poll(posix_worker, tmp_path, monkeypatch):
     path = tmp_path / "block.bin"
     path.write_bytes(_FULL)
-    posix_worker.mapper.get_file_name.return_value = str(path)
+    monkeypatch.setattr(
+        posix_worker._file_mapper, "get_file_name", lambda key: str(path)
+    )
     clock = MagicMock()
     monkeypatch.setattr(fs_worker, "time", clock)
     ready_event = MagicMock()
@@ -247,7 +326,7 @@ def test_transfer_time_ends_at_last_io_not_poll(posix_worker, tmp_path, monkeypa
         clock.perf_counter.return_value += 2.0
 
     posix_worker.before_read = before_read
-    ptrs = _make_device_ptrs(4, 1, 4, (0,))
+    ptrs = _make_device_ptrs(2, 1, 4, (0,))
     posix_worker.submit_load(1, FSLoadStoreSpec(_keys(2)), ptrs)
     posix_worker.wait({1})
     clock.perf_counter.return_value = 100.0
@@ -257,7 +336,7 @@ def test_transfer_time_ends_at_last_io_not_poll(posix_worker, tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("is_store", [False, True], ids=["load", "store"])
-def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
+def test_transfer_time_spans_overlapping_files(tmp_path, monkeypatch, is_store):
     clock = MagicMock()
     clock.perf_counter.return_value = 2.0
     monkeypatch.setattr(fs_worker, "time", clock)
@@ -274,19 +353,19 @@ def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
 
         def read_block(self, file_path, ops):
             started.wait()
-            if file_path == "first":
+            if os.path.basename(file_path).startswith("first"):
                 assert release_first.wait(timeout=10)
             else:
                 clock.perf_counter.return_value = 5.0
 
-        write_block = read_block
+        write_ops = read_block
 
     mapper = MagicMock()
-    mapper.get_file_name.side_effect = ["first", "second"]
+    mapper.get_file_name.side_effect = [str(tmp_path / n) for n in ("first", "second")]
     worker = ParallelFSWorker(
         mapper,
         blocks_per_file=1,
-        min_file_size=0,
+        file_layout=FileLayout(),
         kv_caches=_make_kv_caches(),
         max_io_threads=2,
     )
@@ -319,6 +398,137 @@ def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
 def _load(worker: ThreadPoolFSWorker, path) -> None:
     [completion] = worker.submit_io([(str(path), [_OP])], False, MagicMock())
     completion.result()
+
+
+def test_ranks_write_the_file_of_the_tier_together(tmp_path, monkeypatch):
+    """It has a slot for each rank, and must not appear before every rank wrote."""
+    monkeypatch.setattr(torch, "Event", _DoneEvent)
+    key = make_offload_key(b"chunk", 1)
+    # Two engines store the chunk at the same time.
+    store, other = FSLoadStoreSpec([key], "a"), FSLoadStoreSpec([key], "b")
+    for spec, rank in [(store, 0), (other, 1), (other, 0)]:
+        assert not list(tmp_path.glob("**/*.bin"))
+        assert _store_as_rank(tmp_path, rank, spec)
+    # A later store skips the chunk.
+    files = sorted(tmp_path.glob("**/*"))
+    assert _store_as_rank(tmp_path, 0, FSLoadStoreSpec([key], "c"))
+    assert sorted(tmp_path.glob("**/*")) == files
+
+    tier = TieringOffloadingSpec(
+        make_offloading_config(worker_kv_bytes_per_block=4096, world_size=2)
+    )
+    mapper = FileMapper.from_offloading_spec(
+        str(tmp_path), tier, tier.blocks_per_chunk, parallel_agnostic=True
+    )
+    path = mapper.get_file_name(key)
+    assert [str(p) for p in tmp_path.glob("**/*.bin")] == [path]
+    row = bytearray(tier.kv_bytes_per_chunk)
+    assert os.path.getsize(path) == len(row)
+    batch_load_block([path], memoryview(row), [0], len(row), use_o_direct=False)
+    expected = bytearray(len(row))
+    expected[:8] = b"\1" * 8
+    expected[4096 : 4096 + 8] = b"\2" * 8
+    assert row == expected
+
+
+def test_rank_without_layers_of_a_group_stores_a_file(tmp_path, monkeypatch):
+    """Pipeline stages can lack a group's layers, but the file needs their marks."""
+    monkeypatch.setattr(torch, "Event", _DoneEvent)
+    no_ptrs = np.empty(0, dtype=np.uint64)
+    ptrs = DevicePointers(no_ptrs, no_ptrs, (1, 0), (0, 1), (0, 0))
+    for rank in range(2):
+        worker = _make_posix_worker(tmp_path, rank, world_size=2)
+        spec = FSLoadStoreSpec([make_offload_key(b"chunk", 0)], "id")
+        worker.submit_store(1, ptrs, spec)
+        worker.wait({1})
+        worker.shutdown()
+    assert len(list(tmp_path.glob("**/*.bin"))) == 1
+
+
+@pytest.mark.parametrize(
+    "end", ["skip", "report", "reset", "shutdown", "reset+shutdown"]
+)
+def test_scheduler_removes_only_the_temp_file(tmp_path, monkeypatch, end):
+    """No rank knows that another one failed, or that it skipped a chunk that another
+    engine stored. So the scheduler cleans up."""
+    key, ctx = make_offload_key(b"chunk", 1), ReqContext("r")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager = _make_spec(tmp_path, 0, world_size=2).get_manager(None)
+    output = manager.prepare_store([key], [16], ctx, trigger=trigger)
+    if "reset" in end:
+        manager.reset_cache([key], reset_id=1)
+
+    monkeypatch.setattr(torch, "Event", _DoneEvent)
+    assert _store_as_rank(tmp_path, 0, output.store_spec)
+    success = end == "skip"
+    if success:
+        for rank in range(2):
+            assert _store_as_rank(tmp_path, rank, FSLoadStoreSpec([key], "other"))
+    else:
+        monkeypatch.setattr(torch, "Event", _FailedEvent)
+    assert _store_as_rank(tmp_path, 1, output.store_spec) is success
+
+    if end == "reset":
+        manager.on_reset_flushed(set(), reset_id=1)
+    elif end in ("report", "skip"):
+        transfer = CompletedTransfer([key], [16], ctx, trigger=trigger, success=success)
+        manager.on_step_end(StepEndContext(transfers=[transfer]))
+    for _ in range(2):  # shutdown() is idempotent
+        manager.shutdown()
+    left = [p.suffix for p in tmp_path.glob("**/*") if p.is_file()]
+    assert left == ([".bin"] if success else [])
+
+
+def test_reset_keeps_the_temp_files_of_another_reset(tmp_path, monkeypatch):
+    """Ranks can still write them, the scheduler flushes each reset on its own."""
+    monkeypatch.setattr(torch, "Event", _DoneEvent)
+    ctx, trigger = ReqContext("r"), StoreTrigger.ON_COMPUTE
+    manager = _make_spec(tmp_path, 0, world_size=2).get_manager(None)
+    assert isinstance(manager, FSOffloadingManager)
+    for reset_id in range(2):
+        key = make_offload_key(b"chunk%d" % reset_id, 1)
+        output = manager.prepare_store([key], [16], ctx, trigger=trigger)
+        assert _store_as_rank(tmp_path, 0, output.store_spec)
+        manager.reset_cache([key], reset_id=reset_id)
+    manager.on_reset_flushed(set(), reset_id=0)
+    manager._cleanup_pool.shutdown()
+    assert len(list(tmp_path.glob("**/*.tmp"))) == 1
+    manager.shutdown()
+    assert not list(tmp_path.glob("**/*.tmp"))
+
+
+@pytest.mark.parametrize("step", ["write_ops", "finish"])
+def test_store_with_a_lost_temp_file_publishes_nothing(tmp_path, monkeypatch, step):
+    """After a rank died, the others may still store while the scheduler cleans up."""
+    monkeypatch.setattr(torch, "Event", _DoneEvent)
+    spec = FSLoadStoreSpec([make_offload_key(b"chunk", 1)], "id")
+
+    def remove_temp_file(*args):
+        [path] = tmp_path.glob("**/*.tmp")
+        path.unlink()
+        return run_step(*args)
+
+    assert _store_as_rank(tmp_path, 0, spec)
+    owner = PosixFSWorker if step == "write_ops" else StoreFile
+    run_step = getattr(owner, step)
+    monkeypatch.setattr(owner, step, remove_temp_file)
+    assert not _store_as_rank(tmp_path, 1, spec)
+    assert not list(tmp_path.glob("**/*.bin"))
+
+
+def test_two_ranks_can_find_all_marks(tmp_path, monkeypatch):
+    """The slower one then finds no temp file to rename."""
+    path = str(tmp_path / "block.bin")
+    layouts = [FileLayout(num_ranks=2, rank_index=rank) for rank in range(2)]
+    files = [StoreFile(path, "id", layout) for layout in layouts]
+    assert all(file.begin() for file in files)
+    # Both ranks mark before one of them reads, and read before one publishes.
+    barrier, pread = threading.Barrier(2, timeout=10), os.pread
+    read = lambda *args: (barrier.wait(), pread(*args), barrier.wait())[1]
+    monkeypatch.setattr(os, "pread", read)
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(StoreFile.finish, files))
+    assert os.listdir(tmp_path) == ["block.bin"]
 
 
 def test_failed_load_removes_short_file(posix_worker, tmp_path, monkeypatch):

@@ -9,6 +9,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import CanonicalKVCaches
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.common import FileLayout
 from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     CUfileBoolConfigParameter,
     CUfileHandle_t,
@@ -43,7 +44,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
-        min_file_size: int,
+        file_layout: FileLayout,
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
@@ -54,7 +55,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
-            min_file_size=min_file_size,
+            file_layout=file_layout,
             device=device,
             kv_caches=kv_caches,
             root_dir=root_dir,

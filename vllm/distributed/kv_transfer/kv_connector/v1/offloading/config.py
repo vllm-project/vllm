@@ -425,6 +425,11 @@ def build_offloading_config(
             per_rank_engine=(
                 parallel_config.distributed_executor_backend == "external_launcher"
             ),
+            single_host=parallel_config.nnodes_within_dp == 1
+            and (
+                parallel_config.world_size == 1
+                or parallel_config.distributed_executor_backend == "mp"
+            ),
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,

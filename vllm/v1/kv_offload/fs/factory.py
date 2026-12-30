@@ -9,6 +9,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import CanonicalKVCaches, KVCacheAccess
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.common import FileLayout
 from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 
 logger = init_logger(__name__)
@@ -23,7 +24,7 @@ class FSWorkerFactory:
     and set fs_backend_module_path in the config -- see get_worker_cls.
 
     Every backend is constructed as
-    cls(file_mapper=, blocks_per_file=, min_file_size=, device=,
+    cls(file_mapper=, blocks_per_file=, file_layout=, device=,
     kv_caches=, root_dir=, extra_config=).
     """
 
@@ -97,7 +98,7 @@ class FSWorkerFactory:
         extra_config: Mapping[str, Any],
         file_mapper: FileMapper,
         blocks_per_file: int,
-        min_file_size: int,
+        file_layout: FileLayout,
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
@@ -107,7 +108,7 @@ class FSWorkerFactory:
         return worker_cls(  # type: ignore[call-arg]
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
-            min_file_size=min_file_size,
+            file_layout=file_layout,
             device=device,
             kv_caches=kv_caches,
             root_dir=root_dir,

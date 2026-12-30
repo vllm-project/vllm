@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
+import uuid
 from collections import OrderedDict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 from typing_extensions import override
 
@@ -25,7 +27,11 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
-from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
+from vllm.v1.kv_offload.fs.common import (
+    FSLoadStoreSpec,
+    remove_temp_file,
+    temp_file_name,
+)
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -50,6 +56,7 @@ class FSOffloadingManager(OffloadingManager):
         index_size: int = DEFAULT_INDEX_SIZE,
         enable_events: bool = False,
         locality: Locality | None = None,
+        shared_files: bool = False,
     ):
         assert index_size > 0
         self.medium = Medium.STORAGE
@@ -57,11 +64,17 @@ class FSOffloadingManager(OffloadingManager):
         self.locality = locality
         self._index_size = index_size
         self._index: OrderedDict[OffloadKey, None] = OrderedDict()
-        # Keys whose store is in flight; their files may be incomplete.
-        self._storing: set[OffloadKey] = set()
-        self._fs_lookup = FsAsyncLookupManager(
-            file_mapper, tier_type="fs", all_ranks=True
-        )
+        # Whether several ranks write a file together. No rank knows whether another
+        # one failed or skipped, so their temp files are removed here.
+        self._shared_files = shared_files
+        # Keys whose store is in flight, with its ID; their files may be incomplete.
+        self._storing: dict[OffloadKey, str | None] = {}
+        # The same for stores in flight during a cache reset, by reset ID, because
+        # their results are lost.
+        self._reset_stores: dict[int, list[tuple[OffloadKey, str | None]]] = {}
+        self._file_mapper = file_mapper
+        self._cleanup_pool = ThreadPoolExecutor(1, "vllm_offloading_fs_cleanup")
+        self._fs_lookup = FsAsyncLookupManager(file_mapper, tier_type="fs")
 
     def _remember(self, key: OffloadKey) -> None:
         self._index[key] = None
@@ -153,11 +166,12 @@ class FSOffloadingManager(OffloadingManager):
             and k not in self._index
             and k not in self._storing
         ]
-        self._storing.update(keys_to_store)
+        store_id = uuid.uuid4().hex if self._shared_files else None
+        self._storing.update(dict.fromkeys(keys_to_store, store_id))
         # Empty, not None: None counts as an allocation failure.
         return PrepareStoreOutput(
             keys_to_store=keys_to_store,
-            store_spec=FSLoadStoreSpec(keys_to_store),
+            store_spec=FSLoadStoreSpec(keys_to_store, store_id),
             evicted_keys=[],
         )
 
@@ -169,12 +183,20 @@ class FSOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         success: bool = True,
     ) -> None:
-        for key in keys:
-            self._storing.discard(key)
-            if success:
-                self._remember(key)
+        stores = [(key, self._storing.pop(key)) for key in keys]
+        if self._shared_files:
+            self._cleanup_pool.submit(self._clean_up, stores)
         if success:
+            for key in keys:
+                self._remember(key)
             self._fs_lookup.mark_present(keys)
+
+    def _clean_up(self, stores: Iterable[tuple[OffloadKey, str | None]]) -> None:
+        """Remove the temp files that the ranks of these stores left."""
+        for key, store_id in stores:
+            if store_id is not None:
+                file_path = self._file_mapper.get_file_name(key)
+                remove_temp_file(temp_file_name(file_path, store_id))
 
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
@@ -220,9 +242,23 @@ class FSOffloadingManager(OffloadingManager):
     ) -> None:
         # Pre-reset jobs never reach complete_store, so drop them here too.
         self._index.clear()
+        self._reset_stores[reset_id] = [*self._storing.items()]
         self._storing.clear()
         self._fs_lookup.reset()
 
     @override
+    def on_reset_flushed(
+        self, fatal_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
+        # Ranks may still write the stores of other resets.
+        stores = self._reset_stores.pop(reset_id, [])
+        self._cleanup_pool.submit(self._clean_up, stores)
+
+    @override
     def shutdown(self) -> None:
         self._fs_lookup.shutdown()
+        self._cleanup_pool.shutdown()
+        # EngineCore stops the ranks first. But after a rank died, others may still
+        # write and leave new temp files.
+        for stores in (*self._reset_stores.values(), self._storing.items()):
+            self._clean_up(stores)
