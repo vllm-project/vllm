@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
+use fs_err as fs;
 use futures::future::join_all;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -63,6 +64,7 @@ pub enum MmProcessorCacheType {
 }
 
 #[derive(Args, Debug, Clone)]
+#[command(mut_args(crate::cli::accept_underscores))]
 pub struct MmProcessorArgs {
     /// Model to serve and benchmark (Hugging Face id or local path).
     #[arg(long)]
@@ -174,10 +176,7 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
     }
 
     // Spawn the managed headless Python engine (real weights, real encoder).
-    let handshake_port = args
-        .engine
-        .resolve_handshake_port()
-        .context("failed to allocate handshake port")?;
+    let handshake_port = args.engine.resolve_handshake_port()?;
     let mut python_args = args.engine.python_args.clone();
     if args.trust_remote_code {
         python_args.push("--trust-remote-code".to_string());
@@ -675,12 +674,14 @@ fn write_result_json(
         mm_processor_stats,
     };
     let json = serde_json::to_string_pretty(&result).context("failed to serialize result")?;
-    std::fs::write(path, format!("{json}\n")).with_context(|| format!("failed to write {path}"))?;
+    fs::write(path, format!("{json}\n"))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -702,16 +703,16 @@ mod tests {
         else {
             panic!("expected multipart user message");
         };
-        assert!(matches!(
+        assert_matches!(
             &parts[1..],
             [
                 ChatContentPart::ImageUrl { image_url: u1, detail: None, uuid: Some(id) },
                 ChatContentPart::ImageUrl { image_url: u2, detail: None, uuid: None },
             ] if u1.ends_with("AAA") && id == "b0" && u2.ends_with("BBB")
-        ));
-        assert!(build_chat_request(&mk(&[
+        );
+        build_chat_request(&mk(&[
             r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AAA"},"uuid":123}"#,
         ]))
-        .is_err());
+        .unwrap_err();
     }
 }

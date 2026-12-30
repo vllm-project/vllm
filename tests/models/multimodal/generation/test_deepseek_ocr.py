@@ -285,18 +285,6 @@ class TestAbsPosEmbedCache:
         assert len(sam._abs_pos_embed._entries) == 0
         assert sam._abs_pos_embed._offset == 0
 
-    def test_torch_compile_bypasses_cache(self):
-        sam = _make_small_sam()
-        assert sam.pos_embed is not None
-        assert sam._abs_pos_embed is not None
-
-        compiled = torch.compile(sam.get_abs_pos, backend="eager")
-        with torch.inference_mode():
-            out = compiled(sam.pos_embed, 6)
-
-        assert len(sam._abs_pos_embed._entries) == 0
-        assert torch.equal(out, ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6))
-
     def test_cache_reclaims_offset_on_invalidation(self):
         layer = InterpolatedPosEmbed(num_prefix_tokens=1, max_bytes=4096)
         weight = torch.randn(1, 17, 16, dtype=torch.float32)

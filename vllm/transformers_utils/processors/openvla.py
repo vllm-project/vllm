@@ -51,14 +51,23 @@ def to_rgb_image(image: Any) -> Image.Image:
     return Image.fromarray(image).convert("RGB")
 
 
-def preprocess_openvla_image(image: Any, image_size: int) -> torch.Tensor:
+def preprocess_openvla_image(
+    image: Any,
+    image_size: int,
+    *,
+    do_normalize: bool = True,
+) -> torch.Tensor:
     rgb_image = to_rgb_image(image)
     rgb_image = rgb_image.resize(
         (image_size, image_size),
         Image.Resampling.BICUBIC,
     )
 
-    raw = np.asarray(rgb_image, dtype=np.float32) / 255.0
+    raw = np.asarray(rgb_image)
+    if not do_normalize:
+        return torch.from_numpy(raw.copy()).permute(2, 0, 1)
+
+    raw = raw.astype(np.float32) / 255.0
     dinov2_pixels = ((raw - IMAGENET_MEAN) / IMAGENET_STD).transpose(2, 0, 1)
     siglip_pixels = ((raw - SIGLIP_MEAN) / SIGLIP_STD).transpose(2, 0, 1)
     pixel_values = np.concatenate([dinov2_pixels, siglip_pixels], axis=0)
@@ -72,8 +81,14 @@ class OpenVLAImageProcessor(ImageProcessingMixin):
     def __call__(
         self,
         images: Any | None = None,
+        do_rescale: bool = True,
+        do_normalize: bool = True,
         **kwargs: object,
     ) -> dict[str, object]:
+        if do_rescale != do_normalize:
+            raise ValueError(
+                "OpenVLA requires do_rescale and do_normalize to have the same value"
+            )
         if images is None:
             return {}
         if not isinstance(images, Sequence) or isinstance(images, (str, bytes)):
@@ -83,7 +98,11 @@ class OpenVLAImageProcessor(ImageProcessingMixin):
 
         pixel_values = torch.stack(
             [
-                preprocess_openvla_image(image, image_size=self.image_size)
+                preprocess_openvla_image(
+                    image,
+                    image_size=self.image_size,
+                    do_normalize=do_normalize,
+                )
                 for image in images
             ],
             dim=0,
