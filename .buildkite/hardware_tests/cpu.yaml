@@ -20,6 +20,8 @@ steps:
   - vllm/model_executor/layers/attention/mla_attention.py
   - tests/kernels/test_deepseek_v4_cpu_kernels.py
   - vllm/models/deepseek_v4/cpu/
+  - tests/models/inkling2/test_cpu.py
+  - vllm/models/inkling2/
   - vllm/v1/attention/backends/mla/sparse_swa.py
   - tests/kernels/moe/test_cpu_fused_moe.py
   - tests/kernels/moe/test_cpu_quant_fused_moe.py
@@ -65,6 +67,7 @@ steps:
       tests/v1/attention/test_group_head_counts.py \
       tests/kernels/attention/test_amx_mla.py \
       tests/kernels/test_deepseek_v4_cpu_kernels.py \
+      tests/models/inkling2/test_cpu.py \
       tests/kernels/moe/test_cpu_fused_moe.py \
       tests/kernels/moe/test_cpu_quant_fused_moe.py \
       tests/kernels/moe/test_zen_cpu_int8_moe.py \
