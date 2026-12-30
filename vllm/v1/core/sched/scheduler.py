@@ -262,9 +262,13 @@ class Scheduler(SchedulerInterface):
         # Priority queues for requests.
         self.waiting = create_request_queue(self.policy, tally)
         # Waiting requests that hold KV blocks are always drained before
-        # self.waiting: a block-holder must never sit behind a request whose
-        # failed allocation would stop the scheduling scan.
+        # other waiting queues: a block-holder must never sit behind a request
+        # whose failed allocation would stop the scheduling scan.
         self.kv_holding_waiting = create_request_queue(self.policy, tally)
+        # In-flight continuation steps (e.g. online beam search) without KV
+        # blocks yet: drained after kv_holding_waiting so they cannot block
+        # actual KV holders, while still draining under PAUSED_NEW.
+        self.continuation_waiting = create_request_queue(self.policy, tally)
         # With either async-load limit, keep requests that may load KV async
         # separate so throttling their loads doesn't block local requests.
         self.async_kv_waiting = create_request_queue(self.policy, tally)
@@ -1191,6 +1195,7 @@ class Scheduler(SchedulerInterface):
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
+            step_skipped_continuation: deque[Request] = deque()
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
@@ -1198,11 +1203,13 @@ class Scheduler(SchedulerInterface):
             def skip_request(from_queue: RequestQueue) -> None:
                 request_to_skip = from_queue.pop_request()
                 self.deferred_waiting.add(request_to_skip)
-                should_drain = self._should_drain_in_pause(request_to_skip)
-                if should_drain and from_queue is not self.kv_holding_waiting:
+                holds_blocks = self._holds_kv_blocks(request_to_skip)
+                if holds_blocks and from_queue is not self.kv_holding_waiting:
                     step_started_kv_loads.append(request_to_skip)
-                elif should_drain:
+                elif holds_blocks:
                     step_skipped_kv_holding.appendleft(request_to_skip)
+                elif from_queue is self.continuation_waiting:
+                    step_skipped_continuation.appendleft(request_to_skip)
                 elif from_queue is self.async_kv_waiting:
                     step_skipped_async_kv.appendleft(request_to_skip)
                 else:
@@ -1222,10 +1229,11 @@ class Scheduler(SchedulerInterface):
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
                 if not loads_only:
-                    # Requests holding KV blocks are always drained first, and are
-                    # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
+                    # Requests holding KV blocks are always drained first;
+                    # blockless continuations drain next under PAUSED_NEW or
+                    # compete by policy with waiting/async_kv_waiting when UNPAUSED.
                     request_queue = self.kv_holding_waiting
-                    if not request_queue and self._pause_state == PauseState.UNPAUSED:
+                    if not request_queue:
                         request_queue = self._next_waiting_queue(take_async_kv)
                 elif (
                     take_async_kv
@@ -1252,11 +1260,16 @@ class Scheduler(SchedulerInterface):
 
                 if (
                     request_queue is self.kv_holding_waiting
-                    and not self._should_drain_in_pause(request)
+                    and not self._holds_kv_blocks(request)
                 ):
                     # Its async KV load failed with no valid prefix, so
                     # _update_waiting_for_remote_kv freed its blocks.
-                    self.waiting.prepend_request(request_queue.pop_request())
+                    target_queue = (
+                        self.continuation_waiting
+                        if request.is_continuation
+                        else self.waiting
+                    )
+                    target_queue.prepend_request(request_queue.pop_request())
                     continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
@@ -1867,6 +1880,8 @@ class Scheduler(SchedulerInterface):
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
             for request in step_started_kv_loads:
                 self.kv_holding_waiting.add_request(request)
+            if step_skipped_continuation:
+                self.continuation_waiting.prepend_requests(step_skipped_continuation)
             if step_skipped_waiting:
                 self.waiting.prepend_requests(step_skipped_waiting)
             if step_skipped_async_kv:
@@ -2146,7 +2161,7 @@ class Scheduler(SchedulerInterface):
 
         # Put the request back to the waiting queue.
         if request.is_continuation:
-            self.kv_holding_waiting.prepend_request(request)
+            self.continuation_waiting.prepend_request(request)
         else:
             self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
@@ -3076,6 +3091,7 @@ class Scheduler(SchedulerInterface):
         if stopped_preempted_reqs:
             self.waiting.remove_requests(stopped_preempted_reqs)
             self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
+            self.continuation_waiting.remove_requests(stopped_preempted_reqs)
             self.async_kv_waiting.remove_requests(stopped_preempted_reqs)
             self.deferred_waiting.difference_update(stopped_preempted_reqs)
         for request in continuing_reqs:
@@ -3268,10 +3284,6 @@ class Scheduler(SchedulerInterface):
             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         )
 
-    @staticmethod
-    def _should_drain_in_pause(request: Request) -> bool:
-        return Scheduler._holds_kv_blocks(request) or request.is_continuation
-
     def _refresh_queued_workload(self, request: Request) -> None:
         """Recount a request whose status or token counts changed while it may
         be in a waiting queue. The queues count what enters and leaves them."""
@@ -3281,8 +3293,10 @@ class Scheduler(SchedulerInterface):
     def _enqueue_waiting_request(self, request: Request) -> None:
         if self._is_blocked_waiting_status(request.status):
             self.deferred_waiting.add(request)
-        if self._should_drain_in_pause(request):
+        if self._holds_kv_blocks(request):
             self.kv_holding_waiting.add_request(request)
+        elif request.is_continuation:
+            self.continuation_waiting.add_request(request)
         elif (
             self.connector is not None
             and (
@@ -3335,17 +3349,23 @@ class Scheduler(SchedulerInterface):
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
 
-    def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
-        """self.waiting or self.async_kv_waiting, whichever head goes first."""
-        async_kv = self.async_kv_waiting
-        if not take_async_kv or not async_kv:
-            return self.waiting
-        if not self.waiting:
-            return async_kv
-        async_head, head = async_kv.peek_request(), self.waiting.peek_request()
+    def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue | None:
+        """Next queue among non-KV-holding waiting queues."""
+        candidates = []
+        if self.continuation_waiting:
+            candidates.append(self.continuation_waiting)
+        if self._pause_state == PauseState.UNPAUSED:
+            if self.waiting:
+                candidates.append(self.waiting)
+            if take_async_kv and self.async_kv_waiting:
+                candidates.append(self.async_kv_waiting)
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
         if self.policy == SchedulingPolicy.PRIORITY:
-            return async_kv if async_head < head else self.waiting
-        return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
+            return min(candidates, key=lambda q: q.peek_request())
+        return min(candidates, key=lambda q: q.peek_request().arrival_time)
 
     def _admits_inflight_kv_load(self) -> bool:
         """Whether a new async KV load stays within --max-num-inflight-kv-loads."""
@@ -3552,6 +3572,7 @@ class Scheduler(SchedulerInterface):
         return len(self.running), (
             len(self.waiting)
             + len(self.kv_holding_waiting)
+            + len(self.continuation_waiting)
             + len(self.async_kv_waiting)
         )
 
@@ -3670,6 +3691,7 @@ class Scheduler(SchedulerInterface):
         if waiting_requests_to_remove:
             self.waiting.remove_requests(waiting_requests_to_remove)
             self.kv_holding_waiting.remove_requests(waiting_requests_to_remove)
+            self.continuation_waiting.remove_requests(waiting_requests_to_remove)
             self.async_kv_waiting.remove_requests(waiting_requests_to_remove)
             self.deferred_waiting.difference_update(waiting_requests_to_remove)
 
@@ -3817,8 +3839,9 @@ class Scheduler(SchedulerInterface):
             return 0
         num_running, num_waiting = self.get_request_counts()
         if self._pause_state == PauseState.PAUSED_NEW:
-            # Requests holding KV blocks still drain; queued ones stay queued.
-            num_waiting = len(self.kv_holding_waiting)
+            # Requests holding KV blocks and active continuations still drain;
+            # queued ones stay queued.
+            num_waiting = len(self.kv_holding_waiting) + len(self.continuation_waiting)
         num_waiting -= self.num_waiting_for_streaming_input
         return num_waiting + num_running
 

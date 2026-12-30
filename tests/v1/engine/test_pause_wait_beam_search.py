@@ -19,6 +19,7 @@ import pytest
 from tests.v1.core.utils import create_scheduler
 from vllm import CompletionOutput, RequestOutput, SamplingParams
 from vllm.config import VllmConfig, WatermarkConfig
+from vllm.distributed.weight_transfer.state import WeightVersionState
 from vllm.entrypoints.generate.beam_search.online import BeamSearchOnlineMixin
 from vllm.exceptions import RetryableRequestError
 from vllm.inputs import TokensInput
@@ -166,7 +167,7 @@ class _BeamEngineHarness(BeamSearchOnlineMixin):
         core = object.__new__(EngineCoreProc)
         core.vllm_config = VllmConfig()
         core.collect_stats = False
-        core._weight_version = "default"
+        core._weight_version = WeightVersionState()
         core._checkpoint_state = CheckpointState.RUNNING
         core._checkpoint_error = None
         core._checkpoint_release_weights = False
