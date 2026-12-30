@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from functools import lru_cache
 import inspect
 import os
+from functools import lru_cache
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -27,6 +28,10 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_convert_sf_to_mma_layout,
     has_flashinfer_b12x_moe,
+)
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
 )
 
 # (B12xMoEWrapper.__init__ kwarg, public attr, private fallback attr)
@@ -118,8 +123,6 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             )
         self._activation_str = self._ACTIVATION_MAP[activation]
 
-        # Lazily created per execution context (manager, ubatch/lane, stream, device).
-        self._wrappers: dict[tuple[Any, ...], Any] = {}
         self._private_wrapper: Any | None = None
         self.w1_sf_mma: torch.Tensor | None = None
         self.w2_sf_mma: torch.Tensor | None = None
@@ -286,47 +289,28 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
         )
 
     def _get_wrapper(self, device: torch.device) -> Any:
-        """Return a B12xMoEWrapper for the current execution context.
-
-        When a WorkspaceManager is active, identically-shaped sequential MoE
-        layers on the same (manager, ubatch/lane, CUDA stream, device) share
-        one pre-allocated workspace bundle while keeping per-layer weight views
-        private.
-        """
-        device_idx = (
-            device.index if device.index is not None else torch.cuda.current_device()
-        )
-        ws_mgr = None
-        if _b12x_supports_shared_workspaces():
-            try:
-                from vllm.v1.worker.workspace import current_workspace_manager
-
-                ws_mgr = current_workspace_manager()
-            except (AssertionError, RuntimeError):
-                ws_mgr = None
-
-        if ws_mgr is None:
+        """Share buffers across sequential layers in the current ubatch and lane."""
+        device_idx = device.index
+        if device_idx is None:
+            device_idx = torch.accelerator.current_device_index()
+        if (
+            not is_workspace_manager_initialized()
+            or not _b12x_supports_shared_workspaces()
+        ):
             if self._private_wrapper is None:
                 self._private_wrapper = self._create_wrapper(device_idx)
             return self._private_wrapper
 
-        stream_id = torch.cuda.current_stream(device_idx).cuda_stream
-        force_w4a16 = os.environ.get("FLASHINFER_B12X_FORCE_MOE_W4A16", "")
-        ctx_key = (
-            id(ws_mgr),
-            ws_mgr._get_workspace_id(),
-            stream_id,
-            device_idx,
-            force_w4a16,
-        )
-        wrapper = self._wrappers.get(ctx_key)
-        if wrapper is not None:
-            return wrapper
+        def create_bundle():
+            wrapper = self._create_wrapper(device_idx)
+            # Keep the buffers for the manager's lifetime, but weight views only
+            # for the lifetime of each layer.
+            shared = _extract_shared_workspace_kwargs(wrapper)
+            return shared, WeakKeyDictionary({self: wrapper})
 
         resource_key = (
             "b12x_moe_workspace_bundle",
             device_idx,
-            stream_id,
             self.global_num_experts,
             self.topk,
             self.hidden_dim,
@@ -335,14 +319,15 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             self.num_local_experts,
             self.out_dtype,
             self._activation_str,
-            force_w4a16,
+            os.environ.get("FLASHINFER_B12X_FORCE_MOE_W4A16", ""),
         )
-        shared_kwargs = ws_mgr.get_persistent_resource(
-            resource_key,
-            lambda: _extract_shared_workspace_kwargs(self._create_wrapper(device_idx)),
+        shared_kwargs, wrappers = current_workspace_manager().get_persistent_resource(
+            resource_key, create_bundle
         )
-        wrapper = self._create_wrapper(device_idx, shared_kwargs)
-        self._wrappers[ctx_key] = wrapper
+        wrapper = wrappers.get(self)
+        if wrapper is None:
+            wrapper = self._create_wrapper(device_idx, shared_kwargs)
+            wrappers[self] = wrapper
         return wrapper
 
     def apply(
