@@ -149,19 +149,24 @@ class _FakeOp:
         return out.copy_(values)
 
 
-def _install(op: _FakeOp, monkeypatch) -> _FakeOp:
+def _install(monkeypatch, op, norm, materialize=None) -> None:
     module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
-    module.gdp_conv_replay = op
-    module.gdp_gated_rmsnorm = op.gdp_gated_rmsnorm
+    vars(module).update(
+        gdp_conv_replay=op,
+        gdp_gated_rmsnorm=norm,
+        gdp_conv_replay_materialize_tables=lambda *args: (),
+        gdp_conv_replay_materialize=materialize,
+    )
     if "flashinfer" not in sys.modules:
         monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
-    monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
-    return op
+    monkeypatch.setitem(sys.modules, module.__name__, module)
 
 
 @pytest.fixture
 def fake_op(monkeypatch):
-    return _install(_FakeOp(), monkeypatch)
+    op = _FakeOp()
+    _install(monkeypatch, op, op.gdp_gated_rmsnorm)
+    return op
 
 
 def _op_without_lower_bound(*args, hist_bank=None):
@@ -187,14 +192,7 @@ def test_start_up_needs_flashinfers_gdp_conv_replay_api(
 ):
     """A FlashInfer build whose op lacks the keywords the layer passes fails
     at start-up, not at the first decode."""
-    module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
-    module.gdp_conv_replay = op
-    module.gdp_gated_rmsnorm = _FakeOp().gdp_gated_rmsnorm
-    module.gdp_conv_replay_materialize_tables = lambda *args: ()
-    module.gdp_conv_replay_materialize = materialize
-    if "flashinfer" not in sys.modules:
-        monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
-    monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
+    _install(monkeypatch, op, _FakeOp().gdp_gated_rmsnorm, materialize)
     gdp_module.missing_gdp_kernels.cache_clear()
     try:
         replay_only = set(gdp_module.missing_gdp_kernels(replay=True)) - set(
@@ -480,7 +478,8 @@ def test_one_plan_per_step_serves_every_group_and_layer(
     config = get_current_vllm_config().mamba_config
     monkeypatch.setattr(config, "enable_stochastic_rounding", enabled)
     monkeypatch.setattr(config, "stochastic_rounding_philox_rounds", rounds)
-    op = _install(_SeedRecordingOp(), monkeypatch)
+    op = _SeedRecordingOp()
+    _install(monkeypatch, op, op.gdp_gated_rmsnorm)
     num_groups, num_layers, num_spec = 4, 10, 3
     tokens = num_spec + 1
     trackers = ReferenceTrackers()

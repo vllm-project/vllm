@@ -759,12 +759,16 @@ def check_supported(vllm_config: VllmConfig) -> None:
         )
 
 
-ALL_LAYER_TYPES = {
+GDP_LAYERS = {
     "linear_attention": NemotronShortcutGDPLayer,
+    "shortcut_moe_gdp": ShortcutMoEGDPLayer,
+}
+
+ALL_LAYER_TYPES = {
+    **GDP_LAYERS,
     "mlp": NemotronShortcutMLPLayer,
     "full_attention": NemotronShortcutAttentionLayer,
     "shortcut_moe_attn": ShortcutMoEAttentionLayer,
-    "shortcut_moe_gdp": ShortcutMoEGDPLayer,
 }
 
 
@@ -807,8 +811,8 @@ class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
                 return ALL_LAYER_TYPES[layer_type](
                     *args, prefix=prefix, sdsa_buffers=self.sdsa_buffers
                 )
-            if layer_type in ("linear_attention", "shortcut_moe_gdp"):
-                return ALL_LAYER_TYPES[layer_type](
+            if layer_type in GDP_LAYERS:
+                return GDP_LAYERS[layer_type](
                     *args, prefix=prefix, gdp_replay_trackers=self.gdp_replay_trackers
                 )
             return ALL_LAYER_TYPES[layer_type](*args, prefix=prefix)

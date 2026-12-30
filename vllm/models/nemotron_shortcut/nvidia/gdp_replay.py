@@ -38,7 +38,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.models.nemotron_shortcut.nvidia.mixed_fast import _gdp_gates_kernel
+from vllm.models.nemotron_shortcut.nvidia.mixed_fast import _gates_kernel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -50,6 +50,8 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
+
+_gdp_gates_kernel = _gates_kernel()
 
 # The op's default flush threshold: a step with hist_len >= FLUSH_MIN folds
 # the history into the checkpoint.
