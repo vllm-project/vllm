@@ -2431,6 +2431,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD": lambda: int(
         os.getenv("VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD", "256")
     ),
+    # Deprecated (will be removed in v0.38.0): use
+    # --compilation-config.compile_cache_save_format instead.
     # Format for saving torch.compile cache artifacts
     # - "binary": saves as binary file
     #     Safe for multiple vllm serve processes accessing the same torch compile cache.
@@ -2720,6 +2722,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_ALLOW_LONG_MAX_MODEL_LEN",
+        "VLLM_COMPILE_CACHE_SAVE_FORMAT",
         "VLLM_IMAGE_FETCH_TIMEOUT",
         "VLLM_VIDEO_FETCH_TIMEOUT",
         "VLLM_AUDIO_FETCH_TIMEOUT",

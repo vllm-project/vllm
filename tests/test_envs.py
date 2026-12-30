@@ -76,6 +76,15 @@ def test_log_model_inspection_is_not_compile_factor(
     assert "VLLM_LOG_MODEL_INSPECTION" not in envs.compile_factors()
 
 
+def test_compile_cache_save_format_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # CompilationConfig hashes compile_cache_save_format according to mode.
+    monkeypatch.setenv("VLLM_COMPILE_CACHE_SAVE_FORMAT", "unpacked")
+
+    assert "VLLM_COMPILE_CACHE_SAVE_FORMAT" not in envs.compile_factors()
+
+
 def test_frontend_and_install_envs_are_not_compile_factors(
     monkeypatch: pytest.MonkeyPatch,
 ):

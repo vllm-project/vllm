@@ -7508,3 +7508,51 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             VllmConfig(model_config=model_config, cache_config=cache_config)
+
+
+def test_deprecated_compile_cache_save_format_env(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    disable_log_dedup,
+):
+    from vllm.config.compilation import CompilationMode
+
+    monkeypatch.delenv("VLLM_COMPILE_CACHE_SAVE_FORMAT", raising=False)
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        cfg_default = CompilationConfig()
+    assert cfg_default.compile_cache_save_format == "binary"
+    assert "VLLM_COMPILE_CACHE_SAVE_FORMAT" not in caplog.text
+
+    caplog.clear()
+    monkeypatch.setenv("VLLM_COMPILE_CACHE_SAVE_FORMAT", "unpacked")
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        cfg_from_env = CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
+    assert cfg_from_env.compile_cache_save_format == "unpacked"
+    assert "VLLM_COMPILE_CACHE_SAVE_FORMAT" in caplog.text
+    assert "v0.38.0" in caplog.text
+    assert "--compilation-config.compile_cache_save_format" in caplog.text
+
+    # Explicit config value takes precedence without emitting a deprecation warning.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        cfg_explicit_binary = CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            compile_cache_save_format="binary",
+        )
+        cfg_explicit_unpacked = CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            compile_cache_save_format="unpacked",
+        )
+    assert cfg_explicit_binary.compile_cache_save_format == "binary"
+    assert "VLLM_COMPILE_CACHE_SAVE_FORMAT" not in caplog.text
+    vllm_from_env = VllmConfig(compilation_config=cfg_from_env)
+    vllm_explicit_unpacked = VllmConfig(compilation_config=cfg_explicit_unpacked)
+    assert (
+        vllm_from_env.compilation_config.compile_factors()
+        == vllm_explicit_unpacked.compilation_config.compile_factors()
+    )
+
+    # Invalid env values still fail validation via envs.env_with_choices.
+    monkeypatch.setenv("VLLM_COMPILE_CACHE_SAVE_FORMAT", "invalid")
+    with pytest.raises(ValueError, match="VLLM_COMPILE_CACHE_SAVE_FORMAT"):
+        CompilationConfig()
