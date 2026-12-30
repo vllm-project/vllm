@@ -325,6 +325,63 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp, ssm_dtype):
             _assert_windows_match(outs, unclamped)
 
 
+@pytest.mark.parametrize("capture", [False, True])
+def test_indexed_prefill_workspace_growth(forward_context, monkeypatch, capture):
+    """A small launch must not write to retired scratch after a larger batch."""
+    from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast, gdp_series
+
+    monkeypatch.setattr(gdp_prefill_fast, "_REPLAYS", {})
+    monkeypatch.setattr(gdp_prefill_fast, "_SEEN", set())
+    monkeypatch.setattr(gdp_series, "_WS", {})
+    torch.manual_seed(37)
+
+    def batch(n):
+        h = 40
+        q = torch.randn(n, h, 128, dtype=torch.bfloat16, device="cuda")
+        k = torch.nn.functional.normalize(
+            torch.randn(3 * n, h, 128, device="cuda"), dim=-1
+        ).bfloat16()
+        v = torch.randn(3 * n, h, 64, dtype=q.dtype, device="cuda")
+        g = torch.full((n, h), 0.98, device="cuda")
+        beta = torch.rand(3 * n, h, device="cuda")
+        state = torch.empty(2, h, 64, 128, dtype=torch.float16, device="cuda")
+        slots = torch.tensor([1], device="cuda", dtype=torch.int32)
+        cu = _loc([n])
+        out = torch.empty_like(v[:n])
+
+        def run():
+            state.zero_()
+            gdp_prefill_fast.gdp_prefill(
+                q, k, v, g, beta, 3, state, cu, out, slots=slots
+            )
+
+        return run, out, state
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        small, out, state = batch(2048)
+        large, _, _ = batch(5120)
+        for _ in range(3):
+            small()  # Build, record and reuse the indexed launch.
+        expected = out.clone(), state.clone()
+        if capture:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                small()
+
+        key = (out.device.index, stream.cuda_stream)
+        retired = gdp_series._WS[key]
+        large()
+        assert gdp_series._WS[key].numel() > retired.numel()
+        retired.fill_(53)
+        if capture:
+            graph.replay()
+        else:
+            small()
+        assert (retired == 53).all()
+        torch.testing.assert_close((out, state), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_indexed_prefill_overwrites_only_live_slots(forward_context, dtype):
     """A reused slot must ignore its old state. A resumed slot must read it."""

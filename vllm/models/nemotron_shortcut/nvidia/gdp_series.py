@@ -283,6 +283,10 @@ def _execute(
         stream_key = (q.device.index, stream.cuda_stream)
         ws = _WS.get(stream_key)
         if ws is None or ws.numel() < size:
+            if ws is not None:
+                from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast
+
+                gdp_prefill_fast.invalidate_workspace(stream_key)
             ws = _WS[stream_key] = torch.empty(size, dtype=torch.uint8, device=q.device)
     graph.execute(
         {

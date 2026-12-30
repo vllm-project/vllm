@@ -84,6 +84,13 @@ class _Replay:
         self.slots = slots
 
 
+def invalidate_workspace(stream_key: tuple[int, int]) -> None:
+    """Recorded indexed launches borrow raw addresses from the stream workspace."""
+    for key in tuple(_REPLAYS):
+        if key[:2] == stream_key and key[-1] is not None:
+            _REPLAYS.pop(key, None)
+
+
 def _layout(t):
     return None if t is None else (t.shape, t.stride(), t.dtype)
 
@@ -293,6 +300,12 @@ def gdp_prefill(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if slots is not None and output is None:
         raise ValueError("Indexed prefill requires an output buffer")
+    # Capture must allocate its own scratch. A later eager call may grow
+    # and replace the stream workspace while the graph is still live.
+    if slots is not None and torch.cuda.is_current_stream_capturing():
+        return _run_prefill(
+            q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output, slots
+        )
     device = q.device
     stream = torch._C._cuda_getCurrentRawStream(device.index)
     # The device as well as the stream: every device's default stream is 0.
