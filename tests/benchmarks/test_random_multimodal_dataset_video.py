@@ -13,7 +13,11 @@ import pybase64 as base64
 import pytest
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-from vllm.benchmarks.datasets import RandomMultiModalDataset, SampleRequest
+from vllm.benchmarks.datasets import (
+    RandomMultiModalDataset,
+    SampleRequest,
+    process_video,
+)
 
 
 @pytest.fixture(scope="session")
@@ -85,6 +89,7 @@ def test_generate_mm_item_video(
     # Check that the URL is a data URL with base64 encoded video
     url = result["video_url"]["url"]
     assert url.startswith("data:video/mp4;base64,")
+    assert process_video(url) == result
 
     # Decode and verify the video content
     base64_data = url.split(",")[1]
