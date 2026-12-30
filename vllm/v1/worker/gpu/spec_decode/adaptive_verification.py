@@ -93,6 +93,8 @@ def _assign_draft_token_budget_kernel(
                 mask=mask,
                 other=0.0,
             )
+            # Keep invalid probabilities and negative zero out of the bit ranking.
+            prob = tl.where((prob > 0.0) & (prob <= 1.0), prob, 0.0)
             survival *= prob
             bits = tl.where(step < capacity, survival.to(tl.int32, bitcast=True), -1)
             tl.store(survival_ptr + reqs * NUM_STEPS + step, bits, mask=mask)
@@ -545,18 +547,21 @@ class AdaptiveVerificationManager:
         ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
+        # Match the ranking kernel: a NaN counts as zero confidence.
+        ready_confidences = self._stale_confidences[ready_idx].np
+        ready_confidences[np.isnan(ready_confidences)] = 0.0
         resets = self._pending_resets[ready_idx]
         if self._undrafted is not None:
             # A slot reset since that proposal now belongs to a new request.
             slots = self._stale_slots[ready_idx]
             slots = slots[~np.isin(slots, resets)]
             self._undrafted.update(
-                self._stale_confidences[ready_idx].np,
+                ready_confidences,
                 self._stale_num_drafted[ready_idx].np,
                 slots,
             )
         if resets:
-            self._stale_confidences[ready_idx].np[resets] = 1.0
+            ready_confidences[resets] = 1.0
             if self._undrafted is not None:
                 self._stale_num_drafted[ready_idx].np[resets] = (
                     self.num_speculative_steps
