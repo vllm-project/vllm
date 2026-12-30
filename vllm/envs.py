@@ -1128,6 +1128,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB", "256")
     ),
     # Backend for Video IO — selects the frame-sampling algorithm.
+    # Deprecated for Python video loading. Use video.video_backend in
+    # --media-io-kwargs instead. The Python fallback will be removed in v0.39.0.
     # - "opencv": uniform sampling.
     # - "opencv_dynamic": duration-aware dynamic sampling.
     #

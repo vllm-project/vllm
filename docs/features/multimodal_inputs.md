@@ -905,6 +905,23 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     export VLLM_VIDEO_FETCH_TIMEOUT=<timeout>
     ```
 
+#### Video Frame Sampling
+
+The Python frontend selects a video loader to sample frames. To choose a
+loader explicitly, set `video_backend` in the video options. For example,
+to sample frames based on video duration, use:
+
+```bash
+vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
+  --media-io-kwargs '{"video": {"video_backend": "opencv_dynamic"}}'
+```
+
+An explicit loader takes precedence over the model's video processor.
+If neither selects a loader, Python falls back to `VLLM_VIDEO_LOADER_BACKEND`
+and then to `opencv` (uniform sampling). The environment variable fallback is
+deprecated and will be removed in v0.39.0. The Rust frontend supports only
+the default sampling behavior. Leave `--media-io-kwargs` unset there.
+
 #### Video Decoding Backend
 
 vLLM decodes video bytes into frames using a selectable decoding backend. Four
@@ -1034,16 +1051,8 @@ cache and uses it to bound concurrent frontend decode allocations. If the
 budget is exhausted, decode work waits instead of consuming the engine's VRAM
 headroom and potentially causing an out-of-memory error while serving requests.
 
-Select the backend with an environment variable and specify a workload-appropriate
-VRAM budget. For example, to reserve 1 GiB:
-
-```bash
-export VLLM_VIDEO_LOADER_BACKEND=pynvvideocodec
-vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
-  --mm-ipc-gpu-memory-gb 1
-```
-
-Alternatively, select it with `--media-io-kwargs`:
+Select the decoder with `backend` and specify a VRAM budget. For example,
+to reserve 1 GiB:
 
 ```bash
 vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
@@ -1080,14 +1089,7 @@ apt-get install -y \
   python3-gi python3-gst-1.0 libv4l-0 cuda-libraries-13-0
 ```
 
-Select the backend either with an environment variable:
-
-```bash
-export VLLM_VIDEO_LOADER_BACKEND=deepstream
-vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct
-```
-
-or per request via `--media-io-kwargs`:
+Select the decoder at startup with `--media-io-kwargs`:
 
 ```bash
 vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \

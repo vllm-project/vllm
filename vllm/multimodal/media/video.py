@@ -13,6 +13,7 @@ import torch
 from PIL import Image
 
 from vllm import envs
+from vllm.config.utils import get_from_deprecated_env_if_set
 from vllm.logger import init_logger
 from vllm.utils.serial_utils import numpy2tensor, tensor2base64
 from vllm.utils.sparse_utils import check_numpy_payload_size, load_torch_payload
@@ -125,13 +126,14 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         # media loaders (e.g. custom implementations)
         # for flexible control.
 
-        # Allow per-request override of video backend via kwargs.
-        # This enables users to specify a different backend than the
-        # global VLLM_VIDEO_LOADER_BACKEND env var, e.g.:
-        #   --media-io-kwargs '{"video": {"video_backend": "torchcodec"}}'
-        video_loader_backend = (
-            kwargs.pop("video_backend", None) or envs.VLLM_VIDEO_LOADER_BACKEND
-        )
+        video_loader_backend = kwargs.pop("video_backend", None)
+        if not video_loader_backend:
+            get_from_deprecated_env_if_set(
+                "VLLM_VIDEO_LOADER_BACKEND",
+                removal_version="v0.39.0",
+                field_name="video.video_backend in --media-io-kwargs",
+            )
+            video_loader_backend = envs.VLLM_VIDEO_LOADER_BACKEND
         self.kwargs = kwargs
         self.video_loader_backend = video_loader_backend
         self.video_loader = VIDEO_LOADER_REGISTRY.load(video_loader_backend)
