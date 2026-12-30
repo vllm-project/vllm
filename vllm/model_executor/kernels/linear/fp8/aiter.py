@@ -146,6 +146,8 @@ class AiterPreshuffledPerTokenFp8LinearKernel(Fp8LinearKernel):
 
 
 class AiterHipbMMPerTokenFp8LinearKernel(Fp8LinearKernel):
+    backend = "aiter"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

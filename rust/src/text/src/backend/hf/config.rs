@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -183,7 +184,8 @@ pub(super) struct GenerationConfig {
 }
 
 /// Sampling keys of a merged generation config.
-#[derive(Debug, Default, Deserialize)]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct SamplingDefaults {
     pub temperature: Option<f32>,
@@ -195,6 +197,8 @@ pub(super) struct SamplingDefaults {
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
     pub max_new_tokens: Option<u32>,
+    /// vLLM-specific, `--override-generation-config` only.
+    pub default_max_new_tokens: Option<NonZeroU32>,
     pub skip_special_tokens: Option<bool>,
 }
 

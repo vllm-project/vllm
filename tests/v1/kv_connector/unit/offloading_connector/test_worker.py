@@ -92,7 +92,7 @@ def _single_rank_vllm_config(total_kv_heads: int):
     vllm_config = MagicMock()
     parallel_config = vllm_config.parallel_config
     parallel_config.tensor_parallel_size = 1
-    parallel_config.decode_context_parallel_size = 1
+    parallel_config.max_dcp_size = 1
     parallel_config.prefill_context_parallel_size = 1
     parallel_config.cp_kv_cache_interleave_size = 1
     parallel_config.world_size = 1

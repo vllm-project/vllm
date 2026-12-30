@@ -496,7 +496,7 @@ def _cpu_scheduler(kv_cache_config: KVCacheConfig) -> KVChecksumScheduler:
             tensor_parallel_size=1,
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
+            max_dcp_size=1,
         ),
     )
     return KVChecksumScheduler(

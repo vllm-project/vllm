@@ -1461,6 +1461,14 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
+        if (
+            self.aux_output_config.intermediate_hidden_state_layers
+            and self.parallel_config.pipeline_parallel_size > 1
+        ):
+            raise ValueError(
+                "Nonnegative hidden_state_layer_ids are incompatible with "
+                "pipeline parallelism (PP > 1)."
+            )
         # DCP shards only the KV cache: every DCP rank routes the full batch, and
         # rows are keyed by logical token position and DCP-scaled block hashes.
         # PCP shards the tokens themselves, which capture cannot restore.
@@ -1853,6 +1861,13 @@ class VllmConfig:
         # Model hooks derive values from max_model_len, so apply the draft's
         # limit first.
         self._limit_max_model_len_to_draft()
+        # Draft loaders can rebuild this config with the target's model_config.
+        spec = self.speculative_config
+        is_target = self.model_config is not None and (
+            spec is None or self.parallel_config is spec.target_parallel_config
+        )
+        if is_target:
+            self.parallel_config.apply_deprecated_dcp_q_replicate(self.model_config)
         self.try_verify_and_update_config()
         self._reject_mismatched_float_kv_cache()
         self._resolve_and_verify_engram_config()
@@ -2105,22 +2120,11 @@ class VllmConfig:
         if self.model_config is not None and self.model_config.enforce_eager:
             self.compilation_config.mode = CompilationMode.NONE
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            if self.parallel_config.enable_fault_tolerance:
-                # Keep JIT warmup: in-inference Triton compilation latency
-                # spikes can delay peer-fault detection past its deadline.
-                logger.warning_once(
-                    "Enforce eager set, disabling torch.compile and CUDAGraphs. "
-                    "This is equivalent to setting -cc.mode=none "
-                    "-cc.cudagraph_mode=none"
-                )
-            else:
-                logger.warning_once(
-                    "Enforce eager set, disabling torch.compile, CUDAGraphs, and "
-                    "JIT kernel warmup. This is equivalent to setting "
-                    "-cc.mode=none -cc.cudagraph_mode=none and "
-                    "--kernel_config.enable_jit_warmup=False"
-                )
-                self.kernel_config.enable_jit_warmup = False
+            logger.warning_once(
+                "Enforce eager set, disabling torch.compile and CUDAGraphs. "
+                "This is equivalent to setting -cc.mode=none "
+                "-cc.cudagraph_mode=none"
+            )
 
         if os.environ.get("TORCH_COMPILE_DISABLE") == "1":
             logger.warning_once(
@@ -2266,6 +2270,9 @@ class VllmConfig:
                     "HiSparse is only supported for DSA models with index_topk "
                     "and QSA models with indexer_budget."
                 )
+
+        if is_target:
+            self.attention_config.set_shardq_defaults(self)
 
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
@@ -4124,7 +4131,7 @@ class VllmConfig:
 
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
         # interleave is already the local block size here.
-        if self.parallel_config.decode_context_parallel_size > 1:
+        if self.parallel_config.max_dcp_size > 1:
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
                 and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0

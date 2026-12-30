@@ -379,19 +379,20 @@ def iter_store_chunks(
         reachable_boundaries=reachable_boundaries,
     )
 
+    # Leading nulls are safe only outside both the store mask and the reader's suffix.
+    required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):
         start = chunk_idx * blocks_per_chunk
         if block_ids[start + blocks_per_chunk - 1] == 0:
             continue
-        # The mask is relative to the selected range. A null page outside
-        # the reachable window is a placeholder, not a missing KV block.
         offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
         if block_mask is not None and not any(
             block_mask[offset + b] for b in range(blocks_per_chunk)
         ):
             continue
         if any(
-            block_ids[start + b] == 0 and (block_mask is None or block_mask[offset + b])
+            block_ids[start + b] == 0
+            and (block_mask is None or b >= required_from or block_mask[offset + b])
             for b in range(blocks_per_chunk)
         ):
             continue

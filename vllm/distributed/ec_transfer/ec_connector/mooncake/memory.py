@@ -512,6 +512,18 @@ class ConsumerMemoryPool:
                 if released is not None:
                     self._defer_or_free(released, self._record_release_event())
                 return canonical
+            resident = self._residents.get(mm_hash)
+            if (
+                resident is not None
+                and resident is not allocation
+                and resident.tensor.shape == allocation.tensor.shape
+                and resident.tensor.dtype == allocation.tensor.dtype
+            ):
+                if pin:
+                    self._residents.pin(mm_hash)
+                    self._retire_events.pop(mm_hash, None)
+                self._free(allocation)
+                return resident
             previous = self._residents.peek(mm_hash)
             displaced = self._residents.insert(mm_hash, allocation)
             if not pin:

@@ -152,6 +152,9 @@ def test_draft_context_parallelism_without_changing_target(pcp_size, dcp_size, u
         tensor_parallel_size=4,
         prefill_context_parallel_size=pcp_size,
         decode_context_parallel_size=dcp_size,
+        tensor_parallel_group_sizes={"q_proj": 4},
+        prefill_context_parallel_group_sizes={"attention": 1},
+        decode_context_parallel_group_sizes={"indexer": dcp_size},
         cp_kv_cache_interleave_size=16,
         distributed_executor_backend="mp",
     )
@@ -174,7 +177,7 @@ def test_draft_context_parallelism_without_changing_target(pcp_size, dcp_size, u
             method="dflash",
             enable_adaptive_verification=False,
             num_speculative_tokens=2,
-            draft_model_config=None,
+            draft_model_config=SimpleNamespace(use_mla=use_mla),
             draft_decode_context_parallel_size=dcp_size if use_mla else 1,
         ),
     )
@@ -183,6 +186,13 @@ def test_draft_context_parallelism_without_changing_target(pcp_size, dcp_size, u
         DFlashSpeculator(target_config, device=None)
     draft_parallel = captured.value.args[0].parallel_config
     assert draft_parallel.tensor_parallel_size == 4
+    # Only an MLA draft with DCP replicates its queries like the target.
+    assert draft_parallel.tensor_parallel_group_sizes == (
+        {"q_proj": 4} if use_mla and dcp_size > 1 else {}
+    )
+    for config, num_overrides in ((draft_parallel, 0), (target_parallel, 1)):
+        assert len(config.prefill_context_parallel_group_sizes) == num_overrides
+        assert len(config.decode_context_parallel_group_sizes) == num_overrides
     assert draft_parallel.prefill_context_parallel_size == pcp_size
     assert draft_parallel.decode_context_parallel_size == (dcp_size if use_mla else 1)
     assert draft_parallel.cp_kv_cache_interleave_size == 16
@@ -226,6 +236,7 @@ def test_dspark_pcp_only_eplb_respects_draft_enable_eplb(
 
     draft_model_config = SimpleNamespace(
         model="dspark-v41",
+        use_mla=True,
         hf_config=SimpleNamespace(model_type="deepseek_v41"),
         is_moe=True,
     )

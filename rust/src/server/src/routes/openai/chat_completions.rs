@@ -657,7 +657,7 @@ async fn chat_completion_chunk_stream(
                     }
                     Err(error) => {
                         error!(
-                            error = %error.to_error_response().error.message,
+                            error = %error.to_unsanitized_error_response().error.message,
                             "invalid terminal finish reason"
                         );
                         return Err(error);

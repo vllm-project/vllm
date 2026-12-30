@@ -898,6 +898,7 @@ steps:
   - tests/quantization/test_cutlass_w4a16.py
   - tests/model_executor/test_deep_gemm_warmup.py
   - tests/kernels/moe/test_deep_gemm_mega_moe.py
+  - vllm/models/inkling2/nvidia/ops/moe_sm90_mega.py
   working_dir: "/vllm-workspace/"
   commands:
     - python3 tools/check_wheel_deepgemm.py
@@ -907,7 +908,7 @@ steps:
     - pytest -v -s tests/kernels/attention/test_deepgemm_attention.py
     - pytest -v -s tests/quantization/test_cutlass_w4a16.py
     - pytest -v -s tests/model_executor/test_deep_gemm_warmup.py
-    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py -k fp8_block_sm90_matches_reference
+    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py -k sm90_matches_reference
   mirror:
     amd:
       automatic_shard: true
@@ -1019,9 +1020,12 @@ steps:
   - vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
   - vllm/model_executor/kernels/linear/fp8/flashinfer.py
   - vllm/model_executor/kernels/linear/cute_dsl/
+  - vllm/model_executor/layers/fused_moe/deep_gemm_utils.py
   - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/deep_gemm_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/triton_deep_gemm_moe.py
   - vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
@@ -1088,7 +1092,11 @@ steps:
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
     - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
-    - pytest -v -s tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format
+    - >-
+      pytest -v -s
+      tests/kernels/moe/test_deepgemm.py::test_deepgemm_moe_permute_fused_quant
+      tests/kernels/moe/test_deepgemm.py::test_deepgemm_deferred_input_quant
+      tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format
     - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py
     - pytest -v -s tests/kernels/test_bf16x3_router_gemm_cutedsl.py
     - pytest -v -s tests/kernels/attention/test_minimax_m3_msa_cutlass_sparse_decode.py

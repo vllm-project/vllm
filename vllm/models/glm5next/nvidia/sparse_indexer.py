@@ -8,8 +8,8 @@ import torch
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed import get_dcp_group
+from vllm.config import ParallelGroup, get_current_vllm_config_or_none
+from vllm.distributed import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
@@ -89,23 +89,19 @@ def _kpool_compress_insert(
     buys nothing numerically. Assumes pool-aligned chunk starts.
     """
     n = slot_mapping.shape[0]
-    # No pool can complete in a batch smaller than one pool; also keeps the
-    # clamped gather indices below in bounds.
+    # No pool can complete in a batch smaller than one pool.
     if n < kpool:
         return
-    pos = torch.arange(n, device=k.device)
-    valid = slot_mapping >= 0
-    # Drop pools whose start falls before the batch (leading padding); their
-    # gate/k data is undefined anyway.
-    write_mask = valid & (pos >= kpool - 1)
-    offs = torch.arange(kpool, device=k.device)
-    idx = (pos - (kpool - 1)).clamp_min(0)[:, None] + offs[None, :]
+    # The first kpool - 1 rows never write. Use overlapping read-only
+    # windows for the remaining rows; slot_mapping masks non-completions.
+    loc = slot_mapping[kpool - 1 :]
+    write_mask = loc >= 0
     kpool_ops.kpool_compress_and_write_cache(
         kv_cache,
-        k[idx],  # [n, kpool, head_dim]
-        gate_score[idx],
+        k[:n].unfold(0, kpool, 1).transpose(1, 2),
+        gate_score[:n].unfold(0, kpool, 1).transpose(1, 2),
         ape,
-        slot_mapping.to(torch.int64),
+        loc.to(torch.int64),
         pool_size=kpool,
         head_dim=head_dim,
         write_mask=write_mask,
@@ -806,6 +802,8 @@ class SparseAttnIndexerKpool(CustomOp):
     ):
         super().__init__()
         self.k_cache = k_cache
+        if k_cache is not None:
+            k_cache.parallel_group = ParallelGroup.INDEXER
         self.tail_cache = tail_cache
         self.quant_block_size = quant_block_size
         self.scale_fmt = scale_fmt
@@ -835,15 +833,17 @@ class SparseAttnIndexerKpool(CustomOp):
         )
         _parallel = _cfg.parallel_config if _cfg is not None else None
         self._parallel_config = _parallel
-        self.dcp_world_size = 1
-        self.dcp_rank = 0
-        if _parallel is not None and _parallel.decode_context_parallel_size > 1:
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+            _parallel is not None
+            and _parallel.for_group(ParallelGroup.INDEXER).decode_context_parallel_size
+            > 1
+        )
+        if self.dcp_world_size > 1:
+            assert _parallel is not None
             if _parallel.prefill_context_parallel_size > 1:
                 raise NotImplementedError(
                     "SparseAttnIndexerKpool does not support PCP+DCP."
                 )
-            self.dcp_world_size = _parallel.decode_context_parallel_size
-            self.dcp_rank = get_dcp_group().rank_in_group
             if current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,

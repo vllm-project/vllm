@@ -231,7 +231,7 @@ class KVChecksumScheduler:
             * parallel_config.prefill_context_parallel_size
             * parallel_config.pipeline_parallel_size
         )
-        dcp_size = parallel_config.decode_context_parallel_size
+        dcp_size = parallel_config.max_dcp_size
         # Transfer group ID -> (KV cache group, token span of one block under DCP).
         self._groups = {}
         for group_id in kv_cache_config.transfer_group_ids:

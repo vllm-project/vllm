@@ -53,7 +53,7 @@ use vllm_server::{
     ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
-use vllm_tracing::{LogFormatter, LogLevel};
+use vllm_tracing::{LogFormatter, LogLevel, LogStream};
 
 pub use crate::cli::args_json::ArgsJsonError;
 use crate::cli::args_json::parse_runtime_args_json;
@@ -84,6 +84,15 @@ impl Cli {
     /// The formatter of the Rust frontend's own logs for this command.
     pub fn log_formatter(&self) -> LogFormatter {
         self.logging().map_or_else(LogFormatter::default, LoggingArgs::log_formatter)
+    }
+
+    /// Where the Rust frontend's own logs go for this command: stderr for a
+    /// dry run, whose verdict is on stdout.
+    pub fn log_stream(&self) -> LogStream {
+        match &self.command {
+            Command::Frontend(args) if args.dry_run => LogStream::Stderr,
+            _ => LogStream::from_env(),
+        }
     }
 
     fn logging(&self) -> Option<&LoggingArgs> {
@@ -428,7 +437,8 @@ pub struct SharedRuntimeArgs {
     /// used with `--generation-config auto`, the override parameters will be
     /// merged with the default config from the model. If used with
     /// `--generation-config vllm`, only the override parameters are used.
-    /// `max_new_tokens` here also caps every request's `max_tokens`.
+    /// `max_new_tokens` here also caps every request's `max_tokens`, while
+    /// `default_max_new_tokens` only applies to requests that do not set it.
     #[arg(
         long,
         value_parser = parse_json::<Map<String, Value>>,

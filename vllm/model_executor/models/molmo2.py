@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from functools import partial
+from functools import cached_property, lru_cache, partial
 from itertools import islice
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import torch
@@ -82,6 +82,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -96,6 +97,14 @@ from .utils import (
     make_layers,
     maybe_prefix,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.encoder_cudagraph_defs import (
+        EncoderCudaGraphCaptureInputs,
+        EncoderCudaGraphConfig,
+        EncoderCudaGraphReplayBuffers,
+        EncoderItemSpec,
+    )
 
 logger = init_logger(__name__)
 
@@ -746,6 +755,19 @@ def _prepare_molmo2_pooling(
     )
 
 
+def _flatten_ints(value: Any) -> list[int]:
+    if isinstance(value, torch.Tensor):
+        return [int(v) for v in value.reshape(-1)]
+    return [int(v) for v in value]
+
+
+def _cumsum(counts: list[int]) -> list[int]:
+    out = [0]
+    for n in counts:
+        out.append(out[-1] + n)
+    return out
+
+
 class Molmo2VisionBackbone(nn.Module, SupportsQuant):
     packed_modules_mapping = {
         "merged_qkv": ["wq", "wk", "wv"],  # vision backbone
@@ -844,6 +866,8 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
         self,
         images: torch.Tensor,
         token_pooling: torch.Tensor,
+        *,
+        filter_valid: bool = True,
     ) -> torch.Tensor:
         # image_features shape:
         # (batch_size, num_crops(=num_image), num_patch, nximage_emb_dim)
@@ -858,6 +882,10 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
         )
         attn_mask = valid if self.adapter_config.pooling_attention_mask else None
 
+        if not filter_valid and attn_mask is not None:
+            # Graph padding must not create fully masked attention rows.
+            attn_mask = attn_mask | ~valid_token.reshape(-1, 1, 1, 1)
+
         pooled_features = self.image_pooling_2d(query, to_pool, attn_mask=attn_mask)
         pooled_features = pooled_features.reshape(
             [batch_size, -1, pooled_features.shape[-1]]
@@ -865,9 +893,11 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
 
         # MLP layer to map the feature.
         pooled_features = self.image_projector(pooled_features)
-        return pooled_features.view(-1, pooled_features.shape[-1])[
-            valid_token.flatten()
-        ]
+        flat_features = pooled_features.view(-1, pooled_features.shape[-1])
+        if filter_valid:
+            return flat_features[valid_token.flatten()]
+        # CUDA graph path: keep a static row count, zeroing invalid rows.
+        return flat_features * valid_token.reshape(-1, 1).to(flat_features.dtype)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
@@ -1279,6 +1309,23 @@ def get_candidate_tilings(max_num: int) -> list[tuple[int, int]]:
     return sorted(tilings, key=lambda x: (x[0] * x[1], x[0]))
 
 
+@lru_cache(maxsize=8)
+def _min_tokens_by_crop_count(
+    tilings: tuple[tuple[int, int], ...], max_batch_size: int
+) -> np.ndarray:
+    """Minimum span tokens for each total crop count, including overviews."""
+    max_crops = max(crops for crops, _ in tilings)
+    costs = np.full(max_batch_size * max_crops + 1, np.inf)
+    costs[0] = 0
+    for i in range(max_batch_size):
+        # Read only the previous batch so each step adds at most one image.
+        prev = costs[: i * max_crops + 1].copy()
+        for crops, tokens in tilings:
+            dst = costs[crops : crops + len(prev)]
+            np.minimum(dst, prev + tokens, out=dst)
+    return costs
+
+
 def select_tiling(
     *,
     height: int,
@@ -1577,7 +1624,8 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
         extra = 2 + resize_nrows * (resize_ncols + int(processor.video_use_col_tokens))
         return num_frames * extra
 
-    def get_image_size_with_most_features(self) -> ImageSize:
+    def iter_image_tilings(self) -> Iterable[tuple[ImageSize, int, int]]:
+        """Yield image size, crop count (including overview), and span tokens."""
         processor = self.get_hf_processor()
         image_processor = processor.image_processor
 
@@ -1590,8 +1638,6 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
         crop_window_size = crop_window_patches * base_image_input_d
 
         tilings = get_candidate_tilings(image_processor.max_crops)
-        largest_feature_size, largest_feature_pinpoint = 0, None
-
         for hr, wr in tilings:
             height = hr * crop_window_size + total_margin_pixels
             width = wr * crop_window_size + total_margin_pixels
@@ -1601,14 +1647,13 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
                 image_width=width,
                 processor=processor,
             )
-            if feat_size > largest_feature_size:
-                largest_feature_size = feat_size
-                largest_feature_pinpoint = ImageSize(width=width, height=height)
+            yield ImageSize(width=width, height=height), 1 + hr * wr, int(feat_size)
 
-        if largest_feature_size == 0 or largest_feature_pinpoint is None:
+    def get_image_size_with_most_features(self) -> ImageSize:
+        largest = max(self.iter_image_tilings(), key=lambda t: t[2], default=None)
+        if largest is None or not largest[2]:
             raise ValueError("Cannot have a largest feature size of 0!")
-
-        return largest_feature_pinpoint
+        return largest[0]
 
     def _get_max_video_frames(
         self,
@@ -2095,7 +2140,12 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
     dummy_inputs=Molmo2DummyInputsBuilder,
 )
 class Molmo2ForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsQuant
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsLoRA,
+    SupportsQuant,
+    SupportsEncoderCudaGraph,
 ):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={
@@ -2149,6 +2199,7 @@ class Molmo2ForConditionalGeneration(
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
         self.config = config
+        self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
 
         kwargs = {}
@@ -2382,6 +2433,204 @@ class Molmo2ForConditionalGeneration(
                 multimodal_embeddings += video_embeddings
 
         return multimodal_embeddings
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        # Dynamic FP8 scales mutate state across calls; keep the eager path.
+        has_dynamic_fp8 = any(
+            getattr(m, "_fp8_dynamic_scale", False)
+            for m in self.vision_backbone.modules()
+        )
+        modalities = [] if has_dynamic_fp8 else ["image"]
+
+        def _pad_token_pooling(dst: torch.Tensor, src: torch.Tensor) -> None:
+            dst.fill_(-1)
+            dst[: src.shape[0]].copy_(src)
+
+        if hasattr(self.config, "text_config"):
+            out_hidden_size = self.config.text_config.hidden_size
+        else:
+            out_hidden_size = self.config.llm_config.hidden_size
+
+        return EncoderCudaGraphConfig(
+            modalities=modalities,
+            buffer_keys=[
+                "pixel_values",
+                "token_pooling",
+                "image_tokens",
+                "patch_positions",
+            ],
+            padding_logics={"token_pooling": _pad_token_pooling},
+            out_hidden_size=out_hidden_size,
+        )
+
+    @cached_property
+    def _encoder_tilings(self) -> tuple[tuple[int, int], ...]:
+        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
+        assert isinstance(info, Molmo2ProcessingInfo)
+        return tuple((crops, tokens) for _, crops, tokens in info.iter_image_tilings())
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        min_budget = min(tokens for _, tokens in self._encoder_tilings)
+        _, max_budget = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return min(min_budget, max_budget), max_budget
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list["EncoderItemSpec"]:
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        num_crops = _flatten_ints(mm_kwargs["image_num_crops"])
+        num_tokens = _flatten_ints(mm_kwargs["num_image_tokens"])
+        patches_per_crop = mm_kwargs["pixel_values"].shape[1]
+        return [
+            EncoderItemSpec(
+                input_size=crops * patches_per_crop,
+                output_tokens=tokens,
+            )
+            for crops, tokens in zip(num_crops, num_tokens)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        token_pooling = mm_kwargs["image_token_pooling"]
+        image_tokens = mm_kwargs["image_tokens"]
+        num_crops = _flatten_ints(mm_kwargs["image_num_crops"])
+        num_pooled = _flatten_ints(mm_kwargs["image_num_pooled_patches"])
+        num_tokens = _flatten_ints(mm_kwargs["num_image_tokens"])
+        patches_per_crop = pixel_values.shape[1]
+
+        cum_crops = _cumsum(num_crops)
+        cum_pooled = _cumsum(num_pooled)
+        cum_tokens = _cumsum(num_tokens)
+
+        new_pixel_values = []
+        new_token_pooling = []
+        new_image_tokens = []
+        new_cum_patches = 0
+        for i in indices:
+            new_pixel_values.append(pixel_values[cum_crops[i] : cum_crops[i + 1]])
+            rows = token_pooling[cum_pooled[i] : cum_pooled[i + 1]]
+            # token_pooling indices are local to each image; rebase them onto
+            # the concatenated crops of the selected items.
+            new_token_pooling.append(
+                torch.where(rows >= 0, rows + new_cum_patches, rows)
+            )
+            new_image_tokens.append(image_tokens[cum_tokens[i] : cum_tokens[i + 1]])
+            new_cum_patches += (cum_crops[i + 1] - cum_crops[i]) * patches_per_crop
+
+        def _cat(tensors: list[torch.Tensor], like: torch.Tensor) -> torch.Tensor:
+            return torch.cat(tensors) if tensors else like[:0]
+
+        return {
+            "pixel_values": _cat(new_pixel_values, pixel_values),
+            "image_token_pooling": _cat(new_token_pooling, token_pooling),
+            "image_tokens": _cat(new_image_tokens, image_tokens),
+            "image_num_crops": torch.tensor([num_crops[i] for i in indices]),
+            "image_num_pooled_patches": torch.tensor([num_pooled[i] for i in indices]),
+            "num_image_tokens": torch.tensor([num_tokens[i] for i in indices]),
+        }
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> "EncoderCudaGraphCaptureInputs":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        vit_config = self.vision_backbone.vit_config
+        patch_h, patch_w = vit_config.image_num_patch
+        pixel_dim = vit_config.image_patch_size**2 * 3
+        costs = _min_tokens_by_crop_count(self._encoder_tilings, max_batch_size)
+        # Explicit budgets below the smallest image still need a nonempty buffer.
+        max_crops = max(1, int(np.flatnonzero(costs <= token_budget)[-1]))
+
+        values = {
+            "pixel_values": torch.zeros(
+                max_crops,
+                patch_h * patch_w,
+                pixel_dim,
+                device=device,
+                dtype=dtype,
+            ),
+            "token_pooling": torch.full(
+                # 2x2 pooling window -> 4 indices per pooled token.
+                (token_budget, 4),
+                -1,
+                device=device,
+                dtype=torch.int64,
+            ),
+            "image_tokens": torch.zeros(token_budget, device=device, dtype=torch.int64),
+            "patch_positions": torch.zeros(
+                token_budget, device=device, dtype=torch.int64
+            ),
+        }
+        return EncoderCudaGraphCaptureInputs(values=values)
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> "EncoderCudaGraphReplayBuffers":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        device = self.vision_backbone.device
+        pixel_values = mm_kwargs["pixel_values"].to(device, non_blocking=True)
+        token_pooling = mm_kwargs["image_token_pooling"].to(device, non_blocking=True)
+        image_tokens = mm_kwargs["image_tokens"].to(device, non_blocking=True)
+        # Each unpadded pooling row corresponds to one patch token.
+        patch_positions = torch.nonzero_static(
+            image_tokens == self.img_patch_id, size=token_pooling.shape[0]
+        ).flatten()
+        return EncoderCudaGraphReplayBuffers(
+            values={
+                "pixel_values": pixel_values,
+                "token_pooling": token_pooling,
+                "image_tokens": image_tokens,
+                "patch_positions": patch_positions,
+            }
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        features = self.vision_backbone(
+            images=values["pixel_values"].unsqueeze(0),
+            token_pooling=values["token_pooling"].unsqueeze(0),
+            filter_valid=False,
+        )
+        embeds = self.get_language_model().embed_input_ids(values["image_tokens"])
+        return embeds.index_add(0, values["patch_positions"], features.to(embeds.dtype))
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        buffers = self.prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs, len(mm_kwargs["num_image_tokens"]), 0, path=path
+        )
+        return self.encoder_cudagraph_forward(buffers.values, path=path)
 
     def embed_input_ids(
         self,
