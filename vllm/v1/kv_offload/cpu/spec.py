@@ -298,7 +298,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             num_copies,
             parallel.local_world_size,
             fit_bytes,
-            fit_bytes / GiB_bytes,
+            fit_bytes * 10 // GiB_bytes / 10,
             shm_free / GiB_bytes,
             SHM_PATH,
             "unlimited" if budget is None else f"{budget / GiB_bytes:.1f} GiB",
