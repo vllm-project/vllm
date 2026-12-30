@@ -68,7 +68,7 @@ _KERNELS = {
 }
 
 
-def _launches(worker) -> tuple[dict[str, int], bool, set[torch.dtype]]:
+def _launches(worker) -> tuple[dict[str, int], bool, torch.dtype]:
     """The binaries Triton built for each GDP replay kernel that ran, and
     whether capturing the publish's materialize launch failed."""
     from vllm.models.nemotron_shortcut.nvidia import gdp_replay
@@ -85,8 +85,8 @@ def _launches(worker) -> tuple[dict[str, int], bool, set[torch.dtype]]:
         for name, kernel in _KERNELS.items()
     }
     ran = {name: count for name, count in compiles.items() if count}
-    dtypes = {storage.page.checkpoint.dtype for storage in trackers.pools.values()}
-    return ran, trackers._materialize_graph is False, dtypes
+    (dtype,) = {storage.page.checkpoint.dtype for storage in trackers.pools.values()}
+    return ran, trackers._materialize_graph is False, dtype
 
 
 def _turns(
@@ -209,15 +209,14 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     )
     save_checkpoint_config(tmp_path, text, image_token_id=VOCAB - 1)
 
+    expected_dtype = torch.float16 if ssm_dtype == "auto" else getattr(torch, ssm_dtype)
     cached_turns, prompts, cached, block_size, launches = _turns(
         tmp_path, True, prefix_match_unit=prefix_match_unit, ssm_dtype=ssm_dtype
     )
     # Start-up's warmup steps compiled the plan, the migration and the publish and
     # captured the materialize launch; serving compiled nothing more.
-    (names, capture_failed, dtypes), served = launches
-    assert dtypes == {
-        torch.float16 if ssm_dtype == "auto" else getattr(torch, ssm_dtype)
-    }
+    (names, capture_failed, dtype), served = launches
+    assert dtype == expected_dtype
     assert {"copy", "migrate", "plan", "publish"} <= set(names), names
     assert not capture_failed
     assert served == launches[0], launches
@@ -227,10 +226,8 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
         tmp_path, False, prompts, ssm_dtype=ssm_dtype
     )
     # Without prefix caching the runner only commits after sampling.
-    (names, capture_failed, dtypes), served = launches
-    assert dtypes == {
-        torch.float16 if ssm_dtype == "auto" else getattr(torch, ssm_dtype)
-    }
+    (names, capture_failed, dtype), served = launches
+    assert dtype == expected_dtype
     assert set(names) == {"commit", "plan"} and not capture_failed, launches
     assert served == launches[0], launches
     assert uncached == [0, 0, 0, 0]

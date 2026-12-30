@@ -913,6 +913,33 @@ def _assert_rows_match(outputs, expected: torch.Tensor) -> None:
 
 
 @pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "float32"])
+def test_chunked_prefill_reuses_a_recycled_page(forward_context, ssm_dtype):
+    """A new request inherits neither the old checkpoint nor the old conv taps."""
+    torch.manual_seed(42)
+    weights = _shared_weights(HEADS)
+    mixer = _replay_mixer(HEADS, "recycle", weights, 2, ssm_dtype=ssm_dtype)
+    sequence = torch.randn(135, _width(HEADS), device="cuda", dtype=torch.bfloat16)
+    slot = torch.ones(1, dtype=torch.int32, device="cuda")
+    for state in mixer.kv_cache:
+        state[1].fill_(float("nan"))
+        state[2].fill_(7)
+    outputs = []
+    for start, end in [(0, 2), (2, 67), (67, 134), (134, 135)]:
+        part = sequence[start:end].clone()
+        result = mixer._replay_prefill(
+            part,
+            _loc([end - start]),
+            slot,
+            torch.tensor([start > 0], device="cuda"),
+            None,
+        )
+        outputs.append(result.view(-1, HEADS, 64))
+    _assert_rows_match(outputs, _prefilled("recycle", weights, sequence))
+    for state in mixer.kv_cache:
+        assert (state[2] == 7).all()
+
+
+@pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "float32"])
 def test_a_hit_prefills_from_the_published_block(forward_context, ssm_dtype):
     """The whole hit on the real op, FlashInfer's materialize and the regular
     prefill. A request prefills 5 prompt rows into block 1 and decodes
