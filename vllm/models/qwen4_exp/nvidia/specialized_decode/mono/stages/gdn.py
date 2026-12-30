@@ -53,7 +53,6 @@ from ..sync import (
 )
 
 GDN_BA_DIM = 2 * GDN_HV  # 64
-GDN_IN_TOTAL = GDN_QKVZ + GDN_BA_DIM  # 12352
 GDN_SCALE = 1.0 / (GDN_DK**0.5)  # 1 / sqrt(128) = 0.0883883476
 _ZERO_I64 = Int64(0)
 

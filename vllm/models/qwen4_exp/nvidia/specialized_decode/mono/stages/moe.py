@@ -49,18 +49,7 @@ from ..sync import (
 from .moe_fp8 import stage_moe_fc1_silu_fp8, stage_moe_fc2_reduce_fp8
 
 SHARED_EID = N_EXPERTS  # 256
-W13_EXPERT_BYTES = 2 * MOE_INTER * HIDDEN * 2  # 4,194,304 bytes
-W2_EXPERT_BYTES = HIDDEN * MOE_INTER * 2  # 2,097,152 bytes
 _ZERO_I64 = Int64(0)
-
-
-@cute.jit
-def _warp_reduce_max_f32(val: Float32) -> Float32:
-    for off in cutlass.range_constexpr(5):
-        other = cute.arch.shuffle_sync_bfly(val, offset=16 >> off)
-        if other > val:
-            val = other
-    return val
 
 
 @cute.jit

@@ -25,13 +25,13 @@ import torch
 from vllm.logger import init_logger
 
 from .mono import config as C
-from .mono.kernel import PTRS_PER_LAYER
-from .mono.p2p import SM90P2PComm
-from .mono.runner import LaunchKey, SM90MonoRunner
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    from .mono.p2p import SM90P2PComm
+    from .mono.runner import LaunchKey, SM90MonoRunner
 
 logger = init_logger(__name__)
 
@@ -620,6 +620,9 @@ class SM90MonoDecode:
         """Capture weight pointers, setup NVLink P2P (TP>1), and allocate buffers."""
         from vllm.distributed.parallel_state import get_tp_group
 
+        from .mono.p2p import SM90P2PComm
+        from .mono.runner import SM90MonoRunner
+
         layers = self.model.layers
         dev = next(p.device for p in self.model.parameters() if p.is_cuda)
         tp_group = get_tp_group()
@@ -661,7 +664,7 @@ class SM90MonoDecode:
         qsa_head_dim = 0
 
         for i, layer in enumerate(layers):
-            row = [0] * PTRS_PER_LAYER
+            row = [0] * C.PTRS_PER_LAYER
             _populate_hc_moe_row(
                 self._aux_tensors,
                 row,
@@ -770,7 +773,7 @@ class SM90MonoDecode:
         # Final mixer (+ optional fused M==1 LM Head) pointers
         fm = self.model.hyper_connection_mixer
         assert fm is not None
-        f_row = [0] * PTRS_PER_LAYER
+        f_row = [0] * C.PTRS_PER_LAYER
         f_row[0] = _keep_contiguous_tensor(
             self._aux_tensors, fm.hc_norm.weight
         ).data_ptr()
@@ -911,6 +914,8 @@ class SM90MonoDecode:
         self._cache_key = key
 
     def _launch_key(self, spec: _LaunchSpec, nreq: int) -> LaunchKey:
+        from .mono.runner import LaunchKey
+
         assert self._conv_strides is not None and self.sidx is not None
         has_gdn = bool(spec.gdn_layers)
         # Full-logits LM Head fusion is Pareto-optimal at M==1 (3.75 TB/s, 4 X regs);
@@ -1366,6 +1371,9 @@ class SM90MonoMTP:
     def build(self) -> None:
         from vllm.distributed.parallel_state import get_tp_group
 
+        from .mono.p2p import SM90P2PComm
+        from .mono.runner import SM90MonoRunner
+
         layers = self.model.layers
         if not layers:
             return
@@ -1391,7 +1399,7 @@ class SM90MonoMTP:
         k_blks_w2 = max(1, moe_inter_local // 128)
 
         fm = self.model.hyper_connection_mixer
-        f_row = [0] * PTRS_PER_LAYER
+        f_row = [0] * C.PTRS_PER_LAYER
         f_row[0] = _keep_contiguous_tensor(
             self._aux_tensors, fm.hc_norm.weight
         ).data_ptr()
@@ -1479,7 +1487,7 @@ class SM90MonoMTP:
         qsa_head_dim = 0
 
         for i, layer in enumerate(layers):
-            row = [0] * PTRS_PER_LAYER
+            row = [0] * C.PTRS_PER_LAYER
             _populate_hc_moe_row(
                 self._aux_tensors,
                 row,
@@ -1569,6 +1577,8 @@ class SM90MonoMTP:
     def _keys(
         self, num_tokens: int, *, lead_mtp_pre: bool = False
     ) -> tuple[LaunchKey, LaunchKey]:
+        from .mono.runner import LaunchKey
+
         base = dict(
             nreq=num_tokens,
             ntok=1,

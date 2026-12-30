@@ -20,7 +20,7 @@ import cutlass.cute as cute
 from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64, Uint64
 
-from .config import HIDDEN, THREADS
+from .config import HIDDEN, PTRS_PER_LAYER, THREADS
 from .layout import compute_scratch_layout
 from .stages.gdn import run_gdn_stage, stage_gdn_out_proj
 from .stages.hc import run_hc_stage
@@ -51,7 +51,6 @@ from .sync import (
 #   22..24 : fp8     gdn weight scales (s_qkvz, s_ba, s_gdn_out)
 #   25..28 : fp8     moe weight scales (s_w13, s_w2, s_sh13, s_sh2)
 #   29..32 : qsa     projections + scales (w_qsa_qkv, s_qsa_qkv, w_qsa_o, s_qsa_o)
-PTRS_PER_LAYER = 33
 PTR_ROW_BYTES = PTRS_PER_LAYER * 8
 
 

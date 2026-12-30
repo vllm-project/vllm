@@ -21,6 +21,41 @@ def _require_sm90_cutedsl() -> None:
     pytest.importorskip("cutlass.cute")
 
 
+def test_runtime_lazy_import_without_cutlass():
+    """Importing specialized_decode.runtime must not require cutlass/cuda."""
+    import importlib
+    import sys
+
+    saved = {}
+    for mod in list(sys.modules):
+        if mod == "cutlass" or mod.startswith(
+            (
+                "cutlass.",
+                "cuda",
+                "vllm.models.qwen4_exp.nvidia.specialized_decode.runtime",
+                "vllm.models.qwen4_exp.nvidia.specialized_decode.mono.runner",
+                "vllm.models.qwen4_exp.nvidia.specialized_decode.mono.kernel",
+                "vllm.models.qwen4_exp.nvidia.specialized_decode.mono.p2p",
+            )
+        ):
+            saved[mod] = sys.modules.pop(mod)
+    try:
+        sys.modules["cutlass"] = None  # type: ignore[assignment]
+        sys.modules["cutlass.cute"] = None  # type: ignore[assignment]
+        sys.modules["cuda"] = None  # type: ignore[assignment]
+        sys.modules["cuda.bindings"] = None  # type: ignore[assignment]
+        rt = importlib.import_module(
+            "vllm.models.qwen4_exp.nvidia.specialized_decode.runtime"
+        )
+        assert callable(rt.build_specialized_decode)
+        assert callable(rt.build_specialized_mtp_decode)
+    finally:
+        for k in ("cutlass", "cutlass.cute", "cuda", "cuda.bindings"):
+            sys.modules.pop(k, None)
+        sys.modules.pop("vllm.models.qwen4_exp.nvidia.specialized_decode.runtime", None)
+        sys.modules.update(saved)
+
+
 def test_scratch_layout_alignment_and_bounds():
     for max_t in (1, 4, 8, 16):
         lay = compute_scratch_layout(max_t)

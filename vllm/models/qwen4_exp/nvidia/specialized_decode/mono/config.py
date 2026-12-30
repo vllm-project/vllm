@@ -31,7 +31,9 @@ MOE_INTER = 512
 # 512 threads (16 warps/SM) gives high memory-level parallelism on H20 (78 SMs)
 # while keeping 128 registers/thread (zero spilling).
 THREADS = 512
-WARPS = THREADS // 32  # 16
+
+# Pointer table row layout (33 x int64 = 264 bytes per layer row)
+PTRS_PER_LAYER = 33
 
 # Supported low-latency decode / MTP verify batch bounds
 MAX_R = 16

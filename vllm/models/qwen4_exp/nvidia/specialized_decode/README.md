@@ -48,7 +48,7 @@ This monokernel targets three concrete production serving regimes for `Qwen4-35B
 
 ## Verification & Real-Weight Benchmarks (Clean Dedicated NVIDIA H20 SM90, NV18 NVSwitch)
 
-- **Unit & Parity Tests**: `pytest -q tests/kernels/test_qwen4_sm90_monokernel.py` — **99/99 passed** (layout, split plan, HC `M=1,4,8,16`, BF16 + FlashInfer CUTLASS/CuTe-DSL `w13_layout=0/1/2` + FP8 per-tensor + FP8 block-128 MoE `TP=1,2,4,8` `M=1,4,16`, `stage_moe_p2p_acc_to_bf16` `TP=2,4`, BF16 + FP8 GDN decode + MTP3 `TP=1,2,4,8` up to `4×4=16`, BF16 + FP8 QSA `qkv_proj` `M=1,4,16`, BF16 + FP8 `LM Head` & `LM Head + Argmax` across `M=1,2,4,8,16` with non-zero `vocab_start` and tail padding, BF16 + FP8 `MTP pre-FC` `M=1,4` `TP=1,2,4,8`, plus on-disk binary cache + CUDA Graph replay roundtrip).
+- **Unit & Parity Tests**: `pytest -q tests/kernels/test_qwen4_sm90_monokernel.py` — **100/100 passed** (CPU-only lazy-import guard without `cutlass`/`cuda`, layout, split plan, HC `M=1,4,8,16`, BF16 + FlashInfer CUTLASS/CuTe-DSL `w13_layout=0/1/2` + FP8 per-tensor + FP8 block-128 MoE `TP=1,2,4,8` `M=1,4,16`, `stage_moe_p2p_acc_to_bf16` `TP=2,4`, BF16 + FP8 GDN decode + MTP3 `TP=1,2,4,8` up to `4×4=16`, BF16 + FP8 QSA `qkv_proj` `M=1,4,16`, BF16 + FP8 `LM Head` & `LM Head + Argmax` across `M=1,2,4,8,16` with non-zero `vocab_start` and tail padding, BF16 + FP8 `MTP pre-FC` `M=1,4` `TP=1,2,4,8`, plus on-disk binary cache + CUDA Graph replay roundtrip).
 - **2× H20 NV18 P2P AllReduce (70× in CUDA Graph)**: **`4.46 µs/AllReduce`**, `max_err = 1e-6`, `sync_err = 0`.
 - **Real-Weight E2E Parity & Benchmarks**:
   - **Model**: Real production `Qwen4-35B-A3B` checkpoint (`Qwen4MoeForConditionalGeneration`, 40L, `ple_layer_ids=[2]`, `mamba_ssm_dtype="float32"`, real MTP-3 head).
