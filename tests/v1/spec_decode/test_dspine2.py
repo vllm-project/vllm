@@ -18,6 +18,7 @@ from vllm.model_executor.models.qwen4_dspine2 import (
     _DraftWeights,
     _gdn_conv,
     _mlp,
+    _rmsnorm,
     _sublayer_conv,
 )
 from vllm.model_executor.models.registry import ModelRegistry
@@ -549,6 +550,64 @@ def test_draft_mlp_keeps_fp32_activation():
     gate, up = (x @ gate_up.T).float().chunk(2, dim=-1)
     expected = (torch.nn.functional.silu(gate) * up).bfloat16() @ down.T
     torch.testing.assert_close(_mlp(x, gate_up, down), expected, rtol=0, atol=0)
+
+
+def test_minimal_spine_rounds_probs_to_bf16_before_embedding():
+    import torch.nn.functional as F
+
+    model = object.__new__(Qwen4DSpine2DraftModel)
+    model.eps = 1e-6
+    model.speculator_config_class = DSpine2SpeculatorConfig
+    hidden, bsz, core_k = 4, 3, 32
+    rng = torch.Generator().manual_seed(31)
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=rng).bfloat16()
+
+    model.qsp_hops = [
+        {
+            "read_norm_w": torch.ones(hidden, dtype=torch.bfloat16),
+            "w_read_gd": randn(16, hidden),
+            "read_up_w": randn(hidden, 8),
+            "beta": torch.tensor(3.0),
+            "emb_norm_w": torch.ones(hidden, dtype=torch.bfloat16),
+            "state_norm_w": torch.ones(hidden, dtype=torch.bfloat16),
+            "w_q_spine": randn(512, hidden),
+            "w_kv_spine": randn(1024, hidden),
+            "write_proj": randn(hidden, 512),
+            "write_scale": torch.tensor(0.1),
+        }
+    ]
+    model.lm_head_core = randn(core_k, hidden)
+    model.emb_core = randn(core_k, hidden)
+    positions = torch.arange(bsz)
+    dist = (positions[:, None] - positions).clamp_min(0).float()
+    slopes = -0.25 * 2 ** (torch.arange(8, dtype=torch.float32) / 7)
+    model.qsp_alibi = slopes[:, None, None] * dist
+    h = randn(1, bsz, hidden)
+    raw_e_a = randn(1, hidden)
+
+    hop = model.qsp_hops[0]
+    sender = _rmsnorm(h[:, :-1], hop["read_norm_w"], model.eps).reshape(
+        bsz - 1, hidden
+    )
+    h_q = sender + _mlp(sender, hop["w_read_gd"], hop["read_up_w"])
+    logits = F.linear(h_q, model.lm_head_core)
+    top = logits.topk(DSpine2SpeculatorConfig.qsp_top_m, dim=-1).indices
+    vals = logits.gather(1, top).float()
+    weights = torch.exp((vals - vals.max(dim=-1, keepdim=True).values) * hop["beta"])
+    probs = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+    probs_bf16 = probs.bfloat16().float()
+    assert not torch.equal(probs_bf16, probs)
+    pred = (
+        torch.einsum("nm,nmh->nh", probs_bf16, model.emb_core[top].float())
+        .to(torch.bfloat16)
+        .view(1, bsz - 1, hidden)
+    )
+    expected_e_in = torch.cat((raw_e_a[:, None], pred), dim=1)
+
+    _, e_in, _, _ = model._qsp_hop_minimal(0, h, raw_e_a)
+    torch.testing.assert_close(e_in, expected_e_in, rtol=0, atol=0)
 
 
 def test_gdn_spec_only_metadata_can_omit_padded_rows():

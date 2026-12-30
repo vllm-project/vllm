@@ -791,9 +791,14 @@ class Qwen4DSpine2DraftModel(nn.Module):
         read = sender + _mlp(sender, hv["w_read_gd"], hv["read_up_w"])
         logits = F.linear(read.reshape(-1, hidden), self.lm_head_core)
         top = logits.topk(self.speculator_config_class.qsp_top_m, dim=-1).indices
-        probs = (logits.gather(1, top) * hv["beta"]).softmax(-1)
+        vals = logits.gather(1, top).float()
+        weights = torch.exp(
+            (vals - vals.max(dim=-1, keepdim=True).values) * hv["beta"]
+        )
+        probs = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+        probs = probs.bfloat16().float()
         pred = (
-            torch.einsum("nm,nmh->nh", probs.float(), self.emb_core[top].float())
+            torch.einsum("nm,nmh->nh", probs, self.emb_core[top].float())
             .to(torch.bfloat16)
             .view(c, bsz - 1, hidden)
         )
