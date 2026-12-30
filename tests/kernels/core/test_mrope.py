@@ -9,6 +9,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.mrope import (
     MRotaryEmbedding,
     apply_interleaved_rope,
+    build_glm_mrope_axis_map,
     triton_mrope,
 )
 from vllm.platforms import current_platform
@@ -92,6 +93,29 @@ def test_mrope_token_offsets(default_vllm_config, multimodal, backend):
     actual = forward(positions, q, k, offsets=offsets)
     torch.testing.assert_close(positions, original)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "sections, expected",
+    [
+        ([8, 12, 12], [0, 1, 2] * 8 + [1, 1, 2, 1, 1, 2, 2, 2]),
+        ([2, 2, 2], [0, 1, 2] * 2),
+        ([1, 2, 3], [0, 1, 2, 1, 2, 2]),
+        ([0, 2, 1], [1, 1, 2]),
+    ],
+)
+def test_glm_mrope_axis_map_preserves_lane_order_after_axis_exhaustion(
+    sections, expected
+):
+    axes = build_glm_mrope_axis_map(sections)
+    assert axes == expected
+    assert [axes.count(axis) for axis in range(3)] == sections
+
+
+@pytest.mark.parametrize("sections", [[8, 12], [8, -1, 12], [0, 0, 0]])
+def test_glm_mrope_axis_map_rejects_invalid_sections(sections):
+    with pytest.raises(ValueError, match="three nonnegative T/H/W sections"):
+        build_glm_mrope_axis_map(sections)
 
 
 def test_apply_interleaved_rope():
