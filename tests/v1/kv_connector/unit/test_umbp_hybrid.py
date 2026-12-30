@@ -842,19 +842,18 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
     kv_cache_manager = make_kv_cache_manager(
         _hybrid_kv_cache_config(), num_gpu_blocks=16, hash_block_size=4
     )
-    pool = kv_cache_manager.block_pool
     scheduler.bind_kv_cache_manager(kv_cache_manager)
-    blocks = [pool.blocks[7], pool.blocks[9]]
-    pool.touch(blocks)
+    block_ids = [7, 9]
+    kv_cache_manager.touch_block_ids(block_ids)
     assert not scheduler.register_finished_partial_tail(
         request,
         ([7], [9]),
         [(1, 9, 12)],
     )
-    assert [block.ref_cnt for block in blocks] == [2, 2]
+    assert [kv_cache_manager.get_block_ref_count(bid) for bid in block_ids] == [2, 2]
     assert scheduler.request_finished(request, ([7], [9])) == (False, None)
-    pool.free_blocks(blocks)
-    assert [block.ref_cnt for block in blocks] == [1, 1]
+    kv_cache_manager.free_block_ids(block_ids)
+    assert [kv_cache_manager.get_block_ref_count(bid) for bid in block_ids] == [1, 1]
     assert scheduler.has_pending_push_work()
     metadata = scheduler.build_connector_meta(
         make_scheduler_output(finished={request.request_id})
@@ -866,7 +865,7 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
         (0, 7),
         (1, 9),
     }
-    assert [block.ref_cnt for block in blocks] == [1, 1]
+    assert [kv_cache_manager.get_block_ref_count(bid) for bid in block_ids] == [1, 1]
     for rank in range(2):
         scheduler.update_connector_output(
             SimpleNamespace(
@@ -875,7 +874,9 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
                 )
             )
         )
-        assert [block.ref_cnt for block in blocks] == ([1, 1] if rank == 0 else [0, 0])
+        assert [kv_cache_manager.get_block_ref_count(bid) for bid in block_ids] == (
+            [1, 1] if rank == 0 else [0, 0]
+        )
     assert not scheduler.has_pending_push_work()
 
 
@@ -987,7 +988,6 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
     kv_cache_manager = make_kv_cache_manager(
         config, num_gpu_blocks=8, hash_block_size=4
     )
-    pool = kv_cache_manager.block_pool
     scheduler.bind_kv_cache_manager(kv_cache_manager)
     caches = {
         group.layer_names[0]: torch.zeros(
@@ -1018,14 +1018,14 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
     scheduler.update_state_after_alloc(
         request, SimpleNamespace(get_block_ids=lambda group_ids: source_ids), 0
     )
-    sources = [pool.blocks[1], pool.blocks[2]]
+    source_block_ids = [1, 2]
     if request_state == "finished":
-        pool.touch(sources)
+        kv_cache_manager.touch_block_ids(source_block_ids)
         assert not scheduler.register_finished_partial_tail(
             request, source_ids, [(1, 2, 12)]
         )
         assert scheduler.request_finished(request, source_ids) == (False, None)
-        pool.free_blocks(sources)
+        kv_cache_manager.free_block_ids(source_block_ids)
         output = make_scheduler_output(finished={"tail"})
     else:
         output = make_scheduler_output(
@@ -1057,7 +1057,9 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
                 )
             )
             time.sleep(0.001)
-        assert [block.ref_cnt for block in sources] == [0, 0]
+        assert [
+            kv_cache_manager.get_block_ref_count(bid) for bid in source_block_ids
+        ] == [0, 0]
         for cache in caches.values():
             cache.zero_()
         # Core leaves no write to an asynchronous load's blocks queued on the
