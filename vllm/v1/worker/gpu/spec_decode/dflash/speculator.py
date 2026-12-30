@@ -71,18 +71,11 @@ class DFlashSpeculator(DraftModelSpeculator):
                 )
             )
             if not draft_uses_eplb:
-                # Apply draft-only settings before validating PCP=1.
                 draft_speculative_config = copy.copy(speculative_config)
                 draft_speculative_config.draft_enable_eplb = False
                 vllm_config = draft_speculative_config.apply_draft_eplb_overrides(
                     vllm_config
                 )
-        vllm_config = copy.copy(vllm_config)
-        vllm_config.parallel_config = replace(
-            vllm_config.parallel_config,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
-        )
         super().__init__(vllm_config, device)
         # The draft may run in its own dtype (see
         # DFlashSpeculatorConfig.resolve_draft_dtype).
@@ -498,13 +491,53 @@ class DFlashSpeculator(DraftModelSpeculator):
             return
         if aux_hidden_states:
             hidden_states = self.model.combine_hidden_states(
-                torch.cat([h[start:num_tokens] for h in aux_hidden_states], dim=-1).to(
+                _concat_columns([h[start:num_tokens] for h in aux_hidden_states]).to(
                     self.dtype
                 )
             )
         else:
             hidden_states = last_hidden_states[start:num_tokens]
         self.hidden_states[start:num_tokens].copy_(hidden_states)
+
+    def _kept_context_rows(self, dummy_run: bool) -> torch.Tensor | None:
+        """Rows whose context K/V a no-draft step stores
+        (`ModelState.draft_context_rows`), or None for every row.
+
+        Only a P/D prefill instance (`prefill_context_kv_only`) stores just
+        those rows, the case validated so far. A co-located instance that skips
+        drafts on a step (`skip_drafts`) still stores every row."""
+        if dummy_run or not self.context_kv_only:
+            return None
+        return self.model_state.draft_context_rows()
+
+    def _store_context_rows(
+        self,
+        rows: torch.Tensor,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> None:
+        """`_store_hidden_states` + `_precompute_context_kv` on `rows` only
+        (`ModelState.draft_context_rows`): the other rows' K/V is not read."""
+        n = rows.numel()
+        if n == 0:
+            return
+        if aux_hidden_states:
+            aux = _concat_columns([h.index_select(0, rows) for h in aux_hidden_states])
+            hidden_states = self.model.combine_hidden_states(aux.to(self.dtype))
+        else:
+            hidden_states = last_hidden_states.index_select(0, rows)
+        self.hidden_states[:n].copy_(hidden_states)
+        positions = self.context_positions.index_select(0, rows)
+        if self._layer_group_idx is not None:
+            context_slots: torch.Tensor | list[torch.Tensor | None] = [
+                self._context_slot_mappings[gidx].index_select(0, rows)
+                for gidx in self._layer_group_idx
+            ]
+        else:
+            context_slots = self._context_slot_mappings[0].index_select(0, rows)
+        self.model.precompute_and_store_context_kv(
+            self.hidden_states[:n], positions, context_slots
+        )
 
     def prepare_context_anchor(
         self,
@@ -537,9 +570,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
 
     def supports_batch_sharded_draft_logits(self) -> bool:
-        # PCPManager.sync_drafts indexes draft logits by request slot, and
-        # __init__ resets parallel_config.prefill_context_parallel_size to 1
-        # before DraftModelSpeculator._init_draft_logits runs.
+        # PCPManager.sync_drafts indexes draft logits by request slot.
         return not self._has_target_pcp
 
     @torch.inference_mode()
@@ -680,6 +711,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
+            rows = self._kept_context_rows(dummy_run)
+            if rows is not None:
+                self._store_context_rows(rows, last_hidden_states, aux_hidden_states)
+                return self.draft_tokens[:num_reqs]
             self._store_hidden_states(
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )
@@ -769,6 +804,31 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
 
         return self.draft_tokens[:num_reqs]
+
+
+def _concat_columns(parts: list[torch.Tensor]) -> torch.Tensor:
+    """torch.cat(parts, dim=-1), without a copy when the parts are adjacent
+    column slices of one row-major buffer (aux hidden states staged in place)."""
+    first = parts[0]
+    width = first.shape[-1]
+    if (
+        first.dim() == 2
+        and first.stride(1) == 1
+        and all(
+            p.shape == first.shape
+            and p.stride() == first.stride()
+            and p.untyped_storage().data_ptr() == first.untyped_storage().data_ptr()
+            and p.storage_offset() == first.storage_offset() + i * width
+            for i, p in enumerate(parts)
+        )
+        and first.stride(0) >= len(parts) * width
+    ):
+        return first.as_strided(
+            (first.shape[0], len(parts) * width),
+            (first.stride(0), 1),
+            first.storage_offset(),
+        )
+    return torch.cat(parts, dim=-1)
 
 
 # Extra programs that pad the buffers past the batch (up to max_num_tokens).

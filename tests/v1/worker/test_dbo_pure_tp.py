@@ -19,7 +19,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     CudaGraphManager,
 )
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.ubatch_utils import merge_ubatch_outputs
+from vllm.v1.worker.gpu.ubatch_utils import adjacent_rows, merge_ubatch_outputs
 
 
 def test_merge_tensors_concatenates_along_tokens():
@@ -47,6 +47,21 @@ def test_merge_keeps_none_and_intermediate_tensors():
     ]
     merged = merge_ubatch_outputs(parts)
     assert merged["hidden_states"].shape == (4, 4)
+
+
+def test_adjacent_rows_is_a_view_only_for_consecutive_rows():
+    """A model that writes each micro-batch's rows in place into one buffer
+    gets that buffer back from the merge; anything else is concatenated."""
+    buf = torch.arange(24.0).reshape(6, 4)
+    merged = adjacent_rows([buf[:2], buf[2:5]])
+    assert merged is not None
+    assert merged.data_ptr() == buf.data_ptr()
+    assert torch.equal(merged, buf[:5])
+    assert adjacent_rows([buf[:2], buf[3:5]]) is None  # gap
+    assert adjacent_rows([buf[2:4], buf[:2]]) is None  # out of order
+    assert adjacent_rows([buf[:2], torch.zeros(2, 4)]) is None  # other buffer
+    split = merge_ubatch_outputs([buf[:2], buf[3:]])
+    assert torch.equal(split, torch.cat([buf[:2], buf[3:]]))
 
 
 def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None):
@@ -91,6 +106,21 @@ def test_all_reduce_overlap_rejected_outside_single_dp_rank_tp(kwargs):
 def test_explicit_dbo_schedule_is_kept(ep, schedule):
     config = _parallel_config(ep=ep, schedule=schedule)
     assert config.dbo_schedule == schedule
+
+
+@pytest.mark.parametrize("dbo", [False, True])
+def test_dflash_draft_at_tp1_reresolves_dbo_schedule(dbo):
+    """A TP-1 DFlash draft under a pure-TP target re-resolves the schedule for
+    its own topology; the target keeps all-reduce-overlap."""
+    from vllm.v1.worker.gpu.spec_decode.dflash.utils import draft_parallel_config
+
+    target = _parallel_config(tp=8, dbo=dbo)
+    assert target.dbo_schedule == "all-reduce-overlap"
+    draft = draft_parallel_config(target, 1)
+    assert draft.tensor_parallel_size == 1
+    assert draft.dbo_schedule == "dispatch-combine-overlap"
+    assert target.dbo_schedule == "all-reduce-overlap"
+    assert draft_parallel_config(target, 8) is target
 
 
 def _config(

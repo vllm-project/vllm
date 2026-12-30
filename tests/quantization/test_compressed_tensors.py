@@ -292,20 +292,12 @@ def test_compressed_tensors_w8a8_dynamic_per_token(
 @pytest.mark.parametrize(
     "wNa16_args",
     [
-        pytest.param(
-            (
-                "nm-testing/tinyllama-oneshot-w4a16-channel-v2",
-                "channel",
-                None,
-                8,
-                True,
-            ),
-            marks=pytest.mark.xfail(
-                current_platform.is_xpu(),
-                reason="XPUwNa16 int4 per-channel fails on XPU: "
-                "https://github.com/vllm-project/vllm/issues/72551",
-                strict=True,
-            ),
+        (
+            "nm-testing/tinyllama-oneshot-w4a16-channel-v2",
+            "channel",
+            None,
+            8,
+            True,
         ),
         (
             "nm-testing/tinyllama-oneshot-w8a16-per-channel",

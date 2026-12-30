@@ -105,7 +105,7 @@ def engine_config(tp: int, quant: dict | None = None):
 
     model_dir = Path(tempfile.mkdtemp(prefix="ergo_mono_"))
     (model_dir / "config.json").write_text(json.dumps(CONFIG))
-    return EngineArgs(
+    vc = EngineArgs(
         model=str(model_dir),
         tensor_parallel_size=tp,
         enable_expert_parallel=True,
@@ -117,6 +117,10 @@ def engine_config(tp: int, quant: dict | None = None):
         monokernel=True,
         quantization_config=quant,
     ).create_engine_config()
+    # The reference is vLLM's stock modules on their own weight layout: no
+    # `amd_kernels` route repacks the weights the stock layer reads.
+    vc.kernel_config.amd_kernels.enabled = False
+    return vc
 
 
 def make_mono(vc, model, widths):
