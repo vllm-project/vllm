@@ -132,6 +132,8 @@ def test_ihc_shards_rows_and_preserves_generation(
                 "sparse_mla_shard_q_min_avg_context": 1,
             },
             gpu_memory_utilization=0.1,
+            # A fixed KV cache keeps the test's memory the same on any GPU size.
+            kv_cache_memory_bytes=1 << 30,
         ) as runner:
             if not sequence_parallel:
                 runner.llm.collective_rpc(_keep_ihc_rows_replicated)

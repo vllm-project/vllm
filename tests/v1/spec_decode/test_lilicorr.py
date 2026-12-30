@@ -22,6 +22,7 @@ from vllm.model_executor.layers import logits_processor
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.models.lilicorr import LiLiCorrHead
 from vllm.transformers_utils.configs.eagle import EAGLEConfig
+from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -439,6 +440,43 @@ def test_lilicorr_config_preserves_architecture():
     config = Qwen3Config(architectures=["LiLiCorrDraftModel"])
     wrapped = EAGLEConfig(config, method="dflash")
     assert wrapped.architectures == ["LiLiCorrDraftModel"]
+
+
+@pytest.mark.skip_global_cleanup
+def test_lilicorr_speculators_config():
+    config_dict = {
+        "speculators_model_type": "lilicorr",
+        "block_size": 2,
+        "mask_token_id": 127,
+        "aux_hidden_state_layer_ids": [1],
+        "transformer_layer_config": {},
+        "lilicorr_hidden_size": None,
+        "lilicorr_future_option": "future value",
+        "speculators_config": {
+            "algorithm": "lilicorr",
+            "default_proposal_method": "greedy",
+            "proposal_methods": [
+                {
+                    "speculative_tokens": 1,
+                    "proposal_type": "greedy",
+                    "verifier_accept_k": 1,
+                    "accept_tolerance": 0.0,
+                }
+            ],
+            "verifier": {"name_or_path": "fake-org/verifier", "architectures": []},
+        },
+    }
+    spec = SpeculatorsConfig.extract_vllm_speculative_config(config_dict)
+    config = SpeculatorsConfig.extract_transformers_pre_trained_config(config_dict)
+
+    assert spec["method"] == "dflash"
+    assert spec["num_speculative_tokens"] == 1
+    assert config["architectures"] == ["LiLiCorrDraftModel"]
+    dflash_config = config["dflash_config"]
+    assert dflash_config["lilicorr_enabled"] is True
+    for key, value in config_dict.items():
+        if key.startswith("lilicorr_"):
+            assert dflash_config[key] == value
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

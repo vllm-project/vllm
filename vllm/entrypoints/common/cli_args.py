@@ -123,7 +123,8 @@ class BaseFrontendArgs:
     not listed pass through unchanged. Example: '{"medium": "low", "xhigh": "max"}'
     for a template that only knows low, high and max."""
     response_role: str = "assistant"
-    """The role name to return if `request.add_generation_prompt=true`."""
+    """The default response role. The renderer decides whether to reuse the
+    last message's role."""
     return_tokens_as_token_ids: bool = False
     """When `--max-logprobs` is specified, represents single tokens as
     strings of the form 'token_id:{token_id}' so that tokens that are not
@@ -418,6 +419,11 @@ class FrontendArgs(BaseFrontendArgs):
     endpoint_plugin_stop_timeout: int = ENDPOINT_PLUGIN_STOP_TIMEOUT_DEFAULT
     """Total seconds the API server waits for all endpoint plugin `stop` hooks
     during shutdown. Must be positive."""
+    keep_alive_on_engine_death: bool = False
+    """If set, the API server keeps running (returning errors for new
+    requests) after the engine becomes permanently unhealthy, instead of
+    shutting down. Replaces the deprecated `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`
+    environment variable."""
 
     @classmethod
     def _customize_cli_kwargs(
@@ -462,6 +468,20 @@ def resolve_skip_model_name_validation(value: bool) -> bool:
         field_name="--skip-model-name-validation",
     ):
         return value or envs.VLLM_SKIP_MODEL_NAME_VALIDATION
+    return value
+
+
+def resolve_keep_alive_on_engine_death(value: bool) -> bool:
+    """Resolve `--keep-alive-on-engine-death`, including the deprecated env.
+
+    The env var still enables keep-alive when the flag is off.
+    """
+    if get_from_deprecated_env_if_set(
+        "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
+        removal_version="v0.36.0",
+        field_name="--keep-alive-on-engine-death",
+    ):
+        return value or envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
     return value
 
 

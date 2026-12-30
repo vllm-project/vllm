@@ -747,6 +747,28 @@ def _xpu_fused_input_norm_fake(
 _OPS_REGISTERED = False
 
 
+def _multimodal_rotary_embedding_impl(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    head_size: int,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+    mrope_section: list[int],
+    mrope_interleaved: bool,
+) -> None:
+    torch.ops._xpu_C.multimodal_rotary_embedding(
+        positions,
+        query,
+        key,
+        head_size,
+        cos_sin_cache,
+        is_neox,
+        mrope_section,
+        mrope_interleaved,
+    )
+
+
 class xpu_ops:
     @staticmethod
     @functools.cache
@@ -1209,7 +1231,7 @@ class xpu_ops:
         )
 
     @staticmethod
-    def sparse_mla_decode(  # unref: ignore[unused-method]
+    def sparse_mla_decode(
         q: torch.Tensor,
         kv_cache: torch.Tensor,
         extra_kv_cache: torch.Tensor | None,
@@ -1275,7 +1297,7 @@ class xpu_ops:
             )
 
     @staticmethod
-    def sparse_mla_prefill(  # unref: ignore[unused-method]
+    def sparse_mla_prefill(
         q: torch.Tensor,
         kv: torch.Tensor,
         indices: torch.Tensor,
@@ -1319,7 +1341,7 @@ class xpu_ops:
         return out
 
     @staticmethod
-    def deepseek_qnorm_rope_kv_insert(  # unref: ignore[unused-method]
+    def deepseek_qnorm_rope_kv_insert(
         q: torch.Tensor,
         kv: torch.Tensor,
         kv_cache: torch.Tensor,
@@ -1343,11 +1365,11 @@ class xpu_ops:
         )
 
     @staticmethod
-    def has_qnorm_rope_kv_quant_insert() -> bool:  # unref: ignore[unused-method]
+    def has_qnorm_rope_kv_quant_insert() -> bool:
         return _DEEPKLOX_AVAILABLE
 
     @staticmethod
-    def qnorm_rope_kv_quant_insert(  # unref: ignore[unused-method]
+    def qnorm_rope_kv_quant_insert(
         q: torch.Tensor,
         kv: torch.Tensor,
         kv_cache: torch.Tensor,
@@ -1380,7 +1402,7 @@ class xpu_ops:
         )
 
     @staticmethod
-    def deepseek_inv_rope_fp8_quant(  # unref: ignore[unused-method]
+    def deepseek_inv_rope_fp8_quant(
         attn_output: torch.Tensor,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
@@ -1521,6 +1543,12 @@ class xpu_ops:
                 op_name="xpu_fused_input_norm",
                 op_func=_xpu_fused_input_norm_impl,
                 fake_impl=_xpu_fused_input_norm_fake,
+            )
+
+            direct_register_custom_op(
+                op_name="xpu_multimodal_rotary_embedding",
+                op_func=_multimodal_rotary_embedding_impl,
+                mutates_args=["query", "key"],
             )
 
             _OPS_REGISTERED = True

@@ -13,7 +13,7 @@ use tracing::{Instrument as _, Span, info, info_span, warn};
 use uuid::Uuid;
 use vllm_chat::multimodal::MmCachePins;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-use vllm_llm::current_unix_timestamp_secs;
+use vllm_llm::{MmInputs, current_unix_timestamp_secs};
 use vllm_text::{
     DecodedTextEvent, Prompt, SampledDelta, TextOutputStream, TextOutputStreamExt as _, TextRequest,
 };
@@ -115,10 +115,10 @@ impl InferenceServiceImpl {
                     .await
                     .map_err(chat_error_to_status)?;
                 text_request.prompt = Prompt::TokenIds(token_ids);
-                text_request.mm_features = mm_features;
+                text_request.mm_inputs = mm_features.map(MmInputs::Features);
             }
-            let prompt_media = match &text_request.mm_features {
-                Some(features) if response_opts.prompt_media => features
+            let prompt_media = match &text_request.mm_inputs {
+                Some(MmInputs::Features(features)) if response_opts.prompt_media => features
                     .iter()
                     .map(|feature| super::media::feature_to_proto(feature.cpu_subset()))
                     .collect::<Result<_, _>>()?,
@@ -249,6 +249,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         Ok(Response::new(pb::GenerateResponse {
             prompt_info: Some(prompt_info),
             outputs: Some(outputs),
+            prefill_progress: None,
         }))
     }
 
@@ -334,8 +335,16 @@ async fn generate_stream_responses(
                 Ok(pb::GenerateResponse {
                     prompt_info: Some(prompt_info),
                     outputs: None,
+                    prefill_progress: None,
                 })
             }
+            Ok(DecodedTextEvent::PrefillProgress(progress)) => Ok(pb::GenerateResponse {
+                prompt_info: None,
+                outputs: None,
+                prefill_progress: Some(pb::PrefillProgress {
+                    remaining_prefill_tokens: progress,
+                }),
+            }),
             Ok(DecodedTextEvent::TextDelta {
                 decoded,
                 sampled:
@@ -361,6 +370,7 @@ async fn generate_stream_responses(
                 .map(|outputs| pb::GenerateResponse {
                     prompt_info: None,
                     outputs: Some(outputs),
+                    prefill_progress: None,
                 })
             }
         };

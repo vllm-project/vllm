@@ -13,7 +13,6 @@ from vllm import logger as vllm_logger
 from vllm.config import VllmConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.platforms import current_platform
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.watermarking import (
     DualKeyGumbelWatermarker,
     SupportsSpeculativeDecoding,
@@ -34,6 +33,7 @@ from vllm.v1.watermarking.spec_decode import (
 from vllm.v1.watermarking.watermarker import Watermarker, WatermarkSample
 from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.worker.gpu.sample.watermark import (
     draft_watermarking_mask,
     philox_gumbel_sample,
@@ -429,9 +429,7 @@ def test_gpu_sampler_filters_top_k_top_p_before_watermarking(
     # reference path; the assertion is about the call order, not the kernel.
     monkeypatch.setattr(
         "vllm.v1.watermarking.gpu_sampler.apply_top_k_top_p",
-        lambda logits, k, p, **kwargs: apply_top_k_top_p_pytorch(
-            logits, k, p, allow_cpu_sync=True
-        ),
+        lambda logits, k, p, **kwargs: apply_top_k_top_p_pytorch(logits, k, p),
     )
 
     class CapturingWatermarker:

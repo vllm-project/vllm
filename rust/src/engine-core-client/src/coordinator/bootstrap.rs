@@ -8,7 +8,7 @@ use zeromq::prelude::{Socket, SocketRecv, SocketSend};
 use zeromq::{PullSocket, XPubSocket, ZmqMessage};
 
 use crate::error::{Error, Result, bail_unexpected_handshake_message};
-use crate::transport::within_ready_timeout;
+use crate::transport::{NamedSocketExt as _, within_ready_timeout};
 
 /// Sockets owned by the in-process coordinator: the engine-facing broadcast
 /// and control sockets, and the frontend-facing state publish socket.
@@ -26,16 +26,19 @@ pub(crate) struct CoordinatorBootstrap {
 impl CoordinatorBootstrap {
     /// Bind the coordinator sockets on the given host.
     pub(crate) async fn bind(local_host: &str) -> Result<Self> {
+        let endpoint = format!("tcp://{local_host}:0");
+
         let mut input_socket = XPubSocket::new();
-        let input_address = input_socket.bind(&format!("tcp://{local_host}:0")).await?.to_string();
+        let input_address =
+            input_socket.bind_named("coordinator input", &endpoint).await?.to_string();
 
         let mut output_socket = PullSocket::new();
         let output_address =
-            output_socket.bind(&format!("tcp://{local_host}:0")).await?.to_string();
+            output_socket.bind_named("coordinator output", &endpoint).await?.to_string();
 
         let mut frontend_publish_socket = XPubSocket::new();
         let frontend_publish_address = frontend_publish_socket
-            .bind(&format!("tcp://{local_host}:0"))
+            .bind_named("coordinator frontend publish", &endpoint)
             .await?
             .to_string();
 
@@ -72,7 +75,7 @@ async fn wait_for_engine_subscriptions(
     while received < engine_count {
         let message = within_ready_timeout(ready_timeout, input_socket.recv(), |timeout| {
             Error::HandshakeTimeout {
-                stage: "coordinator engine subscriptions",
+                stage: "coordinator engine subscriptions".into(),
                 timeout,
             }
         })
