@@ -361,6 +361,16 @@ class RetentionLeases:
         return key in self._key_to_leases
 
     @property
+    def has_leases(self) -> bool:
+        """Whether any retention lease is currently active."""
+        return bool(self._leases)
+
+    @property
+    def has_retained(self) -> bool:
+        """Whether any resident chunk is currently covered by a live lease."""
+        return bool(self._retained_resident)
+
+    @property
     def resident_retained(self) -> int:
         """Number of resident slots that a live lease covers or a request holds."""
         return self._num_retained_slots
