@@ -34,6 +34,11 @@ class _MoEStage(torch.nn.Module, MixtureOfExperts):
         super().__init__()
         self.moe_layers = []
 
+    def update_physical_experts_metadata(
+        self, num_physical_experts: int, num_local_physical_experts: int
+    ) -> None:
+        raise AssertionError("Weight filtering must not update expert metadata")
+
 
 @pytest.fixture
 def ep_loader(monkeypatch):
@@ -128,6 +133,16 @@ def test_ep_filter_reinitialization(ep_loader, overrides, enabled, expected):
 def test_ep_filter_uncertain_layout(ep_loader):
     class Wrapper(_MoEStage, SupportsMultiModal):
         _processor_factory = None
+
+        @classmethod
+        def get_placeholder_str(cls, modality: str, i: int):
+            raise AssertionError("Weight filtering must not request placeholders")
+
+        def embed_multimodal(self, **kwargs: object):
+            raise AssertionError("Weight filtering must not embed multimodal inputs")
+
+        def get_mm_lora_token_counts(self, *, modality, mm_kwargs, num_mm_embeds):
+            raise AssertionError("Weight filtering must not count multimodal tokens")
 
         def get_language_model(self):
             return self.language_model
