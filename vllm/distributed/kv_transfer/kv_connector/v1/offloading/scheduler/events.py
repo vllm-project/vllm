@@ -84,6 +84,9 @@ class OffloadingEventGroupSpec(NamedTuple):
     kv_cache_spec_sliding_window: int | None
 
 
+_EMPTY_GROUP_SPEC = OffloadingEventGroupSpec(None, None)
+
+
 def get_offloading_event_group_spec(
     kv_cache_group: KVCacheGroup,
 ) -> OffloadingEventGroupSpec:
@@ -523,12 +526,17 @@ class OffloadingEventsTracker:
         last_hash_idx = first_hash_idx + hashes_per_chunk
         assert first_hash_idx >= 0
         assert last_hash_idx <= len(req.block_hashes)
-        raw_chunk_hashes = req.block_hashes[first_hash_idx:last_hash_idx]
-        chunk_hashes = resolve_block_hashes(
-            raw_chunk_hashes,
-            tokens_per_hash,
-            group_config.tokens_per_block,
-        )
+        chunk_hashes: tuple[BlockHash, ...]
+        if hashes_per_chunk == 1 and tokens_per_hash == group_config.tokens_per_block:
+            chunk_hashes = (req.block_hashes[first_hash_idx],)
+        else:
+            chunk_hashes = tuple(
+                resolve_block_hashes(
+                    req.block_hashes[first_hash_idx:last_hash_idx],
+                    tokens_per_hash,
+                    group_config.tokens_per_block,
+                )
+            )
         for block_hash in chunk_hashes:
             assert block_hash is not None
         assert len(chunk_hashes) == (
@@ -555,7 +563,7 @@ class OffloadingEventsTracker:
             self._lookahead_tokens(
                 req.all_token_ids, tok_start, tok_end, group_config.tokens_per_block
             )
-            if describes_group(group_config)
+            if self.num_hash_lookahead_tokens and describes_group(group_config)
             else None
         )
 
@@ -566,7 +574,7 @@ class OffloadingEventsTracker:
             lora_name = req.lora_request.name
 
         meta = _OffloadEventMetadata(
-            block_hashes=tuple(chunk_hashes),
+            block_hashes=chunk_hashes,
             parent_block_hash=parent_block_hash,
             token_ids=token_ids,
             lookahead_token_ids=lookahead_token_ids,
@@ -593,9 +601,9 @@ class OffloadingEventsTracker:
         # Static classification is part of the self-describing contract only;
         # legacy placeholders keep carrying just group_idx and the hash.
         spec = (
-            self._group_specs.get(group_idx, OffloadingEventGroupSpec(None, None))
+            self._group_specs.get(group_idx, _EMPTY_GROUP_SPEC)
             if self.self_describing_enabled
-            else OffloadingEventGroupSpec(None, None)
+            else _EMPTY_GROUP_SPEC
         )
         return BlockStored(
             block_hashes=[
