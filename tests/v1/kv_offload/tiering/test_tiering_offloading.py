@@ -6680,5 +6680,60 @@ def test_secondary_lookup_recompute_vs_load_crossover(manager_lock):
         manager.shutdown()
 
 
+def test_secondary_store_paused_during_active_promotions(manager_lock):
+    """Best-effort cascade stores to a secondary tier pause while promotions
+    are active or within secondary_store_pause_after_read_s, and resume once
+    the read window expires."""
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=None)
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            extra_config={
+                "cpu_bytes_to_use": 1 << 20,
+                "secondary_store_pause_after_read_s": 2.0,
+            }
+        )
+    )
+    assert spec.secondary_store_pause_after_read_s == 2.0
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+    sec = MetricsSecondaryTierManager(spec, parent_ctx, "disk")
+    manager = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[sec],
+        secondary_store_pause_after_read_s=2.0,
+    )
+    try:
+        # 1) Cold-only seeding (no promotions yet): stores proceed normally.
+        assert manager._should_store_to_tier(sec, 2) is True
+
+        # 2) Active promotion queued/in-flight pauses cascade stores.
+        k_read = to_keys([1])
+        sec.lookup_result = LookupResult.HIT
+        read_ctx = ReqContext(req_id="reader")
+        manager.on_new_request(read_ctx)
+        assert manager.lookup(k_read, read_ctx) == [LookupResult.HIT_PENDING]
+        assert manager.commit_hits(k_read, [16], read_ctx) is not None
+        assert manager._should_store_to_tier(sec, 2) is False
+
+        # Flush pending load -> promotion job in flight -> still paused.
+        manager.on_schedule_end(ScheduleEndContext((), (), ()))
+        assert len(sec.submitted_loads) == 1
+        assert manager._tier_active_promotions[0] == 1
+        assert manager._should_store_to_tier(sec, 2) is False
+
+        # 3) Promotion finishes -> still paused during the 2.0s holdoff window.
+        promo_job = sec.submitted_loads[0]
+        sec.finished_jobs.append(JobResult(job_id=promo_job.job_id, success=True))
+        manager._process_finished_jobs()
+        assert manager._tier_active_promotions[0] == 0
+        assert manager._should_store_to_tier(sec, 2) is False
+
+        # 4) Once holdoff expires, cascade stores resume automatically.
+        manager._tier_last_promo_at[0] -= 3.0
+        assert manager._should_store_to_tier(sec, 2) is True
+    finally:
+        manager.shutdown()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

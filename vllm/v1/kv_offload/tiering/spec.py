@@ -26,6 +26,9 @@ Configuration via kv_connector_extra_config:
     secondary lookup and promotion latency tracking (default: 0.25)
   - secondary_latency_decay_s: (optional) Exponential decay time constant in
     seconds for secondary latency EMAs during idle periods (default: 5.0)
+  - secondary_store_pause_after_read_s: (optional) Seconds to pause best-effort
+    secondary-tier cascade stores during and after active promotion reads on
+    that tier (default: 0.0, disabled)
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
@@ -133,6 +136,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         "h2d_ms_per_1k_tokens",
         "secondary_latency_ema_alpha",
         "secondary_latency_decay_s",
+        "secondary_store_pause_after_read_s",
     }
 
     @classmethod
@@ -474,6 +478,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self.secondary_latency_decay_s = float(
             self.extra_config.get("secondary_latency_decay_s", 5.0)
         )
+        self.secondary_store_pause_after_read_s = float(
+            self.extra_config.get("secondary_store_pause_after_read_s", 0.0)
+        )
 
         # Backpressure config is merged field-by-field in priority order
         # (highest first):
@@ -586,6 +593,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     h2d_ms_per_1k_tokens=self.h2d_ms_per_1k_tokens,
                     secondary_latency_ema_alpha=self.secondary_latency_ema_alpha,
                     secondary_latency_decay_s=self.secondary_latency_decay_s,
+                    secondary_store_pause_after_read_s=(
+                        self.secondary_store_pause_after_read_s
+                    ),
                 )
                 self._manager = tiering_manager
             except Exception:

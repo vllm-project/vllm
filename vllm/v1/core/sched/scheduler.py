@@ -1214,6 +1214,8 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Bound Mamba alignment skips per step to avoid scanning huge queues.
+            mamba_align_skips = 0
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1568,6 +1570,17 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
+                            if (
+                                num_external_computed_tokens == 0
+                                and mamba_align_skips < 16
+                            ):
+                                # Defer this request instead of aborting the
+                                # waiting loop so shorter or cached-prefix
+                                # requests behind it can use the remaining
+                                # token budget in this step.
+                                mamba_align_skips += 1
+                                skip_request(request_queue)
+                                continue
                             break
                         if (
                             pad_spec_decode

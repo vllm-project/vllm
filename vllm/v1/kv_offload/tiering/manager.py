@@ -505,6 +505,7 @@ class TieringOffloadingManager(OffloadingManager):
         h2d_ms_per_1k_tokens: float = 1.2,
         secondary_latency_ema_alpha: float = 0.25,
         secondary_latency_decay_s: float = 5.0,
+        secondary_store_pause_after_read_s: float = 0.0,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -534,6 +535,11 @@ class TieringOffloadingManager(OffloadingManager):
                 and promotion latency EMAs.
             secondary_latency_decay_s: Exponential decay constant in seconds
                 for per-tier latency EMAs when a tier goes idle.
+            secondary_store_pause_after_read_s: When positive, pause
+                best-effort cascade stores to a secondary tier while promotion
+                reads are active on that tier and for this many seconds after
+                the last promotion completes. Zero disables read-priority
+                store pausing.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -625,6 +631,11 @@ class TieringOffloadingManager(OffloadingManager):
         self._tier_promo_ema_s: list[float] = [0.0] * n_sec
         self._tier_lookup_updated_at: list[float] = [0.0] * n_sec
         self._tier_promo_updated_at: list[float] = [0.0] * n_sec
+        self._secondary_store_pause_after_read_s = max(
+            0.0, float(secondary_store_pause_after_read_s)
+        )
+        self._tier_active_promotions: list[int] = [0] * n_sec
+        self._tier_last_promo_at: list[float] = [0.0] * n_sec
         self._tier_poll_stop = threading.Event()
         self._tier_poll_thread: threading.Thread | None = None
         self._start_tier_poll_thread()
@@ -812,6 +823,8 @@ class TieringOffloadingManager(OffloadingManager):
         if transfer_job.is_promotion:
             state = self._req_state[transfer_job.req_context.req_id]
             state.promotion_job_ids.add(transfer_job.job_id)
+            self._tier_active_promotions[tier_idx] += 1
+            self._tier_last_promo_at[tier_idx] = time.monotonic()
         self._metrics.on_job_registered(job_metadata)
 
     def _pop_job(self, job_id: JobId) -> JobMetadata | None:
@@ -820,6 +833,11 @@ class TieringOffloadingManager(OffloadingManager):
             state = self._req_state.get(job_metadata.transfer_job.req_context.req_id)
             if state is not None:
                 state.promotion_job_ids.discard(job_id)
+            tidx = job_metadata.tier_idx
+            self._tier_active_promotions[tidx] = max(
+                0, self._tier_active_promotions[tidx] - 1
+            )
+            self._tier_last_promo_at[tidx] = time.monotonic()
         return job_metadata
 
     def _maybe_process_finished_jobs(self):
@@ -1018,6 +1036,17 @@ class TieringOffloadingManager(OffloadingManager):
                 tier_idx, len(deferred.chunk_ids), now - deferred.deferred_at
             )
 
+    def _is_secondary_read_active(self, tier_idx: int) -> bool:
+        if self._tier_active_promotions[tier_idx] > 0:
+            return True
+        if self._pending_load_submissions.get(tier_idx):
+            return True
+        last_at = self._tier_last_promo_at[tier_idx]
+        return (
+            last_at > 0.0
+            and (time.monotonic() - last_at) < self._secondary_store_pause_after_read_s
+        )
+
     def _should_store_to_tier(
         self, tier: SecondaryTierManager, num_blocks: int
     ) -> bool:
@@ -1026,6 +1055,10 @@ class TieringOffloadingManager(OffloadingManager):
         # never complete.
         if not tier.access_mode.can_write:
             return False
+        if self._secondary_store_pause_after_read_s > 0.0:
+            tier_idx = self._tier_index[tier]
+            if self._is_secondary_read_active(tier_idx):
+                return False
         detector = tier.bp_detector
         if detector is None:
             return True
@@ -2650,6 +2683,9 @@ class TieringOffloadingManager(OffloadingManager):
         for tier in self.secondary_tiers:
             if tier.bp_detector is not None:
                 tier.bp_detector.reset()
+        for i in range(len(self._tier_active_promotions)):
+            self._tier_active_promotions[i] = 0
+            self._tier_last_promo_at[i] = 0.0
 
     @override
     def on_reset_flushed(

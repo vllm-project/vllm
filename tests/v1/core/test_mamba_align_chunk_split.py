@@ -1101,3 +1101,37 @@ def test_encoder_cap_keeps_the_alignment():
 def test_configs_that_would_stall_an_aligned_prefill_are_rejected(kwargs, message):
     with pytest.raises(ValueError, match=message):
         _aligned_scheduler(**kwargs)
+
+
+def test_mamba_align_skip_admits_short_waiting_request():
+    """When Mamba block alignment clips a long waiting request to 0 due to
+    remaining token budget, a shorter waiting request behind it is still
+    admitted in the same step instead of stalling behind a loop break."""
+    spec = MambaSpec(block_size=64, shapes=((1, 1),), dtypes=(torch.float32,))
+    scheduler = create_scheduler(
+        max_num_batched_tokens=160,
+        max_model_len=2048,
+        block_size=64,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            spec,
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        ),
+    )
+    # Blocker consumes 128 tokens, leaving 32 tokens (< 64 Mamba block).
+    (blocker,) = create_requests(1, num_tokens=128, req_ids=["blocker"], block_size=64)
+    # Long request needs at least one 64-token Mamba block -> clipped to 0.
+    (long_req,) = create_requests(1, num_tokens=200, req_ids=["long"], block_size=64)
+    # Short request fits completely in the remaining 32-token budget.
+    (short_req,) = create_requests(1, num_tokens=20, req_ids=["short"], block_size=64)
+    for req in (blocker, long_req, short_req):
+        scheduler.add_request(req)
+
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens.get("blocker") == 128
+    assert "long" not in out.num_scheduled_tokens
+    assert out.num_scheduled_tokens.get("short") == 20
+    # Deferred long request remains at the head of waiting for the next step.
+    assert scheduler.waiting.peek_request().request_id == "long"
