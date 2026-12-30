@@ -990,6 +990,7 @@ class MambaSpecDecodeGPUContext:
                             "ReplaySSM trackers require all bound cache states"
                         )
                     mixers.append(attention)
+                    mixer_spec = mamba_spec
                 if len(kv_caches) < len(state_copy_funcs):
                     raise ValueError(
                         f"Expected at least {len(state_copy_funcs)} Mamba state "
@@ -1079,11 +1080,7 @@ class MambaSpecDecodeGPUContext:
 
             if mixers:
                 replayssm_groups.append(
-                    (
-                        mixers,
-                        _get_mamba_spec_for_layer(kv_cache_group, layer_names[0]),
-                        aligned_index_block_tables[group_local_idx],
-                    )
+                    (mixers, mixer_spec, aligned_index_block_tables[group_local_idx])
                 )
 
         assert idx == self.num_states

@@ -426,31 +426,24 @@ class TestCSALinearGrouping:
     plus sharded GDN and one TP-replicated PLE state) goes through the generic
     packed-group path; no model-specific branch is involved."""
 
-    @staticmethod
-    def _mamba_groups(groups):
-        """(group, per-layer mamba spec) for every group holding mamba state."""
-        out = []
-        for group in groups:
-            spec = next(iter(group.kv_cache_specs.values()))
-            if isinstance(spec, MambaSpec):
-                out.append((group, spec))
-        return out
-
-    def test_replicated_state_gets_its_own_group(self):
-        """The PLE state is TP-replicated and a different size, so it must not
-        share a manager group with the sharded GDN states (the NIXL worker
-        requires exactly one single-layer replicated group)."""
-        groups = get_kv_cache_groups(_shared_layout_config(), _make_csa_linear_specs())
-
-        mamba_groups = self._mamba_groups(groups)
-        replicated = [g for g, spec in mamba_groups if spec.tp_replicated]
-        assert len(replicated) == 1
-        assert replicated[0].layer_names == ["model.layers.0.ple"]
-        sharded = [g for g, spec in mamba_groups if not spec.tp_replicated]
-        assert sharded, "GDN states must keep their own groups"
-        assert sorted(n for g in sharded for n in g.layer_names) == sorted(
-            f"model.layers.{i}.linear_attn" for i in range(7)
+    def test_replicated_state_rides_in_a_sharded_group(self):
+        """Padded to the GDN page, as hybrid models pad every Mamba page, the
+        TP-replicated PLE state shares a GDN group rather than taking a block
+        of its own per request: TP replication does not affect allocation."""
+        specs = _make_csa_linear_specs()
+        ple = specs["model.layers.0.ple"]
+        specs["model.layers.0.ple"] = replace(
+            ple, spec=replace(ple.spec, page_size_padded=64)
         )
+        groups = get_kv_cache_groups(_shared_layout_config(), specs)
+
+        mamba_groups = [g for g in groups if issubclass(g.manager_cls, MambaManager)]
+        # As many groups as the 7 GDN layers alone split into.
+        assert len(mamba_groups) == 3
+        ple_group = next(
+            g for g in mamba_groups if "model.layers.0.ple" in g.layer_names
+        )
+        assert len(ple_group.layer_names) > 1
 
     def test_roles_land_in_separate_groups(self):
         groups = get_kv_cache_groups(_shared_layout_config(), _make_csa_linear_specs())

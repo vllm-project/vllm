@@ -2108,10 +2108,7 @@ class MambaManager(SingleTypeKVCacheManager):
         mamba_specs = [spec for spec in specs if isinstance(spec, MambaSpec)]
         assert len(mamba_specs) == len(specs)
         # Each state block holds one state, so every layer's page must match.
-        return (
-            len({spec.page_size_bytes for spec in mamba_specs}) == 1
-            and len({spec.tp_replicated for spec in mamba_specs}) == 1
-        )
+        return len({spec.page_size_bytes for spec in mamba_specs}) == 1
 
     @classmethod
     def max_allocated_blocks_per_request(
