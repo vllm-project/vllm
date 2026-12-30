@@ -6697,7 +6697,7 @@ def test_swa_retry_keeps_internal_null_block_in_store_spec(request_runner):
 
     req_status = runner.connector_scheduler._req_status[str(runner.req_id)]
     state = req_status.group_states[0]
-    assert state.block_ids[6] == 0
+    assert state.block_ids[:9].count(0) == 1
     runner.manager.prepare_store.side_effect = lambda keys, positions, ctx, trigger: (
         generate_store_output(keys)
     )
@@ -10296,6 +10296,8 @@ def test_sliding_window_cache_reset_next_to_full_attention(
         block_size=block_size,
         num_gpu_blocks=100,
         async_scheduling=async_scheduling,
+        # The runner needs each block ID to be reused for the same position.
+        prefix_caching_mode="block",
         kv_cache_groups=[
             make_kv_cache_group(
                 ["full"], AttentionSpec(block_size=block_size, **spec_kwargs)

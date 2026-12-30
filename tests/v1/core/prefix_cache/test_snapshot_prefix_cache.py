@@ -32,7 +32,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.snapshot import Snapshot
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
-from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -536,6 +536,76 @@ def test_attention_pool_takes_the_partial_block_of_an_older_turn():
     assert left == {4 * BS, 7 * BS}
 
 
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi"])
+@pytest.mark.parametrize("num_taken", range(26, 34))
+def test_load_at_a_fork_takes_no_more_than_admitted(layout, num_taken, monkeypatch):
+    """Others share the prefix that the loading request resumes from. Keeping the
+    states there for them would take blocks that admission did not count."""
+    scheduler = _scheduler(layout, num_blocks=40, kv_connector="NixlConnector")
+    connector, shared = scheduler.connector, range(4 * BS)
+    monkeypatch.setattr(scheduler, "_connector_finished", lambda _: (False, None))
+    monkeypatch.setattr(connector, "update_state_after_alloc", lambda *_: None)
+    monkeypatch.setattr(connector, "build_connector_meta", lambda *_: None)
+    _run(scheduler, *(_request([*shared, *[100 + i] * 40]) for i in range(3)))
+
+    def load(request, num_local):
+        return request.num_prompt_tokens - 1 - num_local, True
+
+    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    scheduler.kv_cache_manager.block_pool.get_new_blocks(num_taken)
+    scheduler.add_request(_request([*shared, *[9] * 24], **REMOTE))
+    scheduler.schedule()
+    check_cache(_cache(scheduler))
+
+
+@pytest.mark.parametrize("layout", ["mamba", "mamba32", "swa", "swa+fa32"])
+def test_failed_synchronous_load_costs_others_nothing(layout: str, monkeypatch):
+    """A chat keeps its hit if a request that parts from it loads the shared prefix
+    and the load fails."""
+    scheduler = _scheduler(
+        layout, kv_connector="ExampleConnector", kv_load_failure_policy="recompute"
+    )
+    connector = scheduler.connector
+    monkeypatch.setattr(scheduler, "_connector_finished", lambda _: (False, None))
+    monkeypatch.setattr(connector, "update_state_after_alloc", lambda *_: None)
+    monkeypatch.setattr(connector, "build_connector_meta", lambda *_: None)
+    chat = range(8 * BS + 1)
+    _turn(scheduler, chat)
+    hit = _hit(scheduler, chat)
+    assert hit
+
+    def load(request, num_local):
+        return 4 * BS - num_local, False
+
+    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    request = _request([*range(4 * BS), 90], max_tokens=2)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert request.request_id in _cache(scheduler).pending_loads
+    result = ModelRunnerOutput([request.request_id], [[7]])
+    failed = {request.request_id}
+    result.kv_connector_output = KVConnectorOutput(failed_sync_recving=failed)
+    scheduler.update_from_output(output, result)
+    check_cache(_cache(scheduler))
+    assert not _cache(scheduler).pending_loads
+    assert _hit(scheduler, chat) == hit
+
+
+def test_an_offer_ends_when_its_block_gets_a_state_of_the_same_length():
+    """A connector would store the new state under the prompt of the old one."""
+    scheduler = _scheduler("mamba")
+    pool = scheduler.kv_cache_manager.block_pool
+    manager: Any = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
+    block = pool.get_new_blocks(1)[0]
+    requests = [_request(range(start, start + BS)) for start in (0, 1000)]
+    for request in requests:
+        pool.evict_blocks({block.block_id})
+        pool.cache_full_blocks(request, [block], 0, 1, BS, manager.kv_cache_group_id)
+        manager._record_cached_boundary(request.request_id, block)
+    offers = manager.take_pending_boundary_state_offloads()
+    assert [offer[0] for offer in offers] == [requests[1].request_id]
+
+
 @pytest.mark.parametrize("layout", ["swa", "swa+fa32"])
 def test_a_snapshot_takes_no_window_block_that_nothing_holds(layout: str):
     """A request that was aborted while it loaded can leave such a block behind. If the
@@ -555,6 +625,25 @@ def test_a_snapshot_takes_no_window_block_that_nothing_holds(layout: str):
     cache.commit(request, 96, tables, {})
     assert _hit(scheduler, range(97)) < 96
     assert not stray.cache_ref_cnt
+
+
+def test_lazy_stores_are_offered_every_idle_block():
+    """Those that snapshots hold come after the free ones."""
+    scheduler = _scheduler("mamba")
+    _turn(scheduler, range(4 * BS + 1))
+    manager = scheduler.kv_cache_manager
+    offered = [info.block_hash for info in manager.iter_free_block_hashes(1000)]
+    assert len(offered) == manager.block_pool.get_num_free_blocks()
+    assert offered[0] is None and offered[-1] is not None
+
+
+def test_load_can_end_where_the_last_hash_is_missing():
+    """Some drafters need more than one token after a block for its hash."""
+    cache = _cache(_scheduler("swa", lookahead=2))
+    request = _request(range(4 * BS + 1), lookahead=2)
+    assert len(request.block_hashes) == 3
+    cache.acquire(request, 4 * BS, is_loading=True, is_sync=False)
+    assert not cache.tips
 
 
 def test_reset_clears_both_pools_or_neither():

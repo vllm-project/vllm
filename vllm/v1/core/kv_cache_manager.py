@@ -377,14 +377,15 @@ class KVCacheManager:
         )
 
     def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]:
-        """Yield hash metadata for up to `max_blocks` free blocks in eviction order."""
+        """Yield hash metadata for up to `max_blocks` free blocks: first those that
+        no snapshot holds, in eviction order, then the others, oldest first."""
         if max_blocks <= 0:
             return
         pool = self.block_pool
         aliases = pool.cached_block_hashes_by_block
-        for block in itertools.islice(
-            pool.free_block_queue.iter_blocks_after(None), max_blocks
-        ):
+        queues = (pool.free_block_queue, pool.cached_idle_queue)
+        idle = itertools.chain.from_iterable(q.iter_blocks_after(None) for q in queues)
+        for block in itertools.islice(idle, max_blocks):
             bid = block.block_id
             secondary = aliases.get(bid) if aliases else None
             yield BlockHashInfo(
@@ -594,6 +595,9 @@ class KVCacheManager:
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
         num_local = per_group_hits[fa_group_id]
+        if self.snapshot_cache is not None and min(per_group_hits) == num_local:
+            # Without a load, a request resumes from a snapshot.
+            return *self.get_computed_blocks(request, max_cache_hit_length), False
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local

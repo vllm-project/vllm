@@ -416,8 +416,9 @@ def test_write_load_backoff_off(kv_role, case):
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
 @pytest.mark.parametrize("n", [46, 47, 48, 63])
-def test_write_prefill_holds_every_block_it_sends(n):
+def test_write_prefill_holds_every_block_it_sends(n, mode):
     """The decode computes the last prompt token, whose window starts one
     position before that of the next token. With 16-token blocks and a window
     of 32, the finished prefill released that block at n = 47 and 63, although
@@ -428,6 +429,7 @@ def test_write_prefill_holds_every_block_it_sends(n):
         kv_connector_extra_config={"read_mode": False, "host_ip": "127.0.0.1"},
         disable_hybrid_kv_cache_manager=False,
     )
+    vllm_config.cache_config.prefix_caching_mode = mode
     scheduler = create_scheduler(
         vllm_config,
         num_blocks=100,

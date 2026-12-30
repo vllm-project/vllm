@@ -420,6 +420,8 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+            if (cache := self.kv_cache_manager.snapshot_cache) is not None:
+                cache.pending_loads = self._sync_kv_load_blocks
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
