@@ -32,19 +32,14 @@ from __future__ import annotations
 import json
 import logging
 import random
-import stat
 import urllib.request
-from collections.abc import Generator
-from contextlib import contextmanager, suppress
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import TextIO
 
 import numpy as np
 from transformers import AutoTokenizer
 
 from vllm.benchmarks.datasets.utils import RangeRatio, get_sampling_params
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.utils.file_utils import atomic_writer
 
 logger = logging.getLogger(__name__)
 
@@ -56,25 +51,6 @@ def load_text(path: str) -> str:
             return response.read().decode("utf-8")
     with open(path, encoding="utf-8") as f:
         return f.read()
-
-
-@contextmanager
-def _open_jsonl_output(output_path: str) -> Generator[TextIO]:
-    """Publish a complete dataset at the symlink target with normal file permissions."""
-    target = Path(output_path).resolve()
-    with TemporaryDirectory(dir=target.parent) as tmp:
-        directory = Path(tmp)
-        # A restrictive umask can remove owner access to the staging directory.
-        directory.chmod(directory.stat().st_mode | stat.S_IRWXU)
-        staged = directory / "dataset.jsonl"
-        with staged.open("w", encoding="utf-8") as f:
-            yield f
-        with suppress(FileNotFoundError):
-            mode = target.stat().st_mode
-            if not stat.S_ISREG(mode):
-                raise ValueError(f"Cannot replace non-regular file: {target}")
-            staged.chmod(mode & 0o777)
-        staged.replace(target)
 
 
 def create_txt_slices_jsonl(
@@ -89,8 +65,11 @@ def create_txt_slices_jsonl(
     seed: int = 0,
     trust_remote_code: bool = False,
 ) -> None:
-    """Read *input_path*, slice it into prompts, and write JSONL to
-    *output_path*."""
+    """Slice the input into prompts and atomically write the JSONL dataset.
+
+    The resolved output path needs a writable parent directory. Other hard
+    links to an existing dataset keep the old contents.
+    """
     tokenizer = AutoTokenizer.from_pretrained(
         tokenizer_name, trust_remote_code=trust_remote_code
     )
@@ -117,7 +96,13 @@ def create_txt_slices_jsonl(
 
     num_available_tokens = len(token_ids)
 
-    with _open_jsonl_output(output_path) as f:
+    with atomic_writer(
+        output_path,
+        encoding="utf-8",
+        follow_symlinks=True,
+        preserve_permissions=True,
+        require_writable_file=True,
+    ) as f:
         for i in range(num_prompts):
             req_input_len = int(input_lens[i])
             req_output_len = int(output_lens[i])
@@ -148,7 +133,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--output",
         required=True,
-        help="Path for the output JSONL file.",
+        help="Path for the JSONL file. The target directory must be writable. "
+        "Atomic replacement leaves other hard links unchanged.",
     )
     parser.add_argument(
         "--tokenizer",
