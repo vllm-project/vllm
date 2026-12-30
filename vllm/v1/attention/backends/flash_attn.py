@@ -813,12 +813,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         vllm_config: "VllmConfig",
         kv_cache_spec: "KVCacheSpec",
     ) -> int | None:
-        # Subclasses plan or decode differently and must declare their own bound,
-        # and build() splits DCP rows on host query lengths.
+        # Subclasses such as Inkling2's, and DCP, split rows on host query lengths.
         if (
             cls is not FlashAttentionMetadataBuilder
             or vllm_config.parallel_config.decode_context_parallel_size > 1
-            or get_flash_attn_version() != 2
+            or cls.get_cudagraph_support(vllm_config, kv_cache_spec)
+            != AttentionCGSupport.UNIFORM_BATCH
         ):
             return None
         # FA2 reads per-request offsets from the device cu_seqlens_q unless

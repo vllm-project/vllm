@@ -662,27 +662,26 @@ def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
 
 
 @pytest.mark.parametrize(
-    ("backend_qualname", "supported"),
+    ("backend_qualname", "bound"),
     [
-        ("vllm.v1.attention.backends.flash_attn.FlashAttentionBackend", True),
+        ("vllm.v1.attention.backends.flash_attn.FlashAttentionBackend", 8),
         # Its fused SWA decode assumes uniform query lengths.
         (
             (
                 "vllm.models.step5.nvidia.sparse_attention."
                 "Step5SplitKVFlashAttentionBackend"
             ),
-            False,
+            None,
         ),
     ],
     ids=["flash_attn", "step5_split_kv"],
 )
-def test_fa2_varlen_cudagraph_bound(monkeypatch, backend_qualname, supported):
+def test_fa2_varlen_cudagraph_bound(monkeypatch, backend_qualname, bound):
     """Adaptive verification starts on FA2, whose decode graphs replay any
     per-request length up to the decode width."""
     from vllm.utils.import_utils import resolve_obj_by_qualname
     from vllm.v1.attention.backends import flash_attn
 
-    monkeypatch.setattr(flash_attn, "get_flash_attn_version", lambda **_: 2)
     monkeypatch.setattr(
         flash_attn.FlashAttentionMetadataBuilder,
         "_cudagraph_support",
@@ -701,8 +700,7 @@ def test_fa2_varlen_cudagraph_bound(monkeypatch, backend_qualname, supported):
     group = AttentionGroup(backend, ["target"], spec, 0)
     group.metadata_builders = [object.__new__(backend.get_builder_cls())]
     unsupported = attn_utils.get_varlen_cudagraph_unsupported_backend
-    expected = None if supported else (backend.__name__, None)
-    assert unsupported([[group]], config, 8) == expected
+    assert unsupported([[group]], config, 9) == (backend.__name__, bound)
 
 
 def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyPatch):

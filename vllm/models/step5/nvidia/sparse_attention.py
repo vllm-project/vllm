@@ -290,7 +290,9 @@ class Step5FlashAttentionMetadataBuilder(FlashAttentionMetadataBuilder):
 
 
 class Step5SplitKVMetadataBuilder(FlashAttentionMetadataBuilder):
-    """Declares no varlen decode bound: the fused SWA decode needs uniform lengths."""
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec) -> None:
+        return None  # The fused SWA decode needs uniform query lengths.
 
 
 class Step5DSAMetadataBuilder(Step5FlashAttentionMetadataBuilder):
