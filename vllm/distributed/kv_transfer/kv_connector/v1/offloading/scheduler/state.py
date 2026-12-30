@@ -598,21 +598,16 @@ class RequestOffloadState:
             last_block_hash=hashes[-1] if hashes else None,
         )
 
-    def make_req_context(
-        self, load_tier_filter: TierFilter | None = None
-    ) -> ReqContext:
-        """Build the request's context; `load_tier_filter`, if given, replaces
-        the request's own for this call."""
+    def make_req_context(self) -> ReqContext:
+        """Build the request's context."""
         if self.finished_context is not None:
             return self.finished_context
-        if load_tier_filter is None:
-            load_tier_filter = self.load_tier_filter
         return ReqContext(
             req_id=self.req.request_id,
             kv_transfer_params=self.req.kv_transfer_params,
             kv_hints=self.req.kv_hints,
             session_id=self.req.session_id,
-            load_tier_filter=load_tier_filter,
+            load_tier_filter=self.load_tier_filter,
             num_computed_tokens=self.req.num_computed_tokens,
             num_in_flight_tokens=self.req.num_in_flight_tokens,
             num_prompt_tokens=self.req.num_prompt_tokens,

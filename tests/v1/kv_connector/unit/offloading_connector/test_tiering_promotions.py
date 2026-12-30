@@ -17,7 +17,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
+from tests.v1.core.utils import (
+    chunked_local_layer,
+    full_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     create_worker_offload_region,
 )
@@ -45,10 +50,9 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_offload.base import (
     LookupResult,
+    NoRoom,
     ReqContext,
     StoreTrigger,
-    get_offload_block_hash,
-    get_offload_group_idx,
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
@@ -98,26 +102,6 @@ class AnswersNextStepTier(ExampleSecondaryTierManager):
         self._answered |= self._asked
 
 
-class FixedWindowTier(ExampleSecondaryTierManager):
-    """Answers a lookup of a sliding-window chunk in `results` with that result,
-    for `max_answers` lookups if set."""
-
-    results: dict[bytes, LookupResult] = {}
-    max_answers: int | None = None
-
-    def lookup(self, keys, req_context):
-        found = super().lookup(keys, req_context)
-        for i, key in enumerate(keys):
-            if get_offload_group_idx(key) != 1 or self.max_answers == 0:
-                continue
-            fixed = self.results.get(get_offload_block_hash(key))
-            if fixed is not None:
-                found[i] = fixed
-                if self.max_answers is not None:
-                    self.max_answers -= 1
-        return found
-
-
 def _groups(layout):
     kw = dict(block_size=BS, num_kv_heads=1, head_size=1, dtype=torch.float32)
     specs = {
@@ -138,33 +122,39 @@ def _groups(layout):
             full_layer(AttentionSpec(**kw)),
             sliding_window_layer(AttentionSpec(**kw), sliding_window=3 * BS),
         ],
+        "full/local4": lambda: [
+            full_layer(AttentionSpec(**kw)),
+            chunked_local_layer(AttentionSpec(**kw), attention_chunk_size=4 * BS),
+        ],
     }[layout]()
     return [new_kv_cache_group([f"layer{i}"], s) for i, s in enumerate(specs)]
 
 
-def _serve(scheduler, prompt_chunks):
-    """Run one prompt and its stores to completion; return its hit tokens."""
+def _serve(scheduler, prompt_chunks, num_requests=1):
+    """Run requests with the same prompt and their stores to completion; return
+    the hit tokens of each."""
     num_tokens = prompt_chunks * BS + 1
-    request = create_request(
-        num_tokens=num_tokens,
-        common_prefix_len=num_tokens,
-        block_size=BS,
-        max_tokens=1,
-    )
-    scheduler.add_request(request)
-    hit = None
+    requests = [
+        create_request(
+            num_tokens=num_tokens,
+            common_prefix_len=num_tokens,
+            block_size=BS,
+            max_tokens=1,
+        )
+        for _ in range(num_requests)
+    ]
+    for request in requests:
+        scheduler.add_request(request)
+    hits = {}
     steps = 0
     while scheduler.has_requests() and steps < MAX_STEPS:
         steps += 1
         output = scheduler.schedule()
-        is_scheduled = False
-        if output.scheduled_new_reqs:
-            assert len(output.scheduled_new_reqs) == 1
-            assert output.scheduled_new_reqs[0].req_id == request.request_id
-            is_scheduled = True
-            hit = output.scheduled_new_reqs[0].num_computed_tokens
-
-        step_requests = [request] if is_scheduled else []
+        new_hits = {
+            new.req_id: new.num_computed_tokens for new in output.scheduled_new_reqs
+        }
+        hits.update(new_hits)
+        step_requests = [r for r in requests if r.request_id in new_hits]
 
         # There is no worker. Once load_jobs are reported, fake all jobs
         # complete; async loads therefore report finished_recving now.
@@ -184,16 +174,15 @@ def _serve(scheduler, prompt_chunks):
             ),
         )
 
-    assert request.is_finished(), f"not finished within {MAX_STEPS} steps"
-    return hit
+    assert all(r.is_finished() for r in requests), f"not finished in {MAX_STEPS} steps"
+    return tuple(hits[r.request_id] for r in requests)
 
 
 def _run(
     layout,
     prompt_chunks,
-    expected_hit_tokens,
+    *expected_hit_tokens,
     resend=False,
-    *,
     cpu_chunks=CAPACITY_CHUNKS,
     taken_chunks=0,
     empty_cpu_tier=False,
@@ -205,7 +194,7 @@ def _run(
 
     def record_refusal(self, keys, *args):
         committed = commit_hits(self, keys, *args)
-        if keys and committed is None:
+        if isinstance(committed, NoRoom):
             refused.append(len(keys))
         return committed
 
@@ -250,7 +239,7 @@ def _run(
 
             if resend:
                 secondary.chunks = {}
-                assert _serve(scheduler, prompt_chunks) == 0
+                assert _serve(scheduler, prompt_chunks) == (0,)
                 assert scheduler.reset_prefix_cache()
                 if empty_cpu_tier:
                     manager.primary_tier.reset_cache()
@@ -263,9 +252,11 @@ def _run(
                     trigger=StoreTrigger.ON_COMPUTE,
                 )
             with patch.object(TieringOffloadingManager, "commit_hits", record_refusal):
-                assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
-            # A load is refused only if it does not fit.
-            assert not [n for n in refused if n <= cpu_chunks - taken_chunks]
+                hits = _serve(scheduler, prompt_chunks, len(expected_hit_tokens))
+                assert hits == expected_hit_tokens
+            if len(hits) == 1:
+                # A load is refused only if it does not fit.
+                assert not [n for n in refused if n <= cpu_chunks - taken_chunks]
         finally:
             scheduler.shutdown()
     finally:
@@ -289,6 +280,7 @@ def _run(
         ("full/full8", 16, 32),  # 8 + 4 chunks
         ("full/swa2", 16, 40),  # 10 + 2 chunks
         ("full/swa3", 16, 36),  # 9 + 3 chunks
+        ("full/local4", 16, 48),  # 12 + 0 chunks
     ],
 )
 def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
@@ -299,6 +291,44 @@ def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
 def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
     """Storing the prompt leaves part of it only on the secondary tier."""
     _run("full", prompt_chunks, CAPACITY_CHUNKS * BS, resend=True)
+
+
+@pytest.mark.parametrize("layout,hit_tokens", [("full", 48), ("full/swa3", 36)])
+def test_hit_is_refused_once_per_plan(layout, hit_tokens):
+    """The refusal says how much fits, so the next commit takes it."""
+    commit_hits = TieringOffloadingManager.commit_hits
+    refusals = []
+
+    def record(self, keys, *args):
+        committed = commit_hits(self, keys, *args)
+        if keys:
+            refusals.append(isinstance(committed, NoRoom))
+        return committed
+
+    with patch.object(TieringOffloadingManager, "commit_hits", record):
+        _run(layout, 16, hit_tokens)
+    assert refusals[:2] == [True, False]
+
+
+@pytest.mark.parametrize(
+    "layout,hit_tokens", [("full", 48), ("full/swa2", 40), ("full/swa3", 36)]
+)
+def test_second_request_waits_for_the_chunks_the_first_promotes(layout, hit_tokens):
+    """Two requests with the same prompt arrive together. The first promotes all
+    that fits, so cutting chunks off the second one's hit frees no slot."""
+    _run(layout, 16, hit_tokens, 64, cpu_chunks=24, taken_chunks=12)
+
+
+def test_longer_load_can_read_fewer_chunks():
+    """Chunked local attention reads no chunk at the end of an attention chunk:
+    32 tokens read 8 + 0 chunks, 28 tokens 7 + 3."""
+    _run("full/local4", 16, 32, cpu_chunks=8)
+
+
+def test_chunk_without_room_can_end_past_the_hit():
+    """A hit of 12 tokens reads an 8-token chunk that ends at 16. If that one has
+    no room, the next walk must still get shorter."""
+    _run("full/full8", 16, 8, cpu_chunks=4)
 
 
 def test_promoted_hit_reports_its_secondary_tier():
@@ -343,8 +373,8 @@ def test_refused_hit_falls_back_to_a_smaller_stored_window(cpu_chunks, taken_chu
 
 def test_refused_hit_waits_for_lookups_of_smaller_windows():
     """Every window is stored, but the CPU tier still holds the last one, so the
-    hit's walk asks the secondary tier for no other. The search asks for the rest
-    and commits nothing until those lookups converge."""
+    first walk asks the secondary tier for no other. The next one asks for the
+    rest and commits nothing until those lookups converge."""
     _run(
         "full/swa2",
         16,
@@ -354,70 +384,3 @@ def test_refused_hit_waits_for_lookups_of_smaller_windows():
         retention_interval=None,
         tier={"type": "AnswersNextStepTier", "module_path": __name__},
     )
-
-
-def _fix_window_lookups(monkeypatch, results, max_answers=None):
-    """Make FixedWindowTier answer lookups of these window chunks."""
-    num_tokens = 16 * BS + 1
-    hashes = create_request(
-        num_tokens=num_tokens, common_prefix_len=num_tokens, block_size=BS
-    ).block_hashes
-    monkeypatch.setattr(
-        FixedWindowTier, "results", {hashes[i]: r for i, r in results.items()}
-    )
-    monkeypatch.setattr(FixedWindowTier, "max_answers", max_answers)
-
-
-def _run_with_fixed_window_lookups(cpu_chunks, expected_hit_chunks):
-    """Every window is stored. The windows of 2 chunks that read chunk i end at
-    chunks i + 1 and i + 2."""
-    _run(
-        "full/swa2",
-        16,
-        expected_hit_chunks * BS,
-        resend=True,
-        cpu_chunks=cpu_chunks,
-        empty_cpu_tier=True,
-        retention_interval=None,
-        tier={"type": "FixedWindowTier", "module_path": __name__},
-    )
-
-
-def test_refused_hit_ignores_lookups_of_windows_that_miss_a_chunk(monkeypatch):
-    """The lookup of chunk 9 never resolves. Both windows that read it also miss
-    chunk 8 or 10, so the search must not wait for it."""
-    _fix_window_lookups(
-        monkeypatch,
-        {8: LookupResult.MISS, 9: LookupResult.RETRY, 10: LookupResult.MISS},
-    )
-    _run_with_fixed_window_lookups(cpu_chunks=16, expected_hit_chunks=14)
-
-
-def test_refused_hit_ignores_lookups_that_cannot_enlarge_the_load(monkeypatch):
-    """The lookup of chunk 9 never resolves, but a larger boundary commits, so the
-    request does not wait for it."""
-    _fix_window_lookups(monkeypatch, {9: LookupResult.RETRY})
-    _run_with_fixed_window_lookups(cpu_chunks=16, expected_hit_chunks=14)
-
-
-@pytest.mark.parametrize(
-    "open_chunk", [9, 13], ids=["below_a_refused_boundary", "past_a_refused_boundary"]
-)
-def test_refused_hit_waits_for_a_lookup_that_may_enlarge_the_load(
-    monkeypatch, open_chunk
-):
-    """At most 10 chunks fit. A smaller load would commit while the lookup of chunk
-    9 is open, and one of 10 while that of chunk 13 is. The request waits for the
-    lookup, promotes nothing meanwhile, and then loads 10."""
-    promoted = []
-    submit_load = FixedWindowTier.submit_load
-
-    def record_load(self, job):
-        promoted.append((len(job.requested_keys), self.max_answers))
-        submit_load(self, job)
-
-    monkeypatch.setattr(FixedWindowTier, "submit_load", record_load)
-    _fix_window_lookups(monkeypatch, {open_chunk: LookupResult.RETRY}, max_answers=3)
-    _run_with_fixed_window_lookups(cpu_chunks=12, expected_hit_chunks=10)
-    # One promotion of 12 chunks, with no open answer left.
-    assert promoted == [(12, 0)]
