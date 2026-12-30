@@ -166,11 +166,31 @@ def metadata_payload(
 
 
 def parse_metadata(payload: Iterable[Sequence[Any]]) -> list[ParamMeta]:
-    """Inverse of `metadata_payload`."""
-    return [
-        ParamMeta(name, getattr(torch, dtype), tuple(shape))
-        for name, dtype, shape in payload
-    ]
+    """Inverse of `metadata_payload`.
+
+    Validate at init: a dtype name that resolves to a non-dtype attribute
+    (e.g. ``"add"`` -> ``torch.add``) or a negative/non-integer dimension
+    would otherwise be cached in the manifest and only fail at the first
+    weight update, after reload has begun.
+    """
+    metadata = []
+    for name, dtype, shape in payload:
+        resolved = getattr(torch, dtype, None) if isinstance(dtype, str) else None
+        if not isinstance(resolved, torch.dtype):
+            raise ValueError(
+                f"NCCL weight transfer: {name!r} has invalid dtype {dtype!r} "
+                f"in the metadata sent at init; expected a torch dtype name"
+            )
+        dims = tuple(shape)
+        for dim in dims:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+                raise ValueError(
+                    f"NCCL weight transfer: {name!r} has invalid shape "
+                    f"{list(dims)} in the metadata sent at init; dimensions "
+                    f"must be non-negative integers"
+                )
+        metadata.append(ParamMeta(name, resolved, dims))
+    return metadata
 
 
 def worker_init_payload(init_info: NCCLWeightTransferInitInfo) -> dict:
