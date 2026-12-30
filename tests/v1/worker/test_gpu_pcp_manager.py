@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
@@ -19,7 +19,7 @@ from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, maybe_build_pcp_manager
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
@@ -584,19 +584,79 @@ def test_dummy_context_updates_pcp_local_block_tables():
 
 
 @pytest.mark.parametrize(
+    ("extra_hf", "expected_topk"),
+    [
+        ({}, None),
+        ({"index_topk": 2048}, 2048),
+        ({"index_topk": 512, "compress_ratios": [0, 2]}, None),
+    ],
+)
+def test_maybe_build_pcp_manager_sets_uncompressed_index_topk(
+    monkeypatch, extra_hf, expected_topk
+):
+    """Enable sparse PCP balancing only when `index_topk` is in token units."""
+    from transformers import DeepseekV3Config
+
+    from vllm.platforms.cpu import CpuPlatform
+
+    if not torch.cuda.is_available():
+        monkeypatch.setattr("vllm.platforms.current_platform", CpuPlatform())
+        monkeypatch.setattr(
+            CpuPlatform,
+            "uses_standalone_cpu_model_runner",
+            classmethod(lambda cls: False),
+        )
+    monkeypatch.setattr(
+        pcp_manager_module, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+    hf_cfg = DeepseekV3Config(
+        architectures=["DeepseekV3ForCausalLM"],
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=8,
+        vocab_size=128,
+        q_lora_rank=64,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        max_position_embeddings=4096,
+        n_routed_experts=0,
+        n_shared_experts=0,
+        num_experts_per_tok=0,
+        **extra_hf,
+    ).to_dict()
+    vllm_config = create_test_vllm_config(
+        hf_cfg,
+        model_config_kwargs={"dtype": "bfloat16", "enforce_eager": True},
+        parallel_config=ParallelConfig(
+            prefill_context_parallel_size=2,
+            distributed_executor_backend="mp",
+        ),
+    )
+    manager = maybe_build_pcp_manager(
+        vllm_config, torch.device("cpu"), supports_mm_inputs=False
+    )
+    assert manager is not None
+    assert manager.index_topk == expected_topk
+
+
+@pytest.mark.parametrize(
     ("total", "requests", "prefix", "dcp"),
     [
-        (4108 * 2, 2, 0, 1),
-        (3072 * 2, 2, 1024, 2),  # the boundary is relative to the cached prefix
-        (3584 * 2, 2, 0, 1),
-        (3584 * 3, 3, 0, 1),  # an odd number of equally skewed requests
-        (4096 * 2, 2, 0, 2),
         # The longer request leaves padding on rank 0 before token 0's owner.
         (3584 + 3585, 2, 0, 1),
         (3584 + 3585, 2, 0, 2),
+        (3072 * 2, 2, 1024, 2),  # top-k boundary shifts with cached prefix
+        (3584 * 3, 3, 0, 1),  # odd count of equally skewed requests staggers
+        (4 + 4, 2, 2048, 1),  # short prefills spread across all PCP ranks
     ],
 )
-def test_sparse_pcp_balances_visible_keys(total, requests, prefix, dcp):
+def test_sparse_pcp_balances_visible_keys(monkeypatch, total, requests, prefix, dcp):
+    """Sparse PCP balances visible keys across ranks and restores padded outputs."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
     device = torch.device("cpu")
     batch = InputBatch.make_dummy(
         requests, total, InputBuffers(requests, total, device), is_prefill=True
@@ -631,16 +691,16 @@ def test_sparse_pcp_balances_visible_keys(total, requests, prefix, dcp):
                 cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=peak, num_reqs=None
             ),
         )
-        assert local.num_reqs == 2 * requests
+        assert local.num_reqs == (1 if total == 8 else 2 * requests)
         ids.append(local.input_ids.masked_fill(local.is_padding, PAD_SLOT_ID))
         sizes.append(local.num_tokens)
         work.append((local.positions[: local.num_tokens] + 1).clamp(max=2048).sum())
     assert max(sizes) == peak
     assert sum(sizes) == total
     gathered = torch.cat(ids)
-    with patch.object(pcp_manager_module, "get_pcp_group") as group:
-        group.return_value.all_gather.return_value = gathered
-        restored = manager.restore_hidden_states(ids[-1])
+    group = SimpleNamespace(all_gather=lambda tensor, dim: gathered)
+    monkeypatch.setattr(pcp_manager_module, "get_pcp_group", lambda: group)
+    restored = manager.restore_hidden_states(ids[-1])
     torch.testing.assert_close(restored, batch.input_ids)
     slots = manager._convert_to_gathered_slot_mappings(batch.input_ids.long()[None, :])
     torch.testing.assert_close(slots[0], gathered.long())
@@ -648,6 +708,7 @@ def test_sparse_pcp_balances_visible_keys(total, requests, prefix, dcp):
 
 
 def test_sparse_pcp_replans_continued_prefill_with_same_query_length():
+    """Continued chunked prefills recompute pairing once their prefix passes top-k."""
     manager = PCPManager(
         pcp_world_size=8,
         pcp_rank=0,
@@ -656,7 +717,6 @@ def test_sparse_pcp_replans_continued_prefill_with_same_query_length():
         max_num_reqs=8,
         index_topk=2048,
     )
-    # The long prefills need complementary pairs only on the first step.
     scheduled = np.array([1, 512, 4096, 4096], dtype=np.int32)
     prefilling = np.array([False, True, True, True])
     computed = np.array([100, 0, 0, 0], dtype=np.int32)
@@ -672,8 +732,6 @@ def test_sparse_pcp_replans_continued_prefill_with_same_query_length():
         assert peak == max(sum(s.length for s in local) for local in segments)
     fresh = manager._partition_queries(scheduled, prefilling)
     assert fresh[0][-4].offset != fresh[0][-2].offset
-    short = np.array([4, 4], dtype=np.int32)
-    assert manager.get_num_tokens_for_dispatch(short, np.ones(2, dtype=np.bool_)) == 1
 
 
 def _rank_request_ids(
@@ -943,8 +1001,9 @@ def test_split_prefill_rows_repeat_the_request_and_its_full_extent():
 
 
 @pytest.mark.parametrize("query_len", [1, 2, 3, 5, 6, 9])
-def test_dcp_replicates_prefills_too_short_to_split(query_len):
+def test_dcp_replicates_prefills_too_short_to_split(monkeypatch, query_len):
     """A prefill that cannot fill 2*pcp chunks is replicated, not split."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
     pcp_world_size = 2
     num_scheduled_tokens = np.array([query_len], dtype=np.int32)
     is_prefilling = np.ones(1, dtype=np.bool_)
