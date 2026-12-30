@@ -525,6 +525,12 @@ _CHECKPOINT = {"enable_sleep_mode": True, "checkpoint_prepare_on_startup": True}
         ({"env": {"VLLM_BATCH_INVARIANT": "1"}}, ("VLLM_BATCH_INVARIANT=1",)),
         (_LOCALITY_DOMAINS, ("VLLM_USE_LOCALITY_DOMAINS=1",)),
         ({**_LOCALITY_DOMAINS, "auto": True}, ("VLLM_USE_LOCALITY_DOMAINS=1",)),
+        # Routing simulations route in the kernel only from router logits.
+        ({"env": {"VLLM_MOE_ROUTING_SIMULATION_STRATEGY": "uniform_random"}}, ()),
+        (
+            {"env": {"VLLM_MOE_ROUTING_SIMULATION_STRATEGY": "normal_routing"}},
+            ("VLLM_MOE_ROUTING_SIMULATION_STRATEGY=normal_routing",),
+        ),
         # `auto` checks the quantization of the routed experts last, and only if
         # all else is met.
         ({**_W4A16, "lora": True}, ("LoRA", "routed experts run as nvfp4/None")),

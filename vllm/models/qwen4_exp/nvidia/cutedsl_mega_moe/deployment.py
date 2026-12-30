@@ -230,6 +230,17 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     # copies the kernels do not read, and may free w13 / w2.
     if envs.VLLM_USE_LOCALITY_DOMAINS:
         reasons.append("VLLM_USE_LOCALITY_DOMAINS=1")
+    # A routing simulation without router logits hands the kernels expert ids,
+    # which may repeat in a token; the tables of small batches count an expert
+    # once per token.
+    from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+        RoutingSimulator,
+    )
+
+    if (strategy := envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY) and not (
+        RoutingSimulator.get_strategy(strategy).supports_monolithic_logits
+    ):
+        reasons.append(f"VLLM_MOE_ROUTING_SIMULATION_STRATEGY={strategy}")
     if capability is None:
         reasons.append("no CUDA device capability (needs SM100 or SM103)")
     elif (capability.major, capability.minor) not in SUPPORTED_CAPABILITIES:
