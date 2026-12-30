@@ -1030,7 +1030,7 @@ class VllmConfig:
                 "FlashInfer autotuning replays stored tactics and never tunes: "
                 "a tuning pass allocates differently on SAVE and LOAD"
             )
-        if os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") != "spawn":
+        if envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
             os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
             pins.append(
                 "engine processes start with spawn: the backend's driver hook is "

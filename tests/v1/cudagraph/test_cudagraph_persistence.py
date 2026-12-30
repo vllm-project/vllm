@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""--cuda-graph-persistence through Foundry (`pip install foundry-core`) on one
+"""--enable-cuda-graph-persistence through Foundry on one
 GPU: SAVE and LOAD generate like a native start with FULL decode graphs, LOAD
 restores instead of capturing, and an archive of another configuration starts
 natively. Builds on the round-trip test of #66472.
@@ -70,8 +70,8 @@ def test_save_and_load_match_native(
         return outputs, log.text
 
     native, _ = run()
-    saved, save_log = run("save")
-    loaded, load_log = run("load")
+    saved, save_log = run("auto")
+    loaded, load_log = run("auto")
     num_saved = re.search(r"init summary: save, (\d+) graphs saved", save_log)
     num_restored = re.search(r"init summary: load, (\d+) graphs restored", load_log)
     assert num_saved and num_restored

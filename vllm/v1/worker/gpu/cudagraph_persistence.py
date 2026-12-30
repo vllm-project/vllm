@@ -1,19 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CUDA graph persistence (`--cuda-graph-persistence {save,load}`).
+"""Persist CUDA graphs through Foundry's versioned vLLM integration.
 
-SAVE captures the CUDA graphs as usual and archives them; LOAD restores them
-from the archive instead of capturing. vLLM calls the process's backend at
-fixed points of the engine start and passes values only (config, model,
-descriptor, pool, bytes), never a runner. Every method has a no-op default,
-and without the flag every process uses the inactive backend.
-
-The backend is Foundry (`pip install foundry-core`), reached through its
-versioned API, `foundry.integration.vllm.api`. When Foundry is missing or too
-old, or refuses a configuration (`Unsupported`: unsupported engine features, a
-mismatched or unfinished archive, a process started without its driver hook),
-vLLM logs why and starts natively. Refusals happen before anything is set up,
-and every rank decides from the same inputs, so the ranks fall back together.
+Without persistence or when Foundry refuses a configuration, vLLM captures
+natively. Workers that activated Foundry still join its distributed agreement
+even if their own rank fell back before distributed init.
 """
 
 import importlib
@@ -22,6 +13,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
+from vllm.utils.import_utils import PlaceholderModule
 
 if TYPE_CHECKING:
     import torch
@@ -33,88 +25,65 @@ logger = init_logger(__name__)
 FOUNDRY_API = "foundry.integration.vllm.api"
 # Foundry API versions this adapter calls: same major, at least this minor.
 FOUNDRY_API_VERSION = (1, 3)
-INSTALL_HINT = (
-    "--cuda-graph-persistence needs Foundry: pip install 'foundry-core>=0.2' "
-    "(https://github.com/foundry-org/foundry)"
-)
 
 
-class CudaGraphPersistenceBackend:
-    """The interface a persistence backend implements: it saves (SAVE) or
-    restores (LOAD) the CUDA graphs of one engine process. Every method has a
-    no-op default, under which vLLM captures natively."""
-
-    def activate(self, vllm_config: "VllmConfig") -> None:
-        """Once per process, before any other call. May raise the backend's
-        `Unsupported` (vLLM then starts natively)."""
-
-    def configure_subprocess(self) -> AbstractContextManager[None]:
-        """Around the start of an engine-core or worker process: the
-        environment the child must start with."""
-        return nullcontext()
-
-    def before_distributed_init(self, vllm_config: "VllmConfig") -> None:
-        """Worker, before NCCL init and the first allocation."""
-
-    def after_distributed_init(self, vllm_config: "VllmConfig") -> None:
-        """Worker, after distributed init."""
-
-    def before_weight_load(self) -> None:
-        """Right before the model loader allocates the weights."""
-
-    def after_weight_load(self, model: "torch.nn.Module") -> None:
-        """Right after the weight load."""
-
-    def record_kv_budget(self, measured: int) -> int:
-        """End of the KV cache sizing, on every rank, before the KV cache is
-        allocated: returns the budget to use (SAVE records `measured`, LOAD
-        returns SAVE's)."""
-        return measured
-
-    def capture_scope(self, kind: str) -> AbstractContextManager[None]:
-        """Around the capture of one graph set (`"decoder"`)."""
-        return nullcontext()
-
-    def capture_one(
-        self, desc: Any, forward: Callable[[], Any], pool: Any
-    ) -> tuple[Any, Any] | None:
-        """In place of `torch.cuda.graph` for one FULL graph, inside the
-        capture pool. `forward()` runs the model and returns its output
-        buffers. Returns `(graph, outputs)` (`graph` has `replay()`), or None
-        to capture natively."""
-        return None
+def _foundry_api() -> Any:
+    # Keep Foundry (and its CUDA extension) out of ordinary vLLM starts.
+    try:
+        return importlib.import_module(FOUNDRY_API)
+    except ImportError:
+        return PlaceholderModule(FOUNDRY_API)
 
 
-class _Inactive(CudaGraphPersistenceBackend):
-    pass
+class CudaGraphPersistence:
+    """Per-process adapter for foundry.integration.vllm.api."""
 
-
-class FoundryBackend(CudaGraphPersistenceBackend):
-    """Forwards to `foundry.integration.vllm.api`. A refusal (`Unsupported`)
-    makes Foundry and this backend inactive: vLLM starts natively."""
-
-    def __init__(self, api: Any, vllm_config: "VllmConfig"):
-        self._api = api
+    def __init__(self, vllm_config: "VllmConfig | None" = None):
         self._vllm_config = vllm_config
-        self.active = True
-        # Foundry activated in this process: its distributed-init agreement
-        # must run on this rank even after a refusal of this rank's own.
-        self._joined = False
-
-    def _refused(self, e: Any) -> None:
-        self._api.deactivate(step=e.step, reason=e.reason, quiet=e.quiet)
+        self._api: Any = None
         self.active = False
-
-    def activate(self, vllm_config: "VllmConfig") -> None:
+        if vllm_config is None:
+            return
         cc = vllm_config.compilation_config
+        mode = cc.cuda_graph_persistence
+        if mode is None:
+            return
+        api = _foundry_api()
         try:
-            self.active = self._api.activate(
-                mode=cc.cuda_graph_persistence,
-                config_path=cc.cuda_graph_persistence_config,
+            version = tuple(getattr(api, "INTEGRATION_API_VERSION", (0, 0)))
+        except ImportError as e:
+            logger.warning(
+                "Foundry unavailable (%s). Run uv pip install 'vllm[foundry]'. "
+                "Capturing CUDA graphs natively.",
+                e,
             )
-        except self._api.Unsupported as e:
-            self._refused(e)
-        self._joined = self.active
+            return
+        if (
+            version < FOUNDRY_API_VERSION
+            or version[0] != FOUNDRY_API_VERSION[0]
+            or mode not in getattr(api, "MODES", ("save", "load"))
+        ):
+            logger.warning(
+                "Foundry integration API %s is incompatible with mode %s "
+                "(needs %d.x >= %d.%d with support for that mode). "
+                "Install with uv pip install 'vllm[foundry]'. "
+                "Capturing CUDA graphs natively.",
+                version,
+                mode,
+                FOUNDRY_API_VERSION[0],
+                *FOUNDRY_API_VERSION,
+            )
+            return
+        try:
+            self.active = api.activate(
+                mode=mode, config_path=cc.cuda_graph_persistence_config
+            )
+        except api.Unsupported as e:
+            api.deactivate(step=e.step, reason=e.reason, quiet=e.quiet)
+            return
+        if self.active:
+            self._api = api
+            logger.info("CUDA graph persistence: %s through Foundry.", mode)
 
     def configure_subprocess(self) -> AbstractContextManager[None]:
         return self._api.configure_subprocess() if self.active else nullcontext()
@@ -124,12 +93,13 @@ class FoundryBackend(CudaGraphPersistenceBackend):
             try:
                 self._api.before_distributed_init(vllm_config)
             except self._api.Unsupported as e:
-                self._refused(e)
+                self._api.deactivate(step=e.step, reason=e.reason, quiet=e.quiet)
+                self.active = False
 
     def after_distributed_init(self, vllm_config: "VllmConfig") -> None:
         # Every rank joins, also one that refused in before_distributed_init:
         # the ranks agree there and fall back together.
-        if self._joined:
+        if self._api is not None:
             self._api.after_distributed_init()
             self.active = self.active and bool(self._api.is_active())
 
@@ -169,48 +139,19 @@ class FoundryBackend(CudaGraphPersistenceBackend):
         return self._api.capture_one(desc, forward, pool=pool)
 
 
-_backend: CudaGraphPersistenceBackend = _Inactive()
-# (mode, config path) the backend was set up for.
-_backend_key: tuple[str | None, str | None] = (None, None)
+_persistence = CudaGraphPersistence()
 
 
-def get_cuda_graph_persistence() -> CudaGraphPersistenceBackend:
-    """This process's backend (inactive unless the flag set one up)."""
-    return _backend
+def get_cuda_graph_persistence() -> CudaGraphPersistence:
+    return _persistence
 
 
-def init_cuda_graph_persistence(
-    vllm_config: "VllmConfig",
-) -> CudaGraphPersistenceBackend:
-    """Set up this process's backend from `--cuda-graph-persistence` (again
-    only if the flag changed). Imports Foundry only when the flag is set."""
-    global _backend, _backend_key
-    cc = vllm_config.compilation_config
-    key = (cc.cuda_graph_persistence, cc.cuda_graph_persistence_config)
-    if key == _backend_key:
-        return _backend
-    _backend, _backend_key = _Inactive(), key
-    if key[0] is None:
-        return _backend
-    try:
-        api = importlib.import_module(FOUNDRY_API)
-    except ImportError as e:
-        logger.warning("%s (%s); capturing CUDA graphs natively.", INSTALL_HINT, e)
-        return _backend
-    version = tuple(getattr(api, "INTEGRATION_API_VERSION", (0, 0)))
-    if version[0] != FOUNDRY_API_VERSION[0] or version < FOUNDRY_API_VERSION:
-        logger.warning(
-            "Foundry integration API %s is incompatible with this vLLM "
-            "(needs %d.x, >= %d.%d); capturing CUDA graphs natively. %s",
-            ".".join(map(str, version)),
-            FOUNDRY_API_VERSION[0],
-            *FOUNDRY_API_VERSION,
-            INSTALL_HINT,
-        )
-        return _backend
-    backend = FoundryBackend(api, vllm_config)
-    backend.activate(vllm_config)
-    if backend.active:
-        _backend = backend
-        logger.info("CUDA graph persistence: %s through Foundry.", key[0])
-    return _backend
+def init_cuda_graph_persistence(vllm_config: "VllmConfig") -> CudaGraphPersistence:
+    """Share one activation across all child spawns for this engine."""
+    global _persistence
+    config = (
+        vllm_config if vllm_config.compilation_config.cuda_graph_persistence else None
+    )
+    if _persistence._vllm_config is not config:
+        _persistence = CudaGraphPersistence(config)
+    return _persistence

@@ -1,25 +1,33 @@
 # CUDA Graph Persistence
 
-CUDA graph persistence saves the CUDA graphs an engine captures at startup and
-restores them in later starts of the same configuration, instead of capturing
-them again. It is off by default and needs
-[Foundry](https://github.com/foundry-org/foundry) (`pip install foundry-core`).
+CUDA graph persistence is off by default. To enable it, use the same command
+on each start. The first start saves the graphs. Later starts with the same
+configuration restore them without running capture forwards.
 
-- `--cuda-graph-persistence save` captures the graphs as usual and writes an
-  archive, then serves.
-- `--cuda-graph-persistence load` restores the graphs from the archive; the
-  engine runs no capture forward for them.
-- `--cuda-graph-persistence-config <toml>` names Foundry's configuration: the
-  archive directory (`workspace_root`) and its address region. Without it,
-  Foundry's defaults apply.
+Automatic mode requires [Foundry](https://github.com/foundry-org/foundry)
+integration API 1.3 or later with `auto` support. The `foundry` extra targets
+`foundry-core==0.2.0` (unreleased). Until that release, build Foundry from
+source with the [vLLM integration](https://github.com/foundry-org/foundry/pull/73).
 
 ```bash
-vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 --cuda-graph-persistence save \
-    --cuda-graph-persistence-config foundry.toml
-# Later starts, with the same flags otherwise:
-vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 --cuda-graph-persistence load \
-    --cuda-graph-persistence-config foundry.toml
+# Once foundry-core 0.2.0 is available
+uv pip install 'vllm[foundry]'
+vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 --enable-cuda-graph-persistence
 ```
+
+For the Python API, pass `cuda_graph_persistence="auto"` to `LLM`.
+Foundry selects the archive under `VLLM_CACHE_ROOT` using the engine
+configuration, GPU and software versions. Automatic mode leaves incomplete
+or incompatible archives untouched and falls back to native capture.
+
+For manual control, replace `--enable-cuda-graph-persistence` with one of
+the following options.
+
+- `--cuda-graph-persistence save` captures the graphs and replaces the archive.
+- `--cuda-graph-persistence load` restores an existing archive without writing one.
+
+In any mode, use `--cuda-graph-persistence-config <toml>` to override the
+archive directory (`workspace_root`) and address region.
 
 With the flag set, vLLM turns off what a restored graph cannot replay and logs
 each change: torch.compile (compilation mode `NONE`), the extensible KV cache

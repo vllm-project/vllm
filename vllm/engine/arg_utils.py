@@ -522,7 +522,7 @@ class EngineArgs:
     max_cudagraph_capture_size: int | None = get_field(
         CompilationConfig, "max_cudagraph_capture_size"
     )
-    cuda_graph_persistence: Literal["save", "load"] | None = (
+    cuda_graph_persistence: Literal["auto", "save", "load"] | None = (
         CompilationConfig.cuda_graph_persistence
     )
     cuda_graph_persistence_config: str | None = (
@@ -1973,7 +1973,15 @@ class EngineArgs:
             "--max-cudagraph-capture-size",
             **compilation_kwargs["max_cudagraph_capture_size"],
         )
-        compilation_group.add_argument(
+        persistence = compilation_group.add_mutually_exclusive_group()
+        persistence.add_argument(
+            "--enable-cuda-graph-persistence",
+            dest="cuda_graph_persistence",
+            action="store_const",
+            const="auto",
+            help="Save CUDA graphs on first start and restore them on later starts.",
+        )
+        persistence.add_argument(
             "--cuda-graph-persistence", **compilation_kwargs["cuda_graph_persistence"]
         )
         compilation_group.add_argument(

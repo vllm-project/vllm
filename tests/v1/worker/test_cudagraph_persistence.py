@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""--cuda-graph-persistence without a GPU: the config pins, the
-inactive backend, and the Foundry adapter against a stub of Foundry's API
-(the external dependency)."""
+"""CUDA graph persistence CLI, config pins and the optional Foundry adapter."""
 
-import os
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -12,8 +9,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm import envs
 from vllm.config import CompilationConfig, CompilationMode, VllmConfig
+from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
+from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.worker.gpu import cudagraph_persistence as cgp
 
 # With the flag set, a non-CUDA platform turns it off at config time.
@@ -24,8 +24,7 @@ requires_cuda = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _fresh_process(monkeypatch):
-    monkeypatch.setattr(cgp, "_backend", cgp._Inactive())
-    monkeypatch.setattr(cgp, "_backend_key", (None, None))
+    monkeypatch.setattr(cgp, "_persistence", cgp.CudaGraphPersistence())
     # The flag pins the start method in os.environ; undo it after each test.
     monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
 
@@ -40,6 +39,14 @@ def _config(persistence=None, path=None, **kwargs) -> VllmConfig:
     )
 
 
+def _worker_config(mode, path=None):
+    # The adapter receives an already resolved config from the parent process.
+    config = _config(mode=CompilationMode.NONE)
+    config.compilation_config.cuda_graph_persistence = mode
+    config.compilation_config.cuda_graph_persistence_config = path
+    return config
+
+
 class _Unsupported(Exception):
     def __init__(self, step, reason, quiet=False):
         super().__init__(f"unsupported at {step}: {reason}")
@@ -49,7 +56,10 @@ class _Unsupported(Exception):
 def _stub_foundry(monkeypatch, version=(1, 3), active=True, refuse_at=None):
     """foundry.integration.vllm.api, recording its calls."""
     api = SimpleNamespace(
-        INTEGRATION_API_VERSION=version, Unsupported=_Unsupported, calls=[]
+        INTEGRATION_API_VERSION=version,
+        MODES=("auto", "save", "load"),
+        Unsupported=_Unsupported,
+        calls=[],
     )
 
     def record(name, result=None):
@@ -103,15 +113,30 @@ def _start(backend, vllm_config):
     return budget, captured
 
 
+def test_persistence_cli_modes():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    assert parser.parse_args([]).cuda_graph_persistence is None
+    auto = parser.parse_args(["--enable-cuda-graph-persistence"])
+    assert EngineArgs.from_cli_args(auto).cuda_graph_persistence == "auto"
+    for mode in ("save", "load"):
+        args = parser.parse_args(["--cuda-graph-persistence", mode])
+        assert args.cuda_graph_persistence == mode
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["--enable-cuda-graph-persistence", "--cuda-graph-persistence", "save"]
+        )
+
+
 @requires_cuda
-def test_config_pins():
-    config = _config("save")
-    assert config.compilation_config.cuda_graph_persistence == "save"
+@pytest.mark.parametrize("mode", ["auto", "save", "load"])
+def test_config_pins(mode):
+    config = _config(mode)
+    assert config.compilation_config.cuda_graph_persistence == mode
     assert config.compilation_config.mode == CompilationMode.NONE
     assert config.cache_config.enable_extensible_kv_cache is False
     assert config.parallel_config.disable_custom_all_reduce
     assert config.kernel_config.enable_flashinfer_autotune is False
-    assert os.environ["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
+    assert envs.VLLM_WORKER_MULTIPROC_METHOD == "spawn"
     # SAVE and LOAD of one archive hash alike.
     assert (
         config.compilation_config.compile_factors()
@@ -123,14 +148,18 @@ def test_non_cuda_platform_turns_the_flag_off(monkeypatch, caplog_vllm):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
     config = _config("save")
     assert config.compilation_config.cuda_graph_persistence is None
-    assert not config.parallel_config.disable_custom_all_reduce
+    assert config.parallel_config.disable_custom_all_reduce == (
+        not current_platform.use_custom_allreduce()
+    )
     assert "needs CUDA" in caplog_vllm.text
 
 
 def test_no_pins_without_the_flag_or_without_cuda_graphs():
     for config in (_config(), _config("load", cudagraph_mode="NONE")):
         assert config.compilation_config.cuda_graph_persistence is None
-        assert not config.parallel_config.disable_custom_all_reduce
+        assert config.parallel_config.disable_custom_all_reduce == (
+            not current_platform.use_custom_allreduce()
+        )
 
 
 def test_flag_off_imports_nothing(monkeypatch):
@@ -142,10 +171,9 @@ def test_flag_off_imports_nothing(monkeypatch):
     assert _start(backend, config) == (5, None)
 
 
-@requires_cuda
 @pytest.mark.parametrize(
     "version, message",
-    [(None, "pip install"), ((1, 2), "incompatible"), ((2, 0), "incompatible")],
+    [(None, "vllm[foundry]"), ((1, 2), "incompatible"), ((2, 0), "incompatible")],
 )
 def test_missing_or_incompatible_foundry_starts_natively(
     monkeypatch, caplog_vllm, version, message
@@ -154,21 +182,30 @@ def test_missing_or_incompatible_foundry_starts_natively(
         monkeypatch.setitem(sys.modules, cgp.FOUNDRY_API, None)
     else:
         _stub_foundry(monkeypatch, version=version)
-    config = _config("save")
+    config = _worker_config("save")
     backend = cgp.init_cuda_graph_persistence(config)
     assert _start(backend, config) == (5, None)
     assert message in caplog_vllm.text and "natively" in caplog_vllm.text
 
 
-@requires_cuda
-def test_adapter_forwards_to_foundry(monkeypatch):
+def test_auto_with_older_foundry_starts_natively(monkeypatch):
     api = _stub_foundry(monkeypatch)
-    config = _config("save", "f.toml")
+    api.MODES = ("save", "load")
+    config = _worker_config("auto")
+    backend = cgp.init_cuda_graph_persistence(config)
+    assert _start(backend, config) == (5, None)
+    assert not api.calls
+
+
+@pytest.mark.parametrize("mode", ["auto", "save", "load"])
+def test_adapter_forwards_to_foundry(monkeypatch, mode):
+    api = _stub_foundry(monkeypatch)
+    config = _worker_config(mode, "f.toml")
     backend = cgp.init_cuda_graph_persistence(config)
     # Set up once per flag value: the spawn sites and the worker share it.
     assert cgp.init_cuda_graph_persistence(config) is backend
     assert _start(backend, config) == (7, ("graph", "outputs"))
-    assert api.calls[0][2] == {"mode": "save", "config_path": "f.toml"}
+    assert api.calls[0][2] == {"mode": mode, "config_path": "f.toml"}
     assert _names(api) == [
         "activate",
         "scope",  # configure_subprocess
@@ -184,11 +221,10 @@ def test_adapter_forwards_to_foundry(monkeypatch):
     assert api.calls[7][1] == ("decoder",)
 
 
-@requires_cuda
 @pytest.mark.parametrize("refuse_at", ["activate", "before_distributed_init"])
 def test_refusal_starts_natively(monkeypatch, refuse_at):
     api = _stub_foundry(monkeypatch, refuse_at=refuse_at)
-    config = _config("load")
+    config = _worker_config("load")
     backend = cgp.init_cuda_graph_persistence(config)
     assert _start(backend, config) == (5, None)
     # After the refusal only the distributed-init agreement reaches Foundry
