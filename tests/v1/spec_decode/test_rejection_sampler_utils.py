@@ -268,6 +268,34 @@ def test_fly_pending_window_preserves_recovery_position(
     )
 
 
+def test_fly_failed_window_redraws_acceptance_noise():
+    """A draft rejected inside a failed window gets fresh noise next round."""
+    n, k = 4096, 2
+    probs = torch.tensor([0.5, 0.25, 0.25], device=DEVICE)
+    inputs = _build_rejection_sample_inputs(
+        probs.log(), probs.log(), k, 1.0, n, draft_temperature=0.0
+    )
+    # The first draft is always rejected but deferred; the second is a coin flip.
+    inputs["target_logits"].view(n, k + 1, 3)[:, 0] = torch.tensor(
+        [1e-12, 0.5, 0.5], device=DEVICE
+    ).log()
+    _, counts = _rejection_sample(**inputs, num_speculative_steps=k, fly_window_size=1)
+
+    # The next round starts one position later, on the same coin-flip draft.
+    for key in ("draft_sampled", "pos", "expanded_idx_mapping"):
+        inputs[key] = inputs[key].view(n, k + 1)[:, 1:].flatten()
+    inputs["target_logits"] = probs.log().repeat(2 * n, 1)
+    inputs["expanded_local_pos"] = torch.arange(
+        2, dtype=torch.int32, device=DEVICE
+    ).repeat(n)
+    inputs["cu_num_logits"] = torch.arange(n + 1, dtype=torch.int32, device=DEVICE) * 2
+    _, next_counts = _rejection_sample(
+        **inputs, num_speculative_steps=k, fly_window_size=1
+    )
+    accept_rate = (next_counts[counts == 1] == 2).float().mean().item()
+    assert 0.45 < accept_rate < 0.55
+
+
 @pytest.mark.parametrize("top_k", [1, 3, 100])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_fly_entropy_from_logits_matches_probabilities(
