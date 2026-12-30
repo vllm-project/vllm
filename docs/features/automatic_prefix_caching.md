@@ -31,6 +31,12 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
+### Nemotron Shortcut prompt edits
+
+With local prefix caching, set `--additional-config '{"gdp_tail_lookback_tokens":128}'` to target a GDP checkpoint 128 tokens before the last aligned position when prefill resumes inside the prompt. The checkpoint stays on the same page and rounds down to the prefix match unit. Editing the final tokens can then preserve the checkpoint. Unchanged prompts may replay more tokens.
+
+Omit the setting to keep the default policy. The option requires sub-block prefix matching and a retention interval of zero. KV transfers and shared-prefix checkpointing keep their existing behavior.
+
 ### Decode checkpoint alignment
 
 Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
