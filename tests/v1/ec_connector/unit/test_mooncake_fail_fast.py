@@ -1171,7 +1171,7 @@ def test_cleanup_capacity_limits_reserve_and_recovers(
 
 
 def test_scheduler_close_does_not_wait_for_an_unresponsive_shard(
-    live_consumer, monkeypatch
+    live_consumer, monkeypatch, request
 ):
     """A control request without a reply cannot hold up close()."""
     with zmq.Context() as ctx, ctx.socket(zmq.ROUTER) as silent_shard:
@@ -1184,6 +1184,7 @@ def test_scheduler_close_does_not_wait_for_an_unresponsive_shard(
             classmethod(lambda cls, v: cfg),
         )
         sched = scheduler_mod.ECMooncakeScheduler(SimpleNamespace(model_config=None))
+        request.addfinalizer(sched.close)
         sched.ensure_cache_available(_request("req", ("h", "t")), 0)
         assert silent_shard.poll(timeout=5000)
 
