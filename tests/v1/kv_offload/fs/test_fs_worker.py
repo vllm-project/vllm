@@ -302,7 +302,9 @@ def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
             else:
                 clock.perf_counter.return_value = 5.0
 
-        write_block = read_block
+        def write_block(self, file_path, ops):
+            self.read_block(file_path, ops)
+            return sum(op.size_bytes for op in ops)
 
     mapper = MagicMock()
     mapper.get_file_name.side_effect = ["first", "second"]

@@ -131,9 +131,10 @@ class FSOffloadingWorker(OffloadingWorker):
             IOCompletions that signal when I/O is done. Each completion's
             result() may return a FileIOResult measured after ready_event.
             If all completions return FileIOResult, the job spans the earliest
-            start to the latest end and sums the bytes transferred. Skipped
-            files report zero bytes. Otherwise, the job uses the submitted
-            byte count and the time from submission end to completion polling.
+            start to the latest end and sums the bytes transferred. Otherwise,
+            the job uses the submitted byte count and the time from submission
+            end to completion polling. Skipped files report zero bytes.
+            Writes that lose a rename race still count.
 
         """
 
@@ -325,19 +326,20 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self._pool = ThreadPoolExecutor(max_workers=max_io_threads, initializer=_init)
 
     @abstractmethod
-    def write_block(self, file_path: str, ops: list[FileOp]) -> int | None:
-        """Return bytes written, zero if skipped, or None for the full op size."""
+    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
+        """Return the bytes written, or zero if the file was skipped."""
 
     @abstractmethod
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Read file data into device memory."""
 
-    def _load_block(self, file_path: str, ops: list[FileOp]) -> None:
+    def _load_block(self, file_path: str, ops: list[FileOp]) -> int:
         try:
             self.read_block(file_path, ops)
         except Exception:
             self._remove_if_short(file_path, ops)
             raise
+        return sum(op.size_bytes for op in ops)
 
     def _remove_if_short(self, file_path: str, ops: list[FileOp]) -> None:
         """Remove the file if it ends before the last byte ops need.
@@ -373,10 +375,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
             event.synchronize()
             start = time.perf_counter()
             num_bytes = fn(path, ops)
-            end = time.perf_counter()
-            if num_bytes is None:
-                num_bytes = sum(op.size_bytes for op in ops)
-            return FileIOResult(start, end, num_bytes)
+            return FileIOResult(start, time.perf_counter(), num_bytes)
 
         return [
             self._pool.submit(_do_io, ready_event, io_fn, path, ops)
@@ -471,8 +470,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         finally:
             os.close(fd)
 
-    def _write(self, path: str, ops: list[FileOp]) -> int:
-        num_bytes = 0
+    def _write(self, path: str, ops: list[FileOp]) -> None:
         with self._open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY) as handle:
             for op in ops:
                 ret = self.write_op(handle, op)
@@ -480,8 +478,6 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
                     raise RuntimeError(
                         f"{self.api_name}Write short write: {ret}/{op.size_bytes}"
                     )
-                num_bytes += ret
-        return num_bytes
 
     def _probe_direct_path(
         self, device: torch.device, kv_caches: CanonicalKVCaches, root_dir: str
@@ -522,7 +518,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
         try:
-            num_bytes = self._write(tmp_path, ops)
+            self._write(tmp_path, ops)
             try:
                 os.replace(tmp_path, file_path)
             except FileExistsError:
@@ -530,7 +526,6 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
                 # of replacing; another writer already published this block.
                 with contextlib.suppress(OSError):
                     os.remove(tmp_path)
-            return num_bytes
         except Exception:
             try:
                 os.remove(tmp_path)
@@ -541,6 +536,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
                     "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
                 )
             raise
+        return sum(op.size_bytes for op in ops)
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         with self._open(file_path, os.O_RDONLY) as handle:
