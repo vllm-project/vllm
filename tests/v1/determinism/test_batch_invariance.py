@@ -1257,7 +1257,7 @@ def test_pcp_batch_invariance_across_request_positions(vllm_runner):
 @skip_unsupported
 @pytest.mark.timeout(1000)
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_prompt_logprobs_bitwise_batch_invariance_bs1_vs_bsN(
+def test_prompt_logprobs_bitwise_alone_vs_batched(
     backend, monkeypatch: pytest.MonkeyPatch
 ):
     """Prompt logprobs must not depend on what else is in the batch.
