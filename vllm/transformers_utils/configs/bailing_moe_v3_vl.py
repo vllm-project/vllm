@@ -34,20 +34,28 @@ def _normalize_mrope_parameters(
 
 def _build_layer_types(
     num_hidden_layers: int,
-    layer_group_size: int,
+    layer_group_size: int | list[int],
 ) -> list[str]:
-    if layer_group_size <= 0:
-        raise ValueError(
-            f"Bailing V3 VL layer_group_size must be positive, got {layer_group_size}"
-        )
-
-    grouped_layers = num_hidden_layers // layer_group_size * layer_group_size
-    return [
-        "linear_attention"
-        if ((layer_idx + 1) % layer_group_size != 0 and layer_idx < grouped_layers)
-        else "full_attention"
-        for layer_idx in range(num_hidden_layers)
-    ]
+    if isinstance(layer_group_size, list):
+        if len(layer_group_size) != num_hidden_layers or any(
+            kind not in (0, 1) for kind in layer_group_size
+        ):
+            raise ValueError(
+                "Bailing V3 VL layer_group_size must contain one 0/1 per layer"
+            )
+        kinds = layer_group_size
+    else:
+        if layer_group_size <= 0:
+            raise ValueError(
+                "Bailing V3 VL layer_group_size must be positive, "
+                f"got {layer_group_size}"
+            )
+        grouped = num_hidden_layers // layer_group_size * layer_group_size
+        kinds = [
+            (i + 1) % layer_group_size != 0 and i < grouped
+            for i in range(num_hidden_layers)
+        ]
+    return ["linear_attention" if kind else "full_attention" for kind in kinds]
 
 
 class BailingMoeV3TextConfig(PreTrainedConfig):
@@ -98,7 +106,7 @@ class BailingMoeV3TextConfig(PreTrainedConfig):
         mtp_loss_scaling_factor: float = 0,
         moe_router_enable_expert_bias: bool = True,
         routed_scaling_factor: float = 1.0,
-        layer_group_size: int = 5,
+        layer_group_size: int | list[int] = 5,
         layer_types: list[str] | None = None,
         layers_block_type: list[str] | None = None,
         kv_lora_rank: int = 512,
