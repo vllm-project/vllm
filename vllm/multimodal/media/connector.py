@@ -31,6 +31,7 @@ from vllm.connections import (
     MediaRequestDownloadBudget,
     MediaRequestDownloadSizeExceededError,
     _is_retryable,
+    extract_http_status_code,
     global_http_connection,
 )
 from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
@@ -89,10 +90,6 @@ def _is_local_resource_error(exc: BaseException) -> bool:
 
 def _unreachable_reason(exc: Exception) -> str:
     """Describe an unreachable media host without echoing hosts or addresses."""
-    if isinstance(exc, aiohttp.ClientResponseError):
-        return f"HTTP {exc.status} error"
-    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
-        return f"HTTP {exc.response.status_code} error"
     if isinstance(
         exc,
         (
@@ -111,8 +108,8 @@ def _wrap_media_fetch_error(
 ) -> VLLMUnprocessableEntityError | Exception:
     """Convert media fetch exceptions to VLLMUnprocessableEntityError.
 
-    Invalid media URLs (4xx responses except 408/429 and malformed URLs) and
-    exceeded media fetch deadlines produce a 422 Unprocessable Entity error.
+    HTTP error responses (4xx/5xx), malformed URLs, and exceeded media fetch
+    deadlines or size limits produce a 422 Unprocessable Entity error.
 
     Transient errors (5xx, DNS failures, connection errors, socket timeouts)
     are retried inside `HTTPConnection.get_bytes`/`async_get_bytes`. When
@@ -121,14 +118,21 @@ def _wrap_media_fetch_error(
     reached. Local resource exhaustion (e.g. EMFILE) is returned as-is.
 
     Returns:
-        VLLMUnprocessableEntityError for invalid URLs, exceeded deadlines and
-            transient errors whose retries are exhausted
-        Original exception for 408/429, local resource exhaustion, or other
-            exceptions
+        VLLMUnprocessableEntityError for HTTP error responses, invalid URLs,
+            exceeded deadlines/size limits, and transient errors whose retries
+            are exhausted
+        Original exception for local resource exhaustion or other exceptions
 
     """
     if isinstance(exc, VLLMValidationError):
         return exc
+
+    if (status_code := extract_http_status_code(exc)) is not None:
+        return VLLMUnprocessableEntityError(
+            f"Failed to fetch media from URL: HTTP {status_code} error",
+            parameter=request_field,
+            value=url,
+        )
 
     if _is_retryable(exc) and not _is_local_resource_error(exc):
         return VLLMUnprocessableEntityError(
@@ -136,30 +140,6 @@ def _wrap_media_fetch_error(
             parameter=request_field,
             value=url,
         )
-
-    if isinstance(exc, aiohttp.ClientResponseError):
-        if exc.status in (408, 429):
-            return exc
-        if exc.status < 500:
-            return VLLMUnprocessableEntityError(
-                f"Failed to fetch media from URL: HTTP {exc.status} error",
-                parameter="image_url",
-                value=url,
-            )
-        return exc
-
-    if isinstance(exc, requests.exceptions.HTTPError):
-        if exc.response is not None:
-            status_code = exc.response.status_code
-            if status_code in (408, 429):
-                return exc
-            if status_code < 500:
-                return VLLMUnprocessableEntityError(
-                    f"Failed to fetch media from URL: HTTP {status_code} error",
-                    parameter="image_url",
-                    value=url,
-                )
-        return exc
 
     if isinstance(exc, requests.exceptions.InvalidURL):
         return VLLMUnprocessableEntityError(
@@ -270,9 +250,10 @@ class MediaConnector:
             allowed_local_media_path_ = None
 
         self.allowed_local_media_path = allowed_local_media_path_
-        if allowed_media_domains is None:
-            allowed_media_domains = []
-        self.allowed_media_domains = allowed_media_domains
+        # Host names are case-insensitive and `parse_url` lowercases them.
+        self.allowed_media_domains = [
+            domain.strip().lower() for domain in allowed_media_domains or []
+        ]
         self.decoded_budget = decoded_budget
         self.download_budget = download_budget
         self.image_count = image_count
@@ -314,19 +295,27 @@ class MediaConnector:
             for key, value in self.media_io_kwargs.get("image", {}).items()
             if key not in IMAGE_SIDE_LIMIT_KWARGS
         }
-        limit_kwargs: dict[str, Any] = {}
+        resolved_mode = image_kwargs.pop("image_mode", image_mode)
+        max_filesize_mb = image_kwargs.pop("max_filesize_mb", 256)
+        max_side = None
+        many_threshold = None
+        many_max_side = None
+        image_count = None
         if side_limits and self.image_side_limits is not None:
             limits = self.image_side_limits
-            limit_kwargs = {
-                "max_side": limits.max_side,
-                "many_threshold": limits.many_threshold,
-                "many_max_side": limits.many_max_side,
-                "image_count": self.image_count,
-            }
+            max_side = limits.max_side
+            many_threshold = limits.many_threshold
+            many_max_side = limits.many_max_side
+            image_count = self.image_count
         return ImageMediaIO(
-            **({"image_mode": image_mode} | image_kwargs),
+            resolved_mode,
             decoded_budget=self.decoded_budget,
-            **limit_kwargs,
+            max_filesize_mb=max_filesize_mb,
+            max_side=max_side,
+            many_threshold=many_threshold,
+            many_max_side=many_max_side,
+            image_count=image_count,
+            **image_kwargs,
         )
 
     def _get_cached_bytes(self, url: str) -> bytes | None:
@@ -565,6 +554,11 @@ class MediaConnector:
                 data = await connection.async_get_bytes(
                     url_spec.url,
                     timeout=fetch_timeout,
+                    deadline=(
+                        time.monotonic() + 2 * fetch_timeout
+                        if fetch_timeout is not None
+                        else None
+                    ),
                     allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
                     max_bytes=max_bytes,
                     **budget_kwargs,
@@ -677,7 +671,7 @@ class MediaConnector:
     ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
         """Load video from an HTTP or base64 data URL."""
         image_io = self._image_io(image_mode)
-        video_io_kwargs = {
+        video_io_kwargs: dict[str, Any] = {
             **(video_io_defaults or {}),
             **self.media_io_kwargs.get("video", {}),
         }
@@ -708,7 +702,7 @@ class MediaConnector:
         original image mode (e.g. preserving the alpha channel).
         """
         image_io = self._image_io(image_mode)
-        video_io_kwargs = {
+        video_io_kwargs: dict[str, Any] = {
             **(video_io_defaults or {}),
             **self.media_io_kwargs.get("video", {}),
         }

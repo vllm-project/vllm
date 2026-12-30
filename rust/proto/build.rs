@@ -8,7 +8,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proto_dir.join("control.proto"),
         proto_dir.join("inference.proto"),
         proto_dir.join("kv_events.proto"),
-        proto_dir.join("render.proto"),
     ];
 
     for proto in &protos {

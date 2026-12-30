@@ -13,7 +13,11 @@ from pydantic import (
 )
 
 from vllm.config.speech_to_text import SpeechToTextParams
-from vllm.entrypoints.generate.base.protocol import DeltaMessage
+from vllm.entrypoints.generate.base.protocol import (
+    PRIORITY_MAX,
+    PRIORITY_MIN,
+    DeltaMessage,
+)
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import (
@@ -74,6 +78,11 @@ class TranscriptionRequest(OpenAIBaseModel):
     should pay extra attention to during transcription.
     """
 
+    transcript_mode: str | None = None
+    """The transcript style, for models that support it: `verbatim` keeps
+    disfluencies such as fillers and repetitions, `clean` removes them. When
+    left out, the model's default is used."""
+
     prompt: str = Field(default="")
     """An optional text to guide the model's style or continue a previous audio
     segment.
@@ -117,6 +126,10 @@ class TranscriptionRequest(OpenAIBaseModel):
             "numeric values, used by custom extensions."
         ),
     )
+
+    priority: int = Field(default=0, ge=PRIORITY_MIN, le=PRIORITY_MAX)
+    """The priority of the request (lower means earlier handling; default: 0).
+    Any priority other than 0 requires the server to use priority scheduling."""
     # --8<-- [end:transcription-extra-params]
 
     to_language: str | None = None
@@ -178,6 +191,10 @@ class TranscriptionRequest(OpenAIBaseModel):
 
     max_completion_tokens: int | None = None
     """The maximum number of tokens to generate."""
+
+    ignore_eos: bool = False
+    """Whether to ignore the EOS token and continue generating tokens after
+    it."""
     # --8<-- [end:transcription-sampling-params]
 
     # Default sampling parameters for transcription requests.
@@ -205,6 +222,7 @@ class TranscriptionRequest(OpenAIBaseModel):
             request_prompt=self.prompt,
             to_language=self.to_language,
             hotwords=self.hotwords,
+            transcript_mode=self.transcript_mode,
             extra_args=self.vllm_xargs,
         )
 
@@ -275,6 +293,7 @@ class TranscriptionRequest(OpenAIBaseModel):
             frequency_penalty=self.frequency_penalty,
             repetition_penalty=repetition_penalty,
             presence_penalty=self.presence_penalty,
+            ignore_eos=self.ignore_eos,
             output_kind=RequestOutputKind.DELTA
             if self.stream
             else RequestOutputKind.FINAL_ONLY,

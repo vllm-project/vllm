@@ -100,6 +100,7 @@ def _unsupported_deployment(vllm_config) -> list[str]:
     ]
     compilation = vllm_config.compilation_config
     graphs = compilation.cudagraph_mode
+    tp_sizes = (4, 8)
     checks = (
         (not has_cutedsl(), "missing CuTe DSL"),
         (model.dtype != torch.bfloat16, "activation dtypes other than BF16"),
@@ -112,13 +113,13 @@ def _unsupported_deployment(vllm_config) -> list[str]:
         ),
         (bool(geometry), "this model geometry: " + ", ".join(geometry)),
         (not getattr(text, "mhc", False), "checkpoints without mHC"),
-        (parallel.tensor_parallel_size != 4, "TP other than 4"),
+        (parallel.tensor_parallel_size not in tp_sizes, f"TP outside {tp_sizes}"),
         (parallel.pipeline_parallel_size != 1, "pipeline parallelism"),
         (parallel.data_parallel_size != 1, "data parallelism"),
         (parallel.enable_expert_parallel, "expert parallelism"),
         (parallel.use_sequence_parallel_moe, "sequence-parallel MoE"),
         (parallel.use_ubatching, "DBO"),
-        (parallel.decode_context_parallel_size != 1, "decode context parallel"),
+        (parallel.max_dcp_size != 1, "decode context parallel"),
         (parallel.prefill_context_parallel_size != 1, "prefill context parallel"),
         (vllm_config.model_config.enable_sleep_mode, "sleep mode"),
         (vllm_config.lora_config is not None, "LoRA"),

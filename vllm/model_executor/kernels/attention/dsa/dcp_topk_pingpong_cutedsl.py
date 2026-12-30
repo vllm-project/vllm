@@ -14,7 +14,7 @@ from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64, Uint32
 from quack.compile_utils import make_fake_tensor
 
-from vllm.cute_utils import recast_val
+from vllm.cute_utils import recast_val, warp_scan_inclusive_i32
 
 
 def stable_topk_from_pingpong_candidates_cutedsl(
@@ -39,16 +39,6 @@ def stable_topk_from_pingpong_candidates_cutedsl(
 
 
 @cute.jit
-def _warp_scan_inclusive_i32(val: Int32, lane: Int32) -> Int32:
-    for i in cutlass.range_constexpr(cute.arch.WARP_SIZE.bit_length() - 1):
-        offset = 1 << i
-        partial = cute.arch.shuffle_sync_up(val, offset=offset, mask_and_clamp=0)
-        if lane >= offset:
-            val += partial
-    return val
-
-
-@cute.jit
 def _block_scan_inclusive_i32(
     val: Int32,
     lane: Int32,
@@ -56,7 +46,7 @@ def _block_scan_inclusive_i32(
     warp_scratch: cute.Tensor,
     warps_per_block: int,
 ) -> Int32:
-    prefix = _warp_scan_inclusive_i32(val, lane)
+    prefix = warp_scan_inclusive_i32(val, lane)
     if lane == Int32(cute.arch.WARP_SIZE - 1):
         warp_scratch[0, warp_id] = prefix
     cute.arch.sync_threads()
@@ -65,7 +55,7 @@ def _block_scan_inclusive_i32(
         warp_total = Int32(0)
         if lane < Int32(warps_per_block):
             warp_total = warp_scratch[0, lane]
-        warp_prefix = _warp_scan_inclusive_i32(warp_total, lane)
+        warp_prefix = warp_scan_inclusive_i32(warp_total, lane)
         if lane < Int32(warps_per_block):
             warp_scratch[0, lane] = warp_prefix - warp_total
     cute.arch.sync_threads()

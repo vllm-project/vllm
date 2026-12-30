@@ -7,7 +7,7 @@ Kimi-K2.5 extends Kimi-K2 with vision support.
 
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import torch
 from torch import nn
@@ -24,10 +24,12 @@ from vllm.model_executor.layers.quantization.compressed_tensors import (
     compressed_tensors,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.model_executor.models.interfaces import (
     SupportsEagle,
     SupportsEagle3,
     SupportsEncoderCudaGraph,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
     SupportsQuant,
@@ -45,6 +47,7 @@ from vllm.model_executor.models.kimi_k25_vit import (
     MoonViT3dPretrainedModel,
     vision_tower_forward,
 )
+from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -293,6 +296,7 @@ class KimiK25MultiModalProcessor(BaseMultiModalProcessor[KimiK25ProcessingInfo])
 class KimiK25ForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
+    SupportsLoRA,
     SupportsPP,
     SupportsQuant,
     SupportsEagle,
@@ -307,7 +311,6 @@ class KimiK25ForConditionalGeneration(
     """
 
     supports_encoder_tp_data = True
-    supports_encoder_cudagraph: ClassVar[Literal[True]] = True
     supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(
@@ -389,7 +392,6 @@ class KimiK25ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
-        self.media_placeholder: int = self.config.image_token_id
 
     def _maybe_ignore_quant_config(self, quant_config: QuantizationConfig | None):
         if isinstance(quant_config, compressed_tensors.CompressedTensorsConfig):
@@ -474,11 +476,11 @@ class KimiK25ForConditionalGeneration(
         logits = self.language_model.compute_logits(hidden_states)
         return logits
 
+    def get_mm_mapping(self) -> MultiModelKeys:
+        return MultiModelKeys.from_string_field(language_model="language_model.")
+
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.language_model.set_aux_hidden_state_layers(layers)
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        return self.language_model.get_eagle3_aux_hidden_state_layers()
 
     # ------------------------------------------------------------------ #
     # SupportsEncoderCudaGraph protocol                                   #
@@ -580,25 +582,17 @@ class KimiK25ForConditionalGeneration(
         from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphCaptureInputs
 
         kh, kw = self.vision_tower.merge_kernel_size
-        # Output tokens per item in the dummy grid (ceiling so total >= budget).
-        per_item_out = (token_budget + max_batch_size - 1) // max_batch_size
-
-        # Fit within RoPE precomputed max dimensions.
-        rope = self.vision_tower.encoder.rope_2d
-        max_wo = rope.max_width // kw
-        wo = min(per_item_out, max_wo)
-        ho = (per_item_out + wo - 1) // wo
-        assert ho * kh <= rope.max_height, (
-            f"per_item_out={per_item_out} exceeds RoPE grid capacity "
-            f"(max {(rope.max_height // kh) * (rope.max_width // kw)} tokens)"
+        grid_thw_list = get_capture_grid_thw(
+            token_budget,
+            max_batch_size,
+            kh,
+            self.vision_tower.encoder.rope_2d.max_width,
         )
-
-        grid_thw_list = [[1, ho * kh, wo * kw] for _ in range(max_batch_size)]
 
         ps: int | tuple[int, int] = self.vision_tower.patch_size
         if isinstance(ps, int):
             ps = (ps, ps)
-        total_patches = max_batch_size * ho * kh * wo * kw
+        total_patches = sum(t * h * w for t, h, w in grid_thw_list)
         dummy_pixel_values = torch.zeros(
             total_patches,
             3,

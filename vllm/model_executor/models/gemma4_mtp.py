@@ -25,7 +25,7 @@ import torch
 from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
@@ -62,12 +62,8 @@ logger = init_logger(__name__)
 
 
 class Gemma4MTPAttention(nn.Module):
-    """Q-only attention for Gemma4 MTP layers.
-
-    K/V come from the target model's KV cache via
-    `kv_sharing_target_layer_name` (set by the proposer after
-    model construction).
-    """
+    """Q-only attention for Gemma4 MTP layers, reading K/V from the target
+    layer `kv_sharing_target_layer_name`."""
 
     def __init__(
         self,
@@ -80,6 +76,7 @@ class Gemma4MTPAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         attn_logits_soft_cap: float | None = None,
+        kv_sharing_target_layer_name: str | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -132,9 +129,6 @@ class Gemma4MTPAttention(nn.Module):
             is_neox_style=True,
         )
 
-        # kv_sharing_target_layer_name is set after model construction
-        # by Gemma4Speculator._setup_gemma4_kv_sharing().
-        self.is_kv_shared_layer = True
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -144,6 +138,7 @@ class Gemma4MTPAttention(nn.Module):
             quant_config=quant_config,
             logits_soft_cap=attn_logits_soft_cap,
             per_layer_sliding_window=sliding_window,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             prefix=f"{prefix}.attn",
         )
 
@@ -173,6 +168,7 @@ class Gemma4MTPDecoderLayer(nn.Module):
         config,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
+        kv_sharing_target_layer_name: str | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -193,6 +189,7 @@ class Gemma4MTPDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             attn_logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             prefix=f"{prefix}.self_attn",
         )
 
@@ -247,6 +244,28 @@ class Gemma4MTPDecoderLayer(nn.Module):
         return hidden_states, None
 
 
+def _kv_sharing_target_layer_names(vllm_config: VllmConfig, config) -> list[str]:
+    """The target layer each MTP layer reads K/V from: the last target layer of
+    the same attention type that owns a KV cache. Runs before the MTP layers
+    register, so the registered attention layers are the target's."""
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    target_config = speculative_config.target_model_config.hf_text_config
+    num_layers = target_config.num_hidden_layers
+    num_kv_owners = num_layers - getattr(target_config, "num_kv_shared_layers", 0)
+    owner_layer_types = target_config.layer_types[:num_kv_owners]
+    target_layers = get_layers_from_vllm_config(vllm_config, Attention)
+    names = []
+    for layer_type in config.layer_types[: config.num_hidden_layers]:
+        if layer_type not in owner_layer_types:
+            raise ValueError(f"Gemma4 MTP: the target has no {layer_type} layer.")
+        idx = num_kv_owners - 1 - owner_layer_types[::-1].index(layer_type)
+        suffix = f".layers.{idx}.self_attn.attn"
+        (name,) = (name for name in target_layers if name.endswith(suffix))
+        names.append(name)
+    return names
+
+
 class Gemma4MultiTokenPredictor(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -291,11 +310,13 @@ class Gemma4MultiTokenPredictor(nn.Module):
             prefix=f"{prefix}.post_projection",
         )
 
+        target_layer_names = _kv_sharing_target_layer_names(vllm_config, text_config)
         self.layers = nn.ModuleList(
             Gemma4MTPDecoderLayer(
                 text_config,
                 cache_config=vllm_config.cache_config,
                 quant_config=quant_config,
+                kv_sharing_target_layer_name=target_layer_names[idx],
                 prefix=f"{prefix}.layers.{idx}",
             )
             for idx in range(self.num_mtp_layers)

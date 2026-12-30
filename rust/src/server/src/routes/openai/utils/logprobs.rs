@@ -108,6 +108,7 @@ pub fn decoded_prompt_logprobs_to_openai(
 /// logprobs arrived: a one-token prompt has none to score, and a request that
 /// ended during prefill got none.
 pub fn prompt_logprobs_to_maps(prompt_logprobs: Option<&DecodedPromptLogprobs>) -> PromptLogprobs {
+    let detokenized = prompt_logprobs.is_some_and(|prompt_logprobs| prompt_logprobs.detokenized);
     let scored_positions =
         prompt_logprobs.map_or(&[][..], |prompt_logprobs| &prompt_logprobs.scored_positions);
     std::iter::once(None)
@@ -122,7 +123,7 @@ pub fn prompt_logprobs_to_maps(prompt_logprobs: Option<&DecodedPromptLogprobs>) 
                             PromptLogprob {
                                 logprob: clamp_logprob(entry.logprob),
                                 rank: entry.rank,
-                                decoded_token: entry.token.clone(),
+                                decoded_token: detokenized.then(|| entry.token.clone()),
                             },
                         )
                     })
@@ -207,7 +208,7 @@ pub fn collected_logprobs_to_openai(
 }
 
 /// Format a token entry as either its decoded string or `token_id:{id}`.
-fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
+pub fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
     if as_token_id {
         format!("token_id:{}", entry.token_id)
     } else {
@@ -224,7 +225,7 @@ fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
 fn position_top_logprobs_map(
     position: &DecodedPositionLogprobs,
     return_tokens_as_token_ids: bool,
-) -> IndexMap<String, f32> {
+) -> IndexMap<String, f64> {
     let mut map = IndexMap::with_capacity(position.entries.len());
     for entry in &position.entries {
         let logprob = clamp_logprob(entry.logprob);
@@ -243,19 +244,17 @@ fn position_to_chat_logprobs_content(
         server_error!("decoded chat logprobs position unexpectedly had no token candidates")
     })?;
 
-    let token_str = format_token(chosen, return_tokens_as_token_ids);
+    // `bytes` are the token's raw bytes, as OpenAI reports them, whatever
+    // `return_tokens_as_token_ids` does to its label.
     Ok(ChatLogProbsContent {
-        token: token_str.clone(),
+        token: format_token(chosen, return_tokens_as_token_ids),
         logprob: clamp_logprob(chosen.logprob),
-        bytes: Some(token_bytes(&token_str)),
+        bytes: Some(chosen.bytes.clone()),
         top_logprobs: chat_top_logprob_entries(position, top_logprobs)
-            .map(|entry| {
-                let t = format_token(entry, return_tokens_as_token_ids);
-                TopLogProb {
-                    logprob: clamp_logprob(entry.logprob),
-                    bytes: Some(token_bytes(&t)),
-                    token: t,
-                }
+            .map(|entry| TopLogProb {
+                token: format_token(entry, return_tokens_as_token_ids),
+                logprob: clamp_logprob(entry.logprob),
+                bytes: Some(entry.bytes.clone()),
             })
             .collect(),
     })
@@ -276,12 +275,8 @@ fn chat_top_logprob_entries(
     position.entries.iter().unique_by(|entry| entry.token_id).take(limit)
 }
 
-fn token_bytes(token: &str) -> Vec<u8> {
-    token.as_bytes().to_vec()
-}
-
-pub fn clamp_logprob(logprob: f32) -> f32 {
-    logprob.max(-9999.0)
+pub fn clamp_logprob(logprob: f32) -> f64 {
+    f64::from(logprob.max(-9999.0))
 }
 
 #[cfg(test)]
@@ -289,7 +284,7 @@ mod tests {
     use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs, DecodedTokenLogprob};
 
     use super::{
-        decoded_logprobs_to_openai, decoded_logprobs_to_openai_chat,
+        clamp_logprob, decoded_logprobs_to_openai, decoded_logprobs_to_openai_chat,
         decoded_prompt_logprobs_to_openai, prompt_logprobs_to_maps,
     };
 
@@ -303,6 +298,7 @@ mod tests {
         let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
             first_token_id: 10,
             first_token: "first".to_string(),
+            detokenized: true,
             scored_positions: sample_logprobs().positions,
         };
 
@@ -329,6 +325,7 @@ mod tests {
         let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
             first_token_id: 10,
             first_token: "first".to_string(),
+            detokenized: true,
             scored_positions,
         };
 
@@ -341,24 +338,9 @@ mod tests {
         DecodedLogprobs {
             positions: vec![DecodedPositionLogprobs {
                 entries: vec![
-                    DecodedTokenLogprob {
-                        token_id: 1,
-                        token: "A".to_string(),
-                        logprob: -0.1,
-                        rank: 1,
-                    },
-                    DecodedTokenLogprob {
-                        token_id: 2,
-                        token: "B".to_string(),
-                        logprob: -1.0,
-                        rank: 2,
-                    },
-                    DecodedTokenLogprob {
-                        token_id: 3,
-                        token: "C".to_string(),
-                        logprob: -2.0,
-                        rank: 3,
-                    },
+                    DecodedTokenLogprob::from_text(1, "A", -0.1, 1),
+                    DecodedTokenLogprob::from_text(2, "B", -1.0, 2),
+                    DecodedTokenLogprob::from_text(3, "C", -2.0, 3),
                 ],
             }],
         }
@@ -376,9 +358,12 @@ mod tests {
             let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
             serde_json::to_string(&logprobs.top_logprobs).unwrap()
         };
-        expect_test::expect![[r#"[{"C":-2.0,"A":-0.1,"B":-1.0}]"#]].assert_eq(&top_logprobs(false));
-        expect_test::expect![[r#"[{"token_id:3":-2.0,"token_id:1":-0.1,"token_id:2":-1.0}]"#]]
-            .assert_eq(&top_logprobs(true));
+        expect_test::expect![[r#"[{"C":-2.0,"A":-0.10000000149011612,"B":-1.0}]"#]]
+            .assert_eq(&top_logprobs(false));
+        expect_test::expect![[
+            r#"[{"token_id:3":-2.0,"token_id:1":-0.10000000149011612,"token_id:2":-1.0}]"#
+        ]]
+        .assert_eq(&top_logprobs(true));
     }
 
     /// Byte fragments: sampled `C` (rank 3), `A` and `B` all decode to the same
@@ -391,12 +376,9 @@ mod tests {
         }
         let sampled = logprobs.positions[0].entries[2].clone();
         logprobs.positions[0].entries.insert(0, sampled);
-        logprobs.positions[0].entries.push(DecodedTokenLogprob {
-            token_id: 4,
-            token: "D".to_string(),
-            logprob: -3.0,
-            rank: 4,
-        });
+        logprobs.positions[0]
+            .entries
+            .push(DecodedTokenLogprob::from_text(4, "D", -3.0, 4));
         logprobs
     }
 
@@ -407,11 +389,10 @@ mod tests {
             let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
             serde_json::to_string(&logprobs.top_logprobs).unwrap()
         };
-        expect_test::expect![[r#"[{"":-0.1,"D":-3.0}]"#]].assert_eq(&top_logprobs(false));
+        expect_test::expect![[r#"[{"":-0.10000000149011612,"D":-3.0}]"#]]
+            .assert_eq(&top_logprobs(false));
         // Token IDs keep the candidates apart.
-        expect_test::expect![[
-            r#"[{"token_id:3":-2.0,"token_id:1":-0.1,"token_id:2":-1.0,"token_id:4":-3.0}]"#
-        ]]
+        expect_test::expect![[r#"[{"token_id:3":-2.0,"token_id:1":-0.10000000149011612,"token_id:2":-1.0,"token_id:4":-3.0}]"#]]
         .assert_eq(&top_logprobs(true));
     }
 
@@ -432,7 +413,7 @@ mod tests {
             logprobs.top_logprobs[0].as_ref().unwrap()[""],
             logprobs.token_logprobs[0].unwrap()
         );
-        expect_test::expect![[r#"[{"":-0.1,"C":-2.0}]"#]]
+        expect_test::expect![[r#"[{"":-0.10000000149011612,"C":-2.0}]"#]]
             .assert_eq(&serde_json::to_string(&logprobs.top_logprobs).unwrap());
     }
 
@@ -441,11 +422,12 @@ mod tests {
         let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
             first_token_id: 10,
             first_token: "first".to_string(),
+            detokenized: true,
             scored_positions: colliding_logprobs().positions,
         };
 
         let logprobs = decoded_prompt_logprobs_to_openai(&prompt_logprobs, 0, false).unwrap();
-        expect_test::expect![[r#"[null,{"":-0.1,"D":-3.0}]"#]]
+        expect_test::expect![[r#"[null,{"":-0.10000000149011612,"D":-3.0}]"#]]
             .assert_eq(&serde_json::to_string(&logprobs.top_logprobs).unwrap());
     }
 
@@ -528,5 +510,84 @@ mod tests {
               ]
             }"#]]
         .assert_eq(&json);
+    }
+
+    /// Chat `bytes` are each candidate's raw bytes, so tokens that split a
+    /// character join back into it while a token that is U+FFFD itself keeps
+    /// its own bytes; `return_tokens_as_token_ids` changes only the label.
+    #[test]
+    fn chat_logprob_bytes_are_the_raw_token_bytes() {
+        let entry = |token_id: u32, bytes: &[u8]| DecodedTokenLogprob {
+            token_id,
+            token: String::from_utf8_lossy(bytes).into_owned(),
+            bytes: bytes.to_vec(),
+            logprob: -1.0,
+            rank: 1,
+        };
+        // 你 = E4 BD A0, one byte per token; 300 is the character U+FFFD.
+        let logprobs = DecodedLogprobs {
+            positions: vec![
+                DecodedPositionLogprobs {
+                    entries: vec![
+                        entry(0xe4, &[0xe4]),
+                        entry(300, "\u{FFFD}".as_bytes()),
+                        entry(b'a'.into(), b"a"),
+                    ],
+                },
+                DecodedPositionLogprobs {
+                    entries: vec![entry(0xbd, &[0xbd])],
+                },
+                DecodedPositionLogprobs {
+                    entries: vec![entry(0xa0, &[0xa0])],
+                },
+            ],
+        };
+        let render = |as_token_ids| {
+            let content = decoded_logprobs_to_openai_chat(&logprobs, -1, as_token_ids)
+                .unwrap()
+                .content
+                .unwrap();
+            content
+                .iter()
+                .map(|content| {
+                    let tokens = std::iter::once((&content.token, &content.bytes))
+                        .chain(content.top_logprobs.iter().map(|top| (&top.token, &top.bytes)));
+                    let tokens = tokens
+                        .map(|(token, bytes)| format!("{token:?} {:x?}", bytes.as_ref().unwrap()));
+                    tokens.collect::<Vec<_>>().join(", ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        expect_test::expect![[r#"
+            "�" [e4], "�" [e4], "�" [ef, bf, bd], "a" [61]
+            "�" [bd], "�" [bd]
+            "�" [a0], "�" [a0]"#]]
+        .assert_eq(&render(false));
+        expect_test::expect![[r#"
+            "token_id:228" [e4], "token_id:228" [e4], "token_id:300" [ef, bf, bd], "token_id:97" [61]
+            "token_id:189" [bd], "token_id:189" [bd]
+            "token_id:160" [a0], "token_id:160" [a0]"#]].assert_eq(&render(true));
+    }
+
+    /// Python reads fp32 logprobs into Python floats and writes those
+    /// (pydantic and `json.dumps` agree on the digits); the shortest fp32
+    /// decimals would read back as other float64s.
+    #[test]
+    fn clamped_logprobs_serialize_as_python_writes_them() {
+        for (logprob, python) in [
+            (-1.155_732_9_f32, "-1.1557328701019287"),
+            (-0.000_160_323_65, "-0.00016032364510465413"),
+            (-2.384_185_5e-7, "-2.3841855067985307e-7"),
+            (-12.947_056, "-12.94705581665039"),
+            (0.0, "0.0"),
+            (f32::NEG_INFINITY, "-9999.0"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&clamp_logprob(logprob)).unwrap(),
+                python
+            );
+        }
     }
 }
