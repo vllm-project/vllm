@@ -824,7 +824,7 @@ impl EngineCoreClient {
         observer: Option<Box<dyn RequestObserver>>,
     ) -> Result<EngineCoreOutputStream> {
         req.client_index = self.config.client_index;
-        req.validate()?;
+        req.prepare_for_submit(self.engines.iter().map(|engine| &engine.ready_response))?;
         if req.block_hashes.is_none()
             && let Some(hasher) = &self.prompt_block_hasher
             && let Some(hash_request) = req.to_hash_request()

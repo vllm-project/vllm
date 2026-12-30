@@ -132,8 +132,8 @@ impl PromptBlockHasher {
     /// compute them because this frontend cannot encode or hash the keys.
     pub fn hash(&self, request: HashRequest<'_>) -> Option<Vec<BlockHash>> {
         // TODO: encode multimodal extra keys, `("mm", identifier, offset)` per
-        // item overlapping the block, and the prompt-embeds keys of mixed-mode
-        // requests once this frontend supports prompt embeds.
+        // item overlapping the block. Mixed-mode prompt-embeds requests take a
+        // per-request cache salt instead, until the mask is part of the key.
         let unsupported =
             request.has_mm_features || request.has_prompt_embeds || request.is_mixed_prompt;
         if unsupported {

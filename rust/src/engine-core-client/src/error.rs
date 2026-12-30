@@ -71,6 +71,8 @@ pub enum Error {
     UnsupportedAuxFrames { frame_count: usize },
     #[error("external coordinator mode is not implemented yet")]
     UnsupportedExternalCoordinator,
+    #[error("invalid prompt embeddings: {message}")]
+    InvalidPromptEmbeds { message: String },
     #[error("unsupported field `{field}` in {context}")]
     UnsupportedField {
         context: &'static str,

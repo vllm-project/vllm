@@ -8,14 +8,17 @@ use serde::{Deserialize, Serialize};
 use serde_default::DefaultFromSerde;
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use serde_with::serde_as;
+use uuid::Uuid;
 
 use crate::prompt_block_hasher::{HashRequest, LoraKey};
+use crate::protocol::dtype::TensorDtype;
+use crate::protocol::handshake::EngineCoreReadyResponse;
 use crate::protocol::kv_hints::KvHintsEnvelope;
 use crate::protocol::multimodal::MmFeatures;
 use crate::protocol::pooling::EngineCorePoolingParams;
 use crate::protocol::sampling::EngineCoreSamplingParams;
-use crate::protocol::tensor::WireNdArray;
-use crate::protocol::{OpaqueValue, decode_msgpack, lora};
+use crate::protocol::tensor::{WireNdArray, WireTensor};
+use crate::protocol::{decode_msgpack, lora};
 use crate::{Error, Result};
 
 /// Request types are encoded as single-byte protocol constants so they can be
@@ -93,10 +96,10 @@ pub struct EngineCoreRequest {
     pub cache_salt: Option<String>,
     #[serde(default)]
     pub data_parallel_rank: Option<u32>,
-    /// Unsupported in the first-stage Rust client because Python uses a custom
-    /// tensor/aux-frame encoding path for this field.
+    /// Row-major BF16 `[num_tokens, hidden_size]` prompt embeddings, sent as a
+    /// tensor (possibly in an auxiliary frame).
     #[serde(default)]
-    pub prompt_embeds: Option<OpaqueValue>,
+    pub prompt_embeds: Option<WireTensor>,
     /// Per-position mask for mixed-mode inputs (e.g. chat completion with
     /// `prompt_embeds` content parts). `Some(true)` means real token id;
     /// `Some(false)` means the position uses a pre-computed entry from
@@ -171,13 +174,65 @@ impl EngineCoreRequest {
         })
     }
 
-    /// Validate fields intentionally not supported in the first-stage client.
+    /// Check that prompt embeddings agree with the token IDs and mask sent with
+    /// them: `prompt_is_token_ids` and `prompt_token_ids` are both absent for
+    /// pure embeddings, and both have `num_tokens` entries for mixed prompts.
     pub fn validate(&self) -> Result<()> {
-        if self.prompt_embeds.is_some() {
-            return Err(Error::UnsupportedField {
-                context: "EngineCoreRequest",
-                field: "prompt_embeds",
-            });
+        let Some(embeds) = &self.prompt_embeds else {
+            return Ok(());
+        };
+        let invalid = |message: String| Error::InvalidPromptEmbeds { message };
+        let [rows, width] = embeds.shape[..] else {
+            return Err(invalid(format!(
+                "expected a rank-2 tensor, got shape {:?}",
+                embeds.shape
+            )));
+        };
+        if rows == 0 || width == 0 {
+            return Err(invalid(format!("shape {rows}x{width} is empty")));
+        }
+        if embeds.dtype != TensorDtype::Bf16 {
+            return Err(invalid("embeddings must be BF16".to_string()));
+        }
+        embeds.validate_inline().map_err(invalid)?;
+        match (&self.prompt_is_token_ids, &self.prompt_token_ids) {
+            (None, None) => {}
+            (Some(mask), Some(ids))
+                if mask.len() == rows
+                    && ids.shape == [rows]
+                    && ids.dtype.scalar == TensorDtype::U32
+                    && ids
+                        .data
+                        .as_raw_view()
+                        .is_some_and(|bytes| rows.checked_mul(4) == Some(bytes.len())) => {}
+            _ => {
+                return Err(invalid(format!(
+                    "token IDs and mask must both have {rows} entries for mixed prompts, \
+                     or both be absent for pure embeddings"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_for_submit<'a>(
+        &mut self,
+        engines: impl Iterator<Item = &'a EngineCoreReadyResponse>,
+    ) -> Result<()> {
+        self.validate()?;
+        let Some(embeds) = &self.prompt_embeds else {
+            return Ok(());
+        };
+        for engine in engines {
+            engine
+                .validate_prompt_embeds(embeds.shape[0], embeds.shape[1])
+                .map_err(|message| Error::InvalidPromptEmbeds { message })?;
+        }
+        // Python hashes embedding bytes but not the lookup mask. Isolate mixed
+        // requests, including direct client calls, until the key includes it.
+        if self.prompt_is_token_ids.is_some() {
+            self.cache_salt = Some(Uuid::new_v4().to_string());
+            self.block_hashes = None;
         }
         Ok(())
     }
@@ -187,6 +242,9 @@ impl EngineCoreRequest {
         let mut aux_frames = Vec::new();
         if let Some(ids) = &mut self.prompt_token_ids {
             ids.extract_aux_frame(&mut aux_frames, threshold);
+        }
+        if let Some(tensor) = &mut self.prompt_embeds {
+            tensor.extract_aux_frame(&mut aux_frames, threshold);
         }
         if let Some(features) = &mut self.mm_features {
             for feature in features {
@@ -223,6 +281,9 @@ impl EngineCoreRequest {
         };
         if let Some(ids) = &mut self.prompt_token_ids {
             resolve("prompt_token_ids", ids.resolve_aux_frame(frames))?;
+        }
+        if let Some(tensor) = &mut self.prompt_embeds {
+            resolve("prompt_embeds", tensor.resolve_aux_frame(frames))?;
         }
         if let Some(features) = &mut self.mm_features {
             for feature in features {
@@ -474,5 +535,105 @@ mod tests {
             .chain(aux_frames)
             .collect::<Vec<_>>();
         assert_eq!(EngineCoreRequest::from_frames(&frames).unwrap(), original);
+    }
+
+    fn prompt_embeds_request(
+        rows: usize,
+        hidden: usize,
+        mask: Option<Vec<bool>>,
+    ) -> EngineCoreRequest {
+        EngineCoreRequest {
+            prompt_token_ids: mask
+                .as_ref()
+                .map(|_| WireNdArray::from_u32(vec![rows], vec![7; rows]).unwrap()),
+            prompt_embeds: Some(WireTensor::from_raw(
+                TensorDtype::Bf16,
+                vec![rows, hidden],
+                vec![0; rows * hidden * 2],
+            )),
+            prompt_is_token_ids: mask,
+            ..EngineCoreRequest::default()
+        }
+    }
+
+    #[test]
+    fn prompt_embeds_validate_accepts_pure_and_mixed() {
+        prompt_embeds_request(2, 4, None).validate().unwrap();
+        prompt_embeds_request(2, 4, Some(vec![true, false])).validate().unwrap();
+    }
+
+    #[test]
+    fn prompt_embeds_validate_rejects_inconsistent_inputs() {
+        let mut short_bytes = prompt_embeds_request(2, 4, None);
+        short_bytes.prompt_embeds = Some(WireTensor::from_raw(
+            TensorDtype::Bf16,
+            vec![2, 4],
+            vec![0; 15],
+        ));
+        let mut wrong_dtype = prompt_embeds_request(2, 4, None);
+        wrong_dtype.prompt_embeds = Some(WireTensor::from_raw(
+            TensorDtype::U8,
+            vec![2, 4],
+            vec![0; 16],
+        ));
+        let short_mask = prompt_embeds_request(2, 4, Some(vec![true]));
+        let mut pure_with_ids = prompt_embeds_request(2, 4, None);
+        pure_with_ids.prompt_token_ids = Some(WireNdArray::from_u32(vec![2], vec![7, 7]).unwrap());
+
+        for request in [short_bytes, wrong_dtype, short_mask, pure_with_ids] {
+            assert_matches!(request.validate(), Err(Error::InvalidPromptEmbeds { .. }));
+        }
+    }
+
+    #[test]
+    fn prompt_embeds_round_trip_through_aux_frame() {
+        let payload: Vec<u8> = (0..1024).map(|i| i as u8).collect();
+        let mut request = prompt_embeds_request(2, 256, Some(vec![true, false]));
+        request.prompt_embeds = Some(WireTensor::from_raw(
+            TensorDtype::Bf16,
+            vec![2, 256],
+            payload.clone(),
+        ));
+        let original = request.clone();
+
+        let aux_frames = request.extract_aux_frames(AUX_FRAME_THRESHOLD);
+
+        assert_eq!(aux_frames, vec![Bytes::from(payload)]);
+        assert_eq!(
+            request.prompt_embeds.as_ref().unwrap().data,
+            WireArrayData::AuxIndex(1)
+        );
+        let frames = [Bytes::from(encode_msgpack(&request).unwrap())]
+            .into_iter()
+            .chain(aux_frames)
+            .collect::<Vec<_>>();
+        assert_eq!(EngineCoreRequest::from_frames(&frames).unwrap(), original);
+    }
+
+    #[test]
+    fn prompt_embeds_submission_checks_every_engine_and_isolates_mixed_inputs() {
+        let ready = EngineCoreReadyResponse {
+            dtype: crate::protocol::dtype::ModelDtype::BFloat16,
+            prompt_embeds_size: Some(4),
+            ..crate::mock_engine::default_ready_response()
+        };
+        let mut req = prompt_embeds_request(2, 4, Some(vec![true, false]));
+        for width in [None, Some(8)] {
+            let other = EngineCoreReadyResponse {
+                prompt_embeds_size: width,
+                ..ready.clone()
+            };
+            assert_matches!(
+                req.prepare_for_submit([&ready, &other].into_iter()),
+                Err(Error::InvalidPromptEmbeds { .. })
+            );
+        }
+        req.block_hashes = Some(vec![BlockHash(vec![1])]);
+        let mut second = req.clone();
+        req.prepare_for_submit(std::iter::once(&ready)).unwrap();
+        second.prepare_for_submit(std::iter::once(&ready)).unwrap();
+        assert!(req.block_hashes.is_none());
+        assert!(req.cache_salt.is_some());
+        assert_ne!(req.cache_salt, second.cache_salt);
     }
 }
