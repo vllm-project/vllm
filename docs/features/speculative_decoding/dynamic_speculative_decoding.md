@@ -87,8 +87,8 @@ step switches to one draft per request.
 }
 ```
 
-The same option works with dynamic DSpark, DFlash and DFly. Keep the
-method and draft checkpoint settings for your model and add the schedule
+The same option works with DSpark, DFlash, DFly, EAGLE, EAGLE3, n-gram
+(`ngram`) and suffix decoding. Keep your method-specific settings and add the schedule
 and fallback flag shown above. The fallback only changes target verification
 graph selection. It does not change the draft block size.
 

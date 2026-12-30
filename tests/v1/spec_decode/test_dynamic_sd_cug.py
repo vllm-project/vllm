@@ -514,7 +514,9 @@ def test_dynamic_sd_varlen_dispatch(monkeypatch, enable):
         )
 
 
-@pytest.mark.parametrize("method", ["mtp", "dspark", "dflash", "dfly"])
+@pytest.mark.parametrize(
+    "method", ["mtp", "dspark", "dflash", "dfly", "eagle", "eagle3", "ngram", "suffix"]
+)
 def test_dynamic_sd_varlen_opt_in(method):
     from vllm.config import SpeculativeConfig
 
@@ -522,6 +524,7 @@ def test_dynamic_sd_varlen_opt_in(method):
     spec.uses_dynamic_speculative_decoding.return_value = True
     spec.enable_adaptive_verification = False
     spec.method = method
+    spec.custom_method = None
     spec.enable_dynamic_sd_varlen = False
     enabled = SpeculativeConfig.uses_dynamic_sd_varlen
     assert not enabled(spec)
@@ -534,12 +537,16 @@ def test_dynamic_sd_varlen_opt_in(method):
     assert not enabled(spec)
 
 
-@pytest.mark.parametrize("method", ["eagle", "eagle3", "draft_model"])
-def test_dynamic_sd_varlen_unsupported_method(method):
+@pytest.mark.parametrize(
+    ("method", "custom_method"),
+    [("ngram_gpu", None), ("draft_model", None), ("eagle", "custom_eagle")],
+)
+def test_dynamic_sd_varlen_unsupported_method(method, custom_method):
     from vllm.config import SpeculativeConfig
 
     spec = MagicMock(spec=SpeculativeConfig)
     spec.method = method
+    spec.custom_method = custom_method
     spec.enable_dynamic_sd_varlen = True
     spec.uses_dynamic_speculative_decoding.return_value = True
     spec.enable_adaptive_verification = False

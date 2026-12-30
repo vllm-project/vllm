@@ -597,8 +597,8 @@ class SpeculativeConfig:
 
     enable_dynamic_sd_varlen: bool = False
     """Allow extra target decode CUDA graphs for mixed query lengths with
-    dynamic MTP, DSpark, DFlash or DFly. All target layers must support
-    variable-length decode.
+    dynamic MTP, DSpark, DFlash, DFly, EAGLE, EAGLE3, n-gram or suffix decoding.
+    All target layers must support variable-length decode.
     Uniform graphs retain priority. Does not enable adaptive verification."""
 
     # params generated in the post-init stage
@@ -2280,7 +2280,9 @@ class SpeculativeConfig:
     def uses_dynamic_sd_varlen(self) -> bool:
         return (
             self.enable_dynamic_sd_varlen
-            and self.method in ("mtp", "dspark", "dflash", "dfly")
+            and self.custom_method is None
+            and self.method
+            in ("mtp", "dspark", "dflash", "dfly", "eagle", "eagle3", "ngram", "suffix")
             and self.uses_dynamic_speculative_decoding()
             and not self.enable_adaptive_verification
         )
