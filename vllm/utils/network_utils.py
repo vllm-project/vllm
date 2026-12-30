@@ -8,6 +8,7 @@ import sys
 import tempfile
 import warnings
 from collections.abc import (
+    Callable,
     Generator,
     Sequence,
 )
@@ -324,6 +325,7 @@ def make_zmq_socket(
     listener: socket.socket | None = None,
     heartbeat_ivl_ms: int | None = None,
     heartbeat_timeout_ms: int | None = None,
+    before_connect: Callable[[zmq.Socket], None] | None = None,
 ) -> zmq.Socket | zmq.asyncio.Socket:  # type: ignore[name-defined]
     """Make a ZMQ socket with the proper bind/connect semantics.
 
@@ -378,6 +380,8 @@ def make_zmq_socket(
     if bind:
         socket.bind(path)
     else:
+        if before_connect is not None:
+            before_connect(socket)
         socket.connect(path)
 
     return socket

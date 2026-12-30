@@ -5,7 +5,7 @@ meta:
   provider: "Moonshot AI"
   description: "2.8T-parameter native multimodal MoE with Kimi Delta Attention, sparse MLA, and a 1M-token context window"
   date_added: 2026-11-02
-  date_updated: 2026-12-24
+  date_updated: 2026-12-29
   tasks:
     - multimodal
     - text
@@ -1566,9 +1566,6 @@ presets:
         label: "448 (3P3D, prefill EPLB, 96 decode sequences)"
         concurrency: 448
         description: "Three prefill and three decode workers (48 GPUs), 4 draft tokens; EPLB on prefill, and decode admits 96 requests at 0.98 of GPU memory with FlashInfer autotuning and does not write to the Mooncake store."
-        # The lane sets VLLM_USE_RUST_FRONTEND on prefill only at this point;
-        # the Rust option would set it on both roles.
-        select: { frontend: python }
         json_args:
           "--speculative-config": { num_speculative_tokens: 4 }
         roles:
@@ -1579,7 +1576,6 @@ presets:
               - *k31_b300_eplb
             env:
               VLLM_PD_ROLE: "prefill"
-              VLLM_USE_RUST_FRONTEND: "1"
           decode:
             remove_args: ["--no-enable-flashinfer-autotune"]
             args:
@@ -1625,7 +1621,7 @@ presets:
       - **Collectives and kernels:** FlashInfer all-reduce stays on (`VLLM_ALLREDUCE_USE_FLASHINFER=1`); NCCL symmetric memory and the sharded sequence-parallel shared expert stay off (`VLLM_USE_NCCL_SYMM_MEM=0`, `VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=0`), and so do TOKENSPEED_MLA's FP16 partials (`TOKENSPEED_MLA_FP16_PARTIALS=0`). NCCL runs only inside a node (`NCCL_MNNVL_ENABLE=0`, `NCCL_NVLS_ENABLE=1`, `NCCL_CUMEM_ENABLE=1`, `NCCL_P2P_LEVEL=NVL`, `NCCL_NET_PLUGIN=none`, `NCCL_TUNER_PLUGIN=ofi`). The rendered PD commands on B300 leave out four of these; set them on both roles yourself: `VLLM_USE_NCCL_SYMM_MEM=0 NCCL_CUMEM_ENABLE=1 NCCL_MNNVL_ENABLE=0 NCCL_NVLS_ENABLE=1`.
       - **KV transfer over EFA:** the NIXL connector uses `"backends": ["LIBFABRIC"]`, with `NIXL_DISABLE_CUDA_ADDR_WA=1`, `FI_EFA_ENABLE_SHM_TRANSFER=0`, `UCX_MEMTYPE_REG_WHOLE=n` and `UCX_TCP_AF_PRIO=inet`. The Mooncake transfer engine uses `MC_SLICE_SIZE=1048576`, `MC_MAX_MR_SIZE=68719476736`, `MC_ENABLE_DEST_DEVICE_AFFINITY=1`, `MC_EFA_NIC_SELECTION=local` and `MC_MS_FILTERS` set to the node's 16 EFA devices, and `WITH_NVIDIA_PEERMEM=0` for hosts without the nvidia-peermem module. A rank registers tens of GB of GPU KV cache with the store, so `MC_MAX_MR_SIZE` must be above that: at the 4 GiB of the GB300 presets, every registration fails over EFA. vLLM loads from the store with 4 receive threads (`VLLM_MOONCAKE_LOAD_RECV_THREADS=4`), and `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1` makes a store lookup lease only the keys that a hit loads. The connector options add a 60 s store lookup timeout, `store_tp_size: 1` and `store_chunk_size: 4096`, and start store lookups before admission, up to 16 at a time and kept for 30 s (`lookup_prefetch_limit: 16`, `lookup_prefetch_ttl_s: 30`).
       - **From 240 clients:** prefill balances the routed experts across its eight ranks with `--enable-eplb` and `--eplb-config` (1000-step load window, a rearrangement every 1500 steps, no redundant experts, and the balancedness logged every 50 steps). `VLLM_PD_ROLE=prefill` and `VLLM_PD_ROLE=decode` name each engine's role, which the image cannot infer from `kv_both` connectors; with the role set, it fills in its serving defaults for that role (`vllm/k31_served_defaults.py`; a variable you set keeps its value). On prefill they are kernels bitwise equal to the paths they replace, FlashInfer's KDA prefill kernel with FP32 state (the same recurrence, not bitwise equal to FlashKDA), a 2048 MB sparse-indexer logits budget per call, and handing a step's spare token budget to chunked long prompts; on both roles they are how the store splits its values into keys and looks prefixes up, and expiry times for short-prompt tails and block-aligned KDA states in the store. The table's entries for early store loads and push transfers do nothing in this preset.
-      - **448 clients:** decode admits up to 96 requests at `--gpu-memory-utilization 0.98` with `--max-num-batched-tokens 1024`, captures up to 480 rows, and turns FlashInfer autotuning on (`--enable-flashinfer-autotune`), which lengthens startup. Decode matches prefixes in 704-token units, half of prefill's, so its store keys differ from prefill's. Its store connector is a consumer only (`kv_role: kv_consumer`), so it adds no keys that prefill cannot use. The lane also sets `VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL=1` and `VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS=1` on decode; they remove older prompt tails only when an engine stores a new one, so they have no effect on a consumer-only connector. On a NIXL read that fails because the connection dropped, `kv_reread_on_disconnect: true` reads the same KV once more after reconnecting instead of failing the request's transfer. The lane sets `VLLM_USE_RUST_FRONTEND=1` on prefill only at this point, and on both roles at the others.
+      - **448 clients:** decode admits up to 96 requests at `--gpu-memory-utilization 0.98` with `--max-num-batched-tokens 1024`, captures up to 480 rows, and turns FlashInfer autotuning on (`--enable-flashinfer-autotune`), which lengthens startup. Decode matches prefixes in 704-token units, half of prefill's, so its store keys differ from prefill's. Its store connector is a consumer only (`kv_role: kv_consumer`), so it adds no keys that prefill cannot use. The lane also sets `VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL=1` and `VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS=1` on decode; they remove older prompt tails only when an engine stores a new one, so they have no effect on a consumer-only connector. On a NIXL read that fails because the connection dropped, `kv_reread_on_disconnect: true` reads the same KV once more after reconnecting instead of failing the request's transfer. The lane sets `VLLM_USE_RUST_FRONTEND=1` on prefill only at this point, and on both roles at the others; the commands here always set it on both, which changes nothing because Dynamo workers do not start vLLM's API server.
       - **Timeouts and housekeeping:** `VLLM_ENGINE_READY_TIMEOUT_S=7200`, `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800`, `DYN_TCP_REQUEST_TIMEOUT=120` and `ETCD_LEASE_TTL=600`. `TILELANG_CLEANUP_TEMP_FILES=1` removes TileLang's temporary build files.
 
       `VLLM_PD_ROLE` with its engine-role defaults, `VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL`, `VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS` and `kv_reread_on_disconnect` exist only in the image the preset pins, not in vLLM main. The 448-client decode's `--prefix-match-unit 704` also needs this image: vLLM main rejects a unit smaller than the block of the draft's sliding-window KV group at startup.
