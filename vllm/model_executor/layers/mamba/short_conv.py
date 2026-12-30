@@ -389,6 +389,7 @@ class ShortConv(MambaBase, PluggableLayer):
             state_len=state_len,
             element_bytes=spec.dtypes[0].itemsize,
             dim_first=dim_first,
+            num_spec_states=self.num_spec,
         )
         return replace(spec, component_specs=(("conv", conv_spec),))
 

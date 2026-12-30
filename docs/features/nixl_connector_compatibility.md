@@ -67,7 +67,7 @@ what may differ.
 
 <sup>4</sup> MLA KV cache is replicated across TP workers, so heterogeneous TP works but there is no head-splitting. When P TP > D TP, only a single read is executed (redundant ranks are skipped). D TP > P TP also works.
 
-<sup>5</sup> Hybrid SSM/Mamba models (including GDN) support heterogeneous TP in both directions, provided one TP size is an integer multiple of the other and the conv state uses the DS layout (set `VLLM_SSM_CONV_STATE_LAYOUT=DS`). Mamba2 additionally requires both TP sizes to divide `n_groups`; otherwise the handshake fails.
+<sup>5</sup> Hybrid SSM/Mamba models (including GDN, GDP, and KDA) support heterogeneous TP in both directions with both the default `SD` conv-state layout and `DS` (`VLLM_SSM_CONV_STATE_LAYOUT=DS`), provided one TP size is an integer multiple of the other. Mamba2 additionally requires both TP sizes to divide `n_groups` unless groups are replicated across ranks. Asymmetric `num_speculative_tokens` between P and D requires the default `SD` layout (which transfers only the canonical `d_conv - 1` history rows).
 
 <sup>6</sup> HMA (required by hybrid models) does not support different remote block sizes.
 
@@ -98,7 +98,9 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - `tensor-parallel-size` (heterogeneous TP, subject to model restrictions above)
 - `block-size` (heterogeneous block size, subject to restrictions above)
 - Number of KV cache blocks (determined by available memory on each instance)
-- `num_speculative_tokens` (prefill and decode may use different draft depths)
+- `num_speculative_tokens` (prefill and decode may use different draft depths;
+  for hybrid SSM/Mamba models, this requires the default `SD` conv-state layout
+  — `VLLM_SSM_CONV_STATE_LAYOUT=DS` requires matching `num_speculative_tokens`)
 - Draft-model `attention_backend` (each instance auto-selects independently; the
   resulting KV block layout is validated at handshake time rather than via the
   compatibility hash)

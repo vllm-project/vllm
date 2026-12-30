@@ -134,7 +134,11 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
         spec = super().get_kv_cache_spec(vllm_config)
         # The conv state is `Q | K | V`, each this rank's projection.
         size = self.num_heads * self.head_dim // self.tp_size
-        return create_conv_temporal_state_spec(spec, {"q": size, "k": size, "v": size})
+        return create_conv_temporal_state_spec(
+            spec,
+            {"q": size, "k": size, "v": size},
+            num_spec_states=self.num_speculative_tokens,
+        )
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:

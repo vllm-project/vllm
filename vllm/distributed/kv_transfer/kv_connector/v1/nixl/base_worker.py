@@ -113,6 +113,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     compute_layer_kv_cache_shape_bytes,
 )
+from vllm.v1.kv_cache_layout import _LAYER_DIM_N
 from vllm.v1.worker.utils import select_common_block_size
 
 if TYPE_CHECKING:
@@ -332,7 +333,13 @@ class NixlBaseConnectorWorker:
             # receiver's. Blocks of our layout and block size land where they
             # belong. Others land as the remote stores them, `ratio` to a
             # contiguous block of ours, and are reordered after the transfer.
-            ratio = view_block_size_ratio(views, remote_views)
+            # Mamba state blocks always move 1:1 (dim 2 is conv state_len, not
+            # attention tokens per block).
+            ratio = (
+                1
+                if isinstance(spec, MambaSpec)
+                else view_block_size_ratio(views, remote_views)
+            )
             block_len = self.block_len_per_layer[local] // ratio
             layout = nixl_agent_meta.kv_cache_layout
             if ratio != 1 or layout != self.transfer_kv_cache_layout:
@@ -356,6 +363,23 @@ class NixlBaseConnectorWorker:
             remote_views = {
                 component: view[:1] for component, view in remote_views.items()
             }
+            if isinstance(spec, MambaSpec):
+                for comp, view in views.items():
+                    remote_view = remote_views.get(comp)
+                    if (
+                        remote_view is not None
+                        and view.shape[_LAYER_DIM_N] != remote_view.shape[_LAYER_DIM_N]
+                    ):
+                        raise NotImplementedError(
+                            f"Mamba state {comp!r} of {name!r} has "
+                            f"{view.shape[_LAYER_DIM_N]} rows locally vs "
+                            f"{remote_view.shape[_LAYER_DIM_N]} on remote. "
+                            "Asymmetric num_speculative_tokens across P/D "
+                            "requires the default SD conv-state layout "
+                            "(unset VLLM_SSM_CONV_STATE_LAYOUT or set it to "
+                            "'SD'), or matching num_speculative_tokens on "
+                            "both sides."
+                        )
 
             # TP: pair our shards with those of the remote. DCP shares out a
             # request's blocks among ranks that hold the same shards, so a

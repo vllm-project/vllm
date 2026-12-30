@@ -58,7 +58,11 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         conv, temporal = spec.shapes
         value = temporal[0] * temporal[1]
         key = (conv[0 if is_conv_state_dim_first() else 1] - value) // 2
-        return create_conv_temporal_state_spec(spec, {"q": key, "k": key, "v": value})
+        return create_conv_temporal_state_spec(
+            spec,
+            {"q": key, "k": key, "v": value},
+            num_spec_states=self.num_spec,
+        )
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:

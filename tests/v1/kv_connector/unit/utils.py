@@ -1163,9 +1163,9 @@ def rank_kv_heads(tp_rank: int, tp_size: int, total_num_kv_heads: int) -> range:
 
 
 def _mamba_layer_spec(layer_cls: Any):
-    def build(*, conv_dim: int = 0, **kwargs) -> MambaSpec:
+    def build(*, conv_dim: int = 0, num_spec: int = 0, **kwargs) -> MambaSpec:
         spec, layout = MambaSpec(**kwargs), "SD" if conv_dim else "DS"
-        layer = MagicMock(spec=layer_cls, model_n_groups=1)
+        layer = MagicMock(spec=layer_cls, model_n_groups=1, num_spec=num_spec)
         with (
             patch.object(MambaBase, "get_kv_cache_spec", return_value=spec),
             patch.object(mamba_utils, "get_conv_state_layout", return_value=layout),

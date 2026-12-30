@@ -18,7 +18,11 @@ from tests.v1.kv_connector.unit.utils import (
     mamba_rank_pages,
     transfer_kv,
 )
-from vllm.distributed.kv_transfer.kv_connector.utils import pair_shards
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    coalesce_byte_ranges,
+    contiguous_byte_ranges,
+    pair_shards,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 pytestmark = pytest.mark.cpu_test
@@ -320,3 +324,145 @@ def test_mamba_specs_split_real_model_conv_states(
     views = list(spec.slice_for_tp_transfer(block).values())
     conv_ranges = [view.numel() // (CONV_ROWS * 2) for view in views[:-1]]
     assert conv_ranges == list(expected_proj_dims)
+
+
+@pytest.mark.parametrize("p_tp,d_tp", [(2, 2), (2, 4), (4, 2)])
+@pytest.mark.parametrize("p_spec,d_spec", [(0, 3), (1, 3), (3, 1)])
+@pytest.mark.parametrize("spec_cls", list(MAMBA_LAYOUTS))
+def test_sd_asymmetric_num_spec_transfers_canonical_conv_rows(
+    p_tp, d_tp, p_spec, d_spec, spec_cls
+):
+    """Under SD layout, ConvComponentSpec exposes only the canonical d_conv - 1
+    history rows, so peers with different num_speculative_tokens pair cleanly in
+    both pull and push modes and transfer temporal states at their exact offsets."""
+    conv_sizes, temporal_shape = MAMBA_LAYOUTS[spec_cls]
+    values = iter(range(1, 1 << 20))
+
+    def state(*shape: int, dtype: torch.dtype) -> torch.Tensor:
+        numel = torch.Size(shape).numel()
+        return torch.tensor([next(values) for _ in range(numel)], dtype=dtype).view(
+            shape
+        )
+
+    # Canonical history: [B, CONV_ROWS, part_dim] per sub-projection.
+    conv_canonical = [
+        state(NUM_BLOCKS, CONV_ROWS, size, dtype=torch.float16) for size in conv_sizes
+    ]
+    temporal = state(NUM_BLOCKS, *temporal_shape, dtype=torch.float32)
+
+    def make_sd_page(
+        num_spec: int,
+        tp_size: int,
+        tp_rank: int,
+        *,
+        fill_canonical: bool,
+        spec_sentinel: float,
+    ):
+        def shard(t: torch.Tensor, dim: int) -> torch.Tensor:
+            n = t.shape[dim] // tp_size
+            return t.narrow(dim, tp_rank * n, n)
+
+        local_canon = torch.cat([shard(p, 2) for p in conv_canonical], dim=2)
+        if not fill_canonical:
+            local_canon = torch.zeros_like(local_canon)
+        if num_spec > 0:
+            spec_rows = torch.full(
+                (NUM_BLOCKS, num_spec, local_canon.shape[2]),
+                spec_sentinel,
+                dtype=torch.float16,
+            )
+            local_conv = torch.cat([local_canon, spec_rows], dim=1)
+        else:
+            local_conv = local_canon
+        local_temp = shard(temporal, 1)
+        if not fill_canonical:
+            local_temp = torch.zeros_like(local_temp)
+        spec = spec_cls(
+            conv_dim=1,
+            num_spec=num_spec,
+            block_size=BLOCK_SIZE,
+            shapes=(tuple(local_conv.shape[1:]), tuple(local_temp.shape[1:])),
+            dtypes=(local_conv.dtype, local_temp.dtype),
+        )
+        raw = torch.cat(
+            [
+                local_conv.flatten(1).view(torch.uint8),
+                local_temp.flatten(1).view(torch.uint8),
+            ],
+            dim=1,
+        ).flatten()
+        return spec, raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1)
+
+    p_pages = [
+        make_sd_page(p_spec, p_tp, r, fill_canonical=True, spec_sentinel=999.0)
+        for r in range(p_tp)
+    ]
+    p_spec_obj = p_pages[0][0]
+    p_views = p_spec_obj.slice_for_tp_transfer(p_pages[0][2])
+
+    for d_rank in range(d_tp):
+        d_spec_obj, d_raw, d_view_buf = make_sd_page(
+            d_spec, d_tp, d_rank, fill_canonical=False, spec_sentinel=-1.0
+        )
+        _, expected_raw, _ = make_sd_page(
+            d_spec, d_tp, d_rank, fill_canonical=True, spec_sentinel=-1.0
+        )
+        d_views = d_spec_obj.slice_for_tp_transfer(d_view_buf)
+
+        pairs = pair_shards(d_views, d_tp, d_rank, p_views, p_tp, receiving=True)
+        for p_rank, rank_pairs in pairs.items():
+            ranges = coalesce_byte_ranges(sorted(contiguous_byte_ranges(rank_pairs)))
+            sent = coalesce_byte_ranges(
+                sorted(
+                    (dst, src, size)
+                    for src, dst, size in contiguous_byte_ranges(
+                        pair_shards(
+                            p_views, p_tp, p_rank, d_views, d_tp, receiving=False
+                        ).get(d_rank, [])
+                    )
+                )
+            )
+            assert ranges == sent
+            if p_tp == d_tp:
+                # Within a single block: 1 coalesced canonical conv range + 1 temporal.
+                single_block_pairs = pair_shards(
+                    {k: v[:1] for k, v in d_views.items()},
+                    d_tp,
+                    d_rank,
+                    {k: v[:1] for k, v in p_views.items()},
+                    p_tp,
+                    receiving=True,
+                )[p_rank]
+                block_ranges = coalesce_byte_ranges(
+                    sorted(contiguous_byte_ranges(single_block_pairs))
+                )
+                assert len(block_ranges) == 2
+            p_raw = p_pages[p_rank][1]
+            for d_off, p_off, size in ranges:
+                d_raw[d_off : d_off + size] = p_raw[p_off : p_off + size]
+
+        assert torch.equal(d_raw, expected_raw)
+
+
+def test_ds_asymmetric_num_spec_keeps_full_state_len():
+    """DS layout keeps all allocated rows (slicing the inner dim would break
+    channel contiguity), so asymmetric num_spec cannot pair."""
+    p_spec = gdn_spec(
+        conv_dim=0,
+        num_spec=1,
+        block_size=BLOCK_SIZE,
+        shapes=((16, CONV_ROWS + 1), (4, 2, 4)),
+        dtypes=(torch.float16, torch.float32),
+    )
+    d_spec = gdn_spec(
+        conv_dim=0,
+        num_spec=3,
+        block_size=BLOCK_SIZE,
+        shapes=((16, CONV_ROWS + 3), (4, 2, 4)),
+        dtypes=(torch.float16, torch.float32),
+    )
+    p_views, d_views = _views(p_spec), _views(d_spec)
+    assert p_views["conv/q"].shape[2] == CONV_ROWS + 1
+    assert d_views["conv/q"].shape[2] == CONV_ROWS + 3
+    with pytest.raises(NotImplementedError):
+        pair_shards(d_views, 2, 0, p_views, 2, receiving=True)
