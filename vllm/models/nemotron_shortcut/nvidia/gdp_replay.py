@@ -92,6 +92,18 @@ class GdpReplayPage(NamedTuple, Generic[_T]):
     g_ring: _T
 
 
+@dataclass(frozen=True)
+class GdpReplayStorage:
+    """Block-aligned tensors move together, including any checkpoint metadata."""
+
+    page: GdpReplayPage[torch.Tensor]
+    metadata: tuple[torch.Tensor, ...] = ()
+
+    @property
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        return self.page + self.metadata
+
+
 @dataclass
 class GdpReplayStep:
     """One KV-cache group's `gdp_conv_replay` inputs for one step, `padded`
@@ -759,7 +771,7 @@ class GdpReplayTrackers:
         """The last plan's batch row per row."""
         self.step_batch = torch.zeros(1, dtype=torch.int32)
         """The last plan's live rows."""
-        self.pools: dict[int, GdpReplayPage[torch.Tensor]] = {}
+        self.pools: dict[int, GdpReplayStorage] = {}
         """Each GDP layer's replay page (`gdp_replay_state_shape` order), for
         prefix caching's publish and migration."""
         self.group_ids: list[int] = []
@@ -835,20 +847,33 @@ class GdpReplayTrackers:
         self.num_blocks = num_blocks
 
     def bind_pools(
-        self, layer: int, kv_cache: Sequence[torch.Tensor]
+        self,
+        layer: int,
+        kv_cache: Sequence[torch.Tensor],
+        *,
+        checkpoint_metadata: tuple[torch.Tensor, ...] = (),
     ) -> GdpReplayPage[torch.Tensor]:
         """Record GDP layer `layer`'s replay page. What the migration and the
         publish built from the pools (the page metadata and the captured
         materialize launch) stays while every state keeps its address and
         block layout, as an extensible cache's rebind to its committed prefix
         does, so serving builds nothing warmup built; a moved pool drops it."""
-        pools = GdpReplayPage._make(kv_cache)
-        if not _same_blocks(self.pools.get(layer), pools):
+        page = GdpReplayPage._make(kv_cache)
+        for tensor in checkpoint_metadata:
+            if tensor.device != page.checkpoint.device or tensor.size(
+                0
+            ) != page.checkpoint.size(0):
+                raise ValueError(
+                    "GDP checkpoint metadata must share its device and block count"
+                )
+        storage = GdpReplayStorage(page, checkpoint_metadata)
+        old = self.pools.get(layer)
+        if old is None or not _same_blocks(old.tensors, storage.tensors):
             self._materialize_tables = None
             self._materialize_graph = None
             self._pages = None
-        self.pools[layer] = pools
-        return pools
+        self.pools[layer] = storage
+        return page
 
     def initialize_kv_cache(self, kv_cache_config: "KVCacheConfig") -> None:
         """Record each GDP layer's KV-cache group, whose block table holds
@@ -1180,7 +1205,7 @@ class GdpReplayTrackers:
         if self._pages is None:
             layers, bases, strides, sizes = [], [], [], []
             for layer, pool in enumerate(self._layer_pools()):
-                for state in pool:
+                for state in pool.tensors:
                     if not state[0].is_contiguous():
                         raise ValueError(
                             f"GDP layer {self.layers[layer]}'s replay state "
@@ -1196,7 +1221,7 @@ class GdpReplayTrackers:
             ).view(4, -1)
         return self._pages
 
-    def _layer_pools(self) -> list[GdpReplayPage[torch.Tensor]]:
+    def _layer_pools(self) -> list[GdpReplayStorage]:
         """Every GDP layer's replay page, in model order."""
         missing = [i for i in range(len(self.layers)) if i not in self.pools]
         if missing:
@@ -1275,7 +1300,14 @@ class GdpReplayTrackers:
         )
 
         if self._materialize_tables is None:
-            pools = GdpReplayPage._make(zip(*self._layer_pools(), strict=True))
+            layers = self._layer_pools()
+            if any(layer.metadata for layer in layers):
+                raise ValueError(
+                    "FlashInfer GDP publication cannot write checkpoint metadata"
+                )
+            pools = GdpReplayPage._make(
+                zip(*(layer.page for layer in layers), strict=True)
+            )
             # Once per set of pools (the first publish after they move):
             # FlashInfer builds the tables from host pointers.
             with gpu_sync_allowed():
@@ -1290,7 +1322,7 @@ class GdpReplayTrackers:
                 )
         tables = self._materialize_tables
         buffers = self._publish_metadata()
-        page = self.pools[0]
+        page = self.pools[0].page
         selection = [buffers[name] for name in ("src", "dst", "ring_start", "prefix")]
         options = dict(
             num_heads=page.checkpoint.size(1),
@@ -1392,7 +1424,8 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
     ):
         logger.warning_once(
             "GDP replay rounds its FP16 or BF16 checkpoint with a shared seed "
-            "per layer per decode step. --enable-mamba-cache-stochastic-rounding "
+            "per layer per decode step. FP32 uses no stochastic rounding. "
+            "--enable-mamba-cache-stochastic-rounding "
             "and --mamba-cache-philox-rounds do not affect this path.",
             scope="global",
         )

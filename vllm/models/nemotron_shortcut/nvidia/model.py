@@ -737,10 +737,11 @@ def check_supported(vllm_config: VllmConfig) -> None:
     reasons = []
     if vllm_config.cache_config.use_replayssm:
         validate_gdp_replay(vllm_config)
-    elif vllm_config.cache_config.mamba_ssm_cache_dtype == "float16":
-        reasons.append(
-            "FP16 GDP cache storage requires replay decode. Enable --use-replayssm "
-            "or use --mamba-ssm-cache-dtype float32 with native decode"
+    else:
+        gdp_state_dtype(
+            vllm_config.model_config.dtype,
+            vllm_config.cache_config.mamba_cache_dtype,
+            vllm_config.cache_config.mamba_ssm_cache_dtype,
         )
     if vllm_config.attention_config.hisparse_config is not None:
         reasons.append("HiSparse is not supported yet")

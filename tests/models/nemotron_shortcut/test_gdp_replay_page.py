@@ -19,6 +19,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     gdp_replay_ring_slots,
     gdp_replay_state_dtype,
     gdp_replay_state_shape,
+    gdp_state_dtype,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     validate_gdp_replay,
@@ -82,11 +83,25 @@ def test_replay_checkpoint_dtype(ssm_dtype):
     assert page.checkpoint == expected
 
 
-def test_fp16_state_requires_replay():
-    from vllm.models.nemotron_shortcut.nvidia.gdp import gdp_state_dtype
-
+@pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16"])
+def test_16_bit_state_requires_replay(ssm_dtype):
     with pytest.raises(ValueError, match="--use-replayssm"):
-        gdp_state_dtype(torch.bfloat16, "auto", "float16")
+        gdp_state_dtype(torch.bfloat16, "auto", ssm_dtype)
+
+
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float32"])
+def test_no_replay_keeps_fp32(ssm_dtype):
+    assert gdp_state_dtype(torch.bfloat16, "auto", ssm_dtype) == (
+        torch.bfloat16,
+        torch.float32,
+    )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+@pytest.mark.parametrize("calculator", [gdp_state_dtype, gdp_replay_state_dtype])
+def test_eight_bit_state_is_unsupported(ssm_dtype, calculator):
+    with pytest.raises(ValueError, match=ssm_dtype):
+        calculator(torch.bfloat16, "auto", ssm_dtype)
 
 
 @pytest.mark.parametrize("use_replayssm,blocks", [(False, 3), (True, 0)])

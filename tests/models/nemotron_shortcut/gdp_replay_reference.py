@@ -137,5 +137,5 @@ class ReferenceTrackers(GdpReplayTrackers):
                 table = tables[self.layer_groups[layer]]
                 src, dst = (_block_at(table, row, column) for column in columns)
                 if NULL_BLOCK_ID not in (src, dst):
-                    for state in pool:
+                    for state in (*pool.page, *pool.metadata):
                         state[dst] = state[src]

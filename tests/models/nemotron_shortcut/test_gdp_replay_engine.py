@@ -68,7 +68,7 @@ _KERNELS = {
 }
 
 
-def _launches(worker) -> tuple[dict[str, int], bool]:
+def _launches(worker) -> tuple[dict[str, int], bool, set[torch.dtype]]:
     """The binaries Triton built for each GDP replay kernel that ran, and
     whether capturing the publish's materialize launch failed."""
     from vllm.models.nemotron_shortcut.nvidia import gdp_replay
@@ -85,7 +85,8 @@ def _launches(worker) -> tuple[dict[str, int], bool]:
         for name, kernel in _KERNELS.items()
     }
     ran = {name: count for name, count in compiles.items() if count}
-    return ran, trackers._materialize_graph is False
+    dtypes = {storage.page.checkpoint.dtype for storage in trackers.pools.values()}
+    return ran, trackers._materialize_graph is False, dtypes
 
 
 def _turns(
@@ -164,8 +165,13 @@ def _turns(
 
 @pytest.mark.parametrize(
     "prefix_match_unit,ssm_dtype",
-    [(None, "float16"), (MATCH_UNIT, "auto")],
-    ids=["block", "match_unit"],
+    [
+        (None, "float16"),
+        (MATCH_UNIT, "auto"),
+        (None, "bfloat16"),
+        (MATCH_UNIT, "float32"),
+    ],
+    ids=["block", "match_unit", "bf16", "fp32"],
 )
 def test_later_requests_prefill_from_the_states_the_first_saved(
     tmp_path, monkeypatch, prefix_match_unit: int | None, ssm_dtype: str
@@ -208,7 +214,10 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     )
     # Start-up's warmup steps compiled the plan, the migration and the publish and
     # captured the materialize launch; serving compiled nothing more.
-    (names, capture_failed), served = launches
+    (names, capture_failed, dtypes), served = launches
+    assert dtypes == {
+        torch.float16 if ssm_dtype == "auto" else getattr(torch, ssm_dtype)
+    }
     assert {"copy", "migrate", "plan", "publish"} <= set(names), names
     assert not capture_failed
     assert served == launches[0], launches
@@ -218,7 +227,10 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
         tmp_path, False, prompts, ssm_dtype=ssm_dtype
     )
     # Without prefix caching the runner only commits after sampling.
-    (names, capture_failed), served = launches
+    (names, capture_failed, dtypes), served = launches
+    assert dtypes == {
+        torch.float16 if ssm_dtype == "auto" else getattr(torch, ssm_dtype)
+    }
     assert set(names) == {"commit", "plan"} and not capture_failed, launches
     assert served == launches[0], launches
     assert uncached == [0, 0, 0, 0]

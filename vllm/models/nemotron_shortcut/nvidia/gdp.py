@@ -121,9 +121,10 @@ def gdp_state_dtype(
 ) -> tuple[torch.dtype, torch.dtype]:
     """Without replay the GDP decode kernels require FP32 state."""
     conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
-    if mamba_ssm_cache_dtype == "float16":
+    if mamba_ssm_cache_dtype in ("float16", "bfloat16"):
         raise ValueError(
-            "FP16 GDP cache storage requires replay decode. Enable --use-replayssm."
+            f"GDP state dtype {mamba_ssm_cache_dtype} requires replay decode. "
+            "Enable --use-replayssm or use --mamba-ssm-cache-dtype float32."
         )
     if mamba_ssm_cache_dtype not in ("auto", "float32"):
         raise ValueError(
@@ -961,6 +962,18 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     cache_config.mamba_cache_dtype,
                     cache_config.mamba_ssm_cache_dtype,
                 ).checkpoint
+            logger.info_once(
+                "Nemotron Shortcut GDP prefill=cuDNN decode=%s checkpoint=%s "
+                "decode_rounding=%s",
+                "FlashInfer ReplaySSM"
+                if self.use_gdp_replayssm
+                else ("CUDA recurrence" if self._recurrence else "FlashInfer"),
+                replay_dtype or torch.float32,
+                GDP_REPLAY_ROUNDING
+                if replay_dtype in (torch.float16, torch.bfloat16)
+                else "none",
+                scope="global",
+            )
             GDP_PREFILL_PLANS.register_warmup(
                 heads=self.num_heads,
                 head_dim=self.head_dim,
@@ -1478,7 +1491,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             b,
             a,
             self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
-            self.gdp_replay_trackers.pools[self.gdp_replay_layer],
+            self.gdp_replay_trackers.pools[self.gdp_replay_layer].page,
             query_start_loc,
             state_indices,
             has_initial_state,

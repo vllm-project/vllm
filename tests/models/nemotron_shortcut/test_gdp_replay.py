@@ -235,7 +235,7 @@ def _mixer(
     mixer.num_spec = num_spec
     mixer.replay_capture_sizes = []
     shapes = gdp_replay_state_shape(1, HEADS, HEADS, 128, 64, 4, 3, num_spec)
-    dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto")
+    dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto", ssm_dtype)
     mixer.kv_cache = tuple(
         torch.zeros(NUM_BLOCKS, *shape, dtype=dtype)
         for shape, dtype in zip(shapes, dtypes, strict=True)
@@ -255,11 +255,28 @@ def test_replay_binds_the_same_tensors_for_decode_and_prefill(forward_context):
     for blocks in (3, 5):
         raw = torch.zeros(blocks, 1, 1, size + 16, dtype=torch.int8)
         mixer.bind_kv_cache(raw)
-        page = trackers.pools[mixer.gdp_replay_layer]
+        page = trackers.pools[mixer.gdp_replay_layer].page
         assert type(mixer.kv_cache) is tuple
         assert all(a is b for a, b in zip(page, mixer.kv_cache, strict=True))
         assert page.conv.data_ptr() == raw.data_ptr()
         assert trackers.num_blocks == blocks
+
+
+def test_checkpoint_metadata_follows_the_bound_page(forward_context):
+    mixer = _mixer(3, "model.layers.0.rebind")
+    trackers = mixer.gdp_replay_trackers
+    assert trackers is not None
+    layer = mixer.gdp_replay_layer
+    states = list(mixer.kv_cache)
+    states[1] = torch.zeros_like(states[1], dtype=torch.uint8)
+    scale = torch.ones(states[1].shape[:-1])
+    trackers.bind_pools(layer, states, checkpoint_metadata=(scale,))
+    assert trackers.pools[layer].tensors[-1] is scale
+    with pytest.raises(ValueError, match="device and block count"):
+        trackers.bind_pools(layer, states, checkpoint_metadata=(scale[:-1],))
+    replacement = scale.clone()
+    trackers.bind_pools(layer, states, checkpoint_metadata=(replacement,))
+    assert trackers.pools[layer].tensors[-1] is replacement
 
 
 def _bind(mixers: list[NemotronShortcutGDPMixer]) -> None:

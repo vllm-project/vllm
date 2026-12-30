@@ -85,12 +85,10 @@ def _mixer(
 
 
 def _page(
-    num_blocks: int, heads: int = HEADS, *, reference: bool = False
+    num_blocks: int, heads: int = HEADS, *, ssm_dtype="auto"
 ) -> GdpReplayPage[torch.Tensor]:
     shapes = gdp_replay_state_shape(1, heads, heads, 128, 64, 4, 3, NUM_SPEC)
-    dtypes = gdp_replay_state_dtype(
-        torch.bfloat16, "auto", "float32" if reference else "auto"
-    )
+    dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto", ssm_dtype)
     return GdpReplayPage._make(
         torch.zeros(num_blocks, *shape, dtype=dtype, device="cuda")
         for shape, dtype in zip(shapes, dtypes, strict=True)
@@ -216,7 +214,7 @@ def _reference(
         b.contiguous(),
         a.contiguous(),
         ref.conv1d.weight.view(ref.conv_dim, 4),
-        _page(1 + batch, heads, reference=True),
+        _page(1 + batch, heads, ssm_dtype="float32"),
         _loc([len(s) for s in seqs]),
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
@@ -251,7 +249,7 @@ def _replay_mixer(
     name = f"model.layers.0.{prefix}"
     mixer = _mixer(True, name, heads, g_clamp, ssm_dtype)
     _load(mixer, weights)
-    mixer.kv_cache = tuple(_page(1 + batch, heads))
+    mixer.kv_cache = tuple(_page(1 + batch, heads, ssm_dtype=ssm_dtype))
     trackers = mixer.gdp_replay_trackers
     assert trackers is not None
     page = trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
@@ -289,7 +287,7 @@ def _assert_windows_match(outs, windows, heads_slice=slice(None)) -> None:
 
 
 @pytest.mark.parametrize("g_clamp", [None, CLAMP])
-@pytest.mark.parametrize("ssm_dtype", ["auto", "float16"])
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float16", "bfloat16", "float32"])
 def test_replay_continues_a_real_prefill(forward_context, g_clamp, ssm_dtype):
     """The regular prefill leaves the last three prompt inputs in conv rows
     0..2 and the post-prompt checkpoint; replay must continue from exactly
@@ -540,7 +538,7 @@ def _mixed_metadata(batch: int, prompt: int, accepted: torch.Tensor):
     return md
 
 
-@pytest.mark.parametrize("ssm_dtype", ["auto", "float16"])
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float16", "bfloat16", "float32"])
 def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context, ssm_dtype):
     """A spec + prefill step with the spec requests first reads views of its
     rows, writes its outputs in place, and pads the op's batch with the
@@ -571,7 +569,7 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context, ssm_dty
         # 8 requests' rows: the op pads the 4 spec requests with 4 more.
         mixer.replay_capture_sizes = [8 * TOKENS]
         blocks = 1 + torch.arange(BATCH, device="cuda")
-        mixer.kv_cache[1][blocks] = checkpoint
+        mixer.kv_cache[1][blocks] = checkpoint.to(mixer.kv_cache[1].dtype)
         mixer.kv_cache[0][blocks, :3] = taps
         outs = []
         for step in range(steps):
@@ -763,11 +761,11 @@ _PAGE_LAYOUT = [
 ]
 
 
-def _packed_page(num_blocks: int, generator: torch.Generator, device: str):
+def _packed_page(num_blocks: int, generator: torch.Generator, device: str, layout):
     """A layer's packed page of random bytes, finite values in its states,
     and the states as views into it."""
     starts, offset = [], 0
-    for shape, dtype in _PAGE_LAYOUT:
+    for shape, dtype in layout:
         starts.append(offset // dtype.itemsize)
         offset = -(-(offset + math.prod(shape) * dtype.itemsize) // 8) * 8
 
@@ -779,7 +777,7 @@ def _packed_page(num_blocks: int, generator: torch.Generator, device: str):
                 (_PAGE_BYTES // dtype.itemsize, *torch.empty(shape).stride()),
                 start,
             )
-            for (shape, dtype), start in zip(_PAGE_LAYOUT, starts)
+            for (shape, dtype), start in zip(layout, starts)
         ]
 
     raw = torch.randint(
@@ -791,7 +789,7 @@ def _packed_page(num_blocks: int, generator: torch.Generator, device: str):
     return raw, states(raw)
 
 
-def _migrate_case(seed: int, device: str):
+def _migrate_case(seed: int, device: str, *, scaled: bool = False):
     """A step of 300 batch rows (three 128-row chunks of the select kernel's
     one program), the last 12 padding, over 8 columns of six GDP layers in
     three KV-cache groups after an attention group. A request moves a column
@@ -830,10 +828,15 @@ def _migrate_case(seed: int, device: str):
     trackers.bind(torch.zeros(num_blocks, 12, 1, device=device))
     trackers.initialize_kv_cache(_six_layers_in_three_groups())
     trackers.trackers.copy_(ints(0, 50, (4, num_blocks)))
+    layout = _PAGE_LAYOUT.copy()
+    if scaled:
+        # One-byte payload and separate per-row scales. No FP8 arithmetic.
+        layout[1] = ((2, 3, 5), torch.uint8)
+        layout.append(((2, 3), torch.float32))
     pages = []
     for layer in range(6):
-        raw, states = _packed_page(num_blocks, generator, device)
-        trackers.bind_pools(layer, states)
+        raw, states = _packed_page(num_blocks, generator, device, layout)
+        trackers.bind_pools(layer, states[:5], checkpoint_metadata=tuple(states[5:]))
         pages.append(raw)
     if device == "cuda" and seed % 2:
         # A view one element in: an unaligned pointer.
@@ -855,12 +858,15 @@ def _migrate_case(seed: int, device: str):
 
 
 @pytest.mark.parametrize("seed", range(2))
-def test_the_migration_kernels_match_the_reference(seed):
+@pytest.mark.parametrize("scaled", [False, True])
+def test_the_migration_kernels_match_the_reference(seed, scaled):
     """The migration's kernels against the CPU reference: the cursors (moved,
     or zeroed for new requests) and every byte of every layer's packed page,
     padding included; and the rows listed to carry a page."""
-    kernel, pages, step, carried = _migrate_case(seed, "cuda")
-    reference, reference_pages, reference_step, _ = _migrate_case(seed, "cpu")
+    kernel, pages, step, carried = _migrate_case(seed, "cuda", scaled=scaled)
+    reference, reference_pages, reference_step, _ = _migrate_case(
+        seed, "cpu", scaled=scaled
+    )
 
     kernel.migrate(*step)
     reference.migrate(*reference_step)
@@ -887,7 +893,7 @@ def _prefilled(tag: str, weights, sequence: torch.Tensor) -> torch.Tensor:
         b.contiguous(),
         a.contiguous(),
         ref.conv1d.weight.view(ref.conv_dim, 4),
-        _page(2, reference=True),
+        _page(2, ssm_dtype="float32"),
         _loc([sequence.size(0)]),
         torch.ones(1, dtype=torch.int32, device="cuda"),
         torch.zeros(1, dtype=torch.bool, device="cuda"),
@@ -906,7 +912,8 @@ def _assert_rows_match(outputs, expected: torch.Tensor) -> None:
         start += out.size(0)
 
 
-def test_a_hit_prefills_from_the_published_block(forward_context):
+@pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "float32"])
+def test_a_hit_prefills_from_the_published_block(forward_context, ssm_dtype):
     """The whole hit on the real op, FlashInfer's materialize and the regular
     prefill. A request prefills 5 prompt rows into block 1 and decodes
     windows, keeping 4, 4, 2 and 4 tokens; the fourth window flushes and
@@ -919,7 +926,7 @@ def test_a_hit_prefills_from_the_published_block(forward_context):
     published block stays as published."""
     torch.manual_seed(9)
     weights = _shared_weights(HEADS)
-    mixer = _replay_mixer(HEADS, "gdp_hit", weights, 3)
+    mixer = _replay_mixer(HEADS, "gdp_hit", weights, 3, ssm_dtype=ssm_dtype)
     trackers = mixer.gdp_replay_trackers
     assert trackers is not None
     trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
