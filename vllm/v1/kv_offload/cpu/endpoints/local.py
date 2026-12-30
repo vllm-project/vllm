@@ -13,6 +13,7 @@ from dataclasses import replace
 import torch
 
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
@@ -25,6 +26,10 @@ from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 logger = init_logger(__name__)
+
+# Sixteen workers across independent engines share the node's registration
+# limit (~518k observed on H100). Leave room for other host allocations.
+MAX_HOST_REGISTER_RANGES = 1 << 14
 
 # Pre-fault step, so shutdown can stop a deferred setup between steps.
 _PREFAULT_STEP_BYTES = 1 << 30
@@ -119,7 +124,8 @@ def pin_mmap_region(
     # driver's page rounding nor any single block transfer straddles two
     # registrations.
     max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
-    rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
+    min_rows = cdiv(region.num_chunks, MAX_HOST_REGISTER_RANGES)
+    rows_per_chunk = max(max_chunk_bytes // region._row_stride, min_rows)
     chunk_size = rows_per_chunk * region._row_stride
     ranges: Iterator[tuple[int, int]] = (
         (offset, min(chunk_size, total_size - offset))
@@ -128,8 +134,8 @@ def pin_mmap_region(
     stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
     min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
     if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
-        # Round each slot out to pages; the worker's next slot is a page away.
-        ranges = region.iter_worker_slot_ranges()
+        # Group only as many slots as needed, excluding the gap between groups.
+        ranges = region.iter_worker_slot_ranges(min_rows)
     else:
         reason = (
             "whole-region layout requested"
