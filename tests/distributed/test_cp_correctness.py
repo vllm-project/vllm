@@ -350,7 +350,20 @@ def test_glm53_sparse_pcp_dcp(vllm_runner):
             results.extend(_generate(llm, batch))
             results.extend(_generate(llm, batch[1:] + batch[:1]))
             results.extend(_generate(llm, [cold], cached=0))
+            # A single uncached token leaves PCP rank 1 with only KV to gather.
+            one = TokensPrompt(prompt_token_ids=hot["prompt_token_ids"][:513])
+            results.extend(_generate(llm, [one], cached=512))
             results.extend(_generate(llm, [hot], cached=512))
+            # Rank 1 has both an empty row and real prefill queries.
+            results.extend(_generate(llm, [one, hot], cached=512))
+            # Two one-token suffixes run on different PCP ranks.
+            other = TokensPrompt(prompt_token_ids=cold["prompt_token_ids"][:513])
+            results.extend(_generate(llm, [one, other], cached=512))
+            # Fill the first step's token budget. The next step pairs a
+            # decode with a KV-only prefill on rank 1.
+            tokens = [t for prompt in batch for t in prompt["prompt_token_ids"]]
+            full = TokensPrompt(prompt_token_ids=tokens[:1024])
+            results.extend(_generate(llm, [full, one]))
             outputs.append(results)
     _compare(outputs[0], outputs[1], name_0="TP2", name_1="PCP2-DCP2")
 

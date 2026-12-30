@@ -1799,6 +1799,8 @@ def rocm_aiter_sparse_attn_indexer(
                 k_scale = dcp_gather_kv_rows(
                     k_scale, deinterleave_idx, gathered_scale, out_scale
                 )
+                if chunk.token_start == chunk.token_end:
+                    continue
             logits = rocm_fp8_mqa_logits(
                 prefill_q[chunk.token_start : chunk.token_end],
                 (k_fp8, k_scale.view(torch.float32)),

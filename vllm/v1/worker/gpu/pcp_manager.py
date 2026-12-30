@@ -223,19 +223,6 @@ class PCPManager:
                 f"'{parallel_config.dcp_comm_backend}'."
             )
 
-    def replicated_requests(
-        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
-    ) -> np.ndarray:
-        """Per global request, whether every PCP rank gets the whole query."""
-        num_chunks = 2 * self.pcp_world_size
-        query_lens = np.asarray(num_scheduled_tokens, dtype=np.int64)
-        replicated = ~np.asarray(is_prefilling, dtype=np.bool_)
-        if self.dcp_world_size > 1:
-            chunk_sizes = (query_lens + num_chunks - 1) // num_chunks
-            drops_a_chunk = (num_chunks - 1) * chunk_sizes >= query_lens
-            replicated |= drops_a_chunk
-        return replicated
-
     def _partition_queries(
         self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> list[list[QuerySegment]]:
@@ -254,9 +241,7 @@ class PCPManager:
             self.pcp_world_size,
             # Equal first chunks let every rank derive the same DCP chunk plan.
             distribute_evenly=False,
-            replicated_mask=self.replicated_requests(
-                num_scheduled_tokens, is_prefilling
-            ),
+            keep_empty_heads=self.dcp_world_size > 1,
         )
         # KV and hidden states are gathered back to every PCP rank, so decode
         # ownership does not need to persist across steps.
@@ -479,7 +464,27 @@ class PCPManager:
         )
         seq_lens = input_buffers.seq_lens[:num_reqs_after_padding]
         real_seq_lens = seq_lens[:num_local_reqs]
-        if num_local_tokens > 0:
+        if (
+            self.dcp_world_size > 1
+            and global_batch.num_tokens > 0
+            and not local_num_scheduled_tokens.all()
+        ):
+            # An empty row has no local last position. Its slice ends at the
+            # global request boundary, so use the global GPU cursor for all
+            # rows in this batch (including any speculative decodes).
+            end_indices = (
+                global_batch.query_start_loc_np[local_to_global_batch_req_idx_np]
+                + local_offsets
+                + local_num_scheduled_tokens
+                - 1
+            )
+            real_seq_lens.copy_(
+                global_batch.positions.index_select(
+                    0, async_tensor_h2d(end_indices, device=self.device)
+                )
+                + 1
+            )
+        elif num_local_tokens > 0:
             local_end_positions = torch.index_select(
                 input_buffers.positions,
                 0,
@@ -512,9 +517,8 @@ class PCPManager:
         local_num_computed_prefill_tokens_np = np.minimum(
             local_start_pos_np, local_prefill_len_np
         )
-        real_local_is_prefilling_np = (
-            local_num_computed_prefill_tokens_np < local_prefill_len_np
-        )
+        # Empty rows at the end of a prompt still participate in prefill.
+        real_local_is_prefilling_np = is_prefilling[local_to_global_batch_req_idx_np]
         local_is_prefilling_np = np.zeros(num_reqs_after_padding, dtype=np.bool_)
         local_is_prefilling_np[:num_local_reqs] = real_local_is_prefilling_np
         local_has_prefill = bool(local_is_prefilling_np.any())

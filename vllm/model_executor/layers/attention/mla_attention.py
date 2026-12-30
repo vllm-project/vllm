@@ -731,6 +731,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
+        pcp_dcp = self.use_pcp and self.impl.dcp_world_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -738,7 +739,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
 
         self.prefill_backend: MLAPrefillBackend | None
-        if self.impl.is_sparse and not (
+        if self.impl.is_sparse and pcp_dcp:
+            # PCP+DCP always uses sparse MQA. MHA planners may reject a
+            # batch mixing KV-only rows with active prefill queries.
+            self.prefill_backend = None
+        elif self.impl.is_sparse and not (
             self.impl.supports_dense_mha_prefill and self.supports_dense_mha_prefill
         ):
             logger.warning_once(
@@ -806,7 +811,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
                     _COMPUTE_PREFILL_METADATA_KERNEL.register_warmup()
 
-        if self.use_pcp and self.impl.dcp_world_size > 1 and not self.supports_pcp_dcp:
+        if pcp_dcp and not self.supports_pcp_dcp:
             raise NotImplementedError(
                 f"{type(self).__name__} does not support PCP+DCP."
             )
@@ -1205,6 +1210,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 "MRV2 MLA PCP+DCP does not support fused output quantization yet."
             )
 
+        if num_actual_toks == 0 and self.use_pcp and quant_key is None:
+            self._forward_empty_pcp_rank(kv_cache, attn_metadata, output)
+            return output
+
         # Inputs and outputs may be padded for CUDA graphs
         output_padded = output
         output = output[:num_actual_toks, ...]
@@ -1362,6 +1371,24 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if attn_metadata.pcp_partitioned and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
         return output_padded
+
+    def _forward_empty_pcp_rank(
+        self,
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+        output: torch.Tensor,
+    ) -> None:
+        # After the PCP cache update, peers still need this rank's KV shard.
+        # Enter the backend without projecting queries or merging decode LSE.
+        if (
+            attn_metadata.pcp_partitioned
+            and self.impl.dcp_world_size > 1
+            and self.impl.is_sparse
+            and attn_metadata.num_prefills
+        ):
+            empty_q = output.new_empty((0, self.num_heads, self.head_size))
+            self.impl.forward_mqa(empty_q, kv_cache, attn_metadata, self)  # type: ignore[attr-defined]
+        output.zero_()
 
     def _local_query_heads(self, q: torch.Tensor) -> torch.Tensor:
         """This TP rank's heads of a query that may hold its DCP group's."""
