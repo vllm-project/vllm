@@ -145,6 +145,7 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
         " ON_PREEMPTION ",
         "ON_PREEMPTION",
         "on_handoff",
+        "on_hit",
         "on_overwrite",
         "unknown",
         123,
@@ -225,6 +226,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
         expected_loaded=(0, 1, 2, 3),
         expected_stored=(),
     )
+    assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
 
 
 def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
@@ -678,6 +680,95 @@ def test_preemption_swa_null_block_filtering(
     else:
         assert not loads
         assert peer.num_scheduled_tokens == {"peer": len(prefix) + 1}
+
+
+def test_preemption_spills_the_attention_chunk_of_the_last_stored_chunk(
+    request_runner,
+):
+    """With 12-token chunks over 16-token attention chunks, a request preempted
+    after 32 tokens can resume at 24. That hit reads its attention chunk from
+    token 16 on, which starts in the second chunk."""
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    local = ChunkedLocalAttentionManager.layer_config(spec, attention_chunk_size=16)
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=64,
+        blocks_per_chunk=3,
+        async_scheduling=False,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], spec),
+            make_kv_cache_group(["local"], local),
+        ],
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    _attach_cpu_manager(runner)
+    sched = runner.scheduler
+    pool = sched.kv_cache_manager.block_pool
+    runner.new_request(token_ids=[7] * 35, req_id="req0")
+    runner.new_request(token_ids=[8] * 31, req_id="victim")
+    for _ in range(2):
+        _complete_step(sched, sched.schedule(), token_id=9)
+
+    # req0 needs a block for its next token.
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    out = sched.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    (store_job,) = out.kv_connector_metadata.store_jobs.items()
+    assert store_job[1].src_spec.group_sizes == [6, 3]
+    _complete_step(sched, out, token_id=9, completed_jobs={store_job[0]: 1})
+    pool.free_blocks(held)
+
+    sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
+    assert sched.reset_prefix_cache()
+    (load_job,) = sched.schedule().kv_connector_metadata.load_jobs.values()
+    assert load_job.dst_spec.group_sizes == [6, 2]
+
+
+@pytest.mark.parametrize("retention_interval", [None, 0])
+def test_preemption_behind_a_partial_chunk_keeps_a_resend_hit(
+    request_runner, retention_interval
+):
+    """A 12-token prompt is preempted after 20 tokens, so two chunks of 8 tokens
+    are full. A resend can reuse the first one, with its sliding window."""
+    spec = dict(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=64,
+        blocks_per_chunk=2,
+        async_scheduling=False,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], AttentionSpec(**spec)),
+            make_kv_cache_group(
+                ["swa"], sliding_window_layer(**spec, sliding_window=6)
+            ),
+        ],
+        extra_config_overrides={"store_trigger": "on_preemption"},
+        retention_interval=retention_interval,
+    )
+    _attach_cpu_manager(runner)
+    sched = runner.scheduler
+    pool = sched.kv_cache_manager.block_pool
+    runner.new_request(token_ids=[7] * 32, req_id="req0")
+    runner.new_request(token_ids=[8] * 12, req_id="victim")
+    for _ in range(9):
+        _complete_step(sched, sched.schedule(), token_id=9)
+
+    # Both requests need a block for their next token.
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    out = sched.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    jobs = out.kv_connector_metadata.store_jobs
+    group_sizes = zip(*(job.src_spec.group_sizes for job in jobs.values()))
+    assert [sum(sizes) for sizes in group_sizes] == [4, 4]
+    _complete_step(sched, out, token_id=9, completed_jobs=dict.fromkeys(jobs, 1))
+    pool.free_blocks(held)
+
+    sched.finish_requests(["req0", "victim"], RequestStatus.FINISHED_ABORTED)
+    assert sched.reset_prefix_cache()
+    runner.new_request(token_ids=[8] * 12, req_id="resend")
+    out = sched.schedule()
+    (load_job,) = out.kv_connector_metadata.load_jobs.values()
+    assert load_job.dst_spec.group_sizes == [2, 2]
 
 
 def _new_block_ids(out) -> set[int]:

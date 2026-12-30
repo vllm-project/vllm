@@ -494,6 +494,30 @@ def test_deepseek_v41_nvfp4_export_keeps_ignored_experts_mxfp4(
     assert config.get_quant_method(layer, prefix) == expected
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA E4M3 conversion")
+def test_ue8m0_requantization_preserves_rounding_before_quantization():
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        requant_weight_ue8m0_inplace,
+    )
+
+    # Block 0 changes only an E4M3 code; block 1 also crosses a scale boundary.
+    source = torch.zeros((128, 256), device="cuda")
+    source[0, ::128] = 1
+    source[0, 1::128] = 448
+    source = source.to(torch.float8_e4m3fn)
+    scales = torch.tensor([[1.063, 1.0001]], device="cuda", dtype=torch.float32)
+    w_fp32, s_fp32 = source.clone(), scales.clone()
+    w_bf16, s_bf16 = source.clone(), scales.clone()
+    requant_weight_ue8m0_inplace(w_fp32, s_fp32)
+    requant_weight_ue8m0_inplace(w_bf16, s_bf16, requant_input_dtype=torch.bfloat16)
+
+    columns = [0, 1, 128, 129]
+    assert w_fp32.view(torch.uint8)[0, columns].tolist() == [49, 119, 48, 118]
+    assert w_bf16.view(torch.uint8)[0, columns].tolist() == [48, 119, 56, 126]
+    assert s_fp32.tolist() == [[2.0, 2.0]]
+    assert s_bf16.tolist() == [[2.0, 1.0]]
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="DeepGEMM requires CUDA")
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
 @pytest.mark.parametrize(

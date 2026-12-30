@@ -54,18 +54,6 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         self._last_computed_tokens: dict[ReqId, int] = {}
 
     @override
-    def on_load_scheduled(
-        self,
-        req_status: RequestOffloadState,
-        num_cached_tokens: int,
-    ) -> None:
-        req_id = req_status.req.request_id
-        self._last_computed_tokens[req_id] = max(
-            self._last_computed_tokens.get(req_id, 0),
-            num_cached_tokens,
-        )
-
-    @override
     def on_request_removed(self, req_id: ReqId) -> None:
         self._last_computed_tokens.pop(req_id, None)
 
@@ -180,6 +168,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         # Fall back to an aligned tail, if any, only when a group masks the
         # unaligned window. Otherwise older chunks can crowd out the hit at
         # capacity.
+        num_tokens = req_status.req.num_tokens
         alignment = self._config.alignment_tokens
         if (
             alignment is not None
@@ -188,7 +177,12 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         ):
             for i, count in storable_chunks:
                 if window_is_masked(
-                    self._config, groups[i], window_anchor, count, boundaries
+                    self._config,
+                    groups[i],
+                    window_anchor,
+                    num_tokens,
+                    count,
+                    boundaries,
                 ):
                     window_anchor = round_down(window_anchor, alignment)
                     break
@@ -197,12 +191,26 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         positions: list[int] = []
         key_chunks: list[KeyChunk] = []
         for group_idx, num_chunks in storable_chunks:
+            if num_chunks <= 0:
+                continue
             group_config = groups[group_idx]
             group_state = req_status.group_states[group_idx]
-            window = group_config.load_window_size_in_chunks(window_anchor)
-            anchor_chunks = cdiv(window_anchor, group_config.tokens_per_chunk)
-            start_chunk = 0 if window is None else max(0, anchor_chunks - window)
-            # Later spills can complete reachable windows past the anchor.
+            tokens_per_chunk = group_config.tokens_per_chunk
+            # Spill as many chunks as a hit at the last computed token reads. A
+            # partial chunk is not stored, so they start earlier, which a resend
+            # of the prompt needs. Also cover the shared resume window; later
+            # spills can complete reachable windows past it.
+            window = cdiv(
+                num_offloadable, tokens_per_chunk
+            ) - group_config.load_start_chunk(num_offloadable, num_tokens)
+            start_chunk = min(
+                max(0, num_chunks - window),
+                # The attention chunk that the last stored chunk ends in.
+                group_config.load_start_chunk(
+                    num_chunks * tokens_per_chunk, num_tokens
+                ),
+                group_config.load_start_chunk(window_anchor, num_tokens),
+            )
             for chunk_idx in iter_store_chunks(
                 self._config,
                 group_config,

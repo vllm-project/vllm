@@ -511,6 +511,30 @@ _DCP2_TOKENS = {
 }
 
 
+def _assert_round_trip(
+    mappings: list[CanonicalPageMapping],
+    pages: list[bytes],
+    reference: bytes,
+    *,
+    num_writers: int = 1,
+    block_id: int = 0,
+) -> bytes:
+    # Poison non-writers only for the store. All ranks must load their original page.
+    block_pages = [
+        page if m.is_writer(block_id) else b"\xff" * len(page)
+        for m, page in zip(mappings, pages, strict=True)
+    ]
+    stored = _store_all(mappings, block_pages, len(reference), block_id=block_id)
+    assert stored == reference
+    for rank, (mapping, page) in enumerate(zip(mappings, pages, strict=True)):
+        assert mapping.canonical_page_size_bytes == len(reference)
+        assert mapping.local_page_size_bytes == len(page)
+        assert mapping.num_writers == num_writers
+        assert mapping.parallelism_agnostic
+        assert _load_one(mapping, stored) == page, f"block {block_id}, rank {rank}"
+    return stored
+
+
 @pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
 @pytest.mark.parametrize("interleave", [1, 2, 4])
 def test_tp2_dcp2_store_load_matches_reference(form, interleave):
@@ -532,14 +556,7 @@ def test_tp2_dcp2_store_load_matches_reference(form, interleave):
     reference = _reference_page(form, range(8), (0,), spec.head_size)
 
     _verify_tiling("tp2-dcp2", mappings)
-    stored = _store_all(mappings, pages, len(reference))
-    assert stored == reference
-    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
-        assert mapping.canonical_page_size_bytes == len(reference)
-        assert mapping.local_page_size_bytes == len(page)
-        assert mapping.num_writers == 1
-        assert mapping.parallelism_agnostic
-        assert _load_one(mapping, stored) == page, f"rank {rank}"
+    stored = _assert_round_trip(mappings, pages, reference)
 
     # Cross-topology byte equivalence with TP=1, DCP=1 holding the same 8 tokens.
     plain_spec = _full_spec(num_kv_heads=1, block_size=8)
@@ -574,14 +591,7 @@ def test_tp2_dcp2_mla_store_load_matches_reference(interleave):
     reference = mla_page(range(8))
 
     _verify_tiling("tp2-dcp2-mla", mappings)
-    stored = _store_all(mappings, pages, len(reference))
-    assert stored == reference
-    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
-        assert mapping.canonical_page_size_bytes == len(reference)
-        assert mapping.local_page_size_bytes == len(page)
-        assert mapping.num_writers == 1
-        assert mapping.parallelism_agnostic
-        assert _load_one(mapping, stored) == page, f"rank {rank}"
+    stored = _assert_round_trip(mappings, pages, reference)
 
     plain_mapping = _mapping(_mla_spec(block_size=8), None, _ctx(0, tp=1, dcp=1))
     assert _load_one(plain_mapping, stored) == reference
@@ -619,14 +629,7 @@ def test_tp4_dcp2_head_sharded_store_load_matches_reference(form, interleave):
     reference = _reference_page(form, range(8), (0, 1), spec.head_size)
 
     _verify_tiling("tp4-dcp2-sharded", mappings)
-    stored = _store_all(mappings, pages, len(reference))
-    assert stored == reference
-    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
-        assert mapping.canonical_page_size_bytes == len(reference)
-        assert mapping.local_page_size_bytes == len(page)
-        assert mapping.num_writers == 1
-        assert mapping.parallelism_agnostic
-        assert _load_one(mapping, stored) == page, f"rank {rank}"
+    stored = _assert_round_trip(mappings, pages, reference)
 
     # Cross-topology equivalence with TP=2, DCP=1 (8-token blocks, 2 total heads).
     tp2_spec = _full_spec(num_kv_heads=1, block_size=8)
@@ -666,21 +669,11 @@ def test_tp4_dcp2_residual_replicas_rotate_writers_against_reference(form, inter
     reference = _reference_page(form, range(8), (0,), spec.head_size)
 
     _verify_tiling("tp4-dcp2-replicas", mappings)
-    assert all(m.parallelism_agnostic for m in mappings)
-    assert all(m.num_writers == 2 for m in mappings)
     assert [m.is_writer(0) for m in mappings] == [True, True, False, False]
     assert [m.is_writer(1) for m in mappings] == [False, False, True, True]
 
     for block_id in (0, 1):
-        # Poison non-writer pages to verify they never contribute to the store.
-        block_pages = [
-            page if m.is_writer(block_id) else bytes([0xFF] * len(page))
-            for m, page in zip(mappings, pages)
-        ]
-        stored = _store_all(mappings, block_pages, len(reference), block_id=block_id)
-        assert stored == reference
-        for rank, (mapping, page) in enumerate(zip(mappings, pages)):
-            assert _load_one(mapping, stored) == page, f"block {block_id}, rank {rank}"
+        _assert_round_trip(mappings, pages, reference, num_writers=2, block_id=block_id)
 
 
 def test_cp_round_trip():
