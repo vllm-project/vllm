@@ -132,13 +132,19 @@ def maybe_init_mm_gpu_ipc_pool(
 
     Returns `None` (and leaves gating disabled) when the budget is 0. When
     multiple API-server processes share one engine, each process gets an equal
-    slice of the user-provided frontend budget.
+    slice of the user-provided frontend budget, and of the default number of
+    PyNvVideoCodec decoders.
     """
+    from vllm.multimodal.video_decoders.pynvvideocodec import (
+        set_pynvvideocodec_api_process_count,
+    )
+
+    if api_process_count <= 0:
+        raise ValueError(f"api_process_count must be positive, got {api_process_count}")
+    set_pynvvideocodec_api_process_count(api_process_count)
     if mm_ipc_gpu_memory_gb <= 0:
         set_mm_gpu_ipc_pool(None)
         return None
-    if api_process_count <= 0:
-        raise ValueError(f"api_process_count must be positive, got {api_process_count}")
     total_bytes = int(mm_ipc_gpu_memory_gb * GiB_bytes) // api_process_count
     pool = MultiModalGPUMemoryPool(total_bytes)
     set_mm_gpu_ipc_pool(pool)
@@ -189,15 +195,12 @@ def reserve_mm_ipc_gpu_memory(
         return available_kv_cache_memory_bytes
 
     from vllm import envs
-    from vllm.multimodal.video_decoders import (
-        PYNVVIDEOCODEC_DEFAULT_HW_DECODERS,
-        PYNVVIDEOCODEC_VIDEO_BACKEND,
-    )
+    from vllm.multimodal.video_decoders import PYNVVIDEOCODEC_VIDEO_BACKEND
     from vllm.multimodal.video_decoders.pynvvideocodec import (
         PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES,
         PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES,
         get_pynvvideocodec_decoder_gpu_memory_bytes,
-        validate_pynvvideocodec_hw_decoders,
+        get_pynvvideocodec_hw_decoders,
     )
 
     raw_frame_reserved_bytes = int(mm_config.mm_ipc_gpu_memory_gb * GiB_bytes)
@@ -215,9 +218,7 @@ def reserve_mm_ipc_gpu_memory(
         or codec_backend == PYNVVIDEOCODEC_VIDEO_BACKEND
     )
     hw_decoders = (
-        validate_pynvvideocodec_hw_decoders(
-            video_kwargs.get("hw_decoders", PYNVVIDEOCODEC_DEFAULT_HW_DECODERS)
-        )
+        get_pynvvideocodec_hw_decoders(video_kwargs.get("hw_decoders"), num_api_servers)
         if uses_pynvvideocodec
         else 1
     )

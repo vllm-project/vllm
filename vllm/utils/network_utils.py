@@ -8,11 +8,13 @@ import sys
 import tempfile
 import warnings
 from collections.abc import (
+    Callable,
     Generator,
     Sequence,
 )
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import psutil
@@ -252,6 +254,11 @@ def split_zmq_path(path: str) -> tuple[str, str, str]:
     scheme = parsed.scheme
     host = parsed.hostname or ""
     port = "" if parsed.port is None else str(parsed.port)
+    if scheme == "tcp" and not port and urlsplit(path).port == 0:
+        # urllib3 < 2 parses port 0 (used by the tcp://host:0 placeholders)
+        # as no port. urlsplit reads the port from the authority, so a ":0"
+        # in the path stays part of the path.
+        port = "0"
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]  # Remove brackets for IPv6 address
 
@@ -318,6 +325,7 @@ def make_zmq_socket(
     listener: socket.socket | None = None,
     heartbeat_ivl_ms: int | None = None,
     heartbeat_timeout_ms: int | None = None,
+    before_connect: Callable[[zmq.Socket], None] | None = None,
 ) -> zmq.Socket | zmq.asyncio.Socket:  # type: ignore[name-defined]
     """Make a ZMQ socket with the proper bind/connect semantics.
 
@@ -372,6 +380,8 @@ def make_zmq_socket(
     if bind:
         socket.bind(path)
     else:
+        if before_connect is not None:
+            before_connect(socket)
         socket.connect(path)
 
     return socket

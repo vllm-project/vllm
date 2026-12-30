@@ -302,9 +302,3 @@ def cuFileWrite(
     if ret < 0:
         raise _io_error("cuFileWrite", ret)
     return ret
-
-
-def open_for_gds(path: str, flags: int) -> int:
-    """Open a file with O_DIRECT for GDS I/O. Returns the fd."""
-    O_DIRECT = getattr(os, "O_DIRECT", 0)
-    return os.open(path, flags | O_DIRECT, 0o644)

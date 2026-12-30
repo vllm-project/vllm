@@ -49,6 +49,8 @@ def _run_b12x_fp8_block_scaled_mm(
 class B12xFp8BlockLinearKernel(Fp8BlockLinearKernel):
     """K128 block-FP8 linear through the native B12X SM120 dense GEMM."""
 
+    backend = "b12x"
+
     @classmethod
     def is_supported(
         cls,
@@ -200,6 +202,8 @@ def _apply_b12x_tensor_fp8_packed_linear(
 
 class B12xTensorFp8LinearKernel(Fp8LinearKernel):
     """Static per-tensor FP8 linear through the B12X SM12x dense GEMM."""
+
+    backend = "b12x"
 
     @classmethod
     def is_supported(
