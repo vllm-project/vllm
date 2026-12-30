@@ -43,9 +43,13 @@ from vllm.models.mistral.clipstral.model import (
     _make_pool_item_ids,
 )
 from vllm.models.mistral.clipstral.processing import (
+    DEVICE_NORM_SCALE,
+    IMAGE_MEAN,
+    IMAGE_STD,
     MistralContrastiveImageProcessorKwargs,
     MistralContrastiveVideoProcessorKwargs,
     compute_keep_ratio_size,
+    transform_image,
 )
 from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.video import (
@@ -131,6 +135,55 @@ def test_mistral_contrastive_image_and_video_preprocessing() -> None:
         )
         == expected
     )
+
+
+def test_mistral_contrastive_device_normalize_preserves_fractional_resize() -> None:
+    plane = np.arange(16, dtype=np.uint8).reshape(4, 4)
+    image = np.stack([plane] * 3, axis=-1)
+
+    actual = transform_image(
+        image,
+        transform="squash",
+        size=2,
+        use_cv2_resize=True,
+        do_rescale=False,
+        do_normalize=False,
+    )
+
+    expected = torch.tensor([2.5, 4.5, 10.5, 12.5]).view(1, 2, 2).repeat(3, 1, 1)
+    expected = (expected * DEVICE_NORM_SCALE).to(torch.int16)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, check_dtype=False)
+    assert actual.dtype == torch.int16
+
+    # Bicubic upsampling overshoots [0, 255]; int16 transport must preserve it.
+    checker = (((np.arange(8)[:, None] + np.arange(8)[None, :]) % 2) * 255).astype(
+        np.uint8
+    )
+    checker_rgb = np.stack([checker] * 3, axis=-1)
+    bicubic_q = transform_image(
+        checker_rgb,
+        transform="squash",
+        size=28,
+        use_cv2_resize=False,
+        do_rescale=False,
+        do_normalize=False,
+    )
+    assert bicubic_q.dtype == torch.int16
+    assert bicubic_q.min().item() < 0
+    assert bicubic_q.max().item() > 255 * DEVICE_NORM_SCALE
+
+    mean = torch.tensor(IMAGE_MEAN).view(3, 1, 1)
+    std = torch.tensor(IMAGE_STD).view(3, 1, 1)
+    device_normed = (bicubic_q.float() / (255 * DEVICE_NORM_SCALE) - mean) / std
+    cpu_normed = transform_image(
+        checker_rgb,
+        transform="squash",
+        size=28,
+        use_cv2_resize=False,
+        do_rescale=True,
+        do_normalize=True,
+    )
+    torch.testing.assert_close(device_normed, cpu_normed, atol=2e-4, rtol=0)
 
 
 @pytest.mark.parametrize("total_frames", [1, 10, 16, 25])
