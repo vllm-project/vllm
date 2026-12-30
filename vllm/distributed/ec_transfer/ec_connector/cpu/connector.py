@@ -9,21 +9,34 @@ offloaded to CPU instead of recomputing them.
 """
 
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
+    ECConnectorMetadata,
     ECConnectorRole,
     ECConnectorWorkerMetadata,
+    ECLookupResult,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import (
+    ECCPUConnectorProm,
+    ECCPUConnectorStats,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.metrics import (
+        ECConnectorPromMetrics,
+        ECConnectorStats,
+        PromMetric,
+        PromMetricT,
+    )
     from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
@@ -64,6 +77,13 @@ class ECCPUConnector(ECConnectorBase):
         return ECCPUScheduler(vllm_config)
 
     # Worker-side forwarders.
+    def bind_connector_metadata(self, connector_metadata: ECConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if self.connector_worker is not None and isinstance(
+            connector_metadata, ECCPUConnectorMetadata
+        ):
+            self.connector_worker.set_collect_stats(connector_metadata.collect_stats)
+
     def start_save_caches(
         self, encoder_cache: dict[str, torch.Tensor] | None = None, **kwargs
     ) -> None:
@@ -96,6 +116,12 @@ class ECCPUConnector(ECConnectorBase):
         )
 
     # Scheduler-side forwarders.
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.set_collect_stats(collect_stats)
+        if self.connector_worker is not None:
+            self.connector_worker.set_collect_stats(collect_stats)
+
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
@@ -117,6 +143,11 @@ class ECCPUConnector(ECConnectorBase):
     def has_cache_item(self, identifier: str) -> bool:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.has_cache_item(identifier)
+
+    def lookup_cache_item(self, identifier: str) -> ECLookupResult:
+        """Distinguish pending saves from misses for the scheduler."""
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.lookup_cache_item(identifier)
 
     def get_cache_publication_rows(
         self, request: "Request", input_id: int
@@ -205,6 +236,36 @@ class ECCPUConnector(ECConnectorBase):
         if self.connector_scheduler is not None:
             return self.connector_scheduler.has_pending_push_work()
         return False
+
+    def time_encoder_forward(self) -> AbstractContextManager[None]:
+        assert self.connector_worker is not None
+        return self.connector_worker.time_encoder_forward()
+
+    def get_ec_connector_stats(self) -> "ECConnectorStats | None":
+        if self.connector_worker is not None:
+            return self.connector_worker.get_ec_connector_stats()
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_ec_connector_stats()
+
+    @classmethod
+    def build_ec_connector_stats(
+        cls, data: dict[str, Any] | None = None
+    ) -> "ECConnectorStats | None":
+        if data is not None:
+            return ECCPUConnectorStats(data=data)
+        return ECCPUConnectorStats()
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: "VllmConfig",
+        metric_types: "dict[type[PromMetric], type[PromMetricT]]",
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> "ECConnectorPromMetrics":
+        return ECCPUConnectorProm(
+            vllm_config, metric_types, labelnames, per_engine_labelvalues
+        )
 
     def request_shutdown(self) -> None:
         if self.connector_scheduler is not None:

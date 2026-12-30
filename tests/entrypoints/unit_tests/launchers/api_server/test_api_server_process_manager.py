@@ -19,6 +19,7 @@ from vllm.utils.network_utils import make_zmq_listener, make_zmq_socket
 from vllm.v1.engine.admission_control import SharedAdmissionStats
 from vllm.v1.utils import (
     APIServerProcessManager,
+    rust_frontend_args,
     wait_for_completion_or_failure,
 )
 
@@ -841,6 +842,7 @@ def test_rust_frontend_receives_resolved_logging_config(
                 "VLLM_MAX_TOKENIZE_TOKENS": "4096",
                 "VLLM_MAX_COMPLETION_PROMPTS": " 5 ",
                 "VLLM_API_KEY": "env-key",
+                "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
             },
             {
                 "server_dev_mode": True,
@@ -860,6 +862,7 @@ def test_rust_frontend_receives_resolved_logging_config(
                 "max_tokenize_tokens": 4096,
                 "max_completion_prompts": 5,
                 "api_key": "env-key",
+                "engine_ready_timeout_secs": 1800,
             },
         ),
         # Off values are passed too; unset values are left out.
@@ -952,6 +955,66 @@ def test_rust_frontend_receives_resolved_env_settings(
         key: args_json[key] for key in _RUST_FRONTEND_ENV_ARGS if key in args_json
     }
     assert forwarded == expected
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "env", "expected"),
+    [
+        ([], None, None),  # neither set: key absent
+        (["--skip-model-name-validation"], "0", True),  # flag wins over env 0
+        ([], "1", True),  # deprecated env alone still works
+    ],
+)
+def test_rust_frontend_args_resolve_skip_model_name_validation(
+    monkeypatch, disable_log_dedup, caplog_vllm, cli_args, env, expected
+):
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    if env is None:
+        monkeypatch.delenv("VLLM_SKIP_MODEL_NAME_VALIDATION", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_SKIP_MODEL_NAME_VALIDATION", env)
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", "org/model", *cli_args]
+    )
+    result = rust_frontend_args(args, None)
+
+    assert result.get("skip_model_name_validation") == expected
+    assert any(
+        "VLLM_SKIP_MODEL_NAME_VALIDATION" in m for m in caplog_vllm.messages
+    ) == (env is not None)
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "env", "expected"),
+    [
+        ([], None, None),  # neither set: key absent
+        (["--keep-alive-on-engine-death"], "0", True),  # flag wins over env 0
+        ([], "1", True),  # deprecated env alone still works
+    ],
+)
+def test_rust_frontend_args_resolve_keep_alive_on_engine_death(
+    monkeypatch, disable_log_dedup, caplog_vllm, cli_args, env, expected
+):
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    if env is None:
+        monkeypatch.delenv("VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", env)
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", "org/model", *cli_args]
+    )
+    result = rust_frontend_args(args, None)
+
+    assert result.get("keep_alive_on_engine_death") == expected
+    assert any(
+        "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH" in m for m in caplog_vllm.messages
+    ) == (env is not None)
 
 
 def test_rust_frontend_parent_releases_listening_sockets(monkeypatch):
