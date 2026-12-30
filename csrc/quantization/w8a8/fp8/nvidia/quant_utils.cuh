@@ -271,6 +271,15 @@ __inline__ __device__ uint8_t scaled_vec_conversion<uint8_t, float>(
   return (uint8_t)res;
 }
 
+// float2 -> fp8x2
+template <>
+__inline__ __device__ uint16_t scaled_vec_conversion<uint16_t, float2>(
+    const float2& a, const float scale,
+    const __nv_fp8_interpretation_t fp8_type) {
+  return __nv_cvt_float2_to_fp8x2(make_float2(a.x / scale, a.y / scale),
+                                  __NV_SATFINITE, fp8_type);
+}
+
 // fp8x4 -> float4
 template <>
 __inline__ __device__ float4 scaled_vec_conversion<float4, uint32_t>(

@@ -8,8 +8,6 @@ from openai.types.chat import ChatCompletionMessage
 from tests.renderers.chat_utils.test_assistant import MODEL_NAME
 from tests.utils import RemoteOpenAIServer
 
-pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
-
 
 @pytest.fixture(scope="module")
 def server():

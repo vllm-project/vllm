@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -38,12 +39,12 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
+from vllm.models.common.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
     sp_shard,
 )
-from vllm.models.deepseek_v32.common.kernels import fused_eh_norm
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import (
@@ -110,7 +111,7 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
         # Fused zero pos-0 + enorm(embeds) + hnorm(prev) + cat -> [N, 2H]. With a
         # replicated table the caller passes ``embed_table`` so the embedding
         # lookup is folded in too (fused_embed_eh_norm); otherwise the embeds are
-        # precomputed and go through the model-local fused_eh_norm.
+        # precomputed and go through fused_eh_norm.
         if embed_table is not None:
             eh_input = fused_embed_eh_norm(
                 positions,
@@ -166,6 +167,10 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
 
 
 class DeepseekV32MultiTokenPredictor(nn.Module):
+    layer_cls: ClassVar[type[DeepseekV32MultiTokenPredictorLayer]] = (
+        DeepseekV32MultiTokenPredictorLayer
+    )
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -173,9 +178,7 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
         self.num_mtp_layers = config.num_nextn_predict_layers
         self.layers = torch.nn.ModuleDict(
             {
-                str(idx): DeepseekV32MultiTokenPredictorLayer(
-                    vllm_config, f"{prefix}.layers.{idx}"
-                )
+                str(idx): self.layer_cls(vllm_config, f"{prefix}.layers.{idx}")
                 for idx in range(
                     self.mtp_start_layer_idx,
                     self.mtp_start_layer_idx + self.num_mtp_layers,
@@ -268,12 +271,16 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
 
 
 class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
+    model_cls: ClassVar[type[DeepseekV32MultiTokenPredictor]] = (
+        DeepseekV32MultiTokenPredictor
+    )
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.model_config = vllm_config.model_config
         self.config = vllm_config.model_config.hf_config
         self.quant_config = vllm_config.quant_config
-        self.model = DeepseekV32MultiTokenPredictor(
+        self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         if self.config.model_type == "glm_moe_dsa":

@@ -49,6 +49,8 @@ def _apply_b12x_mxfp4_linear(
 class B12xMxFp4LinearKernel(MxFp4LinearKernel):
     """MXFP4 linear through the native B12X SM120 dense GEMM."""
 
+    backend = "b12x"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

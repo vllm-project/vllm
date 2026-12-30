@@ -13,67 +13,93 @@ Enable it with `VLLM_SERVER_DEV_MODE=1`. All operations use
 | Request | Response |
 | --- | --- |
 | `{"action": "checksum"}` | `{"checksums": {key: sha256_hex}}` |
+| `{"action": "checksum", "model": "both"}` | `{"checksums": {"dp0:...": sha256_hex, "draft:dp0:...": sha256_hex}}` |
 | `{"action": "reset"}` | `{"status": "reset"}` |
 | `{"action": "compare", "baseline": {key: sha256_hex}}` | `{"match": bool, "mismatches": [key]}` |
 
-Keys have the form `dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:{tensor_name}`, so each
-shard is checked separately. All actions cover the target model's parameters,
-which is what weight loading writes; `reset` zeroes them. The endpoint keeps no
-state, so the caller holds the baseline. Invalid requests return HTTP 400.
+All three actions accept `"model": "target"` (default), `"draft"`, or `"both"`.
+Target keys use `dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:{tensor_name}`, and draft keys
+use a `draft:` prefix (`both` is the union of both maps). Under pipeline
+parallelism, draft keys come from the last target stage.
+
+Invalid requests (such as non-object payloads, an unknown `model`, or `compare`
+without `baseline`) return HTTP 400. A `draft`/`both` request without a resident
+draft, or a `draft`/`both` reset under PP > 1, without a backend supporting draft
+updates, or with a drafter that has derived state, returns HTTP 409. Every worker
+is checked before any weight changes, so a 409 leaves all weights untouched.
+
+## Shared weights and reset scope
+
+Drafters that borrow target weights (e.g. embeddings or LM head) expose those
+parameters in checksums, and `reset` zeroes visible parameters in place across
+aliases. Keep inference paused until all affected weights are restored:
+
+| Reset selection | Weights cleared | Recovery |
+| --- | --- | --- |
+| `target` | All visible target weights (including shared) | Transfer target weights; draft aliases reflect restored values. |
+| `draft` | All visible draft weights (including shared) | Transfer draft weights (include shared weights, or restore them via target update). |
+| `both` | All visible target and draft weights | Finish target transfer first, then transfer draft-private weights. |
+
+`draft_lm_head_quantization` copies are refreshed in place after target or draft
+updates. Drafters with model-specific derived state (`refresh_derived_weights`)
+that refreshes only after target updates reject `draft` and `both` resets with
+HTTP 409.
 
 ## RL weight-update check
 
 ```bash
+set -euo pipefail
+
 URL=http://localhost:8000
+MODEL=target  # Use "draft" or "both" for a resident drafter with PP=1.
 
-# 1. Stop serving, then save the original digests.
-curl -X POST "$URL/pause?mode=abort"
-curl -X POST $URL/weight_checker -H 'Content-Type: application/json' \
-  -d '{"action":"checksum"}' > baseline.json
+# 1. Pause serving and save the original digests.
+curl --fail-with-body -X POST "$URL/pause?mode=abort"
+curl --fail-with-body -X POST "$URL/weight_checker" -H 'Content-Type: application/json' \
+  -d "{\"action\":\"checksum\",\"model\":\"$MODEL\"}" > baseline.json
 
-# 2. Zero the weights.
-curl -X POST $URL/weight_checker -H 'Content-Type: application/json' \
-  -d '{"action":"reset"}'
+# 2. Zero the selected weights.
+curl --fail-with-body -X POST "$URL/weight_checker" -H 'Content-Type: application/json' \
+  -d "{\"action\":\"reset\",\"model\":\"$MODEL\"}"
 
-# 3. Transfer the original weights with start_weight_update and update_weights.
+# 3. Transfer the original weights (/start_weight_update or
+#    /start_draft_weight_update -> /update_weights -> /finish_weight_update).
+#    For "both", finish the target transfer before starting the draft transfer.
 
-# 4. Finish with the baseline; expect "match": true and empty "mismatches".
-curl -X POST $URL/finish_weight_update -H 'Content-Type: application/json' \
-  -d "{\"baseline\":$(jq .checksums baseline.json)}"
-
-curl -X POST $URL/resume
+# 4. Resume only after a successful comparison.
+if jq --arg model "$MODEL" '{action:"compare", model:$model, baseline:.checksums}' \
+  baseline.json | curl --fail-with-body -X POST "$URL/weight_checker" \
+  -H 'Content-Type: application/json' -d @- | jq -e '.match == true'; then
+  curl --fail-with-body -X POST "$URL/resume"
+else
+  echo "Weight verification failed. Keep inference paused and restore the weights." >&2
+  exit 1
+fi
 ```
 
-`POST /weight_checker` with `{"action": "compare", "baseline": ...}` runs the
-same comparison without finishing an update.
+You can also pass the saved baseline (and `"model"`, defaulting to `"target"`)
+directly to `/finish_weight_update`, or bind `baseline` and `model` to
+`HTTPVLLMWeightSyncClient.finish_weight_update` so `trainer.send_weights()`
+raises `RuntimeError` on mismatch:
 
-With a trainer-side weight transfer engine, which finishes the update inside
-`send_weights()`, bind the baseline to the HTTP client. `finish_weight_update`
-then raises `RuntimeError` on a mismatch:
-
-```python
-from functools import partial
-
-client = HTTPVLLMWeightSyncClient(URL)
-client.finish_weight_update = partial(client.finish_weight_update, baseline=baseline)
-trainer = WeightTransferTrainerFactory.trainer_init(init_info, client=client, source=source)
-trainer.send_weights()
+```bash
+jq --arg model "$MODEL" '{model: $model, baseline: .checksums}' baseline.json | \
+  curl --fail-with-body -X POST "$URL/finish_weight_update" \
+    -H 'Content-Type: application/json' -d @- | jq -e '.match == true'
 ```
 
 ## Limitations
 
-- Stay paused from `checksum` to `compare`: the weights are invalid between
-  `reset` and the transfer, and EPLB moves experts while serving.
-- A request covers the engines managed by the API server it reaches. With
-  several API servers (for example `--data-parallel-external-lb`), send it to
-  each one.
-- Buffers, draft models and LoRA adapters are not checked.
+- Stay paused from `checksum` to `compare`: weights are invalid after `reset`,
+  and EPLB moves experts while serving.
+- A request covers only engines managed by the API server it reaches; under
+  `--data-parallel-external-lb`, call each API server.
+- Checksum covers model parameters and can miss ordinary buffers or LoRA
+  adapters.
+- Draft resets require `pipeline_parallel_size == 1` and a weight transfer
+  backend supporting draft updates.
 - CPU backends that repack linear weights hide them from the checker.
-- compressed-tensors online transforms are not supported: their Hadamard
-  weights are normalized once per storage, so restored copies differ.
-- MoE weights padded beyond the checkpoint shape (DeepEP hidden size, MXFP4)
-  keep uninitialized padding, so `compare` reports them as mismatches.
-- The engine must be awake: sleep levels 1 and 2 release the weight memory.
-- `--offload-backend prefetch` is not supported: parameters point at staging
-  buffers, not the offloaded weights.
+- compressed-tensors online transforms and MoE weights padded beyond checkpoint
+  shape (DeepEP hidden size, MXFP4) can report mismatches.
+- `--offload-backend prefetch` is not supported.
 - Hashing copies every weight to CPU, so keep it off latency-sensitive paths.

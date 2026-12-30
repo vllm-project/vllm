@@ -215,6 +215,32 @@ steps:
       source_file_dependencies:
       - vllm/platforms/rocm.py
 
+# Renders the same requests with both frontends, so it runs once and without a GPU.
+- label: ":computer: (CPU) Rust Frontend Multimodal Parity"
+  key: rust-frontend-multimodal-parity
+  automatic_shard: true
+  depends_on:
+  - image-build-cpu
+  timeout_in_minutes: 40
+  device: cpu-small
+  working_dir: "/vllm-workspace/"
+  env:
+    # Not read by the test: ci-selector needs it to pick this step for rust/ changes.
+    VLLM_USE_RUST_FRONTEND: "1"
+  source_file_dependencies:
+  - rust/
+  - vllm/entrypoints/scale_out/
+  - vllm/model_executor/models/
+  - vllm/models/
+  - vllm/multimodal/
+  - vllm/renderers/
+  - vllm/transformers_utils/processors/
+  - tests/utils.py
+  - tests/multimodal/utils.py
+  - tests/entrypoints/e2e/frontend_parity
+  commands:
+  - pytest -v -s tests/entrypoints/e2e/frontend_parity
+
 - label: ":nvidia: (H200 MIG 18GB) Rust Frontend OpenAI API Correctness"
   key: rust-frontend-openai-correctness
   automatic_shard: true
@@ -265,7 +291,7 @@ steps:
   - rust/
   - vllm/benchmarks/
   - vllm/entrypoints/openai/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - tests/utils.py
   - tests/benchmarks/test_serve_cli.py
   - tests/v1/sample/test_logprobs_e2e.py
