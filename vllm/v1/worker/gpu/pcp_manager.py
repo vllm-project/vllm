@@ -18,7 +18,6 @@ from vllm.v1.attention.ops.pcp import (
     segment_token_ids,
     zigzag_partition,
 )
-from vllm.v1.worker.gpu.attn_utils import PCPAttentionGroups
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -29,7 +28,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
-    from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
@@ -40,7 +38,6 @@ class PCPGlobalBatch:
 
     batch: InputBatch
     layout: PCPTokenLayout
-    groups: PCPAttentionGroups
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
 
@@ -119,21 +116,18 @@ class PCPManager:
         )
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
-        self._restore_idx_buffer = self._gather_idx_buffer = None
         self.set_block_tables(block_tables)
 
     def set_block_tables(
         self,
         block_tables: BlockTables | None,
-        attn_groups: "list[list[AttentionGroup]] | None" = None,
+        *,
+        needs_global_view: bool = False,
     ) -> None:
-        """Attach cache tables and allocate the layouts required by the backends."""
-        self._attn_groups: PCPAttentionGroups | None = None
-        if attn_groups is not None:
-            groups = PCPAttentionGroups(attn_groups)
-            if any(groups.global_groups):
-                self._attn_groups = groups
-        if self._attn_groups is not None and self._restore_idx_buffer is None:
+        """Attach the KV block tables and reserve stable graph input buffers."""
+        if not needs_global_view:
+            self._restore_idx_buffer = self._gather_idx_buffer = None
+        elif self._restore_idx_buffer is None:
             max_num_tokens = self._max_num_tokens
             assert max_num_tokens is not None
             # PIECEWISE graphs retain views of the same indices used for partitioning
@@ -227,16 +221,12 @@ class PCPManager:
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
         speculative_config = vllm_config.speculative_config
-        if speculative_config is not None:
-            if speculative_config.enable_adaptive_verification:
-                raise NotImplementedError(
-                    "MRV2 PCP does not support adaptive verification."
-                )
-            reason = speculative_config.speculator_config.pcp_unsupported_reason(
+        if speculative_config is not None and (
+            reason := speculative_config.speculator_config.pcp_unsupported_reason(
                 parallel_config
             )
-            if reason:
-                raise NotImplementedError(reason)
+        ):
+            raise NotImplementedError(reason)
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         is_sparse_mla = hasattr(model_config.hf_text_config, "index_topk")
         if parallel_config.max_dcp_size > 1 and not is_sparse_mla:
@@ -409,10 +399,9 @@ class PCPManager:
     def _global_view(
         self, batch: InputBatch, local_tokens: int, *, dummy: bool = False
     ) -> PCPGlobalBatch | None:
-        if self._attn_groups is None or self._block_tables is None:
+        if self._restore_idx_buffer is None or self._block_tables is None:
             return None
         assert self._global_batch_slot_mappings is not None
-        assert self._restore_idx_buffer is not None
         restore = self._restore_idx_buffer[: local_tokens * self.pcp_world_size]
         if dummy:
             assert self._gather_idx_buffer is not None
@@ -426,7 +415,6 @@ class PCPManager:
         n = batch.num_reqs
         return PCPGlobalBatch(
             batch=batch,
-            groups=self._attn_groups,
             layout=PCPTokenLayout(
                 restore_indices=restore,
                 local_indices=local,
@@ -730,7 +718,7 @@ class PCPManager:
 
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         assert self._local_block_tables is not None
-        if self._attn_groups is not None:
+        if self._restore_idx_buffer is not None:
             assert self._block_tables is not None
             self._block_tables.get_dummy_block_tables(self._block_tables.max_num_reqs)
         return tuple(
@@ -749,7 +737,7 @@ class PCPManager:
             out=self._local_block_tables,
             out_ptrs=self._local_block_table_ptrs,
         )
-        if self._attn_groups is not None:
+        if self._restore_idx_buffer is not None:
             batch = self.global_batch
             self._block_tables.gather_block_tables(batch.idx_mapping, batch.num_reqs)
         slot_mappings = self.prepare_slot_mappings()
@@ -771,7 +759,7 @@ class PCPManager:
 
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         assert self._gathered_kv_slot_mappings is not None
-        if self._attn_groups is not None:
+        if self._restore_idx_buffer is not None:
             assert self._global_batch_slot_mappings is not None
             self._global_batch_slot_mappings.fill_(PAD_SLOT_ID)
         self._gathered_kv_slot_mappings.fill_(PAD_SLOT_ID)

@@ -77,9 +77,16 @@ def test_dense_mlp_runs_locally_on_the_sequence_parallel_shard(
     )
 
 
-@pytest.mark.parametrize("use_sequence_parallel_moe", [True, False])
+@pytest.mark.parametrize(
+    "use_sequence_parallel_moe,pcp_size,reduce_results",
+    [(True, 1, False), (True, 2, True), (False, 1, True)],
+)
 def test_dense_layer_mlp_follows_the_sequence_parallel_layout(
-    monkeypatch, default_vllm_config, use_sequence_parallel_moe: bool
+    monkeypatch,
+    default_vllm_config,
+    use_sequence_parallel_moe,
+    pcp_size,
+    reduce_results,
 ):
     _fake_tensor_parallel_world(monkeypatch)
     monkeypatch.setattr(glm_model, "Glm5NextLinearAttention", _Attention)
@@ -98,7 +105,7 @@ def test_dense_layer_mlp_follows_the_sequence_parallel_layout(
         cache_config=None,
         quant_config=None,
         parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1,
+            prefill_context_parallel_size=pcp_size,
             use_sequence_parallel_moe=use_sequence_parallel_moe,
         ),
         kernel_config=SimpleNamespace(enable_jit_warmup=False),
@@ -107,7 +114,7 @@ def test_dense_layer_mlp_follows_the_sequence_parallel_layout(
     layer = glm_model.Glm5NextDecoderLayer(vllm_config, config, layer_idx=0)
 
     assert isinstance(layer.mlp, glm_model.Glm5NextMLP)
-    assert layer.self_attn.o_proj.reduce_results is not use_sequence_parallel_moe
+    assert layer.self_attn.o_proj.reduce_results is reduce_results
     if use_sequence_parallel_moe:
         _assert_runs_locally_on_shard(layer.mlp)
     else:

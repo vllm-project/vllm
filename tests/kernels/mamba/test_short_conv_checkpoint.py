@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -21,6 +22,29 @@ if not current_platform.is_cuda_alike():
     pytest.skip("ShortConv checkpoints need the Triton path", allow_module_level=True)
 
 DIM, L_CACHE, PREFIX = 64, 3, "short_conv"
+
+
+@pytest.fixture(autouse=True)
+def mock_dist():
+    with (
+        patch(
+            "vllm.model_executor.layers.linear.get_tensor_model_parallel_rank",
+            return_value=0,
+        ),
+        patch(
+            "vllm.model_executor.layers.linear.get_tensor_model_parallel_world_size",
+            return_value=1,
+        ),
+        patch(
+            "vllm.distributed.parallel_state.model_parallel_is_initialized",
+            return_value=True,
+        ),
+        patch(
+            "vllm.distributed.parallel_state.get_tp_group",
+            return_value=MagicMock(rank_in_group=0),
+        ),
+    ):
+        yield
 
 
 def _forward(layer, vllm_config, hidden, num_decodes, prefill_lens, slots, ckpt):
@@ -67,7 +91,7 @@ def conv_layout(request, monkeypatch):
 
 
 @pytest.mark.usefixtures("conv_layout")
-def test_prefill_exports_conv_window_at_checkpoint(dist_init):
+def test_prefill_exports_conv_window_at_checkpoint():
     """A checkpoint holds the conv state of the prefill stopped at its offset.
 
     A decode leads the batch, so the prefills' inputs start after its token.

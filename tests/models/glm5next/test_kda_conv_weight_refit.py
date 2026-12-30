@@ -45,12 +45,13 @@ def _kernel_view(conv1d: nn.Module) -> torch.Tensor:
 
 @pytest.fixture
 def conv1d(dist_init) -> nn.Module:
-    return kda._fused_qkv_conv1d(KERNEL, CHANNELS, 1, 0, prefix="conv1d")
+    return kda._fused_qkv_conv1d(KERNEL, CHANNELS, kda.get_tp_group(), prefix="conv1d")
 
 
 @pytest.mark.parametrize("tp_size, tp_rank", [(1, 0), (2, 1)])
 def test_fused_conv_loads_checkpoint_shards_in_qkv_order(dist_init, tp_size, tp_rank):
-    conv1d = kda._fused_qkv_conv1d(KERNEL, CHANNELS, tp_size, tp_rank, prefix="conv1d")
+    tp = SimpleNamespace(world_size=tp_size, rank_in_group=tp_rank)
+    conv1d = kda._fused_qkv_conv1d(KERNEL, CHANNELS, tp, prefix="conv1d")
     weights = _checkpoint_weights(seed=0)
     _load(conv1d, [w.view(CHANNELS, KERNEL) for w in weights[:1]] + weights[1:])
     expected = torch.cat([w.chunk(tp_size)[tp_rank] for w in weights])

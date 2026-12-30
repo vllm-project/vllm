@@ -495,21 +495,6 @@ def build_slot_mappings_by_layer(
     return slot_mappings_by_layer
 
 
-class PCPAttentionGroups:
-    """Keep KV group IDs stable even when a group contains both layouts."""
-
-    def __init__(self, groups: list[list[AttentionGroup]]) -> None:
-        self.source = groups
-        self.local_groups: list[list[AttentionGroup]] = [[] for _ in groups]
-        self.global_groups: list[list[AttentionGroup]] = [[] for _ in groups]
-        for i, group_list in enumerate(groups):
-            for group in group_list:
-                if group.backend.uses_global_pcp_batch:
-                    self.global_groups[i].append(group)
-                else:
-                    self.local_groups[i].append(group)
-
-
 def get_request_batch(batch: "InputBatch") -> "InputBatch":
     """Recurrent state follows original requests, including on idle ranks."""
     if batch.pcp is not None and batch.pcp.global_view is not None:
@@ -532,16 +517,12 @@ def build_attn_metadata_for_batch(
 ) -> dict[str, Any]:
     view = input_batch.pcp.global_view if input_batch.pcp is not None else None
     if view is not None:
-        groups = view.groups
-        if groups.source is not attn_groups:
-            # Profiling can omit recurrent layers.
-            groups = PCPAttentionGroups(attn_groups)
         local_metadata = _build_attn_metadata_for_view(
             input_batch,
             cudagraph_mode,
             block_tables,
             slot_mappings,
-            groups.local_groups,
+            attn_groups,
             kv_cache_config,
             capture_max_seq_len,
             ubatch_idx,
@@ -552,7 +533,6 @@ def build_attn_metadata_for_batch(
         input_batch = view.batch
         block_tables = view.block_tables
         slot_mappings = view.slot_mappings
-        attn_groups = groups.global_groups
 
     metadata = _build_attn_metadata_for_view(
         input_batch,
@@ -697,7 +677,17 @@ def build_attn_metadata(
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
-        groups = groups_with_metadata_builders(attn_groups[i])
+        if pcp is None:
+            groups = groups_with_metadata_builders(attn_groups[i])
+        else:
+            # A KV cache group can contain both local and global backends.
+            global_view = not pcp_partitioned
+            groups = [
+                group
+                for group in attn_groups[i]
+                if group.metadata_builders
+                and group.backend.uses_global_pcp_batch == global_view
+            ]
         if not groups:
             continue
         block_table = block_tables[i]

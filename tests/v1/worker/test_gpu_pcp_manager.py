@@ -11,10 +11,8 @@ from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
-from vllm.v1.attention.backends.mla.indexer import KpoolTailBackend
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops import pcp as attention_pcp
-from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
 from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -23,7 +21,6 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_c
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
-from vllm.v1.worker.utils import AttentionGroup
 
 
 def _copy_to_cpu(value, device=None, dtype=None, out=None):
@@ -37,6 +34,7 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=2,
+            decode_context_parallel_size=1,
             max_dcp_size=1,
             pipeline_parallel_size=1,
             dcp_comm_backend="ag_rs",
@@ -52,7 +50,9 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
     )
 
 
-def _make_capture_manager(block_table: torch.Tensor, *, pcp_rank=0, attn_groups=None):
+def _make_capture_manager(
+    block_table: torch.Tensor, *, pcp_rank=0, needs_global_view=False
+):
     block_tables = SimpleNamespace(
         input_block_tables=(block_table,),
         num_kv_cache_groups=1,
@@ -67,7 +67,7 @@ def _make_capture_manager(block_table: torch.Tensor, *, pcp_rank=0, attn_groups=
         max_num_reqs=4,
         max_num_tokens=8,
     )
-    manager.set_block_tables(block_tables, attn_groups)
+    manager.set_block_tables(block_tables, needs_global_view=needs_global_view)
     return manager, block_tables
 
 
@@ -113,13 +113,12 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
     PCPManager.validate_config(config, supports_mm_inputs=False)
 
 
-def test_validate_config_rejects_adaptive_verification():
+def test_pcp_allows_dspark_adaptive_verification():
     config = _make_config(CUDAGraphMode.NONE)
     config.speculative_config = fake_speculative_config(
         DSparkSpeculatorConfig, enable_adaptive_verification=True
     )
-    with pytest.raises(NotImplementedError, match="adaptive verification"):
-        PCPManager.validate_config(config, supports_mm_inputs=False)
+    PCPManager.validate_config(config, supports_mm_inputs=False)
 
 
 def test_sharded_decode_piecewise_graph_padding(monkeypatch):
@@ -331,13 +330,10 @@ def test_capture_uses_pcp_persistent_inputs():
 
 @pytest.mark.parametrize("pcp_rank", [0, 1])
 def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pcp_rank):
-    spec = AttentionSpec(
-        block_size=2, num_kv_heads=2, head_size=1, dtype=torch.bfloat16
-    )
     manager, _ = _make_capture_manager(
         torch.ones((4, 2), dtype=torch.int32),
         pcp_rank=pcp_rank,
-        attn_groups=[[AttentionGroup(KpoolTailBackend, ["tail"], spec, 0)]],
+        needs_global_view=True,
     )
     buffers = InputBuffers(4, 8, torch.device("cpu"))
     dummy = InputBatch.make_dummy(4, 4, buffers, max_query_len=1)

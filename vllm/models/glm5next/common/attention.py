@@ -16,6 +16,7 @@ from vllm.config import (
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -413,6 +414,10 @@ class Indexer(nn.Module):
         )
 
 
+class Glm5NextSparseMLA(MLAAttention):
+    supports_sparse_pcp_cudagraph = True
+
+
 class Glm5NextMLAAttention(nn.Module):
     def __init__(
         self,
@@ -595,6 +600,7 @@ class Glm5NextMLAAttention(nn.Module):
             indexer=self.indexer,
             indexer_rotary_emb=self.indexer_rope_emb,
             is_sparse=self.is_v32,
+            mla_attention_cls=Glm5NextSparseMLA if self.is_v32 else MLAAttention,
             topk_indices_buffer=topk_indices_buffer,
         )
 
@@ -615,7 +621,6 @@ class Glm5NextMLAAttention(nn.Module):
             fuse_qkv_rmsnorm=True,
             shardq_eligible=shardq_eligible,
         )
-        self.mla_attn.mla_attn.supports_sparse_pcp_cudagraph = self.is_v32
 
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor

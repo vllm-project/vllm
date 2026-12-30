@@ -1690,9 +1690,6 @@ def check_parallel_groups_used(
     pcp = {name: group.world_size for name, group in _PCP_BY_GROUP.items()}
     if parallel_config._pcp_attention_auto:
         pcp.pop("attention", None)
-    if parallel_config._mamba_group_auto:
-        tp.pop("mamba", None)
-        pcp.pop("mamba", None)
     model_dcp = parallel_config.decode_context_parallel_size
     dcp_sizes = parallel_config.decode_context_parallel_group_sizes
     dcp = {name: size for name, size in dcp_sizes.items() if size != model_dcp}
@@ -1835,6 +1832,13 @@ def get_eplb_group() -> GroupCoordinator:
 
 
 _PCP: GroupCoordinator | None = None
+_TP_PCP: GroupCoordinator | None = None
+
+
+def get_tp_pcp_group() -> GroupCoordinator:
+    """TP × PCP ranks within one pipeline stage for recurrent attention."""
+    assert _TP_PCP is not None, "TP × PCP group is not initialized"
+    return _TP_PCP
 
 
 def get_pcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
@@ -2346,24 +2350,14 @@ def initialize_model_parallel(
     assert _TP is None, "tensor model parallel group is already initialized"
     _TP = init_group("tp", tp_ranks, tp, use_message_queue_broadcaster=True)
     for group, size in parallel_config.tensor_parallel_group_sizes.items():
-        if size > tp:
-            # Flatten only the contiguous PCP x TP axes within this PP stage.
-            _TP_BY_GROUP[group] = init_group(f"tp.{group}", tp_ranks, size)
-        elif size < tp:
+        if size < tp:
             # Adjacent ranks hold the same shard within each DCP group.
             ranks = tp_ranks.reshape(-1, size, tp // size).transpose(1, 2)
             _TP_BY_GROUP[group] = init_group(
                 f"tp.{group}", ranks, size, use_device_communicator=False
             )
     for group, size in parallel_config.prefill_context_parallel_group_sizes.items():
-        if (
-            size == 1
-            and parallel_config.tensor_parallel_group_sizes.get(group, tp) > tp
-        ):
-            _PCP_BY_GROUP[group] = init_group(
-                f"pcp.{group}", tp_ranks, size, use_device_communicator=False
-            )
-        elif size > 1:
+        if size > 1:
             _PCP_BY_GROUP[group] = (
                 _TP if size == tp else init_group(f"pcp.{group}", tp_ranks, size)
             )
@@ -2456,6 +2450,19 @@ def initialize_model_parallel(
     global _PCP
     assert _PCP is None, "prefill context parallel group is already initialized"
     _PCP = init_group("pcp", pcp_ranks, prefill_context_model_parallel_size)
+    global _TP_PCP
+    if (
+        prefill_context_model_parallel_size > 1
+        and config.model_config is not None
+        and config.model_config.hf_text_config.model_type == "glm5_next_text"
+    ):
+        _TP_PCP = (
+            _PCP
+            if tp == 1
+            else init_group(
+                "tp_pcp", tp_ranks, tp * prefill_context_model_parallel_size
+            )
+        )
 
     # Build the pipeline model-parallel groups.
     global _PP
@@ -2717,7 +2724,10 @@ def destroy_model_parallel():
         _DCP.destroy()
     _DCP = None
 
-    global _PCP
+    global _PCP, _TP_PCP
+    if _TP_PCP is not None and _TP_PCP is not _PCP:
+        _TP_PCP.destroy()
+    _TP_PCP = None
     if _PCP:
         _PCP.destroy()
     _PCP = None

@@ -755,7 +755,8 @@ class DeepseekV32IndexerMetadata:
     block_table: torch.Tensor | None = None
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
-    pcp: PCPTokenLayout | None = None
+    # Request-ordered Kpool writes. Query fields retain their rank-local layout.
+    pcp_cache_write: tuple[PCPTokenLayout, torch.Tensor] | None = None
 
 
 @dataclass
@@ -2044,13 +2045,13 @@ class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             # Restore the compressed slots in the same order as K and gate.
             # Query metadata stays rank-local, including on idle ranks.
             num_tokens = pcp.num_tokens
-            metadata.slot_mapping = torch.index_select(
+            write_slots = torch.index_select(
                 metadata.slot_mapping,
                 0,
                 pcp.restore_indices[:num_tokens],
                 out=self.compressed_slot_mapping_buffer[:num_tokens],
             )
-            metadata.pcp = pcp
+            metadata.pcp_cache_write = (pcp, write_slots)
         return metadata
 
 

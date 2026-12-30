@@ -9,7 +9,6 @@ from pydantic import Field
 from vllm import envs
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
-from vllm.config.parallel import ParallelGroup
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -293,6 +292,11 @@ class Glm5NextModelConfig(VerifyAndUpdateConfig):
         from vllm.platforms import current_platform
 
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            spec = vllm_config.speculative_config
+            if spec is not None and spec.enable_adaptive_verification:
+                raise NotImplementedError(
+                    "GLM-5.3-Flash PCP does not support adaptive verification."
+                )
             compilation = vllm_config.compilation_config
             mode = compilation.cudagraph_mode
             # TODO(qcs): Support FULL graphs with local queries and global KDA state.
@@ -1487,15 +1491,6 @@ class MambaModelConfig(VerifyAndUpdateConfig):
         """
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
-
-        parallel = vllm_config.parallel_config
-        if (
-            parallel.prefill_context_parallel_size > 1
-            and ParallelGroup.MAMBA not in parallel.tensor_parallel_group_sizes
-            and ParallelGroup.MAMBA not in parallel.prefill_context_parallel_group_sizes
-        ):
-            parallel.set_mamba_group_sizes()
-            parallel._mamba_group_auto = True
 
         if cache_config.prefix_cache_retention_interval not in (0, None):
             raise ValueError(

@@ -40,16 +40,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        # TODO(qcs): Capture PCP + MTP draft prefill and subsequent decode steps.
-        # Prefill must use the same rank-local inputs at capture and replay.
-        hybrid_pcp = (
-            self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-            and self.vllm_config.model_config.is_hybrid
-        )
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
-            CUDAGraphMode.NONE if hybrid_pcp else cudagraph_mode,
+            cudagraph_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.vllm_config.uniform_decode_query_len
             ),

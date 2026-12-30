@@ -16,12 +16,15 @@ from vllm.config import (
     CompilationConfig,
     CUDAGraphMode,
     ParallelConfig,
-    ParallelGroup,
     SpeculativeConfig,
     set_current_vllm_config,
 )
 from vllm.config.parallel import GroupParallelConfig
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.models.config import (
     Glm5NextModelConfig,
     HybridAttentionMambaModelConfig,
@@ -35,6 +38,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     Glm5NextIndexerBackend,
     KpoolTailBackend,
 )
+from vllm.v1.attention.ops.pcp import pcp_causal_gather, pcp_causal_scatter
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -82,9 +86,45 @@ def hybrid_config(request):
     return config
 
 
+def test_projection_collectives_use_the_sharding_group(dist_init):
+    # The default TP group has only one rank. Both projections must use
+    # the two-rank stage group for their output collectives.
+    class StageGroup:
+        rank_in_group = 1
+        world_size = 2
+
+        @staticmethod
+        def all_gather(x, dim):
+            return torch.cat([torch.zeros_like(x), x], dim=dim)
+
+        @staticmethod
+        def all_reduce(x):
+            return x * 2
+
+    tp = StageGroup()
+    column = MergedColumnParallelLinear(
+        2, [4], bias=False, gather_output=True, tp_group=tp
+    )
+    row = RowParallelLinear(4, 2, bias=False, tp_group=tp)
+    for layer in (column, row):
+        layer.weight.data.fill_(1)
+        layer.quant_method.process_weights_after_loading(layer)
+    inputs = torch.ones(1, 2)
+    torch.testing.assert_close(column(inputs)[0], torch.tensor([[0.0, 0.0, 2.0, 2.0]]))
+    torch.testing.assert_close(row(inputs)[0], torch.tensor([[4.0, 4.0]]))
+
+
+def test_glm5next_pcp_rejects_adaptive_verification(hybrid_config):
+    hybrid_config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=3
+    )
+    hybrid_config.speculative_config.enable_adaptive_verification = True
+    with pytest.raises(NotImplementedError, match="adaptive verification"):
+        Glm5NextModelConfig.verify_and_update_config(hybrid_config)
+
+
 def test_hybrid_pcp_shards_state_within_each_stage(hybrid_config):
     pc = hybrid_config.parallel_config
-    assert pc.for_group(ParallelGroup.MAMBA) == GroupParallelConfig(4, 1, 1)
     assert pc.for_group(None) == GroupParallelConfig(2, 2, 1)
     assert pc.world_size == 8
     _, state = Glm5NextForCausalLM.get_mamba_state_shape_from_config(hybrid_config)
@@ -154,8 +194,7 @@ def _init_builders(state, groups):
     return kv
 
 
-def _prepare(state, local, tables=(), slots=None, mode=CUDAGraphMode.NONE):
-    groups = local.pcp.global_view.groups.source
+def _prepare(state, local, groups, tables=(), slots=None, mode=CUDAGraphMode.NONE):
     kv = _init_builders(state, groups)
     if slots is None:
         slots = torch.empty(0)
@@ -182,9 +221,9 @@ def _partition(state, batch, layers, rank=0, mode=CUDAGraphMode.NONE):
         [AttentionGroup(backend, [name], spec, i)]
         for i, (name, backend, spec) in enumerate(layers)
     ]
-    manager.set_block_tables(tables, groups)
+    manager.set_block_tables(tables, needs_global_view=True)
     local = manager.partition_batch(batch, desc)
-    return local, local.pcp.global_view, manager
+    return local, local.pcp.global_view, groups, manager
 
 
 @pytest.fixture
@@ -198,10 +237,10 @@ def default_state(hybrid_config, dist_init, monkeypatch):
 def test_global_tail_cache_does_not_require_prompt_rollback(default_state):
     runner = _make_runner({"tail": (32, 33)}, decode_query_len=4)
     device = torch.device("cpu")
-    _, view, runner.pcp_manager = _partition(
+    _, _, groups, runner.pcp_manager = _partition(
         default_state, InputBatch.make_dummy(1, 1, InputBuffers(2, 2, device)), [TAIL]
     )
-    kv = _init_builders(default_state, view.groups.source)
+    kv = _init_builders(default_state, groups)
     runner.has_mamba_layers = kv.has_mamba_layers
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens = {"tail": 4}
@@ -217,11 +256,12 @@ def test_tail_writes_use_global_requests_without_mamba(default_state, rank):
     device = torch.device("cpu")
     batch = InputBatch.make_dummy(1, 1, InputBuffers(2, 2, device), max_query_len=1)
     batch.positions.fill_(9)
-    local, view, _ = _partition(default_state, batch, [TAIL], rank=rank)
+    local, view, groups, _ = _partition(default_state, batch, [TAIL], rank=rank)
     view.block_tables[0][:, 0] = 5
     tail = _prepare(
         default_state,
         local,
+        groups,
         (torch.zeros(1, 1, dtype=torch.int32),),
         torch.full((1, 2), -1),
     )["tail"]
@@ -235,17 +275,17 @@ def test_kda_idle_rank_updates_global_state(hybrid_config, state):
     batch = InputBatch.make_dummy(
         1, 1, InputBuffers(2, 2, device), max_query_len=1, is_padding=False
     )
-    local, ctx, _ = _partition(state, batch, [KDA], rank=1)
+    local, ctx, groups, _ = _partition(state, batch, [KDA], rank=1)
     ctx.block_tables[0].fill_(8)
     ctx.slot_mappings.fill_(-1)
-    metadata = _prepare(state, local)
+    metadata = _prepare(state, local, groups)
     assert metadata["kda"].non_spec_state_indices_tensor.tolist() == [8]
     assert metadata["kda"].non_spec_query_start_loc.tolist() == [0, 1]
 
     with set_forward_context(metadata, hybrid_config):
-        rows = torch.ops.vllm.pcp_causal_gather(torch.full((1, 2), 7.0), 2, "kda")
+        rows = pcp_causal_gather(torch.full((1, 2), 7.0), 2, "kda")
         assert rows[0].tolist() == [7, 7]
-        assert torch.ops.vllm.pcp_causal_scatter(rows, 2, "kda").tolist() == [[0, 0]]
+        assert pcp_causal_scatter(rows, 2, "kda").tolist() == [[0, 0]]
 
 
 def _hybrid_batch(requests, drafts=None, decode_query_len=4):
@@ -294,10 +334,10 @@ def test_pcp_prompt_tail_uses_rollback_states(state, prefix_hit):
     batch = _hybrid_batch(
         {"D": (16, 16, 4), "T": (32, 33, 4) if prefix_hit else (0, 1, 1)}, drafts
     )
-    local, ctx, _ = _partition(state, batch, [KDA])
+    local, ctx, groups, _ = _partition(state, batch, [KDA])
     ctx.block_tables[0].copy_(torch.arange(4, 12).view(2, 4))
     state.num_accepted_tokens_gpu[:2] = torch.tensor([4, 1])
-    kda = _prepare(state, local)["kda"]
+    kda = _prepare(state, local, groups)["kda"]
     if prefix_hit:
         assert kda.spec_query_start_loc.tolist() == [0, 4, 8]
         assert kda.spec_state_indices_tensor[1].tolist() == [8, 9, 10, 11]
@@ -334,14 +374,13 @@ def test_piecewise_pcp_updates_only_live_global_rows(state, monkeypatch):
     buffers = InputBuffers(4, 8, torch.device("cpu"))
     batch = InputBatch.make_dummy(3, 4, buffers, uniform_token_count=1)
     mode = CUDAGraphMode.PIECEWISE
-    local, ctx, manager = _partition(state, batch, [KDA, INDEX], mode=mode)
+    local, ctx, groups, manager = _partition(state, batch, [KDA, INDEX], mode=mode)
     local_tables = manager.get_dummy_block_tables(2)
     local_slots = manager.get_dummy_slot_mappings(4)
     ctx.block_tables[0][:, 0] = torch.tensor([4, 5, 6])
     local_slots[1, :2] = torch.tensor([16, 24])
     local_tables[1][:, 0] = torch.tensor([4, 6])
 
-    groups = ctx.groups.source
     kv = _init_builders(state, groups)
     # A profile pass skips KDA without dropping it from subsequent forwards.
     profile = state.prepare_attn(
@@ -350,13 +389,15 @@ def test_piecewise_pcp_updates_only_live_global_rows(state, monkeypatch):
     assert set(profile) == {"index"}
     metadata = state.prepare_attn(local, mode, local_tables, local_slots, groups, kv)
     kda, indexer = metadata["kda"], metadata["index"]
-    assert kda.pcp is indexer.pcp is ctx.layout
+    layout, write_slots = indexer.pcp_cache_write
+    assert kda.pcp is layout is ctx.layout
     assert indexer.num_decode_tokens == 2
     assert indexer.block_table[:, 0].tolist() == [8, 12]
     assert kda.num_actual_tokens == 3
     assert kda.non_spec_query_start_loc.tolist() == [0, 1, 2, 3]
     assert kda.non_spec_state_indices_tensor.tolist() == [4, 5, 6]
-    assert indexer.slot_mapping.tolist() == [4, 5, 6]
+    assert indexer.slot_mapping.shape == local_slots[1].shape
+    assert write_slots.tolist() == [4, 5, 6]
 
 
 @pytest.fixture
@@ -436,7 +477,7 @@ def test_kpool_writes_on_idle_rank(
             # Async scheduling has yet to account for three rejected drafts.
             batch.seq_lens_cpu_upper_bound[order.index("D")] += 3
         start += count
-        local, ctx, _ = _partition(state, batch, [INDEX, TAIL], rank=7)
+        local, ctx, groups, _ = _partition(state, batch, [INDEX, TAIL], rank=7)
         ctx.block_tables[1][:, 0] = batch.idx_mapping + 1
         assert batch.req_ids == list(order)
         # Encode request and position in each key. Simulate the other ranks'
@@ -450,6 +491,7 @@ def test_kpool_writes_on_idle_rank(
         metadata = _prepare(
             state,
             local,
+            groups,
             (torch.zeros(1, 1, dtype=torch.int32),) * 2,
             torch.full((2, len(packet)), -1),
         )

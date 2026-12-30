@@ -770,7 +770,18 @@ def _init_parallel_groups(monkeypatch, config):
 
     pc = config.parallel_config
     world_size = pc.world_size
-    for name in ("_TP", "_ETP", "_ENGRAM_DP", "_DCP", "_PCP", "_PP", "_DP"):
+    for name in (
+        "_TP",
+        "_TP_PCP",
+        "_PP_SINGLE_STAGE",
+        "_PP_BROADCAST",
+        "_ETP",
+        "_ENGRAM_DP",
+        "_DCP",
+        "_PCP",
+        "_PP",
+        "_DP",
+    ):
         monkeypatch.setattr(parallel_state, name, None)
     monkeypatch.setattr(parallel_state, "_EP", None)
     monkeypatch.setattr(parallel_state, "_EPLB", None)
@@ -793,6 +804,7 @@ def _init_parallel_groups(monkeypatch, config):
     monkeypatch.setattr(parallel_state, "init_model_parallel_group", make_group)
     with set_current_vllm_config(config):
         parallel_state.initialize_model_parallel(
+            pipeline_model_parallel_size=pc.pipeline_parallel_size,
             tensor_model_parallel_size=pc.tensor_parallel_size,
             prefill_context_model_parallel_size=pc.prefill_context_parallel_size,
             decode_context_model_parallel_size=pc.decode_context_parallel_size,
@@ -802,30 +814,28 @@ def _init_parallel_groups(monkeypatch, config):
     return groups
 
 
-@pytest.mark.parametrize("override", [None, "tp", "pcp"])
-def test_unused_mamba_parallel_group(monkeypatch, override):
+@pytest.mark.parametrize("tp", [1, 2])
+def test_kda_group_stays_within_pipeline_stage(monkeypatch, tp):
     from tests.config_utils import create_test_vllm_config
-    from vllm.distributed.parallel_state import check_parallel_groups_used
-    from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
+    from vllm.distributed.parallel_state import get_tp_pcp_group
 
     config = create_test_vllm_config()
+    monkeypatch.setattr(
+        config.model_config.hf_text_config, "model_type", "glm5_next_text"
+    )
     config.parallel_config = ParallelConfig(
         distributed_executor_backend="mp",
-        tensor_parallel_size=2,
+        tensor_parallel_size=tp,
+        pipeline_parallel_size=2,
         prefill_context_parallel_size=2,
-        tensor_parallel_group_sizes={"mamba": 4} if override == "tp" else {},
-        prefill_context_parallel_group_sizes={"mamba": 1} if override == "pcp" else {},
     )
-    HybridAttentionMambaModelConfig.verify_and_update_config(config)
     groups = _init_parallel_groups(monkeypatch, config)
-    assert groups["tp.mamba"] == [[0, 1, 2, 3]]
-    assert groups["pcp.mamba"] == [[0], [1], [2], [3]]
-    model = torch.nn.Identity()
-    if override is None:
-        check_parallel_groups_used(model, config.parallel_config)
-    else:
-        with pytest.raises(ValueError, match="No layer uses -tp.mamba 4"):
-            check_parallel_groups_used(model, config.parallel_config)
+    size = 2 * tp
+    assert get_tp_pcp_group().ranks == list(range(size))
+    assert groups["pcp" if tp == 1 else "tp_pcp"] == [
+        list(range(size)),
+        list(range(size, 2 * size)),
+    ]
 
 
 if __name__ == "__main__":

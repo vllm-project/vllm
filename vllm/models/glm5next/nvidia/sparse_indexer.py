@@ -128,17 +128,30 @@ def _write_kpool_cache(
 ) -> None:
     """Update pools and tails in request order before scoring local queries."""
     tail_slots = tail.slot_mapping if tail is not None else None
-    slots = metadata.slot_mapping
-    pcp = metadata.pcp
-    if pcp is not None:
+    if metadata.pcp_cache_write is not None:
         # Every rank participates, including ranks with no local queries.
-        packet = pcp.gather(torch.cat((k, gate), dim=-1))
+        layout, slots = metadata.pcp_cache_write
+        packet = layout.gather(torch.cat((k, gate), dim=-1))
         # The tail kernel expects packed rows, not strided column slices.
         k, gate = (x.contiguous() for x in packet[: slots.numel()].chunk(2, dim=-1))
         positions = tail.positions if tail is not None else None
         ndecode = tail.num_decode_tokens if tail is not None else 0
+        if ndecode:
+            assert tail is not None
+            num_requests = tail.num_decodes
+            width = tail.max_decode_len
+            lens = tail.decode_lens
     else:
+        slots = metadata.slot_mapping
         ndecode = metadata.num_decode_tokens
+        if ndecode:
+            decode = metadata.decode
+            assert decode is not None and decode.per_req_decode_lens is not None
+            lens = decode.per_req_decode_lens
+            width = decode.write_max_decode_len
+            num_requests = lens.numel()
+            if decode.decode_is_uniform and ndecode == num_requests * width:
+                lens = None
 
     if ndecode < slots.numel():
         prefill = slice(ndecode, slots.numel())
@@ -165,23 +178,7 @@ def _write_kpool_cache(
         return
 
     # Restore request boundaries after flattened speculative verification.
-    if pcp is not None:
-        assert tail is not None
-        num_requests = tail.num_decodes
-        width = tail.max_decode_len
-        lens = tail.decode_lens
-        uniform = lens is None
-    else:
-        decode = metadata.decode
-        assert decode is not None and decode.per_req_decode_lens is not None
-        lens = decode.per_req_decode_lens
-        width = decode.write_max_decode_len
-        num_requests = lens.numel()
-        uniform = decode.decode_is_uniform and ndecode == num_requests * width
-    indices = None
-    if not uniform:
-        assert lens is not None
-        indices = _build_decode_gather_indices(lens, width)
+    indices = None if lens is None else _build_decode_gather_indices(lens, width)
 
     def group(x: torch.Tensor, pad: int = -1) -> torch.Tensor:
         x = x[:ndecode]
