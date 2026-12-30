@@ -9,7 +9,9 @@ state and uses a background thread to execute batch_lookup() calls.
 
 Locking design
 --------------
-There is no explicit lock.  Thread safety is achieved by ownership:
+There is no explicit lock.  During normal operation, the following ownership
+rules apply.  Once other manager callers have stopped, shutdown() can call
+reset() without holding the manager lock.
 
 * _lookup_state, _req_keys, and _lookup_batch are owned by whichever thread
   holds the OffloadingManager lock.  lookup(), flush(), cleanup(), and reset()
@@ -19,19 +21,25 @@ There is no explicit lock.  Thread safety is achieved by ownership:
   the manager lock, so the accesses stay serialized.
 
 * _lookup_queue is written by the scheduler (flush → put_nowait, one item
-  per step) and read by the background thread (get).  queue.Queue is
-  thread-safe.
+  per step) and read by the background thread (get).  reset() also empties
+  it under the manager lock.  queue.SimpleQueue is thread-safe.
 
 * _pending_results is written by the background thread (put) and read by
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
   thread-safe by design.
 
+* _first_live_generation is written by reset() under the manager lock and
+  read by the background thread without it.  A stale read only costs an
+  extra probe, whose results drain_results() discards.
+
 lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
 the entire batch as a single queue item so the background thread sees one
 batch per step.
-Results are drained on the first lookup after each flush, at flush(), and
-after worker shutdown. In-flight lookups with no remaining request references
+Results are drained on the first lookup after each flush and at flush().
+Shutdown clears cached verdicts and pending probes before joining the worker,
+then drains and discards any remaining results.
+In-flight lookups with no remaining request references
 are retained until drained or reset, allowing new requests to share
 the same probe; a successful store drops such an orphan instead (see
 mark_present()).
@@ -40,7 +48,8 @@ mark_present()).
 import queue
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -100,15 +109,17 @@ class AsyncLookupManager(ABC):
         # Results from an older state must not be applied after cleanup removes
         # and recreates a key.
         self._next_generation = 0
+        # Probes with an older generation were queued before the last reset().
+        self._first_live_generation = 0
 
-        # Accumulates (key, req_context, generation) triples during lookup().
+        # Accumulates (key, req_id, generation) triples during lookup().
         # Flushed as one queue item per step by flush().
-        self._lookup_batch: list[tuple[OffloadKey, ReqContext, int]] = []
+        self._lookup_batch: list[tuple[OffloadKey, str, int]] = []
 
         # Scheduler → worker: one full step's batch per item.
         # None is used as a shutdown sentinel.
         self._lookup_queue: queue.SimpleQueue[
-            list[tuple[OffloadKey, ReqContext, int]] | None
+            list[tuple[OffloadKey, str, int]] | None
         ] = queue.SimpleQueue()
 
         # Worker → scheduler: completed request-group result batches.
@@ -127,9 +138,7 @@ class AsyncLookupManager(ABC):
         self._thread.start()
 
     @abstractmethod
-    def batch_lookup(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
         """Check whether a batch of blocks exist in this tier.
 
         Called from the worker thread — must be synchronous and must not
@@ -144,28 +153,38 @@ class AsyncLookupManager(ABC):
     # Scheduler-thread API
     # ------------------------------------------------------------------
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[bool | None]:
         """Non-blocking lookup called from the scheduler thread.
 
+        New keys join this step's probe batch; known keys return their
+        cached verdict. The worker groups new keys by request ID without
+        retaining the request context.
+
         Returns:
-            True  — block is present in this tier.
-            False — block is not present in this tier.
-            None  — result not yet available; retry next step.
+            One result per key, in order: True if the block is present in
+            this tier, False if it is not, None while its probe is
+            outstanding (retry next step).
 
         """
         if self._need_to_drain:
             self.drain_results()
             self._need_to_drain = False
         req_id = req_context.req_id
-        state = self._lookup_state.get(key)
-        if state is None:
-            state = LookupState(generation=self._next_generation)
-            self._next_generation += 1
-            self._lookup_state[key] = state
-            self._lookup_batch.append((key, req_context, state.generation))
-        state.request_ids.add(req_id)
-        self._req_keys.setdefault(req_id, set()).add(key)
-        return state.result
+        results: list[bool | None] = []
+        req_keys = self._req_keys.setdefault(req_id, set())
+        for key in keys:
+            state = self._lookup_state.get(key)
+            if state is None:
+                state = LookupState(generation=self._next_generation)
+                self._next_generation += 1
+                self._lookup_state[key] = state
+                self._lookup_batch.append((key, req_id, state.generation))
+            state.request_ids.add(req_id)
+            req_keys.add(key)
+            results.append(state.result)
+        return results
 
     def flush(self) -> None:
         """Post this step's accumulated keys to the worker thread.
@@ -181,13 +200,14 @@ class AsyncLookupManager(ABC):
         batch = self._lookup_batch
         self._lookup_batch = []
         in_flight_batch = []
-        for key, req_context, generation in batch:
+        for entry in batch:
+            key, _, generation = entry
             state = self._lookup_state.get(key)
             if state is None or state.generation != generation:
                 continue
             assert state.phase is LookupPhase.PENDING
             state.phase = LookupPhase.IN_FLIGHT
-            in_flight_batch.append((key, req_context, generation))
+            in_flight_batch.append(entry)
         if in_flight_batch:
             self._lookup_queue.put(in_flight_batch)
 
@@ -259,8 +279,8 @@ class AsyncLookupManager(ABC):
             if not state.request_ids:
                 del self._lookup_state[key]
                 continue
-            # Generations are opaque identity tokens compared for equality
-            # only, so bumping one key cannot affect another key's results.
+            # Results match on the exact generation, so bumping one key
+            # cannot affect another key's results.
             state.generation = self._next_generation
             self._next_generation += 1
             state.result = True
@@ -284,9 +304,16 @@ class AsyncLookupManager(ABC):
         self._lookup_state.clear()
         self._req_keys.clear()
         self._lookup_batch.clear()
+        self._first_live_generation = self._next_generation
+        while True:
+            try:
+                self._lookup_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def shutdown(self) -> None:
-        """Stop the worker thread and drain completed lookups."""
+        """Discard pending probes and wait for the active lookup to finish."""
+        self.reset()
         self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
         self._thread.join()
         self.drain_results()
@@ -300,31 +327,32 @@ class AsyncLookupManager(ABC):
             pending = self._lookup_queue.get()
             if pending is None:
                 break
+            self._process_batch(pending)
+            # Drop the batch before blocking on the next queue read.
+            del pending
 
-            # Group by req_id.
-            batches: dict[str, tuple[ReqContext, list[tuple[OffloadKey, int]]]] = {}
-            for key, req_context, generation in pending:
-                req_id = req_context.req_id
-                if req_id not in batches:
-                    batches[req_id] = (req_context, [])
-                batches[req_id][1].append((key, generation))
+    def _process_batch(self, pending: list[tuple[OffloadKey, str, int]]) -> None:
+        batches: dict[str, list[tuple[OffloadKey, int]]] = defaultdict(list)
+        for key, req_id, generation in pending:
+            batches[req_id].append((key, generation))
 
-            if not batches:
+        for entries in batches.values():
+            # reset() clears _lookup_batch, so a batch never mixes generations
+            # from before and after a reset. One entry represents the group.
+            if entries[0][1] < self._first_live_generation:
                 continue
+            keys = [key for key, _ in entries]
+            try:
+                hits = list(self.batch_lookup(keys))
+            except Exception as exc:
+                logger.warning(
+                    "batch_lookup failed on tier %s for %d keys: %s",
+                    self._tier_type,
+                    len(keys),
+                    exc,
+                )
+                hits = [False] * len(keys)
 
-            for req_context, entries in batches.values():
-                keys = [key for key, _ in entries]
-                try:
-                    hits = list(self.batch_lookup(keys, req_context))
-                except Exception as exc:
-                    logger.warning(
-                        "batch_lookup failed on tier %s for %d keys: %s",
-                        self._tier_type,
-                        len(keys),
-                        exc,
-                    )
-                    hits = [False] * len(keys)
-
-                # Post each completed request group before processing the next
-                # group. The lists are not modified after they are enqueued.
-                self._pending_results.put((entries, hits))
+            # Post each completed request group before processing the next
+            # group. The lists are not modified after they are enqueued.
+            self._pending_results.put((entries, hits))

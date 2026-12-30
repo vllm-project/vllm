@@ -34,6 +34,7 @@ from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -141,10 +142,14 @@ class OffloadingConnectorWorker:
                 unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
-        # slots of the only segment. Offload the whole slot as one transfer region.
+        # slots of the only segment. In direct mode, offload the whole slot as
+        # one transfer region; canonical mode keeps per-layer refs so each layer
+        # maps into its own canonical page.
+        canonical_layout = self.spec.config.canonical_layout
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
-        if len(segments) == 1 and len(pages) > 1:
+        is_packed = len(segments) == 1 and len(pages) > 1
+        if is_packed and not canonical_layout:
             (segment,) = segments
             stride = segment.block_stride
             packed = memory.span_view(
@@ -160,15 +165,21 @@ class OffloadingConnectorWorker:
 
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
-        # Layers that alias the same bytes (cache groups overlay each other) have
-        # equal spans and share one transfer region.
-        aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(
-            list
-        )
-        for layer_name in tensors_per_block:
-            aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
+        # Keep per-layer tensors for packed canonical caches so groups with
+        # different page sizes can reset row offsets independently. Non-packed
+        # layouts keep aliased tensors so existing canonical row offsets stay
+        # unchanged.
+        if is_packed and canonical_layout:
+            tensor_groups = [[layer_name] for layer_name in tensors_per_block]
+        else:
+            aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(
+                list
+            )
+            for layer_name in tensors_per_block:
+                aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
+            tensor_groups = list(aliased_layers.values())
 
-        for tensor_layer_names in aliased_layers.values():
+        for tensor_layer_names in tensor_groups:
             first_layer_name = tensor_layer_names[0]
             for tensor in tensors_per_block[first_layer_name]:
                 block_tensors.append(CanonicalKVCacheTensor(tensor, tensor.shape[1]))
@@ -203,6 +214,7 @@ class OffloadingConnectorWorker:
         canonical_kv_caches = CanonicalKVCaches(
             tensors=block_tensors,
             group_data_refs=group_data_refs,
+            packed=is_packed,
         )
 
         self._init_worker(canonical_kv_caches)
@@ -223,6 +235,15 @@ class OffloadingConnectorWorker:
                 continue
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
+
+        if (
+            kv_connector_metadata.store_jobs
+            and StoreTrigger.ON_PREEMPTION in self.spec.store_triggers
+        ):
+            # Remaining preemption stores already have computed KV; queue them
+            # so the drain below submits them after any compute waits.
+            self.prepare_store_kv(kv_connector_metadata)
+            kv_connector_metadata.store_jobs.clear()
 
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
@@ -289,9 +310,10 @@ class OffloadingConnectorWorker:
                 # Gate before queueing: no _unsubmitted_store_jobs entry.
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
-            # NOTE(orozery): defer the store to the beginning of the next
-            # engine step, so that offloading starts AFTER transfers related
-            # to token sampling, thereby avoiding delays to token generation.
+            # NOTE(orozery): ON_COMPUTE stores are deferred to the beginning of
+            # the next engine step so offloading starts AFTER transfers related
+            # to token sampling; ON_PREEMPTION stores queued from
+            # handle_preemptions() drain in the same step after compute waits.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
                 _StoreJob(job_id, entry.src_spec, entry.dst_spec)

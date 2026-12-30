@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.params import (
     ChatParams,
+    RawChatParams,
     map_reasoning_effort,
+    validate_chat_template_type,
     validate_reasoning_effort_map,
 )
 
@@ -41,10 +43,11 @@ class ChatTemplateConfig:
         reasoning_effort_map: dict[str, str] | None = None,
         raw_chat_template: str | None = None,
     ) -> None:
-        from vllm.renderers.chat_utils.chat_template import (
-            load_chat_template,
-            validate_chat_template,
-        )
+        if default_chat_template_kwargs:
+            default_chat_template_kwargs = default_chat_template_kwargs.copy()
+            nested = default_chat_template_kwargs.pop("chat_template", None)
+            if chat_template is None:
+                chat_template = nested
 
         self.chat_template_content_format = chat_template_content_format
         self.trust_request_chat_template = trust_request_chat_template
@@ -53,10 +56,12 @@ class ChatTemplateConfig:
         self.raw_chat_template = raw_chat_template
 
         if isinstance(chat_template, Path):
+            from vllm.renderers.chat_utils.chat_template import load_chat_template
+
             template = load_chat_template(chat_template)
             assert template is not None
             chat_template = LiteralChatTemplate(template)
-        validate_chat_template(chat_template, check_path=False)
+        validate_chat_template_type(chat_template)
         self.chat_template = chat_template
         self._validate_content_format(self.chat_template_content_format)
 
@@ -113,11 +118,7 @@ class ChatTemplateConfig:
         return map_reasoning_effort(effort, self.reasoning_effort_map)
 
     def to_chat_params(self) -> ChatParams:
-        return ChatParams(
-            chat_template=self.chat_template,
-            chat_template_content_format=self.chat_template_content_format,
-            chat_template_kwargs=self.default_chat_template_kwargs or {},
-        )
+        return RawChatParams().resolve(self)
 
 
 @dataclass(slots=True)
