@@ -481,6 +481,19 @@ class FusedTopKBiasRouter(BaseRouter):
             has_e_score_bias=True,
         )
 
+    def plain_topk_bias(self) -> torch.Tensor | None:
+        plain = (
+            self.scoring_func == "sqrtsoftplus"
+            and self.renormalize
+            and self._hash_indices_table is None
+            and self.bias_vl is None
+            and self.num_fused_shared_experts == 0
+            and self.capture_fn is None
+            and self.eplb_state is None
+            and self._routing_replay_out is None
+        )
+        return self.e_score_correction_bias if plain else None
+
     def _compute_routing(
         self,
         hidden_states: torch.Tensor,

@@ -58,6 +58,11 @@ class FusedMoERouter(PluggableLayer, ABC):
     ) -> torch.Tensor | None:
         return e_score_correction_bias
 
+    def plain_topk_bias(self) -> torch.Tensor | None:
+        """The bias, if routing does nothing but renormalize the top-k of
+        sqrt(softplus(logits)) + bias, so that a kernel may do it instead."""
+        return None
+
     @abstractmethod
     def _select_experts(
         self,

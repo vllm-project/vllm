@@ -48,7 +48,9 @@ from vllm.v1.worker.ubatching import (
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
-    pass
+    from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
+        FusedMoERouter,
+    )
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -989,6 +991,21 @@ class FusedMoEExpertsModular(FusedMoEExperts):
     @staticmethod
     def is_monolithic() -> bool:
         return False
+
+    # Up to how many tokens to run the shared experts beside these, unless
+    # VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD is set.
+    shared_experts_stream_tokens: int = 0
+
+    def apply_from_logits(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        router_logits: torch.Tensor,
+        router: "FusedMoERouter",
+    ) -> torch.Tensor | None:
+        """Route and run the experts in one go. None if this router or batch cannot."""
+        return None
 
     def moe_problem_size(
         self,

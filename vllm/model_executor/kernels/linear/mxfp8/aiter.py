@@ -18,10 +18,12 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
+    kMxfp8Static,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
+from .emulation import EmulationMxfp8LinearKernel
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 logger = init_logger(__name__)
@@ -151,6 +153,104 @@ def _monokernel_enabled() -> bool:
 
     config = get_current_vllm_config_or_none()
     return config is not None and config.kernel_config.monokernel
+
+
+def _sharded_experts() -> bool:
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return False
+    parallel = config.parallel_config
+    ranks = parallel.data_parallel_size * parallel.prefill_context_parallel_size
+    return ranks * parallel.tensor_parallel_size > 1
+
+
+class AiterAsmMxfp8LinearKernel(Mxfp8LinearKernel):
+    """MXFP8 weights times BF16 activations on aiter's precompiled `gemm_w8a16`
+    (gfx942), for the shapes it has. The weight stays MXFP8 in memory. A weight the
+    kernels cannot hold is dequantized at load, as by the emulation kernel.
+    """
+
+    backend = "aiter"
+
+    def __init__(self, config: Mxfp8LinearLayerConfig) -> None:
+        super().__init__(config)
+        self.fallback = EmulationMxfp8LinearKernel(config)
+
+    @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        return None
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls, weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> bool:
+        return weight_key == kMxfp8Static and activation_key in (None, kMxfp8Dynamic)
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not current_platform.is_rocm():
+            return False, "AITER is only supported on ROCm"
+        if envs.VLLM_BATCH_INVARIANT:
+            return False, "the order of the sums depends on the batch"
+        if not rocm_aiter_ops.is_linear_enabled():
+            return False, "AITER linear is disabled or not supported"
+        return True, None
+
+    @classmethod
+    def can_implement(cls, config: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if config.bmm_batch_size is not None:
+            return False, "batched MXFP8 GEMM is not supported"
+        if _monokernel_enabled():
+            return False, "--monokernel makes its own copies of the weights"
+        try:
+            from aiter.ops.asm.gemm_w8a16 import gemm_w8a16_supports
+        except ImportError:
+            return False, "installed aiter has no gemm_w8a16 kernels"
+        N, K = config.weight_shape
+        if not gemm_w8a16_supports(N, K):
+            return False, f"AITER has no gemm_w8a16 kernels for N={N}, K={K}"
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import _is_mi300x
+
+        if not _aiter_backend_forced() and (not _is_mi300x() or _sharded_experts()):
+            return False, "measured on MI300X with unsharded experts only"
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = layer.weight.data.contiguous()
+        N, K = weight.shape
+        scale = layer.weight_scale.data[:N, : K // MXFP8_BLOCK_SIZE].contiguous()
+        blocks = scale.view(torch.uint8).view(-1, MXFP8_BLOCK_SIZE, scale.shape[1])
+        fits = (blocks == blocks[:, :1]) & (blocks >= 16) & (blocks <= 134)
+        nan = (weight.view(torch.uint8) & 127) == 127
+        if nan.any() or not fits.all():
+            logger.warning_once(
+                "MXFP8 weights are out of range for aiter's gemm_w8a16; "
+                "dequantizing these layers."
+            )
+            return self.fallback.process_weights_after_loading(layer)
+        replace_parameter(layer, "weight", weight)
+        replace_parameter(layer, "weight_scale", scale)
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if layer.weight.element_size() != 1 or x.dtype != torch.bfloat16:
+            return self.fallback.apply_weights(layer, x, bias)
+        from aiter.ops.asm.gemm_w8a16 import gemm_w8a16
+
+        rows = x.reshape(-1, x.shape[-1]).contiguous()
+        out = gemm_w8a16(rows, layer.weight, layer.weight_scale)
+        out = out.view(*x.shape[:-1], out.shape[-1])
+        return out if bias is None else out + bias
 
 
 class AiterTritonMxfp8LinearKernel(Mxfp8LinearKernel):
