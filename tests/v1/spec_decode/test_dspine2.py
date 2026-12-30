@@ -598,6 +598,67 @@ def test_draft_mlp_keeps_fp32_activation():
     torch.testing.assert_close(_mlp(x, gate_up, down), expected, rtol=0, atol=0)
 
 
+def test_minimal_spine_hop_reads_top16_core_embeddings():
+    import torch.nn.functional as F
+
+    model = object.__new__(Qwen4DSpine2DraftModel)
+    model.eps = 1e-6
+    model.speculator_config_class = DSpine2SpeculatorConfig
+    hidden, bsz, core_k = 4, 3, 4096
+    rng = torch.Generator().manual_seed(23)
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=rng).bfloat16()
+
+    model.qsp_hops = [
+        {
+            "read_norm_w": torch.ones(hidden, dtype=torch.bfloat16),
+            "w_read_gd": randn(4, hidden),
+            "read_up_w": randn(hidden, 2),
+            "beta": torch.tensor(2.0),
+            "emb_norm_w": torch.ones(hidden, dtype=torch.bfloat16),
+            "state_norm_w": torch.ones(hidden, dtype=torch.bfloat16),
+            "w_q_spine": randn(512, hidden),
+            "w_kv_spine": randn(1024, hidden),
+            "write_proj": randn(hidden, 512),
+            "write_scale": torch.tensor(0.1),
+        }
+    ]
+    model.lm_head_core = randn(core_k, hidden)
+    model.emb_core = randn(core_k, hidden)
+    positions = torch.arange(bsz)
+    dist = (positions[:, None] - positions).clamp_min(0).float()
+    slopes = -0.25 * 2 ** (torch.arange(8, dtype=torch.float32) / 7)
+    model.qsp_alibi = slopes[:, None, None] * dist
+    h = randn(1, bsz, hidden)
+    raw_e_a = randn(1, hidden)
+
+    hop = model.qsp_hops[0]
+    sender = _rmsnorm(h[:, :-1], hop["read_norm_w"], model.eps).reshape(
+        bsz - 1, hidden
+    )
+    h_q = sender + _mlp(sender, hop["w_read_gd"], hop["read_up_w"])
+    selected = set(
+        F.linear(h_q, model.lm_head_core)
+        .float()
+        .topk(DSpine2SpeculatorConfig.qsp_top_m, dim=-1)
+        .indices.flatten()
+        .tolist()
+    )
+    out = model._qsp_hop_minimal(0, h, raw_e_a)[0]
+    assert out.shape == h.shape and out.dtype == torch.bfloat16
+
+    saved = model.emb_core.clone()
+    excluded = [i for i in range(core_k) if i not in selected]
+    model.emb_core[excluded] = 0
+    torch.testing.assert_close(
+        model._qsp_hop_minimal(0, h, raw_e_a)[0], out, rtol=0, atol=0
+    )
+    model.emb_core = saved
+    model.emb_core[next(iter(selected))] += 1
+    assert not torch.equal(model._qsp_hop_minimal(0, h, raw_e_a)[0], out)
+
+
 def test_minimal_spine_rounds_probs_to_bf16_before_embedding():
     import torch.nn.functional as F
 
