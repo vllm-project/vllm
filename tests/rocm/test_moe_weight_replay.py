@@ -53,14 +53,6 @@ HIDDEN_SIZE = 256
 INTERMEDIATE_SIZE = 256
 
 
-def _moe_topk_softmax_available() -> bool:
-    try:
-        importlib.import_module("vllm._moe_C_stable_libtorch")
-    except ImportError:
-        return False
-    return hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "topk_softmax")
-
-
 def _set_backend_env(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
     monkeypatch.setenv("VLLM_ROCM_MOE_PADDING", "1")
     if backend == "aiter":
@@ -232,11 +224,17 @@ def _weight_pointers(layer: RoutedExperts) -> dict[str, int]:
 
 
 def _assert_backend(layer: RoutedExperts, backend: str) -> None:
+    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+        UnquantizedFusedMoEMethod,
+    )
+
+    method = layer.quant_method
+    assert isinstance(method, UnquantizedFusedMoEMethod)
     selected = str(
         getattr(
-            layer.quant_method.unquantized_backend,
+            method.unquantized_backend,
             "value",
-            layer.quant_method.unquantized_backend,
+            method.unquantized_backend,
         )
     )
     if backend == "aiter":
@@ -257,8 +255,6 @@ def test_moe_cuda_graph_replay_after_sleep_wake_weight_update(
     assert workspace_init is None
     if not cumem_available:
         pytest.skip("sleep mode replay requires the cumem allocator extension")
-    if not _moe_topk_softmax_available():
-        pytest.skip("MoE C extension with topk_softmax is required")
 
     _set_backend_env(monkeypatch, backend)
 

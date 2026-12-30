@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.utils.deprecation import deprecate_kwarg
 
 from vllm.model_executor.models.transformers.fuser import Fusers, get_fuser, get_fusers
 from vllm.model_executor.models.transformers.fusers import (
@@ -266,6 +267,32 @@ class PlainQKV(nn.Module):
         return self.q_proj(x), self.k_proj(x), self.v_proj(x)
 
 
+class SplitBeforeOutputQKV(PlainQKV):
+    """VideoLLaMA3-style: a data-dependent split stops the trace before o_proj."""
+
+    def __init__(self):
+        super().__init__()
+        self.o_proj = nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, cu_seqlens):  # ty: ignore[incompatible-method-override]
+        q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+        return self.o_proj(torch.cat(list((q * k + v).split(lengths))))
+
+
+class FixedHeadsAttention(FakeAttention):
+    """VideoLLaMA3-style: q/k/v are viewed with a fixed head count, not `-1`."""
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        shape = (*hidden_states.shape[:-1], 4, -1)
+        q = self.q_proj(hidden_states).view(shape)
+        k = self.k_proj(hidden_states).view(shape)
+        v = self.v_proj(hidden_states).view(shape)
+        return self.o_proj((q * k + v).flatten(-2))
+
+
 class ExtraProjAttention(FakeAttention):
     """A second non-qkv linear of a different width -> `o_proj` still found."""
 
@@ -307,6 +334,58 @@ class PerHeadQKNormAttention(FakeAttention):
         k = self.k_norm(self.k_proj(hidden_states).view(shape))
         v = self.v_proj(hidden_states).view(shape)
         return self.o_proj((q + k + v).flatten(-2)), None
+
+
+class DeprecatedKwargAttention(FakeAttention):
+    """Transformers v5.24 style: `cache` instead of `past_key_values`, with a
+    `deprecate_kwarg` wrapper fx can't trace -> the undecorated forward is traced."""
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(self, hidden_states, attention_mask=None, cache=None, **kwargs):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        q = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        k = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        if cache is not None:
+            k, v = cache.update(k, v, self.layer_idx)
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, None
+        )
+        attn_output, attn_weights = attention_interface(
+            self, q, k, v, attention_mask, scaling=self.scaling, **kwargs
+        )
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        return self.o_proj(attn_output), attn_weights
+
+
+apply_rotary = nn.Identity()
+
+
+class GlobalModuleAttention(FakeAttention):
+    """A module called as a global, like the wrappers `kernels` makes of functions,
+    belongs to no attention -> it is traced through."""
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        q = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        k = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, None
+        )
+        attn_output, attn_weights = attention_interface(
+            self, apply_rotary(q), k, v, attention_mask, scaling=self.scaling, **kwargs
+        )
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        return self.o_proj(attn_output), attn_weights
 
 
 class ResidDropoutAttention(FakeAttention):
@@ -685,6 +764,127 @@ class PackedQKVAttention(nn.Module):
         return self.resid_dropout(self.c_proj(attn_output)), attn_weights
 
 
+class FixedHeadsPackedAttention(PackedQKVAttention):
+    """Packed q/k/v, with q viewed with a fixed head count, not `-1`."""
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        q, k, v = self.c_attn(hidden_states).split(
+            (self.embed_dim, self.kv_dim, self.kv_dim), dim=-1
+        )
+        q = q.view(*hidden_states.shape[:-1], 4, -1)
+        return self.c_proj(q.flatten(-2)), (k, v)
+
+
+class SlicedQKVAttention(nn.Module):
+    """Phi3-style: one packed projection sliced into q/k/v in the forward."""
+
+    is_causal = True
+
+    def __init__(
+        self,
+        hidden: int = 32,
+        head_dim: int = 8,
+        heads: int = 4,
+        kv_heads: int = 1,
+        layer_idx: int = 0,
+    ):
+        super().__init__()
+        self.config = SimpleNamespace(_attn_implementation="vllm")
+        self.layer_idx = layer_idx
+        self.head_dim = head_dim
+        self.scaling = head_dim**-0.5
+        self.query_pos = heads * head_dim
+        self.kv_dim = kv_heads * head_dim
+        self.qkv_proj = nn.Linear(hidden, self.query_pos + 2 * self.kv_dim, bias=False)
+        self.o_proj = nn.Linear(self.query_pos, hidden, bias=False)
+
+    def attend(self, hidden_states, q, k, v, attention_mask, **kwargs):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        input_shape = hidden_states.shape[:-1]
+        q = q.reshape(*input_shape, -1, self.head_dim).transpose(1, 2)
+        k, v = k.unsqueeze(1), v.unsqueeze(1)
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, None
+        )
+        attn_output, attn_weights = attention_interface(
+            self, q, k, v, attention_mask, scaling=self.scaling, **kwargs
+        )
+        return self.o_proj(attn_output.reshape(*input_shape, -1)), attn_weights
+
+    def forward(self, hidden_states, attention_mask=None, **kwargs):
+        qkv = self.qkv_proj(hidden_states)
+        query_pos = self.query_pos
+        q = qkv[..., :query_pos]
+        k = qkv[..., query_pos : query_pos + self.kv_dim]
+        v = qkv[..., query_pos + self.kv_dim :]
+        return self.attend(hidden_states, q, k, v, attention_mask, **kwargs)
+
+
+class RopeSlicedQKVAttention(SlicedQKVAttention):
+    """Also slices a tensor derived from the projection with int bounds."""
+
+    def forward(self, hidden_states, attention_mask=None, **kwargs):
+        qkv = self.qkv_proj(hidden_states)
+        query_pos = self.query_pos
+        q = qkv[..., :query_pos]
+        k = qkv[..., query_pos : query_pos + self.kv_dim]
+        v = qkv[..., query_pos + self.kv_dim :]
+        q = torch.cat([q[..., :4] * 2, q[..., 4:]], dim=-1)
+        return self.attend(hidden_states, q, k, v, attention_mask, **kwargs)
+
+
+class GapSlicedQKVAttention(SlicedQKVAttention):
+    """A hole between k and v, so the slices do not tile the projection."""
+
+    def forward(self, hidden_states, attention_mask=None, **kwargs):
+        qkv = self.qkv_proj(hidden_states)
+        query_pos = self.query_pos
+        q = qkv[..., :query_pos]
+        k = qkv[..., query_pos : query_pos + self.kv_dim]
+        v = qkv[..., query_pos + self.kv_dim + 1 :]
+        return self.attend(hidden_states, q, k, v, attention_mask, **kwargs)
+
+
+class TracedBoundSlicedQKVAttention(SlicedQKVAttention):
+    """Slice bounds computed from a tensor shape, so fx sees them as nodes."""
+
+    def forward(self, hidden_states, attention_mask=None, **kwargs):
+        qkv = self.qkv_proj(hidden_states)
+        n = hidden_states.shape[-1]
+        k_end = n + self.kv_dim
+        q = qkv[..., :n]
+        k = qkv[..., n:k_end]
+        v = qkv[..., k_end:]
+        return self.attend(hidden_states, q, k, v, attention_mask, **kwargs)
+
+
+class AnnotatedSlicedQKVAttention(SlicedQKVAttention):
+    """The source binds the projection with an annotated assign."""
+
+    def forward(self, hidden_states, attention_mask=None, **kwargs):
+        qkv: torch.Tensor = self.qkv_proj(hidden_states)
+        query_pos = self.query_pos
+        q = qkv[..., :query_pos]
+        k = qkv[..., query_pos : query_pos + self.kv_dim]
+        v = qkv[..., query_pos + self.kv_dim :]
+        return self.attend(hidden_states, q, k, v, attention_mask, **kwargs)
+
+
+class ReusedSlicedQKVAttention(SlicedQKVAttention):
+    """The projection has a fourth consumer."""
+
+    def forward(self, hidden_states, attention_mask=None, **kwargs):
+        qkv = self.qkv_proj(hidden_states)
+        query_pos = self.query_pos
+        q = qkv[..., :query_pos] + qkv[..., :query_pos]
+        k = qkv[..., query_pos : query_pos + self.kv_dim]
+        v = qkv[..., query_pos + self.kv_dim :]
+        return self.attend(hidden_states, q, k, v, attention_mask, **kwargs)
+
+
 class PerHeadSplitAttention(nn.Module):
     """A packed projection reshaped and split *per head* -> not a q/k/v split."""
 
@@ -912,6 +1112,10 @@ def test_qkv_identifies_output_projection():
             PerHeadQKNormAttention,
             # A module between o_proj and the return is transparent.
             ResidDropoutAttention,
+            # A decorated forward with the renamed `cache` argument still traces.
+            DeprecatedKwargAttention,
+            # A module outside the attention's hierarchy is traced through.
+            GlobalModuleAttention,
         ]:
             fuser = get_fuser(cls(), QKVFuser)
             assert fuser is not None
@@ -1270,6 +1474,87 @@ def test_detects_and_rewrites_packed_qkv(kv_heads):
     torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize(
+    "attn_cls",
+    [SlicedQKVAttention, RopeSlicedQKVAttention, AnnotatedSlicedQKVAttention],
+)
+def test_detects_and_rewrites_sliced_qkv(attn_cls):
+    """A projection sliced into q/k/v with global offsets must be re-sharded too.
+
+    Slices of derived tensors (e.g. rotary) must not interfere with the match."""
+    with torch.device("meta"):
+        meta = attn_cls()
+    fuser = get_fuser(meta, PackedQKVFuser)
+    assert isinstance(fuser, PackedQKVFuser)
+    assert (fuser.qkv_name, fuser.o_name) == ("qkv_proj", "o_proj")
+    assert (fuser.q_size, fuser.kv_size) == (32, 8)
+    names = fuser.fused_forward.__code__.co_names
+    assert "output_sizes" in names and "tp_size" in names
+
+    real = attn_cls(layer_idx=3)
+    for p in real.parameters():
+        nn.init.normal_(p, std=0.05)
+    x = torch.randn(1, 5, 32)
+    real.attn = FakeMQASelfAttn()
+    expected, _ = real(x)
+    fused = _apply_packed_qkv_fuser_with_stubs(real, fuser)
+    assert fused is real and fused.layer_idx == 3
+    out, _ = fused(x)
+    torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_sliced_qkv_forward_reads_per_rank_sections():
+    """With a head-sharded projection, the slices must follow the per-rank layout
+    `[q_r | k_r | v_r]`, not the global offsets."""
+    tp_size = 2
+    with torch.device("meta"):
+        meta = SlicedQKVAttention(heads=8, kv_heads=4)
+    fuser = get_fuser(meta, PackedQKVFuser)
+    assert fuser is not None
+
+    real: nn.Module = SlicedQKVAttention(heads=8, kv_heads=4)
+    q_size, kv_size = fuser.q_size, fuser.kv_size
+    weight = real.qkv_proj.weight.data
+    wq, wk, wv = (
+        weight[:q_size],
+        weight[q_size : q_size + kv_size],
+        weight[q_size + kv_size :],
+    )
+    x = torch.randn(1, 5, 32)
+    seen: dict[str, torch.Tensor] = {}
+
+    class Capture(FakeSelfAttn):
+        def forward(self, q, k, v):
+            seen.update(q=q, k=k, v=v)
+            return q
+
+    for rank in range(tp_size):
+        local = torch.cat([w.chunk(tp_size)[rank] for w in (wq, wk, wv)])
+        qkv = nn.Linear(32, local.shape[0], bias=False)
+        qkv.weight.data.copy_(local)
+        qkv.tp_size = tp_size
+        qkv.output_sizes = [q_size, kv_size, kv_size]
+        real.qkv_proj, real.attn = qkv, Capture()
+        real.o_proj = nn.Identity()
+        real.forward = MethodType(fuser.fused_forward, real)
+        real(x)
+        for name, w in (("q", wq), ("k", wk), ("v", wv)):
+            torch.testing.assert_close(
+                seen[name].reshape(5, -1),
+                (x @ w.chunk(tp_size)[rank].T).reshape(5, -1),
+            )
+
+
+@pytest.mark.parametrize(
+    "attn_cls",
+    [GapSlicedQKVAttention, ReusedSlicedQKVAttention, TracedBoundSlicedQKVAttention],
+)
+def test_irregular_slices_are_not_packed_qkv(attn_cls):
+    """Anything but exactly three tiling slices of the projection is left alone."""
+    with torch.device("meta"):
+        assert get_fuser(attn_cls(), PackedQKVFuser) is None
+
+
 def test_per_head_split_is_not_packed_qkv():
     """The split must consume the whole projection, else its sizes are head
     widths and re-sharding by them would be wrong."""
@@ -1457,3 +1742,83 @@ def test_validate_accepts_a_layer_the_model_wide_head_size_would_reject():
     # layer's 8.
     fuser = get_fuser(module, QKVFuser)
     assert fuser is not None and fuser.validate(module, vllm_config)
+
+
+@pytest.mark.parametrize(
+    "cls, fuser_cls, planned, sharded",
+    [
+        (GLUMLP, GLUFuser, False, True),
+        (NoDownGLU, GLUFuser, False, False),
+        (NoDownGLU, GLUFuser, True, True),
+        (FakeAttention, QKVFuser, False, True),
+        (PlainQKV, QKVFuser, False, False),
+        (PlainQKV, QKVFuser, True, True),
+        (FixedHeadsAttention, QKVFuser, False, False),
+        (FixedHeadsAttention, QKVFuser, True, True),
+        (PackedQKVAttention, PackedQKVFuser, False, True),
+        (FixedHeadsPackedAttention, PackedQKVFuser, False, False),
+        (FixedHeadsPackedAttention, PackedQKVFuser, True, True),
+        (FourParallelLinears, MergedColumnParallelFuser, False, False),
+        (FourParallelLinears, MergedColumnParallelFuser, True, True),
+    ],
+)
+def test_merged_linear_is_sharded_only_if_its_consumer_is(
+    cls, fuser_cls, planned, sharded, default_vllm_config, monkeypatch
+):
+    """A merged linear is sharded if its closing projection is detected, which is
+    made rowwise, or if the plan shards what consumes it. Otherwise its consumer may
+    not expect a sharded input, e.g. if the trace stops before it, so it is
+    replicated."""
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+
+    for mod in (linear, parameter):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 2)
+    module = cls()
+    fuser = get_fuser(module, fuser_cls)
+    assert fuser is not None
+    tp_plan = {
+        f"model.attn.{name}": "colwise"
+        for name, child in module.named_children()
+        if planned and isinstance(child, nn.Linear)
+    }
+    fuser.fuse(module, "model.attn", default_vllm_config, tp_plan=tp_plan)
+
+    (merged,) = [m for m in module.children() if isinstance(m, ColumnParallelLinear)]
+    assert merged.tp_size == (2 if sharded else 1)
+
+
+def test_unmatched_output_projection_gets_a_replicated_input(
+    default_vllm_config, monkeypatch
+):
+    """If the trace stops before o_proj, o_proj stays replicated, so the fused
+    QKV must be too or o_proj gets a sharded input at TP > 1."""
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.layers.utils import default_unquantized_gemm
+    from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+
+    for mod in (linear, parameter):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 1)
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(
+        linear,
+        "dispatch_unquantized_gemm",
+        lambda linear_backend="auto": default_unquantized_gemm,
+    )
+    module = SplitBeforeOutputQKV()
+    fuser = get_fuser(module, QKVFuser)
+    assert fuser is not None and fuser.o_name is None
+    x, cu_seqlens = torch.randn(4, 32), torch.tensor([0, 1, 4])
+    expected = module(x, cu_seqlens)
+    weights = [(n, w.detach().clone()) for n, w in module.named_parameters()]
+    root = nn.Module()
+    root.attn = fuser.fuse(module, "attn", default_vllm_config)
+    mapper = WeightsMapper(orig_to_new_stacked=fuser.orig_to_new_stacked("attn"))
+    AutoWeightsLoader(root).load_weights(
+        ((f"attn.{name}", weight) for name, weight in weights), mapper=mapper
+    )
+
+    torch.testing.assert_close(root.attn(x, cu_seqlens), expected)

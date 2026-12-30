@@ -17,7 +17,6 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsTensors, SamplingMaskLists
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.watermarking.watermarker import RandomSampler, Watermarker
 from vllm.v1.worker.cpu.gumbel import gumbel_sample
 from vllm.v1.worker.cpu.input_batch import InputBatch, get_num_sampled_and_rejected
@@ -31,9 +30,11 @@ from vllm.v1.worker.cpu.logits_processors import (
 )
 from vllm.v1.worker.cpu.logprob import LogprobTokenIdsState, compute_topk_scores
 from vllm.v1.worker.cpu.states import CPURequestState
+from vllm.v1.worker.cpu.topk_topp_sampler import apply_top_k_top_p
 
 if TYPE_CHECKING:
     from vllm.config.reasoning import ReasoningConfig
+    from vllm.v1.worker.gpu.sample import logits_processor as custom_lp
 
 logger = init_logger(__name__)
 
@@ -377,19 +378,14 @@ class CPUSamplingStates:
         self,
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
-        vocab_size: int,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, bool]:
-        """Returns (top_k, top_p, has_topp_only_rows)."""
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         top_k_np = self.top_k_np[idx_mapping_np]
         top_p_np = self.top_p_np[idx_mapping_np]
         do_top_k = np.any(top_k_np != self.vocab_size)
         do_top_p = np.any(top_p_np != 1.0)
         top_k = self.top_k[expanded_idx_mapping] if do_top_k else None
         top_p = self.top_p[expanded_idx_mapping] if do_top_p else None
-        has_topp_only_rows = bool(
-            do_top_p and np.any((top_k_np >= vocab_size) & (top_p_np < 1.0))
-        )
-        return top_k, top_p, has_topp_only_rows
+        return top_k, top_p
 
     def apply_top_k_top_p(
         self,
@@ -397,14 +393,10 @@ class CPUSamplingStates:
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
     ) -> torch.Tensor:
-        top_k, top_p, has_topp_only_rows = self.get_top_k_top_p(
-            expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
-        )
+        top_k, top_p = self.get_top_k_top_p(expanded_idx_mapping, idx_mapping_np)
         if top_k is None and top_p is None:
             return logits
-        return apply_top_k_top_p(
-            logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
-        )
+        return apply_top_k_top_p(logits, top_k, top_p)
 
     def any_greedy(self, idx_mapping_np: np.ndarray) -> bool:
         return bool(np.any(self.temperature_np[idx_mapping_np] == 0.0))
@@ -552,6 +544,7 @@ class CPUSampler:
         use_fp64_gumbel: bool = False,
         enable_trace_replay: bool = False,
         return_sampling_mask: bool = False,
+        custom_logits_processors: Sequence[custom_lp.LogitsProcessor] = (),
     ):
         self.logprobs_mode = logprobs_mode
         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
@@ -567,10 +560,12 @@ class CPUSampler:
 
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
-        self.logits_processors: list[LogitsProcessor] = [
+        self.custom_logits_processors = list(custom_logits_processors)
+        self.logits_processors: list[LogitsProcessor | custom_lp.LogitsProcessor] = [
             logit_bias_state,
             self.penalties_state,
             bad_words_state,
+            *self.custom_logits_processors,
         ]
 
         self.logprob_token_ids_state = LogprobTokenIdsState(max_num_reqs, device)
@@ -595,6 +590,10 @@ class CPUSampler:
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
             self.trace_replay_state.add_request(req_idx, sampling_params)
+
+    def apply_staged_writes(self) -> None:
+        for processor in self.custom_logits_processors:
+            processor.apply_staged_writes()
 
     def get_logprobs_dims(
         self, idx_mapping_np: np.ndarray, include_token_ids: bool = True
@@ -771,8 +770,8 @@ class CPUSampler:
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
         )
-        top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
-            expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
+        top_k, top_p = self.sampling_states.get_top_k_top_p(
+            expanded_idx_mapping, idx_mapping_np
         )
         return self._sample_random(
             processed_logits,
@@ -781,7 +780,6 @@ class CPUSampler:
             pos,
             top_k,
             top_p,
-            has_topp_only_rows,
             use_fused_sampler=False,
         )
 
@@ -793,18 +791,12 @@ class CPUSampler:
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
-        has_topp_only_rows: bool,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert not use_fused_sampler
 
         # TODO (fadara01): Add C++ fused ops for top-p / top-k sampling.
-        processed_logits = apply_top_k_top_p(
-            processed_logits,
-            top_k,
-            top_p,
-            has_topp_only_rows=has_topp_only_rows,
-        )
+        processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
 
         sampled = gumbel_sample(
             processed_logits,
@@ -896,7 +888,6 @@ class CPUWatermarkSampler(CPUSampler):
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
-        has_topp_only_rows: bool,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         enabled = self.watermarking_np[idx_mapping_np] & (
@@ -910,16 +901,10 @@ class CPUWatermarkSampler(CPUSampler):
                 pos,
                 top_k,
                 top_p,
-                has_topp_only_rows,
                 use_fused_sampler,
             )
 
-        processed_logits = apply_top_k_top_p(
-            processed_logits,
-            top_k,
-            top_p,
-            has_topp_only_rows=has_topp_only_rows,
-        )
+        processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
         contexts = self._get_contexts(expanded_idx_mapping)
         repeated_contexts = None
         if self.deduplicate_contexts != "none":

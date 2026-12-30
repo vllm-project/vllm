@@ -58,6 +58,9 @@ def mm_k(
     # Total number of iterations (compile-time constant)
     num_iters = tl.cdiv(K, STEP_K)
 
+    # Waiting inside the K loop breaks Triton's software pipeliner.
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
     for k in range(num_iters):
         # Current iteration's global K offset
         iter_k = k * STEP_K + base_k
@@ -69,8 +72,6 @@ def mm_k(
             # K is divisible by BLOCK_K, no masking ever needed
             # pre-fetch lora weight
             tiled_b = tl.load(b_ptr)
-            if USE_GDC:
-                tl.extra.cuda.gdc_wait()
             tiled_a = tl.load(a_ptr)
             if CAST_TYPE:
                 tiled_a = tiled_a.to(b_dtype)
@@ -83,8 +84,6 @@ def mm_k(
             elif block_end <= K:
                 # Entire block in range, no masking needed (fast path)
                 tiled_b = tl.load(b_ptr)
-                if USE_GDC:
-                    tl.extra.cuda.gdc_wait()
                 tiled_a = tl.load(a_ptr)
                 if CAST_TYPE:
                     tiled_a = tiled_a.to(b_dtype)
@@ -94,8 +93,6 @@ def mm_k(
                 k_offsets = tl.arange(0, BLOCK_K)
                 mask = iter_k + k_offsets < K
                 tiled_b = tl.load(b_ptr, mask=mask[:, None], other=0.0)
-                if USE_GDC:
-                    tl.extra.cuda.gdc_wait()
                 tiled_a = tl.load(a_ptr, mask=mask[None, :], other=0.0)
                 if CAST_TYPE:
                     tiled_a = tiled_a.to(b_dtype)

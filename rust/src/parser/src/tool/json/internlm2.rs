@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::DecodedText;
 
 use super::{JsonToolCallConfig, JsonToolCallParser, JsonToolCallWhitespace};
-use crate::tool::{Result, Tool, ToolParser, ToolParserOutput};
+use crate::tool::{Result, Tool, ToolParser, ToolParserContext, ToolParserOutput};
 
 const INTERNLM2_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
     parser_name: "InternLM2",
@@ -89,17 +89,14 @@ impl Internlm2ToolParser {
             inner: JsonToolCallParser::new(INTERNLM2_CONFIG),
         }
     }
+
+    /// Create an InternLM2 tool parser.
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools)))
+    }
 }
 
 impl ToolParser for Internlm2ToolParser {
-    /// Create a boxed InternLM2 tool parser.
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools)))
-    }
-
     /// Preserve special-token markers while decoding, since
     /// `<|action_start|>`, `<|plugin|>`, and `<|action_end|>` are tokenizer
     /// special tokens in InternLM2 models.
@@ -118,7 +115,7 @@ impl ToolParser for Internlm2ToolParser {
     }
 
     /// Clear parser state and return currently uncommitted buffered text.
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.inner.reset()
     }
 }
@@ -341,7 +338,7 @@ mod tests {
         let error = parser.parse_chunk(&input).unwrap_err();
 
         expect![[r#"
-            tool parser parsing failed: near "{\"name\":\"get_weather\",\"params\":{\"location\":\"Tokyo\"}}<|action_end|>": invalid InternLM2
+            tool parser parsing failed: near ",\"params\":{\"location\":\"Tokyo\"}}<|action_end|>": invalid InternLM2
             expected `parameters`, `arguments`"#]]
         .assert_eq(&error.to_report_string());
     }

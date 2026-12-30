@@ -612,6 +612,29 @@ def load_llava_onevision(question: str, image_urls: list[str]) -> ModelRequestDa
     )
 
 
+def load_llava_onevision2_5(question: str, image_urls: list[str]) -> ModelRequestData:
+    model_name = "lmms-lab-encoder/LLaVA-OneVision-2.5-4B-Instruct"
+    engine_args = EngineArgs(
+        model=model_name,
+        trust_remote_code=True,
+        max_model_len=16384,
+        limit_mm_per_prompt={"image": len(image_urls)},
+    )
+    placeholders = [{"type": "image"} for _ in image_urls]
+    messages = [
+        {"role": "user", "content": [*placeholders, {"type": "text", "text": question}]}
+    ]
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    prompt = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    return ModelRequestData(
+        engine_args=engine_args,
+        prompt=prompt,
+        image_data=[fetch_image(url) for url in image_urls],
+    )
+
+
 def load_mistral3(question: str, image_urls: list[str]) -> ModelRequestData:
     model_name = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
 
@@ -667,13 +690,12 @@ def load_nvlm_d(question: str, image_urls: list[str]) -> ModelRequestData:
 
 # Ovis
 def load_ovis(question: str, image_urls: list[str]) -> ModelRequestData:
-    model_name = "AIDC-AI/Ovis2-1B"
+    model_name = "ATH-MaaS/Ovis2-1B"
 
     engine_args = EngineArgs(
         model=model_name,
         max_model_len=8192,
         max_num_seqs=2,
-        trust_remote_code=True,
         dtype="half",
         limit_mm_per_prompt={"image": len(image_urls)},
     )
@@ -683,7 +705,7 @@ def load_ovis(question: str, image_urls: list[str]) -> ModelRequestData:
     )
     messages = [{"role": "user", "content": f"{placeholders}\n{question}"}]
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
     prompt = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
     )
@@ -697,7 +719,7 @@ def load_ovis(question: str, image_urls: list[str]) -> ModelRequestData:
 
 # ovis2_5
 def load_ovis2_5(question: str, image_urls: list[str]) -> ModelRequestData:
-    model_name = "AIDC-AI/Ovis2.5-2B"
+    model_name = "ATH-MaaS/Ovis2.5-2B"
 
     engine_args = EngineArgs(
         model=model_name,
@@ -728,7 +750,6 @@ def load_paddleocr_vl(question: str, image_urls: list[str]) -> ModelRequestData:
 
     engine_args = EngineArgs(
         model=model_name,
-        trust_remote_code=True,
         max_model_len=8192,
         max_num_seqs=2,
         limit_mm_per_prompt={"image": len(image_urls)},
@@ -1226,7 +1247,6 @@ def load_molmo2(question: str, image_urls: list[str]) -> ModelRequestData:
 def load_unlimited_ocr2(question: str, image_urls: list[str]) -> ModelRequestData:
     engine_args = EngineArgs(
         model="baidu/Unlimited-OCR-2",
-        attention_config={"backend": "FLASH_ATTN"},
         enable_chunked_prefill=True,
         enable_prefix_caching=False,
         max_model_len=32768,
@@ -1264,6 +1284,7 @@ model_example_map = {
     "llava": load_llava,
     "llava-next": load_llava_next,
     "llava-onevision": load_llava_onevision,
+    "llava-onevision2-5": load_llava_onevision2_5,
     "mistral3": load_mistral3,
     "molmo2": load_molmo2,
     "NVLM_D": load_nvlm_d,
