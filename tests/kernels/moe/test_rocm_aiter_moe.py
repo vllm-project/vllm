@@ -2351,3 +2351,260 @@ def test_aiter_moe_alignment_rule_holds_across_block_m(intermediate, num_tokens)
         intermediate % alignment == 0
     )
     assert _aiter_accepts_intermediate(padded, num_tokens)
+
+
+# Padded decode row masking tests ------------------------------------------
+
+
+def _reset_aiter_topk_meta(aiter_moe_mod: Any) -> None:
+    aiter_moe_mod.init_aiter_topK_meta_data.cache_clear()
+    aiter_moe_mod.aiter_topK_meta_data = None
+    aiter_moe_mod.aiter_topK_ep_shared_cols = 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_aiter_found_and_supported(),
+    reason="Requires ROCm GPU with AITER installed and supported",
+)
+@pytest.mark.parametrize(
+    "router_kind",
+    [
+        "grouped_topk",
+        "zero_expert",
+        "fused_shared_experts",
+        "fused_shared_experts_gated",
+    ],
+)
+@override_parallel_groups(SingleRankGroup())
+def test_aiter_moe_runner_masks_padded_decode_rows(
+    router_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+    workspace_init,
+):
+    """Verify AITER modular MoE masks padded decode rows across all routers."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.experts import (
+        rocm_aiter_moe as aiter_moe_mod,
+    )
+    from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+    from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_router import (  # noqa: E501
+        AiterSharedRoutedFusedMoERouter,
+    )
+    from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+        ZeroExpertRouter,
+    )
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    fse = router_kind.startswith("fused_shared_experts")
+    fse_gated = router_kind == "fused_shared_experts_gated"
+    is_zero_exp = router_kind == "zero_expert"
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1" if fse else "0")
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+    device = torch.device("cuda:0")
+    set_random_seed(0)
+    num_experts, top_k, hidden_size, inter_size = 16, 2, 256, 256
+    num_fse = 1 if fse else 0
+    num_zero = 2 if is_zero_exp else 0
+    _reset_aiter_topk_meta(aiter_moe_mod)
+
+    try:
+        bias = (
+            torch.zeros(num_experts, dtype=torch.float32, device=device)
+            if router_kind in ("fused_topk_bias", "sqrtsoftplus")
+            else None
+        )
+        custom_router: Any = None
+        if fse_gated:
+            custom_router = AiterSharedRoutedFusedMoERouter(
+                top_k=top_k,
+                global_num_experts=num_experts,
+                num_fused_shared_experts=num_fse,
+                has_shared_expert_gate=True,
+            )
+        elif is_zero_exp:
+            custom_router = ZeroExpertRouter(
+                top_k=top_k,
+                global_num_experts=num_experts + num_zero,
+                e_score_correction_bias=torch.zeros(
+                    num_experts + num_zero, dtype=torch.float32, device=device
+                ),
+                num_logical_experts=num_experts,
+                zero_expert_type="identity",
+                scoring_func="sigmoid",
+                renormalize=True,
+            )
+        scoring = (
+            "sqrtsoftplus"
+            if router_kind == "sqrtsoftplus"
+            else ("sigmoid" if router_kind == "fused_topk_bias" else "softmax")
+        )
+        runner = FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=inter_size,
+            params_dtype=torch.bfloat16,
+            reduce_results=False,
+            renormalize=True,
+            use_grouped_topk=router_kind == "grouped_topk",
+            num_expert_group=4 if router_kind == "grouped_topk" else None,
+            topk_group=2 if router_kind == "grouped_topk" else None,
+            scoring_func=scoring,
+            e_score_correction_bias=bias,
+            n_shared_experts=num_fse if fse else None,
+            fuse_shared_experts=fse,
+            router=custom_router,
+            prefix=f"test_moe_{router_kind}",
+        ).to(device)
+        assert not runner.router.masks_padding
+
+        routed = runner.routed_experts
+        torch.nn.init.normal_(routed.w13_weight, std=1.0 / math.sqrt(hidden_size))
+        torch.nn.init.normal_(routed.w2_weight, std=1.0 / math.sqrt(inter_size))
+        # Poison unselected experts 0 and 1 with NaN before shuffling weights:
+        # if any padded row wakes expert 0 or 1, 0.0 * NaN propagates NaN into
+        # the padded output rows instead of exact zeros.
+        with torch.no_grad():
+            routed.w13_weight[:2].fill_(float("nan"))
+            routed.w2_weight[:2].fill_(float("nan"))
+        routed.quant_method.process_weights_after_loading(routed)
+
+        x = torch.randn(8, hidden_size, dtype=torch.bfloat16, device=device)
+        logit_cols = num_experts + (num_fse if fse_gated else 0) + num_zero
+        for is_padding in (
+            torch.tensor(
+                [False, False, True, True, False, True, True, True], device=device
+            ),
+            torch.tensor(
+                [True, True, False, False, False, True, True, True], device=device
+            ),
+        ):
+            real_idx = ~is_padding
+            logits = torch.full(
+                (8, logit_cols), -20.0, dtype=torch.bfloat16, device=device
+            )
+            real_rows = real_idx.nonzero(as_tuple=False).flatten().tolist()
+            for row, pair in zip(real_rows, ([5, 11], [7, 13], [9, 14])):
+                logits[row, pair] = torch.tensor(
+                    [6.0, 4.0], dtype=torch.bfloat16, device=device
+                )
+            if fse_gated:
+                logits[:, num_experts:] = 1.5
+            # Zero-padded decode logits route to experts 0 and 1 (and zero
+            # expert `num_experts` when present) when unmasked.
+            logits[is_padding, :num_experts] = 0.0
+            if is_zero_exp:
+                logits[is_padding, num_experts] = 8.0
+
+            unpadded_mask = torch.zeros(
+                int(real_idx.sum().item()), dtype=torch.bool, device=device
+            )
+            with set_forward_context(
+                None, default_vllm_config, is_padding=unpadded_mask
+            ):
+                ref_out = runner(x[real_idx].clone(), logits[real_idx].clone())
+            assert ref_out.abs().amax().item() > 0.1
+
+            x_padded = x.clone()
+            if is_zero_exp:
+                x_padded[is_padding] = float("nan")
+            with set_forward_context(None, default_vllm_config, is_padding=is_padding):
+                padded_out = runner(x_padded, logits.clone())
+
+            assert not torch.isnan(padded_out).any()
+            assert torch.all(padded_out[is_padding] == 0.0)
+            torch.testing.assert_close(
+                padded_out[real_idx], ref_out, rtol=1e-2, atol=1e-2
+            )
+
+        if fse and not fse_gated:
+            assert aiter_moe_mod.aiter_topK_meta_data is not None
+            meta_w, meta_ids = aiter_moe_mod.aiter_topK_meta_data
+            assert torch.all(meta_w[:8, top_k:] == 1.0)
+            assert torch.all(meta_ids[:8, top_k:] == num_experts)
+
+        # Disabling VLLM_MOE_SKIP_PADDING must leave padded rows unmasked,
+        # waking poisoned experts 0 and 1 on the padded rows.
+        with monkeypatch.context() as mp:
+            mp.setenv("VLLM_MOE_SKIP_PADDING", "0")
+            _reload_envs()
+            tail_pad = torch.tensor(
+                [False, False, False, True, True, True, True, True], device=device
+            )
+            logits_tail = torch.full(
+                (8, logit_cols), -20.0, dtype=torch.bfloat16, device=device
+            )
+            for row, pair in enumerate(([5, 11], [7, 13], [9, 14])):
+                logits_tail[row, pair] = torch.tensor(
+                    [6.0, 4.0], dtype=torch.bfloat16, device=device
+                )
+            if fse_gated:
+                logits_tail[:, num_experts:] = 1.5
+            logits_tail[tail_pad, :num_experts] = 0.0
+            with set_forward_context(None, default_vllm_config, is_padding=tail_pad):
+                unmasked_out = runner(x.clone(), logits_tail)
+            assert torch.isnan(unmasked_out[tail_pad]).any()
+    finally:
+        _reset_aiter_topk_meta(aiter_moe_mod)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_aiter_found_and_supported(),
+    reason="Requires ROCm GPU with AITER installed and supported",
+)
+@override_parallel_groups(SingleRankGroup())
+def test_rocm_moe_per_layer_triton_fallback_masks_padding_to_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+    workspace_init,
+):
+    """Per-layer Triton fallback under AITER masks padded rows to canonical `-1`."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.config.kernel import KernelConfig
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+    monkeypatch.setattr(
+        default_vllm_config, "kernel_config", KernelConfig(moe_backend="triton")
+    )
+
+    device = torch.device("cuda:0")
+    runner = FusedMoEFactory(
+        num_experts=16,
+        top_k=2,
+        hidden_size=256,
+        intermediate_size=256,
+        params_dtype=torch.bfloat16,
+        reduce_results=False,
+        prefix="test_moe_triton_fallback",
+    ).to(device)
+    routed = runner.routed_experts
+    with torch.no_grad():
+        routed.w13_weight[:2].fill_(float("nan"))
+        routed.w2_weight[:2].fill_(float("nan"))
+    routed.quant_method.process_weights_after_loading(routed)
+    assert not runner.router.masks_padding
+    assert not routed.quant_method.moe_kernel.needs_non_negative_padding_ids
+
+    x = torch.ones((4, 256), dtype=torch.bfloat16, device=device)
+    logits = torch.full((4, 16), -20.0, dtype=torch.bfloat16, device=device)
+    logits[0, [5, 11]] = 6.0
+    logits[1:] = 0.0
+    pad = torch.tensor([False, True, True, True], device=device)
+    with set_forward_context(None, default_vllm_config, is_padding=pad):
+        out = runner(x, logits)
+    assert not torch.isnan(out).any()
+    assert torch.all(out[1:] == 0.0)

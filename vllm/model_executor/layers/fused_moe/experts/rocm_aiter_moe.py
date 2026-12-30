@@ -33,6 +33,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
 )
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 if TYPE_CHECKING:
     from aiter import ActivationType
@@ -116,7 +117,10 @@ def init_aiter_topK_meta_data(
     aiter_topK_ep_shared_cols = n_shared_experts + 1 if is_EP else 0
 
 
-def localize_fused_shared_expert_ids(topk_ids: torch.Tensor) -> torch.Tensor:
+def localize_fused_shared_expert_ids(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Re-mark which dispatched rows this EP rank computes the shared experts
     for.
 
@@ -125,7 +129,7 @@ def localize_fused_shared_expert_ids(topk_ids: torch.Tensor) -> torch.Tensor:
     all-gathers the combined `topk_ids` brings each source rank's marking of its
     own rows instead, so a gathered token's shared experts would run on every
     rank or on none. Overwrite those columns with this rank's marking of the
-    gathered rows.
+    gathered rows, while keeping `fake_expertid` on zero-weight padded rows.
     """
     cols = aiter_topK_ep_shared_cols
     if aiter_topK_meta_data is None or cols == 0:
@@ -138,7 +142,16 @@ def localize_fused_shared_expert_ids(topk_ids: torch.Tensor) -> torch.Tensor:
         f"AITER topK meta data supports {meta_ids.shape[0]} rows, "
         f"but the dispatch gathered {rows}."
     )
-    topk_ids[:, -cols:] = meta_ids[:rows, -cols:]
+    local_shared_ids = meta_ids[:rows, -cols:]
+    if topk_weights is not None and topk_weights.shape == topk_ids.shape:
+        # `-1:` is the `+ is_EP` sentinel column (always 1.0 on active rows, 0.0
+        # only on padded rows zeroed by `mask_aiter_padded_routes`).
+        local_shared_ids = torch.where(
+            topk_weights[:, -1:] == 0,
+            meta_ids[:rows, -1:],
+            local_shared_ids,
+        )
+    topk_ids[:, -cols:] = local_shared_ids
     return topk_ids
 
 
@@ -262,6 +275,212 @@ def rocm_aiter_grouped_topk(
     ):
         return total_topk_weights, total_topk_ids
     return topk_weights, topk_ids
+
+
+@triton.jit(
+    do_not_specialize=[
+        "ids_stride_m",
+        "w_stride_m",
+        "pad_stride",
+        "num_rows",
+        "fallback_offset",
+        "fallback_stride",
+        "fallback_span",
+        "shared_pad_id",
+    ],
+    do_not_specialize_on_alignment=[
+        "ids_ptr",
+        "weights_ptr",
+        "is_padding_ptr",
+        "out_ids_ptr",
+        "out_weights_ptr",
+    ],
+)
+def _mask_aiter_padded_routes_kernel(
+    ids_ptr,
+    weights_ptr,
+    is_padding_ptr,
+    out_ids_ptr,
+    out_weights_ptr,
+    ids_stride_m,
+    ids_stride_k,
+    w_stride_m,
+    w_stride_k,
+    pad_stride,
+    num_rows,
+    routed_k,
+    total_k,
+    num_experts,
+    fallback_offset,
+    fallback_stride,
+    fallback_span,
+    shared_pad_id,
+    IN_PLACE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    row_mask = rows < num_rows
+    is_pad = tl.load(is_padding_ptr + rows * pad_stride, mask=row_mask, other=0).to(
+        tl.int1
+    )
+    any_pad = tl.max(is_pad.to(tl.int32), axis=0) != 0
+    if IN_PLACE and not any_pad:
+        return
+
+    cols = tl.arange(0, BLOCK_K).to(tl.int64)
+    col_mask = cols < total_k
+    routed_mask = cols < routed_k
+    mask_2d = row_mask[:, None] & col_mask[None, :]
+
+    cur_ids = tl.load(
+        ids_ptr + rows[:, None] * ids_stride_m + cols[None, :] * ids_stride_k,
+        mask=mask_2d,
+        other=0,
+    )
+    cur_w = tl.load(
+        weights_ptr + rows[:, None] * w_stride_m + cols[None, :] * w_stride_k,
+        mask=mask_2d,
+        other=0.0,
+    )
+
+    fallback_ids = (
+        (
+            fallback_offset
+            + (cols // fallback_span)
+            + (cols % fallback_span) * fallback_stride
+        )
+        % num_experts
+    ).to(cur_ids.dtype)
+    pad_ids = fallback_ids
+    if any_pad:
+        num_rows_i64 = num_rows.to(tl.int64)
+        ref_row = num_rows_i64
+        if tl.load(is_padding_ptr).to(tl.int1) == 0:
+            ref_row = tl.zeros((), dtype=tl.int64)
+        else:
+            scan_offs = tl.arange(0, 64).to(tl.int64)
+            base = tl.zeros((), dtype=tl.int64)
+            while (base < num_rows_i64) & (ref_row == num_rows_i64):
+                idx = base + scan_offs
+                in_bounds = idx < num_rows_i64
+                blk_pad = tl.load(
+                    is_padding_ptr + idx * pad_stride, mask=in_bounds, other=1
+                ).to(tl.int1)
+                cand = tl.where(in_bounds & (blk_pad == 0), idx, num_rows_i64)
+                ref_row = tl.min(cand, axis=0)
+                base += 64
+        if ref_row < num_rows_i64:
+            ref_ids = tl.load(
+                ids_ptr + ref_row * ids_stride_m + cols * ids_stride_k,
+                mask=routed_mask,
+                other=0,
+            )
+            use_fallback = tl.min(ref_ids, axis=0) < 0
+            pad_ids = tl.where(use_fallback, fallback_ids, ref_ids)
+
+    trailing_pad_ids = tl.where(shared_pad_id >= 0, shared_pad_id, cur_ids).to(
+        cur_ids.dtype
+    )
+    padded_row_ids = tl.where(routed_mask[None, :], pad_ids[None, :], trailing_pad_ids)
+    new_ids = tl.where(is_pad[:, None], padded_row_ids, cur_ids)
+    new_w = tl.where(is_pad[:, None], 0.0, cur_w).to(cur_w.dtype)
+
+    out_offsets = rows[:, None] * total_k + cols[None, :]
+    store_mask = (mask_2d & is_pad[:, None]) if IN_PLACE else mask_2d
+    tl.store(out_ids_ptr + out_offsets, new_ids, mask=store_mask)
+    tl.store(out_weights_ptr + out_offsets, new_w, mask=store_mask)
+
+
+def mask_aiter_padded_routes(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    is_padding: torch.Tensor,
+    routed_k: int,
+    num_experts: int,
+    fallback_offset: int = 0,
+    fallback_stride: int = 1,
+    fallback_span: int | None = None,
+    shared_pad_id: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Redirect padded rows to non-negative expert IDs with zero weight.
+
+    Reuses the first non-padded row's routed experts (falling back to distinct
+    rank-local expert IDs when all rows are padded or the reference row carries
+    negative IDs). Mutates in-place when `routed_k == total_k` and buffers are
+    contiguous; allocates out-of-place when trailing fused shared-expert columns
+    alias `aiter_topK_meta_data`.
+    """
+    if topk_ids.ndim != 2 or topk_weights.shape != topk_ids.shape:
+        raise ValueError(
+            "Expected matching 2D topk_weights and topk_ids shapes, got "
+            f"{topk_weights.shape} vs {topk_ids.shape}."
+        )
+    num_rows, total_k = topk_ids.shape
+    if is_padding.ndim != 1 or is_padding.shape[0] < num_rows:
+        raise ValueError(
+            f"Expected 1D is_padding with length >= {num_rows}, got {is_padding.shape}."
+        )
+    if num_experts <= 0:
+        raise ValueError(f"num_experts must be positive, got {num_experts}.")
+    if fallback_stride <= 0:
+        raise ValueError(f"fallback_stride must be positive, got {fallback_stride}.")
+    span = num_experts if fallback_span is None else max(fallback_span, 1)
+    if is_padding.dtype != torch.bool:
+        is_padding = is_padding.to(torch.bool)
+    fallback_offset = fallback_offset % num_experts
+    routed_k = min(routed_k, total_k)
+    if num_rows == 0 or total_k == 0 or routed_k <= 0:
+        return topk_weights.contiguous(), topk_ids.contiguous()
+    if not (
+        HAS_TRITON and topk_ids.is_cuda and topk_weights.is_cuda and is_padding.is_cuda
+    ):
+        raise RuntimeError(
+            "mask_aiter_padded_routes requires CUDA/ROCm tensors and Triton."
+        )
+
+    in_place = (
+        routed_k == total_k
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+    )
+    if in_place:
+        out_ids, out_weights = topk_ids, topk_weights
+    else:
+        out_ids = torch.empty(
+            (num_rows, total_k), dtype=topk_ids.dtype, device=topk_ids.device
+        )
+        out_weights = torch.empty(
+            (num_rows, total_k), dtype=topk_weights.dtype, device=topk_weights.device
+        )
+    block_m = 64
+    block_k = triton.next_power_of_2(total_k)
+    _mask_aiter_padded_routes_kernel[(triton.cdiv(num_rows, block_m),)](
+        topk_ids,
+        topk_weights,
+        is_padding,
+        out_ids,
+        out_weights,
+        topk_ids.stride(0),
+        topk_ids.stride(1),
+        topk_weights.stride(0),
+        topk_weights.stride(1),
+        is_padding.stride(0),
+        num_rows,
+        routed_k,
+        total_k,
+        num_experts,
+        fallback_offset,
+        fallback_stride,
+        span,
+        shared_pad_id,
+        IN_PLACE=in_place,
+        BLOCK_M=block_m,
+        BLOCK_K=block_k,
+        num_warps=1 if block_k <= 4 else 2,
+    )
+    return out_weights, out_ids
 
 
 def aiter_moe_pads(
@@ -539,6 +758,7 @@ def rocm_aiter_fused_experts(
 
 class AiterExperts(mk.FusedMoEExpertsModular):
     consumes_expert_mask = True
+    supports_negative_padding_ids = False
 
     @staticmethod
     def prepare_fp8_weights(

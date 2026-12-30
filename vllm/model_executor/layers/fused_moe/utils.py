@@ -954,3 +954,16 @@ def warn_if_moe_use_td_ineffective(
         reason,
     )
     _warned_moe_use_td_ineffective = True
+
+
+def map_global_to_physical_ids(
+    topk_ids: torch.Tensor,
+    global_to_physical: torch.Tensor | None,
+    *,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Map global routed expert IDs to physical slots while preserving `< 0`."""
+    if global_to_physical is None:
+        return topk_ids if dtype is None else topk_ids.to(dtype)
+    mapped = torch.where(topk_ids >= 0, global_to_physical[topk_ids.clamp(min=0)], -1)
+    return mapped if dtype is None else mapped.to(dtype)

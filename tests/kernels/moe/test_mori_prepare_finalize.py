@@ -126,3 +126,46 @@ def test_mori_combine_uses_original_per_rank_topk_ids(monkeypatch):
         "instead of this rank's pre-dispatch routing, which silently corrupts "
         "the reduction (ROCm/mori#475)"
     )
+
+
+def test_mori_prepare_remaps_negative_padding_ids_to_distinct_local_experts(
+    monkeypatch,
+):
+    mori_module = _import_mori_prepare_finalize(monkeypatch)
+    mori_op = _FakeMoriOp()
+    adapter = mori_module.MoriPrepareAndFinalize(
+        mori_op=mori_op,
+        max_tokens_per_rank=16,
+        num_dispatchers=2,
+        rank=1,
+    )
+    assert adapter.filters_negative_padding_ids
+
+    hidden_states = torch.randn(2, 4)
+    # Rank 1 of EP=2 owns [2, 3]; top_k=3 > local_count=2 spills slot 2 to 0
+    # without duplicating local expert IDs.
+    router_topk_ids = torch.tensor([[0, 1, 2], [-1, -1, -1]], dtype=torch.int32)
+    topk_weights = torch.tensor([[0.5, 0.3, 0.2], [0.0, 0.0, 0.0]])
+    quant_config = SimpleNamespace(is_block_quantized=False, is_per_act_token=False)
+
+    _, _, _, dispatch_ids, dispatch_weights = adapter.prepare(
+        hidden_states,
+        topk_weights,
+        router_topk_ids,
+        num_experts=4,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+        quant_config=quant_config,
+    )
+    assert mori_op.dispatch_indices is not None
+    assert mori_op.dispatch_indices.tolist() == [[0, 1, 2], [2, 3, 0]]
+    output = torch.empty_like(hidden_states)
+    adapter.finalize(
+        output,
+        torch.zeros((dispatch_ids.shape[0], hidden_states.shape[1])),
+        dispatch_weights,
+        dispatch_ids,
+        apply_router_weight_on_input=False,
+        weight_and_reduce_impl=SimpleNamespace(),
+    )
+    assert mori_op.combine_indices is mori_op.dispatch_indices

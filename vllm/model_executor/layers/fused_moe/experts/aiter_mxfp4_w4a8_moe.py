@@ -323,6 +323,7 @@ class AiterW4A8ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
 
 
 class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
+    supports_negative_padding_ids = False
     """Non-gated ReLU² MXFP4 experts with MXFP8 activations on AITER's
     Triton/Gluon `moe_gemm_a8w4` (gfx1250).
 

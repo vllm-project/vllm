@@ -460,6 +460,7 @@ def maybe_make_prepare_finalize(
             use_fp8_dispatch=use_fp8_dispatch,
             use_fp4_dispatch=use_fp4_dispatch,
             use_mxfp8_dispatch=use_mxfp8_dispatch,
+            rank=all2all_manager.rank,
         )
 
     elif moe.use_fi_nvl_two_sided_kernels:

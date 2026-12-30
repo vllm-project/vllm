@@ -20,6 +20,7 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         use_fp8_dispatch: bool = False,
         use_fp4_dispatch: bool = False,
         use_mxfp8_dispatch: bool = False,
+        rank: int = 0,
     ):
         super().__init__()
         assert sum((use_fp8_dispatch, use_fp4_dispatch, use_mxfp8_dispatch)) <= 1
@@ -29,7 +30,9 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.use_fp8_dispatch = use_fp8_dispatch
         self.use_fp4_dispatch = use_fp4_dispatch
         self.use_mxfp8_dispatch = use_mxfp8_dispatch
+        self.rank = rank
         self._dispatch_topk_ids: torch.Tensor | None = None
+        self._padding_expert_ids: torch.Tensor | None = None
 
     @property
     def activation_format(self) -> mk.FusedMoEActivationFormat:
@@ -49,6 +52,26 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def supports_async(self) -> bool:
         return False
+
+    def _route_padding_locally(
+        self, topk_ids: torch.Tensor, num_experts: int
+    ) -> torch.Tensor:
+        if not topk_ids.is_cuda and not (topk_ids < 0).any():
+            return topk_ids
+        ep_size = max(self.num_dispatchers_, 1)
+        base, rem = divmod(num_experts, ep_size)
+        offset = self.rank * base + min(self.rank, rem)
+        topk = topk_ids.shape[1]
+        if (
+            self._padding_expert_ids is None
+            or self._padding_expert_ids.shape[1] != topk
+            or self._padding_expert_ids.device != topk_ids.device
+        ):
+            slots = torch.arange(topk, device=topk_ids.device)
+            self._padding_expert_ids = (
+                ((offset + slots) % num_experts).unsqueeze(0).to(topk_ids.dtype)
+            )
+        return torch.where(topk_ids < 0, self._padding_expert_ids, topk_ids)
 
     def prepare(
         self,
@@ -120,6 +143,7 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # routing. The modular kernel rebinds topk_ids to the dispatched ids
         # returned below before it calls finalize(), so hold a reference to
         # the pre-dispatch tensor (ROCm/mori#475).
+        topk_ids = self._route_padding_locally(topk_ids, num_experts)
         self._dispatch_topk_ids = topk_ids
 
         (

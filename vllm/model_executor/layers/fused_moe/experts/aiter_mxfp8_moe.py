@@ -53,6 +53,7 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
     """MXFP8 MoE through AITER's FlyDSL two-stage grouped GEMM (gfx950)."""
 
     consumes_expert_mask = True
+    supports_negative_padding_ids = False
 
     @staticmethod
     def prepare_fp8_weights(

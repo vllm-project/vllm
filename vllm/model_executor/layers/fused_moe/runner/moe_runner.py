@@ -662,7 +662,9 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
             if not self.router.masks_padding:
-                topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+                pad_mask = is_padding.unsqueeze(1)
+                topk_weights = topk_weights.masked_fill(pad_mask, 0.0)
+                topk_ids = topk_ids.masked_fill(pad_mask, -1)
             fused_out = self.routed_experts.forward_monolithic_routed(
                 hidden_states, topk_weights, topk_ids
             )
@@ -684,6 +686,18 @@ class MoERunner(MoERunnerInterface):
                 topk_indices_dtype=self._quant_method.topk_indices_dtype,
                 input_ids=input_ids,
             )
+            moe_kernel = self._quant_method.moe_kernel
+            if (
+                not self.router.masks_padding
+                and (
+                    moe_kernel is None or not moe_kernel.needs_non_negative_padding_ids
+                )
+                and not isinstance(self.router, RoutingSimulatorRouter)
+                and (is_padding := get_moe_padding_mask(topk_ids.shape[0])) is not None
+            ):
+                pad_mask = is_padding.unsqueeze(1)
+                topk_weights = topk_weights.masked_fill(pad_mask, 0.0)
+                topk_ids = topk_ids.masked_fill(pad_mask, -1)
 
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
