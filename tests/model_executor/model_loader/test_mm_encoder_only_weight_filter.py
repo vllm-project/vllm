@@ -7,8 +7,14 @@ import os
 import tempfile
 from types import SimpleNamespace
 
+import pytest
+import torch
+from safetensors.torch import save_file
+from transformers import Qwen3VLConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+from tests.config_utils import create_test_model_config, create_test_vllm_config
+from vllm.config import set_current_vllm_config
 from vllm.config.load import LoadConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import (
@@ -273,3 +279,40 @@ def test_default_loader_passes_the_model_mapper_to_the_shard_filter():
 
     assert loader._encoder_only_lm_prefixes == ("model.",)
     assert loader._encoder_only_weights_mapper is mapper
+
+
+@pytest.mark.parametrize("root_prefix", ["", "./"], ids=["relative", "dot-relative"])
+def test_encoder_load_keeps_nested_shard_that_shares_a_basename(tmp_path, root_prefix):
+    shard = "model-00001-of-00001.safetensors"
+    nested = tmp_path / "vision"
+    nested.mkdir()
+    save_file({"language_model.weight": torch.tensor([1.0])}, tmp_path / shard)
+    save_file({"visual.weight": torch.tensor([2.0])}, nested / shard)
+    _write_index(
+        str(tmp_path),
+        {
+            "language_model.weight": f"{root_prefix}{shard}",
+            "visual.weight": f"vision/{shard}",
+        },
+    )
+
+    class Encoder(torch.nn.Module):
+        _language_model_names = ("language_model",)
+
+        def load_weights(self, weights):
+            self.loaded = {name: tensor.item() for name, tensor in weights}
+
+    model_config = create_test_model_config(
+        hf_config=Qwen3VLConfig(architectures=["Qwen3VLForConditionalGeneration"]),
+        dtype="float32",
+        max_model_len=32,
+        mm_encoder_only=True,
+    )
+    model_config.model = str(tmp_path)
+    model = Encoder()
+    loader = DefaultModelLoader(LoadConfig(load_format="safetensors"))
+    # The global config supplies parallel settings without starting an encoder runner.
+    with set_current_vllm_config(create_test_vllm_config()):
+        loader.load_weights(model, model_config)
+
+    assert model.loaded == {"visual.weight": 2.0}

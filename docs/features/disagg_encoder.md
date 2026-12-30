@@ -118,6 +118,10 @@ For reuse between encoders, see [Cross-encoder output reuse](#cross-encoder-outp
 ## Run E + PD with NIXL
 
 The producer role automatically enables encoder-only mode on E.
+For indexed safetensors checkpoints, encoder-only loading matches shards by
+their path relative to the checkpoint root. Shards in different directories
+can share a filename without affecting which vision weights are loaded.
+
 On a cache miss, PD uses the handle in `ec_transfer_params` to pull
 the embedding from E's CPU cache.
 
