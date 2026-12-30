@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import vllm.v1.worker.gpu.kv_connector as kv_connector_module
+import vllm.v1.worker.gpu.model_runner as model_runner_module
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
@@ -737,3 +738,46 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     handle_preemptions = connector.kv_connector.handle_preemptions
     assert isinstance(handle_preemptions, Mock)
     assert handle_preemptions.call_count == int(not disabled)
+
+
+@pytest.mark.parametrize("postprocess_writes_kv", [False, True])
+def test_sample_tokens_saves_kv_after_postprocess_kv_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    postprocess_writes_kv: bool,
+):
+    """Without a speculator, postprocess can still write KV pages (ReplaySSM), so
+    the save and the output's completion must come after it. Otherwise the save
+    keeps its place before postprocess and no extra wait is added."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    connector.requires_step_completion = True
+    connector.pre_forward(_scheduler_output(False))
+    events.clear()
+
+    async_output = Mock()
+    async_output.wait_for_stream.side_effect = lambda _: events.append("complete")
+    monkeypatch.setattr(
+        model_runner_module, "AsyncOutput", Mock(return_value=async_output)
+    )
+    runner = Mock(
+        is_last_pp_rank=True,
+        kv_connector=connector,
+        model_state=SimpleNamespace(postprocess_writes_kv=postprocess_writes_kv),
+        pcp_manager=None,
+        pp_handler=None,
+        speculator=None,
+        aux_output_connector=None,
+        num_speculative_steps=0,
+    )
+    runner.sample.return_value = (Mock(), Mock(), None)
+    runner._get_num_drafted_and_verified.return_value = (None, None)
+    runner.postprocess_sampled.side_effect = lambda *_: events.append("postprocess")
+
+    GPUModelRunner.sample_tokens(runner, None)
+
+    if postprocess_writes_kv:
+        expected = "start results postprocess wait clear complete"
+        async_output.wait_for_stream.assert_called_once_with(runner.main_stream)
+    else:
+        expected = "start wait results clear postprocess"
+    assert events == expected.split()
