@@ -154,7 +154,11 @@ def _make_scheduler(setup: Setup, rng: random.Random):
         layer = SlidingWindowManager.layer_config(full, sliding_window=SLIDING_WINDOW)
         groups.append(make_kv_cache_group(["window"], layer))
     # Room for the longest request alone, so that the others are often preempted.
-    num_blocks = 36 if setup.window else 26
+    # With two steps in flight, the window group holds almost as many blocks as
+    # the full group.
+    num_blocks = 26
+    if setup.window:
+        num_blocks = 42 if setup.async_scheduling else 36
     caches = KVCacheConfig(
         num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
     )
