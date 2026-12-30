@@ -685,20 +685,17 @@ def _gen_prompt_embeds_extra_hash_keys(
 # handoffs between blocks cost about as much as the threads save.
 PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES = 4 << 20
 PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES = 32 << 10
-# Default cap when `--prompt-embeds-hash-threads` is unset. Empirically, hashing
-# scales nearly linearly to 8 threads. Measured on Threadripper 3970X and Xeon 8480+
+# Cap on the threads hashing prompt embeds. Empirically, hashing scales nearly
+# linearly to 8 threads. Measured on Threadripper 3970X and Xeon 8480+
 MAX_PROMPT_EMBEDS_HASH_THREADS = 8
 
 
 def num_prompt_embeds_hash_threads(vllm_config: VllmConfig) -> int:
-    """Threads to hash prompt embeds with: `prompt_embeds_hash_threads` if set,
-    else up to MAX_PROMPT_EMBEDS_HASH_THREADS, sharing this node's usable CPUs
-    with the other local data-parallel engine cores. They are busy only while a
-    large prompt is hashed."""
+    """Threads to hash prompt embeds with: up to MAX_PROMPT_EMBEDS_HASH_THREADS,
+    sharing this node's usable CPUs with the other local data-parallel engine
+    cores. They are busy only while a large prompt is hashed."""
     if not vllm_config.model_config.enable_prompt_embeds:
         return 1
-    if (num_threads := vllm_config.cache_config.prompt_embeds_hash_threads) is not None:
-        return num_threads
     num_local_engines = max(1, vllm_config.parallel_config.data_parallel_size_local)
     num_cpus = available_cpu_count() // num_local_engines
     return max(1, min(MAX_PROMPT_EMBEDS_HASH_THREADS, num_cpus))

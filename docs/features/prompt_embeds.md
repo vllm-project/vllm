@@ -106,4 +106,4 @@ Then, you can use the OpenAI client as follows:
 
 ## Prefix Caching
 
-With prefix caching (on by default), the engine hashes the prompt embeddings of each block to find cache hits. It hashes large prompts on several threads: by default up to 8, sharing the node's CPUs with the other local data-parallel engine cores. Set `--prompt-embeds-hash-threads` to change the number of threads, for example to hash very long prompts faster on a node with idle CPUs, or to `1` to hash on the engine core's input thread only.
+With prefix caching (on by default), the engine hashes the prompt embeddings of each block to find cache hits. It hashes large prompts on several threads: by default up to 8, sharing the node's CPUs with the other local data-parallel engine cores.
