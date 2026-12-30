@@ -18,7 +18,6 @@ from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import msgpack
 import msgspec
 import pytest
 import torch
@@ -108,6 +107,7 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
         self._num_ssm_scratch_blocks = 0
         self._mamba_align_block_size = None
         self._failed_read_block_ids_to_zero: set[int] = set()
+        self._write_allocations: list = []
         self._mamba_block_size = 16
         self._is_hma_required = False
         self.kv_cache_config = SimpleNamespace(
@@ -269,14 +269,9 @@ def _gate_vllm_config(
 @pytest.mark.parametrize("read_mode", [True, False])
 @pytest.mark.parametrize("dcp_size,dcp_sharded", [(1, False), (2, False), (2, True)])
 def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
-    prompt, extra_retained_tokens, read_mode, dcp_size, dcp_sharded, monkeypatch
+    prompt, extra_retained_tokens, read_mode, dcp_size, dcp_sharded
 ):
     """P and D must transfer the same logical SWA pages despite unequal tails."""
-    # Capture the external socket, exercising the real WRITE notification path.
-    notify_socket = Mock()
-    monkeypatch.setattr(
-        moriio_connector, "make_zmq_socket", Mock(return_value=notify_socket)
-    )
     draft = KVCacheGroup.from_layers(
         {
             "draft": SlidingWindowManager.layer_config(
@@ -368,11 +363,9 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
                         connector.connector_scheduler._reqs_need_recv["test"][1]
                     )
                 else:
-                    (payload,), _ = notify_socket.send.call_args
-                    notification = msgpack.loads(payload)
-                    assert notification["type"] == "remote_blocks"
-                    assert notification["transfer_id"] == "test"
-                    results.append(notification["block_notify_list"])
+                    allocations = connector.connector_scheduler._write_allocations
+                    assert {a.transfer_id for a in allocations} == {"test"}
+                    results.append(allocations[-1].fields["block_notify_list"])
         finally:
             connector.shutdown()
     start = max(0, computed - (7 + extra_retained_tokens)) // draft_block_size
@@ -409,16 +402,12 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
 )
 @pytest.mark.parametrize("read_mode", [True, False])
 def test_dflash_window_prefix_hit_transfers_no_null_block(
-    block_size, window, prompt, read_mode, monkeypatch
+    block_size, window, prompt, read_mode
 ):
     """D's drafter prefix hit leaves the blocks below (N - reach) // block_size
     null, while both peers select the window from N - 1 tokens. When
     (N - reach) % block_size == 0 the first selected D block is null: P must
     not fill it, and the other pairs must stay aligned."""
-    notify_socket = Mock()
-    monkeypatch.setattr(
-        moriio_connector, "make_zmq_socket", Mock(return_value=notify_socket)
-    )
     draft_layer = DFlashSlidingWindowManager.layer_config(
         AttentionSpec(
             block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float32
@@ -524,8 +513,7 @@ def test_dflash_window_prefix_hit_transfers_no_null_block(
             strict=True,
         )
     else:
-        (payload,), _ = notify_socket.send.call_args
-        notification = msgpack.loads(payload)
+        notification = sched._write_allocations[-1].fields
         skip = notification.get("num_skip_blocks_per_group", [0, 0, 0])[1]
         d_window = notification["block_notify_list"][1]
         pairs = zip(p_window[skip:], d_window[skip:], strict=True)
@@ -1195,7 +1183,7 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
     sched = moriio_connector.MoRIIOConnectorScheduler(
         _gate_vllm_config(read_mode=False), "engine", config
     )
-    sched.send_notify_block = Mock()
+    sched._queue_notify_block = Mock()
     sched._send_transfer_release = Mock()
     req = _mk_request(
         list(range(10)),
@@ -1211,7 +1199,7 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
         req, _make_blocks(([10, 11, 12], [1, 2, 3])), external_tokens
     )
     if external_tokens:
-        sched.send_notify_block.assert_called_once_with(
+        sched._queue_notify_block.assert_called_once_with(
             req_id="req",
             transfer_id="tx",
             block_notify_list=[[10], [1, 2, 3]],
@@ -1221,7 +1209,7 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
         )
         sched._send_transfer_release.assert_not_called()
     else:
-        sched.send_notify_block.assert_not_called()
+        sched._queue_notify_block.assert_not_called()
         sched._send_transfer_release.assert_called_once_with("tx", "127.0.0.2", 7000)
     assert not req.kv_transfer_params["do_remote_prefill"]
 
@@ -1244,7 +1232,7 @@ def test_plain_write_notify_skips_blocks_of_the_local_prefix_hit(
 ):
     connector = _range_connector([_attn_group()])
     sched = connector.connector_scheduler
-    sched.send_notify_block = Mock()
+    sched._queue_notify_block = Mock()
     req = _mk_request(
         list(range(40)),
         params={
@@ -1266,7 +1254,7 @@ def test_plain_write_notify_skips_blocks_of_the_local_prefix_hit(
     else:
         sched.update_state_after_alloc(req, blocks, load)
 
-    sched.send_notify_block.assert_called_once_with(
+    sched._queue_notify_block.assert_called_once_with(
         req_id="req",
         transfer_id="tx",
         block_notify_list=notified,
@@ -3018,7 +3006,7 @@ def _range_connector(groups):
 
 @pytest.mark.usefixtures("restore_moriio_role")
 @pytest.mark.parametrize("start,skip", [(112, 7), (127, 8)])
-def test_write_range_restores_window_and_ring(start, skip, monkeypatch):
+def test_write_range_restores_window_and_ring(start, skip):
     """Even when another source owns the partial last block, P must still write."""
     swa = SlidingWindowManager.layer_config(_tail_spec(16), sliding_window=48)
     ring = CircularBufferManager.layer_config(_tail_spec(8))
@@ -3029,8 +3017,6 @@ def test_write_range_restores_window_and_ring(start, skip, monkeypatch):
             KVCacheGroup.from_layers({"ring": ring}),
         ]
     )
-    sock = Mock()
-    monkeypatch.setattr(moriio_connector, "make_zmq_socket", lambda **kw: sock)
     req = create_request(num_tokens=128, do_remote_prefill=True)
     req.kv_transfer_params.update(remote_host="127.0.0.2", remote_notify_port=7000)
     assert connector.get_num_new_matched_tokens(req, 96) == (31, True)
@@ -3046,7 +3032,8 @@ def test_write_range_restores_window_and_ring(start, skip, monkeypatch):
     connector.update_state_after_alloc_for_range(
         req, blocks, KVLoadRange(start, 127, (1, 2), 127)
     )
-    notify = msgpack.loads(sock.send.call_args.args[0])
+    (allocation,) = connector.connector_scheduler._write_allocations
+    notify = allocation.fields
     assert notify["num_skip_blocks_per_group"] == [skip, 1, 0]
     assert notify["block_notify_list"][1:] == [[25, 26, 27], [30]]
     assert req.request_id in connector.connector_scheduler._write_recvs_in_flight

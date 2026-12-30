@@ -6,7 +6,7 @@ import itertools
 import socket
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import msgspec
 import pytest
@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
     MoRIIOAgentMetadata,
     MoRIIOConfig,
+    MoRIIOConnectorMetadata,
     MoRIIOError,
     MoRIIOMode,
     RemoteAllocInfo,
@@ -104,12 +105,11 @@ def test_every_stage_worker_binds_its_own_ports(pp_size, tp_size, dp_size):
 
 
 class _DecodeScheduler(MoRIIOConnectorScheduler):
-    notified: list[dict]
     released: list[int]
 
 
 def _decode_scheduler(*, send: bool = False) -> _DecodeScheduler:
-    """A decode scheduler that records its notifications, or sends them."""
+    """A decode scheduler that records its releases, or sends them."""
     scheduler = _DecodeScheduler.__new__(_DecodeScheduler)
     scheduler.mode = MoRIIOMode.WRITE
     scheduler.is_producer = False
@@ -123,16 +123,23 @@ def _decode_scheduler(*, send: bool = False) -> _DecodeScheduler:
     scheduler.request_id_to_transfer_id = {}
     scheduler._write_recvs_in_flight = {}
     scheduler.paths = {}
-    scheduler.notified = []
+    scheduler._write_allocations = []
     scheduler.released = []
     if not send:
-        scheduler.send_notify_block = (  # type: ignore[method-assign]
-            lambda **kwargs: scheduler.notified.append(kwargs)
-        )
         scheduler._send_transfer_release = (  # type: ignore[method-assign]
             lambda transfer_id, host, port: scheduler.released.append(port)
         )
     return scheduler
+
+
+def _decode_worker(tp_rank: int, wrapper: MoRIIOWrapper) -> MoRIIOConnectorWorker:
+    worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+    worker.mode = MoRIIOMode.WRITE
+    worker.is_producer = False
+    worker.tp_rank = tp_rank
+    worker.pp_rank = 0
+    worker.moriio_wrapper = wrapper
+    return worker
 
 
 def _prefill_scheduler(pp_size: int, tp_size: int, host: str, notify_port: int):
@@ -219,8 +226,9 @@ def test_decode_addresses_only_the_first_stage(shape, pp_size, tp_size):
     )
     scheduler._release_write_prefill_blocks("req", {**params, "remote_dp_rank": 0})
 
-    assert sorted(n["port"] for n in scheduler.notified) == first_stage
-    assert all(n["block_notify_list"] == [5, 6, 7] for n in scheduler.notified)
+    allocations = scheduler._write_allocations
+    assert sorted(a.port for a in allocations) == first_stage
+    assert all(a.fields["block_notify_list"] == [5, 6, 7] for a in allocations)
     assert sorted(scheduler.released) == first_stage
 
 
@@ -243,8 +251,8 @@ def test_decode_allocation_notifies_both_tp_ranks_on_remote_dp1():
     scheduler.update_state_after_alloc(request, blocks, num_external_tokens=40)
 
     assert [
-        (n["host"], n["port"], n["transfer_id"], n["block_notify_list"])
-        for n in scheduler.notified
+        (a.host, a.port, a.transfer_id, a.fields["block_notify_list"])
+        for a in scheduler._write_allocations
     ] == [
         ("10.0.0.1", NOTIFY_PORT + 2, "tA", [5, 6, 7]),
         ("10.0.0.1", NOTIFY_PORT + 3, "tA", [5, 6, 7]),
@@ -303,6 +311,20 @@ def test_every_stage_gets_the_allocation_and_release(shape, monkeypatch):
         ),
         num_external_tokens=40,
     )
+    # The producers can write as soon as they get the blocks, so the scheduler
+    # leaves the sending to a worker: rank 0, when its loads start.
+    assert not scheduler.paths
+    metadata = MoRIIOConnectorMetadata()
+    metadata.write_allocations = scheduler._write_allocations
+    sender = MoRIIOWrapper()
+    sender.send_notify = Mock(  # type: ignore[method-assign]
+        wraps=sender.send_notify
+    )
+    # A worker closes the sockets when it is collected, so keep both.
+    workers = [_decode_worker(tp_rank, sender) for tp_rank in (1, 0)]
+    for num_sent, worker in enumerate(workers):
+        worker.start_load_kv(metadata)
+        assert sender.send_notify.call_count == num_sent
     assert _wait_for(
         lambda: all("tA" in w.done_remote_allocate_req_dict for w in stages)
     )
