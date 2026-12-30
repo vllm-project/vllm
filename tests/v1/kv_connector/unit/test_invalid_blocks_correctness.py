@@ -128,11 +128,11 @@ def test_sync_recompute_evicts_and_preempts_running_requests(
     # 3. request blocks should be freed, invalid/downstream blocks evicted from cache
     block_ids = recompute_scheduler.kv_cache_manager.get_block_ids(request.request_id)
     assert block_ids == ([],)
-    block_pool = recompute_scheduler.kv_cache_manager.block_pool
+    manager = recompute_scheduler.kv_cache_manager
     for idx in range(invalid_block_idx):
-        assert block_pool.blocks[req_block_ids[idx]].block_hash is not None
+        assert manager.get_block_hash_info(req_block_ids[idx]).block_hash is not None
     for idx in range(invalid_block_idx, len(req_block_ids)):
-        assert block_pool.blocks[req_block_ids[idx]].block_hash is None
+        assert manager.get_block_hash_info(req_block_ids[idx]).block_hash is None
 
     # 4. verify request can be rescheduled on next step and re-hits valid prefix
     req_num_new_matched_tokens.clear()
@@ -194,9 +194,8 @@ def test_sync_fail_invalid_blocks_evicted(fail_scheduler: Scheduler):
     invalid_block_id = req_block_ids[invalid_block_idx]
     invalid_block_ids = {invalid_block_id}
 
-    # verify the block is in the block pool before we report it as invalid
-    block = fail_scheduler.kv_cache_manager.block_pool.blocks[invalid_block_id]
-    assert block is not None
+    manager = fail_scheduler.kv_cache_manager
+    assert manager.get_block_ref_count(invalid_block_id) > 0
 
     # report invalid blocks - request should fail
     model_runner_output = create_model_runner_output(
@@ -243,9 +242,10 @@ def test_sync_fail_invalid_blocks_evicted(fail_scheduler: Scheduler):
 
     # critical: verify invalid block was evicted from prefix cache
     # the block should no longer have a hash (hash is reset on eviction)
-    assert block.block_hash is None, (
+    block_hash = manager.get_block_hash_info(invalid_block_id).block_hash
+    assert block_hash is None, (
         f"Invalid block {invalid_block_id} should have been evicted from cache "
-        f"(hash should be None), but hash is still {block.block_hash}"
+        f"(hash should be None), but hash is still {block_hash}"
     )
 
     # Verify connector prefix cache stats:
@@ -315,13 +315,11 @@ def test_async_recompute_blocks_not_cached_when_invalid(
     invalid_block_id = req_block_ids[invalid_block_idx]
     invalid_block_ids = {invalid_block_id}
 
-    # get the block object to verify it's not cached yet and stays uncached
-    block = recompute_scheduler.kv_cache_manager.block_pool.blocks[invalid_block_id]
+    manager = recompute_scheduler.kv_cache_manager
 
     # verify block has no hash before invalid blocks are reported
-    assert block.block_hash is None, (
-        "Async loading blocks should not be cached yet (no hash)"
-    )
+    block_hash = manager.get_block_hash_info(invalid_block_id).block_hash
+    assert block_hash is None, "Async loading blocks should not be cached yet (no hash)"
 
     # report invalid blocks (transfer not finished yet)
     model_runner_output = create_model_runner_output(
@@ -361,9 +359,10 @@ def test_async_recompute_blocks_not_cached_when_invalid(
     assert request.num_computed_tokens == expected_valid_tokens
 
     # verify invalid block still has no hash (was not evicted)
-    assert block.block_hash is None, (
+    block_hash = manager.get_block_hash_info(invalid_block_id).block_hash
+    assert block_hash is None, (
         f"Async loading blocks shouldn't be cached or evicted. "
-        f"Block {invalid_block_id} hash should be None but is {block.block_hash}"
+        f"Block {invalid_block_id} hash should be None but is {block_hash}"
     )
 
     # Verify connector prefix cache stats:
@@ -395,9 +394,10 @@ def test_async_recompute_blocks_not_cached_when_invalid(
 
     # critical: verify invalid block still has no hash before recompute
     # the async transfer invalid data was never cached
-    assert block.block_hash is None, (
+    block_hash = manager.get_block_hash_info(invalid_block_id).block_hash
+    assert block_hash is None, (
         f"Invalid block {invalid_block_id} should not be cached before recompute "
-        f"(hash should be None), but hash is {block.block_hash}"
+        f"(hash should be None), but hash is {block_hash}"
     )
 
     # critical end-to-end test: spy on cache_blocks to verify it's called with
