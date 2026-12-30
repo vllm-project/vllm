@@ -360,6 +360,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @classmethod
+    def supports_replayssm(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        children = [
+            cls._build_child_config(kv_transfer_config, c)
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).supports_replayssm(c)
+            for c in children
+        )
+
+    @classmethod
     def requests_sliding_window_replay(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:
@@ -416,10 +427,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         for c in self._connectors:
             c.bind_gpu_block_pool(gpu_block_pool)
-
-    def protect_pending_stores(self) -> None:
-        for connector in self._connectors:
-            connector.protect_pending_stores()
 
     # We must override the base class method here because we need to bind
     # the metadata to each connector in the order of the connectors in the
@@ -799,21 +806,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int | None, bool]:
-        tokens, load_async = self._select_load(request, num_computed_tokens)
-        if tokens and not request.skip_reading_external_kv:
-            if self._range_load:
-                # A shorter adopted prefix can change the window owners.
-                unordered = self.has_unordered_loads
-            else:
-                loader = self._requests_to_connector[request.request_id]
-                unordered = self._connectors[loader].has_unordered_loads
-            if unordered:
-                self.protect_pending_stores()
-        return tokens, load_async
-
-    def _select_load(
-        self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         if not self._range_load:
             to_return = (0, False)

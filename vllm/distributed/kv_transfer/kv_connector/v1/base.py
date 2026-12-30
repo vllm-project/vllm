@@ -293,6 +293,13 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @classmethod
+    def supports_replayssm(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Whether this connector copies only whole, hashed Mamba pages after
+        postprocess/KV finalize, without splitting state components or
+        transferring a running request's state."""
+        return False
+
+    @classmethod
     def requests_sliding_window_replay(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:
@@ -627,15 +634,6 @@ class KVConnectorBase_V1(ABC):
         Args:
             gpu_block_pool: the GPU block pool.
 
-        """
-        return
-
-    def protect_pending_stores(self) -> None:
-        """Protect store sources before an unordered load allocates its blocks.
-
-        MultiConnector may call this more than once per scheduling step.
-        Temporary references can be released in build_connector_meta,
-        including when allocation failed.
         """
         return
 

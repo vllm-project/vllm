@@ -163,8 +163,6 @@ class KVCacheBlock:
     block_id: int
     # Reference count.
     ref_cnt: int = 0
-    # References included in ref_cnt that expire before the next scheduler step.
-    step_ref_cnt: int = field(default=0, kw_only=True)
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
         default=None, repr=False, compare=False, kw_only=True

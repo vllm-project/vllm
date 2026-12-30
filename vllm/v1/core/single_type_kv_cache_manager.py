@@ -411,8 +411,7 @@ class SingleTypeKVCacheManager(ABC):
         for block in reversed(blocks):
             if block.is_null:
                 break
-            # Step holds expire before the request can recycle this block.
-            num_blocks += block.ref_cnt - block.step_ref_cnt == 1
+            num_blocks += block.ref_cnt == 1
         return num_blocks
 
     def add_local_computed_blocks(

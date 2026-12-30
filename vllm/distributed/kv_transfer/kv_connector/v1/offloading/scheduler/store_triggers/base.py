@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import ClassVar, Protocol
 
@@ -168,12 +168,6 @@ class StoreTriggerHandler(ABC):
     def reset(self) -> None:
         """Called when the scheduler resets the cache, after it clears the jobs."""
         return
-
-    def pending_store_block_ids(
-        self, req_states: Mapping[ReqId, RequestOffloadState]
-    ) -> Iterable[int]:
-        """Released GPU sources this handler may still read before a job exists."""
-        return ()
 
     @abstractmethod
     def first_live_chunk_idx(

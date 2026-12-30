@@ -110,19 +110,18 @@ search for `from vllm` under the package and fix the one you touch.
 1. `add_request` → `OffloadingConnector.on_new_request` creates the per-request
    state and calls `manager.on_new_request`.
 2. `get_num_new_matched_tokens` → connector lookup → `manager.lookup` /
-   `commit_hits`. If a hit can write outside compute-stream ordering,
-   `MultiConnector` calls `protect_pending_stores` before allocation.
-   The offload adapter holds temporary GPU references to exposed store
-   sources. The allocator can use other blocks or retry the request later.
-   These references expire at step teardown, so recycling estimates exclude
-   them when counting owners of a shared prefix.
+   `commit_hits`. The scheduler gets a hit length, not storage detail.
 3. `allocate_slots` → `update_state_after_alloc` → `manager.prepare_load`; the
    adapter builds a load spec of destination block ids.
-4. `build_connector_meta` packs load/store jobs, calls `manager.on_schedule_end`
-   and releases the step's temporary references even if allocation failed.
-   Pending stores remain tracked until all workers report completion.
+4. `build_connector_meta` packs load/store jobs and calls
+   `manager.on_schedule_end`. After planning spills, the adapter matches
+   possible peer destinations against pending store sources, including
+   jobs still draining after reset.
 5. `handle_preemptions` submits stores that must complete before block reuse
-   and fences compute on their completion, then drains previously queued
+   and fences compute on their completion. Before a peer can start a load,
+   the worker waits for overlapping stores and joins the other TP ranks.
+   One rank can publish a destination for the whole group. The worker
+   then drains previously queued
    `ON_COMPUTE` stores and any remaining background `ON_PREEMPTION` stores
    (whose source KV is already computed). The model-runner hook `pre_forward`
    binds metadata for the connector worker and calls `start_load_kv` when a

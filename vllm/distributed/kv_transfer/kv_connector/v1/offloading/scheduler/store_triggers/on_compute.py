@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from itertools import chain
 from typing import NamedTuple
 
@@ -150,37 +150,6 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         if tail_start is None:
             return next_idxs[config_group_idx]
         return min(next_idxs[config_group_idx], tail_start)
-
-    @override
-    def pending_store_block_ids(
-        self, req_states: Mapping[ReqId, RequestOffloadState]
-    ) -> Iterator[int]:
-        # A deferred receive can take a drain source before its destination
-        # is reported in update_state_after_alloc.
-        for state in req_states.values():
-            if state.finished_context is None or state.finished_signaled:
-                continue
-            for _, block_id, _ in state.finished_boundary_state_offloads:
-                yield block_id
-            yield from self._pending_chunk_block_ids(
-                state, state.req.num_computed_tokens
-            )
-
-    def _pending_chunk_block_ids(
-        self, state: RequestOffloadState, num_tokens: int
-    ) -> Iterator[int]:
-        blocks = self._config.blocks_per_chunk
-        tokens = state.num_offloadable_tokens(num_tokens)
-        for i, group in enumerate(state.group_states):
-            config = self._config.kv_group_configs[i]
-            if config.requires_cow_source:
-                continue
-            start = self.first_live_chunk_idx(state, i)
-            if start is None:
-                continue
-            end = state.storable_chunks(config, group, tokens)
-            for j in range(start * blocks, end * blocks):
-                yield group.block_ids[j]
 
     @staticmethod
     def _advance_stored_idx(

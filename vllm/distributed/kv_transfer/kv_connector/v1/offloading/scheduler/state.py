@@ -13,7 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events im
     get_offloading_event_group_spec,
 )
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     is_mamba_prefix_caching_group,
@@ -68,6 +68,12 @@ class GroupOffloadConfig(NamedTuple):
     requires_cow_source: bool = False
     # Blocks at the end of each stored chunk that must be readable by a hit.
     required_suffix_blocks: int = 0
+    # Tokens before the end of a hit that it reads. A recurrent state is one.
+    load_reach: int = 1
+    # Whether that reach is before the end of the request instead (DFlash).
+    reaches_from_request_end: bool = False
+    # Set if a hit reads only the attention chunk it ends in, from its start.
+    attention_chunk_size: int | None = None
 
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
@@ -82,37 +88,25 @@ class GroupOffloadConfig(NamedTuple):
 
     def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
         """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
-        if not issubclass(self.manager_cls, DFlashSlidingWindowManager):
+        if not self.reaches_from_request_end:
             return None
-        reach = self.manager_cls.sliding_window_reach(self.manager_config)
-        return max(num_tokens - reach, 0) // self.tokens_per_chunk
+        return max(num_tokens - self.load_reach, 0) // self.tokens_per_chunk
 
-    def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
-        window = self.sliding_window_size_in_chunks
-        config = self.manager_config
-        if isinstance(config.params, ChunkedLocalAttentionManager.Params):
+    def load_start_chunk(self, num_tokens: int, num_request_tokens: int) -> int:
+        """First chunk that a hit of `num_tokens` reads, or its end if it reads none."""
+        if self.sliding_window_size_in_chunks is None:
+            return 0
+        if self.attention_chunk_size is not None:
             # The next token attends only within its attention chunk, and the
             # allocator nulls the blocks before that chunk.
-            chunk_size = config.params.attention_chunk_size
-            local_start = num_tokens // chunk_size * chunk_size
-            if local_start == num_tokens:
-                return 0
-            return cdiv(num_tokens, self.tokens_per_chunk) - (
-                local_start // self.tokens_per_chunk
-            )
-        if isinstance(config.params, SlidingWindowManager.Params):
-            assert window is not None
-            # Lookup rounds the right edge up, but allocation retains the
-            # window ending at the actual hit boundary, possibly one chunk left.
-            right_padding = -num_tokens % self.tokens_per_chunk
-            window = max(
-                window,
-                cdiv(
-                    self.manager_cls.sliding_window_reach(config) + right_padding,
-                    self.tokens_per_chunk,
-                ),
-            )
-        return window
+            start = round_down(num_tokens, self.attention_chunk_size)
+            if start == num_tokens:
+                return cdiv(num_tokens, self.tokens_per_chunk)
+            return start // self.tokens_per_chunk
+        anchor_chunk = self.cache_hit_first_chunk(num_request_tokens)
+        if anchor_chunk is not None:
+            return min(anchor_chunk, cdiv(num_tokens, self.tokens_per_chunk))
+        return max(num_tokens - self.load_reach, 0) // self.tokens_per_chunk
 
 
 def resolve_mamba_align_size(
@@ -216,8 +210,10 @@ class SchedulerOffloadConfig(NamedTuple):
             tokens_per_block = group.tokens_per_block
             tokens_per_chunk = tokens_per_block * spec.blocks_per_chunk
             kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
+            manager_cls = kv_cache_group.manager_cls
+            manager_params = kv_cache_group.manager_config.params
             required_suffix_blocks = 0
-            if issubclass(kv_cache_group.manager_cls, SlidingWindowManager):
+            if issubclass(manager_cls, SlidingWindowManager):
                 # A shorter hit can end in any chunk, one token early for
                 # logits or at another group's chunk boundary.
                 max_hit_shift = max(1, tokens_per_chunk - chunk_size_gcd)
@@ -232,6 +228,17 @@ class SchedulerOffloadConfig(NamedTuple):
                     tokens_per_chunk=tokens_per_chunk,
                     hashes_per_chunk=tokens_per_chunk // spec.tokens_per_hash,
                     required_suffix_blocks=required_suffix_blocks,
+                    load_reach=max(kv_cache_group.sliding_window_reach, 1),
+                    reaches_from_request_end=issubclass(
+                        manager_cls, DFlashSlidingWindowManager
+                    ),
+                    attention_chunk_size=(
+                        manager_params.attention_chunk_size
+                        if isinstance(
+                            manager_params, ChunkedLocalAttentionManager.Params
+                        )
+                        else None
+                    ),
                     sliding_window_size_in_chunks=group.sliding_window_size_in_chunks,
                     block_size=kv_cache_group.block_size,
                     manager_config=kv_cache_group.manager_config,
@@ -494,6 +501,8 @@ class RequestOffloadState:
     # Scheduler cap from the last get_num_new_matched_tokens() call. The
     # off-step re-run reuses it so it scans the same range as the poll.
     last_max_num_new_tokens: int | None = None
+    # Commit policy of that call, which the off-step re-run follows.
+    last_commit_readable_hits: bool = True
     # upper bound on tokens to offload for this request; None means no cap
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
@@ -604,18 +613,19 @@ class RequestOffloadState:
         the request's own for this call."""
         if self.finished_context is not None:
             return self.finished_context
-        if load_tier_filter is None:
-            load_tier_filter = self.load_tier_filter
+        req = self.req
         return ReqContext(
-            req_id=self.req.request_id,
-            kv_transfer_params=self.req.kv_transfer_params,
-            kv_hints=self.req.kv_hints,
-            session_id=self.req.session_id,
-            load_tier_filter=load_tier_filter,
-            num_computed_tokens=self.req.num_computed_tokens,
-            num_in_flight_tokens=self.req.num_in_flight_tokens,
-            num_prompt_tokens=self.req.num_prompt_tokens,
-            num_tokens=self.req.num_tokens,
+            req_id=req.request_id,
+            kv_transfer_params=req.kv_transfer_params,
+            kv_hints=req.kv_hints,
+            session_id=req.session_id,
+            load_tier_filter=(
+                self.load_tier_filter if load_tier_filter is None else load_tier_filter
+            ),
+            num_computed_tokens=req.num_computed_tokens,
+            num_in_flight_tokens=req.num_in_flight_tokens,
+            num_prompt_tokens=req.num_prompt_tokens,
+            num_tokens=req.num_tokens,
         )
 
     def update_block_id_groups(
@@ -640,26 +650,47 @@ class RequestOffloadState:
         num_allocated_chunks = (
             len(group_state.block_ids) // self.config.blocks_per_chunk
         )
-        num_keyed_chunks = len(group_state.offload_keys)
-        return min(num_chunks, num_allocated_chunks, num_keyed_chunks)
+        offload_keys = group_state.offload_keys
+        if type(offload_keys) is _ChunkKeys and offload_keys.indices is None:
+            num_keyed_chunks = len(offload_keys.hashes) // offload_keys.stride
+        else:
+            num_keyed_chunks = len(offload_keys)
+        if num_allocated_chunks < num_chunks:
+            num_chunks = num_allocated_chunks
+        if num_keyed_chunks < num_chunks:
+            return num_keyed_chunks
+        return num_chunks
 
     @property
     def offload_token_limit(self) -> int | None:
         """Tokens at or past this position are never offloaded."""
-        limits = [self.max_offload_tokens]
-        if self.config.offload_prompt_only:
-            limits.append(self.req.num_prompt_tokens)
-        return min((n for n in limits if n is not None), default=None)
+        max_offload = self.max_offload_tokens
+        if not self.config.offload_prompt_only:
+            return max_offload
+        prompt_tokens = self.req.num_prompt_tokens
+        if max_offload is None or prompt_tokens < max_offload:
+            return prompt_tokens
+        return max_offload
 
     def num_offloadable_tokens(self, num_computed_tokens: int) -> int:
         # Only hashed tokens can be keyed; lookahead hashes lag the tokens.
-        num = min(
-            num_computed_tokens,
-            self.req.num_tokens,
-            len(self.req.block_hashes) * self.config.tokens_per_hash,
-        )
-        limit = self.offload_token_limit
-        return num if limit is None else min(num, limit)
+        req = self.req
+        config = self.config
+        num = num_computed_tokens
+        req_tokens = req.num_tokens
+        if req_tokens < num:
+            num = req_tokens
+        hashed_tokens = len(req.block_hashes) * config.tokens_per_hash
+        if hashed_tokens < num:
+            num = hashed_tokens
+        if config.offload_prompt_only:
+            prompt_tokens = req.num_prompt_tokens
+            if prompt_tokens < num:
+                num = prompt_tokens
+        max_offload = self.max_offload_tokens
+        if max_offload is not None and max_offload < num:
+            return max_offload
+        return num
 
     def boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
         hash_idx = boundary_tokens // self.config.tokens_per_hash - 1

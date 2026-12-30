@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 
 from typing_extensions import override
 
@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
     store_boundaries,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -62,24 +63,6 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     @override
     def reset(self) -> None:
         self._last_computed_tokens.clear()
-
-    @override
-    def pending_store_block_ids(
-        self, req_states: Mapping[ReqId, RequestOffloadState]
-    ) -> Iterator[int]:
-        """A cache reset can preempt a request before the next allocation."""
-        for req_id in self._last_computed_tokens:
-            state = req_states[req_id]
-            # Preemption resets progress. An intervening abort changes the
-            # status but leaves the spill pending until build_store_jobs.
-            req = state.req
-            if (
-                req.num_preemptions > 0
-                and req.num_computed_tokens == 0
-                and not state.transfer_jobs
-            ):
-                for group in state.group_states:
-                    yield from group.block_ids
 
     @override
     def first_live_chunk_idx(
@@ -176,8 +159,21 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             )
             if num_chunks <= 0:
                 continue
-            window = group_config.load_window_size_in_chunks(num_offloadable)
-            start_chunk = 0 if window is None else max(0, num_chunks - window)
+            tokens_per_chunk = group_config.tokens_per_chunk
+            num_tokens = req_status.req.num_tokens
+            # Spill as many chunks as a hit at the last computed token reads. A
+            # partial chunk is not stored, so they start earlier, which a resend
+            # of the prompt needs.
+            window = cdiv(
+                num_offloadable, tokens_per_chunk
+            ) - group_config.load_start_chunk(num_offloadable, num_tokens)
+            start_chunk = min(
+                max(0, num_chunks - window),
+                # The attention chunk that the last stored chunk ends in.
+                group_config.load_start_chunk(
+                    num_chunks * tokens_per_chunk, num_tokens
+                ),
+            )
             for chunk_idx in iter_store_chunks(
                 self._config,
                 group_config,

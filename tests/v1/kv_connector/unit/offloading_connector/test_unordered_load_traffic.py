@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Random traffic through MultiConnector, with KV offload next to a peer whose
-loads may write a GPU block as soon as it is allocated. Such a load must not get
-a block that an unfinished store still reads."""
+"""A peer can write its destinations as soon as handle_preemptions returns."""
 
 import random
 from collections import deque
@@ -197,6 +195,11 @@ class _Transfers:
         for job_id, job in offload_meta.store_jobs.items():
             self.store_blocks[job_id] = {b for b in job.src_spec.block_ids if b}
             self.due_jobs[job_id] = step + self.rng.choice([0, 1, 1, 2, 3, 6])
+        # The host wait ends these reads before the peer starts, even when
+        # completion reports reach the scheduler on a later step.
+        for job_id in offload_meta.jobs_to_wait:
+            assert job_id in offload_meta.jobs_to_flush
+            self.store_blocks.pop(job_id, None)
         for job_id, job in offload_meta.load_jobs.items():
             self.due_jobs[job_id] = step
             if not job.sync:
@@ -228,17 +231,18 @@ class _Transfers:
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("store_trigger", ["on_compute", "on_preemption"])
 @pytest.mark.parametrize("kind", ["full", "sliding_window", "mamba"])
-def test_unordered_load_gets_no_block_a_store_still_reads(
-    kind, store_trigger, async_scheduling
+def test_unordered_load_starts_after_overlapping_stores(
+    kind, store_trigger, async_scheduling, request
 ):
     rng = random.Random(f"peer {kind} {store_trigger} {async_scheduling}")
     offload_idx = rng.randrange(2)
     scheduler = _create_scheduler(
         rng, kind, store_trigger, async_scheduling, offload_idx
     )
+    request.addfinalizer(scheduler.shutdown)
     transfers = _Transfers(rng)
     outputs: deque = deque()
-    num_added = num_loads_next_to_a_store = 0
+    num_added = num_loads_next_to_a_store = num_waits = 0
     for step in range(MAX_STEPS):
         while len(scheduler.waiting) < 4 and num_added < NUM_REQUESTS:
             num_added += 1
@@ -248,6 +252,7 @@ def test_unordered_load_gets_no_block_a_store_still_reads(
         metadata = output.kv_connector_metadata.metadata
         peer_loads = metadata[1 - offload_idx].blocks
         transfers.start(step, metadata[offload_idx], peer_loads)
+        num_waits += bool(metadata[offload_idx].jobs_to_wait)
         read_by_stores = set().union(*transfers.store_blocks.values())
         for request_id, blocks in peer_loads.items():
             assert blocks.isdisjoint(read_by_stores), (step, request_id)
@@ -261,16 +266,15 @@ def test_unordered_load_gets_no_block_a_store_still_reads(
             _update(scheduler, *outputs.popleft(), transfers.finish(step), offload_idx)
 
         if scheduler.running and rng.random() < 0.03:
-            request = rng.choice(scheduler.running)
+            aborted = rng.choice(scheduler.running)
             scheduler.finish_requests(
-                request.request_id, RequestStatus.FINISHED_ABORTED
+                aborted.request_id, RequestStatus.FINISHED_ABORTED
             )
         if num_added == NUM_REQUESTS and not scheduler.requests:
             break
     else:
         pytest.fail(f"{len(scheduler.requests)} requests are stuck")
-    assert num_loads_next_to_a_store
-    scheduler.shutdown()
+    assert num_waits and num_loads_next_to_a_store
 
 
 def _update(
