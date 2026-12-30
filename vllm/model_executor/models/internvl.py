@@ -242,6 +242,43 @@ class BaseInternVLMultiModalProcessor(BaseMultiModalProcessor[_I]):
 
         return processed_data
 
+    def validate_preprocessed_item(
+        self,
+        modality: str,
+        item: MultiModalKwargsItem,
+        *,
+        placeholder_length: int,
+        metadata_only: bool,
+        allow_metadata_only: bool,
+    ) -> None:
+        super().validate_preprocessed_item(
+            modality,
+            item,
+            placeholder_length=placeholder_length,
+            metadata_only=metadata_only,
+            allow_metadata_only=allow_metadata_only,
+        )
+        suffix = "_video" if modality == "video" else ""
+        if f"pixel_values_flat{suffix}" not in item:
+            return
+
+        hf_processor = self.info.get_hf_processor()
+        expected = (
+            hf_processor.ctx_video_token_id
+            if modality == "video"
+            else hf_processor.ctx_image_token_id
+        )
+        # The model reads this as an integer and stops the engine otherwise
+        elem = item.get(f"{modality}_token_id")
+        if not (
+            elem is not None
+            and isinstance(token_id := elem.data, torch.Tensor)
+            and token_id.dtype == torch.int64
+            and token_id.numel() == 1
+            and token_id.item() == expected
+        ):
+            raise ValueError(f"{modality}_token_id must be {expected}")
+
     def _get_image_fields_config(self, hf_inputs: BatchFeature):
         image_num_patches = hf_inputs.get("image_num_patches", torch.empty(0))
         num_images = len(image_num_patches)

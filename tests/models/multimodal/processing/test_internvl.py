@@ -182,3 +182,43 @@ def test_mm_device_do_normalize(model_id: str):
             rtol=1e-5,
             atol=1e-5,
         )
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_token_id_of_generate_request_is_checked(
+    image_assets: ImageTestAssets, modality: str
+):
+    """`/inference/v1/generate` takes these tensors from the client, and a wrong
+    token ID stops the engine, so it has to be rejected before admission."""
+    ctx = build_model_context("OpenGVLab/InternVL3-1B")
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    data = (
+        image_assets[0].pil_image
+        if modality == "image"
+        else np.zeros((4, 64, 64, 3), dtype=np.uint8)
+    )
+    processed_inputs = processor(
+        f"<{modality}>",
+        mm_items=processor.info.parse_mm_data({modality: [data]}),
+        hf_processor_mm_kwargs={},
+    )
+    (item,) = processed_inputs["mm_kwargs"][modality]
+    assert item is not None
+
+    def validate():
+        processor.validate_preprocessed_item(
+            modality,
+            item,
+            placeholder_length=1,
+            metadata_only=False,
+            allow_metadata_only=False,
+        )
+
+    validate()
+
+    key = f"{modality}_token_id"
+    valid = item[key].data
+    for invalid in (valid.float(), torch.tensor(1.5), valid + 1, valid.repeat(2)):
+        item[key].data = invalid
+        with pytest.raises(ValueError, match=f"{key} must be"):
+            validate()
