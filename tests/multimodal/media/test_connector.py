@@ -8,6 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
@@ -18,12 +19,21 @@ import pytest
 import requests
 import torch
 from PIL import Image, ImageChops
+from requests.adapters import HTTPAdapter
+from urllib3.response import HTTPResponse
 
+import vllm.envs as envs
 from vllm.assets.base import VLLM_S3_BUCKET_URL
-from vllm.exceptions import VLLMValidationError
+from vllm.connections import (
+    HTTPConnection,
+    HTTPResponseSizeExceededError,
+    MediaRequestDownloadBudget,
+)
+from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.multimodal.image import convert_image_mode
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.multimodal.media import MediaConnector
+from vllm.utils.mem_constants import MiB_bytes
 
 # Test different image extensions (JPG/PNG) and formats (gray/RGB/RGBA)
 TEST_IMAGE_ASSETS = [
@@ -69,6 +79,74 @@ async def test_fetch_image_http(image_url: str):
     image_sync = connector.fetch_image(image_url)
     image_async = await connector.fetch_image_async(image_url)
     assert _image_equals(image_sync, image_async)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("follow_redirects", "max_bytes"),
+    [(True, None), (False, None), (False, 32)],
+)
+def test_fetch_image_http_redirect(
+    monkeypatch: pytest.MonkeyPatch, follow_redirects: bool, max_bytes: int | None
+) -> None:
+    def image_buffer(color: str) -> BytesIO:
+        buffer = BytesIO()
+        Image.new("RGB", (1, 1), color).save(buffer, "PNG")
+        buffer.seek(0)
+        return buffer
+
+    redirect_url = "https://example.com/redirect"
+    image_url = "https://example.com/image.png"
+    redirect_body = image_buffer("red")
+    image_body = image_buffer("blue")
+    redirect_size = redirect_body.getbuffer().nbytes
+    image_size = image_body.getbuffer().nbytes
+    redirect = HTTPResponse(
+        body=redirect_body,
+        headers={"Location": "/image.png"},
+        status=302,
+        preload_content=False,
+    )
+    final = HTTPResponse(body=image_body, status=200, preload_content=False)
+    responses = {redirect_url: redirect, image_url: final}
+
+    def send(adapter, request, **kwargs):
+        return adapter.build_response(request, responses.pop(request.url))
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    monkeypatch.setitem(vars(envs), "VLLM_MEDIA_CACHE", "")
+    monkeypatch.setitem(vars(envs), "VLLM_MEDIA_URL_ALLOW_REDIRECTS", follow_redirects)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB", 1)
+    budget = MediaRequestDownloadBudget()
+    connector = MediaConnector(
+        connection=HTTPConnection(),
+        download_budget=budget,
+        media_io_kwargs={"image": {"max_filesize_mb": max_bytes / MiB_bytes}}
+        if max_bytes is not None
+        else None,
+    )
+    if max_bytes is not None:
+        with pytest.raises(HTTPResponseSizeExceededError) as exc_info:
+            connector.fetch_image(redirect_url)
+        assert exc_info.value.max_bytes == max_bytes
+        assert exc_info.value.received_bytes == redirect_size
+        assert budget.used == 0
+        assert redirect.closed
+        assert image_url in responses
+        return
+
+    image = connector.fetch_image(redirect_url)
+
+    assert redirect.closed
+    if follow_redirects:
+        assert redirect.tell() == 0
+        assert budget.used == image_size
+        assert image.getpixel((0, 0)) == (0, 0, 255)
+    else:
+        assert image_url in responses
+        assert budget.used == redirect_size
+        assert image.getpixel((0, 0)) == (255, 0, 0)
 
 
 @pytest.mark.asyncio
@@ -245,6 +323,67 @@ async def test_fetch_image_data_url_with_params():
     assert _image_equals(image_sync, image_async)
 
 
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+async def test_fetch_image_data_url_enforces_file_size():
+    buffer = BytesIO()
+    Image.new("RGB", (1, 1), color=(255, 0, 0)).save(buffer, format="PNG")
+    image_bytes = buffer.getvalue() + bytes(1 << 20)
+    image_url = f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"
+    connector = MediaConnector(media_io_kwargs={"image": {"max_filesize_mb": 1}})
+
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
+        connector.fetch_image(image_url)
+    assert exc_info.value.parameter == "max_filesize_mb"
+
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
+        await connector.fetch_image_async(image_url)
+    assert exc_info.value.parameter == "max_filesize_mb"
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+async def test_fetch_image_http_enforces_file_size():
+    buffer = BytesIO()
+    Image.new("RGB", (1, 1), color=(255, 0, 0)).save(buffer, format="PNG")
+    image_bytes = buffer.getvalue() + bytes(1 << 20)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(image_bytes)))
+            self.end_headers()
+            try:
+                self.wfile.write(image_bytes)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    connector = MediaConnector(media_io_kwargs={"image": {"max_filesize_mb": 1}})
+    image_url = f"http://127.0.0.1:{server.server_port}/oversized.png"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        with pytest.raises(VLLMValidationError) as exc_info:
+            connector.fetch_image(image_url)
+        assert exc_info.value.parameter == "max_filesize_mb"
+
+        with pytest.raises(VLLMValidationError) as exc_info:
+            await connector.fetch_image_async(image_url)
+        assert exc_info.value.parameter == "max_filesize_mb"
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
 def test_fetch_image_data_url_malformed():
     connector = MediaConnector()
 
@@ -300,6 +439,36 @@ async def test_fetch_video_http(video_url: str, num_frames: int):
 
     assert np.array_equal(video_sync, video_async)
     assert metadata_sync == metadata_async
+
+
+@pytest.mark.asyncio
+async def test_fetch_video_io_defaults_yield_to_media_io_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from vllm.multimodal.media import connector as connector_module
+
+    seen: list[dict] = []
+
+    class _RecordingVideoIO:
+        def __init__(self, image_io, **kwargs):
+            seen.append(kwargs)
+
+    monkeypatch.setattr(connector_module, "VideoMediaIO", _RecordingVideoIO)
+    connector = MediaConnector(media_io_kwargs={"video": {"max_frames": 16}})
+    monkeypatch.setattr(connector, "load_from_url", lambda *a, **k: None)
+
+    async def _load_async(*a, **k):
+        return None
+
+    monkeypatch.setattr(connector, "load_from_url_async", _load_async)
+    defaults = {"max_frames": 384, "min_frames": 4}
+
+    connector.fetch_video("data:video/mp4;base64,", video_io_defaults=defaults)
+    await connector.fetch_video_async(
+        "data:video/mp4;base64,", video_io_defaults=defaults
+    )
+
+    assert seen == [{"max_frames": 16, "min_frames": 4}] * 2
 
 
 @pytest.mark.flaky(reruns=3, reruns_delay=5)
@@ -445,12 +614,15 @@ async def test_ssrf_bypass_backslash_in_url(local_asset_server):
     # server) using the normalised URL.  The normalised path will be
     # /%5C@example.com/<asset> which won't match any file the server
     # knows about, so we expect an HTTP error — but crucially NOT a
-    # successful fetch from example.com.
-    with pytest.raises(requests.exceptions.HTTPError):
+    # successful fetch from example.com. The local server answers 5xx,
+    # which is reported as 422 once the fetch retries are exhausted.
+    with pytest.raises(VLLMUnprocessableEntityError) as exc_info:
         connector.fetch_image(bypass_url)
+    assert isinstance(exc_info.value.__cause__, requests.exceptions.HTTPError)
 
-    with pytest.raises(aiohttp.ClientResponseError):
+    with pytest.raises(VLLMUnprocessableEntityError) as exc_info:
         await connector.fetch_image_async(bypass_url)
+    assert isinstance(exc_info.value.__cause__, aiohttp.ClientResponseError)
 
 
 @pytest.mark.asyncio

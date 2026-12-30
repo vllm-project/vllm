@@ -9,18 +9,18 @@
 //! frontend.
 
 use std::collections::HashMap;
-use std::fmt;
 
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
-    Function, FunctionChoice, InputAudio, ReasoningEffort, StringOrArray, ToolChoiceValue,
-    ToolReference, default_true, deserialize_request_top_k,
+    Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
+    ToolChoiceValue, ToolReference, VllmXargs, default_true, deserialize_request_top_k,
+    deserialize_text_or_list,
 };
-use llm_multimodal::ImageDetail;
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use itertools::Either;
+use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use validator::Validate;
+use serde_json::{Map, Value};
+use vllm_chat::{AllowedToolsMode, Phase};
 
 /// Responses API `input` field: either a plain string (single user message)
 /// or a list of input/output items.
@@ -37,33 +37,10 @@ impl<'de> Deserialize<'de> for ResponsesInput {
     /// Deserialize by JSON type rather than `#[serde(untagged)]`, which would
     /// replace a precise per-item error with a generic one.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct InputVisitor;
-
-        impl<'de> Visitor<'de> for InputVisitor {
-            type Value = ResponsesInput;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a string or a list of input items")
-            }
-
-            fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
-                Ok(ResponsesInput::Text(text.to_owned()))
-            }
-
-            fn visit_string<E: de::Error>(self, text: String) -> Result<Self::Value, E> {
-                Ok(ResponsesInput::Text(text))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or_default());
-                while let Some(item) = seq.next_element()? {
-                    items.push(item);
-                }
-                Ok(ResponsesInput::Items(items))
-            }
-        }
-
-        deserializer.deserialize_any(InputVisitor)
+        Ok(match deserialize_text_or_list(deserializer)? {
+            Either::Left(text) => Self::Text(text),
+            Either::Right(items) => Self::Items(items),
+        })
     }
 }
 
@@ -131,6 +108,21 @@ pub enum TextVerbosity {
     Low,
     Medium,
     High,
+}
+
+/// One value of the Responses API `include` list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub enum ResponseInclude {
+    /// The logprobs of the answer's `output_text` parts.
+    #[serde(rename = "message.output_text.logprobs")]
+    OutputTextLogprobs,
+    /// Encrypted reasoning state, which this frontend accepts for Codex and
+    /// never generates.
+    #[serde(rename = "reasoning.encrypted_content")]
+    ReasoningEncryptedContent,
+    /// A value this frontend cannot produce; validation rejects it.
+    #[serde(untagged)]
+    Unsupported(String),
 }
 
 /// Responses API `truncation` strategy.
@@ -233,6 +225,32 @@ pub enum ResponsesTool {
     /// Function tools grouped under a namespace. The model sees each one as
     /// `<namespace>__<name>`; see `tools.rs`.
     Namespace(NamespaceTool),
+    /// A tool search the client runs. The model sees it as a `tool_search`
+    /// function; see `tools.rs`.
+    ToolSearch(ToolSearchTool),
+}
+
+/// Responses API `tool_search` tool: the model searches for tools to load,
+/// the client runs the search, and a `tool_search_output` input item returns
+/// the tools it found.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSearchTool {
+    pub execution: ToolSearchExecution,
+    /// The description the model is shown, instead of the default one.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The JSON Schema of the search arguments, instead of the default one.
+    #[serde(default)]
+    pub parameters: Option<Map<String, Value>>,
+}
+
+/// Where a tool search runs. This frontend executes no tools, so only the
+/// client may run one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSearchExecution {
+    Client,
 }
 
 /// Responses API `namespace` tool.
@@ -271,9 +289,8 @@ pub enum ResponseToolChoice {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseToolChoiceObject {
     Function(FunctionChoice),
-    /// TODO: support `allowed_tools` tool choices.
     AllowedTools {
-        mode: String,
+        mode: AllowedToolsMode,
         tools: Vec<ToolReference>,
     },
 }
@@ -290,12 +307,13 @@ pub enum ResponseToolChoiceObject {
 /// function tools alone it is accepted and echoed.
 /// `reasoning.encrypted_content`, `reasoning.summary`, and `text.verbosity`
 /// are accepted for Codex/Python compatibility, without generating encrypted
-/// state, summaries, or applying a verbosity policy. Other `include` values
-/// that this frontend cannot produce are rejected.
-#[derive(Debug, Clone, Deserialize, Validate)]
+/// state, summaries, or applying a verbosity policy. `include` may also select
+/// `message.output_text.logprobs`; other values that this frontend cannot
+/// produce are rejected.
+#[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesRequest {
     /// Fields echoed back unchanged; see [`ResponseEchoFields`].
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     pub echo: ResponseEchoFields,
     /// The model ID served by this frontend. Optional; defaults to the
     /// served model when omitted.
@@ -350,6 +368,8 @@ pub struct ResponsesRequest {
     pub top_k: Option<u32>,
     #[serde(default)]
     pub min_p: Option<f32>,
+    /// Ranked candidates to report per sampled token of the output text that
+    /// `include` selects, 0–20.
     #[serde(default)]
     pub top_logprobs: Option<i32>,
     #[serde(default)]
@@ -357,7 +377,7 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub truncation: Option<ResponseTruncation>,
     #[serde(default)]
-    pub include: Option<Vec<String>>,
+    pub include: Option<Vec<ResponseInclude>>,
     #[serde(default)]
     pub presence_penalty: Option<f32>,
     #[serde(default)]
@@ -397,7 +417,6 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub priority: Option<i32>,
     #[serde(default)]
-    #[validate(length(min = 1))]
     pub cache_salt: Option<String>,
     #[serde(default)]
     pub chat_template_kwargs: Option<HashMap<String, Value>>,
@@ -414,18 +433,18 @@ pub struct ResponsesRequest {
     pub kv_transfer_params: Option<HashMap<String, Value>>,
     #[serde(default)]
     pub ec_transfer_params: Option<HashMap<String, Value>>,
-    #[serde(default)]
-    pub vllm_xargs: Option<HashMap<String, Value>>,
+    pub vllm_xargs: Option<VllmXargs>,
 }
-
-impl crate::routes::openai::utils::types::Normalizable for ResponsesRequest {}
 
 /// One typed input/output item of [`ResponsesInput::Items`].
 ///
 /// Variants cover the supported Responses API history surface: messages,
-/// function calls, function call outputs, and reasoning items. Other item
-/// types (`custom_tool_call`, `mcp_call`, ...) fail deserialization;
-/// `item_reference` is kept to report that it requires the response store.
+/// function calls, function call outputs, tool search calls and outputs,
+/// reasoning items and `agent_message` items, plus the `additional_tools`
+/// items that declare tools.
+/// Other item types (`custom_tool_call`, `mcp_call`, ...) fail
+/// deserialization; `item_reference` is kept to report that it requires the
+/// response store.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum ResponseInputItem {
@@ -434,7 +453,14 @@ pub enum ResponseInputItem {
     Message(ResponseInputMessage),
     FunctionCall(ResponseInputFunctionCall),
     FunctionCallOutput(ResponseInputFunctionCallOutput),
+    ToolSearchCall(ResponseInputToolSearchCall),
+    ToolSearchOutput(ResponseInputToolSearchOutput),
     Reasoning(ResponseInputReasoning),
+    AgentMessage(ResponseInputAgentMessage),
+    /// Tools declared in the input instead of in `tools`, as Codex does.
+    /// They join the request tools before the input is converted; see
+    /// `tools.rs`.
+    AdditionalTools(ResponseInputAdditionalTools),
     ItemReference {},
 }
 
@@ -472,14 +498,27 @@ pub struct ResponseInputMessage {
     /// in the Python frontend).
     #[serde(default)]
     pub status: Option<ResponseItemStatus>,
+    /// Whether an assistant message is commentary or the answer, as output
+    /// messages report it.
+    #[serde(default)]
+    pub phase: Option<Phase>,
 }
 
 /// Message content: either a plain string or a list of typed parts.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ResponseMessageContent {
     Text(String),
     Parts(Vec<ResponseInputContentPart>),
+}
+
+impl<'de> Deserialize<'de> for ResponseMessageContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match deserialize_text_or_list(deserializer)? {
+            Either::Left(text) => Self::Text(text),
+            Either::Right(parts) => Self::Parts(parts),
+        })
+    }
 }
 
 /// One message content part.
@@ -547,6 +586,36 @@ pub struct ResponseInputFunctionCallOutput {
     pub status: Option<ResponseItemStatus>,
 }
 
+/// One `tool_search_call` input item (a tool search call in history).
+/// `execution` is not read, so a server-run search replays like a client one.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ResponseInputToolSearchCall {
+    pub arguments: Value,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// One `tool_search_output` input item (the tools a search loaded, in
+/// history). Its tools are deserialized like the top-level `tools`;
+/// `execution` is not read.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ResponseInputToolSearchOutput {
+    pub tools: Vec<ResponsesTool>,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// One `additional_tools` input item. Its tools are deserialized like the
+/// top-level `tools`; its `role` (always `developer`) is not read.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ResponseInputAdditionalTools {
+    pub tools: Vec<ResponsesTool>,
+}
+
 /// One `reasoning` input item (assistant reasoning in history).
 ///
 /// `content` carries the full reasoning text; `summary` is used as a
@@ -566,6 +635,27 @@ pub struct ResponseInputReasoning {
     pub encrypted_content: Option<String>,
     #[serde(default)]
     pub status: Option<ResponseItemStatus>,
+}
+
+/// One `agent_message` input item: a message another agent sends (the
+/// Responses multi-agent beta, used by Codex), read as a user message.
+/// `author` and `recipient` are not read.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ResponseInputAgentMessage {
+    pub content: Vec<AgentMessageContentPart>,
+}
+
+/// One content part of an `agent_message` item.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentMessageContentPart {
+    /// Clients put plain text here for providers other than OpenAI, so it is
+    /// read as text.
+    EncryptedContent { encrypted_content: String },
+    /// A message content part; only `input_text` and `input_image` are
+    /// accepted during conversion.
+    #[serde(untagged)]
+    Part(ResponseInputContentPart),
 }
 
 /// One plain-text part used by reasoning items.
@@ -605,23 +695,44 @@ pub enum ResponseItemStatus {
 }
 
 /// One `output_text` content part of an output message item.
-#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseOutputContentPart {
     OutputText {
         text: String,
         annotations: Vec<Value>,
-        /// Empty on `response.content_part.added`, like Python; omitted
-        /// elsewhere.
-        ///
-        /// TODO: populated when `include=message.output_text.logprobs` is
-        /// implemented.
-        logprobs: Option<Vec<Value>>,
+        /// The rows of the part's sampled tokens when `include` selects
+        /// `message.output_text.logprobs`, and empty otherwise. The
+        /// `response.content_part.*` events always carry an empty list, as
+        /// OpenAI does.
+        logprobs: Vec<ResponseLogprob>,
     },
     Refusal {
         refusal: String,
     },
+}
+
+/// The logprob row of one sampled token of an `output_text` part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseLogprob {
+    pub token: String,
+    /// Raw bytes of the token, so tokens that split a multi-byte character
+    /// join back into it.
+    pub bytes: Vec<u8>,
+    pub logprob: f64,
+    /// Up to `top_logprobs` of the most likely tokens at this position, in
+    /// rank order. The sampled token appears only if it ranks among them.
+    pub top_logprobs: Vec<ResponseTopLogprob>,
+}
+
+/// One ranked candidate of a [`ResponseLogprob`] position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseTopLogprob {
+    pub token: String,
+    /// Raw bytes of the token, so tokens that split a multi-byte character
+    /// join back into it.
+    pub bytes: Vec<u8>,
+    pub logprob: f64,
 }
 
 /// One item in the `output` array of a response (or streamed through
@@ -635,6 +746,9 @@ pub enum ResponseOutputItem {
         role: AssistantRole,
         status: ResponseItemStatus,
         content: Vec<ResponseOutputContentPart>,
+        /// Whether the message is commentary or the answer, for models whose
+        /// format names it; omitted otherwise, as OpenAI does.
+        phase: Option<Phase>,
     },
     FunctionCall {
         id: String,
@@ -656,13 +770,24 @@ pub enum ResponseOutputItem {
         #[serde(default)]
         status: Option<ResponseItemStatus>,
     },
+    /// A call of the `tool_search` tool, which the client runs.
+    ToolSearchCall {
+        id: String,
+        /// The call's arguments as JSON, or as text when they are not JSON.
+        arguments: Value,
+        call_id: String,
+        execution: ToolSearchExecution,
+        status: ResponseItemStatus,
+    },
 }
 
 impl ResponseOutputItem {
     /// Mark a truncated output item incomplete, matching Python.
     pub(super) fn mark_incomplete(&mut self) {
         match self {
-            Self::Message { status, .. } => *status = ResponseItemStatus::Incomplete,
+            Self::Message { status, .. } | Self::ToolSearchCall { status, .. } => {
+                *status = ResponseItemStatus::Incomplete
+            }
             Self::FunctionCall { status, .. } | Self::Reasoning { status, .. } => {
                 *status = Some(ResponseItemStatus::Incomplete)
             }
@@ -760,8 +885,8 @@ pub struct ResponsesResponse {
     /// Echoed request tools.
     pub tools: Vec<ResponsesTool>,
     pub top_p: f32,
-    #[serde(default)]
-    pub top_logprobs: Option<i32>,
+    /// The requested candidate count per position; 0 when omitted.
+    pub top_logprobs: i32,
     pub truncation: ResponseTruncation,
     #[serde(default)]
     pub usage: Option<ResponseUsage>,
@@ -802,6 +927,7 @@ impl serde::Serialize for ResponseObject {
 mod tests {
     use expect_test::expect;
     use serde_json::json;
+    use thiserror_ext::AsReport as _;
 
     use super::*;
 
@@ -833,17 +959,6 @@ mod tests {
 
             assert_eq!(request.top_k, expected);
         }
-    }
-
-    #[test]
-    fn request_rejects_empty_cache_salt() {
-        let request: ResponsesRequest = serde_json::from_value(json!({
-            "input": "hello",
-            "cache_salt": "",
-        }))
-        .expect("deserialize request");
-
-        assert!(request.validate().is_err());
     }
 
     #[test]
@@ -889,6 +1004,89 @@ mod tests {
     }
 
     #[test]
+    fn additional_tools_items_are_validated_like_top_level_tools() {
+        for (tools, expected) in [
+            (json!("oops"), "expected a sequence"),
+            (
+                json!([{"type": "custom", "name": "exec"}]),
+                "unknown variant `custom`",
+            ),
+        ] {
+            let error = serde_json::from_value::<ResponsesRequest>(json!({
+                "input": [
+                    {"type": "additional_tools", "role": "developer", "tools": tools},
+                    {"role": "user", "content": "hi"},
+                ],
+            }))
+            .unwrap_err();
+
+            let report = error.to_report_string();
+            assert!(report.contains(expected), "{report}");
+        }
+    }
+
+    /// The tools of a `tool_search_output` item are validated like `tools`.
+    #[test]
+    fn tool_search_output_tools_are_validated_like_top_level_tools() {
+        for (tools, expected) in [
+            (json!("abc"), "expected a sequence"),
+            (json!([1, "a"]), "expected internally tagged enum"),
+            (
+                json!([{"type": "function", "parameters": {}}]),
+                "missing field `name`",
+            ),
+            (
+                json!([{"type": "web_search"}]),
+                "unknown variant `web_search`",
+            ),
+        ] {
+            let error = serde_json::from_value::<ResponsesRequest>(json!({
+                "input": [{"type": "tool_search_output", "tools": tools}],
+                "tools": [{"type": "tool_search", "execution": "client"}],
+            }))
+            .unwrap_err();
+
+            let report = error.to_report_string();
+            assert!(report.contains(expected), "{report}");
+        }
+    }
+
+    /// Tool search items need only their required fields.
+    #[test]
+    fn minimal_tool_search_items_deserialize() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": [
+                {"type": "tool_search_call", "arguments": {"query": "github"}},
+                {"type": "tool_search_output", "tools": []},
+            ],
+        }))
+        .unwrap();
+
+        let ResponsesInput::Items(items) = request.input else {
+            panic!("expected item list");
+        };
+        assert_eq!(
+            items,
+            [
+                ResponseInputItem::ToolSearchCall(ResponseInputToolSearchCall {
+                    arguments: json!({"query": "github"}),
+                    call_id: None,
+                    id: None,
+                }),
+                ResponseInputItem::ToolSearchOutput(ResponseInputToolSearchOutput {
+                    tools: vec![],
+                    call_id: None,
+                    id: None,
+                }),
+            ]
+        );
+        assert!(
+            serde_json::from_value::<ResponseInputItem>(json!({"type": "tool_search_call"}))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn response_serializes_without_none_fields() {
         let response = ResponsesResponse {
             id: "resp_1".to_string(),
@@ -909,8 +1107,9 @@ mod tests {
                 content: vec![ResponseOutputContentPart::OutputText {
                     text: "hi".to_string(),
                     annotations: vec![],
-                    logprobs: None,
+                    logprobs: vec![],
                 }],
+                phase: None,
             }],
             parallel_tool_calls: true,
             previous_response_id: None,
@@ -922,7 +1121,7 @@ mod tests {
             tool_choice: ResponseToolChoice::Value(ToolChoiceValue::Auto),
             tools: vec![],
             top_p: 1.0,
-            top_logprobs: None,
+            top_logprobs: 0,
             truncation: ResponseTruncation::Disabled,
             usage: Some(ResponseUsage {
                 input_tokens: 3,
@@ -970,7 +1169,8 @@ mod tests {
                     {
                       "type": "output_text",
                       "text": "hi",
-                      "annotations": []
+                      "annotations": [],
+                      "logprobs": []
                     }
                   ]
                 }
@@ -985,7 +1185,7 @@ mod tests {
               "tool_choice": "auto",
               "tools": [],
               "top_p": 1.0,
-              "top_logprobs": null,
+              "top_logprobs": 0,
               "truncation": "disabled",
               "usage": {
                 "input_tokens": 3,

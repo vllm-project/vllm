@@ -122,7 +122,7 @@ Therefore, for a `FULL` runtime mode, it is safe to capture/replay a full CUDA G
 
 ### Full CUDA Graph capturing & warm-up
 
-The CUDA Graphs capturing happens when the runner first calls the model forward (using `_dummy_run`) with a non-`NONE` runtime mode. For full CUDA Graph capture, we explicitly capture different cases (i.e., prefill/mixed batch or uniform_decode batch) by properly setting attention metadata to make sure the underlying attention backends launch the desired kernel routines. To distinguish prefill/mixed batch or uniform_decode batch, the most important property is the `max_query_len` in attn_metadata (true for most attention backends). We set it to the desired `uniform_query_len` for uniform_decode otherwise we make it just the `num_tokens` for a non-uniform_decode batch.
+`CudaGraphManager` uses runtime mode `NONE` for warmup and `FULL` for its own FULL capture; the in-model wrappers are PIECEWISE-scoped, so they run eagerly inside it. For full CUDA Graph capture, we explicitly capture different cases (i.e., prefill/mixed batch or uniform_decode batch) by properly setting attention metadata to make sure the underlying attention backends launch the desired kernel routines. To distinguish prefill/mixed batch or uniform_decode batch, the most important property is the `max_query_len` in attn_metadata (true for most attention backends). We set it to the desired `uniform_query_len` for uniform_decode otherwise we make it just the `num_tokens` for a non-uniform_decode batch.
 
 The CUDA Graphs wrapper no longer manages the warm-up logic. The warm-up process is now controlled directly by the GPU model runner, where the `NONE` runtime mode is assigned to play an eager execution for warm-up. When warming up for a full CUDA Graph, it is also important to explicitly run attention during the warmup `dummy_run` call.
 
@@ -206,6 +206,52 @@ outputs = model.generate(
 Unfortunately, some custom compile passes have to see the whole graph to be effective and hence aren't compatible with piecewise compilation. This includes `AttnQuantFusionPass`. As a short-term solution, we automatically disable piecewise compilation (by setting `splitting_ops=[]`) when attention fusion is enabled. We use CUDA Graph modes `FULL` or `FULL_DECODE_ONLY` (depending on backend support). However, this leads to another optimization incompatibility and confusing performance tradeoffs.
 
 Long term, we've added the ability to partition the graph in Inductor instead of right after Dynamo. It can be enabled with `CompilationConfig.use_inductor_graph_partition=True` but is currently experimental and only available with `torch>=2.9`. This also increases compilation time as it has to compile the whole graph and cannot reuse piecewise compilation artifacts. Once vLLM supports 2.9, we plan to make this the default approach as it will also speed up piecewise cudagraph capture.
+
+## Checking CUDA graph coverage
+
+A step that replays no CUDA graph runs eagerly: every kernel is launched from Python, so the step is usually bound by host time and can take several times longer than a graph replay. When serving throughput stops scaling with concurrency, check how the steps actually ran before profiling kernels. Start the server with `--cudagraph-metrics`. Every stats logging interval (`VLLM_LOG_STATS_INTERVAL`, 10 s by default), the server then logs one summary of the target model's forward steps:
+
+```text
+CUDA graphs: 88 steps, 100.0% eager (configured FULL_AND_PIECEWISE, PIECEWISE prefill graphs up to 512 tokens, FULL decode graphs up to 128 requests):
+| Mode | Batch   | Steps | Share | Avg tokens | Max tokens | Padding |
+| ---- | ------- | ----- | ----- | ---------- | ---------- | ------- |
+| NONE | decode  | 83    | 94.3% | 768        | 768        | 0.0%    |
+| NONE | prefill | 5     | 5.7%  | 6243       | 8097       | 0.0%    |
+5 of 5 eager steps had more tokens than max_prefill_cudagraph_capture_tokens=512.
+```
+
+This interval comes from Qwen4-35B-A3B with MTP (`num_speculative_tokens=3`) on H200, at 192 concurrent requests with prefill graphs limited to 512 tokens.
+
+* **Batch:** `decode` steps hold no prefill and can replay a FULL decode graph. `prefill` steps hold at least one prompt chunk, so only the prefill graphs fit them.
+* **Mode:** the graph mode the step replayed. `NONE` means it ran eagerly.
+* **Avg tokens** and **Max tokens:** the tokens the target model ran, before padding, speculative tokens included. At query length `q`, a decode step of `n` requests holds `n * q` tokens.
+* **Padding:** the share of a graph's tokens that are padding, spent on rows that do no work.
+
+The configured limits are those of [Cudagraph Capture](torch_compile.md#cudagraph-capture). What to look at:
+
+* **`NONE` rows** are the usual cause of a throughput plateau. A step with more tokens than `max_prefill_cudagraph_capture_tokens` fits no prefill graph. If it is also a decode step, it exceeded the FULL decode graph limits too. The last line of the summary counts these steps. In the example, the 768-token decode batches (192 requests × 4 tokens) exceed both the 128-request decode limit and the 512-token prefill limit. Raising `max_prefill_cudagraph_capture_tokens` to 2048 lets them replay PIECEWISE graphs. Long prompt chunks near `max_num_batched_tokens` often stay eager, which costs little while their share is small.
+* **`NONE` steps within the limits** ran eagerly for another reason, for example when the batch schedules encoder inputs of an encoder-decoder model.
+* **`PIECEWISE` decode rows** are decode batches above the FULL decode graph limits (`max_decode_cudagraph_capture_requests`, `max_decode_cudagraph_capture_tokens`), replaying the prefill graphs instead. This is usually cheap. Wider FULL decode graphs cost graph memory, which comes out of the KV cache.
+* **High padding** means the captured sizes are coarse around the batch sizes the workload hits. Explicit `prefill_cudagraph_capture_token_sizes` or `decode_cudagraph_capture_request_sizes` can fit them better.
+
+Any change to capture sizes moves graph memory and startup time, so compare the `Graph capturing finished in ... secs, took ... GiB` line and the KV cache size before and after. With `VLLM_LOGGING_LEVEL=DEBUG`, each interval also logs the step count for every padded size. The `LLM` class disables stats logging by default; pass `disable_log_stats=False` together with `cudagraph_metrics=True`.
+
+The server also exports the same steps on `/metrics` whenever stats logging is enabled, without `--cudagraph-metrics`, labeled by `runtime_mode` and `batch` as in the summary. Like the summary, they cover the target model's forward only, not drafter or encoder graphs:
+
+* `vllm:cudagraph_step_tokens` (histogram): unpadded tokens per step. `_count` counts steps and `_sum` their tokens; the buckets show how many steps exceeded a capture limit.
+* `vllm:cudagraph_padding_tokens_total` (counter): padding tokens added to fit steps to the captured sizes, or to the largest data-parallel rank's step.
+
+Being cumulative, they map onto benchmark phases after the fact: scrape them before and after each run, or query the time range of each run. For example, the share of eager steps, and the eager steps over a run with more tokens than `max_prefill_cudagraph_capture_tokens=2048`:
+
+```promql
+sum(rate(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[1m]))
+  / sum(rate(vllm:cudagraph_step_tokens_count[1m]))
+
+sum(increase(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[$range]))
+  - sum(increase(vllm:cudagraph_step_tokens_bucket{runtime_mode="NONE", le="2048.0"}[$range]))
+```
+
+The `le` value must be a bucket boundary. For a limit that is not one, such as 1536, add it with `--custom-histogram-buckets` (family `iteration_tokens`, which also sets the buckets of `vllm:iteration_tokens_total`).
 
 ## About the Performance
 

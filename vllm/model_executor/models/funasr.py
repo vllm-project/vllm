@@ -103,7 +103,6 @@ class EncoderLayerSANM(nn.Module):
         size: int,
         self_attn: nn.Module,
         feed_forward: nn.Module,
-        normalize_before=True,
     ):
         super().__init__()
         self.self_attn = self_attn
@@ -112,7 +111,6 @@ class EncoderLayerSANM(nn.Module):
         self.norm2 = LayerNorm(size)
         self.in_size = in_size
         self.size = size
-        self.normalize_before = normalize_before
 
     def forward(
         self,
@@ -305,7 +303,6 @@ class SenseVoiceEncoderSmall(nn.Module):
         num_blocks: int = 6,
         tp_blocks: int = 0,
         attention_dropout_rate: float = 0.0,
-        normalize_before: bool = True,
         kernel_size: int = 11,
         sanm_shift: int = 0,
         **kwargs,
@@ -313,8 +310,6 @@ class SenseVoiceEncoderSmall(nn.Module):
         super().__init__()
         self._output_size = output_size
         self.embed = SinusoidalPositionEncoder()
-
-        self.normalize_before = normalize_before
 
         positionwise_layer = PositionwiseFeedForward
         positionwise_layer_args = (
@@ -709,7 +704,7 @@ class FunASRProcessingInfo(BaseProcessingInfo):
 
     def get_feature_extractor(self, **kwargs: object) -> FunASRFeatureExtractor:
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, FunASRFeatureExtractor)
         return feature_extractor
 

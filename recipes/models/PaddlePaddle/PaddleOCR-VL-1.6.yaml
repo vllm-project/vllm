@@ -19,7 +19,6 @@ model:
   active_parameters: "0.9B"
   context_length: 131072
   base_args:
-    - "--trust-remote-code"
     - "--max-num-batched-tokens"
     - "16384"
     - "--no-enable-prefix-caching"
@@ -106,7 +105,6 @@ guide: |
 
   ```bash
   vllm serve PaddlePaddle/PaddleOCR-VL-1.6 \
-    --trust-remote-code \
     --max-num-batched-tokens 16384 \
     --no-enable-prefix-caching \
     --mm-processor-cache-gb 0

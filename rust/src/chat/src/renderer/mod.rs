@@ -15,23 +15,31 @@ mod deepseek;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
+mod ergo;
 mod glm5_next;
 pub mod harmony;
 pub mod hf;
 mod inkling;
 mod kimi_k3;
+mod prompt_writer;
+mod qwen4;
 mod selection;
 #[cfg(test)]
 mod test_utils;
+mod tool_reference;
 
 pub use deepseek_v4::DeepSeekV4ChatRenderer;
 pub use deepseek_v32::DeepSeekV32ChatRenderer;
 pub use deepseek_v41::DeepSeekV41ChatRenderer;
+pub use ergo::ErgoChatRenderer;
 pub use glm5_next::Glm5NextChatRenderer;
 pub use harmony::HarmonyChatRenderer;
 pub use inkling::InklingChatRenderer;
+pub(crate) use inkling::{INKLING2_LOOP_MODEL_TYPE, INKLING2_MODEL_TYPE};
 pub use kimi_k3::{KimiK3ChatRenderer, KimiK3Variant};
-pub use selection::RendererSelection;
+pub use qwen4::Qwen4ChatRenderer;
+pub(crate) use selection::register_builtin;
+pub use selection::{RendererContext, RendererRegistry, RendererSelection};
 
 /// Location of one multimodal content part in the source chat request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +95,18 @@ pub trait ChatRenderer: Send + Sync {
     /// override. Requests carrying one are rejected for other renderers.
     fn renders_request_chat_template(&self) -> bool {
         false
+    }
+
+    /// Render an OpenAI completions `prompt` and `suffix` into the model's
+    /// fill-in-the-middle prompt text, or `None` if the model has none.
+    fn render_completion_suffix(&self, _prompt: &str, _suffix: &str) -> Option<String> {
+        None
+    }
+
+    /// The effort to use for `none` if this renderer cannot turn reasoning off,
+    /// or `None` if `none` turns it off.
+    fn none_effort_fallback(&self) -> Option<&'static str> {
+        None
     }
 }
 

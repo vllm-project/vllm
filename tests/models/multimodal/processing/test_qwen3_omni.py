@@ -145,6 +145,11 @@ def test_audio_in_video_follows_requested_fps(model_id: str) -> None:
     assert processed["prompt_token_ids"] == expected["input_ids"][0].tolist()
 
 
+_SMALL_VIDEO_SIZE = {
+    "videos_kwargs": {"size": {"shortest_edge": 3136, "longest_edge": 12845056 // 4}}
+}
+
+
 def _create_video_processor(
     max_model_len: int,
     mm_processor_kwargs: dict[str, Any] | None = None,
@@ -190,9 +195,21 @@ def test_fps_sampled_video_fits_video_budget() -> None:
 @pytest.mark.parametrize(
     "model_id", ["Qwen/Qwen3-Omni-30B-A3B-Instruct", "Cloudflare/clef-omni"]
 )
-@pytest.mark.parametrize("max_model_len", [4096, 16384])
-def test_dummy_video_fills_video_budget(model_id: str, max_model_len: int) -> None:
-    processor = _create_video_processor(max_model_len, model_id=model_id)
+@pytest.mark.parametrize(
+    ("max_model_len", "mm_processor_kwargs"),
+    [
+        (4096, None),
+        (16384, None),
+        (1023, _SMALL_VIDEO_SIZE),
+        (2048, _SMALL_VIDEO_SIZE),
+    ],
+)
+def test_dummy_video_fills_video_budget(
+    model_id: str, max_model_len: int, mm_processor_kwargs: dict[str, Any] | None
+) -> None:
+    processor = _create_video_processor(
+        max_model_len, mm_processor_kwargs, model_id=model_id
+    )
     budget = processor.info.get_mm_max_tokens_per_item(max_model_len, {"video": 1})
     num_embeds = _num_video_embeds(processor.get_dummy_mm_inputs({"video": 1}))
     assert budget["video"] - 768 < num_embeds <= budget["video"]

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::borrow::Cow;
 use std::time::Instant;
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 
-use super::streaming::StreamedResponseHandler;
+use super::streaming::{StreamedResponseHandler, sse_data};
 use super::{RequestFuncInput, RequestFuncOutput, build_headers};
 use crate::error::Result;
 
@@ -68,22 +67,43 @@ impl OpenAIResponsesBackend {
             }));
         }
 
-        let mut stream = ResponsesStream::new(input, st);
-        let mut handler = StreamedResponseHandler::new();
-        let mut body = response.bytes_stream();
-        while let Some(chunk_result) = body.next().await {
-            let chunk_bytes = match chunk_result {
-                Ok(b) => b,
-                Err(e) => return Ok(failed(format!("Stream error: {e}"))),
-            };
-            // Unlike the other backends, chunks are not trimmed: a chunk can end
-            // between an event's `event:` and `data:` lines.
-            for message in handler.add_chunk(&chunk_bytes) {
-                stream.handle_message(message, Instant::now());
-            }
-        }
-        Ok(stream.finish())
+        Ok(read_stream(response.bytes_stream(), input, st).await)
     }
+}
+
+/// Read a Responses SSE body into an output, one `add_chunk` call per stream
+/// item. `send_request` passes the response body; tests pass recorded chunks
+/// directly.
+pub(super) async fn read_stream<S, B, E>(
+    mut body: S,
+    input: &RequestFuncInput,
+    st: Instant,
+) -> RequestFuncOutput
+where
+    S: Stream<Item = std::result::Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut stream = ResponsesStream::new(input, st);
+    let mut handler = StreamedResponseHandler::new();
+    while let Some(chunk_result) = body.next().await {
+        let chunk_bytes = match chunk_result {
+            Ok(b) => b,
+            Err(e) => {
+                return RequestFuncOutput {
+                    prompt_len: input.prompt_len,
+                    error: format!("Stream error: {e}"),
+                    ..Default::default()
+                };
+            }
+        };
+        // Unlike the other backends, chunks are not trimmed: a chunk can end
+        // between an event's `event:` and `data:` lines.
+        for message in handler.add_chunk(chunk_bytes.as_ref()) {
+            stream.handle_message(message, Instant::now());
+        }
+    }
+    stream.finish()
 }
 
 fn build_payload(input: &RequestFuncInput) -> serde_json::Value {
@@ -136,21 +156,9 @@ impl ResponsesStream {
     }
 
     fn handle_message(&mut self, message: &str, timestamp: Instant) {
-        let mut data_lines = message
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|data| data.strip_prefix(' ').unwrap_or(data));
         // SSE comments (keep-alives) have no data line.
-        let Some(first) = data_lines.next() else {
+        let Some(data) = sse_data(message) else {
             return;
-        };
-        // Per the SSE spec, a payload spread over several `data:` lines is
-        // joined with newlines.
-        let data: Cow<'_, str> = match data_lines.next() {
-            None => Cow::Borrowed(first),
-            Some(second) => Cow::Owned(
-                [first, second].into_iter().chain(data_lines).collect::<Vec<_>>().join("\n"),
-            ),
         };
         let Ok(event) = serde_json::from_str::<ResponsesEvent>(&data) else {
             return;

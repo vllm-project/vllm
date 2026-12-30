@@ -246,15 +246,20 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             quant_config=quant_config,
             prefix=prefix,
         )
+        from vllm.v1.worker.gpu.spec_decode.dflash.config import (
+            DFlashSpeculatorConfig,
+        )
+
         draft_config = config.dflash_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
+        speculator_config = speculative_config.speculator_config
+        assert isinstance(speculator_config, DFlashSpeculatorConfig)
         conv_args = dict(
             hidden_size=config.hidden_size,
             taps=int(draft_config["conv_kernel_size"]),
             group_size=int(draft_config["conv_group_size"]),
-            # Query tokens per request: the bonus token plus the mask tokens.
-            block_size=1 + speculative_config.num_speculative_tokens,
+            block_size=speculator_config.num_query_tokens,
             params_dtype=vllm_config.model_config.dtype,
             quant_config=quant_config,
         )
@@ -565,6 +570,3 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return self.candidate_logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )
-
-
-EntryClass = DFlash2Qwen3ForCausalLM

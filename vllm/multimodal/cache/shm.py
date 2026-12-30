@@ -3,12 +3,12 @@
 """Implementation of Shared Memory Cache (see docs/configuration/optimization.md)."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from multiprocessing.synchronize import Lock as LockType
 from typing import TYPE_CHECKING, TypeAlias
 
 from typing_extensions import override
 
-import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.device_communicators.shm_object_storage import (
     MsgpackSerde,
@@ -80,7 +80,7 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
 
         ring_buffer = SingleWriterShmRingBuffer(
             data_buffer_size=int(mm_config.mm_processor_cache_gb * GiB_bytes),
-            name=envs.VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME,
+            name=mm_config.mm_shm_cache_buffer_name,
             create=True,  # sender is the writer
         )
         self._shm_cache = SingleWriterShmObjectStorage(
@@ -109,6 +109,12 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
     @override
     def is_cached_item(self, mm_hash: str) -> bool:
         return self._shm_cache.is_cached(mm_hash)
+
+    @override
+    def get_cached_prompt_updates(
+        self, mm_hash: str
+    ) -> Sequence["ResolvedPromptUpdate"]:
+        return self._p0_cache.get(mm_hash, ()) if self.is_cached_item(mm_hash) else ()
 
     @override
     def get_and_update_item(
@@ -266,7 +272,7 @@ class ShmObjectStoreReceiverCache(BaseMultiModalReceiverCache):
 
         ring_buffer = SingleWriterShmRingBuffer(
             data_buffer_size=int(mm_config.mm_processor_cache_gb * GiB_bytes),
-            name=envs.VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME,
+            name=mm_config.mm_shm_cache_buffer_name,
             create=False,  # Server is a reader
         )
         self._shm_cache = SingleWriterShmObjectStorage(
@@ -287,6 +293,15 @@ class ShmObjectStoreReceiverCache(BaseMultiModalReceiverCache):
             feature for feature in mm_features if feature.data is not None
         ]
         super().get_and_update_features(features_with_data)
+        for input_id, feature in enumerate(mm_features):
+            source_id = feature.shm_encoder_input_source
+            if source_id is None:
+                continue
+            source = mm_features[source_id]
+            assert source.data is not None
+            mm_features[input_id] = replace(
+                feature, data=source.data, is_metadata_only=False
+            )
         return mm_features
 
     @override

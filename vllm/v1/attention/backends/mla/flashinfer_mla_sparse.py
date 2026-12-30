@@ -220,6 +220,10 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
 
         return FlashInferMLASparseSM120Impl
 
+    @staticmethod
+    def get_builder_cls() -> type["FlashInferMLASparseSM120MetadataBuilder"]:
+        return FlashInferMLASparseSM120MetadataBuilder
+
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return capability.major == 12
@@ -305,6 +309,21 @@ class FlashInferMLASparseMetadataBuilder(
             supports_spec_as_decode=True,
             supports_dcp_with_varlen=True,
         )
+
+
+class FlashInferMLASparseSM120MetadataBuilder(FlashInferMLASparseMetadataBuilder):
+    """Metadata builder for the SM120 sparse MLA kernel."""
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        # The SM120 impl runs each query token as its own one-token request, and
+        # its per-token request ids come from the device query_start_loc, so
+        # variable query lengths per request are graph-safe.
+        return max_decode_query_len(vllm_config)
 
 
 class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilder):
@@ -794,6 +813,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
     supports_dcp: bool = True
     lse_base_on_e: bool = False
     supports_shardq: ClassVar[bool] = True
+    supports_dcp_shardq: ClassVar[bool] = True
     # fp8 query quantization is required when using fp8 kv_cache,
     # as the TRTLLM-GEN sparse MLA kernel requires matching dtypes
     # for query and kv_cache (mixed bf16+fp8 is not supported).

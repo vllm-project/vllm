@@ -413,6 +413,12 @@ def _has_module(module_name: str) -> bool:
         if importlib.util.find_spec(module_name) is None:
             return False
         importlib.import_module(module_name)
+    except (ImportError, OSError) as e:
+        logger.warning(
+            "Optional module %s is installed but failed to import: %s", module_name, e
+        )
+        logger.debug("Import failure for %s", module_name, exc_info=True)
+        return False
     except Exception:
         logger.warning(
             "Module %s was found but failed to import", module_name, exc_info=True
@@ -439,6 +445,19 @@ def _has_module_spec(module_name: str) -> bool:
 def has_deep_ep() -> bool:
     """Whether the optional `deep_ep` package is available."""
     return _has_module("deep_ep")
+
+
+@cache
+def mayiuse_deepklox() -> bool:
+    """Whether `deepklox` is installed and supported on the current Xe3P XPU."""
+    if not _has_module("deepklox"):
+        return False
+    import torch
+
+    try:
+        return bool(torch.ops._xpu_C.is_xe3p_arch())
+    except (AttributeError, RuntimeError):
+        return False
 
 
 DEEPEP_V2_MIN_NCCL_VERSION_RAW = 23004  # 2.30.4
@@ -517,6 +536,16 @@ def has_deep_gemm() -> bool:
     bundled in the vLLM wheel.
     """
     return _has_module("deep_gemm") or _has_module("vllm.third_party.deep_gemm")
+
+
+def has_mooncake_ep() -> bool:
+    """Whether the optional Mooncake EP package is available."""
+    from vllm.platforms import current_platform
+
+    # Mooncake EP has no ROCm build; the ROCm wheel ships only the Python stub.
+    if current_platform.is_rocm():
+        return False
+    return _has_module("mooncake") and _has_module("mooncake.ep")
 
 
 def has_nixl_ep() -> bool:

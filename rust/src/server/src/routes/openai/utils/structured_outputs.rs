@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::mem::discriminant;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
@@ -70,12 +68,14 @@ fn deserialize_structured_outputs(
 /// Convert a typed [`ResponseFormat`] and/or raw `structured_outputs` blob into
 /// engine-core [`StructuredOutputsParams`].
 ///
-/// A non-`text` `response_format` overrides the constraint of the same kind in
-/// `structured_outputs` and keeps its options; a constraint of another kind is
-/// rejected, since a request may use only one.
+/// A non-`text` `response_format` is a constraint of its own, so together with
+/// `structured_outputs`, which always carries one, the request names two
+/// constraints and is rejected. `response_format: text` constrains nothing and
+/// combines with anything.
 ///
-/// Mirrors the Python vLLM conversion in
-/// `structured_outputs_from_response_format()`: <https://github.com/vllm-project/vllm/blob/7b569ec895/vllm/entrypoints/generate/base/protocol.py#L181-L210>
+/// Adapted from the Python vLLM conversion in
+/// `structured_outputs_from_response_format()`, which instead lets the
+/// `response_format` silently replace a constraint of the same kind: <https://github.com/vllm-project/vllm/blob/7b569ec895/vllm/entrypoints/generate/base/protocol.py#L181-L210>
 pub fn convert_from_response_format(
     response_format: Option<&ResponseFormat>,
     structured_outputs: &Option<serde_json::Value>,
@@ -86,8 +86,12 @@ pub fn convert_from_response_format(
     let Some(fmt) = response_format else {
         return Ok(structured_outputs);
     };
-    let format_params = match fmt {
+    let params = match fmt {
         ResponseFormat::Text => return Ok(structured_outputs),
+        _ if structured_outputs.is_some() => bail_invalid_request!(
+            param = "structured_outputs",
+            "Cannot specify both structured_outputs and a non-text response_format."
+        ),
         ResponseFormat::JsonObject => StructuredOutputsParams::json_object(),
         ResponseFormat::JsonSchema { json_schema } => {
             StructuredOutputsParams::json(json_schema.schema.clone())
@@ -103,21 +107,6 @@ pub fn convert_from_response_format(
             })?;
             StructuredOutputsParams::structural_tag(tag_json)
         }
-    };
-    let params = match structured_outputs {
-        None => format_params,
-        Some(params)
-            if discriminant(&params.constraint) == discriminant(&format_params.constraint) =>
-        {
-            StructuredOutputsParams {
-                constraint: format_params.constraint,
-                ..params
-            }
-        }
-        Some(_) => bail_invalid_request!(
-            "You can only use one kind of structured outputs constraint but multiple are \
-             specified."
-        ),
     };
     params.validate().map_err(|error| {
         ApiError::invalid_request(error.to_report_string(), Some("response_format"))
@@ -157,25 +146,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn response_format_overrides_same_kind_structured_outputs_and_keeps_options() {
-        let params = convert_from_response_format_value(
-            &Some(json!({
-                "type": "json_schema",
-                "json_schema": {"name": "answer", "schema": {"type": "integer"}}
-            })),
-            &Some(json!({"json": {"type": "string"}, "disable_any_whitespace": true})),
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(
-            params.constraint,
-            StructuredOutputConstraint::Json(json!({"type": "integer"}))
-        );
-        assert!(params.options.disable_any_whitespace);
-    }
-
-    #[test]
     fn text_response_format_keeps_structured_outputs() {
         let params = convert_from_response_format_value(
             &Some(json!({"type": "text"})),
@@ -191,18 +161,42 @@ mod tests {
     }
 
     #[test]
-    fn response_format_rejects_structured_outputs_of_another_kind() {
-        let error = convert_from_response_format_value(
-            &Some(json!({"type": "json_object"})),
-            &Some(json!({"regex": "a+"})),
-        )
-        .unwrap_err();
+    fn non_text_response_format_rejects_structured_outputs() {
+        let cases = [
+            // Same kind: the two schemas are two constraints, not an override.
+            (
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "schema": {"type": "integer"}}
+                }),
+                json!({"json": {"type": "string"}, "disable_any_whitespace": true}),
+            ),
+            (json!({"type": "json_object"}), json!({"json_object": true})),
+            // Another kind.
+            (json!({"type": "json_object"}), json!({"regex": "a+"})),
+            (
+                json!({"type": "structural_tag", "format": {"type": "const_string", "value": "a"}}),
+                json!({"choice": ["a", "b"]}),
+            ),
+        ];
+        for (response_format, structured_outputs) in cases {
+            let error = convert_from_response_format_value(
+                &Some(response_format.clone()),
+                &Some(structured_outputs),
+            )
+            .unwrap_err();
 
-        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            error.to_error_response().error.message,
-            "You can only use one kind of structured outputs constraint but multiple are \
-             specified."
-        );
+            assert_eq!(
+                error.status_code(),
+                StatusCode::BAD_REQUEST,
+                "{response_format}"
+            );
+            let error = error.to_error_response().error;
+            assert_eq!(error.param.as_deref(), Some("structured_outputs"));
+            assert_eq!(
+                error.message,
+                "Cannot specify both structured_outputs and a non-text response_format."
+            );
+        }
     }
 }

@@ -24,7 +24,7 @@ fn client_config(handshake_address: String, engine_count: usize) -> EngineCoreCl
             engine_start_index: 0,
             engine_count,
             data_parallel_size: engine_count,
-            ready_timeout: Duration::from_secs(5),
+            ready_timeout: Some(Duration::from_secs(5)),
             local_input_address: None,
             local_output_address: None,
         },
@@ -32,6 +32,7 @@ fn client_config(handshake_address: String, engine_count: usize) -> EngineCoreCl
         model_name: "mock-model".to_string(),
         client_index: 0,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     }
 }
 

@@ -372,6 +372,8 @@ class MuseSparkQKVOGateParallelLinear(ColumnParallelLinear):
             f"projection: {total_num_kv_heads=}, tp_size={self.tp_size}."
         )
         self.num_heads = total_num_heads // self.tp_size
+        q, kv = total_num_heads * head_size, total_num_kv_heads * head_size
+        self.output_sizes = [q, kv, kv, q]
         self.num_kv_heads = total_num_kv_heads // self.tp_size
 
     def weight_loader(
@@ -413,7 +415,11 @@ class MuseSparkQKVOGateParallelLinear(ColumnParallelLinear):
             if name == "bias" and self.bias is None:
                 continue
             param = getattr(self, name)
-            self.weight_loader(param, loaded_weight, shard_id)
+            # Online quantization wraps this loader on the parameter.
+            if self.quant_method.uses_meta_device:
+                param.weight_loader(param, loaded_weight, shard_id)
+            else:
+                self.weight_loader(param, loaded_weight, shard_id)
             yield name
 
 

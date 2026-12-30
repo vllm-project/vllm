@@ -3,7 +3,7 @@
 
 use std::net::TcpListener;
 
-use crate::error::Result;
+use crate::error::{IntoIo as _, Result};
 use crate::protocol::handshake::DataParallelRendezvous;
 
 /// Ports listed besides the master port, as many as Python's `ParallelConfig`
@@ -25,6 +25,13 @@ impl DataParallelRendezvous {
         let master_ip =
             host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
 
+        Self::allocate_on(master_ip, data_parallel_size).into_io_with(|| {
+            format!("failed to allocate data parallel rendezvous ports on {master_ip}")
+        })
+    }
+
+    /// Bind and release the rendezvous ports on the bare `master_ip`.
+    fn allocate_on(master_ip: &str, data_parallel_size: usize) -> std::io::Result<Self> {
         // Keep every listener bound until all ports are read so that none
         // repeats.
         let master = TcpListener::bind((master_ip, 0))?;
@@ -61,5 +68,15 @@ mod tests {
         let rendezvous = DataParallelRendezvous::allocate("[::1]", 2).unwrap();
 
         assert_eq!(rendezvous.data_parallel_master_ip, "::1");
+    }
+
+    #[test]
+    fn allocate_failure_names_the_host() {
+        let error = DataParallelRendezvous::allocate("invalid host", 2).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "failed to allocate data parallel rendezvous ports on invalid host"
+        );
     }
 }

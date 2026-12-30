@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use thiserror::Error as ThisError;
 
@@ -15,10 +16,13 @@ pub(crate) enum TemplateError {
     InvalidFuel(OsString),
     #[error("failed to read chat template file")]
     ReadTemplateFile(#[source] std::io::Error),
-    #[error("chat template looks like a file path but does not exist")]
-    MissingTemplatePath,
-    #[error("failed to parse chat_template.json")]
-    ParseTemplateJson(#[source] serde_json::Error),
-    #[error("chat_template.json does not contain a valid template")]
-    InvalidTemplateJson,
+    #[error("chat template {0:?} looks like a file path but does not exist")]
+    MissingTemplatePath(String),
+    #[error("failed to parse chat template file {}", .path.display())]
+    ParseTemplateJson {
+        path: PathBuf,
+        source: vllm_tokenizer::CheckpointJsonError,
+    },
+    #[error("chat template file {} does not contain a valid template", .0.display())]
+    InvalidTemplateJson(PathBuf),
 }
