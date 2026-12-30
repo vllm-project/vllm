@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.config.parallel import ParallelConfig
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.gpu import warmup
@@ -55,7 +56,7 @@ def test_mixed_warmup_disables_watermarking():
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
             num_scheduled_spec_tokens=0,
-            parallel_config=SimpleNamespace(max_dcp_size=1),
+            parallel_config=ParallelConfig(),
         ),
         max_model_len=128,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -97,7 +98,7 @@ def test_mixed_warmup_reserves_drafting_slots():
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
             num_scheduled_spec_tokens=0,
-            parallel_config=SimpleNamespace(max_dcp_size=1),
+            parallel_config=ParallelConfig(),
         ),
         max_model_len=128,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),

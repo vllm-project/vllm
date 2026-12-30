@@ -615,9 +615,8 @@ def test_two_phase_lookup_stays_within_each_data_parallel_replica(socket_dir):
             vllm_config = _vllm_config(
                 {"mode": "embedded", "lookup_dir": socket_dir},
                 tensor_parallel_size=2,
-                world_size=2,
                 data_parallel_size=2,
-                data_parallel_index=dp_index,
+                data_parallel_rank=dp_index,
             )
             runtime = EmbeddedRuntime.from_config(
                 UMBPRuntimeConfig.from_vllm(vllm_config)

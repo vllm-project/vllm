@@ -881,7 +881,7 @@ def resolve_kv_cache_block_sizes(
       hashing is inactive, or prefix caching is off for a mamba group.
     """
     cache_config = vllm_config.cache_config
-    dcp = vllm_config.parallel_config.max_dcp_size
+    dcp = vllm_config.parallel_config.kv_cache_dcp_size
     groups = kv_cache_config.kv_cache_groups
 
     if len(groups) <= 1:

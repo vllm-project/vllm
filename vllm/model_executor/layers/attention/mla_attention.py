@@ -333,6 +333,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp, is_generic_kvp_built
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
@@ -1974,6 +1975,22 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self._apply_lora_projection(lora_input, out, is_query=False)
 
 
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def eager_break_under_dcp_gather(fn: _F) -> _F:
+    """Break CUDA graph capture at a KV cache write under `--dcp-gather`, so that
+    its `acquire` also waits for the gathered cache on replay."""
+    broken = eager_break_during_capture(fn)
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return (broken if is_generic_kvp_built() else fn)(*args, **kwargs)
+
+    return cast(_F, wrapper)
+
+
+@eager_break_under_dcp_gather
 def unified_mla_kv_cache_update(
     kv_c_normed: torch.Tensor,
     k_pe: torch.Tensor,
@@ -1985,6 +2002,8 @@ def unified_mla_kv_cache_update(
     the data dependency between them to ensure torch.compile preserves ordering.
     """
     layer_name = _resolve_layer_name(layer_name)
+    if (generic_kvp := get_generic_kvp()) is not None:
+        generic_kvp.acquire(layer_name)
     attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
         layer_name
     )
@@ -2042,6 +2061,8 @@ def unified_mla_attention_with_output(
     # attention forward.
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
+    if (generic_kvp := get_generic_kvp()) is not None:
+        generic_kvp.acquire(layer_name)
     attn_metadata, layer, kv_cache, _ = get_attention_context(layer_name)
     if not layer.writes_kv_cache:
         # Read-only KV-sharing layers skip unified_mla_kv_cache_update, which
@@ -2064,6 +2085,8 @@ def unified_mla_attention_with_output(
         quant_tma_aligned=quant_tma_aligned,
         mqa_q_prepared=mqa_q_prepared,
     )
+    if generic_kvp is not None:
+        generic_kvp.release(layer_name)
 
 
 direct_register_custom_op(

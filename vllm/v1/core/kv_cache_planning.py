@@ -1352,6 +1352,24 @@ def plan_kv_cache(
     stage_memory = [
         min(chunk) for chunk in chunk_list(available_memory, workers_per_stage)
     ]
+    if parallel_config.dcp_gather:
+        from vllm.v1.worker.gpu.generic_kvp import generic_kvp_scratch_bytes_per_block
+
+        # Each block also costs the gather's scratch pages, which are allocated
+        # next to the KV cache pool.
+        stage_memory = [
+            memory
+            * block_bytes
+            // (
+                block_bytes
+                + generic_kvp_scratch_bytes_per_block(
+                    groups, parallel_config.kv_cache_dcp_size
+                )
+            )
+            for memory, block_bytes, groups in zip(
+                stage_memory, bytes_per_block, groups_per_stage
+            )
+        ]
 
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect

@@ -31,6 +31,7 @@ from vllm.config import (
     CacheConfig,
     KVTransferConfig,
     ModelConfig,
+    ParallelConfig,
     SchedulerConfig,
     VllmConfig,
 )
@@ -179,7 +180,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
                 enable_prefix_caching=True,
                 prefix_match_unit=None,
             ),
-            parallel_config=SimpleNamespace(max_dcp_size=1),
+            parallel_config=ParallelConfig(),
             kv_transfer_config=object(),
         ),
     )
@@ -1609,7 +1610,7 @@ def test_hidden_state_group_preserves_hybrid_prefix_cache_granularity():
             enable_prefix_caching=True,
             prefix_match_unit=None,
         ),
-        parallel_config=SimpleNamespace(max_dcp_size=1),
+        parallel_config=ParallelConfig(),
         kv_transfer_config=object(),
     )
     assert kv_cache_utils.resolve_kv_cache_block_sizes(
@@ -2485,7 +2486,6 @@ _GQA_SWA_LAYER = sliding_window_layer(_GQA_SPEC, sliding_window=128)
 )
 def test_kv_tp_replicas(monkeypatch, specs, expected):
     """Resolved per layer before scheduler flattening hides mixed groups."""
-    from vllm.config import ParallelConfig
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(current_platform, "device_count", lambda: 4)

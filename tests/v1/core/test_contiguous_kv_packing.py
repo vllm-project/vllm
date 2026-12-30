@@ -23,7 +23,7 @@ from tests.v1.core.utils import (
     sliding_window_layer,
     span_bytes,
 )
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, ParallelConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
@@ -412,9 +412,7 @@ def _shared_layout_config():
     config.model_config.get_total_num_hidden_layers.return_value = 64
     config.model_config.get_total_num_kv_heads.return_value = 2
     config.model_config.get_num_kv_heads.return_value = 2
-    config.parallel_config.pipeline_parallel_size = 1
-    config.parallel_config.decode_context_parallel_size = 1
-    config.parallel_config.max_dcp_size = 1
+    config.parallel_config = ParallelConfig()
     config.cache_config.block_size = 16
     config.cache_config.enable_prefix_caching = False
     config.cache_config.prefix_match_unit = None

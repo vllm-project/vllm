@@ -28,6 +28,7 @@ from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
     _rank_local_db,
 )
 from tests.v1.kv_connector.unit.utils import as_pipeline_stage, as_single_stage
+from vllm.config import ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -99,14 +100,7 @@ def _minimal_vllm_config(cache_block_size=16):
     cfg.cache_config.hash_block_size = None
     cfg.cache_config.prefix_match_unit = None
     cfg.cache_config.enable_prefix_caching = True
-    cfg.parallel_config.prefill_context_parallel_size = 1
-    cfg.parallel_config.decode_context_parallel_size = 1
-    cfg.parallel_config.max_dcp_size = 1
-    cfg.parallel_config.pipeline_parallel_size = 1
-    cfg.parallel_config.world_size = 1
-    cfg.parallel_config.rank = 0
-    cfg.parallel_config.data_parallel_rank_local = 0
-    cfg.parallel_config.data_parallel_size_local = 1
+    cfg.parallel_config = ParallelConfig()
     cfg.kv_transfer_config.kv_role = "kv_both"
     cfg.kv_transfer_config.kv_connector_extra_config = {}
     cfg.kv_events_config = None

@@ -1334,6 +1334,7 @@ class DeepseekV4ForCausalLM(
     model_cls = DeepseekV4Model
     # MegaMoE routing reads token ids on every PP stage.
     requires_raw_input_tokens = True
+    supports_dcp_gather = True
 
     # Default mapper assumes the original FP4-expert checkpoint layout.
     # Overridden per-instance in __init__ when expert_dtype != "fp4".

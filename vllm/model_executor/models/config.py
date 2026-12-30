@@ -1223,6 +1223,13 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 vllm_config
             )
         _set_deepseek_indexer_logits_dtype(vllm_config)
+        # No native DCP for the compressed and sliding-window caches: gather the
+        # sharded KV cache per layer instead, where the attention supports it.
+        if (
+            vllm_config.parallel_config.decode_context_parallel_size > 1
+            and vllm_config.model_config._model_info.supports_dcp_gather
+        ):
+            vllm_config.parallel_config.dcp_gather = True
 
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:

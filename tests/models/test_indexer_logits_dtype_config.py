@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import vllm.utils.deep_gemm as deep_gemm
-from vllm.config import AttentionConfig
+from vllm.config import AttentionConfig, ParallelConfig
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 
@@ -40,7 +40,7 @@ def test_indexer_logits_dtype_follows_model_default_unless_set(
             hf_config=SimpleNamespace(index_topk=2048, dsa_config={}),
             hf_text_config=SimpleNamespace(index_topk=2048, dsa_config={}),
         ),
-        parallel_config=SimpleNamespace(set_dcp_defaults=lambda **_: None),
+        parallel_config=ParallelConfig(),
         speculative_config=None,
     )
 
