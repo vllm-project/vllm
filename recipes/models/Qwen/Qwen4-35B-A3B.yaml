@@ -476,8 +476,8 @@ guide: |
     block-FP8 experts (`--quantization-config '{"moe":"mxfp4"}'`) and keeps
     the other layers FP8 as shipped. AITER kernels are on
     (`VLLM_ROCM_USE_AITER=1`). MTP drafts with an FP8 `lm_head`
-    (`draft_lm_head_quantization`). `--monokernel` runs decode steps of up to
-    16 rows (4 requests with MTP) as persistent kernel launches, -22% per
+    (`draft_lm_head_quantization`). With MTP, `--monokernel` runs decode steps
+    of up to 16 rows (4 requests) as persistent kernel launches, -22% per
     decode step at concurrency 1; larger steps and prefill take the standard
     path, so it stays on for every workload. On MI355X the command also
     captures prefill CUDA graphs up to 8192 tokens instead of 512

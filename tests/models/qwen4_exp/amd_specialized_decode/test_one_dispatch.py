@@ -26,7 +26,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode as D
 from vllm.models.qwen4_exp.amd.specialized_decode.runtime import one as R
 from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import (
     MonoDecode,
-    max_rows,
+    request_range,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, squares
@@ -191,12 +191,14 @@ class _Model(SimpleNamespace):
                 use_combine=False, mix=lambda state: (state, "one", None)
             ),
         )
-        # 16 requests at most, as `MonoDecode.build` sets it without MTP
+        # the requests that `MonoDecode.build` sets with MXFP4 experts, without MTP
+        fewest, most = request_range(1, "mxfp4")
         self.mono = _instance(
             MonoDecode,
             model=self,
             L=1,
-            max_reqs=16,
+            min_reqs=fewest,
+            max_reqs=most,
             full=False,
             runner=object(),
             groups=[[0, 1]],
@@ -391,7 +393,8 @@ def test_cache_falls_back(monkeypatch, lm, step):
 @pytest.mark.parametrize(
     "rows, fields, taker",
     [
-        (1, {}, "mono"),
+        (1, {}, "stock"),
+        (2, {}, "mono"),
         (8, {}, "mono"),
         (16, {}, "one"),
         (16, dict(num_decodes=9), "one"),
@@ -412,13 +415,18 @@ def test_which_steps(step, rows, fields, taker):
 
 
 @pytest.mark.parametrize(
-    "verify, moe_fmt, rows",
-    [(1, "mxfp4", 8), (1, "bf16", 16), (4, "mxfp4", 16), (4, "bf16", 16)],
+    "verify, moe_fmt, requests",
+    [
+        (1, "mxfp4", (2, 8)),
+        (1, "bf16", (1, 8)),
+        (4, "mxfp4", (1, 4)),
+        (4, "bf16", (1, 4)),
+    ],
 )
-def test_widest_narrow_step(verify, moe_fmt, rows):
-    """`runtime.mono` leaves 9 to 16 requests to `runtime.one`, or vLLM's decode,
-    only with MXFP4 experts and without MTP."""
-    assert max_rows(verify, moe_fmt) == rows
+def test_requests_of_a_narrow_step(verify, moe_fmt, requests):
+    """Without MTP `runtime.mono` leaves 9 to 16 requests to `runtime.one` or vLLM's
+    decode, and one request with MXFP4 experts to vLLM's."""
+    assert request_range(verify, moe_fmt) == requests
 
 
 def _entries(table) -> dict:
