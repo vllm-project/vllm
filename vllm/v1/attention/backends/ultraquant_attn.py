@@ -597,7 +597,6 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
                     )
                 else:
                     out = self._ultraquant_continuation_prefill(
-                        layer=layer,
                         query=q_seq,
                         key_chunk=k_seq,
                         val_chunk=v_seq,
@@ -614,7 +613,6 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
     def _ultraquant_continuation_prefill(
         self,
         *,
-        layer: Any,
         query: torch.Tensor,  # (q_len, Hq, D) unrotated
         key_chunk: torch.Tensor,  # (q_len, Hk, D) unrotated
         val_chunk: torch.Tensor,  # (q_len, Hk, D)
@@ -656,26 +654,10 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
             alloc_len=alloc_len,
         )
 
-        # Layer-cached prefix+chunk concatenation, grown once to worst case.
-        cap = block_table.shape[1] * block_size
-        k_full_buf = getattr(layer, "_uq_kfull_buf", None)
-        if (
-            k_full_buf is None
-            or k_full_buf.shape[0] < cap
-            or k_full_buf.dtype != qdtype
-        ):
-            k_full_buf = torch.empty(cap, Hk, D, dtype=qdtype, device=device)
-            layer._uq_kfull_buf = k_full_buf
-        v_full_buf = getattr(layer, "_uq_vfull_buf", None)
-        if (
-            v_full_buf is None
-            or v_full_buf.shape[0] < cap
-            or v_full_buf.dtype != qdtype
-        ):
-            v_full_buf = torch.empty(cap, Hk, D, dtype=qdtype, device=device)
-            layer._uq_vfull_buf = v_full_buf
-        k_full = k_full_buf[:seq_len]
-        v_full = v_full_buf[:seq_len]
+        # Prefix + chunk. Allocated per call: a buffer kept by every layer would
+        # hold memory that KV cache sizing does not count.
+        k_full = torch.empty(seq_len, Hk, D, dtype=qdtype, device=device)
+        v_full = torch.empty(seq_len, Hk, D, dtype=qdtype, device=device)
 
         k_full[:cached_len] = k_buf[0, :, :cached_len, :].transpose(0, 1)
         v_full[:cached_len] = v_buf[0, :, :cached_len, :].transpose(0, 1)
