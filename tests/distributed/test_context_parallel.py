@@ -1744,7 +1744,7 @@ def test_canonical_dcp_secondary_tier_cross_topology_reuse(
     assert cold_cached == 0
     assert cold_ext == 0
 
-    # 2. Writer persists canonical v3 chunks under (TP=2, DCP=2).
+    # 2. Writer persists canonical v4 chunks under (TP=2, DCP=2).
     shared_fs = tmp_path / "shared_fs"
     writer_cached, _, _, _ = _run_once(
         writer_topo, shared_fs, wait_for_fs_chunks=num_prefix_chunks
@@ -1755,7 +1755,7 @@ def test_canonical_dcp_secondary_tier_cross_topology_reuse(
     config_files = sorted(shared_fs.rglob("config.json"))
     assert len(config_files) == 1
     persisted_cfg = json.loads(config_files[0].read_text())
-    assert str(persisted_cfg["canonical_format"]).startswith("v3-")
+    assert str(persisted_cfg["canonical_format"]).startswith("v4-")
     assert persisted_cfg["tp_size"] == 1
     assert persisted_cfg["dcp_size"] == 1
 

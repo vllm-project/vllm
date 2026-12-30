@@ -2064,6 +2064,17 @@ class ModelConfig:
         """Returns the total number of KV heads."""
         return self.model_arch_config.total_num_kv_heads
 
+    def get_distinct_total_num_kv_heads(self) -> tuple[int, ...]:
+        """Returns sorted distinct per-layer total KV head counts."""
+        counts = {self.get_total_num_kv_heads()}
+        swa_heads = getattr(self.hf_text_config, "swa_num_key_value_heads", None)
+        if type(swa_heads) is int:
+            counts.add(swa_heads)
+        for layer in self.model_arch_config.per_layer_overrides or ():
+            if (layer_heads := layer.get("total_num_kv_heads")) is not None:
+                counts.add(layer_heads)
+        return tuple(sorted(counts))
+
     def get_num_kv_heads(
         self,
         parallel_config: ParallelConfig,

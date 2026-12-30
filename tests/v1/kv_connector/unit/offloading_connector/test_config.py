@@ -27,6 +27,7 @@ from tests.v1.kv_connector.unit.utils import (
 from vllm.config import (
     AuxOutputConfig,
     KVTransferConfig,
+    ModelConfig,
     ParallelConfig,
     ParallelGroup,
     VllmConfig,
@@ -114,6 +115,10 @@ def _make_vllm_config(
     # _full_attention_spec's heads at tp=1: the parallelism-agnostic gate
     # requires the head shard to cover the model's KV heads exactly
     config.model_config.get_total_num_kv_heads.return_value = 4
+    config.model_config.model_arch_config.per_layer_overrides = None
+    config.model_config.get_distinct_total_num_kv_heads.side_effect = lambda: (
+        ModelConfig.get_distinct_total_num_kv_heads(config.model_config)
+    )
     world_size = (
         tensor_parallel_size * pipeline_parallel_size * prefill_context_parallel_size
     )

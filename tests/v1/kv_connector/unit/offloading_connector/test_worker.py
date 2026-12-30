@@ -13,6 +13,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group_from_specs,
 )
 from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
+from vllm.config import ModelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
@@ -100,6 +101,10 @@ def _single_rank_vllm_config(total_kv_heads: int):
     parallel_config.world_size = 1
     parallel_config.rank = 0
     vllm_config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
+    vllm_config.model_config.model_arch_config.per_layer_overrides = None
+    vllm_config.model_config.get_distinct_total_num_kv_heads.side_effect = lambda: (
+        ModelConfig.get_distinct_total_num_kv_heads(vllm_config.model_config)
+    )
     return vllm_config
 
 

@@ -11,14 +11,15 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     sliding_window_layer,
 )
+from vllm.config import ModelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
     _opaque_fallback_mapping,
     _RankContext,
     _verify_tiling,
+    canonical_total_kv_heads,
     certify_canonical_layer,
     derive_canonical_mappings,
-    uniform_total_kv_heads,
 )
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
@@ -931,6 +932,10 @@ def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     config.parallel_config.world_size = pp * tp * pcp
     config.parallel_config.rank = 0
     config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
+    config.model_config.model_arch_config.per_layer_overrides = None
+    config.model_config.get_distinct_total_num_kv_heads.side_effect = lambda: (
+        ModelConfig.get_distinct_total_num_kv_heads(config.model_config)
+    )
     return config
 
 
@@ -1014,9 +1019,10 @@ def test_derive_asymmetric_kv_allocated_layouts(layout):
         assert sum(n for _, _, n in _triples(m.runs)) == page
 
 
-def test_derive_heterogeneous_kv_heads_fails_closed_at_tp8():
-    """Models with differing per-layer KV head counts (e.g. MiMo-V2 GA=4, SWA=8)
-    must not falsely certify at TP=8 where both layers have 1 local head."""
+def test_derive_heterogeneous_kv_heads_gating():
+    """Heterogeneous models fail closed when a layer's KV head count does not
+    divide the model total (e.g. MiMo-V2 GA=4, SWA=8), while Gemma4-style 8/4
+    divisors stay certified at TP>=8 and fail the spec check at smaller TP."""
     ga_spec = _full_spec(num_kv_heads=1, head_size=192, head_size_v=128)
     swa_spec = sliding_window_layer(
         block_size=4,
@@ -1032,25 +1038,36 @@ def test_derive_heterogeneous_kv_heads_fails_closed_at_tp8():
             make_kv_cache_group(["swa"], swa_spec),
         ]
     )
-    kv_caches = {"ga": _packed_hnd_cache(ga_spec), "swa": _packed_hnd_cache(ga_spec)}
+    kv_caches = {
+        "ga": _packed_hnd_cache(ga_spec),
+        "swa": _packed_hnd_cache(swa_spec.spec),
+    }
 
     cfg = _vllm_config(tp=8, total_kv_heads=4)
     cfg.model_config.hf_text_config.swa_num_key_value_heads = 8
     mappings = derive_canonical_mappings(cfg, kv_cache_config, kv_caches)
+    assert set(mappings) == {"ga", "swa"}
     assert not any(m.parallelism_agnostic for m in mappings.values())
 
-    # Matching SWA/GA KV head count certifies normally; other overrides fail closed.
+    # Gemma4-style 8/4 divisor certifies at TP=8 and TP=16, fails at TP=4.
+    for tp, expected in ((4, False), (8, True), (16, True)):
+        cfg_gemma = _vllm_config(tp=tp, total_kv_heads=8)
+        cfg_gemma.model_config.model_arch_config.per_layer_overrides = [
+            {"total_num_kv_heads": 4}
+        ]
+        m_gemma = derive_canonical_mappings(cfg_gemma, kv_cache_config, kv_caches)
+        assert set(m_gemma) == {"ga", "swa"}
+        assert all(m.parallelism_agnostic is expected for m in m_gemma.values())
+
+    # Matching SWA/GA count certifies; non-divisor overrides fail closed.
     cfg_uniform = _vllm_config(tp=8, total_kv_heads=8)
     cfg_uniform.model_config.hf_text_config.swa_num_key_value_heads = 8
-    assert uniform_total_kv_heads(cfg_uniform) == 8
-    cfg_global = _vllm_config(tp=8, total_kv_heads=4)
-    cfg_global.model_config.hf_text_config.num_global_key_value_heads = 8
-    assert uniform_total_kv_heads(cfg_global) == 0
-    cfg_override = _vllm_config(tp=8, total_kv_heads=4)
-    cfg_override.model_config.model_arch_config.per_layer_overrides = [
-        {"total_num_kv_heads": 8}
+    assert canonical_total_kv_heads(cfg_uniform) == 8
+    cfg_non_divisor = _vllm_config(tp=8, total_kv_heads=8)
+    cfg_non_divisor.model_config.model_arch_config.per_layer_overrides = [
+        {"total_num_kv_heads": 6}
     ]
-    assert uniform_total_kv_heads(cfg_override) == 0
+    assert canonical_total_kv_heads(cfg_non_divisor) == 0
 
 
 def test_mla_validates_tensor_view_shape_and_strides():

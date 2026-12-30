@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Version of the canonical byte format; bump on any layout change
-CANONICAL_FORMAT_VERSION = 3
+CANONICAL_FORMAT_VERSION = 4
 
 
 def canonical_format_id(kv_cache_layout: str) -> str:
@@ -274,13 +274,7 @@ def _attention_byte_regions(
     bs, heads, head_size = spec.block_size, spec.num_kv_heads, spec.head_size
     if tuple(kv_cache.shape) == (num_blocks, heads, bs, head_size + spec.head_size_v):
         return _packed_kv_regions(kv_cache, spec, head_shard, num_head_shards, cp_size)
-    if spec.head_size_v == head_size and tuple(kv_cache.shape) == (
-        num_blocks,
-        2,
-        bs,
-        heads,
-        head_size,
-    ):
+    if tuple(kv_cache.shape) == (num_blocks, 2, bs, heads, head_size):
         return _split_kv_regions(kv_cache, spec, head_shard, num_head_shards, cp_size)
     return None
 
@@ -515,21 +509,17 @@ def _unpadded_page_size(spec: KVCacheSpec) -> int | None:
     return None
 
 
-def uniform_total_kv_heads(vllm_config: "VllmConfig") -> int:
-    """Model-wide KV head count when every attention layer shares it, else 0."""
+def canonical_total_kv_heads(vllm_config: "VllmConfig") -> int:
+    """Model-wide KV head count when every layer's count divides it, else 0.
+
+    Layers whose head count divides `total` (e.g. Gemma4 8/4) stay safe at
+    TP >= total where every layer has 1 local head, while smaller TP fails
+    the per-layer spec check.
+    """
     model_config = vllm_config.model_config
     total = model_config.get_total_num_kv_heads()
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-    for attr in ("num_global_key_value_heads", "swa_num_key_value_heads"):
-        layer_heads = getattr(hf_text_config, attr, None)
-        if type(layer_heads) is int and layer_heads != total:
-            return 0
-    arch_config = getattr(model_config, "model_arch_config", None)
-    overrides = getattr(arch_config, "per_layer_overrides", None)
-    if isinstance(overrides, (list, tuple)) and any(
-        isinstance(layer, dict) and layer.get("total_num_kv_heads", total) != total
-        for layer in overrides
-    ):
+    counts = model_config.get_distinct_total_num_kv_heads()
+    if counts[0] <= 0 or any(total % c != 0 for c in counts):
         return 0
     return total
 
@@ -551,7 +541,7 @@ def derive_canonical_mappings(
     if parallel_config.world_size != group_size:
         return {}
 
-    total_kv_heads = uniform_total_kv_heads(vllm_config)
+    total_kv_heads = canonical_total_kv_heads(vllm_config)
 
     def ctx(rank: int) -> _RankContext:
         return _RankContext(

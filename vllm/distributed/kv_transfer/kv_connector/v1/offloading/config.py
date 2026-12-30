@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
+    canonical_total_kv_heads,
     certify_canonical_layer,
-    uniform_total_kv_heads,
 )
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
@@ -319,7 +319,7 @@ def build_offloading_config(
         dcp_size = parallel_config.max_dcp_size
         pcp_size = parallel_config.prefill_context_parallel_size
         interleave = parallel_config.cp_kv_cache_interleave_size
-        total_kv_heads = uniform_total_kv_heads(vllm_config)
+        total_kv_heads = canonical_total_kv_heads(vllm_config)
         raw_layout = vllm_config.cache_config.kv_cache_layout
         kv_cache_layout = raw_layout if isinstance(raw_layout, str) else None
         if kv_cache_layout is not None:

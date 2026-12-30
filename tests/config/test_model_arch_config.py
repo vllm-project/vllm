@@ -484,6 +484,22 @@ def test_gemma4_without_global_kv_heads():
     assert [arch[i].head_size for i in range(6)] == [16] * 5 + [32]
 
 
+def test_get_distinct_total_num_kv_heads():
+    """ModelConfig reports distinct per-layer KV head counts across layers."""
+    hetero = create_test_model_config(
+        _gemma4_text_config(num_global_key_value_heads=8, attention_k_eq_v=True)
+    )
+    assert hetero.get_distinct_total_num_kv_heads() == (4, 8)
+
+    uniform = create_test_model_config(_gemma4_text_config())
+    assert uniform.get_distinct_total_num_kv_heads() == (4,)
+
+    swa_cfg = create_test_model_config(
+        hf_overrides={"num_key_value_heads": 4, "swa_num_key_value_heads": 8}
+    )
+    assert swa_cfg.get_distinct_total_num_kv_heads() == (4, 8)
+
+
 def test_gemma4_layer_count_comes_from_num_hidden_layers():
     """`dummy_hf_overrides` shrinks the stack but leaves `layer_types` long."""
     text_config = _gemma4_text_config()

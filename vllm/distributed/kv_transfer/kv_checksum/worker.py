@@ -745,6 +745,7 @@ def create_kv_checksum_worker(
     pcp = get_pcp_group()
     dcp_size, dcp_rank = get_dcp_world_size_and_rank()
     interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
+    kv_head_counts = vllm_config.model_config.get_distinct_total_num_kv_heads()
     return KVChecksumWorker(
         kv_cache_config,
         kv_caches,
@@ -754,24 +755,6 @@ def create_kv_checksum_worker(
         pcp_rank=pcp.rank_in_group,
         pcp_size=pcp.world_size,
         dcp=DCPLayout(dcp_rank, dcp_size, interleave),
-        uniform_kv_heads=_uniform_kv_heads(vllm_config),
+        uniform_kv_heads=kv_head_counts[0] if len(kv_head_counts) == 1 else None,
         draft_layer_names=draft_layer_names(vllm_config),
     )
-
-
-def _uniform_kv_heads(vllm_config: "VllmConfig") -> int | None:
-    """The model's KV head count if every attention layer has it, else None.
-
-    Only needed to tell sharded from replicated heads at one head per rank.
-    """
-    model_config = vllm_config.model_config
-    total = model_config.get_total_num_kv_heads()
-    overrides = model_config.model_arch_config.per_layer_overrides or []
-    global_heads = getattr(
-        model_config.hf_text_config, "num_global_key_value_heads", None
-    )
-    if global_heads not in (None, total) or any(
-        layer.get("total_num_kv_heads", total) != total for layer in overrides
-    ):
-        return None
-    return total
