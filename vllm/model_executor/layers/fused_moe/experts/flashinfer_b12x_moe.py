@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import inspect
 import os
-from functools import lru_cache
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -33,35 +31,6 @@ from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
 )
-
-# (B12xMoEWrapper.__init__ kwarg, public attr, private fallback attr)
-_B12X_SHARED_BUFFER_FIELDS = (
-    ("shared_static_workspace", "static_workspace", "_static_workspace"),
-    ("shared_dynamic_workspace", "dynamic_workspace", "_dynamic_workspace"),
-    ("shared_output", "output", "_moe_output"),
-)
-
-
-@lru_cache(maxsize=1)
-def _b12x_supports_shared_workspaces() -> bool:
-    from flashinfer.fused_moe import B12xMoEWrapper
-
-    try:
-        params = inspect.signature(B12xMoEWrapper.__init__).parameters
-    except (TypeError, ValueError):
-        return False
-    return all(kwarg in params for kwarg, _, _ in _B12X_SHARED_BUFFER_FIELDS)
-
-
-def _extract_shared_workspace_kwargs(wrapper: Any) -> dict[str, Any]:
-    shared: dict[str, Any] = {}
-    for kwarg, pub_attr, priv_attr in _B12X_SHARED_BUFFER_FIELDS:
-        val = getattr(wrapper, pub_attr, None)
-        if val is None:
-            val = getattr(wrapper, priv_attr, None)
-        if val is not None:
-            shared[kwarg] = val
-    return shared
 
 
 class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
@@ -293,10 +262,7 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
         device_idx = device.index
         if device_idx is None:
             device_idx = torch.accelerator.current_device_index()
-        if (
-            not is_workspace_manager_initialized()
-            or not _b12x_supports_shared_workspaces()
-        ):
+        if not is_workspace_manager_initialized():
             if self._private_wrapper is None:
                 self._private_wrapper = self._create_wrapper(device_idx)
             return self._private_wrapper
@@ -305,7 +271,11 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             wrapper = self._create_wrapper(device_idx)
             # Keep the buffers for the manager's lifetime, but weight views only
             # for the lifetime of each layer.
-            shared = _extract_shared_workspace_kwargs(wrapper)
+            shared = {
+                "shared_static_workspace": wrapper._static_workspace,
+                "shared_dynamic_workspace": wrapper._dynamic_workspace,
+                "shared_output": wrapper._moe_output,
+            }
             return shared, WeakKeyDictionary({self: wrapper})
 
         resource_key = (

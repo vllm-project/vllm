@@ -42,7 +42,6 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import (
 from vllm.model_executor.layers.fused_moe.config import nvfp4_moe_quant_config
 from vllm.model_executor.layers.fused_moe.experts.flashinfer_b12x_moe import (
     FlashInferB12xExperts,
-    _b12x_supports_shared_workspaces,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     reorder_w1w3_to_w3w1,
@@ -356,9 +355,6 @@ def test_flashinfer_b12x_moe_relu2(
 
 @pytest.fixture
 def b12x_device(workspace_init, default_vllm_config):
-    if not _b12x_supports_shared_workspaces():
-        pytest.skip("Installed FlashInfer B12xMoEWrapper lacks shared workspace args")
-
     set_random_seed(7)
     return torch.device("cuda", torch.accelerator.current_device_index())
 
