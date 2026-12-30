@@ -139,6 +139,26 @@ def test_request_slice_limit_matches_image_features(model_id, max_slice_nums):
     assert results[0]["prompt_token_ids"] == results[1]["prompt_token_ids"]
 
 
+def test_minicpmo_accepts_metadata_only_images():
+    """`image_sizes` alone rebuilds the raw-image prompt when embeddings are absent."""
+    ctx = build_model_context("openbmb/MiniCPM-o-2_6", limit_mm_per_prompt={"image": 2})
+    mm_config = ctx.model_config.multimodal_config
+    mm_config.enable_mm_embeds = True
+    mm_config.allow_missing_mm_embeddings = True
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    parse = processor.info.parse_mm_data
+    prompt = processor.dummy_inputs.get_dummy_text({"image": 2})
+    sizes = [(640, 480), (300, 1200)]
+    images = [Image.new("RGB", size) for size in sizes]
+    raw = processor(prompt, mm_items=parse({"image": images}))
+
+    metadata = {"image_sizes": torch.tensor(sizes)}
+    remote = processor(prompt, mm_items=parse({"image": metadata}))
+
+    assert remote["prompt_token_ids"] == raw["prompt_token_ids"]
+    assert remote["mm_placeholders"] == raw["mm_placeholders"]
+
+
 def _video_item(num_frames: int, width: int, height: int) -> tuple:
     return (
         np.zeros((num_frames, height, width, 3), dtype=np.uint8),
