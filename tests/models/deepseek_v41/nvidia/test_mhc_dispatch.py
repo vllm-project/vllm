@@ -13,8 +13,10 @@ from vllm.models.deepseek_v41.nvidia.ops import mhc
 @pytest.mark.parametrize(
     ("value", "tp", "multicast", "expected"),
     [
-        # H100 keeps the stock boundaries, even at TP8 with NVLink multicast.
-        (90, 8, 1, False),
+        # SM90 fuses the TP8 all-reduce into mHC when NVLink multicast exists.
+        (90, 8, 1, True),
+        (90, 8, 0, False),
+        (90, 4, 1, False),
         # GB300 keeps its TP4 overlap path.
         (103, 4, 1, True),
         (103, 8, 1, False),
