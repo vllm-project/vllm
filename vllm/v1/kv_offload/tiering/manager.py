@@ -307,7 +307,8 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger.
 
-        Positions may be empty, e.g. for a peer's claim.
+        Positions may be empty, e.g. for a peer's claim. Eviction spares the
+        keys in `extra_protected`, unless the write would fail without them.
         """
         return self._prepare_store(
             keys, positions, req_context, extra_protected=extra_protected
@@ -1306,9 +1307,7 @@ class TieringOffloadingManager(OffloadingManager):
             positions,
             req_context,
             extra_protected=chain.from_iterable(
-                plan.plan_sources
-                for plan in self._pending_promotion_plans()
-                if plan is not state
+                plan.plan_sources for plan in self._pending_promotion_plans()
             ),
         )
 
@@ -1380,6 +1379,10 @@ class TieringOffloadingManager(OffloadingManager):
         return self.primary_tier.is_invalidated(key)
 
     def _pending_promotion_plans(self) -> Iterable[RequestState]:
+        """Yield the state of each request whose current plan has an
+        unmaterialized promotion, once per such promotion. Cancelled and
+        allocation-failed promotion jobs are excluded via `is_pending_alloc`,
+        since they will never claim primary slots."""
         pending_promotions = chain(
             (
                 (req_id, entry.keys)
@@ -1401,9 +1404,7 @@ class TieringOffloadingManager(OffloadingManager):
         residents: Collection[OffloadKey] = (),
     ) -> int:
         """Count evictable primary chunks that `residents` and plans with
-        unmaterialized promotions will pin before allocating. Cancelled and
-        allocation-failed promotion jobs are excluded via `is_pending_alloc`,
-        since they will never claim primary slots."""
+        unmaterialized promotions will pin before allocating."""
         pending_residents = set(residents)
         for state in self._pending_promotion_plans():
             pending_residents.update(state.plan_sources)
