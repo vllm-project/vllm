@@ -1735,6 +1735,31 @@ steps:
     # host, and an unset utilization resolves to 1.0.
     - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-dgx-spark.txt
 
+- label: ":amd: (Strix Halo) [Nightly] GSM8K Eval (GPT-OSS)"
+  key: amd-gsm8k-eval-gpt-oss-strix-halo
+  automatic_shard: true
+  timeout_in_minutes: 60
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1151.txt
+
 - label: ":nvidia: (DGX Spark) [Nightly] GSM8K Eval (NVFP4 MTP)"
   key: gsm8k-eval-nvfp4-mtp-dgx-spark
   timeout_in_minutes: 40
