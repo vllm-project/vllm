@@ -2234,7 +2234,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     + 1
                 )
 
-            load_block_ids.append([block.block_id for block in group_blocks])
+            load_block_ids.append(list(group_blocks))
             load_chunk_ranges.append((0, 0))
             if num_pending_gpu_blocks:
                 start_chunk_idx = (
@@ -3177,7 +3177,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._retry_drains = False
         self._draining_req_ids.clear()
         for handler in self._store_handlers.values():
-            handler.reset(self._req_status)
+            handler.reset()
 
         # The manager pool is empty; pending event payloads and announced
         # reference counts are stale.

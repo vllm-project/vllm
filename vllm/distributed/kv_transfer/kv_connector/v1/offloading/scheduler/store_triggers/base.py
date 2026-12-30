@@ -139,12 +139,30 @@ class StoreTriggerHandler(ABC):
         self._config = config
         self._events_tracker = events_tracker
 
+    def on_load_scheduled(
+        self,
+        req_status: RequestOffloadState,
+        num_cached_tokens: int,
+        load_chunk_ranges: Sequence[tuple[int, int]],
+        load_block_ids: Sequence[Sequence[int]],
+    ) -> None:
+        """Called when a lookup schedules a load for a request.
+
+        Args:
+            req_status: the request of the load.
+            num_cached_tokens: the number of tokens on the GPU after the load.
+            load_chunk_ranges: per group, the [start, end) range of the
+                loaded chunks. An empty range if the group loads nothing.
+            load_block_ids: per group, the GPU block ids of the request after
+                the allocation. The request state gets them in a later step.
+
+        """
+        return
+
     def on_request_admitted(
         self,
         req_status: RequestOffloadState,
         num_hit_tokens: int,
-        load_chunk_ranges: Sequence[tuple[int, int]],
-        load_block_ids: Sequence[Sequence[int]],
     ) -> None:
         """Called on the first step that schedules a request after a lookup.
 
@@ -154,10 +172,6 @@ class StoreTriggerHandler(ABC):
             req_status: the admitted request.
             num_hit_tokens: the number of tokens served from the GPU prefix
                 cache and the load, 0 on a miss.
-            load_chunk_ranges: per group, the [start, end) range of the
-                loaded chunks. An empty range if the group loads nothing.
-            load_block_ids: per group, the GPU block ids of the request after
-                the allocation. The request state gets them in a later step.
 
         """
         return
@@ -199,13 +213,8 @@ class StoreTriggerHandler(ABC):
         """
         return
 
-    def reset(self, req_states: Mapping[ReqId, RequestOffloadState]) -> None:
-        """Called when the scheduler resets the cache, after it clears the jobs.
-
-        Args:
-            req_states: the requests that stay active after the reset.
-
-        """
+    def reset(self) -> None:
+        """Called when the scheduler resets the cache, after it clears the jobs."""
         return
 
     def on_request_blocks_allocated(

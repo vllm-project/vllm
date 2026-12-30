@@ -4273,7 +4273,8 @@ def test_arc_partition_target_counts_physical_slots():
     evicted = policy.evict(1, set())
 
     assert evicted == [(split, split_chunk)]
-||||||| parent of 786cdff76c ([KV Offload] Add ON_OVERWRITE stores and the lazy store mode)
+
+
 def test_overwrite_store_needs_no_request_context():
     manager = make_cpu_manager()
     keys = to_keys([1, 2])

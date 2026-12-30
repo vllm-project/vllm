@@ -81,9 +81,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
     get_sliding_window_size_in_chunks,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
-    RequestEventContext,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
@@ -93,6 +90,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     state as state_module,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
+    RequestEventContext,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
     OffloadingConnectorScheduler,
@@ -111,7 +111,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.on_compute import (  # noqa: E501
     _MAX_DRAIN_DECLINES,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_overwrite import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.on_overwrite import (  # noqa: E501
     GpuChunk,
     OnOverwriteStoreHandler,
     OverwriteMap,
@@ -6221,9 +6221,12 @@ def test_scheduler_makes_a_handler_per_store_trigger(request_runner, store_trigg
             "self_describing_kv_events": False,
         },
     )
+    expected = (
+        ["on_compute", "on_hit"] if store_trigger == "on_compute" else [store_trigger]
+    )
     assert [
         trigger.value for trigger in runner.connector_scheduler._store_handlers
-    ] == [store_trigger]
+    ] == expected
 
 
 _LAZY_EXTRA_CONFIG = {

@@ -9,20 +9,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     ReqId,
     TransferJobStatus,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (  # noqa: E501
     OffloadingEventsTracker,
     RequestEventContext,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (  # noqa: E501
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.base import (  # noqa: E501
     StepOutputContext,
     StoreJobSink,
     StoreTriggerHandler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     block_key,
     chunk_position,
     select_store_candidates,
@@ -335,17 +335,15 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         self._overwrite_map.complete_load(req_id, written=False)
 
     @override
-    def reset(self, req_states: Mapping[ReqId, RequestOffloadState]) -> None:
+    def reset(self) -> None:
         """Drop the map, and record the active requests from chunk 0."""
         # The tracked blocks belonged to the cache generation that was reset,
-        # and no pending load will ever report.
+        # and no pending load will ever report. Active requests get a fresh
+        # cursor at chunk 0 on their next recording pass.
         self._overwrite_map.clear()
         self._allocated_block_keys = {}
         self._pending_overwritten = ()
-        self._first_unrecorded_chunk_idxs = {
-            req_id: [0] * len(req_status.group_states)
-            for req_id, req_status in req_states.items()
-        }
+        self._first_unrecorded_chunk_idxs.clear()
 
     def _record_start_chunk_idxs(self, req_status: RequestOffloadState) -> list[int]:
         """The per-group chunk where recording of this request continues."""
@@ -402,6 +400,8 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         candidates = select_store_candidates(
             self._config, scheduler_output, req_status, start_chunk_idxs
         )
+        if candidates is None:
+            return
         chunks = [
             self._make_gpu_chunk(
                 req_status,

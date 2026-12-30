@@ -244,9 +244,9 @@ class ARCCachePolicy(CachePolicy):
     def on_store_miss(
         self, keys: Iterable[OffloadKey], req_context: ReqContext | None
     ) -> None:
-        self._get_running_keys(req_context).ghost_hits.update(
-            key for key in reversed(list(keys)) if self._adapt_to_ghost_hit(key)
-        )
+        ghosts = [k for k in reversed(list(keys)) if self._adapt_to_ghost_hit(k)]
+        if req_context is not None:
+            self._get_running_keys(req_context).ghost_hits.update(ghosts)
 
     @override
     def on_request_finished(

@@ -56,14 +56,14 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     def on_load_scheduled(
         self,
         req_status: RequestOffloadState,
-        num_hit_tokens: int,
+        num_cached_tokens: int,
         load_chunk_ranges: Sequence[tuple[int, int]],
         load_block_ids: Sequence[Sequence[int]],
     ) -> None:
         req_id = req_status.req.request_id
         self._last_computed_tokens[req_id] = max(
             self._last_computed_tokens.get(req_id, 0),
-            num_hit_tokens,
+            num_cached_tokens,
         )
 
     @override
@@ -75,7 +75,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         self._last_computed_tokens.pop(req_id, None)
 
     @override
-    def reset(self, req_states: Mapping[ReqId, RequestOffloadState]) -> None:
+    def reset(self) -> None:
         self._last_computed_tokens.clear()
 
     @override
