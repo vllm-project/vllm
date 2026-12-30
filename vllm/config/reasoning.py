@@ -3,29 +3,33 @@
 
 from dataclasses import field
 
+import regex as re
+
 from vllm.config.model import ModelConfig
 from vllm.config.utils import config
 from vllm.reasoning import ReasoningParserManager
-from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.tokenizers import TokenizerLike, cached_tokenizer_from_config
 from vllm.utils.mistral import is_mistral_tokenizer
 
 
-def _resolve_token_ids(tokenizer, marker: str) -> list[int]:
-    """Resolve a marker string to token IDs.
+def _resolve_token_ids(tokenizer: TokenizerLike, marker: str) -> list[int]:
+    """Resolve a reasoning marker to the token IDs that the model generates.
 
-    Mistral tokenizers encode control tokens such as ``[THINK]`` as
-    literal text, splitting them into several sub-word tokens, so a
-    marker that is one of their special tokens resolves to its single ID
-    through ``convert_tokens_to_ids``.  Every other marker is encoded,
-    including ordinary vocabulary pieces, whose single IDs differ from
-    their encoding, and strings outside the vocabulary such as
-    ``<think>``, which ``convert_tokens_to_ids`` maps to the unknown
-    token.  Hugging Face tokenizers already encode their special tokens
-    as single IDs.
+    Mistral tokenizers encode their special tokens, such as `[THINK]`, as
+    literal text. Special tokens in the marker are therefore looked up, and
+    only the text around them is encoded, such as a transition phrase before
+    `[/THINK]`.
     """
-    if is_mistral_tokenizer(tokenizer) and marker in tokenizer.all_special_tokens:
-        return [tokenizer.convert_tokens_to_ids(marker)]
-    return tokenizer.encode(marker, add_special_tokens=False)
+    if not is_mistral_tokenizer(tokenizer):
+        return tokenizer.encode(marker, add_special_tokens=False)
+    special_tokens = tokenizer.all_special_tokens
+    token_ids: list[int] = []
+    for part in re.split(f"({'|'.join(map(re.escape, special_tokens))})", marker):
+        if part in special_tokens:
+            token_ids.append(tokenizer.convert_tokens_to_ids(part))
+        elif part:
+            token_ids += tokenizer.encode(part, add_special_tokens=False)
+    return token_ids
 
 
 @config
