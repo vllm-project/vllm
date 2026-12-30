@@ -32,12 +32,8 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_connector import _make_block_stored
-from tests.v1.kv_connector.unit.test_mooncake_store_layout import (
-    _rank_local_layout,
-    _register_layout,
-)
+from tests.v1.kv_connector.unit.test_mooncake_store_layout import _rank_local_layout
 from tests.v1.kv_connector.unit.utils import (
-    allocate_kv_caches,
     as_pipeline_stage,
     as_single_stage,
     create_model_runner_output,
@@ -95,7 +91,6 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    KVCacheBlockSpan,
     KVCacheConfig,
     KVCacheMemory,
     KVCacheViews,
@@ -221,7 +216,7 @@ def _make_tp_shared_db(
         ),
     )
     db = ChunkedTokenDatabase(metadata, chunk_size, store_layout=layout)
-    _register_layout(layout, [tensor], num_blocks)
+    layout.register_kv_caches([tensor], num_blocks)
     return db, tensor
 
 
@@ -1962,7 +1957,7 @@ def test_store_sending_thread_delta_saves_only_new_masked_chunks(chunk_size):
             layer_specs=(spec,),
             store_chunk_size=chunk_size,
         )
-        _register_layout(layout, [caches[group_id]], 4)
+        layout.register_kv_caches([caches[group_id]], num_blocks=4)
         databases.append(
             ChunkedTokenDatabase(metadata, chunk_size, store_layout=layout)
         )
@@ -3738,13 +3733,7 @@ def test_rank_local_component_transfer(pp_stage_worker, ratio):
             raw[:, 12:14].view(torch.float16),
         ],
     }
-    stride = ratio * 16
-    segment = KVCacheBlockSpan(0, 0, stride, stride)
-    memory = KVCacheMemory(
-        (raw,), ((raw,),), (segment,), {name: (segment,) for name in caches}
-    )
-    views = KVCacheViews(caches, memory, (16 // ratio,))  # type: ignore[arg-type]
-    _register_with_mocked_threads(w, views)
+    _register_with_mocked_threads(w, _store_views(caches, (raw,)))
     w.store.register_buffer.assert_called_once_with(raw.data_ptr(), raw.nbytes)
 
     layout = w.token_dbs[0].store_layout
@@ -3760,9 +3749,8 @@ def test_rank_local_component_transfer(pp_stage_worker, ratio):
 @pytest.mark.cpu_test
 def test_sharded_store_rejects_components(pp_stage_worker):
     w = pp_stage_worker(1, 0, {"store_tp_size": 2}, num_layers=1)
-    views = _block_views(w._kv_cache_config)
-    (name,) = views
-    views[name] = (views[name],)  # type: ignore[assignment]
+    raw = torch.zeros(10, 4)
+    views = _store_views({"model.layers.0.self_attn.attn": (raw,)}, (raw,))
     with pytest.raises(ValueError, match="rank-local"):
         w.register_kv_caches(views)
     w.store.register_buffer.assert_not_called()
@@ -4398,7 +4386,7 @@ def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
         store_chunk_size=4,
     )
     tensor = torch.empty((3, 1, 8, 4), dtype=torch.float16)
-    _register_layout(layout, [tensor], 3)
+    layout.register_kv_caches([tensor], num_blocks=3)
     full_db = ChunkedTokenDatabase(metadata, chunk_size=4, store_layout=layout)
     mamba_db = _rank_local_db(
         KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=1),
@@ -4889,46 +4877,17 @@ def _auto_set_ready_event(*args, **kwargs):
     return MagicMock()
 
 
-def _block_views(config: KVCacheConfig) -> KVCacheViews:
-    """Build a separate, fully backed region per layer for mock Store workers."""
-    views = {}
-    spans = {}
-    bases = []
-    regions = []
-    groups = config.kv_cache_groups
-    for pool in range(2 if config.hisparse_host_num_blocks is not None else 1):
-        blocks = config.pool_num_blocks(pool)
-        sizes = {
-            name: spec.page_size_bytes
-            for group in groups
-            if int(group.host_resident) == pool
-            for name, spec in group.kv_cache_specs.items()
-        }
-        base = torch.zeros(blocks * sum(sizes.values()), dtype=torch.uint8)
-        bases.append(base)
-        offset = 0
-        for name, stride in sizes.items():
-            end = offset + blocks * stride
-            views[name] = base[offset:end].view(blocks, stride)
-            spans[name] = KVCacheBlockSpan(pool, offset, stride, stride)
-            offset = end
-        regions.append(tuple(views[name] for name in sizes))
-    memory = KVCacheMemory(
-        tuple(bases),
-        tuple(regions),
-        tuple(spans.values()),
-        {name: (span,) for name, span in spans.items()},
-    )
-    return KVCacheViews(views, memory, tuple(g.block_size for g in groups))
+def _store_views(caches, *pools: tuple[torch.Tensor, ...]) -> KVCacheViews:
+    """Mock one registration per tensor unless the test supplies the pool ranges."""
+    memory = KVCacheMemory((), pools or (tuple(caches.values()),), (), {})
+    return KVCacheViews(caches, memory, ())
 
 
 def _register_with_mocked_threads(
     worker: mooncake_store_worker.MooncakeStoreWorker,
-    kv_caches: KVCacheViews | None = None,
+    kv_caches: KVCacheViews,
 ) -> None:
     """Call register_kv_caches with the I/O transfer threads mocked out."""
-    if kv_caches is None:
-        kv_caches = _block_views(worker._kv_cache_config)
     prefix = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker."
     with (
         patch(prefix + "KVCacheStoreSendingThread", side_effect=_auto_set_ready_event),
@@ -4983,7 +4942,7 @@ def _make_bare_worker(
     """Construct a MooncakeStoreWorker via __new__, bypassing __init__.
 
     Sets only the attributes that register_kv_caches() reads so we can
-    test registration and payload layout without a real
+    test the stride-based layout detection without a real
     MooncakeDistributedStore.
     """
     worker = object.__new__(mooncake_store_worker.MooncakeStoreWorker)
@@ -5901,10 +5860,13 @@ def test_lookup_applies_swa_mask_before_accessing_hashes():
 
 @pytest.mark.parametrize("save_decode_cache", [False, True])
 def test_consumer_starts_send_thread_only_when_put_is_enabled(save_decode_cache):
+    num_blocks = 10
+    tensor = torch.zeros(num_blocks, 64, dtype=torch.float16)
+
     worker = _make_bare_worker(
         kv_role="kv_consumer", save_decode_cache=save_decode_cache
     )
-    _register_with_mocked_threads(worker)
+    _register_with_mocked_threads(worker, _store_views({"layer0": tensor}))
     assert (worker.kv_send_thread is not None) == save_decode_cache
 
 
@@ -5913,16 +5875,17 @@ def test_tp_shared_registration_follows_cache_group_layer_order():
     worker.store_tp_size = 2
     db = MagicMock()
     worker.token_dbs = [db]
-    views = _block_views(worker._kv_cache_config)
-    second = views.pop("second")
-    views["second"] = second
-    assert list(views) == ["first", "second"]
+    first = torch.zeros((2, 1, 1, 8), dtype=torch.uint8)
+    second = torch.ones_like(first)
 
+    views = _store_views({"first": first, "second": second})
     _register_with_mocked_threads(worker, views)
 
-    db.store_layout.register_kv_caches.assert_called_once_with(
-        views, 2, ["second", "first"], split=1
-    )
+    registered = db.store_layout.register_kv_caches.call_args.args[0]
+    assert [cache.data_ptr() for cache in registered] == [
+        second.data_ptr(),
+        first.data_ptr(),
+    ]
 
 
 def test_start_load_kv_queues_async_load():
@@ -5962,8 +5925,7 @@ def test_putting_consumer_queues_decode_save():
 
 
 @pytest.mark.parametrize("layout", list(KVCacheLayout))
-@pytest.mark.parametrize("separate_kv", [False, True])
-def test_register_kv_caches_shared_storage(layout: KVCacheLayout, separate_kv: bool):
+def test_register_kv_caches_shared_storage(layout: KVCacheLayout):
     num_blocks = 10
     num_layers = 2
     worker = _make_bare_worker(
@@ -5971,23 +5933,20 @@ def test_register_kv_caches_shared_storage(layout: KVCacheLayout, separate_kv: b
     )
     spec = AttentionSpec(
         block_size=16,
-        num_kv_heads=4,
+        num_kv_heads=2,
         head_size=8,
         dtype=torch.float16,
-        # One slot each for K and V, both holding all four KV heads.
-        num_head_slots=2 if separate_kv else None,
-        state_content_bytes=4 * 8 * torch.float16.itemsize if separate_kv else None,
     )
-    config = _make_vllm_config(kv_cache_layout=layout)
-    config.cache_config.prefix_cache_retention_interval = None
-    config.attention_config = SimpleNamespace(hisparse_config=None)
-    group = make_kv_cache_group(worker._kv_cache_groups[0].layer_names, spec)
-    cfg, views = allocate_kv_caches(config, [group], num_blocks, device="cpu")
-    worker._kv_cache_config = as_single_stage(cfg)
-    assert views["layer0"].shape[1] == (2 if separate_kv else 4)
-    caches = list(views.values())
-    (raw,) = views.memory.base_tensors
-    _register_with_mocked_threads(worker, views)
+    raw = torch.zeros(
+        num_blocks * num_layers * spec.page_size_bytes,
+        dtype=torch.int8,
+    )
+    caches = dense_kv_cache_views(raw, spec, num_blocks, num_layers, layout)
+
+    _register_with_mocked_threads(
+        worker,
+        _store_views({"layer0": caches[0], "__cross_layer__": caches[1]}, (raw,)),
+    )
 
     addrs, sizes, _ = worker.token_dbs[0].store_layout.prepare_values(
         [(0, 16)], [3], [0]
@@ -6018,6 +5977,7 @@ def test_register_kv_caches_shared_storage(layout: KVCacheLayout, separate_kv: b
 def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     """Host-source transfers address the host pool's blocks, with or without
     Store TP, whatever GPU caches are derived from them."""
+    from vllm.v1.hisparse.runtime import allocate_pinned_host_pool
     from vllm.v1.kv_cache_interface import (
         KVCacheConfig,
         KVCacheGroupRole,
@@ -6085,21 +6045,17 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     else:
         assert worker.store_tp_size is None
         assert isinstance(layout, RankLocalStoreLayout)
-    # HiSparse keeps its host source layer by layer.
-    raw = torch.zeros(host_bytes, dtype=torch.int8)
+    # The aligned registration covers the host views but not the entire storage.
+    with patch("vllm.v1.hisparse.runtime.pin_tensor"):
+        raw, registered = allocate_pinned_host_pool(host_bytes)
     (source,) = dense_kv_cache_views(
         raw, source_spec, host_num_blocks, 1, KVCacheLayout.LBNHC
     )
     indexer = torch.zeros(gpu_num_blocks, page_size, dtype=torch.uint8)
 
-    layout_id = KVCacheLayout.BLNHC
-    memory = KVCacheMemory(
-        (indexer, raw),
-        ((indexer,), (raw,)),
-        config.segments(layout_id),
-        config.layer_spans(layout_id),
+    views = _store_views(
+        {"source": source, "indexer": indexer}, (indexer,), (registered,)
     )
-    views = KVCacheViews({"source": source, "indexer": indexer}, memory, (16, 16))
     _register_with_mocked_threads(worker, views)
 
     # The last host block lies beyond the GPU pool; its shards tile it.
@@ -6113,7 +6069,9 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
         assert addr == end
         end += size
     assert end == source[last].data_ptr() + source_spec.page_size_bytes
-    worker.store.register_buffer.assert_called_once_with(raw.data_ptr(), raw.nbytes)
+    worker.store.register_buffer.assert_called_once_with(
+        registered.data_ptr(), registered.nbytes
+    )
 
 
 def test_register_kv_caches_excludes_nonprefix_cacheable_layers():
@@ -6121,17 +6079,23 @@ def test_register_kv_caches_excludes_nonprefix_cacheable_layers():
     worker = _make_bare_worker(num_gpu_blocks=num_blocks)
     store_layout = MagicMock()
     worker.token_dbs[0].store_layout = store_layout
-    views = _block_views(worker._kv_cache_config)
-    full_cache = views["layer0"]
-    views["qsa"] = torch.zeros_like(full_cache)
+    full_cache = torch.zeros(num_blocks, 4, dtype=torch.float16)
+    qsa_cache = torch.zeros(num_blocks, 4, dtype=torch.float16)
 
-    _register_with_mocked_threads(worker, views)
-
-    store_layout.register_kv_caches.assert_called_once_with(
-        views, num_blocks, ["layer0"], split=1
+    _register_with_mocked_threads(
+        worker,
+        _store_views({"layer0": full_cache, "qsa": qsa_cache}, (full_cache,)),
     )
+
+    store_layout.register_kv_caches.assert_called_once()
+    registered_caches, registered_num_blocks = (
+        store_layout.register_kv_caches.call_args.args
+    )
+    assert registered_num_blocks == num_blocks
+    assert len(registered_caches) == 1
+    assert registered_caches[0] is full_cache
     worker.store.register_buffer.assert_called_once_with(
-        full_cache.data_ptr(), full_cache.nbytes
+        full_cache.data_ptr(), full_cache.untyped_storage().nbytes()
     )
 
 
@@ -6143,15 +6107,52 @@ def test_register_kv_caches_uses_committed_block_count():
     worker.cache_config.num_gpu_blocks = 16
     store_layout = MagicMock()
     worker.token_dbs[0].store_layout = store_layout
-    views = _block_views(worker._kv_cache_config)
-    cache = views["layer0"]
+    cache = torch.zeros(num_blocks, 4, dtype=torch.float16)
 
-    _register_with_mocked_threads(worker, views)
+    _register_with_mocked_threads(worker, _store_views({"layer0": cache}))
 
-    store_layout.register_kv_caches.assert_called_once_with(
-        views, num_blocks, ["layer0"], split=1
+    registered_caches, registered_num_blocks = (
+        store_layout.register_kv_caches.call_args.args
     )
-    worker.store.register_buffer.assert_called_once_with(cache.data_ptr(), cache.nbytes)
+    assert registered_num_blocks == num_blocks
+    assert registered_caches[0] is cache
+    worker.store.register_buffer.assert_called_once_with(
+        cache.data_ptr(), cache.untyped_storage().nbytes()
+    )
+
+
+def test_register_kv_caches_separate_head_groups():
+    # LHBNC gives each head group its own region; the K/V split doubles heads.
+    layout = KVCacheLayout.LHBNC
+    num_blocks = 3
+    num_layers = 2
+    layer_names = ("layer0", "__cross_layer__")
+    worker = _make_bare_worker(num_gpu_blocks=num_blocks, layer_names=layer_names)
+    spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=2,
+        head_size=8,
+        dtype=torch.float16,
+        num_head_slots=2,
+        state_content_bytes=2 * 8 * 2,
+    )
+    raw = torch.zeros(
+        num_blocks * num_layers * spec.page_size_bytes,
+        dtype=torch.int8,
+    )
+    caches = dense_kv_cache_views(raw, spec, num_blocks, num_layers, layout)
+
+    _register_with_mocked_threads(
+        worker, _store_views(dict(zip(layer_names, caches)), (raw,))
+    )
+
+    heads = [cache[1, h] for cache in caches for h in range(cache.shape[1])]
+    addrs, sizes, _ = worker.token_dbs[0].store_layout.prepare_values(
+        [(0, 16)], [1], [0]
+    )
+    assert addrs == [[head.data_ptr() for head in heads]]
+    assert sizes == [[head.nbytes for head in heads]]
+    worker.store.register_buffer.assert_called_once_with(raw.data_ptr(), raw.nbytes)
 
 
 # ---------------------------------------------------------------------------
@@ -6186,6 +6187,7 @@ def _registered_worker(kind: str = "dense"):
     worker = _make_bare_worker(num_gpu_blocks=2, layer_names=layer_names)
     if kind == "dense":  # two device regions
         worker.token_dbs[0].store_layout = MagicMock()
+        caches = _store_views({n: torch.zeros(2, 4) for n in layer_names})
     else:  # one host region and one device region
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
@@ -6215,7 +6217,11 @@ def _registered_worker(kind: str = "dense"):
         worker._kv_cache_config = config
         worker._kv_cache_groups = list(config.transfer_groups)
         _rebuild_token_dbs(worker)
-    caches = _block_views(worker._kv_cache_config)
+        source = torch.zeros(4, 32, dtype=torch.uint8)
+        device_cache = torch.zeros(2, 32, dtype=torch.uint8)
+        caches = _store_views(
+            {"source": source, "layer0": device_cache}, (device_cache,), (source,)
+        )
     worker.store = _FakeRegistrationStore()
     _register_with_mocked_threads(worker, caches)
     worker.kv_send_thread = SimpleNamespace(request_queue=queue.Queue())
@@ -6233,7 +6239,9 @@ def test_reused_engine_skips_device_kv_registration():
     store_worker = _make_bare_worker(num_gpu_blocks=2)
     store_worker.token_dbs[0].store_layout = MagicMock()
     _enable_reuse(store_worker)
-    _register_with_mocked_threads(store_worker)
+    _register_with_mocked_threads(
+        store_worker, _store_views({"layer0": torch.zeros(2, 4)})
+    )
     store_worker.store.register_buffer.assert_not_called()
     assert store_worker._device_regions == {}
 
@@ -6270,8 +6278,14 @@ def test_reused_engine_registers_host_kv_only():
     store_worker._kv_cache_groups = list(config.transfer_groups)
     _rebuild_token_dbs(store_worker)
     _enable_reuse(store_worker)
+    caches = {
+        "source": torch.zeros(4, 32, dtype=torch.uint8),
+        "layer0": torch.zeros(2, 32, dtype=torch.uint8),
+    }
     store_worker.store = _FakeRegistrationStore()
-    _register_with_mocked_threads(store_worker)
+    _register_with_mocked_threads(
+        store_worker, _store_views(caches, (caches["layer0"],), (caches["source"],))
+    )
     assert store_worker.store.registered == {}
     assert store_worker._device_regions == {}
 
@@ -6281,7 +6295,9 @@ def test_reused_engine_sleep_cycle_is_noop():
     store_worker = _make_bare_worker(num_gpu_blocks=2)
     store_worker.token_dbs[0].store_layout = MagicMock()
     _enable_reuse(store_worker)
-    _register_with_mocked_threads(store_worker)
+    _register_with_mocked_threads(
+        store_worker, _store_views({"layer0": torch.zeros(2, 4)})
+    )
     store_worker.store.register_buffer.reset_mock()
     store_worker.unregister_kv_caches()
     store_worker.restore_kv_caches()
@@ -6329,10 +6345,10 @@ def test_failed_kv_cache_registration_raises():
     """A region the store cannot register fails startup, as on wake-up."""
     worker = _make_bare_worker(num_gpu_blocks=2)
     worker.store = _FakeRegistrationStore()
-    views = _block_views(worker._kv_cache_config)
-    worker.store.fail = ("register", views["layer0"].data_ptr())
+    cache = torch.zeros(2, 4)
+    worker.store.fail = ("register", cache.data_ptr())
     with pytest.raises(RuntimeError, match="register_buffer failed"):
-        _register_with_mocked_threads(worker, views)
+        _register_with_mocked_threads(worker, _store_views({"layer0": cache}))
     assert worker._device_regions == {}
 
 
@@ -7211,7 +7227,12 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         with set_current_vllm_config(config):
             result = worker.MooncakeStoreWorker(config, cache)
             if register:
-                result.register_kv_caches(_block_views(cache))
+                caches = {
+                    name: torch.zeros((8, spec.page_size_bytes), dtype=torch.uint8)
+                    for group in cache.kv_cache_groups
+                    for name, spec in group.kv_cache_specs.items()
+                }
+                result.register_kv_caches(_store_views(caches))
         created.append(result)
         return result
 

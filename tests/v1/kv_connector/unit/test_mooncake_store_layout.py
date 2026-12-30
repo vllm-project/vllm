@@ -18,12 +18,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     LayerRangeObjects,
     MambaStoreLayout,
     RankLocalStoreLayout,
-    StoreLayout,
     TokenMajorStoreLayout,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.v1.core.kv_cache_utils import BlockHash
-from vllm.v1.kv_cache_interface import KVCacheBlockSpan, KVCacheMemory, KVCacheViews
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 BLOCK_SIZE = 128
@@ -74,7 +72,7 @@ def _make_state_store_layout(
         tp_rank=tp_rank,
         layer_specs=(spec,),
     )
-    _register_layout(layout, [tensor], 2)
+    layout.register_kv_caches([tensor], 2)
     return layout, tensor
 
 
@@ -147,7 +145,7 @@ def test_tp_shared_layout_loads_partial_prefix_from_physical_block():
         layer_specs=_attention_specs(1, 16, 4),
     )
     tensor = torch.empty((2, 4, 16, 4), dtype=torch.float16)
-    _register_layout(layout, [tensor], 2)
+    layout.register_kv_caches([tensor], 2)
     shard_ids = layout.local_shard_ids
 
     addrs, sizes, block_ids = layout.prepare_values(
@@ -260,39 +258,6 @@ def _range_objects(
     )
 
 
-def _register_layout(
-    layout: StoreLayout,
-    caches: Sequence[torch.Tensor],
-    num_blocks: int,
-    names: Sequence[str] | None = None,
-    *,
-    by_head: bool = False,
-    buffer: torch.Tensor | None = None,
-) -> None:
-    """Attach core memory metadata to the buffers used by isolated layout tests."""
-    names = names or _layer_names(range(len(caches)))
-    views = dict(zip(names, caches, strict=True))
-    bases = (buffer,) if buffer is not None else tuple(caches)
-    split = caches[0].shape[0] // num_blocks
-    spans = {}
-    for i, (name, cache) in enumerate(views.items()):
-        pool = 0 if buffer is not None else i
-        step = cache.stride(0) * cache.element_size()
-        rows = cache[0] if by_head else cache[:1]
-        spans[name] = tuple(
-            KVCacheBlockSpan(
-                pool,
-                row.data_ptr() - bases[pool].data_ptr(),
-                split * step,
-                (split - 1) * step + row.nbytes,
-            )
-            for row in rows
-        )
-    memory = KVCacheMemory(bases, tuple((b,) for b in bases), (), spans)
-    kv_caches = KVCacheViews(views, memory, (layout.block_size // split,))
-    layout.register_kv_caches(kv_caches, num_blocks, names, split=split)
-
-
 def _rank_local_layout(
     caches: Sequence[torch.Tensor],
     num_blocks: int,
@@ -301,8 +266,6 @@ def _rank_local_layout(
     block_size: int = BLOCK_SIZE,
     hash_block_size: int | None = None,
     layer_ranges: tuple[tuple[int, int], ...] | None = None,
-    by_head: bool = False,
-    buffer: torch.Tensor | None = None,
 ) -> RankLocalStoreLayout:
     """A rank-local layout with `caches[i]` registered as layer `i`: one object
     per range of `layer_ranges`, by default one object keyed by `metadata`."""
@@ -318,7 +281,7 @@ def _rank_local_layout(
         hash_block_size or block_size,
         _range_objects(metadata, ranges, range_of),
     )
-    _register_layout(layout, caches, num_blocks, names, by_head=by_head, buffer=buffer)
+    layout.register_kv_caches(caches, num_blocks, layer_names=names)
     return layout
 
 
@@ -358,7 +321,7 @@ def test_rank_local_registers_padded_kernel_blocks_as_one_segment():
     num_blocks, ratio, unit, padded = 4, 17, 64 * 788, 50_512
     raw = torch.zeros(num_blocks * ratio * padded, dtype=torch.uint8)
     cache = raw.as_strided((num_blocks * ratio, 1, 64, 788), (padded, unit, 788, 1))
-    layout = _rank_local_layout([cache], num_blocks, block_size=1088, buffer=raw)
+    layout = _rank_local_layout([cache], num_blocks, block_size=1088)
 
     # One segment of whole manager blocks, stored up to the last kernel
     # block's data, so a block's put never spills into the next block.
@@ -371,9 +334,7 @@ def test_rank_local_splits_interleaved_blocks_per_head():
     # K and V of all blocks in separate planes: a block is not stride-compact.
     num_blocks = 4
     kv = torch.zeros(2, num_blocks, BLOCK_SIZE, 64, dtype=torch.uint8)
-    layout = _rank_local_layout(
-        [kv.permute(1, 0, 2, 3)], num_blocks, by_head=True, buffer=kv
-    )
+    layout = _rank_local_layout([kv.permute(1, 0, 2, 3)], num_blocks)
 
     addrs, sizes, _ = layout.prepare_values([(0, BLOCK_SIZE)], [1], [0])
     assert addrs == [[kv[0, 1].data_ptr(), kv[1, 1].data_ptr()]]
@@ -396,7 +357,7 @@ def test_rank_local_layout_skips_block_padding():
         )
         for layer in range(num_layers)
     ]
-    layout = _rank_local_layout(views, num_blocks, buffer=raw)
+    layout = _rank_local_layout(views, num_blocks)
 
     addrs, sizes, _ = layout.prepare_values(
         [(0, BLOCK_SIZE), (BLOCK_SIZE, 2 * BLOCK_SIZE)], [2, 0], [0, 0]
@@ -448,13 +409,9 @@ def test_rank_local_layer_ranges_split_a_block_outermost_buffer(
         inner.copy_(state)
         views.append((outer, inner))
 
-    def objects(caches: list[torch.Tensor], buffer: torch.Tensor) -> list[list[bytes]]:
+    def objects(caches: list[torch.Tensor]) -> list[list[bytes]]:
         layout = _rank_local_layout(
-            caches,
-            num_blocks,
-            block_size=16,
-            layer_ranges=((0, 2), (2, 4)),
-            buffer=buffer,
+            caches, num_blocks, block_size=16, layer_ranges=((0, 2), (2, 4))
         )
         addrs, sizes, _ = layout.prepare_values([(0, 16), (0, 16)], [1], [0, 1])
         return [
@@ -462,8 +419,8 @@ def test_rank_local_layer_ranges_split_a_block_outermost_buffer(
             for row_addrs, row_sizes in zip(addrs, sizes)
         ]
 
-    split = objects([outer for outer, _ in views], block_outermost)
-    expected = objects([inner for _, inner in views], layer_first)
+    split = objects([outer for outer, _ in views])
+    expected = objects([inner for _, inner in views])
 
     assert [len(segs) for segs in split] == [segments, segments]
     assert [b"".join(segs) for segs in split] == [b"".join(s) for s in expected]
@@ -552,13 +509,7 @@ def test_tp_shared_layout_round_trip_across_tp_sizes(
             tp_rank=tp_rank,
             layer_specs=_attention_specs(num_layers, block_size, 2),
         )
-        _register_layout(
-            layout,
-            layers,
-            1,
-            by_head=not producer_layout.is_block_compact,
-            buffer=physical,
-        )
+        layout.register_kv_caches(layers, 1)
         addrs, sizes, _ = layout.prepare_values([(0, block_size)], [0], [tp_rank])
         stored[tp_rank] = b"".join(
             ctypes.string_at(addr, size)
@@ -580,13 +531,7 @@ def test_tp_shared_layout_round_trip_across_tp_sizes(
             tp_rank=tp_rank,
             layer_specs=_attention_specs(num_layers, block_size, 4),
         )
-        _register_layout(
-            layout,
-            layers,
-            1,
-            by_head=not consumer_layout.is_block_compact,
-            buffer=physical,
-        )
+        layout.register_kv_caches(layers, 1)
         shard_ids = layout.local_shard_ids
         addrs, sizes, _ = layout.prepare_values(
             [(0, block_size)] * len(shard_ids), [0], shard_ids
@@ -647,7 +592,7 @@ def test_tp_shared_layer_ranges_round_trip_across_pp_and_tp_sizes(batches: int):
                 metadata, (layer_range,), dict.fromkeys(names, 0)
             ),
         )
-        _register_layout(layout, layers, 1, names)
+        layout.register_kv_caches(layers, 1, layer_names=names)
         shard_ids = layout.local_shard_ids
         addrs, sizes, _ = layout.prepare_values(
             [(0, block_size)] * len(shard_ids), [0], shard_ids
@@ -678,7 +623,7 @@ def test_tp_shared_layer_ranges_round_trip_across_pp_and_tp_sizes(batches: int):
                 metadata, layer_ranges, dict(zip(names, [0, 1, 1]))
             ),
         )
-        _register_layout(layout, layers, 1, names)
+        layout.register_kv_caches(layers, 1, layer_names=names)
         shard_ids = layout.local_shard_ids * batches
         addrs, sizes, _ = layout.prepare_values(
             [(0, block_size)] * len(shard_ids), [0], shard_ids
@@ -725,7 +670,7 @@ def test_attention_store_layout_round_trip_across_local_block_sizes(
         layer_specs=_attention_specs(1, 400, 2),
         store_chunk_size=400,
     )
-    _register_layout(small_layout, [small_cache], 2)
+    small_layout.register_kv_caches([small_cache], num_blocks=2)
     addrs, sizes, _ = small_layout.prepare_values(chunks, [0, 1], [0, 0])
     stored = [_read_segments(a, s) for a, s in zip(addrs, sizes, strict=True)]
 
@@ -741,7 +686,7 @@ def test_attention_store_layout_round_trip_across_local_block_sizes(
         layer_specs=_attention_specs(1, 800, 2),
         store_chunk_size=400,
     )
-    _register_layout(large_layout, [large_cache], 1)
+    large_layout.register_kv_caches([large_cache], num_blocks=1)
     addrs, sizes, _ = large_layout.prepare_values(chunks, [0], [0, 0])
     for value, value_addrs, value_sizes in zip(stored, addrs, sizes, strict=True):
         offset = 0
@@ -764,7 +709,7 @@ def test_attention_store_layout_round_trip_across_local_block_sizes(
         layer_specs=_attention_specs(1, 400, 2),
         store_chunk_size=400,
     )
-    _register_layout(restored_layout, [restored_small], 2)
+    restored_layout.register_kv_caches([restored_small], num_blocks=2)
     addrs, sizes, _ = restored_layout.prepare_values(chunks, [0, 1], [0, 0])
     for value, value_addrs, value_sizes in zip(large_values, addrs, sizes, strict=True):
         offset = 0
@@ -814,8 +759,7 @@ def test_chunk_descriptors_preserve_order_across_kernel_blocks(layout_cls, chunk
         layer_specs=_attention_specs(1, 12, 4),
         store_chunk_size=chunk_size,
     )
-    kernels = cache.flatten(0, 1)
-    _register_layout(layout, [kernels], 3)
+    layout.register_kv_caches([cache], 3)
     starts = [12 + chunk_size, 0, 24 + 2 * chunk_size, 12 + chunk_size] * 8
     shards = [3, 2, 3, 3] * 8
     chunks = [(start, start + chunk_size) for start in starts]
@@ -863,7 +807,7 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
         layer_specs=(spec,),
     )
 
-    _register_layout(layout, [cache], 2)
+    layout.register_kv_caches([cache], num_blocks=2)
     addrs, sizes, _ = layout.prepare_values([(0, 16)], [0], [0])
 
     assert sizes == [[8, 8, 8, 8]]
