@@ -343,17 +343,6 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
     assert num_tokens == 3  # Two non-draft tokens and one admitted draft.
 
 
-@pytest.mark.parametrize("invalid", [np.nan, np.inf, 1.1])
-def test_invalid_stale_confidence_does_not_hide_other_requests(invalid):
-    manager = make_manager(
-        np.array([[invalid, invalid], [0.9, 0.9]], dtype=np.float32), np.ones(7)
-    )
-    num_tokens = manager.get_num_tokens(
-        np.array([3, 3]), np.array([2, 2]), np.arange(2)
-    )
-    assert num_tokens == 4  # Two target tokens and two drafts with positive survival.
-
-
 def test_draft_stop_params_price_one_draft_position(monkeypatch):
     """With draft early exit, each step hands the drafter the tokens one more draft
     position must add (the drafter's cost over k, at the step's best tokens per ms)
@@ -431,15 +420,6 @@ def test_undrafted_confidence_averages_drafted_positions():
     assert estimates.mean(np.array([0]))[0] == pytest.approx(expected)
     estimates.reset(0)
     assert estimates.mean(np.array([0]))[0] == pytest.approx(population)
-
-
-def test_invalid_observations_do_not_poison_undrafted_estimates():
-    estimates = UndraftedConfidence(max_num_reqs=3, num_steps=2)
-    confidences = np.array([[np.nan, 0.0], [0.8, 0.8]])
-    estimates.update(confidences, np.array([2, 2]), np.arange(2))
-
-    # A fresh request sees only valid observations, including genuine zeros.
-    assert estimates.mean(np.array([2]))[0] == pytest.approx([1.3 / 2, 1.3 / 3])
 
 
 def test_fill_undrafted_replaces_positions_past_each_draft_count():
@@ -667,6 +647,46 @@ def test_draft_budget_kernel_matches_global_topk(num_steps, num_reqs):
             confidence_probs, idx_mapping, scheduled, draft_budget
         )
         assert torch.equal(capacities, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_nan_confidences_do_not_affect_other_requests():
+    """One request's NaN confidences neither shrink the batch's budget, overrun
+    the logits layout, nor reach the estimates new requests start from."""
+    device = torch.device("cuda")
+    req_states = SimpleNamespace(
+        device=device,
+        num_speculative_steps=2,
+        max_num_reqs=2,
+        num_computed_tokens_np=np.ones(2, dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.ones(2, dtype=np.int32)),
+    )
+    manager = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(3, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=16,
+    )
+    manager.cost_tables = (np.zeros(3), np.ones(7))
+    early_exit = early_exit_module.DraftEarlyExit(
+        max_num_reqs=2, num_speculative_steps=2, device=device
+    )
+    early_exit.num_drafted_per_req.fill_(2)
+    manager.enable_draft_early_exit(early_exit)
+    slots = np.arange(2)
+    idx_mapping = torch.arange(2, device=device)
+    batch = SimpleNamespace(num_reqs=2, idx_mapping=idx_mapping, idx_mapping_np=slots)
+    probs = torch.tensor([[float("nan")] * 2, [0.9, 0.9]], device=device)
+    for _ in range(3):
+        manager.record_confidences(probs, batch)  # type: ignore[arg-type]
+
+    # Two target tokens and both of the valid request's drafts.
+    assert manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), slots) == 4
+    cu_num_logits, *_ = manager.reallocate_drafts(idx_mapping)
+    assert cu_num_logits.tolist() == [0, 1, 4]
+    assert manager._undrafted is not None
+    manager._undrafted.reset(0)
+    assert np.isfinite(manager._undrafted.mean(slots)).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

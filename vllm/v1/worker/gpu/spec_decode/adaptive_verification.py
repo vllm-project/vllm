@@ -216,10 +216,6 @@ def build_cost_tables_from_curves(
     return draft_table, verify_table
 
 
-def _valid_confidences(probs: np.ndarray) -> np.ndarray:
-    return (probs >= 0.0) & (probs <= 1.0)
-
-
 class UndraftedConfidence:
     """Per-slot, per-position confidence estimates for positions an early drafting
     stop skipped: the running mean of the slot's confidences at that position over
@@ -246,10 +242,7 @@ class UndraftedConfidence:
         if len(slots) == 0:
             return
         drafted = np.arange(self.sums.shape[1]) < num_drafted[slots][:, None]
-        # A bad observation must not poison future estimates for other requests.
-        probs = confidences[slots]
-        drafted &= _valid_confidences(probs)
-        observed = np.where(drafted, probs, 0.0)
+        observed = np.where(drafted, confidences[slots], 0.0)
         self.sums[slots] += observed
         self.counts[slots] += drafted
         self.population_sums += observed.sum(axis=0)
@@ -499,18 +492,21 @@ class AdaptiveVerificationManager:
         ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
+        # Match the ranking kernel: a NaN counts as zero confidence.
+        ready_confidences = self._stale_confidences[ready_idx].np
+        ready_confidences[np.isnan(ready_confidences)] = 0.0
         resets = self._pending_resets[ready_idx]
         if self._undrafted is not None:
             # A slot reset since that proposal now belongs to a new request.
             slots = self._stale_slots[ready_idx]
             slots = slots[~np.isin(slots, resets)]
             self._undrafted.update(
-                self._stale_confidences[ready_idx].np,
+                ready_confidences,
                 self._stale_num_drafted[ready_idx].np,
                 slots,
             )
         if resets:
-            self._stale_confidences[ready_idx].np[resets] = 1.0
+            ready_confidences[resets] = 1.0
             if self._undrafted is not None:
                 self._stale_num_drafted[ready_idx].np[resets] = (
                     self.num_speculative_steps
@@ -558,9 +554,7 @@ class AdaptiveVerificationManager:
                 self._stale_num_drafted[self._stale_idx].np[slots],
                 self._undrafted.mean(slots),
             )
-        survival_probability = stale_confidences.astype(np.float64)
-        survival_probability[~_valid_confidences(survival_probability)] = 0.0
-        np.multiply.accumulate(survival_probability, axis=1, out=survival_probability)
+        survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
         valid = steps[None, :] < scheduled_drafts[:, None]
         scores = np.sort(survival_probability[valid])[::-1]
