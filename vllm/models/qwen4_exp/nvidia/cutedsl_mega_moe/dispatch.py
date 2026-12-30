@@ -62,6 +62,8 @@ LOGITS_PER_LANE = NUM_EXPERTS // 32
 LOGIT_WORDS = LOGITS_PER_LANE // 2
 LOG2E = math.log2(math.e)
 _HI16 = -0x10000
+# a bf16 -0.0 in the high half
+_NEG_ZERO = -0x80000000
 
 
 def _sort_desc(xs):
@@ -792,13 +794,14 @@ class DispatchSort:
         `pad` (if not 0) gets no experts and no weights. The ids also go to
         `topk_ids`."""
         e0 = lane * LOGITS_PER_LANE
-        # One key per expert: its logit's order-preserving bf16 bits above
-        # 0xFFFF - expert, so keys are unique and the largest is the largest
-        # logit, the lower expert on ties. The lane's TOPK largest in
-        # descending order: each round takes the largest head.
+        # One key per expert: its logit's order-preserving bf16 bits (-0.0 as
+        # +0.0) above 0xFFFF - expert, so keys are unique and the largest is
+        # the largest logit, the lower expert on ties. The lane's TOPK largest
+        # in descending order: each round takes the largest head.
         keys = []
         for j in cutlass.range_constexpr(LOGITS_PER_LANE):
             f = words[j // 2] << 16 if j % 2 == 0 else words[j // 2] & _HI16
+            f = f & (Int32(0) - Int32(f != _NEG_ZERO))
             o = f ^ ((Int32(0) - Int32(f < 0)) & 0x7FFFFFFF)
             keys.append((o & _HI16) | (0xFFFF - (e0 + j)))
         keys = _sort_desc(keys)[:TOPK]
