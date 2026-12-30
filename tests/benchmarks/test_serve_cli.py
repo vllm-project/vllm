@@ -10,9 +10,56 @@ import requests
 import urllib3
 from prometheus_client.parser import text_string_to_metric_families
 
+from vllm.benchmarks.serve import add_cli_args, compute_result_filename
+from vllm.entrypoints.cli.benchmark.serve import BenchmarkServingSubcommand
+from vllm.utils.argparse_utils import FlexibleArgumentParser
+
 from ..utils import RemoteOpenAIServer
 
 MODEL_NAME = "meta-llama/Llama-3.2-1B-Instruct"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_dataset_stats_plot_without_saving_results(tmp_path: Path) -> None:
+    """A standalone dataset plot must resolve its configured output path."""
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    result_dir = tmp_path / "plots"
+    args = parser.parse_args(
+        [
+            "--plot-dataset-stats",
+            "--result-dir",
+            str(result_dir),
+            "--result-filename",
+            "stats.json",
+        ]
+    )
+
+    filename = compute_result_filename(args, MODEL_NAME, "", "20261018")
+
+    assert filename == str(result_dir / "stats.json")
+    assert result_dir.is_dir()
+
+
+@pytest.mark.parametrize("percentiles", ["50,101", "-1", "nan", "inf", "50,"])
+def test_invalid_percentiles_rejected_before_loading_dataset(tmp_path, percentiles):
+    parser = FlexibleArgumentParser()
+    BenchmarkServingSubcommand.add_cli_args(parser)
+    args = parser.parse_args(
+        [
+            f"--metric-percentiles={percentiles}",
+            "--model",
+            "stub",
+            "--skip-tokenizer-init",
+            "--dataset-name",
+            "custom",
+            "--dataset-path",
+            str(tmp_path / "missing.jsonl"),
+        ]
+    )
+    with pytest.raises(ValueError, match="--metric-percentiles"):
+        BenchmarkServingSubcommand.cmd(args)
 
 
 def generate_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
@@ -225,3 +272,26 @@ def test_bench_serve_chat(server):
     print(result.stderr)
 
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+
+
+def test_parse_spec_decode_metrics_per_position_drafts():
+    """The per-position draft counter is parsed per position and kept out of
+    the draft-token total it shares a prefix with."""
+    from vllm.benchmarks.serve import parse_spec_decode_metrics
+
+    text = """
+# TYPE vllm:spec_decode_num_drafts_total counter
+vllm:spec_decode_num_drafts_total{engine="0"} 10.0
+vllm:spec_decode_num_draft_tokens_total{engine="0"} 25.0
+vllm:spec_decode_num_accepted_tokens_total{engine="0"} 12.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="0"} 8.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="1"} 4.0
+vllm:spec_decode_num_draft_tokens_per_pos_total{engine="0",position="0"} 10.0
+vllm:spec_decode_num_draft_tokens_per_pos_total{engine="0",position="1"} 10.0
+vllm:spec_decode_num_draft_tokens_per_pos_total{engine="0",position="2"} 5.0
+"""
+    metrics = parse_spec_decode_metrics(text)
+    assert metrics is not None
+    assert metrics.num_draft_tokens == 25
+    assert metrics.draft_per_pos == {0: 10, 1: 10, 2: 5}
+    assert metrics.accepted_per_pos == {0: 8, 1: 4}

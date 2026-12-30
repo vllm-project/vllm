@@ -10,8 +10,9 @@ use zeromq::{XPubSocket, XSubSocket};
 
 use crate::coordinator::external::ExternalCoordinatorService;
 use crate::coordinator::inproc::InProcCoordinatorRunner;
-use crate::error::Result;
+use crate::error::{IntoSocket as _, Result};
 use crate::protocol::OpaqueValue;
+use crate::transport::NamedSocketExt as _;
 
 /// Coordinator-to-frontend state publish received on the front-side coordinator
 /// socket.
@@ -98,8 +99,10 @@ impl CoordinatorHandle {
     ) -> Result<(Self, ExternalCoordinatorService)> {
         let (handle, state) = Self::new_parts();
         let mut socket = XSubSocket::new();
-        socket.connect(coordinator_address).await?;
-        socket.subscribe("").await?;
+        socket.connect_named("external coordinator", coordinator_address).await?;
+        socket.subscribe("").await.into_socket_with(|| {
+            format!("failed to subscribe to external coordinator at {coordinator_address}")
+        })?;
         Ok((handle, ExternalCoordinatorService::new(state, socket)))
     }
 

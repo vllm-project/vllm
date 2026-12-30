@@ -255,9 +255,20 @@ KVConnectorFactory.register_connector(
 )
 
 KVConnectorFactory.register_connector(
+    "PrefillBenchConnector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.prefill_bench_connector",
+    "PrefillBenchConnector",
+)
+
+KVConnectorFactory.register_connector(
     "MooncakeConnector",
     "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector",
     "MooncakeConnector",
+)
+KVConnectorFactory.register_connector(
+    "MooncakePullConnector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_pull_connector",
+    "MooncakePullConnector",
 )
 KVConnectorFactory.register_connector(
     "MooncakeStoreConnector",

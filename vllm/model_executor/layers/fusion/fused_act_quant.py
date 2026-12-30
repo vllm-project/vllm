@@ -21,6 +21,7 @@ import torch
 
 from vllm.model_executor.layers.activation import (
     GELU,
+    GeluAndMul,
     ReLUSquaredActivation,
     SiluAndMul,
 )
@@ -36,9 +37,13 @@ from vllm.model_executor.layers.fusion.relu2_fp8_quant import (
     relu_squared_static_fp8_quant,
 )
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization.utils.humming.act_quant import (
+    maybe_humming_act_quant,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -158,17 +163,11 @@ def _silu_and_mul_nvfp4_dynamic(
 
 
 # (activation module type, consumer input quantization key) -> fused producer.
-# Add a row for each supported manual producer.
-_FUSED_ACT_QUANT: dict[tuple[type, QuantKey], Callable] = {}
-
-
-def _silu_and_mul_fp8_static_supported(
-    act_fn: torch.nn.Module,
-    x: torch.Tensor,
-    linear: LinearBase,
-) -> bool:
-    """silu_and_mul_quant is only registered for CUDA/ROCm devices."""
-    return x.is_cuda
+# Add a row for each supported manual producer. Combinations without a row fall
+# back to maybe_humming_act_quant when the consumer is a Humming linear.
+_FUSED_ACT_QUANT: dict[tuple[type, QuantKey], Callable] = {
+    (SiluAndMul, kFp8StaticTensorSym): _silu_and_mul_fp8_static,
+}
 
 
 def _relu_squared_static_fp8_quant_supported(
@@ -245,7 +244,9 @@ def _relu_squared_nvfp4_quant_supported(
 # for producers whose supported inputs are narrower than their registry key.
 _FUSED_ACT_QUANT_SUPPORT: dict[
     tuple[type, QuantKey], Callable[[torch.nn.Module, torch.Tensor, LinearBase], bool]
-] = {}
+] = {
+    (SiluAndMul, kFp8StaticTensorSym): lambda act_fn, x, linear: x.is_cuda,
+}
 
 # This path is validated on SM90 and newer CUDA devices.
 if current_platform.is_cuda() and current_platform.has_device_capability(90):
@@ -255,11 +256,39 @@ if current_platform.is_cuda() and current_platform.has_device_capability(90):
         _relu_squared_static_fp8_quant_supported
     )
 
-# Add CUDA/ROCm-specific entries for static per-tensor and dynamic block quantization
+
+def _gelu_tanh_mul_fp8_per_token_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    d = x.shape[-1] // 2
+    return (
+        getattr(act_fn, "approximate", None) == "tanh"
+        and getattr(act_fn._forward_method, "__func__", None)
+        is type(act_fn).forward_hip
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.shape[-1] == 2 * d
+        and d % 16 == 0
+        and 0 < d <= 16384
+    )
+
+
+if current_platform.is_rocm():
+    from vllm.model_executor.layers.fusion.gelu_tanh_mul_fp8_quant import (
+        gelu_tanh_mul_fp8_per_token_quant,
+    )
+
+    _GELU_TOKEN_FP8_KEY = (GeluAndMul, kFp8DynamicTokenSym)
+    _FUSED_ACT_QUANT[_GELU_TOKEN_FP8_KEY] = gelu_tanh_mul_fp8_per_token_quant
+    _FUSED_ACT_QUANT_SUPPORT[_GELU_TOKEN_FP8_KEY] = (
+        _gelu_tanh_mul_fp8_per_token_supported
+    )
+
+# Add CUDA-specific entries for dynamic block quantization
 if current_platform.is_cuda_alike():
-    _SILU_STATIC_FP8_KEY = (SiluAndMul, kFp8StaticTensorSym)
-    _FUSED_ACT_QUANT[_SILU_STATIC_FP8_KEY] = _silu_and_mul_fp8_static
-    _FUSED_ACT_QUANT_SUPPORT[_SILU_STATIC_FP8_KEY] = _silu_and_mul_fp8_static_supported
     _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym)] = _silu_and_mul_fp8_dynamic_128
 
 # Add NVFP4 if supported (requires SM100+)
@@ -293,4 +322,5 @@ def maybe_fused_act_quant(
         support = _FUSED_ACT_QUANT_SUPPORT.get(registry_key)
         if producer is not None and (support is None or support(act_fn, x, linear)):
             return producer(x, linear)
-    return act_fn(x)
+    fused = maybe_humming_act_quant(act_fn, x, linear)
+    return act_fn(x) if fused is None else fused

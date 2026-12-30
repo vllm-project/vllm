@@ -48,11 +48,24 @@ def _positive_float(name: str, value: object) -> float:
     return result
 
 
+def _non_negative_float(name: str, value: object) -> float:
+    message = f"ECMooncakeConnector requires {name} >= 0."
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(message)
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(message) from error
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(message)
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class MooncakeECConfig:
     """Validated settings shared by the Scheduler and Worker roles.
 
-    `control_port` is the first TP-shard port after the DP offset;
+    `control_port` is the first PCP/TP-shard port after the DP offset.
     `control_addr` targets that shard, which advertises the full topology.
     `control_host` is the address this instance both advertises and binds,
     so reaching a Consumer means being routed to it rather than finding it on
@@ -69,9 +82,11 @@ class MooncakeECConfig:
     control_timeout_ms: int
     push_wait_timeout_s: float
     pool_size: int
+    reserve_retry_timeout_s: float = 4.0
     cross_encoder_cache: bool = False
-    store_max_pending_items: int = 32
+    store_max_pending_items: int | None = None
     store_max_pending_bytes: int = 2 * 1024**3
+    store_max_put_pool_bytes: int | None = None
     store_read_buffer_bytes: int = 128 * 1024**2
 
     @classmethod
@@ -101,6 +116,20 @@ class MooncakeECConfig:
         shared_reuse = get("cross_encoder_cache", False)
         if not isinstance(shared_reuse, bool):
             raise ValueError("cross_encoder_cache must be a boolean")
+        read_buffer_bytes = _positive_int(
+            "store_read_buffer_bytes", get("store_read_buffer_bytes", 128 * 1024**2)
+        )
+        if any(
+            get(key, None) is not None
+            for key in (
+                "store_prefetch",
+                "store_prefetch_buffer_bytes",
+                "store_prefetch_workers",
+            )
+        ):
+            raise ValueError(
+                "Store payload prefetch was removed; remove store_prefetch options"
+            )
         if shared_reuse:
             if not ec_config.is_encode_only:
                 raise ValueError(
@@ -114,12 +143,24 @@ class MooncakeECConfig:
                     "cross_encoder_cache requires mm_processor_cache_gb > 0 "
                     "to preserve content identifiers across Encoders and restarts"
                 )
+        shards_per_replica = parallel_config.tensor_parallel_size
+        if ec_config.is_ec_consumer:
+            shards_per_replica *= parallel_config.prefill_context_parallel_size
         control_port = int(ec_config.ec_port) + (
-            parallel_config.data_parallel_index * parallel_config.tensor_parallel_size
+            parallel_config.data_parallel_index * shards_per_replica
         )
-        highest_port = control_port + parallel_config.tensor_parallel_size - 1
+        highest_port = control_port + shards_per_replica - 1
         if not 1 <= control_port <= highest_port <= 65535:
             raise ValueError("ECMooncakeConnector ec_port must be in 1..65535.")
+
+        push_wait_timeout_s = _positive_float(
+            "push_wait_timeout_s", get("push_wait_timeout_s", 60)
+        )
+        default_retry_timeout = min(4.0, push_wait_timeout_s / 2)
+        reserve_retry_timeout_s = _non_negative_float(
+            "reserve_retry_timeout_s",
+            get("reserve_retry_timeout_s", default_retry_timeout),
+        )
 
         return cls(
             is_producer=ec_config.is_ec_producer,
@@ -136,18 +177,26 @@ class MooncakeECConfig:
                     * 1000
                 ),
             ),
-            push_wait_timeout_s=_positive_float(
-                "push_wait_timeout_s", get("push_wait_timeout_s", 60)
-            ),
+            push_wait_timeout_s=push_wait_timeout_s,
             pool_size=registered_buffer_size,
+            reserve_retry_timeout_s=reserve_retry_timeout_s,
             cross_encoder_cache=shared_reuse,
-            store_max_pending_items=_positive_int(
-                "store_max_pending_items", get("store_max_pending_items", 32)
+            store_max_pending_items=(
+                _positive_int(
+                    "store_max_pending_items", get("store_max_pending_items", None)
+                )
+                if get("store_max_pending_items", None) is not None
+                else None
             ),
             store_max_pending_bytes=_positive_int(
                 "store_max_pending_bytes", get("store_max_pending_bytes", 2 * 1024**3)
             ),
-            store_read_buffer_bytes=_positive_int(
-                "store_read_buffer_bytes", get("store_read_buffer_bytes", 128 * 1024**2)
+            store_max_put_pool_bytes=(
+                _positive_int(
+                    "store_max_put_pool_bytes", get("store_max_put_pool_bytes", None)
+                )
+                if get("store_max_put_pool_bytes", None) is not None
+                else None
             ),
+            store_read_buffer_bytes=read_buffer_bytes,
         )

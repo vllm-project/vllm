@@ -667,7 +667,7 @@ def load_nvlm_d(question: str, image_urls: list[str]) -> ModelRequestData:
 
 # Ovis
 def load_ovis(question: str, image_urls: list[str]) -> ModelRequestData:
-    model_name = "AIDC-AI/Ovis2-1B"
+    model_name = "ATH-MaaS/Ovis2-1B"
 
     engine_args = EngineArgs(
         model=model_name,
@@ -696,7 +696,7 @@ def load_ovis(question: str, image_urls: list[str]) -> ModelRequestData:
 
 # ovis2_5
 def load_ovis2_5(question: str, image_urls: list[str]) -> ModelRequestData:
-    model_name = "AIDC-AI/Ovis2.5-2B"
+    model_name = "ATH-MaaS/Ovis2.5-2B"
 
     engine_args = EngineArgs(
         model=model_name,

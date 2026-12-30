@@ -45,13 +45,10 @@ VLLM_RUNNER_BASE_KWARGS = {
 def run_test(
     vllm_runner,
     audio_assets,
-    monkeypatch,
     lora_request,
     expected_suffix: str,
     **kwargs,
 ) -> None:
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-
     inputs = [([AUDIO_PROMPT], [audio_assets[0].audio_and_sample_rate[0]])]
 
     # Apply any additional kwargs as overrides to the base kwargs
@@ -72,10 +69,9 @@ def run_test(
     assert output.endswith(expected_suffix)
 
 
-def run_greedy_logprobs(vllm_runner, audio_assets, monkeypatch, **kwargs):
+def run_greedy_logprobs(vllm_runner, audio_assets, **kwargs):
     """Greedy-decode the audio prompt, returning tokens, text and top-k
     logprobs so that two runs can be compared with check_logprobs_close."""
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     vllm_runner_kwargs = {**VLLM_RUNNER_BASE_KWARGS, **kwargs}
     with vllm_runner(**vllm_runner_kwargs) as vllm_model:
         return vllm_model.generate_greedy_logprobs(
@@ -90,13 +86,11 @@ def run_greedy_logprobs(vllm_runner, audio_assets, monkeypatch, **kwargs):
 def test_active_default_mm_lora(
     vllm_runner: type[VllmRunner],
     audio_assets: AudioTestAssets,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """Ensure that we can use the default audio lora."""
     run_test(
         vllm_runner,
         audio_assets,
-        monkeypatch,
         lora_request=None,
         default_mm_loras={"audio": AUDIO_LORA_PATH},
         expected_suffix=RESPONSE_SUFFIX_WITH_LORA,
@@ -110,7 +104,6 @@ def test_active_default_mm_lora(
 def test_inactive_default_mm_lora(
     vllm_runner: type[VllmRunner],
     audio_assets: AudioTestAssets,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """Ensure that modalities are filtered properly."""
     # An image-only default LoRA must not change audio-only generation.
@@ -119,13 +112,10 @@ def test_inactive_default_mm_lora(
     # a near-tie token (e.g. "lamb," vs "lamb;") can flip between otherwise
     # identical runs. So compare greedy outputs via top-k logprobs: a
     # wrongly applied LoRA diverges to a token outside the other run's top-k.
-    outputs_without_default_lora = run_greedy_logprobs(
-        vllm_runner, audio_assets, monkeypatch
-    )
+    outputs_without_default_lora = run_greedy_logprobs(vllm_runner, audio_assets)
     outputs_with_inactive_default_lora = run_greedy_logprobs(
         vllm_runner,
         audio_assets,
-        monkeypatch,
         default_mm_loras={"image": IMAGE_LORA_PATH},
     )
     check_logprobs_close(
@@ -143,13 +133,11 @@ def test_inactive_default_mm_lora(
 def test_default_mm_lora_succeeds_with_redundant_lora_request(
     vllm_runner: type[VllmRunner],
     audio_assets: AudioTestAssets,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """Ensure that redundantly providing the lora works."""
     run_test(
         vllm_runner,
         audio_assets,
-        monkeypatch,
         lora_request=LoRARequest("audio", 1, AUDIO_LORA_PATH),
         default_mm_loras={"audio": AUDIO_LORA_PATH},
         expected_suffix=RESPONSE_SUFFIX_WITH_LORA,
@@ -163,14 +151,12 @@ def test_default_mm_lora_succeeds_with_redundant_lora_request(
 def test_default_mm_lora_fails_with_overridden_lora_request(
     vllm_runner: type[VllmRunner],
     audio_assets: AudioTestAssets,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """Ensure that if the lora_request conflicts with default_mm_loras,
     we use the lora_request."""
     run_test(
         vllm_runner,
         audio_assets,
-        monkeypatch,
         lora_request=LoRARequest("speech", 2, AUDIO_LORA_PATH),
         default_mm_loras={"audio": IMAGE_LORA_PATH},
         expected_suffix=RESPONSE_SUFFIX_WITH_LORA,
@@ -178,10 +164,7 @@ def test_default_mm_lora_fails_with_overridden_lora_request(
 
 
 @create_new_process_for_each_test()
-def test_default_mm_lora_does_not_expand_string_reqs(vllm_runner, monkeypatch):
-    # See run_test: force spawn to avoid the forked-child CUDA re-init crash.
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-
+def test_default_mm_lora_does_not_expand_string_reqs(vllm_runner):
     class MockEngineException(Exception):
         pass
 

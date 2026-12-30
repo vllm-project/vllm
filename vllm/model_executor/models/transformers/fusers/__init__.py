@@ -13,6 +13,9 @@ from vllm.model_executor.models.transformers.fusers.merged_column import (
     MergedColumnParallelFuser,
 )
 from vllm.model_executor.models.transformers.fusers.mla import MLAFuser
+from vllm.model_executor.models.transformers.fusers.mm_encoder_attention import (
+    MMEncoderAttentionFuser,
+)
 from vllm.model_executor.models.transformers.fusers.moe import MoEBlockFuser
 from vllm.model_executor.models.transformers.fusers.packed_qkv import PackedQKVFuser
 from vllm.model_executor.models.transformers.fusers.qkv import QKVFuser
@@ -26,6 +29,7 @@ __all__ = [
     "GLUFuser",
     "MergedColumnParallelFuser",
     "MLAFuser",
+    "MMEncoderAttentionFuser",
     "MoEBlockFuser",
     "PackedQKVFuser",
     "QKVFuser",

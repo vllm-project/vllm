@@ -39,4 +39,4 @@ cudaError_t launch_gdn_decode_post_conv_mtp_16bit(
     const __nv_bfloat16* output_gate, const void* norm_weight,
     __nv_bfloat16* out, int H, int HV, int state_indices_width,
     int dt_bias_type, bool norm_weight_is_bf16, float scale, float norm_eps,
-    GdnDecodeStrides strides);
+    GdnDecodeStrides strides, int num_sms, bool enable_pdl);

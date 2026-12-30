@@ -83,18 +83,22 @@ async def process_fault_tolerance_instruction(
 async def _run_fault_recovery(
     client: EngineClient, ft_request: FaultToleranceRequest
 ) -> None:
-    """Drive recovery to completion after the 202 response is sent."""
+    """Dispatch the FT command after the 202 response is sent."""
+    context = (
+        f"[FT] request_id={ft_request.request_id} instruction={ft_request.instruction}"
+    )
+    logger.info("%s requested", context)
     try:
         result = await client.handle_fault(ft_request)
     except Exception:
-        logger.exception("[FT] Recovery dispatch failed.")
+        logger.exception("%s request failed", context)
         return
     if not result.success:
-        logger.error(
-            "[FT] Recovery failed for request %s: %s",
-            ft_request.request_id,
-            result.reason,
-        )
+        logger.error("%s failed: %s", context, result.reason)
+    elif ft_request.instruction == "pause":
+        logger.info("%s accepted", context)
+    else:
+        logger.info("%s recovery completed", context)
 
 
 @router.get("/v1/fault_tolerance/status")

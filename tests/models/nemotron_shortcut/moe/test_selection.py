@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""How Nemotron Shortcut picks its experts implementation (no GPU needed).
+"""How Nemotron Shortcut picks its experts and communication backends.
 
 Every path must end in an experts class that applies the clamp: a generic
 ReLU² backend would run and silently drop it.
@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
@@ -21,7 +22,46 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.models.nemotron_shortcut.nvidia.moe import experts as moe_experts
 from vllm.models.nemotron_shortcut.nvidia.moe import flashinfer as moe_flashinfer
+from vllm.models.nemotron_shortcut.nvidia.moe.clamped_experts import (
+    NemotronShortcutFusedTritonExperts,
+)
 from vllm.models.nemotron_shortcut.nvidia.moe.config import NemotronShortcutMoEConfig
+
+from ..utils import make_config, save_checkpoint_config
+
+
+@pytest.mark.parametrize("quantization", [None, "modelopt_fp4"])
+@pytest.mark.parametrize(
+    "backend", ["auto", "flashinfer_nvlink_one_sided", "deepep_high_throughput"]
+)
+def test_model_communication_restriction(tmp_path, quantization, backend):
+    """BF16 and NVFP4 default to AG/RS without rewriting explicit choices."""
+    save_checkpoint_config(tmp_path, make_config(), image_token_id=127)
+    overrides = {}
+    if quantization is not None:
+        overrides["quantization_config"] = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "exclude_modules": [],
+            "group_size": 16,
+        }
+    config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            trust_remote_code=True,
+            dtype="bfloat16",
+            hf_overrides=overrides,
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend=backend,
+            distributed_executor_backend="mp",
+        ),
+    )
+    assert config.model_config.quantization == quantization
+    expected = "allgather_reducescatter" if backend == "auto" else backend
+    assert config.parallel_config.all2all_backend == expected
 
 
 def _moe_config(**overrides) -> NemotronShortcutMoEConfig:
@@ -100,7 +140,7 @@ def test_mixed_precision_resolves_each_expert_group(monkeypatch):
     )
     config = _moe_config()
     for index, name, args in (
-        (0, "NemotronShortcutModelOptNvFp4MoEMethod", (quant.nvfp4_config, config)),
+        (0, "NemotronShortcutModelOptNvFp4MoEMethod", (quant.nvfp4_config, config)),  # type: ignore[attr-defined]
         (1, "NemotronShortcutModelOptMxfp8MoEMethod", (config,)),
         (2, "NemotronShortcutMoEMethod", (config,)),
     ):
@@ -127,7 +167,31 @@ def test_unquantized_experts_prefer_flashinfer(monkeypatch, flashinfer):
         if flashinfer
         else moe_experts.NemotronShortcutTritonExperts
     )
+    assert method.moe_kernel is not None
     assert type(method.moe_kernel.fused_experts) is expected
+
+
+def test_lora_unquantized_experts_use_fused_triton(monkeypatch):
+    """MoE LoRA runs on vLLM's fused Triton experts, even where FlashInfer is
+    supported."""
+    _supported(monkeypatch, moe_flashinfer.NemotronShortcutFlashInferExperts)
+    config = _moe_config(moe_backend="auto", is_lora_enabled=True)
+    method = moe_experts.NemotronShortcutMoEMethod(config)
+    assert method.moe_kernel is not None
+    assert type(method.moe_kernel.fused_experts) is NemotronShortcutFusedTritonExperts
+
+
+@pytest.mark.parametrize("clamp", [None, 4.0])
+def test_fused_triton_experts_apply_the_clamp(clamp):
+    experts = NemotronShortcutFusedTritonExperts(
+        _moe_config(activation_clamp_value=clamp), FusedMoEQuantConfig.make()
+    )
+    x = torch.randn(64, 32, dtype=torch.bfloat16) * 8
+    out = torch.empty_like(x)
+    experts.activation(MoEActivation.RELU2_NO_MUL, out, x)
+    expected = x.float() if clamp is None else clamp * torch.tanh(x.float() / clamp)
+    expected = torch.relu(expected.to(x.dtype).float()).square().to(x.dtype)
+    torch.testing.assert_close(out, expected)
 
 
 @pytest.mark.parametrize(
@@ -198,3 +262,72 @@ def test_experts_claim_only_the_non_gated_relu2():
     ):
         assert cls._supports_activation(MoEActivation.RELU2_NO_MUL)
         assert not cls._supports_activation(MoEActivation.SILU)
+
+
+def _flashinfer_experts(monkeypatch, sizing):
+    """Replace FlashInfer workspace sizing for the CPU test."""
+    fused_moe = pytest.importorskip("flashinfer.fused_moe")
+    monkeypatch.setattr(fused_moe, "cutlass_fused_moe_workspace_size", sizing)
+    monkeypatch.setattr(
+        moe_flashinfer,
+        "_activation_type",
+        lambda: SimpleNamespace(ClampedRelu2="clamped_relu2"),
+    )
+    monkeypatch.setattr(moe_flashinfer, "_cutlass_workspaces", {})
+    config = _moe_config(max_num_tokens=96, num_local_experts=8)
+    return moe_flashinfer.NemotronShortcutFlashInferExperts(
+        config, FusedMoEQuantConfig.make()
+    )
+
+
+# [local experts, hidden, intermediate], as FlashInfer's FC2 takes it.
+_W2_SHAPE = (8, 256, 1024)
+
+
+@pytest.mark.parametrize("chunk_size", [0, 2, 5, 10])
+def test_flashinfer_experts_split_batches_past_the_chunk_size(
+    monkeypatch, default_vllm_config, chunk_size
+):
+    """Each chunk reuses the same workspace, including the final partial chunk."""
+    default_vllm_config.additional_config = {"cutlass_moe_chunk_size": chunk_size}
+    sizing = Mock(return_value=4096)
+    experts = _flashinfer_experts(monkeypatch, sizing)
+    fused_moe = Mock()
+    monkeypatch.setattr(moe_flashinfer, "flashinfer_cutlass_fused_moe", fused_moe)
+    w2 = torch.empty(_W2_SHAPE, dtype=torch.bfloat16)
+    output = torch.empty(5, 256, dtype=torch.bfloat16)
+    x = torch.randn_like(output)
+    weights = torch.rand(5, 4)
+    ids = torch.arange(weights.numel(), dtype=torch.int32).view_as(weights) % 8
+    experts.apply(
+        output=output,
+        hidden_states=x,
+        w1=torch.empty(8, 1024, 256, dtype=torch.bfloat16),
+        w2=w2,
+        topk_weights=weights,
+        topk_ids=ids,
+        activation=MoEActivation.RELU2_NO_MUL,
+        global_num_experts=8,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=None,
+        workspace2=None,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    assert sizing.call_args.args[0] == (chunk_size or 96)
+    workspace = moe_flashinfer._cutlass_workspaces[(w2.device, 4096)]
+    calls = [call.kwargs for call in fused_moe.call_args_list]
+    sizes = [2, 2, 1] if chunk_size == 2 else [5]
+    assert [call["input"].size(0) for call in calls] == sizes
+    start = 0
+    for call, size in zip(calls, sizes, strict=True):
+        rows = slice(start, start + size)
+        assert call["workspace_buffer"] is workspace
+        assert torch.equal(call["input"], x[rows])
+        assert torch.equal(call["token_selected_experts"], ids[rows])
+        assert torch.equal(call["token_final_scales"], weights[rows])
+        assert call["output"].data_ptr() == output[rows].data_ptr()
+        assert call["output"].shape == output[rows].shape
+        start += size
