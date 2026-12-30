@@ -18,9 +18,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.reader import Counter, Gauge
 
@@ -341,20 +341,16 @@ def test_cpu_offloading(
         del llm
 
 
-def _sliding_window_partial_chunk_test(llm: LLM) -> None:
+def _sliding_window_partial_chunk_test(
+    llm: LLM, hit_blocks: int, shared_blocks: int
+) -> None:
     vllm_config = llm.llm_engine.vllm_config
     assert vllm_config.kv_transfer_config is not None
     extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
     assert extra_config["store_threshold"] == 2
-    blocks_per_chunk = extra_config["blocks_per_chunk"]
     block_size = vllm_config.cache_config.block_size
     model_config = vllm_config.model_config
-    window = model_config.get_sliding_window()
-    assert window is not None
-    window_blocks = cdiv(window - 1, block_size)
-    assert window_blocks % blocks_per_chunk == 0
-    # Leaves blocks_per_chunk - 1 null sliding-window blocks in B's chunk 0.
-    hit_blocks = window_blocks + blocks_per_chunk - 1
+    assert model_config.get_sliding_window() is not None
     vocab_size = model_config.get_vocab_size()
 
     def token_ids(n: int, seed: int) -> list[int]:
@@ -362,7 +358,9 @@ def _sliding_window_partial_chunk_test(llm: LLM) -> None:
 
     prompt_a = token_ids(hit_blocks * block_size + 4, seed=0)
     prompt_b = prompt_a + [prompt_a[0]]
-    prompt_c = prompt_a[: window_blocks * block_size] + token_ids(40, seed=1)
+    prompt_c = prompt_a[: shared_blocks * block_size]
+    if shared_blocks < hit_blocks:
+        prompt_c += token_ids(40, seed=1)
     one_token = SamplingParams(max_tokens=1)
     greedy = SamplingParams(max_tokens=8, temperature=0.0, logprobs=5)
 
@@ -375,6 +373,7 @@ def _sliding_window_partial_chunk_test(llm: LLM) -> None:
     [out_c] = llm.generate(
         TokensPrompt(prompt_token_ids=prompt_c), greedy, use_tqdm=False
     )
+    assert out_c.num_cached_tokens == 0
 
     _wait_for_prefix_cache_reset(llm, reset_connector=True)
     [cold_c] = llm.generate(
@@ -391,19 +390,39 @@ def _sliding_window_partial_chunk_test(llm: LLM) -> None:
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_cpu_offloading_sliding_window_partial_chunk() -> None:
+@pytest.mark.parametrize(
+    ("model", "window", "blocks_per_chunk", "hit_blocks", "shared_blocks"),
+    [
+        # B's 15-block hit leaves blocks 0-6 null. C needs blocks 0-7.
+        ("google/gemma-3-1b-it", None, 8, 15, 8),
+        # B's 9-block hit leaves block 0 null. C needs blocks 0-5.
+        ("Qwen/Qwen3-0.6B", 512, 3, 9, 6),
+        # B's 6-block hit leaves blocks 0-3 null. Recomputing C's last
+        # token at position 383 needs the last token of block 3.
+        ("Qwen/Qwen3-0.6B", 129, 3, 6, 6),
+    ],
+)
+def test_cpu_offloading_sliding_window_partial_chunk(
+    model: str,
+    window: int | None,
+    blocks_per_chunk: int,
+    hit_blocks: int,
+    shared_blocks: int,
+) -> None:
     """Tests offloaded chunks that span null sliding-window blocks."""
     kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
         kv_connector_extra_config={
             "cpu_bytes_to_use": 500 << 20,
-            "blocks_per_chunk": 8,
+            "blocks_per_chunk": blocks_per_chunk,
             "store_threshold": 2,
         },
     )
     llm = LLM(
-        model="google/gemma-3-1b-it",
+        model=model,
+        hf_overrides={"sliding_window": window, "layer_types": None} if window else {},
+        block_size=64,
         max_model_len=2048,
         gpu_memory_utilization=0.5,
         kv_transfer_config=kv_transfer_config,
@@ -411,7 +430,7 @@ def test_cpu_offloading_sliding_window_partial_chunk() -> None:
         enable_prefix_caching=True,
     )
     try:
-        _sliding_window_partial_chunk_test(llm)
+        _sliding_window_partial_chunk_test(llm, hit_blocks, shared_blocks)
     finally:
         del llm
 
@@ -693,14 +712,18 @@ def test_cpu_offloading_rejects_unknown_extra_config(monkeypatch, vllm_runner) -
         pass
 
 
-def test_fs_offloading_rejects_canonical_layout(
-    monkeypatch, vllm_runner, tmp_path
+@pytest.mark.parametrize(
+    "option,value", [("canonical_layout", True), ("sync_load_budget_bytes", 1 << 30)]
+)
+def test_fs_offloading_rejects_unsupported_options(
+    monkeypatch, vllm_runner, tmp_path, option, value
 ) -> None:
     """Direct storage writes each rank's local pages into files shared by all
-    ranks under canonical_layout, so the engine must refuse it at startup."""
+    ranks under canonical_layout, and a failed read in a same-step load stops
+    the engine, so the engine must refuse both at startup."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     with (
-        pytest.raises(ValueError, match="canonical_layout.*FSOffloadingSpec"),
+        pytest.raises(ValueError, match=f"{option}.*FSOffloadingSpec"),
         vllm_runner(
             "facebook/opt-125m",
             max_model_len=128,
@@ -713,7 +736,7 @@ def test_fs_offloading_rejects_canonical_layout(
                 kv_connector_extra_config={
                     "spec_name": "FSOffloadingSpec",
                     "root_dir": str(tmp_path),
-                    "canonical_layout": True,
+                    option: value,
                 },
             ),
         ),
@@ -1051,6 +1074,59 @@ def _poll_until(condition, timeout_s: float, what: str) -> None:
 def _num_fs_tier_files(root_dir) -> int:
     """Chunks the fs tier has finished writing."""
     return sum(1 for _ in root_dir.rglob("*.bin"))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_fs_tier_reloads_lhbnc_after_restart(vllm_runner, monkeypatch, tmp_path):
+    """A fresh engine must restore every head of each LHBNC block from disk."""
+    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LHBNC")
+    block_size = 16
+    blocks_per_chunk = 4
+    num_chunks = 4
+    prefix = list(range(block_size * blocks_per_chunk * num_chunks))
+    prompt = TokensPrompt(prompt_token_ids=prefix + [7])
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+
+    def runner():
+        return vllm_runner(
+            "facebook/opt-125m",
+            attention_backend="TRITON_ATTN",
+            enable_extensible_kv_cache=False,
+            block_size=block_size,
+            gpu_memory_utilization=0.2,
+            enforce_eager=True,
+            disable_log_stats=False,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "spec_name": "TieringOffloadingSpec",
+                    "cpu_bytes_to_use": 64 << 20,
+                    "blocks_per_chunk": blocks_per_chunk,
+                    "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+                },
+            ),
+        )
+
+    with runner() as writer:
+        writer.llm.generate(prompt, params, use_tqdm=False)
+        # Compare two hits so both engines recompute just the last prompt token.
+        [gpu] = writer.llm.generate(prompt, params, use_tqdm=False)
+        assert gpu.num_cached_tokens == len(prefix)
+        _poll_until(
+            lambda: _num_fs_tier_files(tmp_path) == num_chunks,
+            timeout_s=60,
+            what="the prompt to reach the fs tier",
+        )
+
+    with runner() as reader:
+        [restored] = reader.llm.generate(prompt, params, use_tqdm=False)
+        assert restored.num_cached_tokens == len(prefix)
+        # OPT's rows have no padding. All bytes read from disk must reach the GPU.
+        read_bytes = _offload_bytes(reader.llm, TieringOffloadingMetrics.READ_BYTES)
+        assert read_bytes > 0
+        assert _offload_bytes(reader.llm, "vllm:kv_offload_load_bytes") == read_bytes
+        assert restored.outputs[0].token_ids == gpu.outputs[0].token_ids
 
 
 def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
