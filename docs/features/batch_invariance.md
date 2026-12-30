@@ -159,9 +159,8 @@ When batch invariance is enabled, vLLM:
 1. Uses deterministic kernel implementations for attention and other operations
 2. Ensures consistent numerical behavior across different batch sizes
 3. Disables certain optimizations that may introduce non-determinism
-4. Under tensor parallelism, keeps custom all-reduce on with a fixed ascending-rank fp32 reduction order (both custom kernels sum the ranks in the same order, and large inputs are reduced in fixed-size chunks), falls back to a bitwise-equivalent `all_reduce_batch_invariant` (all-gather + fixed-order fp32 sum) when custom all-reduce is disabled or inapplicable (such as non-16-byte-aligned tensors, PCIe/multi-node, or `world_size > 8`), and disables FlashInfer, AITER and QuickReduce all-reduce
-5. On CUDA, bf16 unquantized forward linears use tuned matmul table entries where available (Ada, Hopper, Blackwell). On Hopper,
-   untuned shapes use a generic M-bucket config; tuned shapes keep their per-shape configs. These paths run without `torch.compile`
+4. Under tensor parallelism, keeps custom all-reduce on with a fixed ascending-rank fp32 reduction order (both custom kernels sum the ranks in the same order, and large inputs are reduced in fixed-size chunks), falls back to a bitwise-equivalent `all_reduce_batch_invariant` (all-gather + fixed-order fp32 sum) when custom all-reduce is disabled or inapplicable (such as non-16-byte-aligned tensors, PCIe/multi-node, or `world_size > 8`), disables FlashInfer, AITER and QuickReduce all-reduce, and disables fused all-reduce + RMSNorm on Hopper (`fuse_allreduce_rms=False`)
+5. On Ada and Blackwell, BF16 unquantized forward linears use tuned matmul table entries where available; on Hopper (`SM90`), eligible bias-free aligned BF16 projections with `N >= 128` dispatch through native cuBLASLt (with split-K disabled) while retaining `torch.compile` with deterministic Inductor settings, and ineligible shapes retain the Triton batch-invariant matmul (including the generic Hopper fallback from #67376, Gemma-4 configs from #72989, and fixed split-K decode kernels from #75082). Non-Hopper tuned paths run without `torch.compile`
    using breakable CUDA graphs so tile configs follow the runtime batch size. Set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to opt out.
 6. Splits the LoRA shrink reduction into 8 fixed K chunks that are summed in a fixed order instead of with atomics
 7. Uses separate shrink and expand kernels for MoE LoRA, keeping the reduction and output-rounding path independent of batch size.
@@ -176,6 +175,27 @@ the FlashAttention version selector uses FlashAttention 2 in this mode.
 
 !!! note
     Enabling batch invariance may impact performance compared to the default non-deterministic mode. This trade-off is intentional to guarantee reproducibility.
+
+### Hopper native dispatch
+
+With `VLLM_BATCH_INVARIANT=1`, Hopper (`SM90`) uses native cuBLASLt dispatch
+via `linear_batch_invariant_dispatch()` for contiguous-weight, 8-aligned,
+bias-free BF16 linear and LM-head projections with at least 128 outputs
+(making non-contiguous activations contiguous so a layer does not switch kernel
+families). Workspace settings disable split-K. Narrow projections (`N < 128`,
+such as routers), biased layers, unaligned shapes, non-BF16 dtypes, and
+non-Hopper platforms retain the Triton `linear_batch_invariant` fallback (which
+also retains the #67376 generic Hopper fallback, #72989 Gemma-4 configs, and
+#75082 fixed split-K decode kernels on ineligible shapes).
+
+The engine retains its configured TorchInductor compilation and CUDA graph
+mode on Hopper instead of forcing breakable CUDA graphs; fused all-reduce +
+RMSNorm is forced off (`fuse_allreduce_rms=False`) under BI on SM90.
+TorchInductor uses deterministic candidate selection. For MoE, the shipped
+H200 unquantized BF16 table for `Qwen/Qwen3-30B-A3B` (`E=128, N=768, K=2048`)
+is strictly gated on actual BF16 activation/weight dtypes, `is_quantized=False`,
+exact `(E, N, K)`, `SPLIT_K=1`, and `NVIDIA_H200.json`; FP16, OCP MX, other
+quantized schemes, and missing metadata fail closed to the fixed BI config.
 
 ## Future Improvements
 

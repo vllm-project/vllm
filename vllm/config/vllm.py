@@ -944,8 +944,10 @@ class VllmConfig:
         """Avoid freezing runtime-M tile lookup in compiled forward (#54243).
 
         Breakable graphs look up bf16, unquantized qkv/o/gate_up/down tiles by
-        runtime M at capture: tuned tiles on every family, and on Hopper also the
-        generic fallback, so every eligible Hopper model can use it. lm_head runs
+        runtime M at capture: tuned tiles on non-Hopper families (Hopper uses
+        native cuBLASLt dispatch with torch.compile retained via
+        supports_hopper_native_dispatch(); ineligible shapes retain the #67376
+        generic Hopper fallback). lm_head runs
         outside compiled forward and does not benefit.
         gpt-oss MXFP4 quantizes only MoE experts; its dense Linear layers stay
         bf16. Plain "mxfp4" is excluded: as an online shorthand it also
@@ -961,6 +963,7 @@ class VllmConfig:
             or model.dtype != torch.bfloat16
             or model.quantization not in (None, "gpt_oss_mxfp4")
             or not current_platform.is_cuda()
+            or bi.supports_hopper_native_dispatch()
         ):
             return False
         quant_cfg = getattr(model, "quantization_config", None)

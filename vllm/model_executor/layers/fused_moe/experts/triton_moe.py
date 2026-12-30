@@ -394,6 +394,9 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             self.quant_config.config_name(hidden_states.dtype),
             num_tokens,
             block_shape=self.block_shape,
+            activation_dtype=hidden_states.dtype,
+            weight_dtype=w1.dtype if w1.dtype == w2.dtype else None,
+            is_quantized=self.quant_config.is_quantized,
         )
 
         compute_dtype = (
@@ -820,6 +823,9 @@ class TritonWNA16Experts(TritonExperts):
             num_tokens,
             block_shape=self.block_shape,
             has_zp=self.quant_config.w1_zp is not None,
+            activation_dtype=hidden_states.dtype,
+            weight_dtype=w1.dtype if w1.dtype == w2.dtype else None,
+            is_quantized=self.quant_config.is_quantized,
         )
 
         if hidden_states.dtype == torch.bfloat16:

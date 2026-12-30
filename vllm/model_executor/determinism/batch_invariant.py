@@ -10,10 +10,13 @@ import torch.distributed as dist
 
 import vllm.envs as envs
 from vllm.model_executor.determinism.batch_invariant_configs import (
+    HOPPER_DETERMINISTIC_INDUCTOR_CONFIG,
     _get_descriptor_matmul_config,
     _get_matmul_config,
     _get_matmul_split_k,
     resolve_tuned_matmul_configs,
+    supports_hopper_native_dispatch,
+    use_hopper_native_linear,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -1652,10 +1655,11 @@ def enable_batch_invariant_mode():
         else:
             # Hopper (SM90) and Blackwell (SM100): aten matmuls are not
             # overridden here; the cuBLAS workspace config below disables
-            # split-k. That alone does not make cuBLAS batch invariant for
-            # every shape (e.g. narrow MoE router projections), so unquantized
-            # Linear layers use the Triton linear_batch_invariant on every
-            # CUDA device (see #35404).
+            # split-k. On Hopper (SM90), eligible BF16 bias-free aligned
+            # projections (N >= 128) dispatch through native cuBLASLt with
+            # contiguous activations via linear_batch_invariant_dispatch();
+            # narrow, biased, unaligned, or non-BF16 shapes (and Blackwell)
+            # retain the Triton linear_batch_invariant fallback (see #35404).
             os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
             os.environ["CUBLASLT_WORKSPACE_SIZE"] = "1"
 
@@ -1716,6 +1720,21 @@ def enable_batch_invariant_mode():
         torch.backends.cuda.preferred_blas_library(backend="cublaslt")
 
 
+def linear_batch_invariant_dispatch(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dispatch unquantized linear/LM-head under VLLM_BATCH_INVARIANT=1.
+
+    Uses native cuBLASLt with contiguous activations for eligible Hopper (SM90)
+    BF16 bias-free projections and falls back to linear_batch_invariant otherwise.
+    """
+    if use_hopper_native_linear(x, weight, bias):
+        return torch.nn.functional.linear(x.contiguous(), weight)
+    return linear_batch_invariant(x, weight, bias)
+
+
 def override_envs_for_invariance():
     os.environ["VLLM_ALLREDUCE_USE_SYMM_MEM"] = "0"
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
@@ -1756,6 +1775,13 @@ def override_envs_for_invariance():
     os.environ["VLLM_USE_AOT_COMPILE"] = "0"
     import torch._inductor.config as inductor_config
 
+    if supports_hopper_native_dispatch():
+        # Stable selection and separate Inductor cache factors.
+        for key, value in HOPPER_DETERMINISTIC_INDUCTOR_CONFIG.items():
+            if key == "triton.autotune_pointwise":
+                inductor_config.triton.autotune_pointwise = value
+            else:
+                setattr(inductor_config, key, value)
     if hasattr(inductor_config, "batch_invariant"):
         inductor_config.batch_invariant = True
 
@@ -1764,6 +1790,7 @@ def init_batch_invariance():
     # this will hit all the csrc overrides as well
     if envs.VLLM_BATCH_INVARIANT:
         resolve_tuned_matmul_configs()
+        supports_hopper_native_dispatch()
         override_envs_for_invariance()
         enable_batch_invariant_mode()
 

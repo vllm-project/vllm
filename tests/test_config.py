@@ -1830,7 +1830,8 @@ def test_breakable_cudagraph_platform_default(
         ("qcfg-targets", 2048, (16, 8), 6144, 1, False),
         ("qcfg-moe", 2048, (16, 8), 6144, 1, True),
         ("untuned", 4096, (32, 32), 11008, 1, False),
-        ("hopper-untuned", 4096, (32, 32), 11008, 1, True),
+        ("hopper-native", 4096, (32, 32), 11008, 1, False),
+        ("hopper-untuned-no-native", 4096, (32, 32), 11008, 1, True),
         ("tp4-tuned", 4096, (8, 2), 12288, 4, True),
         ("list-intermediate", 2048, (16, 8), [2048, 4096], 1, False),
         ("no-table", 2048, None, 6144, 1, False),
@@ -1850,7 +1851,14 @@ def test_batch_invariant_breakable_cudagraph(
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     table = None if case == "no-table" else {(12288, 2048): None, (6144, 4096): None}
     monkeypatch.setattr(current_platform, "get_device_capability", lambda: None)
-    family = "hopper" if case == "hopper-untuned" else "test"
+    family = (
+        "hopper" if case in ("hopper-native", "hopper-untuned-no-native") else "test"
+    )
+    monkeypatch.setattr(
+        bi_configs,
+        "supports_hopper_native_dispatch",
+        lambda: case == "hopper-native",
+    )
     monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: family)
     monkeypatch.setattr(
         bi_configs,

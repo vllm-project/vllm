@@ -23,7 +23,7 @@ from vllm.distributed import (
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
-    linear_batch_invariant,
+    linear_batch_invariant_dispatch,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import resolve_quant_method
@@ -233,7 +233,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         if envs.VLLM_BATCH_INVARIANT and (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         ):
-            return linear_batch_invariant(x, layer.weight, bias)
+            return linear_batch_invariant_dispatch(x, layer.weight, bias)
         return self._gemm_impl(layer, x, layer.weight, bias)
 
 
