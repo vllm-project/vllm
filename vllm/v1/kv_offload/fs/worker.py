@@ -47,6 +47,14 @@ DEFAULT_MAX_THREADS = 400
 
 
 @dataclass(slots=True)
+class FileTiming:
+    """Start and end of a file operation in time.perf_counter() seconds."""
+
+    start: float
+    end: float
+
+
+@dataclass(slots=True)
 class _Transfer:
     job_id: int
     completions: list[IOCompletion]
@@ -119,7 +127,11 @@ class FSOffloadingWorker(OffloadingWorker):
                 backend stream. Never wait on it on the calling thread.
 
         Returns:
-            IOCompletions whose completion signals the I/O is done.
+            IOCompletions that signal when I/O is done. Each completion's
+            result() may return a FileTiming measured after ready_event.
+            If all completions return timings, the job spans the earliest
+            start to the latest end. Otherwise, timing runs from the end
+            of submission until get_finished() observes completion.
 
         """
 
@@ -169,13 +181,22 @@ class FSOffloadingWorker(OffloadingWorker):
         for job_id, t in self._transfers.items():
             if all(c.done() for c in t.completions):
                 success = True
+                timings: list[FileTiming] = []
                 for c in t.completions:
                     try:
-                        c.result()
+                        result = c.result()
                     except Exception:
                         logger.exception("I/O failed for job %d", job_id)
                         success = False
-                elapsed = time.perf_counter() - t.start_time
+                        continue
+                    if isinstance(result, FileTiming):
+                        timings.append(result)
+                if timings and len(timings) == len(t.completions):
+                    start = min(timing.start for timing in timings)
+                    end = max(timing.end for timing in timings)
+                    elapsed = end - start
+                else:
+                    elapsed = time.perf_counter() - t.start_time
                 results.append(
                     TransferResult(
                         job_id=t.job_id,
@@ -344,9 +365,11 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
             fn,
             path: str,
             ops: list[FileOp],
-        ):
+        ) -> FileTiming:
             event.synchronize()
-            return fn(path, ops)
+            start = time.perf_counter()
+            fn(path, ops)
+            return FileTiming(start, time.perf_counter())
 
         return [
             self._pool.submit(_do_io, ready_event, io_fn, path, ops)
