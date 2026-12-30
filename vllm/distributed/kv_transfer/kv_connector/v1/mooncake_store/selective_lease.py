@@ -142,14 +142,14 @@ class SelectiveLookupLease:
             if not self.kv_cache_groups[g_idx].prefix_cacheable:
                 continue
             mask = load_masks[g_idx]
-            store_block_size = db.store_layout.block_size
+            mask_block_size = self.kv_cache_groups[g_idx].block_size
             key_prefixes = self.lookup_key_prefixes[g_idx]
             for start, _, block_hash in db.process_tokens(
                 hit_length,
                 cast(list[BlockHash], block_hashes),
                 tail_key_boundary=tail_tokens.get(g_idx),
             ):
-                block_index = start // store_block_size
+                block_index = start // mask_block_size
                 if block_index >= len(mask) or not mask[block_index]:
                     continue
                 hash_hex = block_hash.hex()

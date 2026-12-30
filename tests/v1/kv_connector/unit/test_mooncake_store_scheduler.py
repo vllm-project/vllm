@@ -1597,6 +1597,14 @@ def test_partial_tail_follows_lookahead_checkpoint(
         == expected
     )
 
+    # At the same Mamba boundary, a single attention block cannot
+    # represent a packed Store object. Keep only the Mamba hand-off.
+    packed = MooncakeStoreCoordinator(
+        groups, 16, 4, num_hash_lookahead_tokens=num_lookahead, store_block_size=16
+    )
+    assert _partial_tail_non_mamba_puts(packed, req_meta, [16, 16]) == []
+    assert req_meta.boundary_puts == [BoundaryPut(1, 60, mamba_tail)]
+
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
@@ -2282,7 +2290,9 @@ def test_request_offload_limit_bounds_regular_and_checkpoint_stores(
         assert any(item.token_len_chunk == 160 for item in decode.requests)
 
 
-def _scheduled_save_case() -> tuple[
+def _scheduled_save_case(
+    store_block_size: int | None = None,
+) -> tuple[
     MooncakeStoreScheduler,
     BlockPool,
     list[KVCacheBlock],
@@ -2297,6 +2307,11 @@ def _scheduled_save_case() -> tuple[
         kv_transfer_config=KVTransferConfig(
             kv_connector="MooncakeStoreConnector",
             kv_role="kv_both",
+            kv_connector_extra_config=(
+                {}
+                if store_block_size is None
+                else {"store_block_size": store_block_size}
+            ),
         ),
     )
     kv_config = KVCacheConfig(
@@ -2460,3 +2475,17 @@ def test_new_request_save_does_not_count_scheduled_drafts(prompt_len):
         assert req_meta.token_ids == list(
             range(req_meta.token_ids_start, req_meta.token_len_chunk)
         )
+
+
+@pytest.mark.cpu_test
+def test_scheduler_pins_only_complete_packed_saves():
+    # A 32-token prefill fills two physical blocks, but only one 32-token key.
+    _, pool, blocks, meta = _scheduled_save_case(store_block_size=32)
+    assert [req.token_len_chunk for req in meta.requests] == [32]
+    pool.free_blocks(blocks)
+    assert [block.ref_cnt for block in blocks] == [1, 1]
+
+    _, pool, blocks, meta = _scheduled_save_case(store_block_size=64)
+    assert not meta.requests
+    pool.free_blocks(blocks)
+    assert [block.ref_cnt for block in blocks] == [0, 0]

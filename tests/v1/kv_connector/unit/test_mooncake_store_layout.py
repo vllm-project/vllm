@@ -812,3 +812,123 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
 
     assert sizes == [[8, 8, 8, 8]]
     assert _read_segments(addrs[0], sizes[0]) == bytes(range(32))
+
+
+def test_rank_local_packed_layout_non_contiguous_blocks_and_layer_ranges():
+    phys_bs, packed_bs = 16, 64
+    num_blocks = 12
+    layer_ranges = ((0, 2), (2, 4))
+    caches = [
+        torch.randint(0, 255, (num_blocks, 1, phys_bs, 8 + layer), dtype=torch.uint8)
+        for layer in range(4)
+    ]
+    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 4), store_namespace="@pack:64")
+    names = _layer_names(range(4))
+    range_of = {name: (0 if i < 2 else 1) for i, name in enumerate(names)}
+    layout = RankLocalStoreLayout(
+        phys_bs,
+        phys_bs,
+        _range_objects(metadata, layer_ranges, range_of),
+        packed_block_size=packed_bs,
+    )
+    layout.register_kv_caches(caches, num_blocks, layer_names=names)
+
+    assert layout.packed is True
+    assert layout.pack_factor == 4
+    assert layout.scratch_bytes() == 4 * phys_bs * (8 + 9 + 10 + 11)
+
+    # Non-contiguous out-of-order block IDs; blocks 0 and 11 act as canaries.
+    src_block_ids = [9, 2, 7, 4]
+    addrs, sizes, primary = layout.prepare_values(
+        [(0, 64), (0, 64)], src_block_ids, [0, 1]
+    )
+    assert primary == [9, 9]
+    assert layout.covered_block_ids([(0, 64), (0, 64)], src_block_ids) == [
+        [9, 2, 7, 4],
+        [9, 2, 7, 4],
+    ]
+
+    # Verify exact packed byte ordering for each layer range.
+    for shard_id, (l_start, l_end) in enumerate(layer_ranges):
+        expected = b"".join(
+            caches[layer][bid].contiguous().numpy().tobytes()
+            for bid in src_block_ids
+            for layer in range(l_start, l_end)
+        )
+        assert _read_segments(addrs[shard_id], sizes[shard_id]) == expected
+
+    # The two ranges can be written concurrently by a single batch GET.
+    scratch = torch.zeros(layout.scratch_bytes(), dtype=torch.uint8)
+    addrs, sizes, _ = layout.prepare_values(
+        [(0, 64), (0, 64)],
+        src_block_ids,
+        [0, 1],
+        skip_below_tokens=32,
+        scratch_sink_ptr=scratch.data_ptr(),
+    )
+    assert addrs[0][3] + sizes[0][3] <= addrs[1][0]
+    with pytest.raises(ValueError, match="complete"):
+        layout.prepare_values([(0, 32)], src_block_ids, [0])
+    with pytest.raises(ValueError, match="Missing physical blocks"):
+        layout.prepare_values([(0, 64)], src_block_ids[:-1], [0])
+
+
+def test_rank_local_packed_layout_skips_cached_and_null_subblocks_into_scratch_sink():
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    phys_bs, packed_bs = 16, 64
+    num_blocks = 10
+    cache = torch.zeros((num_blocks, 1, phys_bs, 8), dtype=torch.uint8)
+    # Mark locally cached blocks (3, 5) with canary values that must never change.
+    cache[3].fill_(0xAA)
+    cache[5].fill_(0xBB)
+    cache[0].fill_(0xCC)  # NULL_BLOCK_ID sentinel
+
+    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1), store_namespace="@pack:64")
+    names = _layer_names(range(1))
+    layout = RankLocalStoreLayout(
+        phys_bs,
+        phys_bs,
+        _range_objects(metadata, ((0, 1),), {names[0]: 0}),
+        packed_block_size=packed_bs,
+    )
+    layout.register_kv_caches([cache], num_blocks, layer_names=names)
+
+    # Two cached blocks, one null block and one live destination.
+    dst_block_ids = [3, 5, NULL_BLOCK_ID, 8]
+    with pytest.raises(ValueError, match="scratch_sink_ptr"):
+        layout.prepare_values([(0, 64)], dst_block_ids, [0], skip_below_tokens=32)
+
+    scratch = torch.zeros(layout.scratch_bytes(), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="scratch_sink_ptr"):
+        layout.prepare_values(
+            [(0, 64), (64, 128)],
+            [NULL_BLOCK_ID] * 8,
+            [0, 0],
+            scratch_sink_ptr=scratch.data_ptr(),
+        )
+    addrs, sizes, _ = layout.prepare_values(
+        [(0, 64)],
+        dst_block_ids,
+        [0],
+        skip_below_tokens=32,
+        scratch_sink_ptr=scratch.data_ptr(),
+    )
+    assert layout.covered_block_ids([(0, 64)], dst_block_ids, skip_below_tokens=32) == [
+        [8]
+    ]
+
+    # Simulate Mooncake scatter-gather RDMA GET writing 4 distinct sub-block payloads.
+    block_bytes = phys_bs * 8
+    payloads = [bytes([0x10 + i]) * block_bytes for i in range(4)]
+    assert len(addrs[0]) == 4 and sizes[0] == [block_bytes] * 4
+    # Disjoint scratch addresses for the 3 skipped sub-blocks.
+    assert len(set(addrs[0][:3])) == 3
+    for addr, size, data in zip(addrs[0], sizes[0], payloads, strict=True):
+        ctypes.memmove(addr, data, size)
+
+    # Only block 8 receives payload[3].
+    assert torch.all(cache[3] == 0xAA)
+    assert torch.all(cache[5] == 0xBB)
+    assert torch.all(cache[0] == 0xCC)
+    assert cache[8].contiguous().numpy().tobytes() == payloads[3]

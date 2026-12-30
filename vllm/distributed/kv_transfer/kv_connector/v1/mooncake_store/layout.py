@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, group_kernel_blocks
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -230,14 +231,34 @@ class RankLocalStoreLayout(StoreLayout):
         block_size: int,
         hash_block_size: int,
         range_objects: LayerRangeObjects,
+        packed_block_size: int | None = None,
     ) -> None:
         super().__init__(block_size, hash_block_size)
+        self.packed_block_size = (
+            block_size if packed_block_size is None else packed_block_size
+        )
+        if (
+            self.packed_block_size < block_size
+            or self.packed_block_size % block_size != 0
+        ):
+            raise ValueError(
+                f"packed_block_size ({self.packed_block_size}) must be a positive "
+                f"multiple of physical block_size ({block_size})"
+            )
+        self.pack_factor = self.packed_block_size // block_size
+        self.packed = self.pack_factor > 1
         self.range_objects = range_objects
         self._key_prefixes = [PoolKey.build_prefix(m) for m in range_objects.metadata]
         self._shard_ids = tuple(range(len(self._key_prefixes)))
         # Per range: block-0 addresses and block strides of its segments as
         # arrays, and their lengths.
         self._range_segments: list[tuple[np.ndarray, np.ndarray, list[int]]] = []
+
+    def scratch_bytes(self) -> int:
+        """One overlapping pack across all layer ranges per receive thread."""
+        return self.pack_factor * sum(
+            sum(lengths) for _, _, lengths in self._range_segments
+        )
 
     @property
     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
@@ -297,16 +318,49 @@ class RankLocalStoreLayout(StoreLayout):
                 )
             )
 
+    def covered_block_ids(
+        self,
+        chunks: Sequence[tuple[int, int]],
+        block_ids: list[int],
+        *,
+        skip_below_tokens: int = 0,
+    ) -> list[list[int]]:
+        """Only live destinations of a packed GET need invalidation on error."""
+        covered: list[list[int]] = []
+        for start, end in chunks:
+            b0 = start // self.block_size
+            bc = (end - start) // self.block_size
+            covered.append(
+                [
+                    bid
+                    for j in range(bc)
+                    if start + (j + 1) * self.block_size > skip_below_tokens
+                    and (bid := block_ids[b0 + j]) != NULL_BLOCK_ID
+                ]
+            )
+        return covered
+
     def prepare_values(
         self,
         chunks: Sequence[tuple[int, int]],
         block_ids: list[int],
         shard_ids: Sequence[StoreShardId],
+        *,
+        skip_below_tokens: int = 0,
+        scratch_sink_ptr: int = 0,
     ) -> tuple[list[list[int]], list[list[int]], list[int]]:
         if not chunks:
             return [], [], []
         if len(chunks) != len(shard_ids):
             raise ValueError("Each Store chunk must have one shard ID")
+        if self.packed:
+            return self._prepare_packed_values(
+                chunks,
+                block_ids,
+                shard_ids,
+                skip_below_tokens=skip_below_tokens,
+                scratch_sink_ptr=scratch_sink_ptr,
+            )
         n = len(chunks)
         starts = np.fromiter((c[0] for c in chunks), dtype=np.int64, count=n)
         spans = np.fromiter((c[1] for c in chunks), dtype=np.int64, count=n) - starts
@@ -333,6 +387,61 @@ class RankLocalStoreLayout(StoreLayout):
         if not all(addrs):
             raise ValueError("Store shard is not a layer range of this layout")
         return addrs, sizes, bids.tolist()
+
+    def _prepare_packed_values(
+        self,
+        chunks: Sequence[tuple[int, int]],
+        block_ids: list[int],
+        shard_ids: Sequence[StoreShardId],
+        *,
+        skip_below_tokens: int = 0,
+        scratch_sink_ptr: int = 0,
+    ) -> tuple[list[list[int]], list[list[int]], list[int]]:
+        starts, ends = np.asarray(chunks, dtype=np.int64).T
+        if np.any(starts % self.packed_block_size) or np.any(
+            ends - starts != self.packed_block_size
+        ):
+            raise ValueError(
+                f"Expected a complete {self.packed_block_size}-token Store pack"
+            )
+        # Keep one row per key. Gather only the source slices for this batch,
+        # not the whole block table on every incremental save.
+        first = starts // self.block_size
+        if np.any(first < 0) or np.any(first + self.pack_factor > len(block_ids)):
+            raise ValueError("Missing physical blocks for Store pack")
+        bids = np.asarray(
+            [block_ids[i : i + self.pack_factor] for i in first.tolist()],
+            dtype=np.int64,
+        )
+        skipped = bids == NULL_BLOCK_ID
+        if skip_below_tokens:
+            indices = first[:, None] + np.arange(self.pack_factor)
+            skipped |= indices < skip_below_tokens // self.block_size
+
+        shards = np.asarray(shard_ids, dtype=np.int64)
+        addrs: list[list[int]] = [[] for _ in chunks]
+        sizes: list[list[int]] = [[] for _ in chunks]
+        sink_offset = 0
+        sink_capacity = self.scratch_bytes() if scratch_sink_ptr else 0
+        for shard_id, (base, stride, lengths) in enumerate(self._range_segments):
+            rows = np.flatnonzero(shards == shard_id)
+            if not rows.size:
+                continue
+            # [key, physical block, layer segment] in block-major order.
+            addresses = base + (bids[rows, :, None] * stride).astype(np.uint64)
+            for row, subblock in np.argwhere(skipped[rows]):
+                if sink_offset + sum(lengths) > sink_capacity:
+                    raise ValueError("Insufficient scratch_sink_ptr for skipped blocks")
+                for segment, length in enumerate(lengths):
+                    addresses[row, subblock, segment] = scratch_sink_ptr + sink_offset
+                    sink_offset += length
+            flat = addresses.reshape(rows.size, -1)
+            for row, row_addrs in zip(rows.tolist(), flat.tolist(), strict=True):
+                addrs[row] = row_addrs
+                sizes[row] = lengths * self.pack_factor
+        if not all(addrs):
+            raise ValueError("Store shard is not a layer range of this layout")
+        return addrs, sizes, bids[:, 0].tolist()
 
 
 class TPShardedStoreLayout(StoreLayout):

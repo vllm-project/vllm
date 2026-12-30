@@ -629,3 +629,113 @@ def test_dsv4_five_group_store_lookup_round_trip():
         cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
     )
     assert hit == token_len
+
+
+@pytest.mark.cpu_test
+def test_coordinator_store_block_size_packs_small_groups_only():
+    groups = [
+        _group(["full_64"], _full(block_size=64)),
+        _group(["swa_64"], _swa(block_size=64, sliding_window=512)),
+        _group(["full_1024"], _full(block_size=1024)),
+        _group(["mamba"], _mamba(block_size=64)),
+    ]
+    coord = MooncakeStoreCoordinator(
+        groups,
+        scheduler_block_size=1024,
+        hash_block_size=64,
+        retention_interval=4096,
+        store_block_size=512,
+    )
+    assert coord.has_packed_groups is True
+    assert coord.physical_block_sizes == (64, 64, 1024, 64)
+    assert [g.block_size for g in coord.kv_cache_groups] == [512, 512, 1024, 64]
+    assert coord.lcm_block_size == 1024
+
+    token_len = 2048
+    hashes = _hashes(token_len // 64)
+    # The prompt ends before the first periodic SWA checkpoint. The last
+    # complete pack is reachable via the prompt replay boundary only.
+    store_masks = coord.store_mask(token_len, num_prompt_tokens=token_len + 1)
+    assert store_masks[1] == [False, False, False, True]
+    assert [g.block_size for g in groups] == [64, 64, 1024, 64]
+    exists: set[tuple[int, bytes]] = set()
+    for gid, (group, mask) in enumerate(
+        zip(coord.kv_cache_groups, store_masks, strict=True)
+    ):
+        group_hashes = chunk_hashes_for_block_size(hashes, 64, group.block_size)
+        for idx, block_hash in enumerate(group_hashes):
+            if mask is None or mask[idx]:
+                exists.add((gid, bytes(block_hash)))
+    # Mamba is offloaded via boundary checkpoints, not store_mask.
+    for h in hashes:
+        exists.add((3, bytes(h)))
+
+    masks, hit = coord.find_longest_cache_hit(
+        hashes,
+        max_length=token_len,
+        cached_block_pool=ExternalCachedBlockPool(64, exists),
+    )
+    assert hit == token_len
+    assert len(masks[0]) == token_len // 512
+    assert len(masks[1]) == token_len // 512
+    assert len(masks[2]) == token_len // 1024
+    # A hole in the first full-attention pack cannot be skipped.
+    exists.remove((0, bytes(hashes[7])))
+    _, hit = coord.find_longest_cache_hit(
+        hashes, token_len, ExternalCachedBlockPool(64, exists)
+    )
+    assert hit == 0
+
+
+@pytest.mark.cpu_test
+def test_coordinator_store_block_size_validation():
+    groups = [_group(["L0"], _full(block_size=64))]
+
+    # Invalid types / values
+    for bad in (0, -64, True, "512"):
+        with pytest.raises(ValueError, match="store_block_size"):
+            MooncakeStoreCoordinator(
+                groups,
+                scheduler_block_size=64,
+                hash_block_size=64,
+                store_block_size=bad,  # type: ignore[arg-type]
+            )
+
+    # Not divisible by hash_block_size / group block_size
+    with pytest.raises(ValueError, match="multiple of"):
+        MooncakeStoreCoordinator(
+            groups,
+            scheduler_block_size=64,
+            hash_block_size=64,
+            store_block_size=96,
+        )
+
+    # Retention interval not divisible by store_block_size
+    with pytest.raises(ValueError, match="prefix_cache_retention_interval"):
+        MooncakeStoreCoordinator(
+            groups,
+            scheduler_block_size=64,
+            hash_block_size=64,
+            retention_interval=256,
+            store_block_size=512,
+        )
+
+    # Partial hash hits are rejected when packing is active
+    with pytest.raises(ValueError, match="partial hash hits"):
+        MooncakeStoreCoordinator(
+            groups,
+            scheduler_block_size=64,
+            hash_block_size=64,
+            enable_partial_hash_hits=True,
+            store_block_size=512,
+        )
+
+    # store_block_size == physical block_size is a no-op (no packing)
+    noop = MooncakeStoreCoordinator(
+        groups,
+        scheduler_block_size=64,
+        hash_block_size=64,
+        store_block_size=64,
+    )
+    assert noop.has_packed_groups is False
+    assert noop.lcm_block_size == 64
