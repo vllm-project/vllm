@@ -117,168 +117,164 @@ def _fused_ag_permute_unpermute_rs_worker(
     torch.accelerator.set_device_index(device)
     init_test_distributed_environment(tp_size, 1, rank, distributed_init_port)
 
-    try:
-        tp_group = get_tp_group().device_group
-        total_tokens = TOKENS_PER_RANK * tp_size
-        manager = DeepSymmSPMoEManager(
-            tp_group=tp_group, max_tokens_per_rank=TOKENS_PER_RANK
-        )
+    tp_group = get_tp_group().device_group
+    total_tokens = TOKENS_PER_RANK * tp_size
+    manager = DeepSymmSPMoEManager(
+        tp_group=tp_group, max_tokens_per_rank=TOKENS_PER_RANK
+    )
 
-        dispatch_group_size = HIDDEN_SIZE if with_scale else None
-        sbuf = manager.get_sbuf(
+    dispatch_group_size = HIDDEN_SIZE if with_scale else None
+    sbuf = manager.get_sbuf(
+        hidden_size=HIDDEN_SIZE,
+        num_topk=TOP_K,
+        combine_reduce_type=torch.bfloat16,
+        dispatch_scale_dtype=torch.float32,
+        dispatch_group_size=dispatch_group_size,
+    )
+    # Same config key must reuse the exact same SymmBuffer instance.
+    assert (
+        manager.get_sbuf(
             hidden_size=HIDDEN_SIZE,
             num_topk=TOP_K,
             combine_reduce_type=torch.bfloat16,
             dispatch_scale_dtype=torch.float32,
             dispatch_group_size=dispatch_group_size,
         )
-        # Same config key must reuse the exact same SymmBuffer instance.
-        assert (
-            manager.get_sbuf(
-                hidden_size=HIDDEN_SIZE,
-                num_topk=TOP_K,
-                combine_reduce_type=torch.bfloat16,
-                dispatch_scale_dtype=torch.float32,
-                dispatch_group_size=dispatch_group_size,
-            )
-            is sbuf
+        is sbuf
+    )
+
+    # Deterministic global tensors sliced per rank so every rank can
+    # verify the gathered/reduced output against the exact reference.
+    global_hidden_bf16 = _make_seeded_tensor(
+        (total_tokens, HIDDEN_SIZE), 7, device, torch.bfloat16, scale=0.5
+    )
+    global_logits = _make_seeded_tensor(
+        (total_tokens, NUM_EXPERTS), 11, device, torch.float32, scale=1.0
+    )
+    global_weights, global_topk_ids = torch.topk(
+        F.softmax(global_logits, dim=-1), k=TOP_K, dim=-1
+    )
+    global_topk_ids = global_topk_ids.to(torch.int32)
+    global_weights = global_weights.to(torch.float32)
+
+    start = rank * TOKENS_PER_RANK
+    end = start + TOKENS_PER_RANK
+    topk_ids = global_topk_ids[start:end].contiguous()
+    topk_weights = global_weights[start:end].contiguous()
+
+    if with_scale:
+        global_hidden = global_hidden_bf16.to(torch.float8_e4m3fn)
+        global_scale = (
+            _make_seeded_tensor(
+                (total_tokens, 1), 13, device, torch.float32, scale=0.1
+            ).abs()
+            + 0.05
         )
-
-        # Deterministic global tensors sliced per rank so every rank can
-        # verify the gathered/reduced output against the exact reference.
-        global_hidden_bf16 = _make_seeded_tensor(
-            (total_tokens, HIDDEN_SIZE), 7, device, torch.bfloat16, scale=0.5
+        hidden_shard = global_hidden[start:end].contiguous()
+        scale_shard = global_scale[start:end].contiguous()
+        remapped = torch.empty(
+            (total_tokens * TOP_K, HIDDEN_SIZE),
+            dtype=hidden_shard.dtype,
+            device=device,
         )
-        global_logits = _make_seeded_tensor(
-            (total_tokens, NUM_EXPERTS), 11, device, torch.float32, scale=1.0
+        _, permuted_scale, handle = sbuf.allgather_local_permute_fusion_with_scale(
+            hidden_shard=hidden_shard,
+            topk_idx=topk_ids,
+            topk_weights=topk_weights,
+            num_experts=NUM_EXPERTS,
+            remap_hidden_states=remapped,
+            scale=scale_shard,
         )
-        global_weights, global_topk_ids = torch.topk(
-            F.softmax(global_logits, dim=-1), k=TOP_K, dim=-1
+        assert permuted_scale is not None
+    else:
+        global_hidden = global_hidden_bf16
+        global_scale = None
+        hidden_shard = global_hidden[start:end].contiguous()
+        remapped = torch.empty(
+            (total_tokens * TOP_K, HIDDEN_SIZE),
+            dtype=hidden_shard.dtype,
+            device=device,
         )
-        global_topk_ids = global_topk_ids.to(torch.int32)
-        global_weights = global_weights.to(torch.float32)
+        _, handle = sbuf.allgather_local_permute_fusion(
+            hidden_shard=hidden_shard,
+            topk_idx=topk_ids,
+            topk_weights=topk_weights,
+            num_experts=NUM_EXPERTS,
+            remap_hidden_states=remapped,
+        )
+        permuted_scale = None
 
-        start = rank * TOKENS_PER_RANK
-        end = start + TOKENS_PER_RANK
-        topk_ids = global_topk_ids[start:end].contiguous()
-        topk_weights = global_weights[start:end].contiguous()
+    assert int(handle.rows_per_expert.sum().item()) == total_tokens * TOP_K
+    scatter = handle.abs_scatter_idx.to(torch.long)
 
-        if with_scale:
-            global_hidden = global_hidden_bf16.to(torch.float8_e4m3fn)
-            global_scale = (
-                _make_seeded_tensor(
-                    (total_tokens, 1), 13, device, torch.float32, scale=0.1
-                ).abs()
-                + 0.05
-            )
-            hidden_shard = global_hidden[start:end].contiguous()
-            scale_shard = global_scale[start:end].contiguous()
-            remapped = torch.empty(
-                (total_tokens * TOP_K, HIDDEN_SIZE),
-                dtype=hidden_shard.dtype,
-                device=device,
-            )
-            _, permuted_scale, handle = sbuf.allgather_local_permute_fusion_with_scale(
-                hidden_shard=hidden_shard,
-                topk_idx=topk_ids,
-                topk_weights=topk_weights,
-                num_experts=NUM_EXPERTS,
-                remap_hidden_states=remapped,
-                scale=scale_shard,
-            )
-            assert permuted_scale is not None
-        else:
-            global_hidden = global_hidden_bf16
-            global_scale = None
-            hidden_shard = global_hidden[start:end].contiguous()
-            remapped = torch.empty(
-                (total_tokens * TOP_K, HIDDEN_SIZE),
-                dtype=hidden_shard.dtype,
-                device=device,
-            )
-            _, handle = sbuf.allgather_local_permute_fusion(
-                hidden_shard=hidden_shard,
-                topk_idx=topk_ids,
-                topk_weights=topk_weights,
-                num_experts=NUM_EXPERTS,
-                remap_hidden_states=remapped,
-            )
-            permuted_scale = None
-
-        assert int(handle.rows_per_expert.sum().item()) == total_tokens * TOP_K
-        scatter = handle.abs_scatter_idx.to(torch.long)
-
-        # Verify dispatch permutation: each (token, k) lands at scatter[t, k].
-        expected_remapped = global_hidden.unsqueeze(1).expand(-1, TOP_K, -1)
-        actual_remapped = remapped[scatter]
+    # Verify dispatch permutation: each (token, k) lands at scatter[t, k].
+    expected_remapped = global_hidden.unsqueeze(1).expand(-1, TOP_K, -1)
+    actual_remapped = remapped[scatter]
+    torch.testing.assert_close(
+        actual_remapped.to(torch.float32),
+        expected_remapped.to(torch.float32),
+        rtol=0,
+        atol=0,
+    )
+    if with_scale:
+        assert global_scale is not None and permuted_scale is not None
+        expected_scales = global_scale.unsqueeze(1).expand(-1, TOP_K, -1)
         torch.testing.assert_close(
-            actual_remapped.to(torch.float32),
-            expected_remapped.to(torch.float32),
-            rtol=0,
-            atol=0,
+            permuted_scale[scatter], expected_scales, rtol=0, atol=0
         )
-        if with_scale:
-            assert global_scale is not None and permuted_scale is not None
-            expected_scales = global_scale.unsqueeze(1).expand(-1, TOP_K, -1)
-            torch.testing.assert_close(
-                permuted_scale[scatter], expected_scales, rtol=0, atol=0
-            )
 
-        # Produce a rank-dependent expert output in BF16 and verify combine.
-        rank_factor = float(rank + 1) * 0.25
-        if with_scale:
-            assert permuted_scale is not None
-            expert_output = (
-                remapped.to(torch.float32) * permuted_scale * rank_factor
-            ).to(torch.bfloat16)
-        else:
-            expert_output = (remapped.to(torch.float32) * rank_factor).to(
-                torch.bfloat16
-            )
-
-        output = torch.empty(
-            (TOKENS_PER_RANK, HIDDEN_SIZE), dtype=torch.bfloat16, device=device
+    # Produce a rank-dependent expert output in BF16 and verify combine.
+    rank_factor = float(rank + 1) * 0.25
+    if with_scale:
+        assert permuted_scale is not None
+        expert_output = (remapped.to(torch.float32) * permuted_scale * rank_factor).to(
+            torch.bfloat16
         )
-        if use_recv_hook:
-            _, recv_hook = sbuf.unpermute_reducescatter_fusion(
-                expert_output=expert_output,
-                handle=handle,
-                output=output,
-                return_recv_hook=True,
-            )
-            # Simulate overlapped compute on the current stream before finish.
-            _ = torch.matmul(
-                global_hidden_bf16[:TOKENS_PER_RANK],
-                global_hidden_bf16[:TOKENS_PER_RANK].t(),
-            )
-            recv_hook()
-        else:
-            sbuf.unpermute_reducescatter_fusion(
-                expert_output=expert_output,
-                handle=handle,
-                output=output,
-            )
+    else:
+        expert_output = (remapped.to(torch.float32) * rank_factor).to(torch.bfloat16)
 
-        # Reference: sum over TP ranks of weighted expert outputs for this shard.
-        total_rank_factor = sum(float(r + 1) * 0.25 for r in range(tp_size))
-        if with_scale:
-            assert global_scale is not None
-            token_vals = (
-                global_hidden[start:end].to(torch.float32) * global_scale[start:end]
-            )
-        else:
-            token_vals = global_hidden[start:end].to(torch.float32)
-        expected_out = (
-            token_vals * topk_weights.sum(dim=-1, keepdim=True) * total_rank_factor
-        ).to(torch.bfloat16)
+    output = torch.empty(
+        (TOKENS_PER_RANK, HIDDEN_SIZE), dtype=torch.bfloat16, device=device
+    )
+    if use_recv_hook:
+        _, recv_hook = sbuf.unpermute_reducescatter_fusion(
+            expert_output=expert_output,
+            handle=handle,
+            output=output,
+            return_recv_hook=True,
+        )
+        # Simulate overlapped compute on the current stream before finish.
+        _ = torch.matmul(
+            global_hidden_bf16[:TOKENS_PER_RANK],
+            global_hidden_bf16[:TOKENS_PER_RANK].t(),
+        )
+        recv_hook()
+    else:
+        sbuf.unpermute_reducescatter_fusion(
+            expert_output=expert_output,
+            handle=handle,
+            output=output,
+        )
 
-        torch.testing.assert_close(output, expected_out, rtol=2e-2, atol=2e-2)
+    # Reference: sum over TP ranks of weighted expert outputs for this shard.
+    total_rank_factor = sum(float(r + 1) * 0.25 for r in range(tp_size))
+    if with_scale:
+        assert global_scale is not None
+        token_vals = (
+            global_hidden[start:end].to(torch.float32) * global_scale[start:end]
+        )
+    else:
+        token_vals = global_hidden[start:end].to(torch.float32)
+    expected_out = (
+        token_vals * topk_weights.sum(dim=-1, keepdim=True) * total_rank_factor
+    ).to(torch.bfloat16)
 
-        manager.destroy()
-        assert not manager._sbufs
-        dist.barrier(tp_group)
-    finally:
-        cleanup_dist_env_and_memory()
+    torch.testing.assert_close(output, expected_out, rtol=2e-2, atol=2e-2)
+
+    manager.destroy()
+    assert not manager._sbufs
+    dist.barrier(tp_group)
+    cleanup_dist_env_and_memory()
 
 
 @_SKIP_NO_XPU_DEEPSYMM
@@ -319,114 +315,112 @@ def _xpu_experts_apply_experts_worker(
     torch.accelerator.set_device_index(device)
     init_test_distributed_environment(tp_size, 1, rank, distributed_init_port)
 
-    try:
-        total_tokens = TOKENS_PER_RANK * tp_size
-        vllm_config = VllmConfig(
-            model_config=ModelConfig(dtype="bfloat16"),
-            parallel_config=ParallelConfig(tensor_parallel_size=tp_size),
-            scheduler_config=SchedulerConfig(
-                max_num_batched_tokens=total_tokens,
-                max_model_len=total_tokens,
-                is_encoder_decoder=False,
-            ),
-        )
-        with set_current_vllm_config(vllm_config), device:
-            layer = FusedMoEFactory(
-                num_experts=NUM_EXPERTS,
-                top_k=TOP_K,
-                hidden_size=HIDDEN_SIZE,
-                intermediate_size=INTERMEDIATE_SIZE,
-                params_dtype=torch.bfloat16,
-                renormalize=True,
-                prefix="model.layers.0.mlp.experts",
-            )
-
-        w13 = _make_seeded_tensor(
-            (NUM_EXPERTS, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE),
-            21,
-            device,
-            torch.bfloat16,
-        )
-        w2 = _make_seeded_tensor(
-            (NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE),
-            22,
-            device,
-            torch.bfloat16,
-        )
-        routed = layer.routed_experts
-        _load_bf16_moe_weights(routed, w13, w2)
-        layer._quant_method.process_weights_after_loading(routed)
-
-        moe_kernel = routed.quant_method.moe_kernel
-        fused_experts = moe_kernel.fused_experts if moe_kernel is not None else None
-        assert isinstance(fused_experts, XPUExperts)
-
-        global_hidden = _make_seeded_tensor(
-            (total_tokens, HIDDEN_SIZE), 23, device, torch.bfloat16, scale=0.5
-        )
-        global_logits = _make_seeded_tensor(
-            (total_tokens, NUM_EXPERTS), 24, device, torch.bfloat16, scale=1.0
-        )
-
-        with set_forward_context(None, vllm_config, num_tokens=total_tokens):
-            ref_full = layer(global_hidden, global_logits)
-
-        start = rank * TOKENS_PER_RANK
-        end = start + TOKENS_PER_RANK
-        hidden_shard = global_hidden[start:end].contiguous()
-        logits_shard = global_logits[start:end].contiguous()
-        topk_weights, topk_ids = layer.router.select_experts(
-            hidden_states=hidden_shard,
-            router_logits=logits_shard,
-            topk_indices_dtype=routed.quant_method.topk_indices_dtype,
-        )
-
-        tp_group = get_tp_group().device_group
-        manager = DeepSymmSPMoEManager(
-            tp_group=tp_group, max_tokens_per_rank=TOKENS_PER_RANK
-        )
-        sbuf = manager.get_sbuf(
-            hidden_size=HIDDEN_SIZE,
-            num_topk=TOP_K,
-            combine_reduce_type=torch.bfloat16,
-        )
-        remapped = torch.empty(
-            (total_tokens * TOP_K, HIDDEN_SIZE), dtype=torch.bfloat16, device=device
-        )
-        _, handle = sbuf.allgather_local_permute_fusion(
-            hidden_shard=hidden_shard,
-            topk_idx=topk_ids,
-            topk_weights=topk_weights,
+    total_tokens = TOKENS_PER_RANK * tp_size
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(dtype="bfloat16"),
+        parallel_config=ParallelConfig(tensor_parallel_size=tp_size),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=total_tokens,
+            max_model_len=total_tokens,
+            is_encoder_decoder=False,
+        ),
+    )
+    with set_current_vllm_config(vllm_config), device:
+        layer = FusedMoEFactory(
             num_experts=NUM_EXPERTS,
-            remap_hidden_states=remapped,
-            expert_map=routed.expert_map,
-        )
-        expert_output = torch.empty_like(remapped)
-        fused_experts.apply_experts(
-            output=expert_output,
-            hidden_states=remapped,
-            w1=routed.w13_weight,
-            w2=routed.w2_weight,
-            rows_per_expert=handle.rows_per_expert,
-            num_tokens=total_tokens,
-            topk=TOP_K,
-            activation=routed.activation,
-            expert_map=routed.expert_map,
-            a1q_scale=None,
-            a2_scale=fused_experts.a2_scale,
-        )
-        output = torch.empty_like(hidden_shard)
-        sbuf.unpermute_reducescatter_fusion(
-            expert_output=expert_output,
-            handle=handle,
-            output=output,
+            top_k=TOP_K,
+            hidden_size=HIDDEN_SIZE,
+            intermediate_size=INTERMEDIATE_SIZE,
+            params_dtype=torch.bfloat16,
+            renormalize=True,
+            prefix="model.layers.0.mlp.experts",
         )
 
-        torch.testing.assert_close(output, ref_full[start:end], rtol=2e-2, atol=2e-2)
-        manager.destroy()
-        dist.barrier(tp_group)
-    finally:
-        cleanup_dist_env_and_memory()
+    w13 = _make_seeded_tensor(
+        (NUM_EXPERTS, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE),
+        21,
+        device,
+        torch.bfloat16,
+    )
+    w2 = _make_seeded_tensor(
+        (NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE),
+        22,
+        device,
+        torch.bfloat16,
+    )
+    routed = layer.routed_experts
+    _load_bf16_moe_weights(routed, w13, w2)
+    layer._quant_method.process_weights_after_loading(routed)
+
+    moe_kernel = routed.quant_method.moe_kernel
+    fused_experts = moe_kernel.fused_experts if moe_kernel is not None else None
+    assert isinstance(fused_experts, XPUExperts)
+
+    global_hidden = _make_seeded_tensor(
+        (total_tokens, HIDDEN_SIZE), 23, device, torch.bfloat16, scale=0.5
+    )
+    global_logits = _make_seeded_tensor(
+        (total_tokens, NUM_EXPERTS), 24, device, torch.bfloat16, scale=1.0
+    )
+
+    with set_forward_context(None, vllm_config, num_tokens=total_tokens):
+        ref_full = layer(global_hidden, global_logits)
+
+    start = rank * TOKENS_PER_RANK
+    end = start + TOKENS_PER_RANK
+    hidden_shard = global_hidden[start:end].contiguous()
+    logits_shard = global_logits[start:end].contiguous()
+    topk_weights, topk_ids = layer.router.select_experts(
+        hidden_states=hidden_shard,
+        router_logits=logits_shard,
+        topk_indices_dtype=routed.quant_method.topk_indices_dtype,
+    )
+
+    tp_group = get_tp_group().device_group
+    manager = DeepSymmSPMoEManager(
+        tp_group=tp_group, max_tokens_per_rank=TOKENS_PER_RANK
+    )
+    sbuf = manager.get_sbuf(
+        hidden_size=HIDDEN_SIZE,
+        num_topk=TOP_K,
+        combine_reduce_type=torch.bfloat16,
+    )
+    remapped = torch.empty(
+        (total_tokens * TOP_K, HIDDEN_SIZE), dtype=torch.bfloat16, device=device
+    )
+    _, handle = sbuf.allgather_local_permute_fusion(
+        hidden_shard=hidden_shard,
+        topk_idx=topk_ids,
+        topk_weights=topk_weights,
+        num_experts=NUM_EXPERTS,
+        remap_hidden_states=remapped,
+        expert_map=routed.expert_map,
+    )
+    expert_output = torch.empty_like(remapped)
+    fused_experts.apply_experts(
+        output=expert_output,
+        hidden_states=remapped,
+        w1=routed.w13_weight,
+        w2=routed.w2_weight,
+        rows_per_expert=handle.rows_per_expert,
+        num_tokens=total_tokens,
+        topk=TOP_K,
+        activation=routed.activation,
+        expert_map=routed.expert_map,
+        a1q_scale=None,
+        a2_scale=fused_experts.a2_scale,
+    )
+    output = torch.empty_like(hidden_shard)
+    sbuf.unpermute_reducescatter_fusion(
+        expert_output=expert_output,
+        handle=handle,
+        output=output,
+    )
+
+    torch.testing.assert_close(output, ref_full[start:end], rtol=2e-2, atol=2e-2)
+    manager.destroy()
+    dist.barrier(tp_group)
+    cleanup_dist_env_and_memory()
 
 
 @_SKIP_NO_XPU_DEEPSYMM
@@ -477,149 +471,145 @@ def _sp_moe_module_worker(
     tp_comm = get_tp_group().device_communicator
     assert isinstance(tp_comm, XpuCommunicator)
 
-    try:
-        total_tokens = TOKENS_PER_RANK * tp_size
-        quant_config = (
-            Fp8Config(weight_block_size=[FP8_BLOCK_SIZE, FP8_BLOCK_SIZE])
-            if use_block_fp8
-            else None
+    total_tokens = TOKENS_PER_RANK * tp_size
+    quant_config = (
+        Fp8Config(weight_block_size=[FP8_BLOCK_SIZE, FP8_BLOCK_SIZE])
+        if use_block_fp8
+        else None
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(dtype="bfloat16"),
+        parallel_config=ParallelConfig(tensor_parallel_size=tp_size),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=total_tokens,
+            max_model_len=total_tokens,
+            is_encoder_decoder=False,
+        ),
+    )
+    with set_current_vllm_config(vllm_config), device:
+        gate = ReplicatedLinear(
+            HIDDEN_SIZE,
+            NUM_EXPERTS,
+            bias=False,
+            params_dtype=torch.bfloat16,
         )
-        vllm_config = VllmConfig(
-            model_config=ModelConfig(dtype="bfloat16"),
-            parallel_config=ParallelConfig(tensor_parallel_size=tp_size),
-            scheduler_config=SchedulerConfig(
-                max_num_batched_tokens=total_tokens,
-                max_model_len=total_tokens,
-                is_encoder_decoder=False,
-            ),
+        layer = FusedMoEFactory(
+            num_experts=NUM_EXPERTS,
+            top_k=TOP_K,
+            hidden_size=HIDDEN_SIZE,
+            intermediate_size=INTERMEDIATE_SIZE,
+            params_dtype=torch.bfloat16,
+            renormalize=True,
+            quant_config=quant_config,
+            routed_scaling_factor=routed_scaling_factor,
+            gate=gate,
+            prefix="model.layers.0.mlp.experts",
         )
-        with set_current_vllm_config(vllm_config), device:
-            gate = ReplicatedLinear(
-                HIDDEN_SIZE,
-                NUM_EXPERTS,
-                bias=False,
-                params_dtype=torch.bfloat16,
-            )
-            layer = FusedMoEFactory(
-                num_experts=NUM_EXPERTS,
-                top_k=TOP_K,
-                hidden_size=HIDDEN_SIZE,
-                intermediate_size=INTERMEDIATE_SIZE,
-                params_dtype=torch.bfloat16,
-                renormalize=True,
-                quant_config=quant_config,
-                routed_scaling_factor=routed_scaling_factor,
-                gate=gate,
-                prefix="model.layers.0.mlp.experts",
-            )
-            shared_experts = (
-                _ReplicatedSharedMLP(HIDDEN_SIZE, device)
-                if with_shared_experts
-                else None
-            )
-            sp_moe = DeepSymmSPMoE(
-                experts=layer,
-                shared_experts=shared_experts,
-                prefix="model.layers.0.mlp",
-            )
+        shared_experts = (
+            _ReplicatedSharedMLP(HIDDEN_SIZE, device) if with_shared_experts else None
+        )
+        sp_moe = DeepSymmSPMoE(
+            experts=layer,
+            shared_experts=shared_experts,
+            prefix="model.layers.0.mlp",
+        )
 
-        gate.weight.data.copy_(
+    gate.weight.data.copy_(
+        _make_seeded_tensor(
+            tuple(gate.weight.shape), 31, device, torch.bfloat16, scale=0.2
+        )
+    )
+    routed = layer.routed_experts
+    if use_block_fp8:
+        w13 = _make_seeded_tensor(
+            (NUM_EXPERTS, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE),
+            32,
+            device,
+            torch.float8_e4m3fn,
+            scale=1.0,
+        )
+        w2 = _make_seeded_tensor(
+            (NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE),
+            33,
+            device,
+            torch.float8_e4m3fn,
+            scale=1.0,
+        )
+        w13_scale = (
             _make_seeded_tensor(
-                tuple(gate.weight.shape), 31, device, torch.bfloat16, scale=0.2
-            )
+                (
+                    NUM_EXPERTS,
+                    (2 * INTERMEDIATE_SIZE) // FP8_BLOCK_SIZE,
+                    HIDDEN_SIZE // FP8_BLOCK_SIZE,
+                ),
+                34,
+                device,
+                torch.float32,
+                scale=0.05,
+            ).abs()
+            + 0.01
         )
-        routed = layer.routed_experts
-        if use_block_fp8:
-            w13 = _make_seeded_tensor(
-                (NUM_EXPERTS, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE),
-                32,
+        w2_scale = (
+            _make_seeded_tensor(
+                (
+                    NUM_EXPERTS,
+                    HIDDEN_SIZE // FP8_BLOCK_SIZE,
+                    INTERMEDIATE_SIZE // FP8_BLOCK_SIZE,
+                ),
+                35,
                 device,
-                torch.float8_e4m3fn,
-                scale=1.0,
-            )
-            w2 = _make_seeded_tensor(
-                (NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE),
-                33,
-                device,
-                torch.float8_e4m3fn,
-                scale=1.0,
-            )
-            w13_scale = (
-                _make_seeded_tensor(
-                    (
-                        NUM_EXPERTS,
-                        (2 * INTERMEDIATE_SIZE) // FP8_BLOCK_SIZE,
-                        HIDDEN_SIZE // FP8_BLOCK_SIZE,
-                    ),
-                    34,
-                    device,
-                    torch.float32,
-                    scale=0.05,
-                ).abs()
-                + 0.01
-            )
-            w2_scale = (
-                _make_seeded_tensor(
-                    (
-                        NUM_EXPERTS,
-                        HIDDEN_SIZE // FP8_BLOCK_SIZE,
-                        INTERMEDIATE_SIZE // FP8_BLOCK_SIZE,
-                    ),
-                    35,
-                    device,
-                    torch.float32,
-                    scale=0.05,
-                ).abs()
-                + 0.01
-            )
-            _load_block_fp8_moe_weights(routed, w13, w13_scale, w2, w2_scale)
-        else:
-            w13 = _make_seeded_tensor(
-                (NUM_EXPERTS, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE),
-                32,
-                device,
-                torch.bfloat16,
-            )
-            w2 = _make_seeded_tensor(
-                (NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE),
-                33,
-                device,
-                torch.bfloat16,
-            )
-            _load_bf16_moe_weights(routed, w13, w2)
-        layer._quant_method.process_weights_after_loading(routed)
-
-        # Initialize via init_sp_moes helper (mirrors model post-load hook).
-        container = nn.Module()
-        container.sp_moe = sp_moe  # type: ignore[assignment]
-        init_sp_moes(container)
-        assert tp_comm.sp_moe_manager is not None
-        assert sp_moe._manager is tp_comm.sp_moe_manager
-
-        global_hidden = _make_seeded_tensor(
-            (total_tokens, HIDDEN_SIZE), 36, device, torch.bfloat16, scale=0.5
+                torch.float32,
+                scale=0.05,
+            ).abs()
+            + 0.01
         )
-        start = rank * TOKENS_PER_RANK
-        end = start + TOKENS_PER_RANK
-        hidden_shard = global_hidden[start:end].contiguous()
-
-        with set_forward_context(None, vllm_config, num_tokens=TOKENS_PER_RANK):
-            actual = sp_moe(hidden_shard)
-
-        with set_forward_context(None, vllm_config, num_tokens=total_tokens):
-            global_logits, _ = gate(global_hidden)
-            ref_routed = layer(global_hidden, global_logits)[start:end]
-        expected = (
-            ref_routed + shared_experts(hidden_shard)
-            if shared_experts is not None
-            else ref_routed
+        _load_block_fp8_moe_weights(routed, w13, w13_scale, w2, w2_scale)
+    else:
+        w13 = _make_seeded_tensor(
+            (NUM_EXPERTS, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE),
+            32,
+            device,
+            torch.bfloat16,
         )
+        w2 = _make_seeded_tensor(
+            (NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE),
+            33,
+            device,
+            torch.bfloat16,
+        )
+        _load_bf16_moe_weights(routed, w13, w2)
+    layer._quant_method.process_weights_after_loading(routed)
 
-        tol = 5e-2 if use_block_fp8 else 2e-2
-        torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
-        dist.barrier(get_tp_group().device_group)
-    finally:
-        cleanup_dist_env_and_memory()
+    # Initialize via init_sp_moes helper (mirrors model post-load hook).
+    container = nn.Module()
+    container.sp_moe = sp_moe  # type: ignore[assignment]
+    init_sp_moes(container)
+    assert tp_comm.sp_moe_manager is not None
+    assert sp_moe._manager is tp_comm.sp_moe_manager
+
+    global_hidden = _make_seeded_tensor(
+        (total_tokens, HIDDEN_SIZE), 36, device, torch.bfloat16, scale=0.5
+    )
+    start = rank * TOKENS_PER_RANK
+    end = start + TOKENS_PER_RANK
+    hidden_shard = global_hidden[start:end].contiguous()
+
+    with set_forward_context(None, vllm_config, num_tokens=TOKENS_PER_RANK):
+        actual = sp_moe(hidden_shard)
+
+    with set_forward_context(None, vllm_config, num_tokens=total_tokens):
+        global_logits, _ = gate(global_hidden)
+        ref_routed = layer(global_hidden, global_logits)[start:end]
+    expected = (
+        ref_routed + shared_experts(hidden_shard)
+        if shared_experts is not None
+        else ref_routed
+    )
+
+    tol = 5e-2 if use_block_fp8 else 2e-2
+    torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+    dist.barrier(get_tp_group().device_group)
+    cleanup_dist_env_and_memory()
 
     # XpuCommunicator.destroy() must deterministically clear sp_moe_manager.
     assert tp_comm.sp_moe_manager is None
