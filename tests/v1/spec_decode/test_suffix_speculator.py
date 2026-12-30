@@ -152,6 +152,7 @@ def test_local_bounded_scan_and_early_exit():
         _set(rs, 0, toks[:1], toks[1:])
         drafts, nv = _propose(spec, rs, [0], ub=[ub, 0, 0, 0])
         assert drafts[0, : nv[0]].tolist() == exp
+    assert int(spec.scratch[0, 4]) > 0  # out-of-range block was skipped
     for depth in (3, 6):
         spec, rs = _make(4, depth, 1, 128, corpus_tokens=0)
         s = list(range(10, 10 + depth))
