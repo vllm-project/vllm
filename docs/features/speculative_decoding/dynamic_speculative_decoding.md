@@ -69,7 +69,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 ```
 
-## Variable-length decode fallback for MTP and DSpark
+## Variable-length decode fallback
 
 With the V2 GPU model runner, set `enable_dynamic_sd_varlen` in the
 speculative config to try a FULL decode graph when a batch mixes query
@@ -87,8 +87,12 @@ step switches to one draft per request.
 }
 ```
 
-For a model with a built-in DSpark drafter, set `"method": "dspark"`
-and use the same schedule and fallback flag. The option defaults to false.
+The same option works with dynamic DSpark, DFlash and DFly. Keep the
+method and draft checkpoint settings for your model and add the schedule
+and fallback flag shown above. The fallback only changes target verification
+graph selection. It does not change the draft block size.
+
+The option defaults to false.
 It requires separate FULL decode graphs and variable-length support across
 the target model. When adaptive verification is enabled, its existing
 graph selection takes precedence over this fallback. Uniform graphs take

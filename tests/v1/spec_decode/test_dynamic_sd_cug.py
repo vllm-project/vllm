@@ -514,7 +514,7 @@ def test_dynamic_sd_varlen_dispatch(monkeypatch, enable):
         )
 
 
-@pytest.mark.parametrize("method", ["mtp", "dspark"])
+@pytest.mark.parametrize("method", ["mtp", "dspark", "dflash", "dfly"])
 def test_dynamic_sd_varlen_opt_in(method):
     from vllm.config import SpeculativeConfig
 
@@ -534,7 +534,7 @@ def test_dynamic_sd_varlen_opt_in(method):
     assert not enabled(spec)
 
 
-@pytest.mark.parametrize("method", ["eagle", "dflash", "dfly"])
+@pytest.mark.parametrize("method", ["eagle", "eagle3", "draft_model"])
 def test_dynamic_sd_varlen_unsupported_method(method):
     from vllm.config import SpeculativeConfig
 
