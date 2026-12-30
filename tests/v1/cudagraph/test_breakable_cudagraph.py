@@ -211,7 +211,7 @@ def test_mla_pcp_gather_replays_with_step_split(monkeypatch, cuda_capture_stream
     layer.layer_name = "layer"
     layer.use_pcp = True
     layer.pcp_shard_decode_requests = False
-    step = {"metadata": SimpleNamespace(num_decode_tokens=2)}
+    step = {"metadata": SimpleNamespace(num_decode_tokens=2, pcp_partitioned=True)}
     monkeypatch.setattr(
         mla_attention,
         "get_attention_context",
@@ -236,7 +236,7 @@ def test_mla_pcp_gather_replays_with_step_split(monkeypatch, cuda_capture_stream
         cache.index_copy_(0, rows, out_kv_c)
     assert cap.num_eager_breaks == 1
 
-    step["metadata"] = SimpleNamespace(num_decode_tokens=1)
+    step["metadata"] = SimpleNamespace(num_decode_tokens=1, pcp_partitioned=True)
     kv_c.copy_(torch.tensor([[5.0], [6.0]]))
     cache.zero_()
     cap.replay()

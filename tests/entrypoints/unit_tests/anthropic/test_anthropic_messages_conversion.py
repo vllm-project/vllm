@@ -1474,6 +1474,44 @@ class TestDetectMergeInlineSystem:
     3. No template provided → safe default: merge
     """
 
+    @pytest.mark.asyncio
+    async def test_server_template_merges_inline_system_and_keeps_kwargs(self):
+        from tests.config_utils import create_test_vllm_config
+        from vllm.renderers.hf import HfRenderer
+        from vllm.renderers.online_renderer import OnlineRenderer
+        from vllm.tokenizers import get_tokenizer
+
+        tokenizer = get_tokenizer("vllm/tiny-random-LlamaForCausalLM")
+        renderer = HfRenderer(create_test_vllm_config(), tokenizer)
+        template = Q35_TEMPLATE + (
+            "{% for m in messages %}{{ m.role }} {% endfor %}{{ suffix }}"
+        )
+        renderer.set_chat_template_config(
+            ChatTemplateConfig(chat_template=template, trust_request_chat_template=True)
+        )
+        online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
+        request = _make_request(
+            [
+                {"role": "user", "content": "Hello"},
+                {"role": "system", "content": "Reminder"},
+                {"role": "user", "content": "Continue"},
+            ],
+            chat_template_kwargs={"suffix": "done"},
+        )
+        try:
+            merge = AnthropicServingMessages._should_merge_inline_system(online)
+            chat_request = _convert(request, merge_inline_system=merge)
+            result = await online.render_chat(chat_request)
+        finally:
+            renderer.shutdown()
+
+        assert isinstance(result, tuple)
+        _, (prompt,) = result
+        assert prompt["type"] == "token"
+        assert prompt["prompt_token_ids"] == tokenizer.encode(
+            "system user user done", add_special_tokens=False
+        )
+
     def test_qwen_template_requires_merge(self):
         """Template with loop.first guard rejects mid-conversation system."""
         assert (
@@ -1572,7 +1610,11 @@ class TestDetectMergeInlineSystem:
         config = ChatTemplateConfig(
             chat_template="custom",
             chat_template_content_format="string",
-            default_chat_template_kwargs={"thinking": False},
+            default_chat_template_kwargs={
+                "thinking": False,
+                "add_generation_prompt": False,
+                "continue_final_message": True,
+            },
         )
         renderer = MagicMock(chat_template_config=config)
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
@@ -1590,6 +1632,7 @@ class TestDetectMergeInlineSystem:
         assert params.chat_template_kwargs == {
             "thinking": False,
             "add_generation_prompt": True,
+            "continue_final_message": False,
         }
 
     def test_non_jinja_merge_warning_omits_chat_template_hint(self, monkeypatch):
@@ -1598,7 +1641,7 @@ class TestDetectMergeInlineSystem:
 
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
-        renderer = MagicMock(chat_template_config=None)
+        renderer = MagicMock(chat_template_config=ChatTemplateConfig())
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
             renderer
         )
@@ -1977,7 +2020,7 @@ class TestToolUseStopReason:
 
 class TestClientErrorResponses:
     @staticmethod
-    def _make_api_app(handler: MagicMock):
+    def _make_api_app(handler: MagicMock | None = None):
         app = FastAPI()
         attach_router(app)
         app.state.args = Namespace(log_error_stack=False)
@@ -2004,6 +2047,24 @@ class TestClientErrorResponses:
         with pytest.raises(ValidationError) as exc_info:
             _StubRequest(stop=["a"] * 6)
         return exc_info.value
+
+    @pytest.mark.parametrize("suffix", ["", "/count_tokens", "/render"])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_rejects_chat_template_override(self, suffix, nested):
+        from vllm.entrypoints.scale_out.render.api_router import router
+
+        app = self._make_api_app()
+        app.include_router(router)
+        body = self._request_body()
+        if suffix == "/count_tokens":
+            del body["max_tokens"]
+        override = {"chat_template": "{{ messages }}"}
+        body.update({"chat_template_kwargs": override} if nested else override)
+        with TestClient(app) as client:
+            response = client.post(f"/v1/messages{suffix}", json=body)
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "chat_template" in response.json()["error"]["message"]
 
     def test_validation_error_returns_bad_request(self):
         """A pydantic ValidationError during Anthropic->OpenAI conversion is
@@ -2464,6 +2525,61 @@ class TestProbeDisabledThinkingEffort:
             [{"role": "user", "content": "Hello"}], thinking={"type": "disabled"}
         )
         return await resolver.resolve_for(request)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("render", "configured", "expected"),
+        [
+            pytest.param(lambda effort: [1], "auto", "none", id="template ignores it"),
+            pytest.param(lambda effort: [1], "low", "none", id="explicit, ignored"),
+            pytest.param(
+                lambda effort: [0] if effort == "none" else [1],
+                "auto",
+                "none",
+                id="template honours none",
+            ),
+            pytest.param(
+                lambda effort: [9] if effort in ("none", "max") else [1],
+                "auto",
+                "low",
+                id="none renders as max",
+            ),
+            pytest.param(
+                lambda effort: [0] if effort == "none" else [1],
+                "high",
+                "high",
+                id="explicit, honoured",
+            ),
+        ],
+    )
+    async def test_rendered_effort_is_none_unless_the_prompt_differs(
+        self, render, configured, expected
+    ):
+        """The render fingerprint records this value. Two servers that render
+        disabled thinking alike must report the same one, whichever effort each
+        uses; a frontend without this option always uses `none`."""
+        renderer = MagicMock()
+        renderer.model_config.is_encoder_decoder = False
+        renderer.render_chat = AsyncMock(
+            side_effect=lambda req: (
+                [],
+                [{"prompt_token_ids": render(req.reasoning_effort)}],
+            )
+        )
+        resolver = DisabledThinkingEffortResolver(renderer, configured)
+
+        assert await resolver.rendered_effort() == expected
+
+    @pytest.mark.asyncio
+    async def test_rendered_effort_is_none_when_no_prompt_renders(self):
+        """A model without a chat template renders no chat prompt, so the
+        option cannot change one."""
+        renderer = MagicMock()
+        renderer.render_chat = AsyncMock(side_effect=ValueError("no chat template"))
+
+        assert (
+            await DisabledThinkingEffortResolver(renderer).rendered_effort() == "none"
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("expected_effort", ["low", "none"])

@@ -165,6 +165,9 @@ class ClientRole:
         # Per-request progress deadlines. Only newly resolved probes extend
         # them; additional keys and repeated scheduler polls do not.
         self._lookup_deadlines: dict[str, float] = {}
+        # kv_request_ids whose probes a response resolved since the last drain.
+        # The manager refreshes each one's lookup before the next engine step.
+        self._resolved_lookups: list[str] = []
         # An abort still owes an ack if TransferDone arrived first.
         # Retain its original abort time after releasing the load.
         self._pending_abort_acks: dict[tuple[str, int], float] = {}
@@ -613,10 +616,18 @@ class ClientRole:
             if key in st.probes:
                 progressed |= st.probes[key] is None
                 st.probes[key] = hit
+        if progressed:
+            self._resolved_lookups.append(kv_request_id)
         if all(hit is not None for hit in st.probes.values()):
             self._lookup_deadlines.pop(kv_request_id, None)
         elif progressed:
             self._lookup_deadlines[kv_request_id] = time.monotonic() + _LOOKUP_TIMEOUT_S
+
+    def take_resolved_lookups(self) -> list[str]:
+        """Drain kv_request_ids whose probes a response just resolved."""
+        resolved = self._resolved_lookups
+        self._resolved_lookups = []
+        return resolved
 
     def collect_results(self) -> list[LoadResult]:
         """Walk load timeouts and drain completed loads.

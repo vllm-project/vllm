@@ -1,12 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use llm_multimodal::{EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry};
+use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
+use llm_multimodal::{
+    EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry, TokenId,
+};
 
 use super::MmModality;
+
+/// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
+/// for its own specs.
+#[easy_ext::ext(ModelMetadataExt)]
+pub(crate) impl ModelMetadata<'_> {
+    fn token_id(&self, token: &str) -> RegistryResult<TokenId> {
+        self.tokenizer.token_to_id(token).map(|id| id as TokenId).ok_or_else(|| {
+            ModelRegistryError::TokenNotFound {
+                token: token.to_string(),
+            }
+        })
+    }
+
+    /// `text` encoded on its own, failing rather than splicing nothing.
+    fn encode_plain(&self, spec: &'static str, text: &str) -> RegistryResult<Vec<TokenId>> {
+        let ids = self.tokenizer.encode_text(text).ok_or_else(|| {
+            ModelRegistryError::TextEncodingFailed {
+                spec,
+                text: text.to_string(),
+            }
+        })?;
+        Ok(ids.into_iter().map(|id| id as TokenId).collect())
+    }
+
+    fn config_u32(&self, path: &[&str]) -> Option<u32> {
+        let value = path.iter().try_fold(self.config, |value, key| value.get(*key))?;
+        value.as_u64().map(|v| v as u32)
+    }
+
+    fn config_model_type(&self) -> Option<&str> {
+        self.config.get("model_type")?.as_str()
+    }
+}
 
 /// Model-specific multimodal facts: processor specs consulted before the
 /// `llm-multimodal` registry, model type aliases, and default item limits.
@@ -20,6 +56,14 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
+    /// Video metadata the model reads under another key than the processor
+    /// writes, by checkpoint `model_type`: processor key → model key.
+    renamed_video_metadata: HashMap<String, HashMap<String, String>>,
+    /// Config fields of the `(start, end)` tokens a video replacement takes the
+    /// place of together with the placeholder, by checkpoint `model_type`.
+    video_wrappers: HashMap<String, (String, String)>,
+    /// Checkpoint `model_type`s whose images are preprocessed one by one.
+    separate_images: HashSet<String>,
 }
 
 impl MultimodalRegistry {
@@ -52,6 +96,37 @@ impl MultimodalRegistry {
     ) -> &mut Self {
         (self.default_item_limits.entry(model_type.to_string()).or_default())
             .insert(modality, limit);
+        self
+    }
+
+    /// Send the video metadata the processor writes as `key` under `model_key`,
+    /// kept on the CPU, to a checkpoint whose config `model_type` is
+    /// `model_type`.
+    pub fn rename_video_metadata(
+        &mut self,
+        model_type: &str,
+        key: &str,
+        model_key: &str,
+    ) -> &mut Self {
+        (self.renamed_video_metadata.entry(model_type.to_string()).or_default())
+            .insert(key.to_string(), model_key.to_string());
+        self
+    }
+
+    /// For a checkpoint whose config `model_type` is `model_type`, replace a
+    /// video placeholder together with the tokens the config fields `start` and
+    /// `end` name where they surround it, and alone elsewhere.
+    pub fn replace_video_wrapper(&mut self, model_type: &str, start: &str, end: &str) -> &mut Self {
+        self.video_wrappers
+            .insert(model_type.to_string(), (start.to_string(), end.to_string()));
+        self
+    }
+
+    /// Preprocess the images of a request one by one for a checkpoint whose
+    /// config `model_type` is `model_type`: its processor pads a batch to the
+    /// largest image, and the model takes each image at its own size.
+    pub fn preprocess_images_separately(&mut self, model_type: &str) -> &mut Self {
+        self.separate_images.insert(model_type.to_string());
         self
     }
 
@@ -102,6 +177,36 @@ impl MultimodalRegistry {
         let model_type = metadata.config_model_type()?;
         self.default_item_limits.get(model_type)?.get(&modality).copied()
     }
+
+    /// The model keys of the video metadata a loaded model reads under another
+    /// name, by processor key.
+    pub(crate) fn renamed_video_metadata(
+        &self,
+        metadata: &ModelMetadata<'_>,
+    ) -> HashMap<String, String> {
+        metadata
+            .config_model_type()
+            .and_then(|model_type| self.renamed_video_metadata.get(model_type))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The `(start, end)` tokens a loaded model's video replacement takes the
+    /// place of together with the placeholder, if any.
+    pub(crate) fn video_wrapper(&self, metadata: &ModelMetadata<'_>) -> Option<(u32, u32)> {
+        let (start, end) = self.video_wrappers.get(metadata.config_model_type()?)?;
+        Some((
+            metadata.config_u32(&[start.as_str()])?,
+            metadata.config_u32(&[end.as_str()])?,
+        ))
+    }
+
+    /// Whether a loaded model's images are preprocessed one by one.
+    pub(crate) fn preprocesses_images_separately(&self, metadata: &ModelMetadata<'_>) -> bool {
+        metadata
+            .config_model_type()
+            .is_some_and(|model_type| self.separate_images.contains(model_type))
+    }
 }
 
 #[cfg(test)]
@@ -115,7 +220,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use super::MultimodalRegistry;
+    use super::{ModelMetadataExt, MultimodalRegistry};
     use crate::multimodal::MmModality;
     use crate::multimodal::models::test_helpers::TestTokenizer;
 

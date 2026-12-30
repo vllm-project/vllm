@@ -5,9 +5,9 @@ use std::time::Instant;
 
 use futures::{Stream, StreamExt};
 
-use super::streaming::StreamedResponseHandler;
+use super::streaming::{StreamedResponseHandler, sse_data};
 use super::{
-    ChatChunk, NO_VALID_CHUNK_ERROR, RequestFuncInput, RequestFuncOutput, build_headers,
+    ChatChunk, RequestFuncInput, RequestFuncOutput, build_headers, finish_stream,
     update_server_metrics,
 };
 use crate::error::Result;
@@ -88,6 +88,8 @@ where
     let mut most_recent_timestamp = st;
     let mut generated_text = String::new();
     let mut first_token_received = false;
+    let mut saw_done = false;
+    let mut error = None;
 
     while let Some(chunk_result) = stream.next().await {
         let chunk_bytes = match chunk_result {
@@ -104,20 +106,26 @@ where
             // Take the data: line of each event, which may carry other
             // fields (Dynamo sends "event: message\ndata: {...}").
             // Comments and other events without data are skipped.
-            let Some(chunk) = message.lines().find_map(|l| l.strip_prefix("data: ")) else {
+            let Some(chunk) = sse_data(message) else {
                 continue;
             };
 
             if chunk == "[DONE]" {
+                saw_done = true;
                 continue;
             }
 
             let timestamp = Instant::now();
 
-            let data: ChatChunk = match serde_json::from_str(chunk) {
+            let data: ChatChunk = match serde_json::from_str(&chunk) {
                 Ok(d) => d,
                 Err(_) => continue,
             };
+
+            if let Some(e) = data.stream_error.message(chunk) {
+                error = Some(e);
+                continue;
+            }
 
             update_server_metrics(output, data.metrics.as_ref());
 
@@ -151,13 +159,8 @@ where
         }
     }
 
-    if first_token_received {
-        output.success = true;
-    } else {
-        output.success = false;
-        output.error = NO_VALID_CHUNK_ERROR.to_string();
-    }
     output.generated_text = generated_text;
+    finish_stream(output, error, first_token_received, saw_done);
     output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
 }
 
@@ -309,6 +312,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::backends::NO_VALID_CHUNK_ERROR;
 
     fn mm_input() -> RequestFuncInput {
         let frag: Arc<str> =

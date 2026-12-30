@@ -54,7 +54,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
-from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
+from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
@@ -107,6 +107,17 @@ def _rank_load_imbalance(
         return 1.0
 
     return (loads_per_rank.max(dim=1).values.sum() / mean_load).item()
+
+
+def _planning_stats(
+    window: torch.Tensor,
+    topology: tuple[int, int, int, int],
+    prefill: torch.Tensor | None,
+) -> EplbStats:
+    """Planning input; `topology` is (replicas, groups, nodes, GPUs)."""
+    if prefill is None:
+        return EplbStats(window, *topology)
+    return PhasedEplbStats(window, *topology, prefill)
 
 
 def _initial_physical_to_logical_map(model: MixtureOfExperts) -> torch.Tensor | None:
@@ -405,7 +416,11 @@ class EplbState:
         Different from `expert_rearrangement_step`, 
         each EP rank may have its own `expert_load_window_step`.
         """
-        self.expert_load_window_size: int = 0
+        eplb_config = parallel_config.eplb_config
+        # Only rearrangement reads the window; a static placement keeps one step.
+        self.expert_load_window_size: int = (
+            eplb_config.window_size if eplb_config.rebalance else 1
+        )
         """
         Size of the expert load sliding window.
         This is a constant and is taken from the config.
@@ -435,6 +450,13 @@ class EplbState:
         """
         self._should_record_value: bool | None = None
         """Last value written to `should_record_tensor`."""
+        self.step_has_prefill: bool = False
+        """Whether the coming step schedules prefill tokens on this rank."""
+        self.expert_load_window_has_prefill = torch.zeros(
+            self.expert_load_window_size, dtype=torch.bool
+        )
+        """Per load-window slot, whether its step scheduled prefill tokens on
+        this rank (CPU)."""
         self._pending_balancedness: deque[
             tuple[int, torch.Event, list[tuple[str, str, torch.Tensor]]]
         ] = deque()
@@ -448,20 +470,31 @@ class EplbState:
         """
         Event to signal when a new rearrangement is needed for the async thread.
         """
+        self.rearrange_epoch = 0
+        self.rearrange_cpu_group: ProcessGroup | None = None
         self.ft_reset_epoch: int = 0
         """
-        Incremented by FT recovery (reset_eplb_async_state). The async worker
-        snapshots it when a transfer cycle starts; a change in the value means
-        a recovery happened, so the cycle is abandoned.
+        Incremented by FT recovery (reset_eplb_async_state). rearrange()
+        snapshots it when it signals the async worker; a change in the value
+        means a recovery happened, so the cycle is abandoned.
         """
         self.async_worker: threading.Thread | None = None
         """
         Background thread handling async transfers.
         """
         self.async_worker_stop = threading.Event()
-        self.async_worker_error: Exception | None = None
+        self.async_worker_fatal_error: Exception | None = None
         """
-        Exception that stopped the async worker thread, if any.
+        Exception that ended the async worker thread. Nothing restarts the
+        thread, so the error is never cleared: step() raises on every rank at
+        each rearrangement, also after an FT retry.
+        """
+        self.async_worker_recoverable_error: tuple[Exception, int] | None = None
+        """
+        Fault tolerance only: the last exception that the async worker thread
+        survived, with the `ft_reset_epoch` of its cycle. step() raises on
+        every rank until FT recovery clears it. An error with an older epoch
+        is stale: its cycle was interrupted by a recovery.
         """
         self.device_index: int | None = None
         """
@@ -639,12 +672,6 @@ class EplbState:
             device=self.device,
         )
         expert_load_pass = expert_load_pass_buffer[:, : model.num_physical_experts]
-        # Only rearrangement reads the window; a static placement keeps one step.
-        self.expert_load_window_size = (
-            self.parallel_config.eplb_config.window_size
-            if self.parallel_config.eplb_config.rebalance
-            else 1
-        )
         expert_load_window = torch.zeros(
             (
                 self.expert_load_window_size,
@@ -761,6 +788,10 @@ class EplbState:
                 val = max(0, min(num_unpadded_tokens, ts.stop) - ts.start)
                 tensors[i].fill_(val)
 
+    def set_step_kind(self, has_prefill: bool) -> None:
+        """Record whether the coming step schedules prefill tokens on this rank."""
+        self.step_has_prefill = has_prefill
+
     def step(
         self,
         is_dummy: bool = False,
@@ -873,6 +904,9 @@ class EplbState:
                     eplb_model_state.expert_load_pass.zero_()
 
             if should_record:
+                self.expert_load_window_has_prefill[self.expert_load_window_step] = (
+                    self.step_has_prefill
+                )
                 self.expert_load_window_step += 1
                 if self.expert_load_window_step >= self.expert_load_window_size:
                     self.expert_load_window_step = 0
@@ -1079,6 +1113,8 @@ class EplbState:
 
         # Map the physical expert load to global logical experts
         global_expert_load_windows = []
+        phased = self.policy.needs_prefill_load and not use_last_expert_load
+        prefill_expert_load_windows = []
         for eplb_model_state in self.model_states.values():
             if use_last_expert_load:
                 # Distribute rank 0's saved counts through the existing all-reduce.
@@ -1110,8 +1146,20 @@ class EplbState:
 
             global_expert_load_window = logical_expert_load_window[..., :-1].sum(dim=0)
             global_expert_load_windows.append(global_expert_load_window)
+            if phased:
+                with gpu_sync_allowed():
+                    has_prefill = self.expert_load_window_has_prefill.to(
+                        self.device, logical_expert_load_window.dtype
+                    ).view(-1, 1, 1)
+                prefill_expert_load_windows.append(
+                    (logical_expert_load_window[..., :-1] * has_prefill).sum(dim=0)
+                )
         # Perform all-reduce to get the expert load across all ranks for each model
         global_expert_load_windows = self._allreduce_list(global_expert_load_windows)
+        if phased:
+            prefill_expert_load_windows = self._allreduce_list(
+                prefill_expert_load_windows
+            )
 
         # TODO(bowen): Treat differently for prefill and decode nodes
         if rank_mapping is not None and len(rank_mapping) == ep_group.size():
@@ -1136,8 +1184,8 @@ class EplbState:
             )
 
         # Get new expert mappings
-        for eplb_model_state, global_expert_load_window in zip(
-            self.model_states.values(), global_expert_load_windows
+        for i, (eplb_model_state, global_expert_load_window) in enumerate(
+            zip(self.model_states.values(), global_expert_load_windows)
         ):
             model = eplb_model_state.model
             num_replicas = model.num_physical_experts
@@ -1145,6 +1193,7 @@ class EplbState:
             if rank_mapping is not None and len(rank_mapping) == ep_group.size():
                 num_replicas = num_replicas // ep_group.size() * num_gpus
 
+            topology = (num_replicas, num_groups, num_nodes, num_gpus)
             if not is_profile:
                 eplb_model_state.last_expert_load = global_expert_load_window
             if not self.is_async or is_profile:
@@ -1152,23 +1201,24 @@ class EplbState:
                 # host, so the load window and current map have to come back.
                 with gpu_sync_allowed():
                     load_window_cpu = global_expert_load_window.cpu()
+                    prefill_cpu = (
+                        prefill_expert_load_windows[i].cpu() if phased else None
+                    )
                     old_physical_to_logical_map = (
                         eplb_model_state.physical_to_logical_map.cpu()
                     )
                 new_physical_to_logical_map = self.policy.rebalance_experts(
-                    EplbStats(
-                        global_expert_load_window=load_window_cpu,
-                        num_replicas=num_replicas,
-                        num_groups=num_groups,
-                        num_nodes=num_nodes,
-                        num_gpus=num_gpus,
-                    ),
+                    _planning_stats(load_window_cpu, topology, prefill_cpu),
                     old_physical_to_logical_map,
                 )
 
-                skip_rearrange = False
+                skip_rearrange = not is_profile and torch.equal(
+                    new_physical_to_logical_map, old_physical_to_logical_map
+                )
                 if (
-                    current_platform.is_rocm()
+                    not skip_rearrange
+                    and not self.policy.gates_itself
+                    and current_platform.is_rocm()
                     and not is_profile
                     and rank_mapping is None
                     and bool((old_physical_to_logical_map >= 0).all())
@@ -1216,27 +1266,38 @@ class EplbState:
                     end_event.record()
                     end_event.synchronize()
                     gpu_elapsed = start_event.elapsed_time(end_event) / 1000.0
+                    new_map = new_physical_to_logical_map
+                    old_map = old_physical_to_logical_map
+                    changed = 0
+                    if not (skip_rearrange or is_profile) and (
+                        new_map.shape == old_map.shape
+                    ):
+                        changed = int((new_map != old_map).sum())
                     logger.info(
-                        "Rearranged experts %s in %.2f s.",
+                        "Rearranged experts %s in %.2f s (%d slots changed).",
                         " (profile) " if is_profile else " ",
                         gpu_elapsed,
+                        changed,
                     )
             else:
-                eplb_model_state.eplb_stats = EplbStats(
-                    # We copy the tensor to snapshot the global_expert_load_window
-                    # on the main thread so that async worker can access it safely
-                    # while the main thread is running.
-                    global_expert_load_window=global_expert_load_window.clone(),
-                    num_replicas=num_replicas,
-                    num_groups=num_groups,
-                    num_nodes=num_nodes,
-                    num_gpus=num_gpus,
+                # Snapshot the windows on the main thread so that the async
+                # worker can read them safely while the main thread runs.
+                eplb_model_state.eplb_stats = _planning_stats(
+                    global_expert_load_window.clone(),
+                    topology,
+                    prefill_expert_load_windows[i].clone() if phased else None,
                 )
                 eplb_model_state.num_committed_layers = 0
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
         # Signal async thread to start transferring layers
-        if self.is_async and (not is_profile):
+        if self.is_async and (not is_profile) and self.async_worker_fatal_error is None:
+            # Preserve the rearrangement epoch and group until the worker has
+            # read them. A second record must leave the pending signal intact.
+            self.rearrange_event.ensure_unrecorded()
+            self.rearrange_epoch = self.ft_reset_epoch
+            if self.parallel_config.enable_fault_tolerance:
+                self.rearrange_cpu_group = get_eplb_group().cpu_group
             self.rearrange_event.record()
         return None
 
@@ -1315,9 +1376,17 @@ class EplbState:
                 )
 
     def _all_ranks_result_ready(self, model_state: EplbModelState) -> bool:
+        # Both errors are set if the worker thread ends before the FT reset
+        # that follows a recoverable error. The fatal one outlasts the reset,
+        # so it goes first.
+        error = self.async_worker_fatal_error
+        if error is None and (recoverable := self.async_worker_recoverable_error):
+            recoverable_error, reset_epoch = recoverable
+            if reset_epoch == self.ft_reset_epoch:
+                error = recoverable_error
         flags = torch.tensor(
             (
-                int(self.async_worker_error is not None),
+                int(error is not None),
                 int(model_state.pending_result is None),
             ),
             dtype=torch.int32,
@@ -1329,7 +1398,7 @@ class EplbState:
         if num_failed:
             raise RuntimeError(
                 "Async EPLB worker failed on at least one rank; see the worker logs."
-            ) from self.async_worker_error
+            ) from error
         return num_pending == 0
 
     def _allreduce_list(self, tensor_list: list[torch.Tensor]) -> list[torch.Tensor]:

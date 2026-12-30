@@ -128,7 +128,12 @@ fn main() -> ExitCode {
         let _guard = vllm_tracing::set_default_tracing(process_label, LogLevel::from_env());
         Cli::parse()
     };
-    vllm_tracing::init_tracing(process_label, cli.log_level(), cli.log_formatter());
+    vllm_tracing::init_tracing(
+        process_label,
+        cli.log_level(),
+        cli.log_formatter(),
+        cli.log_stream(),
+    );
     if matches!(
         cli.command,
         Command::Frontend(_) | Command::Serve(_) | Command::Render(_)
@@ -194,7 +199,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             if let Some(url) = &args.remote_generation_url {
                 // Generation runs on a remote gRPC endpoint: no Python engine to
                 // launch and no engine-core handshake, so serve over a `GrpcLlm`.
-                let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)?;
+                let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)
+                    .context("invalid `--remote-generation-url`")?;
                 return Server::new(server_config, LlmSource::Provided(Box::new(llm)), registry)
                     .serve(shutdown_signal())
                     .await;

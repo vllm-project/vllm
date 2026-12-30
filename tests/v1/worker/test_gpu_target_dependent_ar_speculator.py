@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.model_executor.models.exaone4_5_mtp import Exaone4_5_MTP
@@ -189,6 +190,7 @@ def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected)
         use_local_argmax_reduction=False,
         draft_sample_method="greedy",
         enable_adaptive_verification=False,
+        draft_early_exit=False,
     )
     vllm_config = SimpleNamespace(
         speculative_config=speculative_config,
@@ -225,7 +227,9 @@ def test_mm_support_configured_after_model_load(monkeypatch):
 
     target_model_config = _ModelConfig()
     draft_model_config = _ModelConfig()
-    vllm_config = SimpleNamespace(model_config=target_model_config)
+    vllm_config = SimpleNamespace(
+        model_config=target_model_config, parallel_config=ParallelConfig()
+    )
     draft_model = _MultimodalDraftModel()
 
     def init_base(speculator, vllm_config, device):
@@ -239,6 +243,8 @@ def test_mm_support_configured_after_model_load(monkeypatch):
         speculator.supports_mm_inputs = False
         speculator.use_acceptance_estimator = False
         speculator.use_draft_logits = False
+        speculator.speculative_config = SimpleNamespace(draft_early_exit=False)
+        speculator.early_exit = None
 
     monkeypatch.setattr(DraftModelSpeculator, "__init__", init_base)
     _mock_base_model_load(monkeypatch)
@@ -265,7 +271,8 @@ def test_load_model_keeps_mm_support_for_capable_drafter(monkeypatch):
     speculator.use_acceptance_estimator = False
     speculator.use_draft_logits = False
     speculator.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+        model_config=SimpleNamespace(supports_multimodal_inputs=True),
+        parallel_config=ParallelConfig(),
     )
     speculator.max_num_tokens = 4
     speculator.hidden_size = 3
@@ -288,7 +295,8 @@ def test_load_model_disables_mm_support_for_text_only_drafter(monkeypatch):
     speculator.use_acceptance_estimator = False
     speculator.use_draft_logits = False
     speculator.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+        model_config=SimpleNamespace(supports_multimodal_inputs=True),
+        parallel_config=ParallelConfig(),
     )
     draft_model = _TextOnlyDraftModel()
     speculator.test_draft_model = draft_model
@@ -320,7 +328,8 @@ def test_multi_module_mm_support_configured_after_model_load(monkeypatch):
     speculator.use_draft_logits = False
     speculator.cached_draft_input_embeds = None
     speculator.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+        model_config=SimpleNamespace(supports_multimodal_inputs=True),
+        parallel_config=ParallelConfig(),
     )
     speculator.max_num_tokens = 4
     speculator.max_num_reqs = 2
@@ -590,6 +599,7 @@ def test_multi_step_decode_replays_captured_graph_as_expected(
     speculator = object.__new__(_TestSpeculator)
     speculator.num_speculative_steps = 4
     speculator.current_draft_step = torch.tensor(0)
+    speculator.early_exit = None
     speculator.input_buffers = SimpleNamespace(
         positions=torch.arange(2),
         query_start_loc=torch.arange(3),

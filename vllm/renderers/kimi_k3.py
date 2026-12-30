@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import Any, cast
 
+from openai.types.chat import ChatCompletionFunctionToolParam
 from transformers import PreTrainedTokenizerBase
 
 from vllm.config import VllmConfig
@@ -89,6 +90,42 @@ def _k3_text_parts(content: list[Any]) -> list[dict[str, str]] | None:
         if text is not None:
             parts.append({"type": "text", "text": cast(str, text)})
     return parts
+
+
+def _drop_k3_tool_nulls(tools: list[Any]) -> list[Any]:
+    """Drop `None` fields of each tool and of its function.
+
+    `model_dump()` keeps them, and the encoder would render a missing
+    description as `"description": null`. `parameters` is left as sent.
+    """
+    cleaned = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            cleaned.append(tool)
+            continue
+        tool = {k: v for k, v in tool.items() if v is not None}
+        function = tool.get("function")
+        if isinstance(function, dict):
+            tool["function"] = {k: v for k, v in function.items() if v is not None}
+        cleaned.append(tool)
+    return cleaned
+
+
+def _keep_k3_message_tools(
+    messages: list[ChatCompletionMessageParam],
+    conversation: list[ConversationMessage],
+) -> None:
+    """Keep dynamic tools declared on system or developer messages.
+
+    Parsing keeps a message's `tools` only for role "developer"; K3 declares
+    dynamic tools on "system" messages too, and its encoder renders them.
+    """
+    for request_message, message in zip(messages, conversation, strict=True):
+        if message["role"] not in ("system", "developer"):
+            continue
+        tools = request_message.get("tools")
+        if isinstance(tools, list):
+            message["tools"] = cast("list[ChatCompletionFunctionToolParam]", tools)
 
 
 def _prepare_k3_conversation(
@@ -232,6 +269,12 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # XTML closes the last message before optionally opening an assistant turn.
+        return False
+
     def _apply_chat_template(
         self,
         conversation: list[ConversationMessage],
@@ -258,6 +301,8 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         # user/tool text as ordinary tokens, so we cannot defer to a plain
         # re-tokenization of the rendered string downstream.
         kwargs = params.get_apply_chat_template_kwargs()
+        if kwargs.get("tools"):
+            kwargs["tools"] = _drop_k3_tool_nulls(kwargs["tools"])
         _apply_k3_thinking_kwargs(kwargs, self._thinking_efforts)
         if params.tool_choice not in (None, "auto"):
             kwargs["tool_choice"] = _dump_k3_template_value(params.tool_choice)
@@ -302,6 +347,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
+        _keep_k3_message_tools(messages, conversation)
         prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
@@ -325,6 +371,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
+        _keep_k3_message_tools(messages, conversation)
         token_ids = await self._apply_chat_template_async(conversation, params)
         prompt = parse_dec_only_prompt(token_ids)
         if mm_data is not None:

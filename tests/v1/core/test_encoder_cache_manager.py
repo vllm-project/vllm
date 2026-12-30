@@ -612,6 +612,34 @@ def test_events_report_gpu_store_and_eviction():
     ]
 
 
+def test_evict_unreferenced_skips_referenced_and_unknown_entries():
+    manager = EncoderCacheManager(cache_size=10, enable_events=True)
+    req = MockRequest("req1", ["unused", "used"], [4, 3])
+    for input_id in (0, 1):
+        assert manager.can_allocate(req, input_id, int(1e9), 0)
+        manager.allocate(req, input_id)
+    manager.free_encoder_input(req, 0)
+    manager.take_events()
+
+    for _ in range(2):
+        manager.evict_unreferenced(["unused", "used", "unknown"])
+
+    assert manager.cached == {"used": {"req1"}}
+    assert (manager.num_free_slots, manager.num_freeable_slots) == (7, 7)
+    assert manager.get_freed_mm_hashes() == ["unused"]
+    assert manager.take_events() == [ECRemoved(mm_hashes=["unused"], medium="GPU")]
+
+
+def test_evict_unreferenced_leaves_encoder_decoder_entries_to_the_next_step():
+    manager = EncoderDecoderCacheManager(cache_size=10)
+    manager.allocate(MockRequest("req1", ["audio"], [4]), 0)
+
+    manager.evict_unreferenced(["audio"])
+
+    assert manager.get_freed_mm_hashes() == []
+    assert manager.get_freed_mm_hashes() == ["audio"]
+
+
 def test_events_report_full_clear():
     manager = EncoderCacheManager(cache_size=10, enable_events=True)
     req = MockRequest("req1", ["img1"], [4])

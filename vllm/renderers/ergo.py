@@ -218,20 +218,29 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
         super().__init__(config, tokenizer)
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        return (
+            params.continue_final_message
+            and bool(messages)
+            and messages[-1]["role"] == "assistant"
+        )
+
     def _render(
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> list[int]:
-        kwargs = params.chat_template_kwargs or {}
+        kwargs = params.chat_template_kwargs
         try:
             return encode_ergo_messages(
                 messages,
                 self.get_tokenizer(),
                 tools=kwargs.get("tools"),
                 thinking=resolve_thinking(kwargs),
-                add_generation_prompt=kwargs.get("add_generation_prompt", True),
-                continue_final_message=bool(kwargs.get("continue_final_message")),
+                add_generation_prompt=params.add_generation_prompt,
+                continue_final_message=params.continue_final_message,
             )
         except (TypeError, KeyError) as e:
             raise ValueError(f"Invalid Ergo chat request: {e}") from e

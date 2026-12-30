@@ -26,7 +26,9 @@ use crate::client::state::{
 use crate::client::stream::{EngineCoreOutputStream, EngineCoreStreamOutput};
 use crate::client::{AbortCause, AbortRequest};
 use crate::error::{client_closed, dispatcher_closed, unexpected_dispatcher_output};
-use crate::metrics::{EngineSleepState, IterationMetricHandles, SchedulerStatsRecorder};
+use crate::metrics::{
+    EngineLoadReport, EngineSleepState, IterationMetricHandles, SchedulerStatsRecorder,
+};
 use crate::protocol::output::{EngineCoreOutput, EngineCoreOutputs};
 use crate::protocol::request::{EngineCoreRequest, EngineCoreRequestType};
 use crate::protocol::stats::SchedulerStats;
@@ -118,6 +120,12 @@ impl ClientInner {
     /// labeling.
     pub fn model_name(&self) -> &str {
         &self.model_name
+    }
+
+    /// The engines' combined latest load report, `None` when engines do not
+    /// record stats or none has sent them yet.
+    pub fn load_report(&self) -> Option<EngineLoadReport> {
+        (self.scheduler_stats_recorder.as_ref()).and_then(SchedulerStatsRecorder::load_report)
     }
 
     /// Record a completed sleep or wake transition in

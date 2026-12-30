@@ -32,6 +32,7 @@ _MODEL_TYPE_TO_CHAT_TEMPLATE_FALLBACK: dict[str, ChatTemplatePath] = {
     "unlimited_ocr": CHAT_TEMPLATES_DIR / "template_deepseek_ocr.jinja",
     "deepseek_vl_v2": CHAT_TEMPLATES_DIR / "template_deepseek_vl2.jinja",
     "minicpm_ocr": _get_minicpmv_chat_template_fallback,
+    "mistral_contrastive": CHAT_TEMPLATES_DIR / "template_clip.jinja",
     "minicpmv": _get_minicpmv_chat_template_fallback,
     "minicpmv4_6": _get_minicpmv_chat_template_fallback,
     "minicpmv4_7": _get_minicpmv_chat_template_fallback,

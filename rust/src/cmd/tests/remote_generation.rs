@@ -21,8 +21,11 @@ use vllm_engine_core_client::test_utils::{
     decode_add_request, decode_prompt_token_ids, setup_mock_engine_with_init,
     spawn_mock_engine_task,
 };
-use vllm_managed_engine::allocate_handshake_port;
 use zeromq::{SocketRecv as _, SocketSend as _, ZmqMessage};
+
+use crate::common::ReservedPort;
+
+mod common;
 
 fn serve(model: &Path, socket: &Path, alias: &str, args: &[&str]) -> Result<Child> {
     Ok(Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
@@ -87,6 +90,14 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
     assert_eq!(completion["choices"][0]["token_ids"], json!([17, 31, 42]));
     assert_eq!(completion["choices"][0]["finish_reason"], "length");
     assert_eq!(
+        completion["kv_transfer_params"],
+        json!({"remote_block_ids": [u64::MAX]})
+    );
+    assert_eq!(
+        completion["ec_transfer_params"],
+        json!({"remote_mm_hashes": ["image-1"]})
+    );
+    assert_eq!(
         completion["choices"][0]["logprobs"]["top_logprobs"],
         json!([
             {"token_id:17": -1.5, "token_id:99": -0.25},
@@ -99,8 +110,8 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
         json!([
             null,
             {
-                "43": {"logprob": -1.5, "rank": 3, "decoded_token": ""},
-                "99": {"logprob": -0.25, "rank": 1, "decoded_token": ""},
+                "43": {"logprob": -1.5, "rank": 3, "decoded_token": null},
+                "99": {"logprob": -0.25, "rank": 1, "decoded_token": null},
             },
         ])
     );
@@ -145,10 +156,8 @@ async fn remote_completion(
     let worker_socket = model.join("worker.sock");
     let frontend_socket = model.join("frontend.sock");
 
-    let grpc = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    let grpc_port = grpc.local_addr()?.port();
-    let handshake_port = allocate_handshake_port("127.0.0.1")?;
-    drop(grpc);
+    let grpc = ReservedPort::new()?;
+    let handshake = ReservedPort::new()?;
     let mut worker = serve(
         model,
         &worker_socket,
@@ -157,14 +166,14 @@ async fn remote_completion(
             "--data-parallel-size-local",
             "0",
             "--handshake-port",
-            &handshake_port.to_string(),
+            &handshake.port.to_string(),
             "--grpc-port",
-            &grpc_port.to_string(),
+            &grpc.port.to_string(),
         ],
     )?;
     let expected_detection = repetition_detection.clone();
     let (stop_engine, engine) = spawn_mock_engine_task(
-        format!("tcp://127.0.0.1:{handshake_port}"),
+        format!("tcp://127.0.0.1:{}", handshake.port),
         EngineId::from_engine_index(0),
         move |dealer, push| {
             Box::pin(async move {
@@ -181,6 +190,14 @@ async fn remote_completion(
                 );
                 assert_eq!(sampling.logprobs, Some(1));
                 assert_eq!(sampling.prompt_logprobs, Some(1));
+                assert_eq!(
+                    serde_json::to_value(sampling.extra_args).unwrap(),
+                    json!({
+                        "example_extension": ["blue", u64::MAX, 1.0],
+                        "kv_transfer_params": {"do_remote_decode": true},
+                        "ec_transfer_params": {"do_remote_encode": true},
+                    })
+                );
                 let outputs: EngineCoreOutputs = RequestBatchOutputs {
                     outputs: [
                         (first_chunk, None, None, Some(logprobs(&[43]))),
@@ -194,6 +211,7 @@ async fn remote_completion(
                             stop_reason,
                             new_prompt_logprobs_tensors,
                         )| {
+                            let finished = finish_reason.is_some();
                             EngineCoreOutput {
                                 request_id: request.request_id.clone(),
                                 new_logprobs: Some(logprobs(&new_token_ids)),
@@ -201,6 +219,10 @@ async fn remote_completion(
                                 new_token_ids,
                                 finish_reason,
                                 stop_reason,
+                                kv_transfer_params: finished
+                                    .then(|| Box::new(json!({"remote_block_ids": [u64::MAX]}))),
+                                ec_transfer_params: finished
+                                    .then(|| Box::new(json!({"remote_mm_hashes": ["image-1"]}))),
                                 ..Default::default()
                             }
                         },
@@ -221,7 +243,7 @@ async fn remote_completion(
         "chat",
         &[
             "--remote-generation-url",
-            &format!("http://127.0.0.1:{grpc_port}"),
+            &format!("http://127.0.0.1:{}", grpc.port),
             "--max-model-len",
             "5",
         ],
@@ -232,6 +254,9 @@ async fn remote_completion(
         "prompt": [21, 43],
         "max_tokens": 4,
         "seed": 9_007_199_254_740_993_i64,
+        "vllm_xargs": {"example_extension": ["blue", u64::MAX, 1.0]},
+        "kv_transfer_params": {"do_remote_decode": true},
+        "ec_transfer_params": {"do_remote_encode": true},
         "presence_penalty": 0,
         "frequency_penalty": 0,
         "logprobs": 1,
@@ -276,17 +301,17 @@ async fn remote_engine_gets_kv_event_address_only_with_grpc() -> Result<()> {
     let socket = model.join("frontend.sock");
 
     for grpc_enabled in [false, true] {
-        let handshake_port = allocate_handshake_port("127.0.0.1")?.to_string();
+        let handshake = ReservedPort::new()?;
+        let handshake_port = handshake.port.to_string();
+        let grpc = ReservedPort::new()?;
+        let grpc_port = grpc.port.to_string();
         let mut args = vec![
             "--data-parallel-size-local",
             "0",
             "--handshake-port",
             &handshake_port,
         ];
-        let grpc_port;
         if grpc_enabled {
-            let grpc = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-            grpc_port = grpc.local_addr()?.port().to_string();
             args.extend(["--grpc-port", &grpc_port]);
         }
         let mut frontend = serve(model, &socket, "test-model", &args)?;
