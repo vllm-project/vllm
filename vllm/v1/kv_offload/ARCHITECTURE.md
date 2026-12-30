@@ -117,8 +117,9 @@ search for `from vllm` under the package and fix the one you touch.
    `manager.on_schedule_end`.
 5. `handle_preemptions` submits stores that must complete before block reuse
    and fences compute on their completion. If another connector loads into
-   their blocks in this step, the host waits for them too, since such a load may
-   not follow the compute stream. It then drains previously queued
+   their blocks in this step, the host waits for them too, on every TP rank,
+   since such a load may not follow the compute stream and one rank can start it
+   for all of them. It then drains previously queued
    `ON_COMPUTE` stores and any remaining background `ON_PREEMPTION` stores
    (whose source KV is already computed). The model-runner hook `pre_forward`
    binds metadata for the connector worker and calls `start_load_kv` when a

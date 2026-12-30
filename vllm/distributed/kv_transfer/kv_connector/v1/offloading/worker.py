@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -329,6 +330,10 @@ class OffloadingConnectorWorker:
             if jobs_to_wait := kv_connector_metadata.jobs_to_wait:
                 with suppress(Exception):  # get_finished() reports the failure.
                     self.worker.wait(jobs_to_wait)
+                if self.spec.config.parallel.tp_size > 1:
+                    # One rank can start a load for all of them: a NIXL producer
+                    # writes to every decode rank after the first registration.
+                    get_tp_group().barrier()
 
             for job in unflushed_deferred:
                 self._submit_store(job)

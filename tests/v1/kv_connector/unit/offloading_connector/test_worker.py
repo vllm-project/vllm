@@ -13,6 +13,9 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group_from_specs,
 )
 from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+    worker as worker_module,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
@@ -1057,11 +1060,17 @@ def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
     worker.worker.wait.assert_not_called()
 
 
-def test_the_host_waits_for_stores_under_another_connectors_loads():
-    """Those loads do not follow the compute stream and start after this hook."""
-    worker, _ = _make_worker(_kv_cache_config(1))
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_the_host_waits_for_stores_under_another_connectors_loads(monkeypatch, tp_size):
+    """Those loads do not follow the compute stream and start after this hook, and
+    one rank can start them for all."""
+    worker, spec = _make_worker(_kv_cache_config(1))
+    spec.config.parallel.tp_size = tp_size
     worker.prepare_store_kv(_store_metadata(90))
     events: list[tuple[str, object]] = []
+    tp_group = MagicMock()
+    tp_group.barrier.side_effect = lambda: events.append(("barrier", None))
+    monkeypatch.setattr(worker_module, "get_tp_group", lambda: tp_group)
     assert worker.worker is not None
     worker.worker.submit_store.side_effect = lambda job_id, *_: (
         events.append(("submit", job_id)) or True
@@ -1077,7 +1086,8 @@ def test_the_host_waits_for_stores_under_another_connectors_loads():
 
     worker.handle_preemptions(metadata)
 
-    assert events == [("submit", 90), ("submit", 91), ("wait", {90, 91})]
+    ends = [("wait", {90, 91}), ("barrier", None)][:tp_size]
+    assert events == [("submit", 90), ("submit", 91), *ends]
 
 
 def test_the_flush_copy_goes_out_before_the_background_ones():
