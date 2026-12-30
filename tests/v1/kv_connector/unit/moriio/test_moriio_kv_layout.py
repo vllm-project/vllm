@@ -4,7 +4,7 @@
 import importlib.util
 import math
 import threading
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -101,7 +101,7 @@ def _wrapper_for_messages() -> Any:
     wrapper = MoRIIOWrapper.__new__(MoRIIOWrapper)
     wrapper.lock = threading.Lock()
     wrapper.done_remote_allocate_req_dict = {}
-    wrapper.allocated_transfers = deque()
+    wrapper.allocated_transfers = []
     wrapper.done_req_ids = []
     wrapper.done_write_cache_req_ids = []
     wrapper._write_done_senders = {}

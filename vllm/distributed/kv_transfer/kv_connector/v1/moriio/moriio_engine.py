@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
 import time
-from collections import OrderedDict, defaultdict, deque
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable
 from math import ceil
 from queue import Empty, Queue
@@ -83,7 +83,6 @@ except ImportError:
 
 _MAX_TERMINAL_TRANSFER_IDS = 4096
 _NATIVE_WAIT_SLICE_S = 0.01
-_MAX_ALLOCATION_WAKES = 4096
 _DEFER_SWEEP_INTERVAL_S = 0.05
 
 
@@ -1059,11 +1058,7 @@ class MoRIIOWrapper:
         self.lock = threading.Lock()
         self.done_req_ids: list[MoRIIOTransferAck] = []
         self.done_remote_allocate_req_dict: dict[TransferId, RemoteAllocInfo] = {}
-        # Drained by the write worker. A transfer whose wake is dropped at
-        # maxlen runs at the worker's next periodic sweep instead.
-        self.allocated_transfers: deque[TransferId] = deque(
-            maxlen=_MAX_ALLOCATION_WAKES
-        )
+        self.allocated_transfers: list[TransferId] = []
         self.done_write_cache_req_ids: list[str] = []
         self.failed_write_cache_req_ids: list[str] = []
         # Writers that reported, per transfer whose writers are not all in, and
