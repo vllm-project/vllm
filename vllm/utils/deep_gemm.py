@@ -275,6 +275,13 @@ def _import_deep_gemm():
 
     Returns `None` when neither source is usable.
     """
+    # Set up deep_gemm cache path
+    DEEP_GEMM_JIT_CACHE_ENV_NAME = "DG_JIT_CACHE_DIR"
+    if not os.environ.get(DEEP_GEMM_JIT_CACHE_ENV_NAME, None):
+        os.environ[DEEP_GEMM_JIT_CACHE_ENV_NAME] = os.path.join(
+            envs.VLLM_CACHE_ROOT, "deep_gemm"
+        )
+
     # 1. Try the external (pip-installed) package first.
     try:
         module = importlib.import_module("deep_gemm")
@@ -373,13 +380,6 @@ def _lazy_init() -> None:
 
     if not has_deep_gemm():
         return
-
-    # Set up deep_gemm cache path
-    DEEP_GEMM_JIT_CACHE_ENV_NAME = "DG_JIT_CACHE_DIR"
-    if not os.environ.get(DEEP_GEMM_JIT_CACHE_ENV_NAME, None):
-        os.environ[DEEP_GEMM_JIT_CACHE_ENV_NAME] = os.path.join(
-            envs.VLLM_CACHE_ROOT, "deep_gemm"
-        )
 
     _dg = _import_deep_gemm()
     if _dg is None:
