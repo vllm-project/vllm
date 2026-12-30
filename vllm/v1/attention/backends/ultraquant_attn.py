@@ -742,9 +742,13 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         if Hq > Hk:
             k_t = k_t.repeat_interleave(Hq // Hk, dim=1)
             v_t = v_t.repeat_interleave(Hq // Hk, dim=1)
+        # Query i sits at position cached_len + i. is_causal would align the
+        # mask to position 0 and hide most of the cached prefix.
+        q_pos = torch.arange(cached_len, seq_len, device=device).unsqueeze(1)
+        mask = torch.arange(seq_len, device=device).unsqueeze(0) <= q_pos
         return (
             F.scaled_dot_product_attention(
-                q_t, k_t, v_t, is_causal=True, scale=self.scale
+                q_t, k_t, v_t, attn_mask=mask, scale=self.scale
             )
             .squeeze(0)
             .transpose(0, 1)
