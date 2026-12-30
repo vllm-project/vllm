@@ -83,6 +83,24 @@ def test_mean_batch_invariance():
 
 
 @skip_unsupported
+def test_mean_dim0_batch_invariance():
+    """A column's mean over dim=0 must not depend on the batch width K."""
+    device = torch.device(DEVICE_TYPE)
+
+    torch.manual_seed(42)
+    rows = 2048
+    cols_big = 128
+    x = torch.rand((rows, cols_big), dtype=torch.float32, device=device)
+
+    batched = mean_batch_invariant(x, [0])
+    for cols in (8, 16, 32, 64):
+        single = mean_batch_invariant(x[:, :cols], [0])
+        assert torch.equal(batched[:cols], single), (
+            f"column mean changed when K went from {cols} to {cols_big}"
+        )
+
+
+@skip_unsupported
 @pytest.mark.parametrize("transpose", [(0, 1), (0, 2), (1, 2)])
 def test_mean_non_contiguous_input(transpose):
     device = torch.device(DEVICE_TYPE)

@@ -760,6 +760,9 @@ def mean_kernel(
     k_tile = tl.program_id(1).to(tl.int64) + tl.program_id(2).to(
         tl.int64
     ) * tl.num_programs(1)
+    if k_tile * BLOCK_SIZE_K >= K:
+        # Tail programs when grid_z > 1 have no column to reduce.
+        return
     k_idx = k_tile * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
     k_mask = k_idx < K
 
@@ -855,11 +858,17 @@ def mean_dim(
     # from 2**24 on HIP. k-tiles are split over (grid[1], grid[2]) because
     # gridDim.y caps at 65535, so K is not bounded by 64 * 65535. BLOCK_SIZE is
     # capped so the [BLOCK_SIZE, BLOCK_SIZE_K] fp32 tile stays in registers on
-    # CUDA (255 per thread) and N is not padded beyond its own size.
-    BLOCK_SIZE_K = min(64, max(1, triton.next_power_of_2(K)))
-    BLOCK_SIZE = min(
-        1024, max(1, 4096 // BLOCK_SIZE_K), max(1, triton.next_power_of_2(N))
-    )
+    # CUDA (255 per thread). Neither BLOCK_SIZE_K nor BLOCK_SIZE may depend on K:
+    # a reduction before the batch axis has K growing with the batch size, so a
+    # K-dependent chunk width would change the FP32 summation order with batch.
+    if K == 1:
+        # K is structurally 1 for last-dim reductions; a 1-wide tile keeps the
+        # common case from paying for 64 masked lanes.
+        BLOCK_SIZE_K = 1
+        BLOCK_SIZE = min(1024, max(1, triton.next_power_of_2(N)))
+    else:
+        BLOCK_SIZE_K = 64
+        BLOCK_SIZE = min(64, max(1, triton.next_power_of_2(N)))
     k_tiles = triton.cdiv(K, BLOCK_SIZE_K)
     grid_y = min(k_tiles, 65535)
     # K == 0 gives no tiles and no launch; keep grid_z defined to avoid cdiv(0, 0).
