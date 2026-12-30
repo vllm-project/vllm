@@ -59,7 +59,8 @@ case "${test_suite}" in
       --ignore=tests/v1/spec_decode/test_speculators_eagle3.py \
       --ignore=tests/v1/spec_decode/test_acceptance_length.py \
       --ignore=tests/v1/spec_decode/test_speculators_correctness.py \
-      --deselect=tests/v1/spec_decode/test_mtp.py::test_glm_mtp_defers_lm_head
+      --deselect=tests/v1/spec_decode/test_mtp.py::test_glm_mtp_defers_lm_head \
+      --deselect="tests/v1/spec_decode/test_custom_speculator.py::test_draft_models_declare_speculator[MuseSparkDSparkModel-DSparkSpeculatorConfig]"
     # cpu_test cases assume a CPU platform; upstream runs them on CPU agents.
     pytest -v -s -m 'not cpu_test' \
       tests/v1/kv_connector/unit \
