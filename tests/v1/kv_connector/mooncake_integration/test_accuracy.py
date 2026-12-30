@@ -4,8 +4,13 @@ import os
 
 import lm_eval
 import openai
+import requests
 
-BASE_URL = "http://localhost:8192/v1"
+BASE_URL = f"http://localhost:{os.environ.get('PROXY_PORT', 8192)}/v1"
+# Comma-separated server URLs to sleep and wake up before the eval.
+SLEEP_WAKE_URLS = [
+    url for url in os.environ.get("SLEEP_WAKE_URLS", "").split(",") if url
+]
 NUM_CONCURRENT = 100
 TASK = "gsm8k"
 FILTER = "exact_match,strict-match"
@@ -18,7 +23,7 @@ EXPECTED_VALUES = {
 
 SIMPLE_PROMPT = (
     "The best part about working on vLLM is that I got to meet so many people across "
-    "various different organizations like UCB, Google, and Meta which means",
+    "various different organizations like UCB, Google, and Meta which means"
 )
 
 # Get model name from environment variable
@@ -35,14 +40,26 @@ def run_simple_prompt():
     print("-" * 50)
 
 
+def sleep_and_wake_up(urls: list[str]):
+    for url in urls:
+        requests.post(f"{url}/sleep", params={"level": 1}).raise_for_status()
+    for url in urls:
+        requests.post(f"{url}/wake_up").raise_for_status()
+
+
 def test_accuracy():
     """Run the end to end accuracy test."""
+    assert MODEL_NAME in EXPECTED_VALUES, f"Missing GSM8K baseline for {MODEL_NAME}"
+    minimum = EXPECTED_VALUES[MODEL_NAME] - RTOL
     run_simple_prompt()
+    if SLEEP_WAKE_URLS:
+        sleep_and_wake_up(SLEEP_WAKE_URLS)
 
+    # lm-eval counts the first attempt. A retry can hide a failed KV load.
     model_args = (
         f"model={MODEL_NAME},"
         f"base_url={BASE_URL}/completions,"
-        f"num_concurrent={NUM_CONCURRENT},tokenized_requests=False"
+        f"num_concurrent={NUM_CONCURRENT},tokenized_requests=False,max_retries=1"
     )
     results = lm_eval.simple_evaluate(
         model="local-completions",
@@ -51,17 +68,7 @@ def test_accuracy():
     )
 
     measured_value = results["results"][TASK][FILTER]
-    expected_value = EXPECTED_VALUES.get(MODEL_NAME)
-
     print(f"Measured accuracy value: {measured_value}\n")
-    if expected_value is None:
-        print(
-            f"Warning: No expected value found for {MODEL_NAME}. "
-            "Skipping accuracy check."
-        )
-        return
-
-    assert (
-        measured_value - RTOL < expected_value
-        and measured_value + RTOL > expected_value
-    ), f"Expected: {expected_value} | Measured: {measured_value}"
+    assert minimum < measured_value <= 1.0, (
+        f"Expected GSM8K accuracy in ({minimum}, 1], got {measured_value}"
+    )

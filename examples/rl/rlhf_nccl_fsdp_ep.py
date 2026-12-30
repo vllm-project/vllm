@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-RLHF with FSDP2 training (4 GPUs) and vLLM expert-parallel inference (4 GPUs).
+"""RLHF with FSDP2 training (4 GPUs) and vLLM expert-parallel inference (4 GPUs).
 
 8-GPU layout:
   Training  — 4 GPUs, PyTorch FSDP2 (fully_shard), as Ray actors
@@ -26,7 +25,7 @@ Steps:
   1. Launch the vLLM HTTP server (EP+DP, dummy weights) on GPUs 0-3.
   2. Launch 4 FSDP training workers (Ray) on GPUs 4-7.
   3. Generate from prompts over HTTP → gibberish (random weights).
-  4. Pause generation, transfer weights FSDP → server over NCCL, resume.
+  4. Transfer weights FSDP → server over NCCL (send_weights pauses/resumes).
   5. Generate from prompts → sensible output (synced weights).
 
 Assumes a single-node cluster with 8 GPUs.
@@ -74,8 +73,7 @@ BASE_URL = f"http://localhost:{SERVER_PORT}"
 
 @ray.remote(num_gpus=1)
 class FSDPTrainWorker:
-    """
-    One FSDP2 training worker per GPU.  Four of these form the FSDP group.
+    """One FSDP2 training worker per GPU.  Four of these form the FSDP group.
     Rank 0 additionally drives weight transfer to the vLLM server.
     """
 
@@ -183,6 +181,7 @@ def start_vllm_server(server_gpus: str) -> subprocess.Popen:
         "--enforce-eager",
         "--load-format",
         "dummy",
+        # Leave headroom for the weight transfer's buffers, which vLLM doesn't reserve.
         "--gpu-memory-utilization",
         "0.7",
         "--port",
@@ -334,18 +333,12 @@ def main():
         )
         print("[transfer] NCCL groups initialized.")
 
-        # --- Pause, transfer weights, resume ---
-        print("[sync] Pausing generation...")
-        requests.post(f"{BASE_URL}/pause", timeout=60).raise_for_status()
-
         # All ranks participate in the FSDP all-gather; rank 0 additionally
-        # drives start/update/finish on the server and the NCCL broadcast.
+        # pauses generation, drives start/update/finish on the server and the
+        # NCCL broadcast, then resumes.
         print("[sync] Broadcasting weights from FSDP → vLLM...")
         ray.get([w.gather_and_broadcast_weights.remote() for w in fsdp_workers])
         print("[sync] Weight broadcast complete.")
-
-        print("[sync] Resuming generation...")
-        requests.post(f"{BASE_URL}/resume", timeout=60).raise_for_status()
 
         # Generate with synced weights — expect sensible output.
         print("[generate] Generating with synced weights...")

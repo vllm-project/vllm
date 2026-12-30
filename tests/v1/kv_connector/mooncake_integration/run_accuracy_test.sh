@@ -25,16 +25,19 @@ if [[ -n "$VLLM_SERVE_EXTRA_ARGS" ]]; then
   echo "vLLM serve extra args: $VLLM_SERVE_EXTRA_ARGS"
 fi
 
+# Let the proxy expire idle HTTP connections before the P/D servers close them.
+export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=${VLLM_HTTP_TIMEOUT_KEEP_ALIVE:-30}
+
 # Mooncake discovers peers via its bootstrap server, so no side-channel
 # or layout env vars are needed.
 
 # Comma-separated whitelist restricting RDMA topology discovery to named HCAs.
-# This default is specific to the b200-k8s CI pool: those nodes expose four
-# InfiniBand HCAs that have no network device next to a single RoCE port
-# (mlx5_12). With all five visible the two sides can settle on different link
-# layers, and the QP handshake then fails to reach RTR. Set to a different NIC
-# on other hardware, or to the empty string to discover every device.
-MOONCAKE_DEVICE_NAME=${MOONCAKE_DEVICE_NAME-mlx5_12}
+# This default is specific to the b200-k8s CI pool. Its pods run without host
+# networking, so the node's RoCE port (mlx5_12) has no network device inside
+# the pod and its QPs cannot reach RTR. Pin the InfiniBand HCA mlx5_0, the one
+# CI also gives NCCL and UCX. Set to a different NIC on other hardware, or to
+# the empty string to discover every device.
+MOONCAKE_DEVICE_NAME=${MOONCAKE_DEVICE_NAME-mlx5_0}
 kv_config() {
   printf '{"kv_connector":"MooncakeConnector","kv_role":"%s",' "$1"
   printf '"kv_connector_extra_config":{"device_name":"%s"}}' "${MOONCAKE_DEVICE_NAME}"
@@ -59,54 +62,81 @@ GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.2}
 BLOCK_SIZE=${BLOCK_SIZE:-128}
 # Comma-separated extra args for vllm serve (e.g. --max-model-len,2048)
 VLLM_SERVE_EXTRA_ARGS=${VLLM_SERVE_EXTRA_ARGS:-}
+# Set to 1 to put every instance to sleep and wake it up before the eval.
+SLEEP_WAKE=${SLEEP_WAKE:-0}
+if [[ "$SLEEP_WAKE" == "1" ]]; then
+  export VLLM_SERVER_DEV_MODE=1
+  VLLM_SERVE_EXTRA_ARGS="${VLLM_SERVE_EXTRA_ARGS:+${VLLM_SERVE_EXTRA_ARGS},}--enable-sleep-mode"
+fi
 
 # Resolve the repository root from the script location instead of `.git`.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
-SMI_BIN=$(which nvidia-smi || which rocm-smi || echo "")
+SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || echo "")
 
-# Trap the SIGINT signal (triggered by Ctrl+C)
-trap 'kill $(jobs -pr)' SIGINT SIGTERM EXIT
+# Stop only this configuration's servers before starting the next one.
+cleanup_instances() {
+  local pid
+  for pid in $(jobs -pr); do
+    kill "$pid" || true
+  done
+  wait
+}
+trap cleanup_instances EXIT
+trap 'exit 1' SIGINT SIGTERM
 
-# Waits for vLLM to start.
+# Wait for the proxy's bootstrap discovery as well as engine startup.
 wait_for_server() {
-  local port=$1
-  timeout 1200 bash -c "
-    until curl -s localhost:${port}/v1/completions > /dev/null; do
-      sleep 1
-    done" && return 0 || return 1
+  local port=$1 pid=$2 deadline=$((SECONDS + 1200))
+  until curl -fs --max-time 5 "localhost:${port}/health" > /dev/null; do
+    if ! kill -0 "$pid" || (( SECONDS >= deadline )); then
+      echo "Server on port $port failed to start" >&2
+      return 1
+    fi
+    sleep 1
+  done
 }
 
-# Function to clean up previous instances
-cleanup_instances() {
-  echo "Cleaning up any running vLLM instances..."
-  pkill -f "vllm serve" || true
-  sleep 2
+# b200-k8s pods use host networking, so a fixed port can already be taken by
+# another job on the node. Bind all the ports at once so they are distinct.
+free_ports() {
+  python3 - "$1" <<'EOF'
+import socket
+import sys
+
+socks = [socket.socket() for _ in range(int(sys.argv[1]))]
+for s in socks:
+    s.bind(("", 0))
+print(" ".join(str(s.getsockname()[1]) for s in socks))
+EOF
 }
 
 get_num_gpus() {
-  if [[ "$SMI_BIN" == *"nvidia"* ]]; then
-    $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l
-  elif [[ "$SMI_BIN" == *"rocm"* ]]; then
-    $SMI_BIN -l | grep -c GPU
-  else
+  case "$(basename "$SMI_BIN")" in
+    nvidia-smi) $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l ;;
+    rocm-smi)   $SMI_BIN -l | grep -c GPU ;;
+    amd-smi)    $SMI_BIN list | grep -c "^GPU" ;;
     # works for non-cuda platforms,
     # assuming at least 1 device and
     # let system to decide which card to use
-    echo "1"
-  fi
+    *)          echo 1 ;;
+  esac
 }
 
 # Function to run tests for a specific model
 run_tests_for_model() {
   local model_name=$1
+  local -A server_pids
   echo "================================"
   echo "Testing model: $model_name"
   echo "================================"
 
   # Proxy args: repeated --prefill URL BOOTSTRAP_PORT and --decode URL.
   PROXY_ARGS=()
+  # Per prefiller: server and bootstrap. Per decoder: server. Then the proxy.
+  read -r -a PORTS <<< "$(free_ports $((2 * NUM_PREFILL_INSTANCES + NUM_DECODE_INSTANCES + 1)))"
+  PROXY_PORT=${PORTS[${#PORTS[@]} - 1]}
 
   # Start prefill instances
   for i in $(seq 0 $((NUM_PREFILL_INSTANCES-1))); do
@@ -119,10 +149,8 @@ run_tests_for_model() {
       GPU_ID="${GPU_ID},${NEXT_GPU}"
     done
 
-    # Calculate port number (base port + instance number)
-    PORT=$((8100 + i))
-    # Bootstrap server port for this prefiller. Avoid clash across instances.
-    BOOTSTRAP_PORT=$((8998 + i))
+    PORT=${PORTS[$((2 * i))]}
+    BOOTSTRAP_PORT=${PORTS[$((2 * i + 1))]}
 
     echo "Starting prefill instance $i on GPU $GPU_ID, port $PORT, bootstrap $BOOTSTRAP_PORT"
 
@@ -148,6 +176,7 @@ run_tests_for_model() {
     fi
 
     eval "$BASE_CMD &"
+    server_pids[$PORT]=$!
 
     PROXY_ARGS+=(--prefill "http://localhost:${PORT}" "$BOOTSTRAP_PORT")
     PREFILL_PORTS+=("$PORT")
@@ -162,8 +191,7 @@ run_tests_for_model() {
       NEXT_GPU=$(((GPU_ID + j) % $(get_num_gpus)))
       GPU_ID="${GPU_ID},${NEXT_GPU}"
     done
-    # Calculate port number (base port + instance number)
-    PORT=$((8200 + i))
+    PORT=${PORTS[$((2 * NUM_PREFILL_INSTANCES + i))]}
 
     echo "Starting decode instance $i on GPU $GPU_ID, port $PORT"
 
@@ -188,38 +216,36 @@ run_tests_for_model() {
     fi
 
     eval "$BASE_CMD &"
+    server_pids[$PORT]=$!
 
     PROXY_ARGS+=(--decode "http://localhost:${PORT}")
     DECODE_PORTS+=("$PORT")
   done
 
   # Wait for all instances to start
-  for PORT in "${PREFILL_PORTS[@]}"; do
-    echo "Waiting for prefill instance on port $PORT to start..."
-    wait_for_server "$PORT"
-  done
-
-  for PORT in "${DECODE_PORTS[@]}"; do
-    echo "Waiting for decode instance on port $PORT to start..."
-    wait_for_server "$PORT"
+  for PORT in "${PREFILL_PORTS[@]}" "${DECODE_PORTS[@]}"; do
+    wait_for_server "$PORT" "${server_pids[$PORT]}"
   done
 
   # Start the proxy server
-  echo "Starting proxy server on port 8192"
+  echo "Starting proxy server on port $PROXY_PORT"
   python3 "${GIT_ROOT}/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py" \
-    --port 8192 "${PROXY_ARGS[@]}" &
+    --port "$PROXY_PORT" "${PROXY_ARGS[@]}" &
 
-  # Wait for the proxy to start
-  sleep 5
+  wait_for_server "$PROXY_PORT" "$!"
+
+  SLEEP_WAKE_URLS=""
+  if [[ "$SLEEP_WAKE" == "1" ]]; then
+    for PORT in "${PREFILL_PORTS[@]}" "${DECODE_PORTS[@]}"; do
+      SLEEP_WAKE_URLS="${SLEEP_WAKE_URLS:+${SLEEP_WAKE_URLS},}http://localhost:${PORT}"
+    done
+  fi
 
   # Run lm eval for this model
   echo "Running tests for $model_name"
-  TEST_MODEL=$model_name python3 -m pytest -s -x \
+  TEST_MODEL=$model_name PROXY_PORT=$PROXY_PORT SLEEP_WAKE_URLS=$SLEEP_WAKE_URLS \
+    python3 -m pytest -s -x \
     "${GIT_ROOT}/tests/v1/kv_connector/mooncake_integration/test_accuracy.py"
-
-  # Clean up before running next model
-  cleanup_instances
-  sleep 3
 }
 
 run_tests_for_model "$MODEL"

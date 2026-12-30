@@ -5,56 +5,17 @@ import torch
 
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import PIN_MEMORY
-from vllm.v1.worker.gpu.buffer_utils import async_copy_to_gpu
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
-def _build_grammar_mapping(
-    req_ids: list[str],
-    grammar_req_ids: list[str],
-    cu_num_logits_np: np.ndarray,
-    num_draft_tokens_per_req: np.ndarray | None,
-    num_bonus_tokens: int,
-    mask_stride: int,
-) -> list[int]:
-    mapping: list[int] = []
-    req_id_to_idx = {req_id: i for i, req_id in enumerate(req_ids)}
-    for grammar_req_id in grammar_req_ids:
-        req_idx = req_id_to_idx[grammar_req_id]
-        if num_draft_tokens_per_req is None:
-            num_positions = int(
-                cu_num_logits_np[req_idx + 1] - cu_num_logits_np[req_idx]
-            )
-        else:
-            # Grammar masks follow the scheduled layout even when adaptive
-            # verification compacts the actual CPU logit offsets to bonus-only.
-            num_positions = int(num_draft_tokens_per_req[req_idx]) + num_bonus_tokens
-        mapping.extend(
-            req_idx * mask_stride + position for position in range(num_positions)
-        )
-    return mapping
-
-
 class StructuredOutputsWorker:
-    def __init__(
-        self,
-        max_num_logits: int,
-        vocab_size: int,
-        device: torch.device,
-        mask_stride: int,
-        num_bonus_tokens: int,
-    ):
-        self.logits_indices = torch.zeros(
-            max_num_logits, dtype=torch.int32, device=device
-        )
-        self.grammar_bitmask = torch.zeros(
-            (max_num_logits, cdiv(vocab_size, 32)), dtype=torch.int32, device=device
-        )
-        self.device = device
-        self.copy_stream = torch.cuda.Stream()
+    def __init__(self, vocab_size: int, mask_stride: int):
+        # The kernel reads each bitmask word once, so it reads them over UVA.
+        # Start at one row: the pools grow to the largest batch actually seen.
+        self.logits_indices = UvaBufferPool(1, torch.int32)
+        self.grammar_bitmask = UvaBufferPool((1, cdiv(vocab_size, 32)), torch.int32)
         self.mask_stride = mask_stride
-        self.num_bonus_tokens = num_bonus_tokens
 
     def apply_grammar_bitmask(
         self,
@@ -66,43 +27,22 @@ class StructuredOutputsWorker:
         if not grammar_req_ids:
             return
 
-        # Asynchronously copy the bitmask to GPU.
-        with torch.cuda.stream(self.copy_stream):
-            bitmask = async_copy_to_gpu(
-                grammar_bitmask, out=self.grammar_bitmask[: grammar_bitmask.shape[0]]
-            )
-
-        # Construct bitmask -> logits mapping
-        # Key by (request, position) rather than absolute logit index:
-        # adaptive verification finalizes per-request logit offsets on
-        # device, so the kernel resolves them from the GPU cu_num_logits.
-        mapping = _build_grammar_mapping(
-            input_batch.req_ids,
-            grammar_req_ids,
-            input_batch.cu_num_logits_np,
-            input_batch.num_draft_tokens_per_req,
-            self.num_bonus_tokens,
-            self.mask_stride,
-        )
-
-        # Asynchronously copy the mapping to GPU.
-        with torch.cuda.stream(self.copy_stream):
-            logits_indices = torch.tensor(
-                mapping, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
-            )
-            logits_indices = self.logits_indices[: len(mapping)].copy_(
-                logits_indices, non_blocking=True
-            )
-
-        # Ensure all async copies are complete before launching the kernel.
-        current_stream = torch.cuda.current_stream()
-        current_stream.wait_stream(self.copy_stream)
-
-        num_masks = bitmask.shape[0]
+        # Each grammar request owns `mask_stride` bitmask rows. Key them by
+        # (request, position); the kernel skips positions beyond the device
+        # cu_num_logits, which adaptive verification may trim.
+        req_id_to_idx = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
+        mapping = [
+            req_id_to_idx[req_id] * self.mask_stride + position
+            for req_id in grammar_req_ids
+            for position in range(self.mask_stride)
+        ]
+        num_masks = grammar_bitmask.shape[0]
         assert num_masks == len(mapping)
+        logits_indices = self.logits_indices.copy_to_uva(mapping)
+        bitmask = self.grammar_bitmask.copy_to_uva(grammar_bitmask)
+
         vocab_size = logits.shape[-1]
-        BLOCK_SIZE = 8192
-        grid = (num_masks, triton.cdiv(vocab_size, BLOCK_SIZE))
+        grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
         _apply_grammar_bitmask_kernel[grid](
             logits,
             logits.stride(0),
@@ -112,16 +52,12 @@ class StructuredOutputsWorker:
             bitmask.stride(0),
             vocab_size,
             MASK_STRIDE=self.mask_stride,
-            BLOCK_SIZE=BLOCK_SIZE,
         )
-
-        # Ensure the copy stream waits for the device tensors to finish being used
-        # before it re-uses or deallocates them
-        self.copy_stream.wait_stream(current_stream)
 
 
 # Adapted from
 # https://github.com/mlc-ai/xgrammar/blob/main/python/xgrammar/kernels/apply_token_bitmask_inplace_triton.py
+@triton.heuristics({"BLOCK_SIZE": lambda args: 8192})
 @triton.jit
 def _apply_grammar_bitmask_kernel(
     logits_ptr,

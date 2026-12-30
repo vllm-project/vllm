@@ -30,16 +30,15 @@ def maybe_get_oot_by_class(class_type: type) -> type:
 
 
 class PluggableLayer(nn.Module):
-    """
-    Base class for pluggable layers.
+    """Base class for pluggable layers.
 
     A PluggableLayer is a *module-composing* abstraction: it may instantiate other
-    ``torch.nn.Module`` objects as sub-layers, and its functionality depends on
+    `torch.nn.Module` objects as sub-layers, and its functionality depends on
     these sub-layers following a generalized invocation sequence. Also, it is stateful
     and may hold parameters or buffers.
 
-    Unlike :class:`CustomOp`, PluggableLayer does NOT provide per-platform
-    ``forward_*`` dispatch. Instead, it supports out-of-tree (OOT) replacement
+    Unlike `CustomOp`, PluggableLayer does NOT provide per-platform
+    `forward_*` dispatch. Instead, it supports out-of-tree (OOT) replacement
     of the entire layer class at instantiation time, allowing customized
     initialization and submodule composition.
     """
@@ -85,7 +84,10 @@ class PluggableLayer(nn.Module):
         def decorator(layer_cls):
             reg_name = name if name is not None else cls.__name__
             assert reg_name not in op_registry_oot, f"Duplicate layer name: {reg_name}"
-            layer_cls.name = reg_name
+            if "name" not in layer_cls.__dict__:
+                layer_cls.name = getattr(
+                    cls, "name", getattr(layer_cls, "name", reg_name)
+                )
             op_registry_oot[reg_name] = layer_cls
             return layer_cls
 
@@ -101,8 +103,7 @@ class PluggableLayer(nn.Module):
 
 
 class CustomOp(nn.Module):
-    """
-    Base class for custom ops.
+    """Base class for custom ops.
     Dispatches the forward method to the appropriate backend.
     """
 
@@ -207,8 +208,7 @@ class CustomOp(nn.Module):
             return self.forward_cuda
 
     def maybe_compile(self, fn, *, enable: bool = True):
-        """
-        Compile fn if compilation enabled.
+        """Compile fn if compilation enabled.
         Useful for CustomOp instances called from within a torch custom op,
         meaning the forward call is hidden from the model-level torch.compile.
 
@@ -294,8 +294,7 @@ class CustomOp(nn.Module):
 
     @staticmethod
     def default_on() -> bool:
-        """
-        Behavior controlled by `CompilationConfig.custom_ops`: On by default if
+        """Behavior controlled by `CompilationConfig.custom_ops`: On by default if
         'all', off by default if 'none'.
         When PyTorch Inductor is used, 'none' is the default value,
         otherwise 'all'.
@@ -340,7 +339,8 @@ class CustomOp(nn.Module):
         def decorator(op_cls):
             reg_name = name if name is not None else cls.__name__
             assert reg_name not in op_registry_oot, f"Duplicate op name: {reg_name}"
-            op_cls.name = reg_name
+            if "name" not in op_cls.__dict__:
+                op_cls.name = getattr(cls, "name", getattr(op_cls, "name", reg_name))
             op_registry_oot[reg_name] = op_cls
             return op_cls
 

@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
+from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -41,6 +41,7 @@ from .interfaces import SupportsLoRA, SupportsPP, SupportsQuant
 from .interfaces_base import default_pooling_type
 from .utils import (
     AutoWeightsLoader,
+    PPMissingLayer,
     StageMissingLayer,
     WeightsMapper,
     make_empty_intermediate_tensors_factory,
@@ -195,7 +196,7 @@ class InternLM2Attention(nn.Module):
 class InternLMDecoderLayer(nn.Module):
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -410,15 +411,18 @@ class InternLM2ForRewardModel(InternLM2ForCausalLM):
         config = vllm_config.model_config.hf_config
         self.head_dtype = vllm_config.model_config.head_dtype
 
-        self.v_head = RowParallelLinear(
-            config.hidden_size,
-            1,
-            bias=False,
-            input_is_parallel=False,
-            params_dtype=self.head_dtype,
-            prefix=maybe_prefix(prefix, "v_head"),
-            return_bias=False,
-        )
+        if get_pp_group().is_last_rank:
+            self.v_head = RowParallelLinear(
+                config.hidden_size,
+                1,
+                bias=False,
+                input_is_parallel=False,
+                params_dtype=self.head_dtype,
+                prefix=maybe_prefix(prefix, "v_head"),
+                return_bias=False,
+            )
+        else:
+            self.v_head = PPMissingLayer()
 
         pooler_config = vllm_config.model_config.pooler_config
         assert pooler_config is not None
@@ -435,6 +439,8 @@ class InternLM2ForRewardModel(InternLM2ForCausalLM):
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds
         )
+        if not get_pp_group().is_last_rank:
+            return hidden_states
         hidden_states = hidden_states.to(self.head_dtype)
         logits = self.v_head(hidden_states)
         return logits

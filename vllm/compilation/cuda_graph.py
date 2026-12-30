@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
+import logging
 import weakref
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import ExitStack
 from typing import Any, ClassVar
@@ -11,11 +12,9 @@ from unittest.mock import patch
 
 import torch
 
-import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.monitor import validate_cudagraph_capturing_enabled
-from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
+from vllm.compilation.cudagraph_pool import capture_pool
+from vllm.config import CompilationConfig, CUDAGraphMode, VllmConfig
 from vllm.forward_context import (
     BatchDescriptor,
     get_forward_context,
@@ -29,38 +28,73 @@ from vllm.utils.torch_utils import current_stream, weak_ref_tensors
 logger = init_logger(__name__)
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class CUDAGraphStat:
     num_unpadded_tokens: int
     num_padded_tokens: int
     num_paddings: int
     runtime_mode: str
+    # No prefill rows, apart from one-token prefills that run as decodes.
+    is_decode: bool
+
+    @property
+    def batch(self) -> str:
+        return "decode" if self.is_decode else "prefill"
+
+
+def _markdown_table(headers: list[str], rows: list[list[str]]) -> str:
+    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    lines = [headers, ["-" * w for w in widths], *rows]
+    return "\n".join(
+        "| " + " | ".join(c.ljust(w) for c, w in zip(line, widths)) + " |"
+        for line in lines
+    )
 
 
 class CUDAGraphLogging:
-    """Aggregate and log cudagraph metrics"""
+    """Summarize each logging interval's steps by CUDA graph mode and batch kind
+    (decode or prefill): step share, token counts and graph padding. The table
+    per padded size is logged at DEBUG level."""
 
-    COLUMN_HEADERS = [
+    SUMMARY_HEADERS = [
+        "Mode",
+        "Batch",
+        "Steps",
+        "Share",
+        "Avg tokens",
+        "Max tokens",
+        "Padding",
+    ]
+    SHAPE_HEADERS = [
         "Unpadded Tokens",
         "Padded Tokens",
         "Num Paddings",
-        "Runtime Mode",
+        "Mode",
+        "Batch",
         "Count",
     ]
 
-    def __init__(
-        self, cg_mode: CUDAGraphMode, cg_capture_sizes: list[int] | None
-    ) -> None:
+    def __init__(self, compilation_config: CompilationConfig) -> None:
+        mode = compilation_config.cudagraph_mode
+        mixed_mode, decode_mode = mode.mixed_mode(), mode.decode_mode()
+        max_prefill_tokens = compilation_config.max_prefill_cudagraph_capture_tokens
+        max_decode_requests = compilation_config.max_decode_cudagraph_capture_requests
+        self.max_prefill_tokens = 0
+        limits = [mode.name]
+        # Shared routines use token-keyed graphs for both batch kinds.
+        separate = mode.separate_routine()
+        if mixed_mode != CUDAGraphMode.NONE and max_prefill_tokens:
+            self.max_prefill_tokens = max_prefill_tokens
+            kind = "prefill graphs" if separate else "graphs for decode and prefill"
+            limits.append(f"{mixed_mode.name} {kind} up to {max_prefill_tokens} tokens")
+        if separate and decode_mode == CUDAGraphMode.FULL and max_decode_requests:
+            budget = compilation_config.max_decode_cudagraph_capture_tokens
+            limits.append(
+                f"FULL decode graphs up to {max_decode_requests} requests"
+                + (f" within {budget} tokens" if budget else "")
+            )
+        self.limits = ", ".join(limits)
         self.reset()
-        self.cg_mode = str(cg_mode)
-        self.cg_capture_sizes = str(cg_capture_sizes or [])
-
-        self.settings_header = (
-            "**CUDAGraph Config Settings:**\n\n"
-            f"- Mode: {self.cg_mode}\n"
-            f"- Capture sizes: {self.cg_capture_sizes}\n\n"
-            "**CUDAGraph Stats:**\n\n"
-        )
 
     def reset(self) -> None:
         self.stats: list[CUDAGraphStat] = []
@@ -68,63 +102,70 @@ class CUDAGraphLogging:
     def observe(self, cudagraph_stat: CUDAGraphStat) -> None:
         self.stats.append(cudagraph_stat)
 
-    def generate_metric_table(self) -> str:
-        stats_counts = Counter(self.stats)
-
-        # Convert stats to rows of strings, in descending order of observed frequencies
+    def summary(self) -> str:
+        groups: dict[tuple[str, str], list[CUDAGraphStat]] = defaultdict(list)
+        for stat in self.stats:
+            groups[(stat.runtime_mode, stat.batch)].append(stat)
+        num_steps = len(self.stats)
         rows = []
-        for stat, count in sorted(
-            stats_counts.items(), key=lambda item: item[1], reverse=True
-        ):
-            rows.append(
+        for mode in ("FULL", "PIECEWISE", "NONE"):
+            for batch in ("decode", "prefill"):
+                if not (group := groups.get((mode, batch))):
+                    continue
+                tokens = sum(s.num_unpadded_tokens for s in group)
+                padded = sum(s.num_padded_tokens for s in group)
+                rows.append(
+                    [
+                        mode,
+                        batch,
+                        str(len(group)),
+                        f"{len(group) / num_steps:.1%}",
+                        f"{tokens / len(group):.0f}",
+                        str(max(s.num_unpadded_tokens for s in group)),
+                        f"{1 - tokens / padded:.1%}",
+                    ]
+                )
+        eager = [s for s in self.stats if s.runtime_mode == "NONE"]
+        text = (
+            f"CUDA graphs: {num_steps} steps, {len(eager) / num_steps:.1%} eager "
+            f"(configured {self.limits}):\n"
+            + _markdown_table(self.SUMMARY_HEADERS, rows)
+        )
+        over = sum(s.num_unpadded_tokens > self.max_prefill_tokens for s in eager)
+        if over and self.max_prefill_tokens:
+            text += (
+                f"\n{over} of {len(eager)} eager steps had more tokens than "
+                f"max_prefill_cudagraph_capture_tokens={self.max_prefill_tokens}."
+            )
+        return text
+
+    def shape_table(self) -> str:
+        counts = Counter(self.stats).most_common()
+        return "CUDA graph steps per padded size:\n" + _markdown_table(
+            self.SHAPE_HEADERS,
+            [
                 [
-                    str(stat.num_unpadded_tokens),
-                    str(stat.num_padded_tokens),
-                    str(stat.num_paddings),
-                    stat.runtime_mode,
+                    str(s.num_unpadded_tokens),
+                    str(s.num_padded_tokens),
+                    str(s.num_paddings),
+                    s.runtime_mode,
+                    s.batch,
                     str(count),
                 ]
-            )
-
-        # Calculate column widths (max of header and data)
-        col_widths = []
-        for i, header_text in enumerate(self.COLUMN_HEADERS):
-            max_width = len(header_text)
-            for row in rows:
-                max_width = max(max_width, len(row[i]))
-            col_widths.append(max_width)
-
-        table_header_list = [
-            h.ljust(w) for h, w in zip(self.COLUMN_HEADERS, col_widths)
-        ]
-        table_header = "| " + " | ".join(table_header_list) + " |\n"
-
-        table_separator = "|" + "|".join("-" * (w + 2) for w in col_widths) + "|\n"
-
-        # Create data rows with proper alignment
-        data_rows = []
-        for row in rows:
-            formatted_row = [
-                str(val).ljust(width) for val, width in zip(row, col_widths)
-            ]
-            data_rows.append("| " + " | ".join(formatted_row) + " |")
-
-        return (
-            self.settings_header
-            + table_header
-            + table_separator
-            + "\n".join(data_rows)
-            + "\n"
+                for s, count in counts
+            ],
         )
 
     def log(self, log_fn: Callable[..., Any] = logger.info) -> None:
         if not self.stats:
             return
-        log_fn(self.generate_metric_table())
+        log_fn(self.summary())
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(self.shape_table())
         self.reset()
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class CUDAGraphEntry:
     batch_descriptor: BatchDescriptor
     cudagraph: torch.cuda.CUDAGraph | None = None
@@ -135,7 +176,7 @@ class CUDAGraphEntry:
     input_addresses: list[int] | None = None
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class CUDAGraphOptions:
     debug_log_enable: bool = True
     gc_disable: bool = False
@@ -164,7 +205,7 @@ class CUDAGraphWrapper:
     assumption on the dynamic shape (batch size) of the runtime inputs, as a
     trade-off for staying orthogonal to compilation logic. Nevertheless,
     tracing and checking the input addresses to be consistent during replay is
-    guaranteed when VLLM_LOGGING_LEVEL == "DEBUG".
+    guaranteed when vLLM debug logging is enabled.
     """
 
     _all_instances: ClassVar[weakref.WeakSet["CUDAGraphWrapper"]] = weakref.WeakSet()
@@ -187,8 +228,7 @@ class CUDAGraphWrapper:
         self.runtime_mode = runtime_mode
         self.compilation_config = vllm_config.compilation_config
 
-        self.first_run_finished = False
-        self.is_debugging_mode = envs.VLLM_LOGGING_LEVEL == "DEBUG"
+        self.is_debugging_mode = logger.isEnabledFor(logging.DEBUG)
         self._runnable_str = str(runnable) if self.is_debugging_mode else None
 
         # assert runtime_mode is not NONE(no cudagraph), otherwise, we don't
@@ -221,11 +261,9 @@ class CUDAGraphWrapper:
 
     def unwrap(self) -> Callable[..., Any]:
         # in case we need to access the original runnable.
-        return self.runnable
-
-    @property
-    def cudagraph_wrapper(self) -> "CUDAGraphWrapper":
-        return self
+        runnable = self.runnable
+        # Recurse through nested wrappers.
+        return runnable.unwrap() if hasattr(runnable, "unwrap") else runnable
 
     def clear_graphs(self) -> None:
         self.concrete_cudagraph_entries.clear()
@@ -273,9 +311,6 @@ class CUDAGraphWrapper:
                     self.runtime_mode.name,
                     entry.batch_descriptor,
                 )
-            # validate that cudagraph capturing is legal at this point.
-            validate_cudagraph_capturing_enabled()
-
             input_addresses = [
                 x.data_ptr() for x in args if isinstance(x, torch.Tensor)
             ]
@@ -299,11 +334,23 @@ class CUDAGraphWrapper:
                             lambda *args, **kwargs: None,
                         )
                     )
+                    # torch.{cuda,xpu}.graph.__enter__() calls the backend's
+                    # empty_cache() directly rather than torch.accelerator.
+                    device_type = current_platform.device_type
+                    device_module = getattr(torch, device_type, None)
+                    if device_module is not None and hasattr(
+                        device_module, "empty_cache"
+                    ):
+                        stack.enter_context(
+                            patch(
+                                f"torch.{device_type}.empty_cache",
+                                lambda *args, **kwargs: None,
+                            )
+                        )
 
-                if self.graph_pool is not None:
-                    set_graph_pool_id(self.graph_pool)
-                else:
-                    set_graph_pool_id(current_platform.graph_pool_handle())
+                graph_pool = stack.enter_context(
+                    capture_pool(self.graph_pool, self.vllm_config)
+                )
 
                 # Sync offloader's copy stream before capture.
                 # Ensure any pre-capture prefetches from offloader are complete.
@@ -312,7 +359,7 @@ class CUDAGraphWrapper:
                 # mind-exploding: carefully manage the reference and memory.
                 with torch.cuda.graph(
                     cudagraph,
-                    pool=self.graph_pool,
+                    pool=graph_pool,
                     stream=current_stream(),
                 ):
                     # `output` is managed by pytorch's cudagraph pool

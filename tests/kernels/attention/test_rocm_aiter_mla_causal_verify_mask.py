@@ -2,16 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Regression test for causal masking in the AITER MLA verify MTP path.
 
-When ``num_heads < 16`` the ROCm AITER MLA backend cannot use the ASM decode
-kernel for a multi-token block, so ``AiterMLAImpl.forward_mqa`` routes verify
-through ``mla_gluon``'s native 4-D MTP entry (``q`` shaped
-``[batch, qlen, nhead, dim]`` with ``use_2d_view=False``). aiter applies the
-causal tail internally: position ``t`` attends KV ``[0, seq_len - qlen + t]``.
+When `num_heads < 16` the ROCm AITER MLA backend cannot use the ASM decode
+kernel for a multi-token block, so `AiterMLAImpl.forward_mqa` routes verify
+through `mla_gluon`'s native 4-D MTP entry (`q` shaped
+`[batch, qlen, nhead, dim]` with `use_2d_view=False`). aiter applies the
+causal tail internally: position `t` attends KV `[0, seq_len - qlen + t]`.
 
-The test drives the real builder and ``forward_mqa`` over a multi-token decode
+The test drives the real builder and `forward_mqa` over a multi-token decode
 batch, intercepts the arguments actually handed to the Gluon kernel, and pins
-that the 4-D MTP contract is used with per-request ``block_table`` and
-``cache_seqlens`` rather than a flattened per-token paged-KV view.
+that the 4-D MTP contract is used with per-request `block_table` and
+`cache_seqlens` rather than a flattened per-token paged-KV view.
 """
 
 import types
@@ -58,6 +58,13 @@ PAGE_SIZE = 1
 MAX_MODEL_LEN = 1024
 MAX_NUM_SEQS = 8
 
+# The builder resolves the verify routing and records it on the metadata, so
+# the gfx950 feature probe has to be forced for the build as well as for the
+# forward; ROCm CI also runs gfx942, where the real probe is False.
+_GLUON_SUPPORTED_TARGET = (
+    "vllm.v1.attention.backends.mla.rocm_aiter_mla._gluon_mla_decode_supported"
+)
+
 
 def _seq_lens() -> list[int]:
     return [c + QLEN for c in CONTEXT_LENS] + [0] * PADDING_ROWS
@@ -66,7 +73,7 @@ def _seq_lens() -> list[int]:
 def _run_verify_block():
     """Drive the real builder + forward_mqa over one multi-token verify block.
 
-    Returns ``(metadata, captured)`` where ``captured`` holds the Gluon kwargs.
+    Returns `(metadata, captured)` where `captured` holds the Gluon kwargs.
     """
     from tests.v1.attention.utils import (
         BatchSpec,
@@ -75,6 +82,8 @@ def _run_verify_block():
     )
     from vllm.config import SpeculativeConfig
     from vllm.config.vllm import set_current_vllm_config
+    from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLAImpl
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
     from vllm.v1.worker.workspace import init_workspace_manager
@@ -99,6 +108,10 @@ def _run_verify_block():
     vllm_config.speculative_config = SpeculativeConfig(
         method="ngram", num_speculative_tokens=QLEN - 1
     )
+    vllm_config.model_config.get_num_attention_heads = types.MethodType(  # type: ignore[method-assign]
+        lambda self, parallel_config, arch_config=None: NUM_QUERY_HEADS,
+        vllm_config.model_config,
+    )
 
     spec = MLAAttentionSpec(
         block_size=PAGE_SIZE,
@@ -112,17 +125,22 @@ def _run_verify_block():
     builder_cls = backend_cls.get_builder_cls()
     impl_cls = backend_cls.get_impl_cls()
 
-    # The builder reads layer.prefill_backend from static_forward_context; a
-    # stub with the attribute is enough for metadata construction.
+    scale = (QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM) ** -0.5
+    dims = dict(
+        kv_lora_rank=KV_LORA_RANK,
+        qk_nope_head_dim=QK_NOPE_HEAD_DIM,
+        qk_rope_head_dim=QK_ROPE_HEAD_DIM,
+        v_head_dim=V_HEAD_DIM,
+    )
     layer_name = "placeholder"
     vllm_config.compilation_config.static_forward_context[layer_name] = (
         types.SimpleNamespace(
-            prefill_backend=torch.empty((1,)),
+            prefill_backend=get_mla_prefill_backend(vllm_config)(
+                num_heads=NUM_QUERY_HEADS, scale=scale, vllm_config=vllm_config, **dims
+            ),
+            kv_cache_dtype=spec.cache_dtype_str,
             q_lora_rank=None,
-            kv_lora_rank=KV_LORA_RANK,
-            qk_nope_head_dim=QK_NOPE_HEAD_DIM,
-            qk_rope_head_dim=QK_ROPE_HEAD_DIM,
-            v_head_dim=V_HEAD_DIM,
+            **dims,
         )
     )
 
@@ -138,7 +156,10 @@ def _run_verify_block():
         captured["page_table"] = kwargs["page_table"].detach().clone()
         captured["seq_info"] = kwargs["seq_info"].detach().clone()
 
-    with set_current_vllm_config(vllm_config):
+    with (
+        patch(_GLUON_SUPPORTED_TARGET, lambda: True),
+        set_current_vllm_config(vllm_config),
+    ):
         builder = builder_cls(spec, [layer_name], vllm_config, device)
         common_attn_metadata = create_common_attn_metadata(
             batch_spec, PAGE_SIZE, device, arange_block_indices=True
@@ -150,7 +171,7 @@ def _run_verify_block():
         impl = impl_cls(
             num_heads=NUM_QUERY_HEADS,
             head_size=HEAD_SIZE,
-            scale=(QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM) ** -0.5,
+            scale=scale,
             num_kv_heads=1,
             alibi_slopes=None,
             sliding_window=None,
@@ -159,12 +180,9 @@ def _run_verify_block():
             attn_type="decoder",
             kv_sharing_target_layer_name=None,
             q_lora_rank=None,
-            kv_lora_rank=KV_LORA_RANK,
-            qk_nope_head_dim=QK_NOPE_HEAD_DIM,
-            qk_rope_head_dim=QK_ROPE_HEAD_DIM,
             qk_head_dim=QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM,
-            v_head_dim=V_HEAD_DIM,
             kv_b_proj=None,
+            **dims,
         )
 
     num_rows = num_reqs * QLEN
@@ -182,15 +200,13 @@ def _run_verify_block():
     # The Gluon kernel only reads the metadata this test is about, so a spy in
     # its place keeps the assertions independent of the AITER build.
     with (
-        patch(
-            "vllm.v1.attention.backends.mla.rocm_aiter_mla._gluon_mla_decode_supported",
-            lambda: True,
-        ),
+        patch(_GLUON_SUPPORTED_TARGET, lambda: True),
         patch(
             "vllm.v1.attention.backends.mla.rocm_aiter_mla._get_mla_gluon",
             lambda: spy,
         ),
     ):
+        assert isinstance(impl, AiterMLAImpl)
         impl.forward_mqa((q_nope, q_pe), kv_cache, metadata, layer=None)
 
     return metadata, captured
@@ -210,6 +226,10 @@ def test_verify_mtp_uses_native_4d_gluon_entry():
     assert decode.max_qo_len == QLEN, (
         f"expected a {QLEN}-token verify block, got max_qo_len="
         f"{decode.max_qo_len}; the MTP path under test was not reached"
+    )
+    assert decode.use_gluon_verify, (
+        "the builder owns verify routing, so the metadata -- not the impl -- "
+        "has to select the Gluon MTP entry for a small-head bf16 verify block"
     )
     assert captured, "forward_mqa did not reach the Gluon kernel"
 

@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-DeepEP test utilities
-"""
+"""DeepEP test utilities."""
 
 import dataclasses
 import os
-import sys
 import traceback
 from collections.abc import Callable
 from typing import Concatenate
@@ -16,9 +13,8 @@ from torch.distributed import ProcessGroup
 from torch.multiprocessing import spawn  # pyright: ignore[reportPrivateImportUsage]
 from typing_extensions import ParamSpec
 
-from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_deep_ep, has_deep_ep_v2
-from vllm.utils.network_utils import get_open_port
+from vllm.utils.network_utils import get_file_store_init_method
 
 if has_deep_ep():
     from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_ht import (
@@ -42,7 +38,7 @@ class GINNotAvailableError(RuntimeError):
     pass
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class ProcessGroupInfo:
     world_size: int
     world_local_size: int
@@ -74,7 +70,6 @@ def _worker_parallel_launch(
     barrier = torch.tensor([rank], device=device)
     torch.distributed.all_reduce(barrier)
 
-    exit_code = 0
     try:
         worker(
             ProcessGroupInfo(
@@ -91,18 +86,9 @@ def _worker_parallel_launch(
     except Exception as ex:
         print(ex)
         traceback.print_exc()
-        exit_code = 1
         raise
     finally:
         torch.distributed.destroy_process_group()
-        if current_platform.is_rocm():
-            # Bypass a ROCm teardown use-after-free (SIGSEGV in HIP's atexit
-            # handler; fixed by https://github.com/ROCm/rocm-systems/pull/6942).
-            # Flush first since os._exit skips it, to keep a failing traceback.
-            # TODO (Rohan138): Remove after ROCm 10.0 lands
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(exit_code)
 
 
 def parallel_launch(
@@ -119,7 +105,7 @@ def parallel_launch(
                 world_size,
                 world_size,
                 0,
-                f"tcp://{os.getenv('LOCALHOST', 'localhost')}:{get_open_port()}",
+                get_file_store_init_method(),
                 worker,
             )
             + args,
@@ -138,12 +124,12 @@ def parallel_launch(
 ## DeepEP specific utils
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class DeepEPHTArgs:
     num_local_experts: int
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class DeepEPLLArgs:
     max_tokens_per_rank: int
     hidden_size: int
@@ -230,7 +216,7 @@ def make_deepep_a2a(
     return make_deepep_ll_a2a(pg, pgi, deepep_ll_args, q_dtype, block_shape)
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class DeepEPV2Args:
     num_local_experts: int
     num_experts: int
@@ -238,6 +224,9 @@ class DeepEPV2Args:
     hidden_size: int
     max_tokens_per_rank: int
     use_fp8_dispatch: bool
+    do_expand: bool = False
+    do_cpu_sync: bool = False
+    expert_alignment: int = 1
 
 
 def make_deepep_v2_a2a(
@@ -245,7 +234,6 @@ def make_deepep_v2_a2a(
     pgi: ProcessGroupInfo,
     dp_size: int,
     v2_args: DeepEPV2Args,
-    use_cudagraph: bool = False,
 ):
     import deep_ep
 
@@ -255,11 +243,13 @@ def make_deepep_v2_a2a(
     # lazy communicator and reject unsupported systems before entering DeepEP.
     probe = torch.zeros(1, device=pgi.device)
     torch.distributed.all_reduce(probe, group=pg)
-    gin_type = query_nccl_gin_type(pg)
-    if gin_type is None:
-        raise RuntimeError("Failed to determine NCCL GIN support")
-    if gin_type == 0:
-        raise GINNotAvailableError("NCCL GIN not available")
+    gin_disabled = os.environ.get("EP_DISABLE_GIN", "0") != "0"
+    if not gin_disabled:
+        gin_type = query_nccl_gin_type(pg)
+        if gin_type is None:
+            raise RuntimeError("Failed to determine NCCL GIN support")
+        if gin_type == 0:
+            raise GINNotAvailableError("NCCL GIN not available")
 
     buffer = deep_ep.ElasticBuffer(
         group=pg,
@@ -270,6 +260,9 @@ def make_deepep_v2_a2a(
         allow_hybrid_mode=False,
         explicitly_destroy=True,
     )
+    if gin_disabled and tuple(buffer.get_physical_domain_size()) != (1, pgi.world_size):
+        buffer.destroy()
+        raise RuntimeError("GIN-disabled tests require a single NVLink domain")
     return DeepEPV2PrepareAndFinalize(
         buffer=buffer,
         num_dispatchers=pgi.world_size,
@@ -278,5 +271,7 @@ def make_deepep_v2_a2a(
         num_experts=v2_args.num_experts,
         num_topk=v2_args.num_topk,
         use_fp8_dispatch=v2_args.use_fp8_dispatch,
-        use_cudagraph=use_cudagraph,
+        do_expand=v2_args.do_expand,
+        do_cpu_sync=v2_args.do_cpu_sync,
+        expert_alignment=v2_args.expert_alignment,
     )

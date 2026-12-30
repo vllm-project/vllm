@@ -11,13 +11,18 @@ from vllm.models.kimi_k3.nvidia.ops.fused_mla_key_concat_kv_cache import (
     fused_mla_key_concat_kv_cache_insert,
     fused_mla_kv_concat,
     fused_mla_kv_concat_quant_fp8,
+    fused_mla_kv_pack_quant_fp8,
     fused_mla_qkv_quant_kv_cache_fp8_insert,
 )
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer_concat_mla_kv_quant_fp8
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Kimi-K3 fused MLA requires CUDA"
+    not current_platform.is_cuda_alike(),
+    reason="Kimi-K3 fused MLA requires CUDA or ROCm",
 )
+
+_FP8 = current_platform.fp8_dtype()
 
 _DTYPE = torch.bfloat16
 _NUM_TOKENS = 3
@@ -62,7 +67,7 @@ def _cache_rows(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
 def _assert_fp8_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(
         actual.float(),
-        expected.to(torch.float8_e4m3fn).float(),
+        expected.to(_FP8).float(),
         atol=0.03125,
         rtol=0.15,
     )
@@ -71,14 +76,14 @@ def _assert_fp8_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
 def _strided_context_inputs(
     num_tokens: int, num_heads: int, dtype: torch.dtype, k_pe_fp8: bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The real prefill-context layouts: ``k_nope``/``v`` as the two strided
-    halves of one kv_b_proj output and ``k_pe`` as a column slice of the gather
+    """The real prefill-context layouts: `k_nope`/`v` as the two strided
+    halves of one kv_b_proj output and `k_pe` as a column slice of the gather
     workspace (left in the fp8 cache layout for a plain fp8 cache)."""
     kv_nope = _randn(num_tokens, num_heads, 256, dtype=dtype)
     k_nope, v = kv_nope.split((128, 128), dim=-1)
     workspace = _randn(num_tokens, 576, dtype=dtype)
     if k_pe_fp8:
-        workspace = workspace.to(torch.float8_e4m3fn)
+        workspace = workspace.to(_FP8)
     return k_nope, workspace[:, 512:].unsqueeze(1), v
 
 
@@ -120,7 +125,7 @@ def test_context_kv_pack_quantizes_strided_inputs(
 
     k_actual, v_actual = fused_mla_kv_concat_quant_fp8(k_nope, k_pe, v)
 
-    fp8 = torch.float8_e4m3fn
+    fp8 = _FP8
     k_expected = torch.empty_like(k_actual)
     k_expected[..., :128] = k_nope.to(fp8)
     k_expected[..., 128:] = k_pe.to(fp8)
@@ -172,9 +177,7 @@ def test_prefill_epilogue_fuses_gptj_rope(cache_kind: str) -> None:
         torch.testing.assert_close(k_actual, k_expected)
         torch.testing.assert_close(_cache_rows(cache, slots), cache_expected)
     elif cache_kind == "fp8":
-        cache = torch.zeros(
-            2, _BLOCK_SIZE, 576, device="cuda", dtype=torch.float8_e4m3fn
-        )
+        cache = torch.zeros(2, _BLOCK_SIZE, 576, device="cuda", dtype=_FP8)
         one = torch.ones(1, device="cuda", dtype=torch.float32)
         q_actual, k_actual, v_actual = fused_mla_qkv_quant_kv_cache_fp8_insert(
             q,
@@ -240,9 +243,7 @@ def test_decode_epilogue_fuses_gptj_rope(cache_kind: str) -> None:
         torch.testing.assert_close(q_actual, q_expected)
         torch.testing.assert_close(_cache_rows(cache, slots), cache_expected)
     elif cache_kind == "fp8":
-        cache = torch.zeros(
-            2, _BLOCK_SIZE, 576, device="cuda", dtype=torch.float8_e4m3fn
-        )
+        cache = torch.zeros(2, _BLOCK_SIZE, 576, device="cuda", dtype=_FP8)
         one = torch.ones(1, device="cuda", dtype=torch.float32)
         q_actual = fused_mla_decode_q_concat_kv_cache_insert(
             ql_nope,
@@ -285,3 +286,48 @@ def test_decode_epilogue_preserves_nope_path() -> None:
     torch.testing.assert_close(
         _cache_rows(cache, slots), torch.cat((kv_c, k_pe), dim=-1)
     )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("num_tokens", [64, 65])
+def test_decode_epilogue_row_split_boundary(num_tokens: int) -> None:
+    """Both sides of the M-based warps-per-row dispatch produce the same rows."""
+    torch.manual_seed(3)
+    num_blocks = (num_tokens + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+    slots = torch.randperm(num_blocks * _BLOCK_SIZE, device="cuda")[:num_tokens].long()
+    ql_nope = _randn(num_tokens, _NUM_HEADS, 512)
+    q_pe = _randn(num_tokens, _NUM_HEADS, 64)
+    kv_c = _randn(num_tokens, 512)
+    k_pe = _randn(num_tokens, 64)
+    cache = torch.zeros(num_blocks, _BLOCK_SIZE, 576, device="cuda", dtype=_DTYPE)
+
+    q_actual = fused_mla_decode_q_concat_kv_cache_insert(
+        ql_nope, q_pe, kv_c, k_pe, cache, slots
+    )
+
+    torch.testing.assert_close(q_actual, torch.cat((ql_nope, q_pe), dim=-1))
+    torch.testing.assert_close(
+        _cache_rows(cache, slots), torch.cat((kv_c, k_pe), dim=-1)
+    )
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_device_capability_family(100)
+        and has_flashinfer_concat_mla_kv_quant_fp8()
+    ),
+    reason="needs FlashInfer's concat_mla_kv_quant_fp8 on SM10x",
+)
+@pytest.mark.parametrize("num_tokens", [1, 257, 2048])
+@pytest.mark.parametrize("num_heads", [3, 12, 24])
+@torch.inference_mode()
+def test_context_kv_pack_flashinfer_route_is_byte_exact(
+    num_tokens: int, num_heads: int
+) -> None:
+    kv_nope = _randn(num_tokens, num_heads, 256)
+    _, k_pe, _ = _strided_context_inputs(num_tokens, num_heads, torch.bfloat16, False)
+    k_nope, v = kv_nope.split((128, 128), dim=-1)
+    k_expected, v_expected = fused_mla_kv_concat_quant_fp8(k_nope, k_pe, v)
+    k, v_out = fused_mla_kv_pack_quant_fp8(kv_nope, k_pe, nope_dim=128)
+    assert torch.equal(k.view(torch.uint8), k_expected.view(torch.uint8))
+    assert torch.equal(v_out.view(torch.uint8), v_expected.view(torch.uint8))

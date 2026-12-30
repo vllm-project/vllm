@@ -25,9 +25,22 @@ DS_MLA_CACHE_ENTRY = 656
 BLOCK_SIZE = 8
 OWNED_TOKEN_INDICES = [1, 3]
 
+FP8 = current_platform.fp8_dtype()
+
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Kimi-K3 fused MLA ops require CUDA"
+    not current_platform.is_cuda_alike(),
+    reason="Kimi-K3 fused MLA ops require CUDA or ROCm",
 )
+# The ROCm fp8 quant_utils.cuh has no scaled_vec_conversion<uint8_t, ...> for
+# c10::BFloat16 or c10::Half, so the fused fp8_ds_mla insert's scaled_convert
+# falls back to a plain integer cast there. ROCm serving never takes this path:
+# MLA drafts get a plain fp8 cache (`configure_dense_draft`).
+_DS_MLA_CUDA_ONLY = pytest.mark.skipif(
+    current_platform.is_rocm(),
+    reason="fused fp8_ds_mla insert needs fp8 scaled_convert for c10::BFloat16 "
+    "and c10::Half, which ROCm quant_utils.cuh lacks",
+)
+_DS_MLA = pytest.param("fp8_ds_mla", marks=_DS_MLA_CUDA_ONLY)
 
 
 def _inputs() -> dict[str, torch.Tensor]:
@@ -78,7 +91,7 @@ def _make_cache(cache_format: str) -> torch.Tensor:
             1.0,
             device="cuda",
             dtype=torch.float32,
-        ).to(torch.float8_e4m3fn)
+        ).to(FP8)
     assert cache_format == "fp8_ds_mla"
     return torch.full(
         (1, BLOCK_SIZE, DS_MLA_CACHE_ENTRY),
@@ -129,7 +142,7 @@ def _assert_cache_matches_reference(
         assert torch.equal(cache[0, slot], initial_cache[0, slot])
 
 
-@pytest.mark.parametrize("cache_format", ["bf16", "fp8_ds_mla"])
+@pytest.mark.parametrize("cache_format", ["bf16", _DS_MLA])
 def test_prefill_concat_ignores_negative_slots_for_cache(cache_format: str) -> None:
     inputs = _inputs()
     slots = _slot_mapping()
@@ -157,7 +170,9 @@ def test_prefill_concat_ignores_negative_slots_for_cache(cache_format: str) -> N
     _assert_cache_matches_reference(mixed_cache, reference_cache, initial_cache)
 
 
-def test_fp8_prefill_outputs_ignore_negative_slots_for_cache() -> None:
+# Serving allocates a plain fp8 cache as uint8 and the wrappers view it as fp8.
+@pytest.mark.parametrize("uint8_view", [False, True])
+def test_fp8_prefill_outputs_ignore_negative_slots_for_cache(uint8_view: bool) -> None:
     inputs = _inputs()
     slots = _slot_mapping()
     initial_cache = _make_cache("fp8")
@@ -171,7 +186,7 @@ def test_fp8_prefill_outputs_ignore_negative_slots_for_cache() -> None:
         inputs["k_pe"],
         inputs["kv_c"],
         inputs["v"],
-        mixed_cache,
+        mixed_cache.view(torch.uint8) if uint8_view else mixed_cache,
         slots,
         scale_inv,
         scale_inv,
@@ -180,49 +195,58 @@ def test_fp8_prefill_outputs_ignore_negative_slots_for_cache() -> None:
     )
 
     expected = (
-        inputs["q"].to(torch.float8_e4m3fn),
-        _full_key(inputs["k_nope"], inputs["k_pe"]).to(torch.float8_e4m3fn),
-        inputs["v"].to(torch.float8_e4m3fn),
+        inputs["q"].to(FP8),
+        _full_key(inputs["k_nope"], inputs["k_pe"]).to(FP8),
+        inputs["v"].to(FP8),
     )
     for actual, reference in zip((q, k, v), expected):
         torch.testing.assert_close(actual.float(), reference.float(), rtol=0, atol=0)
     _assert_cache_matches_reference(mixed_cache, reference_cache, initial_cache)
 
 
-@pytest.mark.parametrize("cache_format", ["bf16", "fp8", "fp8_ds_mla"])
-def test_decode_concat_ignores_negative_slots_for_cache(cache_format: str) -> None:
+@pytest.mark.parametrize(
+    ("cache_format", "uint8_view"),
+    [
+        ("bf16", False),
+        ("fp8", False),
+        ("fp8", True),
+        pytest.param("fp8_ds_mla", False, marks=_DS_MLA_CUDA_ONLY),
+    ],
+)
+def test_decode_concat_ignores_negative_slots_for_cache(
+    cache_format: str, uint8_view: bool
+) -> None:
     inputs = _inputs()
     slots = _slot_mapping()
     initial_cache = _make_cache(cache_format)
     mixed_cache = initial_cache.clone()
     reference_cache = _reference_cache(cache_format, inputs, initial_cache, slots)
     scale_inv = torch.ones(1, device="cuda", dtype=torch.float32)
-    kwargs = {
-        "ds_mla": cache_format == "fp8_ds_mla",
-        "q_scale_inv": scale_inv if cache_format == "fp8" else None,
-        "cache_scale_inv": scale_inv if cache_format == "fp8" else None,
-    }
 
     output = fused_mla_decode_q_concat_kv_cache_insert(
         inputs["ql_nope"],
         inputs["q_pe"],
         inputs["kv_c"],
         inputs["k_pe"],
-        mixed_cache,
+        mixed_cache.view(torch.uint8) if uint8_view else mixed_cache,
         slots,
-        **kwargs,
+        ds_mla=cache_format == "fp8_ds_mla",
+        q_scale_inv=scale_inv if cache_format == "fp8" else None,
+        cache_scale_inv=scale_inv if cache_format == "fp8" else None,
     )
 
     expected = _latent_query(inputs["ql_nope"], inputs["q_pe"])
     if cache_format == "fp8":
-        expected = expected.to(torch.float8_e4m3fn)
+        expected = expected.to(FP8)
         torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
     else:
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
     _assert_cache_matches_reference(mixed_cache, reference_cache, initial_cache)
 
 
-def test_ds_mla_cache_insert_bit_compatible_with_reference() -> None:
+@_DS_MLA_CUDA_ONLY
+@pytest.mark.parametrize("decode", [False, True])
+def test_ds_mla_cache_insert_bit_compatible_with_reference(decode: bool) -> None:
     """Fused ds_mla insertion must match the reference bit-for-bit."""
     torch.manual_seed(0)
     num_tokens, num_blocks = 33, 16
@@ -242,5 +266,18 @@ def test_ds_mla_cache_insert_bit_compatible_with_reference() -> None:
     got = ref.clone()
     scale = torch.ones(1, device="cuda", dtype=torch.float32)
     ops.concat_and_cache_mla(kv_c, k_pe.squeeze(1), ref, slots, "fp8_ds_mla", scale)
-    fused_mla_key_concat_ds_mla_insert(q, k_nope, k_pe, kv_c, got, slots)
+    if decode:
+        ql_nope = torch.randn(
+            num_tokens, NUM_HEADS, KV_LORA_RANK, device="cuda", dtype=dt
+        )
+        fused_mla_decode_q_concat_kv_cache_insert(
+            ql_nope, q[..., -ROPE_HEAD_DIM:], kv_c, k_pe, got, slots, ds_mla=True
+        )
+    else:
+        fused_mla_key_concat_ds_mla_insert(q, k_nope, k_pe, kv_c, got, slots)
     assert torch.equal(ref, got)
+    rows = got.view(-1, DS_MLA_CACHE_ENTRY)[slots[slots >= 0]]
+    scales = rows[:, KV_LORA_RANK : KV_LORA_RANK + 16].view(torch.float32)
+    torch.testing.assert_close(
+        torch.log2(scales), torch.log2(scales).round(), rtol=0, atol=0
+    )

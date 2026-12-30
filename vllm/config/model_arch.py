@@ -7,16 +7,10 @@ from typing import Any
 from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass
 
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
-
 
 @dataclass(config=ConfigDict(arbitrary_types_allowed=True))
 class ModelArchitectureConfig:
-    """
-    Configuration for model architecture that required by vLLM runtime
-    """
+    """Configuration for model architecture that required by vLLM runtime."""
 
     architectures: list[str]
     """List of model architecture class names (e.g., ['LlamaForCausalLM']).

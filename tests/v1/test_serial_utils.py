@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import UserDict
 from dataclasses import dataclass
+from typing import Any
 
 import msgspec
 import numpy as np
@@ -28,7 +29,7 @@ class UnrecognizedType(UserDict):
         self.an_int = an_int
 
 
-@dataclass
+@dataclass(slots=True)
 class MyType:
     tensor1: torch.Tensor
     a_string: str
@@ -44,7 +45,6 @@ class MyType:
 
 def test_encode_decode(monkeypatch: pytest.MonkeyPatch):
     """Test encode/decode loop with zero-copy tensors."""
-
     with monkeypatch.context() as m:
         m.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
@@ -199,13 +199,39 @@ def test_dict_serialization():
     assert obj == decoded, "Decoded object does not match the original object."
 
 
-def test_tensor_serialization():
-    """Test encoding and decoding of a torch.Tensor."""
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+        torch.bool,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2fnuz,
+        torch.float8_e8m0fnu,
+        torch.float4_e2m1fn_x2,
+    ],
+)
+@pytest.mark.parametrize("shape", [(), (10, 10)])
+def test_tensor_serialization(dtype: torch.dtype, shape: tuple[int, ...]):
+    """Preserve tensor dtype, shape and bytes, including NumPy-unsupported types."""
     encoder = MsgpackEncoder()
     decoder = MsgpackDecoder(torch.Tensor)
 
-    # Create a sample tensor
-    tensor = torch.rand(10, 10)
+    tensor = torch.empty(shape, dtype=dtype)
+    raw = tensor.reshape(-1).view(torch.uint8)
+    raw.copy_(torch.arange(raw.numel()) % (2 if dtype == torch.bool else 127))
 
     # Encode the tensor
     encoded = encoder.encode(tensor)
@@ -214,9 +240,9 @@ def test_tensor_serialization():
     decoded = decoder.decode(encoded)
 
     # Verify the decoded tensor matches the original
-    assert torch.allclose(tensor, decoded), (
-        "Decoded tensor does not match the original tensor."
-    )
+    assert decoded.dtype == tensor.dtype
+    assert decoded.shape == tensor.shape
+    assert torch.equal(raw, decoded.reshape(-1).view(torch.uint8))
 
 
 def test_numpy_array_serialization():
@@ -251,7 +277,6 @@ def test_custom_class_serialization_allowed_with_pickle(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Test that serializing a custom class succeeds when allow_pickle=True."""
-
     with monkeypatch.context() as m:
         m.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
         encoder = MsgpackEncoder()
@@ -280,7 +305,7 @@ def test_custom_class_serialization_disallowed_without_pickle():
         encoder.encode(obj)
 
 
-@dataclass
+@dataclass(slots=True)
 class RequestWithTensor:
     """Mock request with non-multimodal tensor field like EngineCoreRequest."""
 
@@ -532,7 +557,7 @@ def test_zero_copy_frames_survive_without_caller_side_references():
     decoder = MsgpackDecoder(RequestWithTensor)
 
     # The buffer handed to zmq must keep the tensor's storage alive by itself.
-    holder = tensor_data(expected).obj
+    holder: Any = tensor_data(expected).obj
     while getattr(holder, "base", None) is not None:
         holder = holder.base
     assert isinstance(holder, torch.Tensor)
@@ -559,3 +584,54 @@ def test_zero_copy_frames_survive_without_caller_side_references():
         assert torch.equal(decoded.prompt_embeds, expected)
         push.close(linger=0)
         pull.close(linger=0)
+
+
+@pytest.mark.parametrize(
+    "rows_per_output",
+    [
+        # Outputs without logprobs before, between and after ones with them,
+        # and multi-position (spec decode) outputs.
+        [None, 1, None, 3, 1, None, 2, None],
+        [1, 1, 1],
+    ],
+)
+@pytest.mark.parametrize("width", [1, 6])
+def test_packed_logprobs_roundtrip(rows_per_output, width):
+    from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+    from vllm.v1.outputs import LogprobsLists
+
+    # The step's batch holds one request with no output, then one per output
+    # in reverse output order: output i is request num_outputs - i.
+    num_outputs = len(rows_per_output)
+    num_positions = [3] + [n or 1 for n in reversed(rows_per_output)]
+    total = sum(num_positions)
+    rng = np.random.default_rng(0)
+    batch = LogprobsLists(
+        rng.integers(0, 1000, (total, width), dtype=np.int32),
+        rng.standard_normal((total, width)).astype(np.float32),
+        rng.integers(0, 10, total, dtype=np.int32),
+        np.cumsum([0] + num_positions[:-1]).tolist(),
+    )
+    requests = [
+        (i, num_outputs - i, n) for i, n in enumerate(rows_per_output) if n is not None
+    ]
+    sent = EngineCoreOutputs(
+        outputs=[
+            EngineCoreOutput(request_id=f"r{i}", new_token_ids=[i])
+            for i in range(num_outputs)
+        ],
+        packed_logprobs=batch.gather_requests(requests, num_outputs),
+    )
+
+    received = MsgpackDecoder(EngineCoreOutputs).decode(MsgpackEncoder().encode(sent))
+
+    assert received.packed_logprobs is not None
+    for i, n in enumerate(rows_per_output):
+        got = received.packed_logprobs.slice_request(i)
+        if n is None:
+            assert len(got.logprobs) == 0
+            continue
+        want = batch.slice_request(num_outputs - i, n)
+        for want_arr, got_arr in zip(want[:3], got[:3]):
+            assert got_arr.dtype == want_arr.dtype
+            np.testing.assert_array_equal(got_arr, want_arr)

@@ -4,16 +4,18 @@
 
 Covers the interaction between the V2 model runner's PP sampled-token
 broadcast and the DP per-step all-reduce across a few concurrency
-regimes. Requires 4 GPUs (DP=2, PP=2, TP=1) on CUDA.
+regimes. Requires 4 GPUs (DP=2, PP=2, TP=1) on CUDA or ROCm.
 """
 
 import asyncio
 import contextlib
-import os
+import json
 from contextlib import ExitStack
 
+import jsonschema
 import pytest
 
+from tests.utils import RemoteOpenAIServer
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.platforms import current_platform
@@ -25,8 +27,8 @@ PROMPT = "This is a test of data parallel and pipeline parallel together"
 
 
 def _gpu_skip_reason() -> str | None:
-    if not current_platform.is_cuda():
-        return "requires CUDA"
+    if not current_platform.is_cuda_alike():
+        return "requires CUDA or ROCm"
     n = current_platform.device_count()
     if n < 4:
         return f"requires 4 GPUs, got {n}"
@@ -36,10 +38,6 @@ def _gpu_skip_reason() -> str | None:
 _GPU_SKIP = _gpu_skip_reason()
 
 pytestmark = [
-    pytest.mark.skipif(
-        os.environ.get("VLLM_USE_V2_MODEL_RUNNER", "0") != "1",
-        reason="VLLM_USE_V2_MODEL_RUNNER=1 required",
-    ),
     pytest.mark.skipif(_GPU_SKIP is not None, reason=_GPU_SKIP or ""),
 ]
 
@@ -110,10 +108,75 @@ async def test_pp_dp_v2_mid_concurrency(async_scheduling: bool):
 
 
 @pytest.mark.asyncio
+async def test_pp_dp_structured_output_mixed_requests():
+    """DP dummy forwards must not discard deferred PP sampling state."""
+    schema = {
+        "type": "array",
+        "minItems": 16,
+        "maxItems": 16,
+        "items": {"type": "string", "enum": ["red", "blue"]},
+    }
+    args = [
+        "--tensor-parallel-size",
+        "1",
+        "--pipeline-parallel-size",
+        "2",
+        "--data-parallel-size",
+        "2",
+        "--data-parallel-backend",
+        "mp",
+        "--async-scheduling",
+        "--async-scheduling-depth",
+        "4",
+        "--max-model-len",
+        "4096",
+        "--max-num-batched-tokens",
+        "512",
+        "--max-num-seqs",
+        "256",
+        "--disable-prefix-caching",
+        "--compilation-config",
+        '{"cudagraph_mode": "PIECEWISE"}',
+        "--structured-outputs-config",
+        '{"backend": "xgrammar", "disable_any_whitespace": true}',
+    ]
+    with RemoteOpenAIServer(PP_DP_MODEL, args) as server:
+        async with server.get_async_client(timeout=120) as client:
+
+            async def complete(index: int):
+                structured = index % 3 == 0
+                extra_body = (
+                    {"structured_outputs": {"json": schema}}
+                    if structured
+                    else {"ignore_eos": True}
+                )
+                completion = await client.completions.create(
+                    model=PP_DP_MODEL,
+                    prompt=f"Request {index}: " + PROMPT * (80 if index % 2 else 1),
+                    temperature=0,
+                    max_tokens=128 if structured else 32,
+                    extra_body=extra_body,
+                )
+                assert len(completion.choices) == 1
+                choice = completion.choices[0]
+                assert choice.text
+                if structured:
+                    assert choice.finish_reason == "stop", choice.text
+                    jsonschema.validate(json.loads(choice.text), schema)
+                else:
+                    assert choice.finish_reason == "length"
+                    assert completion.usage.completion_tokens == 32
+
+            await asyncio.wait_for(
+                asyncio.gather(*(complete(i) for i in range(96))), timeout=180
+            )
+            await complete(97)
+
+
+@pytest.mark.asyncio
 async def test_pp_dp_v2_abort_mid_decode():
     """Cancel half the in-flight requests mid-stream and confirm the
     engine survives the abort storm."""
-
     with ExitStack() as after:
         engine = AsyncLLM.from_engine_args(_engine_args(async_scheduling=True))
         after.callback(engine.shutdown)
@@ -154,7 +217,6 @@ async def test_pp_dp_v2_abort_mid_decode():
 async def test_pp_dp_v2_pause_resume():
     """Pause an engine with a request in flight, then resume and confirm
     new requests still work."""
-
     with ExitStack() as after:
         engine = AsyncLLM.from_engine_args(_engine_args(async_scheduling=True))
         after.callback(engine.shutdown)

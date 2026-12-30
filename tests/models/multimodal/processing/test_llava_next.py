@@ -63,7 +63,7 @@ def test_processor_max_tokens(model_id):
     validate_one = partial(
         _validate_image_max_tokens_one,
         processor,
-        info.get_max_image_tokens(),  # type: ignore
+        info.get_max_image_tokens(),
         failed_size_excs,
     )
     pqdm(image_sizes, validate_one, n_jobs=8, desc="Validating image sizes")
@@ -116,8 +116,7 @@ def _test_image_prompt_replacements(
     num_imgs: int,
     image_sizes: list[ImageSize],
 ) -> None:
-    """
-    Ensure LlavaNextMultiModalProcessor
+    """Ensure LlavaNextMultiModalProcessor
     handles prompt replacement properly for input images.
     """
     failed_size_excs = list[tuple[ImageSize, Exception]]()

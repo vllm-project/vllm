@@ -21,12 +21,13 @@ import torch.nn as nn
 import vllm.model_executor.offloader.prefetch_ops  # noqa: F401
 from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
 
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class ParamInfo:
     """Metadata about an offloaded parameter."""
 
@@ -124,6 +125,21 @@ class StaticBufferPool:
         return self._buffers[key][slot_idx % self.slot_capacity]
 
 
+def _get_next_prefetch_index(
+    index: int,
+    prefetch_step: int,
+    module_count: int,
+) -> int:
+    """Return a refill target that preserves static-buffer slot ownership."""
+    next_index = (index + prefetch_step) % module_count
+    if (
+        prefetch_step < module_count
+        and next_index % prefetch_step != index % prefetch_step
+    ):
+        next_index = index % prefetch_step
+    return next_index
+
+
 class PrefetchOffloader(BaseOffloader):
     """Prefetching-based offloader with group-based layer selection.
 
@@ -136,6 +152,7 @@ class PrefetchOffloader(BaseOffloader):
         num_in_group: Offload this many layers per group (last N of each group).
         prefetch_step: Number of layers to prefetch ahead.
         mode: Offload mode ("cpu" is currently supported).
+
     """
 
     def __init__(
@@ -153,7 +170,7 @@ class PrefetchOffloader(BaseOffloader):
         self.mode = mode
 
         # Copy stream for async H2D transfers
-        self.copy_stream = torch.cuda.Stream()
+        self.copy_stream = torch.Stream()
 
         # Module offloaders and buffer pool (populated in wrap_modules/post_init)
         self.module_offloaders: list[_ModuleOffloader] = []
@@ -175,27 +192,39 @@ class PrefetchOffloader(BaseOffloader):
 
         all_modules = []
         offload_modules = []
+        # A weight moved by a previous layer also looks like a host parameter,
+        # but its static buffer is only valid during that layer's forward.
+        seen: dict[int, bool] = {}
 
         for module_index, module in enumerate(modules_generator):
             all_modules.append(module)
 
-            # Select layers to offload based on group pattern
-            # Offload last num_in_group layers of each group_size
-            if module_index % self.group_size >= self.group_size - self.num_in_group:
-                if self.offload_params:
-                    whitelist = [
-                        name
-                        for name, _ in module.named_parameters()
-                        if any(
+            selected = (
+                module_index % self.group_size >= self.group_size - self.num_in_group
+            )
+            whitelist = []
+            for name, param in module.named_parameters():
+                offload = (
+                    selected
+                    and param.device.type not in ("cpu", "meta")
+                    and (
+                        not self.offload_params
+                        or any(
                             f".{p}." in f".{prefix}{name}." for p in self.offload_params
                         )
-                    ]
-                else:
-                    whitelist = [name for name, _ in module.named_parameters()]
+                    )
+                )
+                key = id(param)
+                if key in seen and (seen[key] or offload):
+                    raise ValueError(
+                        f"Cannot prefetch {prefix}{name} in layer {module_index}: "
+                        "the parameter is shared across layers"
+                    )
+                seen[key] = offload
+                if offload:
+                    whitelist.append(name)
 
-                if not whitelist:
-                    continue  # skip layers with no matching params
-
+            if whitelist:
                 offload_modules.append(module)
                 self.module_offloaders.append(
                     _ModuleOffloader(
@@ -231,7 +260,11 @@ class PrefetchOffloader(BaseOffloader):
 
             # Start prefetch for next layer (circular)
             # mutates_args on output_tensor creates ordering dependency
-            next_index = (index + self.prefetch_step) % len(self.module_offloaders)
+            next_index = _get_next_prefetch_index(
+                index,
+                self.prefetch_step,
+                len(self.module_offloaders),
+            )
             # Handle tuple output (e.g., (hidden_states, residual))
             if isinstance(output, tuple):
                 torch.ops.vllm.start_prefetch(output[0], next_index)
@@ -259,24 +292,24 @@ class PrefetchOffloader(BaseOffloader):
         """
         offloader = self.module_offloaders[layer_idx]
 
-        if torch.cuda.is_current_stream_capturing():
+        if current_platform.is_current_stream_capturing():
             # During capture, skip wait for pre-capture prefetches.
             # sync_before_graph_capture() ensures pre-capture work is complete.
             if not offloader._prefetch_in_capture:
                 return
             # Event-based wait for in-capture prefetches (graph-compatible)
-            torch.cuda.current_stream().wait_event(offloader._copy_done_event)
+            current_platform.current_stream().wait_event(offloader._copy_done_event)
             # Mark that this prefetch has been waited on (joined).
             offloader._prefetch_in_capture = False
         else:
             if offloader._event_valid_for_eager:
                 # Use per-layer event to only wait for THIS layer's copy,
                 # allowing other layers' prefetches to run concurrently.
-                torch.cuda.current_stream().wait_event(offloader._copy_done_event)
+                current_platform.current_stream().wait_event(offloader._copy_done_event)
             else:
                 # Event not usable (unrecorded or recorded during capture).
                 # Fall back to wait_stream to drain all copy_stream work.
-                torch.cuda.current_stream().wait_stream(self.copy_stream)
+                current_platform.current_stream().wait_stream(self.copy_stream)
 
     def sync_prev_onload(self):
         """Sync previous onload operations.
@@ -285,7 +318,7 @@ class PrefetchOffloader(BaseOffloader):
         the compute stream continues. Call this before CUDA graph
         capture/replay or when synchronization is needed.
         """
-        torch.cuda.current_stream().wait_stream(self.copy_stream)
+        current_platform.current_stream().wait_stream(self.copy_stream)
 
     def _start_prefetch(self, layer_idx: int):
         """Called by custom op - start async copy to static buffer."""
@@ -310,7 +343,7 @@ class PrefetchOffloader(BaseOffloader):
         # Join all layers whose prefetch was started in capture but not waited on
         for offloader in self.module_offloaders:
             if offloader._prefetch_in_capture:
-                torch.cuda.current_stream().wait_event(offloader._copy_done_event)
+                current_platform.current_stream().wait_event(offloader._copy_done_event)
                 offloader._prefetch_in_capture = False
 
     def post_init(self):
@@ -381,20 +414,20 @@ class _ModuleOffloader:
         self,
         mode: str,
         module: nn.Module,
-        copy_stream: torch.cuda.Stream,
+        copy_stream: torch.Stream,
         whitelist_param_names: list[str],
         layer_idx: int,
     ):
         self.mode = mode
         self.module = module
-        self.device = next(module.parameters()).device
+        self.device = module.get_parameter(whitelist_param_names[0]).device
         self.copy_stream = copy_stream
         self.layer_idx = layer_idx
         self.offloaded_bytes = 0
 
         # Event to signal when H2D copy to static buffer is complete.
         # Used for per-layer synchronization (both eager and capture modes).
-        self._copy_done_event = torch.cuda.Event()
+        self._copy_done_event = torch.Event()
 
         # Track whether _copy_done_event is valid for eager-mode wait_event.
         # False when: (1) never recorded, or (2) last recorded during a
@@ -447,7 +480,7 @@ class _ModuleOffloader:
             param_offloader.sync_cpu_storage()
 
         # Remove offloaders whose parameter was deleted during
-        # process_weights_after_loading (e.g. k_scale / v_scale).
+        # process_weights_after_loading (e.g. online requantization sources).
         deleted = [
             name
             for name, offloader in self._param_offloaders.items()
@@ -520,15 +553,15 @@ class _ModuleOffloader:
         assert self._buffer_pool is not None, "Buffer pool not assigned"
 
         # Track if this prefetch is being captured (for _wait_for_layer logic)
-        self._prefetch_in_capture = torch.cuda.is_current_stream_capturing()
+        self._prefetch_in_capture = current_platform.is_current_stream_capturing()
 
         # Fork: record event on compute stream, copy_stream waits on it
         # This joins copy_stream to any active CUDA graph capture
-        fork_event = torch.cuda.Event()
-        torch.cuda.current_stream().record_event(fork_event)
+        fork_event = torch.Event()
+        current_platform.current_stream().record_event(fork_event)
         self.copy_stream.wait_event(fork_event)
 
-        with torch.cuda.stream(self.copy_stream):
+        with current_platform.stream(self.copy_stream):
             for name, offloader in self._param_offloaders.items():
                 cpu_storage = offloader._cpu_storage
                 gpu_buffer = offloader._gpu_buffer
@@ -546,7 +579,7 @@ class _ModuleOffloader:
         self._copy_done_event.record(self.copy_stream)
         # Event is only valid for eager wait_event if recorded outside capture.
         # Events recorded during capture become invalid after capture ends.
-        self._event_valid_for_eager = not torch.cuda.is_current_stream_capturing()
+        self._event_valid_for_eager = not current_platform.is_current_stream_capturing()
 
 
 class _BaseParamOffloader(ABC):
@@ -619,9 +652,8 @@ class _CpuParamOffloader(_BaseParamOffloader):
         self._cpu_storage: torch.Tensor | None = None
         self._gpu_buffer: torch.Tensor | None = None  # Store reference to GPU buffer
         # Set to True if the underlying nn.Parameter was deleted by
-        # process_weights_after_loading (e.g. transient KV-cache scale params
-        # such as k_scale/v_scale created by BaseKVCacheMethod.create_weights
-        # and deleted after copying into permanent _k_scale buffers).
+        # process_weights_after_loading (e.g. online requantization source
+        # params released after conversion).
         self._param_deleted: bool = False
 
         # Offload to CPU immediately to free GPU memory during model loading
@@ -730,12 +762,10 @@ class _CpuParamOffloader(_BaseParamOffloader):
         2. device_loading_context creates NEW CPU tensors when moving back
         3. Our old _cpu_storage would have pre-processed or stale data
 
-        If the parameter no longer exists on the module (e.g. transient
-        KV-cache scale parameters such as k_scale/v_scale that are created
-        by BaseKVCacheMethod.create_weights() and then deleted by
-        process_weights_after_loading() after copying their values into
-        permanent _k_scale buffers), the offloader marks itself as deleted
-        and skips the sync.  The caller (_ModuleOffloader.sync_cpu_storage)
+        If the parameter no longer exists on the module (e.g. online
+        requantization source parameters released by
+        process_weights_after_loading()), the offloader marks itself as
+        deleted and skips the sync.  The caller (_ModuleOffloader.sync_cpu_storage)
         is responsible for removing these stale entries.
         """
         try:

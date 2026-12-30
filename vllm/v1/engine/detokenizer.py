@@ -2,35 +2,81 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import sys
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 
-import tokenizers
 import tokenizers.decoders
-from packaging import version
 from tokenizers import Tokenizer
 from transformers import TokenizersBackend
 
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import (
+    INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET,
     convert_prompt_ids_to_tokens,
     detokenize_incrementally,
 )
 from vllm.utils import length_from_prompt_token_ids_or_embeds
+from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.v1.engine import EngineCoreRequest
 
 logger = init_logger(__name__)
 
-# Only tokenizers >= 0.22.0 supports DecodeStream with native prefill
-# (ids parameter) used for FastIncrementalDetokenizer.
-USE_FAST_DETOKENIZER = version.parse(tokenizers.__version__) >= version.parse("0.22.0")
-
 # Error string from https://github.com/huggingface/tokenizers/blob/909fdde2a4ffedd9295206f705eb612be2a91b12/tokenizers/src/tokenizer/mod.rs#L1042
 INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
+
+# A UTF-8 character spans at most 4 bytes and byte-level / byte-fallback tokens
+# carry at least one byte each, so a window starting inside a character reaches
+# the character's first byte within 3 more tokens.
+_MAX_UTF8_SEED_EXTENSION = 3
+# Bounds the walk over prompt tokens that decode to no text (e.g. long runs of
+# skipped special tokens); such prompts are seeded with the full prompt.
+_MAX_SEED_WINDOW = 256
+
+
+def get_decode_stream_seed(
+    tokenizer: Tokenizer,
+    prompt_token_ids: list[int] | None,
+    skip_special_tokens: bool,
+) -> list[int] | None:
+    """Return a prompt tail that primes a `DecodeStream` like the full prompt.
+
+    The seed only shapes the first delta, so a short tail avoids an O(prompt)
+    decode. The tail holds `INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET` tokens
+    that decode to text on their own (decoders like Metaspace treat the start
+    of the text specially), extended if its text ends in U+FFFD. Falls back to
+    the full prompt if the prompt's own text ends in U+FFFD.
+    """
+    if not prompt_token_ids:
+        return prompt_token_ids
+    start = len(prompt_token_ids)
+    min_start = max(0, start - _MAX_SEED_WINDOW)
+    needed = INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+    for _ in range(_MAX_UTF8_SEED_EXTENSION + 1):
+        while start > min_start and needed > 0:
+            start -= 1
+            if tokenizer.decode(
+                [prompt_token_ids[start]], skip_special_tokens=skip_special_tokens
+            ):
+                needed -= 1
+        if needed > 0:
+            break
+        window = prompt_token_ids[start:]
+        text = tokenizer.decode(window, skip_special_tokens=skip_special_tokens)
+        if not text.endswith("\ufffd"):
+            return window
+        needed = 1
+    return prompt_token_ids
+
+
+def uses_fast_detokenizer(tokenizer: TokenizerLike) -> bool:
+    """Whether the engine detokenizes with `FastIncrementalDetokenizer`."""
+    return isinstance(tokenizer, TokenizersBackend)
 
 
 class IncrementalDetokenizer:
     def __init__(self):
-        self.token_ids: list[int] = []
+        # The request's output token ids, only ever modified in place.
+        self.token_ids: list[int] = untracked_list()
 
     @property
     def output_token_ids(self) -> list[int]:
@@ -46,6 +92,9 @@ class IncrementalDetokenizer:
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
         return ""
 
+    def restart_after_prompt(self, prompt_token_ids: list[int]) -> None:
+        """Decode the next output tokens as a continuation of this prompt."""
+
     @classmethod
     def from_new_request(
         cls,
@@ -58,7 +107,7 @@ class IncrementalDetokenizer:
             # No tokenizer => skipping detokenization.
             return IncrementalDetokenizer()
 
-        if USE_FAST_DETOKENIZER and isinstance(tokenizer, TokenizersBackend):
+        if uses_fast_detokenizer(tokenizer):
             # Fast tokenizer => use tokenizers library DecodeStream.
             return FastIncrementalDetokenizer(tokenizer, request)
 
@@ -94,8 +143,7 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         self.output_text = ""
 
     def update(self, new_token_ids: list[int], stop_terminated: bool) -> str | None:
-        """
-        Update RequestState for the request_id by:
+        """Update RequestState for the request_id by:
             1) Detokenize the new token ids incrementally.
             2) Evaluate stop criteria.
 
@@ -114,21 +162,37 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
             skipped_stop_token_id = None
 
         # 1) Detokenize the new token ids incrementally.
-        stop_check_offset = len(self.output_text)
-        for new_token_id in new_token_ids:
+        num_prev_tokens = self.num_output_tokens()
+        first_new_token_index = len(self.token_ids)
+        # Output text offsets at the boundaries of the new tokens.
+        token_offsets = [len(self.output_text)] if self.stop else None
+        if len(new_token_ids) == 1:
+            new_token_id = new_token_ids[0]
             self.token_ids.append(new_token_id)
             self.output_text += self.decode_next(new_token_id)
-            # Support min_tokens, see https://github.com/vllm-project/vllm/pull/22014
-            if self.min_tokens and self.num_output_tokens() <= self.min_tokens:
-                stop_check_offset = len(self.output_text)
+            if token_offsets is not None:
+                token_offsets.append(len(self.output_text))
+        else:
+            new_texts = []
+            for new_token_id in new_token_ids:
+                self.token_ids.append(new_token_id)
+                new_text = self.decode_next(new_token_id)
+                new_texts.append(new_text)
+                if token_offsets is not None:
+                    token_offsets.append(token_offsets[-1] + len(new_text))
+            self.output_text += "".join(new_texts)
 
         if skipped_stop_token_id is not None:
             # Cleanup after skipping detokenization.
             self.token_ids.append(skipped_stop_token_id)
+            if token_offsets is not None:
+                token_offsets.append(len(self.output_text))
 
         # 2) Evaluate stop strings.
         stop_string = None
-        if self.stop and self.num_output_tokens() > self.min_tokens:
+        if token_offsets is not None and self.num_output_tokens() > self.min_tokens:
+            # Support min_tokens, see https://github.com/vllm-project/vllm/pull/22014
+            stop_check_offset = token_offsets[max(self.min_tokens - num_prev_tokens, 0)]
             stop = check_stop_strings(
                 output_text=self.output_text,
                 new_char_count=len(self.output_text) - stop_check_offset,
@@ -137,6 +201,13 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
             )
             if stop is not None:
                 stop_string, truncate_to = stop
+                stop_end = len(self.output_text) if truncate_to == -1 else truncate_to
+                if not self.include_stop_str_in_output:
+                    stop_end += len(stop_string)
+                # Drop tokens generated after the one completing the stop string
+                # (possible when multiple tokens are appended in one step).
+                num_kept = bisect_left(token_offsets, stop_end, lo=1)
+                del self.token_ids[first_new_token_index + num_kept :]
                 if truncate_to != -1:
                     self.output_text = self.output_text[:truncate_to]
 
@@ -146,10 +217,33 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
     def decode_next(self, next_token_id: int) -> str:
         raise NotImplementedError
 
+    def _reset_decode_state(self) -> None:
+        raise NotImplementedError
+
+    def _decode_token(self, token_id: int) -> str:
+        raise NotImplementedError
+
+    def restart_after_prompt(self, prompt_token_ids: list[int]) -> None:
+        # Skip tokens without text, which `DecodeStream` would re-decode at every
+        # step. Start the tail at a token that is not inside a character.
+        tail: list[int] = []
+        for token_id in reversed(prompt_token_ids):
+            if text := self._decode_token(token_id):
+                tail.append(token_id)
+                if (
+                    len(tail) >= INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+                    and "\ufffd" not in text
+                ):
+                    break
+
+        # Step rather than seed, so output can complete a character cut by the prompt.
+        self._reset_decode_state()
+        for token_id in reversed(tail):
+            self.decode_next(token_id)
+
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
         """If delta is True, only new text since the last call to
         this method is returned"""
-
         # We return the full output text if the sequence is finished.
         buffer_length = 0 if finished else self.stop_buffer_length
         if not delta:
@@ -177,12 +271,14 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
 
         self.tokenizer: Tokenizer = tokenizer._tokenizer
 
-        # Use native prefill to prime the decode stream with prompt tokens.
+        # Use native prefill to prime the decode stream with the prompt tail.
         # Look up DecodeStream on the module so backend patches (e.g. the
         # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
         # are honored regardless of import order.
         self.stream = tokenizers.decoders.DecodeStream(
-            ids=request.prompt_token_ids,
+            ids=get_decode_stream_seed(
+                self.tokenizer, request.prompt_token_ids, self.skip_special_tokens
+            ),
             skip_special_tokens=self.skip_special_tokens,
         )
 
@@ -221,6 +317,16 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
 
         return token or ""
 
+    def _reset_decode_state(self) -> None:
+        self.stream = tokenizers.decoders.DecodeStream(
+            skip_special_tokens=self.skip_special_tokens
+        )
+
+    def _decode_token(self, token_id: int) -> str:
+        return self.tokenizer.decode(
+            [token_id], skip_special_tokens=self.skip_special_tokens
+        )
+
     def _protected_step(self, next_token_id: int) -> str | None:
         try:
             token = self.stream.step(self.tokenizer, next_token_id)
@@ -241,9 +347,7 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
                 " for request %s, resetting decode stream.",
                 self.request_id,
             )
-            self.stream = tokenizers.decoders.DecodeStream(
-                skip_special_tokens=self.skip_special_tokens
-            )
+            self._reset_decode_state()
             token = self.stream.step(self.tokenizer, next_token_id)
         return token
 
@@ -274,6 +378,8 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
             self.tokens = [""] * self.prompt_len
             self.prefix_offset = 0
             self.read_offset = 0
+        # Grows by one string per output token, in place.
+        gc_untrack(self.tokens)
 
         self.token_ids.extend(request.prompt_token_ids or [0] * self.prompt_len)
 
@@ -292,7 +398,8 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
     def decode_next(self, next_token_id: int) -> str:
         new_tokens, decoded_text, prefix_offset, read_offset = detokenize_incrementally(
             tokenizer=self.tokenizer,
-            all_input_ids=self.token_ids,
+            # Given prev_tokens, only the last id (the new token) is read.
+            all_input_ids=[next_token_id],
             prev_tokens=self.tokens,
             prefix_offset=self.prefix_offset,
             read_offset=self.read_offset,
@@ -305,6 +412,18 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
         self.read_offset = read_offset
 
         return decoded_text
+
+    def _reset_decode_state(self) -> None:
+        self.tokens = untracked_list()
+        self.prefix_offset = 0
+        self.read_offset = 0
+
+    def _decode_token(self, token_id: int) -> str:
+        if not 0 <= token_id < len(self.tokenizer):
+            return ""
+        return self.tokenizer.decode(
+            [token_id], skip_special_tokens=self.skip_special_tokens
+        )
 
 
 def check_stop_strings(

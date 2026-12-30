@@ -5,6 +5,7 @@
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Annotated, Any
 
 import numpy as np
@@ -12,12 +13,13 @@ import regex as re
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import BatchFeature, PretrainedConfig, Qwen3Config
+from transformers import BatchFeature, PreTrainedConfig, Qwen3Config
 from transformers.models.whisper import WhisperFeatureExtractor
+from typing_extensions import TypedDict
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
@@ -57,8 +59,8 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -89,6 +91,16 @@ DEFAULT_MOSS_AUDIO_MEL_CONFIG = {
     "mel_hop_length": 160,
     "mel_n_fft": 400,
 }
+
+
+class MossAudioProcessorKwargs(TypedDict):
+    audio_token_id: int
+    audio_start_id: int
+    audio_end_id: int
+    enable_time_marker: bool
+    mel_config: dict[str, int]
+
+
 MOSS_AUDIO_PLACEHOLDER = (
     f"{MOSS_AUDIO_BOS_TOKEN}{MOSS_AUDIO_TOKEN}{MOSS_AUDIO_EOS_TOKEN}"
 )
@@ -135,11 +147,10 @@ def _ensure_moss_audio_placeholder_tokens(tokenizer: object) -> None:
 
 
 class MossAudioAudioInputs(TensorSchema):
-    """
-    Dimensions:
-        - b: Batch size
-        - nmb: Number of mel bins
-        - t: Time frames
+    """Dimensions:
+    - b: Batch size
+    - nmb: Number of mel bins
+    - t: Time frames
     """
 
     audio_data: Annotated[torch.Tensor, TensorShape("b", "nmb", "t")]
@@ -170,7 +181,9 @@ def _extract_moss_audio_mel_config(
     for target_key, source_keys in aliases.items():
         for source_key in source_keys:
             if source_key in mel_config:
-                config[target_key] = int(mel_config[source_key])
+                value = mel_config[source_key]
+                assert isinstance(value, int)
+                config[target_key] = value
                 break
 
     return config
@@ -206,7 +219,7 @@ def _merge_moss_audio_processor_configs(
     return merged
 
 
-@dataclass
+@dataclass(slots=True)
 class MossAudioEncoderConfig:
     d_model: int = 1280
     output_dim: int = 1280
@@ -250,7 +263,7 @@ class MossAudioEncoderConfig:
         return cls(**values)
 
 
-class MossAudioConfig(PretrainedConfig):
+class MossAudioConfig(PreTrainedConfig):
     model_type = "moss_audio"
     is_composition = True
 
@@ -491,9 +504,11 @@ class MossAudioEncoder(nn.Module):
             padding=(1, 1),
         )
 
-        conv_freq = self._compute_downsampled_length(
-            torch.tensor(config.num_mel_bins)
-        ).item()
+        # Use integer arithmetic because meta tensors do not support .item().
+
+        # Three convolutions with kernel=3, stride=2, padding=1 each yield
+        # ceil(n / 2); together they yield ceil(n / 8) = (n + 7) // 8.
+        conv_freq = (config.num_mel_bins + 7) // 8
         self.stem_proj = ReplicatedLinear(
             config.downsample_hidden_size * int(conv_freq),
             config.d_model,
@@ -579,9 +594,10 @@ class MossAudioEncoder(nn.Module):
             x = x[:, :max_len, :]
         x = x + self.embed_positions(x.shape[1], x.device).to(x.dtype)
 
-        attention_mask = (
-            torch.arange(x.size(1), device=x.device)[None, :]
-            < downsampled_lengths[:, None]
+        attention_mask = async_tensor_h2d(
+            torch.arange(x.size(1), device="cpu")[None, :]
+            < downsampled_lengths[:, None],
+            device=x.device,
         )
 
         deepstack_hidden_states: list[torch.Tensor | None] = []
@@ -617,17 +633,15 @@ class MossAudioEncoder(nn.Module):
         feature_lens: torch.Tensor | None = None,
         output_deepstack_hidden_states: bool = True,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        if feature_lens is not None:
+            feature_lens = feature_lens.to(device="cpu", dtype=torch.long)
         if input_features.dim() == 3:
             if feature_lens is None:
                 feature_lens = torch.full(
                     (input_features.size(0),),
                     input_features.size(-1),
                     dtype=torch.long,
-                    device=input_features.device,
-                )
-            else:
-                feature_lens = feature_lens.to(
-                    device=input_features.device, dtype=torch.long
+                    device="cpu",
                 )
             valid_chunks = [
                 input_features[i, :, : int(feature_lens[i].item())]
@@ -643,12 +657,8 @@ class MossAudioEncoder(nn.Module):
         if feature_lens is None:
             feature_lens = torch.tensor(
                 [int(input_features.shape[1])],
-                device=input_features.device,
+                device="cpu",
                 dtype=torch.long,
-            )
-        else:
-            feature_lens = feature_lens.to(
-                device=input_features.device, dtype=torch.long
             )
 
         chunk_num = torch.ceil(
@@ -675,8 +685,13 @@ class MossAudioEncoder(nn.Module):
             if feature_lens_after_cnn.numel() > 0
             else 0
         )
-        indices = torch.arange(t_down_max, device=padded_feature.device)
-        padded_mask_after_cnn = indices[None, :] < feature_lens_after_cnn[:, None]
+        valid = (
+            torch.arange(t_down_max, device="cpu")[None, :]
+            < feature_lens_after_cnn[:, None]
+        )
+        valid_indices = async_tensor_h2d(
+            valid.flatten().nonzero().squeeze(1), device=padded_feature.device
+        )
 
         num_deepstack = len(self.deepstack_encoder_layer_indexes)
         should_output_deepstack = output_deepstack_hidden_states and num_deepstack > 0
@@ -717,7 +732,9 @@ class MossAudioEncoder(nn.Module):
                 dtype=padded_feature.dtype,
             )
 
-        last_hidden_state = padded_embed[padded_mask_after_cnn].unsqueeze(0)
+        last_hidden_state = (
+            padded_embed.flatten(0, 1).index_select(0, valid_indices).unsqueeze(0)
+        )
 
         deepstack_states: tuple[torch.Tensor, ...] | None = None
         if should_output_deepstack:
@@ -725,7 +742,9 @@ class MossAudioEncoder(nn.Module):
             for chunks_list in deepstack_padded_embeds:
                 if chunks_list:
                     ds = torch.cat(chunks_list, dim=0)
-                    collected.append(ds[padded_mask_after_cnn].unsqueeze(0))
+                    collected.append(
+                        ds.flatten(0, 1).index_select(0, valid_indices).unsqueeze(0)
+                    )
                 else:
                     collected.append(
                         torch.empty(
@@ -963,6 +982,9 @@ class MossAudioProcessor:
         enable_time_marker: bool = False,
         mel_config: Mapping[str, object] | None = None,
     ) -> None:
+        assert hasattr(tokenizer, "encode")
+        assert hasattr(tokenizer, "decode")
+        assert hasattr(tokenizer, "batch_decode")
         self.tokenizer = tokenizer
         self.audio_token_id = int(audio_token_id)
         self.audio_start_id = int(audio_start_id)
@@ -1074,6 +1096,7 @@ class MossAudioProcessor:
             -> audio_data has shape [1, mel_dim, max_time]
             -> mel_dim is the number of mel filter-bank bins, 128 by default
             -> audio_data_seqlens stores the unpadded mel length
+
         """
         del kwargs
 
@@ -1229,15 +1252,19 @@ class MossAudioProcessingInfo(BaseProcessingInfo):
 
     @staticmethod
     def _get_processor_cache_key(kwargs: Mapping[str, object]) -> tuple[object, ...]:
-        mel_config = _normalize_moss_audio_mel_config(
-            kwargs.get("mel_config")
-            if isinstance(kwargs.get("mel_config"), Mapping)
-            else None
-        )
+        mel_config_arg = kwargs.get("mel_config")
+        assert mel_config_arg is None or isinstance(mel_config_arg, Mapping)
+        mel_config = _normalize_moss_audio_mel_config(mel_config_arg)
+        audio_token_id = kwargs.get("audio_token_id", MOSS_AUDIO_TOKEN_ID)
+        audio_start_id = kwargs.get("audio_start_id", MOSS_AUDIO_BOS_TOKEN_ID)
+        audio_end_id = kwargs.get("audio_end_id", MOSS_AUDIO_EOS_TOKEN_ID)
+        assert isinstance(audio_token_id, int)
+        assert isinstance(audio_start_id, int)
+        assert isinstance(audio_end_id, int)
         return (
-            int(kwargs.get("audio_token_id", MOSS_AUDIO_TOKEN_ID)),
-            int(kwargs.get("audio_start_id", MOSS_AUDIO_BOS_TOKEN_ID)),
-            int(kwargs.get("audio_end_id", MOSS_AUDIO_EOS_TOKEN_ID)),
+            audio_token_id,
+            audio_start_id,
+            audio_end_id,
             bool(kwargs.get("enable_time_marker", False)),
             tuple(sorted(mel_config.items())),
         )
@@ -1248,21 +1275,19 @@ class MossAudioProcessingInfo(BaseProcessingInfo):
             self.ctx.get_merged_mm_kwargs({}),
             kwargs,
         )
-        mel_config = _normalize_moss_audio_mel_config(
-            merged_kwargs.get("mel_config")
-            if isinstance(merged_kwargs.get("mel_config"), Mapping)
-            else None
-        )
-        processor_kwargs = {
-            "audio_token_id": int(
-                merged_kwargs.get("audio_token_id", MOSS_AUDIO_TOKEN_ID)
-            ),
-            "audio_start_id": int(
-                merged_kwargs.get("audio_start_id", MOSS_AUDIO_BOS_TOKEN_ID)
-            ),
-            "audio_end_id": int(
-                merged_kwargs.get("audio_end_id", MOSS_AUDIO_EOS_TOKEN_ID)
-            ),
+        mel_config_arg = merged_kwargs.get("mel_config")
+        assert mel_config_arg is None or isinstance(mel_config_arg, Mapping)
+        mel_config = _normalize_moss_audio_mel_config(mel_config_arg)
+        audio_token_id = merged_kwargs.get("audio_token_id", MOSS_AUDIO_TOKEN_ID)
+        audio_start_id = merged_kwargs.get("audio_start_id", MOSS_AUDIO_BOS_TOKEN_ID)
+        audio_end_id = merged_kwargs.get("audio_end_id", MOSS_AUDIO_EOS_TOKEN_ID)
+        assert isinstance(audio_token_id, int)
+        assert isinstance(audio_start_id, int)
+        assert isinstance(audio_end_id, int)
+        processor_kwargs: MossAudioProcessorKwargs = {
+            "audio_token_id": audio_token_id,
+            "audio_start_id": audio_start_id,
+            "audio_end_id": audio_end_id,
             "enable_time_marker": bool(merged_kwargs.get("enable_time_marker", False)),
             "mel_config": mel_config,
         }
@@ -1322,46 +1347,30 @@ class MossAudioDummyInputsBuilder(BaseDummyInputsBuilder[MossAudioProcessingInfo
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions],
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        num_audios = mm_counts.get("audio", 0)
-        audio_overrides = mm_options.get("audio")
+        mel_sr = self.info.get_hf_processor().mel_config["mel_sr"]
         return {
             "audio": self._get_dummy_audios(
-                length=16000,
-                num_audios=num_audios,
-                overrides=audio_overrides,
+                length=int(mel_sr * DEFAULT_MAX_AUDIO_SECONDS),
+                num_audios=mm_counts.get("audio", 0),
+                overrides=mm_options.get("audio"),
             )
         }
 
 
 class MossAudioMultiModalProcessor(BaseMultiModalProcessor[MossAudioProcessingInfo]):
-    def _apply_hf_processor_main(
+    def _call_hf_processor(
         self,
-        mm_items: MultiModalDataItems,
-        hf_processor_mm_kwargs: Mapping[str, object],
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
     ) -> BatchFeature:
-        valid_mm_items = mm_items.select(
-            {k for k, c in mm_items.get_all_counts().items() if c > 0}
-        )
-        mm_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
-
-        if not mm_data:
-            return BatchFeature(dict(passthrough_data))
-
-        mm_data = dict(mm_data)
-        audios = mm_data.pop("audios", [])
-        if audios:
-            mm_data["audio"] = audios
-        hf_processor_mm_kwargs = dict(hf_processor_mm_kwargs)
-        processor_kwargs = _filter_moss_audio_processor_config(hf_processor_mm_kwargs)
-        processed_data = self.info.ctx.call_hf_processor(
+        processor_kwargs = _filter_moss_audio_processor_config(dict(hf_kwargs))
+        return self.info.ctx.call_hf_processor(
             self.info.get_hf_processor(**processor_kwargs),
-            mm_data,
+            hf_data,
             {},
         )
-        processed_data.update(passthrough_data)
-        return processed_data
 
     def _get_mm_fields_config(
         self,
@@ -1423,7 +1432,7 @@ class MossAudioMultiModalProcessor(BaseMultiModalProcessor[MossAudioProcessingIn
                 ),
             )
 
-        prompt_update_specs = [
+        prompt_update_specs: list[tuple[list[int], list[int]]] = [
             (
                 [
                     processor.audio_start_id,
@@ -1452,12 +1461,7 @@ class MossAudioMultiModalProcessor(BaseMultiModalProcessor[MossAudioProcessingIn
             PromptReplacement(
                 modality="audio",
                 target=target,
-                replacement=(
-                    lambda item_idx, suffix_token_ids=suffix_token_ids: get_replacement(
-                        item_idx,
-                        suffix_token_ids,
-                    )
-                ),
+                replacement=partial(get_replacement, suffix_token_ids=suffix_token_ids),
             )
             for target, suffix_token_ids in prompt_update_specs
         ]
@@ -1708,22 +1712,20 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
             audio_data=[2, 128, 1200], audio_data_seqlens=[800, 1200]
             -> returns (audio0_embeds, audio1_embeds), split by token length
             -> DeepStack packs each item as [main, layer0, ...] on dim -1
+
         """
         audio_data = audio_input["audio_data"]
         audio_data_seqlens = audio_input["audio_data_seqlens"]
-        # The encoder chunks the input by per-audio feature lengths, which
-        # needs Python ints for `split`/`pad_sequence`.
         want_deepstack = len(self.deepstack_audio_merger_list) > 0
-        with gpu_sync_allowed():
-            last_hidden_state, deepstack = self.audio_encoder(
-                audio_data.to(self.audio_encoder.dtype),
-                feature_lens=audio_data_seqlens,
-                output_deepstack_hidden_states=want_deepstack,
-            )
-            audio_embeds = self.audio_adapter(last_hidden_state)
-            audio_lengths = MossAudioEncoder._compute_downsampled_length(
-                audio_data_seqlens.to(device=audio_embeds.device, dtype=torch.long)
-            ).tolist()
+        last_hidden_state, deepstack = self.audio_encoder(
+            audio_data.to(self.audio_encoder.dtype),
+            feature_lens=audio_data_seqlens,
+            output_deepstack_hidden_states=want_deepstack,
+        )
+        audio_embeds = self.audio_adapter(last_hidden_state)
+        audio_lengths = MossAudioEncoder._compute_downsampled_length(
+            audio_data_seqlens
+        ).tolist()
         main_embeddings = tuple(audio_embeds.squeeze(0).split(audio_lengths, dim=0))
 
         deepstack_embeddings: list[tuple[torch.Tensor, ...]] = []

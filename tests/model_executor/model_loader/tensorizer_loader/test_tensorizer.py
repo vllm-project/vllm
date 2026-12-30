@@ -15,19 +15,25 @@ import pytest
 import torch
 
 import vllm.model_executor.model_loader.tensorizer
+from tests.config_utils import create_test_vllm_config
 from tests.utils import VLLM_PATH, RemoteOpenAIServer
 from vllm import SamplingParams
+from vllm.config import DeviceConfig
+from vllm.config.load import LoadConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.model_loader.tensorizer import (
     TensorizerConfig,
     TensorSerializer,
     is_vllm_tensorized,
+    meta_tensor_mode,
     open_stream,
     tensorize_vllm_model,
 )
 from vllm.model_executor.model_loader.tensorizer_loader import (
     BLACKLISTED_TENSORIZER_ARGS,
+    TensorizerLoader,
 )
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import PlaceholderModule
 
 from .conftest import DummyExecutor, assert_from_collective_rpc
@@ -36,7 +42,7 @@ try:
     import tensorizer
     from tensorizer import EncryptionParams
 except ImportError:
-    tensorizer = PlaceholderModule("tensorizer")  # type: ignore[assignment]
+    tensorizer = PlaceholderModule("tensorizer")
     EncryptionParams = tensorizer.placeholder_attr("EncryptionParams")
 
 
@@ -61,7 +67,7 @@ sampling_params = SamplingParams(temperature=0.8, top_p=0.95, seed=0)
 def patch_init_and_catch_error(self, obj, method_name, expected_error: type[Exception]):
     original = getattr(obj, method_name, None)
     if original is None:
-        raise ValueError("Method '{}' not found.".format(method_name))
+        raise ValueError(f"Method '{method_name}' not found.")
 
     def wrapper(*args, **kwargs):
         try:
@@ -104,6 +110,48 @@ def write_keyfile(keyfile_path: str):
     pathlib.Path(keyfile_path).parent.mkdir(parents=True, exist_ok=True)
     with open(keyfile_path, "wb") as f:
         f.write(encryption_params.key)
+
+
+def test_meta_tensor_mode_overrides_loader_device():
+    """The loader sets a default device before constructing the model."""
+    with torch.device(current_platform.device_type):
+        with meta_tensor_mode():
+            layer = torch.nn.Linear(8, 4)
+            assert layer.weight.is_meta
+            assert layer.bias.is_meta
+            assert torch.ones(4, device="cpu").is_meta
+        assert torch.empty(1).device.type == current_platform.device_type
+
+
+def test_meta_tensor_mode_redirects_factories():
+    ref = torch.empty(2, 3, device="cpu")
+    with meta_tensor_mode():
+        for factory in (torch.empty, torch.zeros, torch.ones, torch.rand, torch.randn):
+            assert factory(ref.shape).is_meta
+        assert torch.full(ref.shape, 1.0).is_meta
+        assert torch.empty_strided(ref.shape, ref.stride()).is_meta
+
+        for factory in (
+            torch.empty_like,
+            torch.zeros_like,
+            torch.ones_like,
+            torch.rand_like,
+            torch.randn_like,
+        ):
+            assert factory(ref).is_meta
+        assert torch.full_like(ref, 1.0).is_meta
+        assert ref.new_empty(ref.shape).is_meta
+        assert ref.new_zeros(ref.shape).is_meta
+        assert ref.new_ones(ref.shape).is_meta
+        assert ref.new_full(ref.shape, 1.0).is_meta
+        assert ref.new_empty_strided(ref.shape, ref.stride()).is_meta
+
+
+def test_meta_tensor_mode_preserves_out_tensor():
+    out = torch.ones(2, device="cpu")
+    with meta_tensor_mode():
+        assert torch.zeros(2, out=out) is out
+    assert out.tolist() == [0, 0]
 
 
 @pytest.mark.skipif(not is_curl_installed(), reason="cURL is not installed")
@@ -301,6 +349,59 @@ def test_vllm_tensorized_model_has_same_outputs(
         # noqa: E501
 
         assert outputs == deserialized_outputs
+
+
+@torch.inference_mode()
+def test_deserialized_hf_weights_are_ready_for_forward(tmp_path, monkeypatch):
+    """Raw weights need CPU linear post-processing before the first forward."""
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.layers import utils as layer_utils
+    from vllm.model_executor.model_loader import base_loader
+    from vllm.platforms.cpu import CpuPlatform
+
+    # Exercise the CPU method on accelerator CI hosts too.
+    for module in (linear, layer_utils, base_loader):
+        monkeypatch.setattr(module, "current_platform", CpuPlatform())
+
+    class TinyModel(torch.nn.Sequential):
+        def __init__(self):
+            super().__init__(torch.nn.Linear(3, 2, bias=False))
+            self[0].quant_method = linear.UnquantizedLinearMethod()
+            self[0]._cpu_skip_gemm_dispatch = True
+
+        def load_weights(self, weights):
+            self.load_state_dict(dict(weights))
+
+        def forward(self, inputs):
+            return self[0].quant_method.apply(self[0], inputs)
+
+    source = torch.nn.Sequential(torch.nn.Linear(3, 2, bias=False))
+    source[0].weight.copy_(torch.tensor([[1.0, 2.0, 3.0], [-2.0, 0.5, 4.0]]))
+    inputs = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 0.0, 2.0]])
+    checkpoint = tmp_path / "raw.tensors"
+    with open_stream(checkpoint, "wb+") as stream:
+        serializer = TensorSerializer(stream)
+        serializer.write_module(source)
+        serializer.close()
+
+    load_config = LoadConfig(
+        load_format="tensorizer",
+        model_loader_extra_config={
+            "tensorizer_config": {"tensorizer_uri": str(checkpoint)}
+        },
+    )
+    vllm_config = create_test_vllm_config(
+        model_config_kwargs={"dtype": torch.float32},
+        load_config=load_config,
+        device_config=DeviceConfig(device="cpu"),
+    )
+    monkeypatch.setattr(base_loader, "initialize_model", lambda **kwargs: TinyModel())
+
+    loaded = TensorizerLoader(load_config).load_model(
+        vllm_config, vllm_config.model_config
+    )
+
+    torch.testing.assert_close(loaded(inputs), source(inputs))
 
 
 def test_load_with_just_model_tensors(just_serialize_model_tensors, model_ref):
@@ -579,7 +680,7 @@ async def test_serialize_and_serve_entrypoints(tmp_path):
 
     try:
         await asyncio.wait_for(fut, 180)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         pytest.fail("Server did not start successfully")
     finally:
         proc.terminate()
