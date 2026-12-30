@@ -1893,7 +1893,7 @@ def release_graph_buffers(wait: bool = True) -> None:
     all captured graphs gone. A rank whose capture failed passes `wait=False`:
     its peers may never come here.
     """
-    # Only the TP group has a custom all-reduce.
+    # Only the TP group has a `ca_comm`. AITER's buffers are not released yet.
     ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
     if ca_comm is not None:
         ca_comm.release_graph_buffers(wait)

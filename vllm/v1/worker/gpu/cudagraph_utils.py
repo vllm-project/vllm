@@ -1173,7 +1173,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             for name in spec_manager_names:
                 setattr(speculator, name, None)
             # Drop local references before teardown detaches the runner's
-            # manager and flushes the allocator.
+            # manager: the release below needs every graph gone.
             del manager
             _teardown_profiling_state(runner)
             release_graph_buffers(wait=captured)
