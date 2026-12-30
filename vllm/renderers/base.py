@@ -5,7 +5,7 @@ import copy
 import time
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
 from typing_extensions import TypeVar
 
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import (
     EmbedsInput,
     EmbedsPrompt,
@@ -87,6 +87,7 @@ logger = init_logger(__name__)
 
 
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
+_R = TypeVar("_R")
 
 SERVER_OWNED_CHAT_TEMPLATE_KWARGS = frozenset(
     {"tokenize", "padding", "max_length", "tokenizer_kwargs"}
@@ -109,17 +110,64 @@ class _SwappableExecutor(Executor):
         super().__init__()
         self._max_workers = max_workers
         self._inner = ThreadPoolExecutor(max_workers=max_workers)
+        self._batch_waiters: dict[
+            asyncio.Lock, tuple[Future[Any], asyncio.Future[Any]]
+        ] = {}
 
     def submit(self, fn, /, *args, **kwargs):
         return self._inner.submit(fn, *args, **kwargs)
 
+    async def run_batch(
+        self, lock: asyncio.Lock, fn: Callable[..., _R], *args: Any
+    ) -> _R:
+        """Serialize batches per serving instance for the lifetime of this pool."""
+        await lock.acquire()
+        pool = self._inner
+        try:
+            job = pool.submit(fn, *args)
+            work = asyncio.wrap_future(job)
+            self._batch_waiters[lock] = job, work
+            return await work
+        except asyncio.CancelledError:
+            # Caller cancellation takes precedence over a concurrent pool swap.
+            task = asyncio.current_task()
+            if pool is self._inner or (task and task.cancelling()):
+                raise
+            raise GenerationError(
+                "Render pool replaced after another request timed out."
+            ) from None
+        finally:
+            # A swap already released our lock. A new batch may own it now.
+            if pool is self._inner:
+                self._batch_waiters.pop(lock, None)
+                lock.release()
+
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         self._inner.shutdown(wait=wait, cancel_futures=cancel_futures)
 
-    def replace_inner(self) -> None:
+    def replace_inner(self, *, queued_timeout: bool = False) -> None:
         old = self._inner
         old.shutdown(wait=False)
         self._inner = ThreadPoolExecutor(max_workers=self._max_workers)
+        aborted = 0
+        for lock, (job, waiter) in self._batch_waiters.items():
+            # A queued template never ran. Let an active batch finish without
+            # making the new pool wait for a potentially stuck worker.
+            lock.release()
+            # job.cancel() can synchronously cancel the wrapped asyncio waiter.
+            was_pending = not waiter.done()
+            if job.cancel() or not queued_timeout:
+                waiter.cancel()
+                aborted += was_pending
+        self._batch_waiters.clear()
+        if aborted:
+            logger.warning(
+                "Render pool replacement aborted %d byte batch(es).", aborted
+            )
+        elif queued_timeout:
+            logger.debug(
+                "Render pool replaced after a chat template timed out in the queue."
+            )
 
 
 class _ReadWriteGate:
@@ -1005,6 +1053,18 @@ class BaseRenderer(ABC, Generic[_T]):
             prompt = params.apply_pre_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
             prompt, tokenizer_truncated = self._tokenize_text_prompt(prompt, params)
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
+        elif (
+            "prompt_token_ids" in prompt
+            # `_prompt_embeds` / `prompt_embeds` prompts carry the renderer's
+            # own embeds placeholder sentinel, which is >= the vocabulary and
+            # replaced before the embedding lookup: not caller-supplied IDs.
+            and "_prompt_embeds" not in prompt
+            and "prompt_embeds" not in prompt
+        ):
+            # IDs the caller passed directly were never produced by the
+            # tokenizer, which cannot emit ids outside its own vocabulary:
+            # validate them before they can index the embedding table.
+            self.validate_token_ids(cast(Sequence[int], prompt["prompt_token_ids"]))
 
         token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
@@ -1061,6 +1121,18 @@ class BaseRenderer(ABC, Generic[_T]):
                 prompt, params
             )
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
+        elif (
+            "prompt_token_ids" in prompt
+            # `_prompt_embeds` / `prompt_embeds` prompts carry the renderer's
+            # own embeds placeholder sentinel, which is >= the vocabulary and
+            # replaced before the embedding lookup: not caller-supplied IDs.
+            and "_prompt_embeds" not in prompt
+            and "prompt_embeds" not in prompt
+        ):
+            # IDs the caller passed directly were never produced by the
+            # tokenizer, which cannot emit ids outside its own vocabulary:
+            # validate them before they can index the embedding table.
+            self.validate_token_ids(cast(Sequence[int], prompt["prompt_token_ids"]))
 
         token_ids = cast(TokensPrompt, prompt).get("prompt_token_ids")
         truncation = (
