@@ -83,6 +83,13 @@ cat results.jsonl
 {"id":"vllm-42e3d09b14b04568afa3f1797751a267","custom_id":"request-2","response":{"id":"cmpl-f44d049f6b3a42d4b2d7850bb1e31bcc","object":"chat.completion","created":1715633336,"model":"meta-llama/Meta-Llama-3-8B-Instruct","choices":[{"index":0,"message":{"role":"assistant","content":"*silence*"},"logprobs":null,"finish_reason":"stop","stop_reason":null}],"usage":{"prompt_tokens":27,"total_tokens":32,"completion_tokens":5}},"error":null}
 ```
 
+As in the OpenAI Batch API, a request that fails has its HTTP status code in
+`response.status_code` and the error in `response.body`, with `error` set to `null`:
+
+```json
+{"id":"vllm-9bf0914ece58b1aa","custom_id":"request-3","response":{"status_code":400,"request_id":"vllm-batch-95955698b874c782","body":{"error":{"message":"max_tokens must be at least 1 (parameter=max_tokens)","type":"BadRequestError","param":"max_tokens","code":400}}},"error":null}
+```
+
 ## Example 2: Using remote files
 
 The batch runner supports remote input and output urls that are accessible via http/https.

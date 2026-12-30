@@ -27,6 +27,7 @@ from vllm.entrypoints.launchers.run_batch import (
     BatchProgressTracker,
     BatchRequestInput,
     BatchRequestOutput,
+    BatchResponseData,
     BatchTranscriptionRequest,
     batch_output_writer,
     dispatch_batch,
@@ -49,7 +50,7 @@ from vllm.entrypoints.pooling.embed.protocol import (
     EmbeddingResponseData,
 )
 from vllm.entrypoints.pooling.scoring.protocol import ScoreResponse, ScoreResponseData
-from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.exceptions import RetryableRequestError, VLLMValidationError
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -747,7 +748,34 @@ async def test_batch_rejects_unsupported_responses(make_response, error):
 
     assert result.response is not None
     assert result.response.status_code == 400
-    assert result.error == error
+    assert _error_info(result).message == error
+
+
+def _error_info(output: BatchRequestOutput) -> ErrorInfo:
+    """Like the OpenAI Batch API, a failed request has its error as the body."""
+    assert output.error is None
+    assert output.response is not None
+    assert isinstance(output.response.body, ErrorResponse)
+    assert output.response.body.error.code == output.response.status_code
+    return output.response.body.error
+
+
+@pytest.mark.asyncio
+async def test_batch_error_line_puts_the_error_in_the_response_body():
+    async def handler(request):
+        raise VLLMValidationError("bad max_tokens", parameter="max_tokens")
+
+    request = run_batch_module.BatchRequestInput.model_validate_json(
+        INPUT_EMBEDDING_BATCH.splitlines()[0]
+    )
+    line = json.loads(
+        (await run_batch_module.run_request(handler, request)).to_json_line()
+    )
+
+    assert line["error"] is None
+    assert line["response"]["status_code"] == 400
+    assert line["response"]["body"]["error"]["param"] == "max_tokens"
+    assert "bad max_tokens" in line["response"]["body"]["error"]["message"]
 
 
 def test_embeddings():
@@ -792,7 +820,7 @@ def test_embeddings():
             assert len(output.response.body.data[0].embedding) == 384
         assert outputs[3].response is not None
         assert outputs[3].response.status_code == 404
-        assert outputs[3].error is not None
+        assert _error_info(outputs[3]).code == 404
 
 
 @pytest.mark.parametrize("input_batch", [INPUT_SCORE_BATCH, INPUT_RERANK_BATCH])
@@ -1237,9 +1265,7 @@ async def test_batch_audio_preserves_handler_error_status(
 
     assert output.response is not None
     assert output.response.status_code == status_code
-    assert output.error is not None
-    assert output.error.error.code == status_code
-    assert output.error.error.type == error_type
+    assert _error_info(output).type == error_type
     handler.assert_awaited_once()
 
 
@@ -1488,9 +1514,7 @@ async def test_requests_and_responses_reuse_type_adapters(monkeypatch):
         *["ScoreQueriesDocumentsRequest"] * 2,
         "EmbeddingCompletionRequest",
     ]
-    assert output.error == "Unexpected response status code: 400"
-    assert output.response is not None
-    assert output.response.status_code == 400
+    assert _error_info(output).message == "Unexpected response status code: 400"
     type_adapter.assert_not_called()
 
 
@@ -1894,7 +1918,13 @@ async def test_dispatch_batch_stops_writing_once_the_engine_dies(tmp_path, monke
         await asyncio.sleep(0.01)
         engine.errored = True
         response = _response(request_json)
-        response.error = "engine dead"
+        response.response = BatchResponseData(
+            status_code=500,
+            request_id="vllm-batch-test",
+            body=ErrorResponse(
+                error=ErrorInfo(message="engine dead", type="EngineDeadError", code=500)
+            ),
+        )
         return response
 
     monkeypatch.setattr(run_batch_module, "run_one_request", fake_run_one_request)
@@ -1995,10 +2025,9 @@ async def test_unsupported_url_error_lists_registry_endpoints(tmp_path):
             input_file, output_file, registry, BatchProgressTracker(), 4
         )
 
-    error = BatchRequestOutput.model_validate_json(
-        output_path.read_text().strip()
-    ).error
-    assert error is not None
+    error = _error_info(
+        BatchRequestOutput.model_validate_json(output_path.read_text().strip())
+    ).message
     assert "/v1/unsupported" in error
     assert "/v1/widgets" in error
 
