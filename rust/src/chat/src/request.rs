@@ -1073,6 +1073,8 @@ impl ChatRole {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use itertools::Itertools as _;
     use serde_json::{json, to_value};
@@ -1291,7 +1293,7 @@ mod tests {
         let error =
             ResolvedToolContext::new(&messages, vec![chat_tool("lookup")], None, true).unwrap_err();
 
-        assert!(matches!(error, Error::DuplicateToolName { name } if name == "lookup"));
+        assert_matches!(error, Error::DuplicateToolName { name } if name == "lookup");
     }
 
     #[test]
@@ -1309,7 +1311,7 @@ mod tests {
         ResolvedToolContext::new(&messages, vec![chat_tool("lookup")], None, true).unwrap();
 
         let error = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap_err();
-        assert!(matches!(error, Error::ToolReferenceNotFound { name } if name == "lookup"));
+        assert_matches!(error, Error::ToolReferenceNotFound { name } if name == "lookup");
     }
 
     /// A tool response that references the tools it loaded, like a tool
@@ -1530,9 +1532,9 @@ mod tests {
             true,
         )
         .unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::ToolChoiceFunctionNotFound { name } if name == "missing"
-        ));
+        );
     }
 }

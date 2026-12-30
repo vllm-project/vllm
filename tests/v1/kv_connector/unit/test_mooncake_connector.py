@@ -48,6 +48,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     resolve_connector_config,
     resolve_worker_config,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config_report import (
+    validate_settings,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     BlockCopy,
     KVConnectorRole,
@@ -79,6 +82,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory impo
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
     DEFAULT_TRANSFER_TIMEOUT_S,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent_config import (
+    build_tent_config,
 )
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
@@ -440,15 +446,9 @@ def test_basic_interface():
     assert request_id in kv_connector_metadata.reqs_to_recv["my-engine-id"]
     req_meta = kv_connector_metadata.reqs_to_recv["my-engine-id"][request_id]
 
-    # local_block_ids is list[list[int]] (per-group); flatten for comparison.
-    all_block_ids = [bid for group in req_meta.local_block_ids for bid in group]
-    for block_id, block in zip(
-        all_block_ids,
-        scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks[
-            request_id
-        ],
-    ):
-        assert block_id == block.block_id
+    assert tuple(req_meta.local_block_ids) == scheduler.kv_cache_manager.get_block_ids(
+        request_id
+    )
 
 
 @pytest.mark.parametrize(
@@ -3867,6 +3867,62 @@ def test_sleep_mode_checks_switch_presence(monkeypatch, switch, expected):
     assert MooncakeConnector.supports_sleep_mode(kv) is expected
 
 
+def test_tent_config_rejects_conflicting_protocol_and_devices():
+    with pytest.raises(RuntimeError, match="mooncake_protocol.*device_name"):
+        build_tent_config(
+            hostname="127.0.0.1",
+            protocol="rdma",
+            protocol_explicit=True,
+            device_name="mlx5_0",
+            overrides={
+                "transports": {"rdma": {"enable": False}},
+                "topology/rdma_whitelist": ["mlx5_1"],
+            },
+        )
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_config_report_forced_tcp_only_fails_explicit_rdma(explicit):
+    extra = {"transfer_engine": "tent"}
+    if explicit:
+        extra["mooncake_protocol"] = "rdma"
+    cfg, _ = _resolve_settings(extra)
+    # MC_FORCE_TCP already disabled RDMA during resolution.
+    settings = {
+        "mooncake.tent.transports.rdma.enable": {"resolved": False, "effective": False},
+        "mooncake.tent.transports.force_tcp": {"effective": True},
+    }
+    result = validate_settings(cfg, settings, caller_sources={}, rdma_whitelist=[])
+    (conflict,) = result["errors" if explicit else "warnings"]
+    assert not result["warnings" if explicit else "errors"]
+    assert conflict["key"] == "vllm.mooncake_protocol"
+    assert {item["key"] for item in conflict["evidence"]} == set(settings)
+
+
+def test_config_report_warns_once_for_overridden_and_clipped_queue_depth():
+    cfg, _ = _resolve_settings(
+        {
+            "transfer_engine": "tent",
+            "tent_config": {"transports/rdma/endpoint/max_qp_wr": 4096},
+        }
+    )
+    key = "mooncake.tent.transports.rdma.endpoint.max_qp_wr"
+    settings = {
+        key: {
+            "source": "MC_MAX_WR",
+            "history": [{"source": "caller_config", "value": 4096}],
+            "resolved": 65536,
+            "effective": 32768,
+            "reason": "device_limit",
+        }
+    }
+    result = validate_settings(cfg, settings, caller_sources={}, rdma_whitelist=[])
+    assert not result["errors"]
+    (warning,) = result["warnings"]
+    assert warning["key"] == key
+    assert warning["changes"] == ["input_override", "effective_change"]
+
+
 def test_config_sources_and_scope():
     extra = {
         "transfer_mode": "request",
@@ -4323,6 +4379,7 @@ def _far_mc_req(rid: int, num_tokens: int):
 
 def test_far_scheduler_and_guards():
     from vllm.distributed.kv_transfer.kv_connector.utils import ForwardAnchoredSends
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
 
     sched = _far_mc_sched()
     r_chunk = _far_mc_req(1, 150)
@@ -4386,21 +4443,28 @@ def test_far_scheduler_and_guards():
     )
     for r in (r_clip, r_chk):
         far.track(r)
-    mgr = SimpleNamespace(
-        block_size=16, get_num_skipped_tokens=lambda n: max(0, n - 63)
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
     )
-    kv = SimpleNamespace(
-        coordinator=SimpleNamespace(single_type_managers=[mgr]),
-        get_block_ids_for_computed_tokens=lambda rid, n: (
-            [10, 11, 12, 13, 14, 15, 16, 17],
-        ),
+    group = make_kv_cache_group(
+        ["swa"], SlidingWindowManager.layer_config(spec, sliding_window=64)
     )
+    kv = KVCacheManager(
+        KVCacheConfig(16, [], [group]),
+        max_model_len=128,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_caching=False,
+    )
+    assert kv.allocate_slots(r_clip, 128) is not None
+    original = kv.get_block_ids(r_clip.request_id)
     o = SimpleNamespace(
         has_sync_kv_loads=False,
         kv_checksum_scheduled=SimpleNamespace(reqs_to_send={r_chk.request_id: None}),
         num_scheduled_tokens={r_clip.request_id: 128, r_chk.request_id: 128},
     )
-    assert far.arm(o, kv) == [(r_clip, ([0, 0, 0, 0, 14, 15, 16, 17],))]
+    assert far.arm(o, kv) == [(r_clip, ([0, 0, 0, 0, *original[0][4:]],))]
+    assert kv.get_block_ids(r_clip.request_id) == original
     assert far.finish(r_clip) and not far.finish(r_chk)
     for o_sync in (
         SimpleNamespace(
@@ -4598,10 +4662,28 @@ async def test_far_worker_cancel_and_error_settlement():
 
 
 @pytest.mark.cpu_test
-def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
-    cfg = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
-    cfg.scheduler_config.async_scheduling = False
+@pytest.mark.parametrize(
+    ("enable_prefix_caching", "mamba_bs_mult", "checkpoint_backoff"),
+    [(True, 1, False), (True, 4, True), (False, 0, False)],
+    ids=[
+        "prefix-cache-aligned",
+        "coarser-mamba-checkpoint-backoff",
+        "no-prefix-cache",
+    ],
+)
+def test_far_hybrid_mamba_arms_and_settles(
+    enable_prefix_caching: bool, mamba_bs_mult: int, checkpoint_backoff: bool
+):
+    extra = {"mamba_checkpoint_backoff": True} if checkpoint_backoff else None
+    cfg = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config=extra,
+    )
+    cfg.cache_config.enable_prefix_caching = enable_prefix_caching
+    cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
     bs = cfg.cache_config.block_size
+    mamba_bs = bs * mamba_bs_mult if mamba_bs_mult else cfg.model_config.max_model_len
     kv_cfg = KVCacheConfig(
         num_blocks=10000,
         kv_cache_tensors=[],
@@ -4617,9 +4699,11 @@ def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
                 MambaSpec(
                     shapes=((4, 3), (2, 8, 8)),
                     dtypes=(torch.float16, torch.float32),
-                    block_size=bs,
+                    block_size=mamba_bs,
                 ),
-                manager_config=MambaManager.config(enable_prefix_caching=True),
+                manager_config=MambaManager.config(
+                    enable_prefix_caching=enable_prefix_caching
+                ),
             ),
         ],
         hash_block_size=bs,
@@ -4627,27 +4711,58 @@ def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
     cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
     with patch.object(mooncake_connector, "current_platform", cuda):
         sched = create_scheduler(
-            cfg, num_blocks=10000, kv_cache_config=kv_cfg, hash_block_size=bs
+            cfg,
+            num_blocks=10000,
+            kv_cache_config=kv_cfg,
+            hash_block_size=bs,
+            scheduler_block_size=mamba_bs,
         )
     assert isinstance(sched.connector, MooncakeConnector)
     assert sched.connector.connector_scheduler is not None
-    assert not sched.connector.connector_scheduler.far.enabled
+    assert sched.connector.connector_scheduler.far.enabled
+
     req = _far_mc_req(4, 150)
     sched.add_request(req)
-    assert req.num_prompt_tokens == 149
+    expected_prompt = (
+        sched.kv_cache_manager.get_state_checkpoint_tokens(150)
+        if checkpoint_backoff
+        else 149
+    )
+    assert req.num_prompt_tokens == expected_prompt
+
     metas: list[MooncakeConnectorMetadata] = []
-    while True:
+    for _ in range(10):
         out = sched.schedule()
         assert isinstance(out.kv_connector_metadata, MooncakeConnectorMetadata)
         metas.append(out.kv_connector_metadata)
-        assert out.kv_connector_metadata.reqs_to_arm == {}
         if req.num_computed_tokens >= req.num_prompt_tokens:
             break
-    assert len(metas) >= 3 and metas[0].reqs_to_send == {"id-4": ("xfer-4", [])}
-    expected = [list(b) for b in sched.kv_cache_manager.get_block_ids(req.request_id)]
+        assert out.kv_connector_metadata.reqs_to_arm == {}
+        mro = create_model_runner_output([req])
+        mro.sampled_token_ids = [[]]
+        sched.update_from_output(out, mro)
+    else:
+        pytest.fail("Request did not finish prefill within bounded steps")
+
+    assert len(metas) >= 2 and metas[0].reqs_to_send == {"id-4": ("xfer-4", [])}
+    armed_xfer_id, armed_blocks = metas[-1].reqs_to_arm[req.request_id]
+    assert armed_xfer_id == "xfer-4"
+    mamba_armed = armed_blocks[1]
+    assert mamba_armed[-1] != 0
+    if enable_prefix_caching:
+        assert mamba_armed[:-1] == [0] * (len(mamba_armed) - 1)
+    else:
+        assert len(mamba_armed) == 1
+
     sched.update_from_output(out, create_model_runner_output([req]))
+    post_finish_blocks = [
+        list(b)
+        for b in sched.kv_cache_manager.get_block_ids_for_computed_tokens(
+            req.request_id, req.num_prompt_tokens
+        )
+    ]
+    assert armed_blocks == post_finish_blocks
+
     meta = sched.schedule().kv_connector_metadata
     assert isinstance(meta, MooncakeConnectorMetadata)
-    assert (
-        meta.reqs_to_send == {"id-4": ("xfer-4", expected)} and not meta.reqs_to_commit
-    )
+    assert meta.reqs_to_commit == {"xfer-4"} and meta.reqs_to_send == {}

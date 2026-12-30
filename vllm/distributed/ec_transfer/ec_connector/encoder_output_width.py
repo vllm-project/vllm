@@ -22,10 +22,11 @@ logger = init_logger(__name__)
 
 
 @torch.inference_mode()
-def _measure_on_worker(worker: Any) -> dict[str, int]:
+def _measure_on_worker(worker: Any) -> dict[str, int] | None:
     """Encode one dummy item per modality; runs on every worker.
 
-    Returns {} on ranks that hold no encoder.
+    Returns None on ranks that take no multimodal inputs, and {} if every
+    modality bypasses the encoder.
     """
     from vllm.distributed.parallel_state import get_pp_group
     from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -35,7 +36,7 @@ def _measure_on_worker(worker: Any) -> dict[str, int]:
 
     runner = worker.model_runner
     if not runner.supports_mm_inputs or not get_pp_group().is_first_rank:
-        return {}
+        return None
     budget = MultiModalBudget(
         worker.vllm_config, MULTIMODAL_REGISTRY, enable_cache=False
     )
@@ -66,22 +67,34 @@ def measure_encoder_output_widths(
     memory budget there is no room left for a dummy encode.
 
     Raises:
-        ValueError: No worker could encode a dummy item, or workers disagree.
+        ValueError: No worker takes multimodal inputs, or workers disagree.
 
     """
     ec_config = vllm_config.ec_transfer_config
     if ec_config is None or not ec_config.is_ec_producer:
         return
-    reports = [widths for widths in collective_rpc(_measure_on_worker) if widths]
+    reports = [w for w in collective_rpc(_measure_on_worker) if w is not None]
     if not reports:
         raise ValueError(
             "EC producer could not measure the encoder output width: the model "
-            "encoded no dummy multimodal input."
+            "takes no multimodal inputs."
         )
     if any(widths != reports[0] for widths in reports):
         raise ValueError(f"Workers disagree on the encoder output widths: {reports}")
     logger.info("EC producer encoder output widths: %s", reports[0])
     ec_config.mm_encoder_output_widths = reports[0]
+
+
+def bypasses_encoder(vllm_config: "VllmConfig", modality: str) -> bool:
+    """Whether items of `modality` are supplied as embeddings.
+
+    Besides prompt embeddings, that is every modality limited to 0 items.
+    There is no encoder output to transfer, nor a measured width.
+    """
+    mm_config = vllm_config.model_config.multimodal_config
+    return modality == "prompt_embeds" or (
+        mm_config is not None and mm_config.get_limit_per_prompt(modality) == 0
+    )
 
 
 def get_encoder_output_width(vllm_config: "VllmConfig", modality: str) -> int:

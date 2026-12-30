@@ -525,7 +525,7 @@ fn convert_input(
             ResponseInputItem::FunctionCallOutput(output) => {
                 assistant.flush(&mut messages);
                 messages.push(ChatMessage::tool_response(
-                    output.output.into_text_content()?,
+                    convert_content_parts(output.output)?,
                     output.call_id,
                 ));
             }
@@ -606,7 +606,8 @@ fn convert_input(
     })
 }
 
-/// Convert message content into internal chat content.
+/// Convert message or `function_call_output` content into internal chat
+/// content, so a tool result carries the same parts as a user message.
 fn convert_content_parts(content: ResponseMessageContent) -> Result<ChatContent, ApiError> {
     match content {
         ResponseMessageContent::Text(text) => Ok(ChatContent::Text(text)),
@@ -868,35 +869,6 @@ fn assistant_text_blocks(
         .collect())
 }
 
-impl ResponseMessageContent {
-    /// Lower `function_call_output` content, keeping its text parts so the
-    /// renderer joins them as for a chat tool message; non-text parts are
-    /// rejected (tool outputs support text only in this frontend).
-    fn into_text_content(self) -> Result<ChatContent, ApiError> {
-        match self {
-            Self::Text(text) => Ok(ChatContent::Text(text)),
-            Self::Parts(parts) => parts
-                .into_iter()
-                .map(|part| -> Result<ChatContentPart, ApiError> {
-                    match part {
-                        ResponseInputContentPart::InputText { text }
-                        | ResponseInputContentPart::OutputText { text, .. } => {
-                            Ok(ChatContentPart::text(text))
-                        }
-                        other => bail_invalid_request!(
-                            param = "input",
-                            "function_call_output only supports text content parts; got part type \
-                         '{}'",
-                            part_type_name(&other)
-                        ),
-                    }
-                })
-                .try_collect()
-                .map(ChatContent::Parts),
-        }
-    }
-}
-
 /// Build the `usage` block of a completed response.
 pub(crate) fn build_usage(usage: &vllm_chat::ChatTokenUsage) -> ResponseUsage {
     ResponseUsage {
@@ -1007,6 +979,7 @@ fn should_continue_final_message(items: &[ResponseInputItem]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use expect_test::expect;
@@ -1082,11 +1055,9 @@ mod tests {
         let ChatMessage::Assistant { content } = &prepared.chat_request.messages[1] else {
             panic!("assistant turn: {:?}", prepared.chat_request.messages);
         };
-        assert!(
-            matches!(
-                content.as_slice(),
-                [AssistantContentBlock::ToolCall(call)] if call.name == "crm__get_contact"
-            ),
+        assert_matches!(
+            content.as_slice(),
+            [AssistantContentBlock::ToolCall(call)] if call.name == "crm__get_contact",
             "{content:?}"
         );
     }
@@ -1205,8 +1176,9 @@ mod tests {
         // Tool choice is resolved against the hoisted tools, or it would
         // become `none` for a request without top-level `tools`.
         assert_eq!(tool_context.tool_choice, ChatToolChoice::Auto);
-        assert!(
-            matches!(&prepared.meta.tools[..], [ResponsesTool::Namespace(namespace)] if namespace.name == "clock"),
+        assert_matches!(
+            &prepared.meta.tools[..],
+            [ResponsesTool::Namespace(namespace)] if namespace.name == "clock",
             "{:?}",
             prepared.meta.tools
         );
@@ -1363,7 +1335,8 @@ mod tests {
     }
 
     #[test]
-    fn text_parts_reach_the_renderer_as_parts() {
+    fn text_and_image_parts_reach_the_renderer_in_order() {
+        let radar = "https://example.com/radar.png";
         let input = serde_json::from_value(json!([
             {"role": "user", "content": "What is the weather?"},
             {
@@ -1385,7 +1358,8 @@ mod tests {
                 "call_id": "call_1",
                 "output": [
                     {"type": "input_text", "text": "Sunny"},
-                    {"type": "input_text", "text": "25C"}
+                    {"type": "input_text", "text": "25C"},
+                    {"type": "input_image", "image_url": radar}
                 ]
             }
         ]))
@@ -1416,6 +1390,7 @@ mod tests {
                     ChatContent::Parts(vec![
                         ChatContentPart::text("Sunny"),
                         ChatContentPart::text("25C"),
+                        ChatContentPart::image_url(radar),
                     ]),
                     "call_1",
                 ),

@@ -111,7 +111,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         self.far = ForwardAnchoredSends(
             kv_cache_config,
             enabled=not vllm_config.kv_transfer_config.is_kv_consumer
-            and not self._has_mamba
             and not self.use_host_buffer
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),

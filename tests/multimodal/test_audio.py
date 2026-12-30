@@ -247,6 +247,27 @@ def test_resample_audio_torchaudio_caches_kernel():
     assert info.hits == 1
 
 
+def test_resample_audio_torchaudio_preserves_mkldnn():
+    """resample_audio_torchaudio must not toggle the process-global mkldnn flag."""
+    if not torch.backends.mkldnn.is_available():
+        pytest.skip("oneDNN / mkldnn not available")
+    assert torch.backends.mkldnn.enabled
+
+    observed_mkldnn: list[bool] = []
+    resampler = _get_torchaudio_resampler(48000, 16000)
+    handle = resampler.register_forward_pre_hook(
+        lambda _mod, _inp: observed_mkldnn.append(torch.backends.mkldnn.enabled)
+    )
+    try:
+        audio = np.zeros(4800, dtype=np.float32)
+        resample_audio_torchaudio(audio, orig_sr=48000, target_sr=16000)
+    finally:
+        handle.remove()
+
+    assert observed_mkldnn == [True]
+    assert torch.backends.mkldnn.enabled
+
+
 def test_audio_resampler_default_is_torchaudio():
     # Deliberate behavior change: torchaudio is the default resampling backend
     # for both AudioResampler and the data parser that wraps it.
