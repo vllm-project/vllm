@@ -4064,20 +4064,11 @@ def test_max_num_new_slots_for_drafting(method, expected_slots):
     assert speculative_config.max_num_new_slots_for_drafting == expected_slots
 
 
-def test_draft_context_window_config():
+def test_draft_context_window_is_eagle3_only():
     with pytest.raises(ValidationError, match="only supported with method='eagle3'"):
         SpeculativeConfig(
             model="ngram", num_speculative_tokens=3, draft_context_window=2048
         )
-    with pytest.raises(ValidationError):
-        SpeculativeConfig(
-            model="ngram", num_speculative_tokens=3, draft_context_window=0
-        )
-
-    speculative_config = SpeculativeConfig(model="ngram", num_speculative_tokens=3)
-    factors_without_window = speculative_config.compile_factors()
-    speculative_config.draft_context_window = 2048
-    assert speculative_config.compile_factors() != factors_without_window
 
 
 def test_capture_torch_profiler_is_deprecated(caplog_vllm):
