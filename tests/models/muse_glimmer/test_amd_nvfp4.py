@@ -219,6 +219,10 @@ def test_glimmer_nvfp4_linear(m: int, n: int, k: int, use_a16: bool):
         (32, 4608, 144),
         (128, 6144, 144),
         (256, 6656, 144),
+        (256, 6144, 6656),  # assistant QKV
+        (256, 6656, 4096),  # attention output
+        (256, 6656, 19968),  # MLP down
+        (256, 6656, 33280),  # assistant context
         (384, 32, 272),
         (385, 32, 272),
         (16, 8704, 6656),  # merged Q/K/V/gate with 13 K splits
@@ -239,6 +243,12 @@ def test_muse_glimmer_nvfp4_tiles(m: int, n: int, k: int) -> None:
     g = torch.tensor(0.00013, device="cuda")
     levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
     x = torch.zeros((m, k), device="cuda", dtype=torch.bfloat16)
+    if m == 256:
+        # Opposite signs expose a repeated first row tile.
+        x[:128, 0] = 1
+        x[128:, 0] = -1
+        y = _linear(x, packed, scale, g)
+        torch.testing.assert_close(y[:128], -y[128:], atol=0, rtol=0)
     for col in (0, 7, 16, k - 1):
         x.zero_()
         x[:, col] = 1
