@@ -276,7 +276,7 @@
                 {%- for k in range(loop.index0 + 1, loop_messages | length) -%}
                     {%- if ns_tool_scan.stopped -%}
                     {%- elif loop_messages[k]['role'] != 'tool' -%}
-                        {%- set ns_tool_scan.stopped = true -%}
+                        {%- set ns_tool_scan.stopped = true -%}{%- break -%}
                     {%- else -%}
                         {%- set follow = loop_messages[k] -%}
                         {#- Resolve tool_call_id to function name -#}
@@ -351,7 +351,7 @@
             {%- if not next_nt.found -%}
                 {%- if loop_messages[j]['role'] != 'tool' -%}
                     {%- set next_nt.role = loop_messages[j]['role'] -%}
-                    {%- set next_nt.found = true -%}
+                    {%- set next_nt.found = true -%}{%- break -%}
                 {%- endif -%}
             {%- endif -%}
         {%- endfor -%}
