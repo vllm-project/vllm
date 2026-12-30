@@ -484,6 +484,9 @@ class Scheduler(SchedulerInterface):
         self.mamba_has_prefill_checkpoint_blocks = bool(mamba_params) and all(
             p.num_prefill_checkpoint_blocks > 0 for p in mamba_params
         )
+        self.mamba_checkpoint_within_block = any(
+            p.prefill_checkpoint_within_block for p in mamba_params
+        )
         mamba_alignments = [
             p.prefill_checkpoint_alignment
             for p in mamba_params
@@ -694,6 +697,10 @@ class Scheduler(SchedulerInterface):
         use_internal_checkpoint = (
             self.mamba_has_prefill_checkpoint_blocks
             and end >= prefill_end
+            and (
+                not self.mamba_checkpoint_within_block
+                or start // block_size == (end - 1) // block_size
+            )
             and is_mamba_prefill_checkpoint_valid(
                 query_start=start,
                 query_end=end,

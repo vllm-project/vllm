@@ -191,6 +191,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
         mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=bool(checkpoint_blocks),
+        mamba_checkpoint_within_block=False,
         mamba_prefill_checkpoint_alignment=16,
     )
     producer = make_request(
@@ -654,6 +655,7 @@ def _mamba_split(request, num_new_tokens, num_local_computed_tokens):
         mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=True,
+        mamba_checkpoint_within_block=False,
         mamba_prefill_checkpoint_alignment=16,
     )
     return Scheduler._mamba_block_aligned_split(
@@ -979,6 +981,7 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(case):
         mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False,
         mamba_has_prefill_checkpoint_blocks=True,
+        mamba_checkpoint_within_block=False,
         mamba_prefill_checkpoint_alignment=16,
     )
     tokens = list(range(1000, 1300))

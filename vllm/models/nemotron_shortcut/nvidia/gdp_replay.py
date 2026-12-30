@@ -266,16 +266,25 @@ def prefill_gates(
     pool: torch.Tensor,
     slots: torch.Tensor,
     has_state: torch.Tensor,
+    gates: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Produce linear gates and contiguous cuDNN indices for the indexed prefill."""
+    """Prepare the cuDNN slots and any gates not produced by the fused conv."""
     tokens, heads = a.shape
     nh = b.shape[1] // heads
-    g = torch.empty_like(a, dtype=torch.float32, memory_format=torch.contiguous_format)
-    beta = torch.empty((tokens * nh, heads), device=b.device, dtype=torch.float32)
+    if gates is None:
+        g = torch.empty_like(
+            a, dtype=torch.float32, memory_format=torch.contiguous_format
+        )
+        beta = torch.empty((tokens * nh, heads), device=b.device, dtype=torch.float32)
+    else:
+        g, beta = gates
+    num_gates = a.numel() if gates is None else 0
     indices = torch.empty(slots.shape, dtype=torch.int32, device=slots.device)
     block = 1024
     state = pool[0].numel()
-    grid = triton.cdiv(beta.numel(), block) + slots.numel() * triton.cdiv(state, block)
+    grid = triton.cdiv(num_gates * nh, block) + slots.numel() * triton.cdiv(
+        state, block
+    )
     _prefill_gates_kernel[(grid,)](
         a,
         b,
@@ -283,7 +292,7 @@ def prefill_gates(
         neg_exp_a,
         g,
         beta,
-        a.numel(),
+        num_gates,
         a.stride(0),
         b.stride(0),
         g_clamp,

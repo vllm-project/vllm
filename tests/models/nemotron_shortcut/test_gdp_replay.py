@@ -15,6 +15,7 @@ import torch
 
 from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.models.nemotron_shortcut.nvidia import gdp as gdp_module
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
@@ -24,6 +25,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     GdpReplayTrackers,
 )
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from .gdp_replay_reference import ReferenceTrackers
 from .utils import make_config, run_replay
@@ -326,6 +328,7 @@ def _spec_metadata(slots, query_lens, num_accepted, num_spec):
         num_actual_tokens=tokens,
         spec_sequence_masks=torch.ones(len(slots), dtype=torch.bool),
         spec_sequence_masks_cpu=torch.ones(len(slots), dtype=torch.bool),
+        checkpoint=None,
         num_prefills=0,
         num_decodes=0,
         num_spec_decodes=len(slots),
@@ -342,10 +345,22 @@ def _spec_metadata(slots, query_lens, num_accepted, num_spec):
 
 @pytest.mark.parametrize("decode_first", [False, True])
 def test_indexed_prefill_excludes_padded_null_slots(decode_first):
-    md = SimpleNamespace(
-        num_prefills=1, num_decodes=int(decode_first), spec_sequence_masks=None
+    offsets = [0] * int(decode_first) + [16, 0, 0]
+    dest = [0] * int(decode_first) + [11, 0, 0]
+    lengths = [1] * int(decode_first) + [19, 0, 0]
+    md = GDNAttentionMetadata(
+        num_prefills=1,
+        num_prefill_tokens=19,
+        num_decodes=int(decode_first),
+        num_decode_tokens=int(decode_first),
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=sum(lengths),
+        checkpoint=MambaPrefillCheckpointMetadata(
+            torch.tensor(offsets), torch.tensor(dest), offsets, lengths
+        ),
     )
-    starts = torch.tensor([0, 3, 3, 3], dtype=torch.int32)
+    starts = torch.tensor([0, 19, 19, 19], dtype=torch.int32)
     slots = torch.tensor([9, 0, 0], dtype=torch.int32)
     initial = torch.tensor([True, False, False])
     if decode_first:
@@ -358,7 +373,10 @@ def test_indexed_prefill_excludes_padded_null_slots(decode_first):
         md.has_initial_state = initial
 
     loc, indices, resume, conv = NemotronShortcutGDPMixer._prefill_inputs(md)
-    assert loc.tolist() == [0, 3]
+    ckpt = NemotronShortcutGDPMixer._prefill_checkpoint(md)
+    assert ckpt is not None and ckpt.state_indices.tolist() == [11]
+    assert ckpt.offsets == [16] and ckpt.query_lens == [19]
+    assert loc.tolist() == [0, 19]
     assert indices.tolist() == [9]
     assert resume.tolist() == [True]
     assert conv is (None if decode_first else md)
@@ -372,15 +390,20 @@ def test_the_planner_resets_the_blocks_a_step_prefills(forward_context):
     trackers.trackers[:, 5] = torch.tensor([1, 3, 1, 0], dtype=torch.int32)
     trackers.trackers[:, 9] = torch.tensor([2, 6, 1, 0], dtype=torch.int32)
     metadata = _spec_metadata([5, 7], [4, 4], [1, 1], num_spec=3)
-    metadata.num_actual_tokens += 3
+    trackers.trackers[:, 11].fill_(3)
+    metadata.checkpoint = MambaPrefillCheckpointMetadata(
+        torch.tensor([16]), torch.tensor([11])
+    )
+    metadata.num_actual_tokens += 19
     metadata.num_prefills = 1
-    metadata.non_spec_query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
+    metadata.non_spec_query_start_loc = torch.tensor([0, 19], dtype=torch.int32)
     metadata.non_spec_state_indices_tensor = torch.tensor([9], dtype=torch.int32)
     metadata.has_initial_state = torch.zeros(1, dtype=torch.bool)
     first._gdn_metadata = lambda: metadata
 
     first.plan_replay_step()
 
+    assert trackers.trackers[:, 11].tolist() == [0, 0, 0, 0]
     assert trackers.trackers[:, 9].tolist() == [0, 0, 0, 0]
     assert trackers.trackers[:, 5].tolist()[:3] == [1, 3, 1]
     step = trackers.step_of(metadata)

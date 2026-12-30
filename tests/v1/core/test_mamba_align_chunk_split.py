@@ -150,6 +150,7 @@ def _split(
     num_prefill_checkpoint_blocks: int = 0,
     max_num_scheduled_tokens: int = 16384,
     num_hash_lookahead_tokens: int = 0,
+    within_block: bool = False,
 ) -> int:
     """Call the real `Scheduler._mamba_block_aligned_split` on a stub self."""
     stub = SimpleNamespace(
@@ -160,6 +161,7 @@ def _split(
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         # `prefix_match_unit` finer than the block size (#46384).
         mamba_partial_cache_hit=partial_hit,
+        mamba_checkpoint_within_block=within_block,
         mamba_shared_prefix_checkpoint=False,
         hash_block_size=ATTN_BLOCK_SIZE,
         mamba_has_prefill_checkpoint_blocks=(num_prefill_checkpoint_blocks > 0),
@@ -193,6 +195,22 @@ def test_internal_checkpoint_split(
         )
         == expected
     )
+
+
+def test_internal_prompt_checkpoint_preserves_page_stop() -> None:
+    (request,) = create_requests(1, num_tokens=3602, block_size=ATTN_BLOCK_SIZE)
+    request.num_computed_tokens = 1984
+    for expected in (3200, 3602):
+        taken = _split(
+            request,
+            request.num_prompt_tokens - request.num_computed_tokens,
+            partial_hit=True,
+            num_prefill_checkpoint_blocks=1,
+            num_hash_lookahead_tokens=1,
+            within_block=True,
+        )
+        request.num_computed_tokens += taken
+        assert request.num_computed_tokens == expected
 
 
 def test_partial_checkpoint_resume_stops_at_mamba_block_boundary() -> None:

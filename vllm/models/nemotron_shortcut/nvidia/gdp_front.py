@@ -101,6 +101,7 @@ if HAS_TRITON:
         NBP: gl.constexpr,
         GS: gl.constexpr,
         LG: gl.constexpr,
+        G_CLAMP: gl.constexpr,
         ROWMAP: gl.constexpr,
     ):
         rows = row0 + gl.arange(0, GS, layout=gl.SliceLayout(1, LG))
@@ -121,6 +122,8 @@ if HAS_TRITON:
         x = libdevice.add_rn(a, gl.load(dtb_ptr + h, mask=m, other=0.0))
         sp = gl.where(x > 20.0, x, libdevice.log1p(libdevice.exp(x)))
         decay = libdevice.mul_rn(gl.load(nea_ptr + h, mask=m, other=0.0), sp)
+        if G_CLAMP is not None:
+            decay = gl.maximum(decay, -G_CLAMP)
         gl.store(g_ptr + w2 * H + h, libdevice.exp(decay), mask=m)
         # beta = float(bf16(sigmoid(b)))
         j = gl.expand_dims(gl.arange(0, NBP, layout=gl.SliceLayout(0, LG)), 0)
@@ -208,6 +211,7 @@ if HAS_TRITON:
         GS: gl.constexpr,
         NULL_ID: gl.constexpr,
         GATES: gl.constexpr,
+        G_CLAMP: gl.constexpr,
         ASYNC_COPY: gl.constexpr,
         PDL: gl.constexpr,
         ROWMAP: gl.constexpr,
@@ -240,6 +244,7 @@ if HAS_TRITON:
                         NBP,
                         GS,
                         LG,
+                        G_CLAMP,
                         ROWMAP,
                     )
         else:
@@ -514,6 +519,7 @@ def front(
     pdl: bool = True,
     phase_rows: torch.Tensor | None = None,
     num_phase_rows: int = 0,
+    g_clamp: float | None = None,
 ):
     """(value [T, nv, 64], key [T, nk, 128], query [T, nq, 128], g [T, H],
     beta [T, num_householder, H]) as causal_conv1d_fn (SiLU, conv_state updated
@@ -645,6 +651,7 @@ def front(
             GS=8,
             NULL_ID=NULL_BLOCK_ID,
             GATES=True,
+            G_CLAMP=g_clamp,
             # Triton can prove cp.async alignment for strides divisible by 16.
             ASYNC_COPY=use_async_copy and s_x % 16 == 0,
             PDL=pdl,

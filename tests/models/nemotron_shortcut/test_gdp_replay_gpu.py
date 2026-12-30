@@ -16,6 +16,7 @@ import torch
 
 from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_replay_state_dtype,
@@ -29,6 +30,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
@@ -393,6 +395,74 @@ def test_indexed_prefill_overwrites_only_live_slots(forward_context, dtype):
     assert gdp_prefill_fast.STATS["fast"] > fast
 
 
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
+@pytest.mark.parametrize(
+    "lengths,offsets,fused",
+    [
+        ([33], [32], True),
+        ([41, 27, 48], [32, 0, 32], True),
+        ([41, 27, 48], [32, 0, 32], False),
+    ],
+)
+def test_replay_prompt_checkpoint(forward_context, dtype, lengths, offsets, fused):
+    """One forward must preserve the prefix and finish each live slot exactly."""
+    torch.manual_seed(27)
+    weights = _shared_weights(HEADS)
+    mixer = _replay_mixer(HEADS, "export", weights, 9, g_clamp=CLAMP, ssm_dtype=dtype)
+    assert mixer.gdp_replay_trackers is not None
+    page = mixer.gdp_replay_trackers.pools[0].page
+    rows = torch.randn(sum(lengths), _width(HEADS), device="cuda", dtype=torch.bfloat16)
+
+    def ids(xs):
+        return torch.tensor(xs, dtype=torch.int32, device="cuda")
+
+    def prefill(x, lens, slots, resume=False, checkpoint=None):
+        initial = torch.full((len(lens),), resume, device="cuda")
+        md = None
+        if fused and checkpoint is not None:
+            nums, ptr, offset = compute_causal_conv1d_metadata(
+                _loc(lens).cpu(), device=x.device
+            )
+            md = GDNAttentionMetadata(
+                num_prefills=len(lens),
+                num_prefill_tokens=len(x),
+                num_decodes=0,
+                num_decode_tokens=0,
+                num_spec_decodes=0,
+                num_spec_decode_tokens=0,
+                num_actual_tokens=len(x),
+                has_initial_state=initial,
+                nums_dict=nums,
+                batch_ptr=ptr,
+                token_chunk_offset_ptr=offset,
+                checkpoint=checkpoint,
+            )
+        return mixer._replay_prefill(
+            x, _loc(lens), ids(slots), initial, md, checkpoint=checkpoint
+        )
+
+    slots = [3, 1, 2][: len(lengths)]
+    dest = [s + 3 if n else 0 for s, n in zip(slots, offsets)]
+    checkpoint = MambaPrefillCheckpointMetadata(
+        ids(offsets), ids(dest), offsets, lengths
+    )
+    page.checkpoint[4:7].fill_(float("nan"))
+    actual = prefill(rows, lengths, slots, checkpoint=checkpoint)
+    expected = []
+    for i, (x, slot, offset) in enumerate(zip(rows.split(lengths), slots, offsets)):
+        ref = slot + 6
+        prefix = offset or len(x)
+        expected.append(prefill(x[:prefix], [prefix], [ref]))
+        if offset:
+            assert torch.equal(page.checkpoint[dest[i]], page.checkpoint[ref])
+            assert torch.equal(page.conv[dest[i], :3], page.conv[ref, :3])
+            expected.append(prefill(x[offset:], [len(x) - offset], [ref], True))
+        assert torch.equal(page.checkpoint[slot], page.checkpoint[ref])
+        assert torch.equal(page.conv[slot, :3], page.conv[ref, :3])
+    assert torch.equal(actual, torch.cat(expected))
+    assert torch.isnan(page.checkpoint[4]).all()
+
+
 def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
     """Each scheduled token's row in the op's batch x tokens rectangle."""
     return [
@@ -518,6 +588,7 @@ def _mixed_metadata(batch: int, prompt: int, accepted: torch.Tensor):
     )
     md.__dict__.update(
         num_actual_tokens=spec_tokens + prompt,
+        checkpoint=None,
         num_prefills=1,
         num_prefill_tokens=prompt,
         num_decode_tokens=0,
