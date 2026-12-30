@@ -252,6 +252,11 @@ class SchedulerConfig:
     """Only admit prefill once every N engine steps, leaving the steps in
     between to decode alone. 1 (the default) admits prefill on every step.
 
+    The interval is timed from the last step that carried prefill, so a request
+    that arrives N or more steps after it is admitted right away. Under
+    data parallelism, prefill is admitted on multiples of N instead, to keep the
+    ranks aligned.
+
     A deferred step carries no prefill at all, including chunks of an
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
