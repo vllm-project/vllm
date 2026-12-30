@@ -1879,9 +1879,12 @@ def test_store_threshold_needs_a_tracker():
 
 
 def test_default_tracker_size_follows_the_cpu_tier():
-    spec = _create_connector_spec(cpu_bytes_to_use=1 << 30)
-    assert isinstance(spec, CPUOffloadingSpec)
-    assert spec.max_tracker_size == 4 * spec.num_chunks > 64_000
+    small = _create_connector_spec(cpu_bytes_to_use=1 << 20)
+    assert isinstance(small, CPUOffloadingSpec)
+    assert small.max_tracker_size == 64_000 > 4 * small.num_chunks > 0
+    large = _create_connector_spec(cpu_bytes_to_use=1 << 30)
+    assert isinstance(large, CPUOffloadingSpec)
+    assert large.max_tracker_size == 4 * large.num_chunks > 64_000
 
 
 def test_tiering_rejects_store_threshold_first():

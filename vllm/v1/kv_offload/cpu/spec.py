@@ -36,7 +36,7 @@ from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 logger = init_logger(__name__)
 
 _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
-# The tracker sees about four new chunks for each chunk a large tier stores.
+# The tracker sees about four new entries for each chunk the tier stores.
 _TRACKER_ENTRIES_PER_CHUNK = 4
 
 
