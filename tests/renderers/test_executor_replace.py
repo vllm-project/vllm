@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import logging
 from dataclasses import dataclass
+from threading import Event
 from typing import Any
 
 import pytest
 import torch
 
+from vllm.exceptions import GenerationError
 from vllm.renderers.base import _SwappableExecutor
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import TokenizeParams
@@ -95,6 +98,38 @@ def test_swappable_executor_keeps_make_async_wrappers_alive():
         asyncio.run(_run())
     finally:
         pool.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_cancelled", [False, True])
+async def test_queued_timeout_logs_only_interrupted_batches(
+    caller_cancelled, caplog_vllm
+):
+    release = Event()
+    lock = asyncio.Lock()
+    with _SwappableExecutor(max_workers=1) as pool:
+        pool.submit(release.wait, 15)  # Keep the batch queued.
+        try:
+            batch = asyncio.create_task(pool.run_batch(lock, lambda: None))
+            await asyncio.sleep(0)  # Give the batch one turn to submit.
+            assert lock.locked()
+            if caller_cancelled:
+                batch.cancel()
+            with caplog_vllm.at_level(logging.DEBUG, logger="vllm.renderers.base"):
+                pool.replace_inner(queued_timeout=True)
+            with pytest.raises(
+                asyncio.CancelledError if caller_cancelled else GenerationError
+            ):
+                await batch
+            if caller_cancelled:
+                assert "Render pool replacement aborted" not in caplog_vllm.text
+                assert "Render pool replaced" in caplog_vllm.text
+            else:
+                assert (
+                    "Render pool replacement aborted 1 byte batch" in caplog_vllm.text
+                )
+        finally:
+            release.set()
 
 
 def test_replace_executor_does_not_break_tokenize_or_decode():

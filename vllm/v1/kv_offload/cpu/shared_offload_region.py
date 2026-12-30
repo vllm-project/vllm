@@ -499,7 +499,9 @@ class SharedOffloadRegion:
             raise RuntimeError("Shared offload region has been released.")
         return self._base
 
-    def create_next_worker_view(self, tensor_page_size: int) -> torch.Tensor:
+    def create_next_worker_view(
+        self, tensor_page_size: int, *, offset: int | None = None
+    ) -> torch.Tensor:
         """Allocate a strided int8 view for this worker, one canonical tensor.
 
         Must be called once per canonical tensor. The full mmap layout is:
@@ -511,6 +513,7 @@ class SharedOffloadRegion:
         Each worker_chunk cell is cpu_page_size bytes and holds all canonical
         tensors for that worker and chunk concatenated:
             [ tensor0_data | tensor1_data | ... | tensor{L-1}_data ]
+        Direct FS files (fs/worker.py) use the same cell layout.
 
         Consecutive rows are separated by row_stride = cpu_page_size * M.
 
@@ -520,9 +523,13 @@ class SharedOffloadRegion:
 
         Args:
             tensor_page_size: Bytes per chunk for this tensor.
+            offset: Start a group at this byte offset within the worker's slot.
 
         """
         assert self.rank is not None
+        if offset is not None:
+            assert 0 <= offset <= self.cpu_page_size
+            self._worker_offset = self.rank * self.cpu_page_size + offset
         new_offset = self._worker_offset + tensor_page_size
         assert new_offset <= self._worker_area_end, (
             f"Worker offset {new_offset} exceeds worker area end "
