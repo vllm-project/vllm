@@ -326,7 +326,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         limit = (
             req_status.max_offload_tokens
             if req.resumable
-            else req_status.offload_token_limit
+            else req_status.offload_token_limit_for(self.trigger)
         )
         if limit is not None and next_tokens > limit:
             next_tokens = sys.maxsize

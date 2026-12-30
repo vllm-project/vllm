@@ -108,50 +108,60 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
     assert spec_preempt.store_triggers == (StoreTrigger.ON_PREEMPTION,)
     assert spec_preempt.offload_prompt_only is False
 
-    # Explicit offload_prompt_only is rejected with store_trigger="on_preemption".
-    for prompt_only in (True, False):
-        with pytest.raises(ValueError, match="offload_prompt_only"):
-            CPUOffloadingSpec(
-                make_offloading_config(
-                    cpu_bytes_to_use=1024 * 1024,
-                    extra_config={
-                        "store_trigger": "on_preemption",
-                        "offload_prompt_only": prompt_only,
-                    },
+    # Explicit offload_prompt_only is rejected when on_compute is not enabled.
+    for trigger in ("on_preemption", ["on_preemption"]):
+        for prompt_only in (True, False):
+            with pytest.raises(ValueError, match="offload_prompt_only"):
+                CPUOffloadingSpec(
+                    make_offloading_config(
+                        cpu_bytes_to_use=1024 * 1024,
+                        extra_config={
+                            "store_trigger": trigger,
+                            "offload_prompt_only": prompt_only,
+                        },
+                    )
                 )
+
+    # TieringOffloadingSpec and FSOffloadingSpec allow on_preemption alone and
+    # combined with on_compute.
+    for raw_trigger, expected_triggers, expected_prompt_only in (
+        ("on_preemption", (StoreTrigger.ON_PREEMPTION,), False),
+        (
+            ["on_preemption", "on_compute"],
+            (StoreTrigger.ON_COMPUTE, StoreTrigger.ON_PREEMPTION),
+            True,
+        ),
+    ):
+        tiering_spec = TieringOffloadingSpec(
+            make_offloading_config(
+                spec_name="TieringOffloadingSpec",
+                cpu_bytes_to_use=1024 * 1024,
+                extra_config={"store_trigger": raw_trigger},
             )
-
-    # TieringOffloadingSpec also allows on_preemption.
-    tiering_spec = TieringOffloadingSpec(
-        make_offloading_config(
-            spec_name="TieringOffloadingSpec",
-            cpu_bytes_to_use=1024 * 1024,
-            extra_config={"store_trigger": "on_preemption"},
         )
-    )
-    assert tiering_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
-    assert tiering_spec.offload_prompt_only is False
+        assert tiering_spec.store_triggers == expected_triggers
+        assert tiering_spec.offload_prompt_only is expected_prompt_only
 
-    # FSOffloadingSpec also allows on_preemption.
-    fs_spec = FSOffloadingSpec(
-        make_offloading_config(
-            spec_name="FSOffloadingSpec",
-            cpu_bytes_to_use=None,
-            extra_config={
-                "root_dir": str(tmp_path),
-                "store_trigger": "on_preemption",
-            },
+        fs_spec = FSOffloadingSpec(
+            make_offloading_config(
+                spec_name="FSOffloadingSpec",
+                cpu_bytes_to_use=None,
+                extra_config={
+                    "root_dir": str(tmp_path),
+                    "store_trigger": raw_trigger,
+                },
+            )
         )
-    )
-    assert fs_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
-    assert fs_spec.offload_prompt_only is False
+        assert fs_spec.store_triggers == expected_triggers
+        assert fs_spec.offload_prompt_only is expected_prompt_only
 
     # Specs inheriting OffloadingSpec's default STORE_TRIGGERS_ALLOWED still
-    # reject on_preemption.
-    with pytest.raises(ValueError, match="Invalid store_trigger"):
-        SingleArgExternalOffloadingSpec(
-            make_offloading_config(extra_config={"store_trigger": "on_preemption"})
-        )
+    # reject on_preemption alone and in combination.
+    for trigger in ("on_preemption", ["on_compute", "on_preemption"]):
+        with pytest.raises(ValueError, match="Invalid store_trigger"):
+            SingleArgExternalOffloadingSpec(
+                make_offloading_config(extra_config={"store_trigger": trigger})
+            )
 
 
 @pytest.mark.parametrize(
@@ -166,6 +176,10 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
         123,
         None,
         StoreTrigger.ON_HANDOFF,
+        [],
+        ["on_compute", "on_compute"],
+        ["on_compute", "unknown"],
+        ["on_compute", 123],
     ],
 )
 def test_store_trigger_rejects_invalid_values(bad_value):
@@ -244,8 +258,41 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
     assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize(
+    ("extra_config", "eager_blocks", "first_spill", "expected_triggers"),
+    [
+        (
+            {"store_trigger": "on_preemption"},
+            (),
+            (0, 1, 2, 3, 4, 5),
+            [StoreTrigger.ON_PREEMPTION, StoreTrigger.ON_PREEMPTION],
+        ),
+        (
+            {
+                "store_trigger": ["on_compute", "on_preemption"],
+                "offload_prompt_only": True,
+            },
+            (0, 1, 2, 3),
+            (4, 5),
+            [
+                StoreTrigger.ON_COMPUTE,
+                StoreTrigger.ON_PREEMPTION,
+                StoreTrigger.ON_HIT,
+                StoreTrigger.ON_PREEMPTION,
+                StoreTrigger.ON_HIT,
+            ],
+        ),
+    ],
+    ids=["preemption", "combined"],
+)
 def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
     request_runner,
+    async_scheduling: bool,
+    extra_config: dict,
+    eager_blocks: tuple[int, ...],
+    first_spill: tuple[int, ...],
+    expected_triggers: list[StoreTrigger],
 ):
     """A request preempted a second time spills only newly decoded chunks and
     reloads the full prefix + decode sequence on its second resume."""
@@ -256,21 +303,24 @@ def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
     runner = request_runner(
         block_size=block_size,
         num_gpu_blocks=100,
-        async_scheduling=False,
+        async_scheduling=async_scheduling,
         blocks_per_chunk=blocks_per_chunk,
-        extra_config_overrides={"store_trigger": "on_preemption"},
+        extra_config_overrides=extra_config,
     )
-    _attach_cpu_manager(runner, num_chunks=16)
+    cpu_manager = _attach_cpu_manager(runner, num_chunks=16)
     kv_cache_manager = runner.scheduler.kv_cache_manager
 
     # First run: 16 prompt + 9 decoded -> 3 chunks (blocks 0..5), preempt.
     runner.new_request(token_ids=[5] * (tokens_per_chunk * 2))
-    runner.run(decoded_tokens=[6] * (tokens_per_chunk + 1), expected_stored=())
+    runner.run(
+        decoded_tokens=[6] * (tokens_per_chunk + 1),
+        expected_stored=eager_blocks,
+    )
     held = occupy_free_blocks(kv_cache_manager)
     runner.run(
         decoded_tokens=[],
         expected_flushed=(),
-        expected_stored=(0, 1, 2, 3, 4, 5),
+        expected_stored=first_spill,
     )
 
     # First resume: reload blocks 0..5, then decode 8 more tokens -> 4 chunks
@@ -297,6 +347,7 @@ def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
         expected_loaded=(0, 1, 2, 3, 4, 5, 6, 7),
         expected_stored=(),
     )
+    assert cpu_manager.seen_store_triggers == expected_triggers
 
 
 def test_preemption_partial_cpu_capacity_stores_earliest_prefix(request_runner):
@@ -530,11 +581,23 @@ def _mamba_groups(block_size):
     ]
 
 
-@pytest.mark.parametrize("retention,blocks_per_chunk", [(None, 1), (0, 2)])
+@pytest.mark.parametrize(
+    ("retention", "blocks_per_chunk", "store_trigger", "match"),
+    [
+        (None, 1, "on_preemption", "prefix_cache_retention_interval=0"),
+        (0, 2, "on_preemption", "prefix_cache_retention_interval=0"),
+        (
+            0,
+            1,
+            ["on_compute", "on_preemption"],
+            "Combining multiple store_triggers with Mamba",
+        ),
+    ],
+)
 def test_on_preemption_rejects_unsupported_mamba_config(
-    request_runner, retention, blocks_per_chunk
+    request_runner, retention, blocks_per_chunk, store_trigger, match
 ):
-    with pytest.raises(ValueError, match="prefix_cache_retention_interval=0"):
+    with pytest.raises(ValueError, match=match):
         request_runner(
             block_size=4,
             num_gpu_blocks=32,
@@ -542,7 +605,7 @@ def test_on_preemption_rejects_unsupported_mamba_config(
             kv_cache_groups=_mamba_groups(4),
             retention_interval=retention,
             blocks_per_chunk=blocks_per_chunk,
-            extra_config_overrides={"store_trigger": "on_preemption"},
+            extra_config_overrides={"store_trigger": store_trigger},
         )
 
 
@@ -1133,6 +1196,7 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
         "cpu_chunks",
         "sparse_hit",
         "dense_hit",
+        "store_trigger",
     ),
     [
         pytest.param(
@@ -1143,6 +1207,7 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             32,
             16,
             16,
+            "on_preemption",
             id="larger_full_block",
         ),
         pytest.param(
@@ -1153,6 +1218,7 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             32,
             48,
             48,
+            "on_preemption",
             id="larger_sliding_block",
         ),
         # The groups can store 40, 36 and 44 tokens. The 4-token group
@@ -1165,12 +1231,21 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             32,
             32,
             32,
+            "on_preemption",
             id="non_nested_chunks",
         ),
         # When the unaligned window is reachable, an extra earlier chunk
         # would displace a full-attention block from the CPU cache.
         pytest.param(
-            [_attention(20), _sliding(8, 4)], 1, 20, (20,), 2, 16, 16, id="zero_floor"
+            [_attention(20), _sliding(8, 4)],
+            1,
+            20,
+            (20,),
+            2,
+            16,
+            16,
+            "on_preemption",
+            id="zero_floor",
         ),
         pytest.param(
             [_attention(12), _sliding(16, 12)],
@@ -1180,6 +1255,7 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             4,
             32,
             32,
+            "on_preemption",
             id="unaligned_without_mask",
         ),
         pytest.param(
@@ -1190,6 +1266,7 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             6,
             16,
             16,
+            "on_preemption",
             id="wide_window",
         ),
         # The 4-token group's block size divides alignment_tokens (28), so it
@@ -1203,6 +1280,7 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             5,
             28,
             28,
+            "on_preemption",
             id="masked_below_alignment",
         ),
         pytest.param(
@@ -1218,6 +1296,7 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             32,
             24,
             24,
+            "on_preemption",
             id="chunked_local",
         ),
         # A 24-token hit reads no chunks of the DFlash group (its window starts
@@ -1237,6 +1316,7 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             2,
             24,
             24,
+            "on_preemption",
             id="empty_anchor_window",
         ),
         # The first spill has no full-attention chunk. If it also stored the
@@ -1249,6 +1329,7 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             7,
             16,
             16,
+            "on_preemption",
             id="no_full_chunk_yet",
         ),
         # The second spill completes the first spill's window at 24.
@@ -1261,7 +1342,42 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             32,
             24,
             32,
+            "on_preemption",
             id="two_preemptions",
+        ),
+        # Combined triggers: eager prompt + decode spill on unaligned hybrids.
+        pytest.param(
+            [_attention(16), _sliding(4, 8)],
+            1,
+            28,
+            (36,),
+            32,
+            32,
+            32,
+            ["on_compute", "on_preemption"],
+            id="combined_unaligned_prompt_decode_spill",
+        ),
+        pytest.param(
+            [_attention(12), _sliding(16, 12)],
+            1,
+            22,
+            (44,),
+            32,
+            32,
+            32,
+            ["on_compute", "on_preemption"],
+            id="combined_unaligned_without_mask_decode_spill",
+        ),
+        pytest.param(
+            [_attention(8), _sliding(16, 32), _sliding(4, 8)],
+            1,
+            20,
+            (24, 40),
+            64,
+            24,
+            32,
+            ["on_compute", "on_preemption"],
+            id="combined_two_preemptions",
         ),
     ],
 )
@@ -1275,6 +1391,7 @@ def test_preemption_spills_the_window_a_resume_reads(
     cpu_chunks: int,
     sparse_hit: int,
     dense_hit: int,
+    store_trigger: str | list[str],
 ):
     """A resume can load the window at the last hit covered by the spills."""
     runner = request_runner(
@@ -1286,7 +1403,7 @@ def test_preemption_spills_the_window_a_resume_reads(
         kv_cache_groups=[
             make_kv_cache_group([f"layer{i}"], layer) for i, layer in enumerate(layers)
         ],
-        extra_config_overrides={"store_trigger": "on_preemption"},
+        extra_config_overrides={"store_trigger": store_trigger},
     )
     _attach_cpu_manager(runner, num_chunks=cpu_chunks)
     sched = runner.scheduler
@@ -1513,3 +1630,275 @@ def test_preemption_abort_in_flight_cleans_up_fences(request_runner):
     _complete_step(sched, out3, token_id=12, completed_jobs={bg_id: 1})
     assert not conn._block_id_to_pending_jobs
     assert "req1" not in conn._req_status
+
+
+def _combined_runner(
+    request_runner,
+    *,
+    num_gpu_blocks: int = 100,
+    blocks_per_chunk: int = 2,
+    num_chunks: int = 16,
+    extra: dict | None = None,
+    **kwargs,
+) -> tuple[RequestRunner, _RecordingCPUManager]:
+    extra_config = {
+        "store_trigger": ["on_compute", "on_preemption"],
+        "offload_prompt_only": True,
+        **(extra or {}),
+    }
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=num_gpu_blocks,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+        extra_config_overrides=extra_config,
+        **kwargs,
+    )
+    return runner, _attach_cpu_manager(runner, num_chunks=num_chunks)
+
+
+@pytest.mark.parametrize(
+    "prompt_store_fails", [False, True], ids=["both_succeed", "prompt_store_fails"]
+)
+def test_dual_trigger_preemption_with_in_flight_on_compute_store(
+    request_runner, prompt_store_fails: bool
+):
+    """Preempting while an ON_COMPUTE prompt store is in flight flushes it,
+    spills only unstored decode chunks, blocks readmission until both jobs
+    finish (in either order), and reloads all chunks or falls back to
+    recompute if the prompt store failed."""
+    blocks_per_chunk = 2
+    tokens_per_chunk = 4 * blocks_per_chunk  # 8
+    runner, cpu_manager = _combined_runner(
+        request_runner, blocks_per_chunk=blocks_per_chunk
+    )
+    sched = runner.scheduler
+    conn = runner.connector_scheduler
+    kv_cache_manager = sched.kv_cache_manager
+
+    runner.new_request(token_ids=[1] * (tokens_per_chunk * 2), req_id="req0")
+    out1 = sched.schedule()
+    ((compute_jid, compute_job),) = out1.kv_connector_metadata.store_jobs.items()
+    assert compute_job.submit_before_forward is False
+    _complete_step(sched, out1, token_id=2)  # compute_jid stays in flight
+
+    for _ in range(tokens_per_chunk):
+        out = sched.schedule()
+        assert not out.kv_connector_metadata.store_jobs
+        _complete_step(sched, out, token_id=2)
+
+    held = occupy_free_blocks(kv_cache_manager)
+    out_p = sched.schedule()
+    assert out_p.preempted_req_ids == {"req0"}
+    meta_p = out_p.kv_connector_metadata
+    assert compute_jid in (meta_p.jobs_to_flush or ())
+    ((preempt_jid, preempt_job),) = meta_p.store_jobs.items()
+    assert preempt_job.submit_before_forward is True
+    assert len(preempt_job.src_spec.block_ids) == blocks_per_chunk
+    assert conn._req_status["req0"].transfer_jobs == {compute_jid, preempt_jid}
+    assert cpu_manager.seen_store_triggers == [
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    ]
+
+    first_jid, second_jid = (
+        (preempt_jid, compute_jid) if prompt_store_fails else (compute_jid, preempt_jid)
+    )
+    _complete_step(sched, out_p, token_id=0, completed_jobs={first_jid: 1})
+    kv_cache_manager.free_block_ids(held)
+    assert sched.reset_prefix_cache()
+    out_wait = sched.schedule()
+    assert not out_wait.num_scheduled_tokens
+    assert not out_wait.kv_connector_metadata.load_jobs
+
+    _complete_step(
+        sched,
+        out_wait,
+        token_id=0,
+        completed_jobs={second_jid: 1},
+        failed_jobs={compute_jid} if prompt_store_fails else None,
+    )
+    req_status = conn._req_status["req0"]
+    assert not req_status.transfer_jobs
+    assert not conn._block_id_to_pending_jobs
+    if prompt_store_fails:
+        keys = list(req_status.group_states[0].offload_keys[:3])
+        assert cpu_manager.lookup(keys, req_status.make_req_context()) == [
+            LookupResult.MISS,
+            LookupResult.MISS,
+            LookupResult.HIT,
+        ]
+
+    out_resume = sched.schedule()
+    loads = out_resume.kv_connector_metadata.load_jobs
+    if prompt_store_fails:
+        assert "req0" in out_resume.num_scheduled_tokens
+        assert not loads
+    else:
+        (load_job,) = loads.values()
+        assert len(load_job.dst_spec.block_ids) == 6
+
+
+def test_dual_trigger_skips_preemption_spill_when_load_in_flight(request_runner):
+    """OnPreemptionStoreHandler still skips spilling if the preempted request
+    has an in-flight load job (e.g. a sync load in transfer_jobs)."""
+    runner, cpu_manager = _combined_runner(
+        request_runner,
+        num_gpu_blocks=32,
+        blocks_per_chunk=1,
+        extra={"sync_load_budget_bytes": 1 << 20},
+    )
+    sched = runner.scheduler
+    conn = runner.connector_scheduler
+
+    # Populate CPU cache with a 2-block prompt via req0.
+    prompt = [7] * 8
+    runner.new_request(token_ids=prompt, req_id="req0")
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1))
+    assert sched.reset_prefix_cache()
+
+    # req1 hits CPU via sync load; leave the sync load job uncompleted.
+    runner.new_request(token_ids=prompt + [8] * 4, req_id="req1")
+    out1 = sched.schedule()
+    ((load_jid, load_job),) = out1.kv_connector_metadata.load_jobs.items()
+    assert load_job.sync is True
+    _complete_step(sched, out1, token_id=9)  # load_jid intentionally still in flight
+    assert load_jid in conn._req_status["req1"].transfer_jobs
+    triggers_before = list(cpu_manager.seen_store_triggers)
+
+    # Preempt req1 while load_jid is still in flight -> load is flushed,
+    # and ON_PREEMPTION skips spilling.
+    occupy_free_blocks(sched.kv_cache_manager)
+    out_p = sched.schedule()
+    assert out_p.preempted_req_ids == {"req1"}
+    meta_p = out_p.kv_connector_metadata
+    assert load_jid in (meta_p.jobs_to_flush or ())
+    assert not meta_p.store_jobs
+    assert cpu_manager.seen_store_triggers == triggers_before
+
+
+@pytest.mark.parametrize(
+    ("max_offload_tokens", "expected_compute_blocks", "expected_preempt_blocks"),
+    [
+        (None, (0, 1, 2, 3), (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)),
+        (0, (), ()),
+        (24, (0, 1, 2, 3), ()),
+        (40, (0, 1, 2, 3), (4, 5, 6, 7)),
+    ],
+)
+def test_dual_trigger_respects_max_offload_tokens_with_unaligned_prompt(
+    request_runner,
+    max_offload_tokens: int | None,
+    expected_compute_blocks: tuple[int, ...],
+    expected_preempt_blocks: tuple[int, ...],
+):
+    """Unaligned prompt (25t with 16t chunks: block=4, bpc=4) + computed 64t:
+    ON_COMPUTE caps at min(prompt, max_offload_tokens), while ON_PREEMPTION
+    caps at max_offload_tokens and deduplicates prompt chunks."""
+    runner, _ = _combined_runner(request_runner, blocks_per_chunk=4)
+
+    params = (
+        {"max_offload_tokens": max_offload_tokens}
+        if max_offload_tokens is not None
+        else None
+    )
+    # 25 prompt tokens + 40 decoded tokens -> 64 committed tokens (4 chunks).
+    runner.new_request(token_ids=[3] * 25, kv_transfer_params=params)
+    runner.run(decoded_tokens=[4] * 40, expected_stored=expected_compute_blocks)
+
+    occupy_free_blocks(runner.scheduler.kv_cache_manager)
+    runner.run(
+        decoded_tokens=[],
+        expected_flushed=(),
+        expected_stored=expected_preempt_blocks,
+    )
+
+
+def test_dual_trigger_hybrid_swa_zeroes_reused_decode_blocks(request_runner):
+    """Under ['on_compute', 'on_preemption'] + offload_prompt_only=True,
+    stale-block zeroing for running SWA groups still covers decode positions
+    past num_prompt_tokens so freed SWA decode blocks are zeroed on reuse and
+    never read by a subsequent preemption spill."""
+    block_size = 4
+    runner, _ = _combined_runner(
+        request_runner,
+        num_gpu_blocks=21,
+        blocks_per_chunk=1,
+        num_chunks=32,
+        kv_cache_groups=_hybrid_swa_full_groups(block_size),
+    )
+    sched = runner.scheduler
+    conn = runner.connector_scheduler
+
+    # Prompt = 8t (2 blocks), sliding_window = 8t (2 blocks).
+    # Enqueue peer first so FCFS preempts req0 (running[-1]) under memory pressure.
+    runner.new_request(token_ids=[2] * 8, req_id="peer")
+    runner.new_request(token_ids=[1] * 8, req_id="req0")
+    req0_status = conn._req_status["req0"]
+
+    old_swa_decode_bid: int | None = None
+    reused_decode_swa = False
+    for next_tok in range(10, 40):
+        out = sched.schedule()
+        assert not out.preempted_req_ids
+        _complete_step(
+            sched,
+            out,
+            token_id=next_tok,
+            completed_jobs=dict.fromkeys(out.kv_connector_metadata.store_jobs, 1),
+        )
+        swa_ids = req0_status.group_states[0].block_ids
+        if len(swa_ids) > 2 and old_swa_decode_bid is None and swa_ids[2] != 0:
+            old_swa_decode_bid = swa_ids[2]
+        if len(swa_ids) > 3 and swa_ids[2] == 0:
+            reused_decode_swa = True
+        if reused_decode_swa and req0_status.req.num_computed_tokens % block_size == 0:
+            break
+
+    assert old_swa_decode_bid is not None and reused_decode_swa
+
+    active_swa_ids = set(req0_status.group_states[0].block_ids[-2:]) - {0}
+    occupy_free_blocks(sched.kv_cache_manager)
+    out_p = sched.schedule()
+    assert out_p.preempted_req_ids == {"req0"}
+    req0_jobs = [
+        job
+        for job in out_p.kv_connector_metadata.store_jobs.values()
+        if job.req_id == "req0"
+    ]
+    assert req0_jobs and all(job.submit_before_forward for job in req0_jobs)
+    swa_stored_ids = [
+        bid
+        for job in req0_jobs
+        for bid in job.src_spec.block_ids[: job.src_spec.group_sizes[0]].tolist()
+    ]
+    assert set(swa_stored_ids) == active_swa_ids
+    assert old_swa_decode_bid not in swa_stored_ids
+
+
+def test_dual_trigger_preemption_reoffers_manager_declined_compute_keys(
+    request_runner,
+):
+    """When the manager declines ON_COMPUTE offers, ON_PREEMPTION still
+    re-offers those prompt chunks together with committed decode chunks."""
+    runner, cpu_manager = _combined_runner(request_runner, blocks_per_chunk=2)
+    orig_prepare = cpu_manager.prepare_store
+
+    def decline_compute(keys, positions, req_context, *, trigger, drain=False):
+        if trigger is StoreTrigger.ON_COMPUTE:
+            return generate_store_output(())
+        return orig_prepare(keys, positions, req_context, trigger=trigger, drain=drain)
+
+    cpu_manager.prepare_store = decline_compute
+
+    # Prefill 16t (declined on ON_COMPUTE) + decode 8t (24t committed).
+    runner.new_request(token_ids=[1] * 16, req_id="req0")
+    runner.run(decoded_tokens=[2] * 9, expected_stored=())
+
+    occupy_free_blocks(runner.scheduler.kv_cache_manager)
+    runner.run(
+        decoded_tokens=[],
+        expected_flushed=(),
+        expected_stored=(0, 1, 2, 3, 4, 5),
+    )
+    assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]

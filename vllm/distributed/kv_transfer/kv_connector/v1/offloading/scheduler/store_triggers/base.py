@@ -79,6 +79,10 @@ class StoreJobSink(Protocol):
         """
         ...
 
+    def has_in_flight_load(self, req_id: ReqId) -> bool:
+        """Whether the request currently has any in-flight load transfer job."""
+        ...
+
     def record_allocation_failure(self) -> None:
         """Count a store attempt whose keys are not offered again."""
         ...

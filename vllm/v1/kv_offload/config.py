@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
+
+_EnumT = TypeVar("_EnumT", bound=Enum)
 
 
 def check_bool_option(key: str, value: Any) -> bool:
@@ -41,6 +43,35 @@ def get_int_option(extra_config: Mapping[str, Any], key: str, default: int) -> i
         return int(value)
     except (OverflowError, TypeError, ValueError):
         raise ValueError(f"{key} must be an integer, got {value!r}") from None
+
+
+def parse_enum_option_tuple(
+    key: str,
+    raw_value: Any,
+    allowed: Sequence[_EnumT],
+    owner: str,
+) -> tuple[_EnumT, ...]:
+    """Parse a single option value or distinct sequence of values from `allowed`,
+    returning them in the canonical order of `allowed`."""
+    assert allowed
+    enum_cls = type(allowed[0])
+    items: Sequence[Any] = (
+        raw_value if isinstance(raw_value, (list, tuple)) else (raw_value,)
+    )
+    if items and all(isinstance(item, (str, enum_cls)) for item in items):
+        try:
+            members = {enum_cls(item) for item in items}
+        except ValueError:
+            pass
+        else:
+            if len(members) == len(items) and members.issubset(allowed):
+                return tuple(m for m in allowed if m in members)
+
+    valid = ", ".join(repr(m.value) for m in allowed)
+    raise ValueError(
+        f"Invalid {key} {raw_value!r} for {owner}; "
+        f"expected one or a distinct list of {valid}"
+    )
 
 
 class OffloadAccessMode(Enum):

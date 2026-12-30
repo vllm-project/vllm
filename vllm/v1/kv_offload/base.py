@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.config import (
     OffloadAccessMode,
     OffloadingConfig,
     get_bool_option,
+    parse_enum_option_tuple,
 )
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -1016,37 +1017,29 @@ class OffloadingSpec(ABC):
             ),
         )
 
-        # When to initiate KV offload stores (e.g. "on_compute", "on_preemption").
-        raw_trigger = self.extra_config.get(
-            "store_trigger", StoreTrigger.ON_COMPUTE.value
+        # When to initiate KV offload stores (e.g. "on_compute",
+        # "on_preemption", or a distinct list combining allowed triggers).
+        # Canonicalized to STORE_TRIGGERS_ALLOWED order.
+        self.store_triggers: tuple[StoreTrigger, ...] = parse_enum_option_tuple(
+            "store_trigger",
+            self.extra_config.get("store_trigger", StoreTrigger.ON_COMPUTE.value),
+            self.STORE_TRIGGERS_ALLOWED,
+            type(self).__name__,
         )
-        try:
-            store_trigger = StoreTrigger(raw_trigger)
-        except ValueError:
-            store_trigger = None
-        if store_trigger is None or store_trigger not in self.STORE_TRIGGERS_ALLOWED:
-            valid = ", ".join(repr(t.value) for t in self.STORE_TRIGGERS_ALLOWED)
-            raise ValueError(
-                f"Invalid store_trigger {raw_trigger!r} for {type(self).__name__}; "
-                f"expected one of {valid}"
-            )
-        self.store_triggers: tuple[StoreTrigger, ...] = (store_trigger,)
         if (
-            StoreTrigger.ON_PREEMPTION in self.store_triggers
+            StoreTrigger.ON_COMPUTE not in self.store_triggers
             and "offload_prompt_only" in self.extra_config
         ):
             raise ValueError(
-                "offload_prompt_only cannot be set when store_trigger='on_preemption'"
+                "offload_prompt_only cannot be set when store_trigger does "
+                "not include 'on_compute'"
             )
 
-        # When True, only prompt (prefill) blocks are offloaded; decode-phase
-        # blocks (KV generated after the prompt) are skipped. Useful when prior
-        # turns' generated tokens are dropped before the next turn (e.g.
-        # reasoning models that strip thinking). Does not apply to
-        # on_preemption, which always spills both prompt and decode KV.
+        # Limit ON_COMPUTE stores to prompt KV. ON_PREEMPTION can also
+        # spill committed decode KV.
         self.offload_prompt_only: bool = (
             False
-            if StoreTrigger.ON_PREEMPTION in self.store_triggers
+            if StoreTrigger.ON_COMPUTE not in self.store_triggers
             else get_bool_option(self.extra_config, "offload_prompt_only", True)
         )
 
