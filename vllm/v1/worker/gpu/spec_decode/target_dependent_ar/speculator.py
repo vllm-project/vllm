@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -40,10 +41,18 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        prefill_mode = cudagraph_mode
+        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            # A FULL graph would hold the unpartitioned batch.
+            prefill_mode = (
+                CUDAGraphMode.PIECEWISE
+                if cudagraph_mode.has_piecewise_cudagraphs()
+                else CUDAGraphMode.NONE
+            )
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
-            cudagraph_mode,
+            prefill_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.vllm_config.uniform_decode_query_len
             ),
@@ -71,6 +80,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
         return self.target_input_buffers, attn_groups
 
+    def _mark_padding(self, is_padding: torch.Tensor) -> None:
+        """Mark the rows of a draft batch that is not partitioned. PCP passes the
+        mask to the draft MoE, and captured graphs read this buffer. The rows
+        after `is_padding` are graph or DP padding."""
+        self.input_buffers.is_padding.fill_(True)
+        self.input_buffers.is_padding[: is_padding.shape[0]] = is_padding
+
     def _prepare_decode_inputs(
         self,
         input_batch: InputBatch,
@@ -79,6 +95,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         skip_attn: bool,
         batch_desc: Any,
     ) -> None:
+        if self.pcp_manager is not None:
+            self._mark_padding(
+                input_batch.is_padding[self.last_token_indices[:num_reqs]]
+            )
         _prepare_decode_inputs_kernel[(num_reqs + 1,)](
             self.draft_tokens[:num_reqs, 0],
             self.draft_tokens.stride(0),
@@ -173,16 +193,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.max_num_reqs,
         )
 
-        if self.pcp_manager is not None:
-            self.pcp_manager.prepare_draft_prefill(
-                input_batch, self.input_buffers.input_ids[:num_tokens_padded]
-            )
-            prefill = self.pcp_manager.draft_prefill_batch
-            if prefill is not None:
-                num_tokens = prefill.num_tokens
-                num_tokens_padded = prefill.num_tokens_after_padding
-        self.hidden_states[:num_tokens_padded].copy_(hidden_states)
-
         # When all requests are decoding (no true prefills), each has
         # num_speculative_steps + 1 tokens, enabling FULL graph replay.
         uniform_token_count = get_uniform_decode_token_count(
@@ -193,6 +203,18 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             max_query_len,
             input_batch.decode_graph_eligible,
         )
+        if self.pcp_manager is not None:
+            self.pcp_manager.prepare_draft_prefill(
+                input_batch, self.input_buffers.input_ids[:num_tokens_padded]
+            )
+            prefill = self.pcp_manager.draft_prefill_batch
+            if prefill is not None:
+                num_tokens = prefill.num_tokens
+                num_tokens_padded = prefill.num_tokens_after_padding
+            else:
+                self._mark_padding(input_batch.is_padding[:num_tokens_padded])
+        self.hidden_states[:num_tokens_padded].copy_(hidden_states)
+
         prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
             self.prefill_cudagraph_manager,
             num_reqs,
@@ -207,6 +229,18 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             dp_sync_state=dp_sync_state,
             parallel_config=self.vllm_config.parallel_config,
         )
+        if (
+            self.pcp_manager is not None
+            and prefill_batch_desc.num_tokens != num_tokens_padded
+        ):
+            # The gathered slot mappings have the target's padded size per PCP
+            # rank, and no PIECEWISE graph has that size.
+            prefill_batch_desc = replace(
+                prefill_batch_desc,
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens_padded,
+            )
+            prefill_batch_sync = dp_sync_state
         num_tokens_across_dp = (
             prefill_batch_sync.num_tokens_across_dp
             if prefill_batch_sync is not None
@@ -251,10 +285,16 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
 
-        if self.pcp_manager is not None and not dummy_run:
-            self.block_tables.gather_block_tables(
-                input_batch.idx_mapping, num_reqs_padded=num_reqs
-            )
+        if self.pcp_manager is not None and not skip_attn_for_dummy_run:
+            # The later steps are replicated and read the global block tables. The
+            # target ran on its rank-local ones, so these still hold an older step,
+            # maybe with blocks that are no longer mapped.
+            if dummy_run:
+                self.block_tables.get_dummy_block_tables(num_reqs)
+            else:
+                self.block_tables.gather_block_tables(
+                    input_batch.idx_mapping, num_reqs_padded=num_reqs
+                )
 
         self._run_multi_step_decode(
             input_batch,
@@ -283,7 +323,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         is_padding = None
         if self.pcp_manager is not None:
             input_buffers, is_padding = self.pcp_manager.get_draft_input_buffers(
-                self.input_buffers, num_tokens
+                # Graph replay reads the capture's buffers. Only the draft prefill
+                # is PIECEWISE, and its inputs are partitioned.
+                self.pcp_manager.input_buffers
+                if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+                else self.input_buffers,
+                num_tokens,
             )
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         with set_forward_context(

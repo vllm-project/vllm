@@ -129,7 +129,7 @@ class Glm53DsaDecode:
                 attn._k_scale,
             )
         q = self._project(attn.q_b_proj, q_c).view(
-            -1, attn.num_query_heads, attn.qk_head_dim
+            -1, attn.num_local_heads, attn.qk_head_dim
         )
         q_nope, q_pe = q.split([attn.qk_nope_head_dim, attn.qk_rope_head_dim], dim=-1)
         weight = attn.W_UK_T
@@ -219,9 +219,8 @@ class Glm53DsaDecode:
         query = mqa_q[:tokens]
         if not attn._fp8_query:
             query = (ql_nope[:tokens], query)
-        value = attn._forward_sparse_mqa(query, kv_cache, metadata).view(
-            tokens, attn.num_local_heads, attn.kv_lora_rank
-        )
+        value, _ = attn.impl.forward_mqa(query, kv_cache, metadata, attn)
+        value = value.view(tokens, attn.num_local_heads, attn.kv_lora_rank)
         out = output[:tokens].view(tokens, attn.num_local_heads, attn.v_head_dim)
         use_gemv = tokens in (1, 2, 3, 4) or (tokens == 6 and self.w_uv.shape[0] == 8)
         if use_gemv and value.is_contiguous():
