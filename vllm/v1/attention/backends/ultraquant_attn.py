@@ -740,8 +740,8 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         k_t = k_full.transpose(0, 1).unsqueeze(0)
         v_t = v_full.transpose(0, 1).unsqueeze(0)
         if Hq > Hk:
-            k_t = k_t.expand(1, Hq, -1, -1)
-            v_t = v_t.expand(1, Hq, -1, -1)
+            k_t = k_t.repeat_interleave(Hq // Hk, dim=1)
+            v_t = v_t.repeat_interleave(Hq // Hk, dim=1)
         return (
             F.scaled_dot_product_attention(
                 q_t, k_t, v_t, is_causal=True, scale=self.scale
