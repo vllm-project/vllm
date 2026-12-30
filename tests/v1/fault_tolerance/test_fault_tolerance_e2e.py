@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """End-to-end tests for the elastic fault-tolerance framework.
 
-Requires nixl_ep FT hardware; gated behind ``has_nixl_ep()``.
+Requires nixl_ep FT hardware; gated behind `has_nixl_ep()`.
 """
 
 import contextlib
@@ -13,23 +13,24 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-import psutil
 import pytest
 import requests
 
-from tests.utils import RemoteOpenAIServer, multi_gpu_test
+from tests.utils import RemoteOpenAIServer, find_server_process, multi_gpu_test
 from vllm.utils.import_utils import has_nixl_ep
 from vllm.utils.network_utils import get_open_port
 
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen3-30B-A3B")
 
 # Fault-detection timeout budget:
-# - CPU: Gloo DP allreduce timeout (30s) detects the dead peer.
-# - nixl_ep: kernel masks the dead rank after Buffer's default timeout_ms=30000 (30s).
+# - CPU: Gloo DP allreduce timeout (CPU_DISTRIBUTED_TIMEOUT_S) detects the dead peer.
+# - nixl_ep: kernel masks the dead rank after ALL2ALL_TIMEOUT_S (default 30s).
 # - Eager FP8 quantization can wait for the GPU timeout before the next CPU sync.
-# - Deadline (75s): both 30s waits + margin.
-CPU_DISTRIBUTED_TIMEOUT_S = 30
-FAULT_DETECTION_DEADLINE_S = 75
+# - Recovery can finish only after both waits end, so both are short.
+# - Deadline: both waits + 15s margin.
+CPU_DISTRIBUTED_TIMEOUT_S = 5
+ALL2ALL_TIMEOUT_S = 5
+FAULT_DETECTION_DEADLINE_S = ALL2ALL_TIMEOUT_S + CPU_DISTRIBUTED_TIMEOUT_S + 15
 
 
 NUM_REDUNDANT_EXPERTS = 64
@@ -40,8 +41,10 @@ NUM_REDUNDANT_EXPERTS = 64
 SCALE_DOWN_DEADLINE_S = 20
 
 
-# Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` to raise on ``rank``
-# once armed (via /collective_rpc). Gated on VLLM_FT_TEST_INJECT_FAULT.
+# Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` (or, with
+# ``target=async_eplb``, the async EPLB worker between two layer transfers) to
+# raise on ``rank`` once armed (via /collective_rpc). Gated on
+# VLLM_FT_TEST_INJECT_FAULT.
 _FAULT_INJECT_SITECUSTOMIZE = """\
 import builtins
 import os
@@ -51,11 +54,13 @@ _SPEC = os.environ.get("VLLM_FT_TEST_INJECT_FAULT")
 _MODULE = "vllm.v1.worker.gpu.dp_utils"
 _ATTR = "sync_cudagraph_and_dp_padding"
 _WORKER_MODULE = "vllm.v1.worker.gpu_worker"
+_EPLB_MODULE = "vllm.distributed.eplb.async_worker"
 
 if _SPEC:
     _f = dict(kv.split("=", 1) for kv in _SPEC.split(","))
     _RANK = int(_f["rank"])
     _ARMED = [False]
+    _TARGET = _f.get("target", "dp_sync")
 
     def _arm():
         _ARMED[0] = True
@@ -69,7 +74,7 @@ if _SPEC:
             bound = _sig.bind(*args, **kwargs)
             bound.apply_defaults()
             dp_rank = bound.arguments.get("dp_rank")
-            if dp_rank == _RANK:
+            if _TARGET == "dp_sync" and dp_rank == _RANK:
                 # One-shot: disarm before raising so post-retry steps pass.
                 if not _ARMED[0]:
                     return result
@@ -78,6 +83,26 @@ if _SPEC:
             return result
 
         setattr(m, _ATTR, _wrapped)
+
+    def _patch_eplb(m):
+        # The worker waits on this event until the main thread has applied a
+        # layer. Raising here fails the worker within one layer of arming; a
+        # cycle start can be a whole rebalance away.
+        class _FaultingEvent(m.CpuGpuEvent):
+            def wait(self, *args, **kwargs):
+                applied = super().wait(*args, **kwargs)
+                rank = m.get_eplb_group().device_group.rank()
+                if (
+                    applied
+                    and _TARGET == "async_eplb"
+                    and rank == _RANK
+                    and _ARMED[0]
+                ):
+                    _ARMED[0] = False
+                    raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+                return applied
+
+        m.CpuGpuEvent = _FaultingEvent
 
     _real_import = builtins.__import__
 
@@ -93,6 +118,14 @@ if _SPEC:
         ):
             m._ft_patched = True
             _patch(m)
+        e = sys.modules.get(_EPLB_MODULE)
+        if (
+            e is not None
+            and hasattr(e, "CpuGpuEvent")
+            and not getattr(e, "_ft_patched", False)
+        ):
+            e._ft_patched = True
+            _patch_eplb(e)
         # Expose arming to /collective_rpc via a Worker method.
         w = sys.modules.get(_WORKER_MODULE)
         if (
@@ -108,8 +141,10 @@ if _SPEC:
 """
 
 
-def _install_fault_injection(monkeypatch, tmp_path, rank: int) -> None:
-    """Install a sitecustomize that raises on ``rank`` once armed.
+def _install_fault_injection(
+    monkeypatch, tmp_path, rank: int, target: str = "dp_sync"
+) -> None:
+    """Install a sitecustomize that raises on `rank` once armed.
 
     Disarmed until the test calls /collective_rpc (needs VLLM_SERVER_DEV_MODE,
     set here).
@@ -122,7 +157,7 @@ def _install_fault_injection(monkeypatch, tmp_path, rank: int) -> None:
         "PYTHONPATH",
         str(site_dir) + (os.pathsep + existing if existing else ""),
     )
-    monkeypatch.setenv("VLLM_FT_TEST_INJECT_FAULT", f"rank={rank}")
+    monkeypatch.setenv("VLLM_FT_TEST_INJECT_FAULT", f"rank={rank},target={target}")
     monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
 
 
@@ -138,6 +173,8 @@ def _ft_server_args(extra_args: list[str] | None = None) -> list[str]:
         "--enable-expert-parallel",
         "--all2all-backend",
         "nixl_ep",
+        "--all2all-timeout-seconds",
+        str(ALL2ALL_TIMEOUT_S),
         "--enable-fault-tolerance",
         "--cpu-distributed-timeout-seconds",
         str(CPU_DISTRIBUTED_TIMEOUT_S),
@@ -214,7 +251,7 @@ def _run_gsm8k_eval(server, stage: str) -> float:
 
 
 def _in_parallel(fn, servers) -> list:
-    """Run ``fn(server)`` for all servers concurrently; return results in order."""
+    """Run `fn(server)` for all servers concurrently; return results in order."""
     with ThreadPoolExecutor(max_workers=len(servers)) as ex:
         return list(ex.map(fn, servers))
 
@@ -265,30 +302,17 @@ def _arm_ft_injection(servers) -> None:
         assert resp.status_code == 200, resp.text
 
 
-def _kill_worker_process(server) -> None:
-    """SIGKILL only the worker proc, leaving EngineCore and API server alive."""
-    workers = []
-    for p in psutil.Process(server.proc.pid).children(recursive=True):
-        # Skip descendants that already exited: cmdline() raises ZombieProcess
-        # if unreaped, NoSuchProcess if reaped. A dead worker still fails below.
-        with contextlib.suppress(psutil.ZombieProcess, psutil.NoSuchProcess):
-            if "Worker" in " ".join(p.cmdline()):
-                workers.append(p)
-    assert len(workers) == 1, f"expected 1 worker proc, found: {workers}"
-    workers[0].kill()
-
-
 def _wait_for_engines(
     servers: list[RemoteOpenAIServer],
     match_key: str,
     match_values: set[str],
     deadline_s: int = FAULT_DETECTION_DEADLINE_S,
 ) -> list[dict[str, Any] | None]:
-    """Poll ``/v1/fault_tolerance/status`` until each server's engine status matches.
+    """Poll `/v1/fault_tolerance/status` until each server's engine status matches.
 
-    A server matches when its engine-status dict has ``match_key`` equal to
-    one of ``match_values``. Returns one engine-status dict per server. Servers still
-    unmatched after ``deadline_s`` get None.
+    A server matches when its engine-status dict has `match_key` equal to
+    one of `match_values`. Returns one engine-status dict per server. Servers still
+    unmatched after `deadline_s` get None.
     """
     results: dict[int, dict[str, Any]] = {}
     pending = dict(enumerate(servers))
@@ -334,7 +358,7 @@ def _driving(*servers):
 
 
 def _wait_for_ft_failure(server, deadline_s: int) -> str | None:
-    """Wait until ``/v1/fault_tolerance/status`` records the FT failure outcome."""
+    """Wait until `/v1/fault_tolerance/status` records the FT failure outcome."""
     engine_status = _wait_for_engines(
         [server],
         match_key="ft_state",
@@ -355,7 +379,7 @@ def _drive_to_faulted(
 ) -> dict[int, dict[str, Any]]:
     """Drive every engine until each reports a matching fault status.
 
-    Returns a ``{rank: engine_status}`` map. Asserts no rank hung (all matched
+    Returns a `{rank: engine_status}` map. Asserts no rank hung (all matched
     within the deadline) so callers can assume every value is present.
     """
     ranks = sorted(servers_by_rank)
@@ -376,22 +400,116 @@ def _drive_to_faulted(
 
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
 @multi_gpu_test(num_gpus=2)
-def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
-    """An exception injected into the inference path drives full retry recovery.
+@pytest.mark.parametrize(
+    "policy", [None, "fail", "recompute"], ids=["idle", "busy", "busy-recompute"]
+)
+def test_pause_retry_recovers_healthy_engines(policy):
+    """Pause closes admission and enables recovery without a detected fault."""
+    extra_args = (
+        ["--fault-tolerance-config.request_failure_policy", policy]
+        if policy == "recompute"
+        else []
+    )
+    with _ft_manager(extra_args) as servers:
+        engines = list(_servers_by_rank(servers, 2).values())
+        _assert_serving_and_healthy(engines)
+        stream = None
+        try:
+            if policy is not None:
+                client = engines[0].get_client()
+                stream = client.completions.create(
+                    model=MODEL_NAME,
+                    prompt="Count from one to a thousand:",
+                    max_tokens=1024,
+                    temperature=0,
+                    stream=True,
+                    extra_body={"ignore_eos": True},
+                )
+                assert next(stream).choices[0].finish_reason is None
+            for server in engines:
+                _apply_ft(server, "pause")
+            unavailable = _wait_for_engines(
+                engines, match_key="status", match_values={"diagnosing", "unhealthy"}
+            )
+            assert all(unavailable), unavailable
+            for server in engines:
+                response = requests.post(
+                    server.url_for("v1/completions"),
+                    json={"model": MODEL_NAME, "prompt": "Hello", "max_tokens": 1},
+                    timeout=10,
+                )
+                assert response.status_code == 503, response.text
+            paused = _wait_for_engines(
+                engines, match_key="status", match_values={"unhealthy"}
+            )
+            assert all(paused), paused
+            if stream is None:
+                # A rejected pause must preserve a failed recovery's details.
+                for server in engines:
+                    _apply_ft(server, "scale_down", params={"removed_dp_ranks": []})
+                failed = _wait_for_engines(
+                    engines, match_key="ft_state", match_values={"failed"}
+                )
+                assert all(s and s.get("ft_error") for s in failed), failed
+                paused = failed
+            pause_id = str(uuid.uuid4())
+            for server, status in zip(engines, paused):
+                _apply_ft(server, "pause", request_id=pause_id)
+                assert _get_ft_status(server)["engines"] == [status]
+            round_id = str(uuid.uuid4())
+            for server in engines:
+                _apply_ft(server, "retry", request_id=round_id)
+            _assert_serving_and_healthy(engines)
+            if stream is not None:
+                expected = "length" if policy == "recompute" else "abort"
+                assert list(stream)[-1].choices[0].finish_reason == expected
+        finally:
+            if stream is not None:
+                stream.close()
 
-    The fault is patched into ``sync_cudagraph_and_dp_padding`` on rank 1 via
-    a generated ``sitecustomize``; it raises on the engine's first DP-sync
+
+@pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("target", ["dp_sync", "async_eplb"])
+def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
+    """Resume a faulted stream and preserve accuracy after retry recovery.
+
+    The fault is patched into `sync_cudagraph_and_dp_padding` on rank 1 via
+    a generated `sitecustomize`; it raises on the engine's first DP-sync
     step after arming, so rank 1 goes UNHEALTHY and rank 0 times out on the
-    DP allreduce. Both UNHEALTHY is the precondition for ``retry``.
+    DP allreduce. Both UNHEALTHY is the precondition for `retry`.
 
     The injection is armed (via /collective_rpc) only after the baseline
     accuracy eval; accuracy is compared before and after recovery, mirroring
     test_elastic_ep.py.
+    EOS is ignored so the stream must reach its fixed token count.
+
+    With `target="async_eplb"` the fault is raised in rank 1's async EPLB
+    worker between two layer transfers instead, so rank 0's worker blocks in
+    the next layer's collective until it times out. Whether that error lands
+    before or after retry, it must not fault the recovered engine.
     """
-    _install_fault_injection(monkeypatch, tmp_path, rank=1)
+    _install_fault_injection(monkeypatch, tmp_path, rank=1, target=target)
     dp_size = 2
     faulted_rank = 1
-    with _ft_manager(dp_size=dp_size) as servers:
+    # The async EPLB fault lands up to a few layer transfers after arming, so
+    # that stream must run for longer.
+    max_tokens = 300 if target == "async_eplb" else 100
+    server_args = [
+        "--fault-tolerance-config",
+        '{"request_failure_policy": "recompute"}',
+    ]
+    if target == "async_eplb":
+        server_args += [
+            "--enable-eplb",
+            "--eplb-config.use_async",
+            "true",
+            "--eplb-config.step_interval",
+            "16",
+            "--eplb-config.window_size",
+            "16",
+        ]
+    with _ft_manager(server_args, dp_size=dp_size) as servers:
         assert len(servers) == dp_size
         servers_by_rank = _servers_by_rank(servers, dp_size)
 
@@ -401,9 +519,40 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
         # 2. Baseline accuracy (the injection is still disarmed).
         initial_accuracy = _run_gsm8k_eval(servers_by_rank[0], "Initial")
 
-        # 3. Arm, then drive: the injected rank faults on its next engine step.
+        # Arm only after the stream has produced output.
+        client = servers_by_rank[0].get_client()
+        stream = client.completions.create(
+            model=MODEL_NAME,
+            prompt="Hello, my name is",
+            max_tokens=max_tokens,
+            temperature=0.0,
+            # Enforce fixed-length recovery so EOS cannot bypass the fault.
+            extra_body={"ignore_eos": True},
+            stream=True,
+            timeout=600.0,
+        )
+        chunks = []
+        stream_error = None
+        stream_started = threading.Event()
+
+        def _consume():
+            nonlocal stream_error
+            try:
+                for chunk in stream:
+                    chunks.append(chunk)
+                    if chunk.choices and chunk.choices[0].text:
+                        stream_started.set()
+            except Exception as e:
+                stream_error = e
+
+        consumer = threading.Thread(target=_consume, daemon=True)
+        consumer.start()
+        assert stream_started.wait(timeout=30), "stream did not start before fault"
+        assert consumer.is_alive(), "stream ended before fault injection"
         _arm_ft_injection(list(servers_by_rank.values()))
         faulted = _drive_to_faulted(servers_by_rank, match_values={"unhealthy"})
+        assert stream_error is None, stream_error
+        assert consumer.is_alive(), "stream ended instead of stalling at fault"
 
         # The rank that raised carries the fault info from its own exception.
         assert faulted[faulted_rank].get("fault_info"), faulted[faulted_rank]
@@ -411,10 +560,30 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
         # 4. retry every engine.
         round_id = str(uuid.uuid4())
         for server in servers_by_rank.values():
-            _apply_ft(server, "retry", request_id=round_id)
+            _apply_ft(server, "retry", {"abort": False}, request_id=round_id)
 
         # 5. Recovery completes: every engine returns to healthy and serves again.
         _assert_serving_and_healthy(list(servers_by_rank.values()))
+
+        # The stalled stream must complete without lost or duplicated tokens.
+        # Async EPLB can commit a layer on every step, which slows the stream,
+        # so wait for as long as tokens keep arriving.
+        received = -1
+        while consumer.is_alive() and len(chunks) > received:
+            received = len(chunks)
+            consumer.join(timeout=120)
+        assert not consumer.is_alive(), "stream did not complete after recovery"
+        assert stream_error is None, stream_error
+        content = [c for c in chunks if c.choices and c.choices[0].text]
+        assert len(content) == max_tokens, (
+            f"expected {max_tokens} streamed tokens, got {len(content)}"
+        )
+        finish_reasons = [
+            c.choices[0].finish_reason
+            for c in chunks
+            if c.choices and c.choices[0].finish_reason
+        ]
+        assert finish_reasons == ["length"], finish_reasons
 
         # 6. Post-recovery accuracy vs the pre-fault baseline.
         recovered_accuracy = _run_gsm8k_eval(servers_by_rank[0], "After retry")
@@ -433,20 +602,29 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
 @multi_gpu_test(num_gpus=4)
-@pytest.mark.parametrize("quantization", [None, "fp8_per_block"])
-def test_scale_down_removes_dead_rank_and_recovers(quantization):
+@pytest.mark.parametrize(
+    ("quantization", "proactive", "rebalance"),
+    [
+        (None, False, True),
+        ("fp8_per_block", False, True),
+        (None, True, True),
+        (None, False, False),
+    ],
+    ids=["detected", "detected-fp8", "idle-pause", "static-eplb"],
+)
+def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, rebalance):
     """Preserve physical expert IDs and reload recovered placement after scale-down.
 
     Survivors keep serving with a smaller DP group, including processed FP8
-    weights whose checkpoint layout differs from their runtime layout.
+    weights whose checkpoint layout differs from their runtime layout. The
+    static EPLB case reloads missing experts without an EPLB transfer group.
 
-    SIGKILLing rank 0's worker leaves its EngineCore DEAD while the other ranks
-    detect the peer fault and go UNHEALTHY. The orchestrator then sends
-    ``scale_down`` with ``removed_dp_ranks=[0]`` to every survivor.
+    SIGKILLing the victim's worker leaves its EngineCore DEAD while the other
+    ranks detect the peer fault and go UNHEALTHY. The orchestrator then sends
+    `scale_down` with the victim's rank in `removed_dp_ranks` to every survivor.
 
-
-    Also verifies that a DEAD engine rejects ``retry``: recovery is gated on
-    UNHEALTHY, so trying ``retry`` on the victim records a rejection reason.
+    Also verifies that a DEAD engine rejects `retry`: recovery is gated on
+    UNHEALTHY, so trying `retry` on the victim records a rejection reason.
 
     Accuracy is measured before the fault and after scale_down; the survivor
     must stay within ACCURACY_TOL of the pre-fault baseline.
@@ -456,10 +634,13 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization):
         "--eplb-config.num_redundant_experts",
         str(NUM_REDUNDANT_EXPERTS),
     ]
+    if not rebalance:
+        eplb_args.append("--eplb-config.rebalance=false")
     if quantization is not None:
         eplb_args.extend(["--quantization", quantization])
     dp_size = 4
-    victim_rank = 0
+    # The static placement gives rank 1 experts that have no surviving replica.
+    victim_rank = 0 if rebalance else 1
     with _ft_manager(eplb_args, dp_size=dp_size) as servers:
         assert len(servers) == dp_size
         servers_by_rank = _servers_by_rank(servers, dp_size)
@@ -473,12 +654,43 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization):
         # 2. Baseline accuracy while the full DP group is healthy.
         initial_accuracy = _run_gsm8k_eval(servers_by_rank[0], "Initial")
 
-        # 3. Kill the victim's worker; drive all engines into the fault.
-        _kill_worker_process(victim)
-        faulted = _drive_to_faulted(servers_by_rank, match_values={"dead", "unhealthy"})
+        # 3. An external controller can prepare idle survivors without traffic.
+        if proactive:
+            for action in ("pause?mode=wait&clear_cache=false", "resume"):
+                responses = _in_parallel(
+                    lambda s, action=action: requests.post(
+                        s.url_for(action), timeout=30
+                    ),
+                    list(servers_by_rank.values()),
+                )
+                for response in responses:
+                    response.raise_for_status()
+            find_server_process(victim, "DPCoordinator").kill()
+        find_server_process(victim, "Worker").kill()
+        if proactive:
+            dead = _wait_for_engines(
+                [victim], match_key="status", match_values={"dead"}
+            )
+            assert all(dead), dead
+            assert all(
+                _get_ft_status(s)["engines"][0]["status"] == "healthy"
+                for s in survivors
+            )
+            for server in survivors:
+                _apply_ft(server, "pause")
+            paused = _wait_for_engines(
+                survivors, match_key="status", match_values={"unhealthy"}
+            )
+            assert all(
+                s and s.get("fault_info") == "FaultTolerancePause" for s in paused
+            ), paused
+        else:
+            faulted = _drive_to_faulted(
+                servers_by_rank, match_values={"dead", "unhealthy"}
+            )
+            assert faulted[victim_rank]["status"] == "dead", faulted[victim_rank]
 
         # 4. DEAD engine rejects retry: recovery requires UNHEALTHY.
-        assert faulted[victim_rank]["status"] == "dead", faulted[victim_rank]
         _apply_ft(victim, "retry")
         ft_error = _wait_for_ft_failure(victim, FAULT_DETECTION_DEADLINE_S)
         assert ft_error is not None, (

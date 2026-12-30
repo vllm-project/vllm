@@ -176,10 +176,11 @@ class Sm100ChunkUWKernel:
         epi_mbar = smem.allocate_array(Int64, num_stages)
         taddr = smem.allocate(Int32, 4)
 
-        kkt_tmem = 0
-        U_tmem_base = kkt_tmem + BT
-        Ab_tmem_base = U_tmem_base + V_dim * num_stages
-        assert Ab_tmem_base + (BT // 2) <= 512
+        TMEM_COLS = 512
+        kkt_tmem_off = 0
+        U_tmem_off = kkt_tmem_off + BT
+        Ab_tmem_off = U_tmem_off + V_dim * num_stages
+        assert Ab_tmem_off + (BT // 2) <= TMEM_COLS
 
         # prepare ldmatrix/stmatrix ops
         ldsm_op = warp.LdMatrix8x8x16bOp(num_matrices=4)
@@ -251,8 +252,13 @@ class Sm100ChunkUWKernel:
 
         elif warp_id == 10:
             # MMA warp
-            _tcgen05.alloc(taddr)
-            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=160)
+            _tcgen05.alloc(taddr, TMEM_COLS)
+            cute.arch.relinquish_tmem_alloc_permit()
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            kkt_tmem = tmem_base + kkt_tmem_off
+            U_tmem_base = tmem_base + U_tmem_off
+            Ab_tmem_base = tmem_base + Ab_tmem_off
 
             stage_id = 0
             parity = 0
@@ -264,11 +270,11 @@ class Sm100ChunkUWKernel:
             # LBO=BT*128 is ignored for K-major
             sdesc_template = _tcgen05.make_sdesc_128B_swizzle(BT * 128)
 
-            for global_chunk_id in range(bid, num_global_chunks, grid_x):
+            for _ in range(bid, num_global_chunks, grid_x):
                 U_tmem = U_tmem_base + V_dim * stage_id
-                W_tmem = U_tmem | (16 << 16)
+                W_tmem = U_tmem + (16 << 16)
                 Ab_tmem = Ab_tmem_base
-                Abg_tmem = Ab_tmem_base | (16 << 16)
+                Abg_tmem = Ab_tmem_base + (16 << 16)
 
                 ##### KKT MMA: KKT = K @ K.T #####
                 kaddr = sK[None, None, stage_id].iterator.toint()
@@ -311,8 +317,9 @@ class Sm100ChunkUWKernel:
                 if stage_id == 0:
                     parity ^= 1
 
-            cute.arch.mbarrier_wait(epi_mbar + stage_id, parity ^ 1)
-            _tcgen05.dealloc()
+            # Converge all TMEM warps before freeing so final epilogue loads finish.
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            _tcgen05.dealloc(tmem_base, TMEM_COLS)
 
         elif warp_id >= 8:
             # dedicated prep warps for beta and gate, consumed by INV warps
@@ -405,10 +412,14 @@ class Sm100ChunkUWKernel:
 
             # clear the Ab/Abg tmem buffer once before mainloop
             # this is to keep the upper triangular tiles zeros
-            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=160)
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            kkt_tmem = tmem_base + kkt_tmem_off
+            Ab_tmem_base = tmem_base + Ab_tmem_off
             zeros_ = cute.make_rmem_tensor(BT // 2, Float32)
             zeros_.fill(0.0)
             _tcgen05.st(warp_id_ * 32, Ab_tmem_base, "32x32b", BT // 2, zeros_)
+            _tcgen05.wait_st()
 
             stage_id = 0
             parity = 0
@@ -483,7 +494,7 @@ class Sm100ChunkUWKernel:
                 # mode1 is top and bottom 8 rows
                 # mode2 is next 8 columns
                 # mode3 is repeating that 16x16 tile pattern
-                kkt = _tcgen05.ld(kkt_tmem, 0, "16x256b", BT // 8)
+                kkt = _tcgen05.ld(warp_id_ * 32, kkt_tmem, "16x256b", BT // 8)
                 kkt = kkt.reshape((2, 2, 2, BT // 16))
 
                 for i in cutlass.range_constexpr(BT // 16):
@@ -768,6 +779,7 @@ class Sm100ChunkUWKernel:
                         0,
                         Ab_tmem_base,
                     )
+                _tcgen05.wait_ld()
                 _tcgen05.wait_st()
                 _tcgen05.fence_before_thread_sync()
                 cute.arch.mbarrier_arrive(inv_mbar + stage_id)
@@ -776,8 +788,13 @@ class Sm100ChunkUWKernel:
                 if stage_id == 0:
                     parity ^= 1
 
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+
         else:
             # epi warps
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            U_tmem_base = tmem_base + U_tmem_off
             stage_id = 0
             parity = 0
 
@@ -855,6 +872,8 @@ class Sm100ChunkUWKernel:
                 stage_id = (stage_id + 1) % num_stages
                 if stage_id == 0:
                     parity ^= 1
+
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
 
     @cache
     @staticmethod

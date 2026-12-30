@@ -21,6 +21,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonJitKey,
     TritonWarmupTensor,
     VllmTritonJitKernel,
+    triton_compile_only,
     triton_kernel_dispatcher_with_warmup,
     triton_ptr_range,
     triton_warmup_inputs,
@@ -75,11 +76,11 @@ def _patch_key_deriver(
 class _TestTritonKernel(VllmTritonJitKernel["_TestTritonKernel.CompileKey"]):
     kernel = _FakeTritonKernel()
 
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         value: int
 
-    def dispatch(self, *, value: int) -> CompileKey:  # type: ignore[override]  # narrows base **kwargs
+    def dispatch(self, *, value: int) -> CompileKey:
         return self.CompileKey(value=value)
 
     def get_warmup_keys(self) -> list[CompileKey]:
@@ -223,6 +224,31 @@ def test_registered_warmup_overlaps_kernels_and_runtime_stays_serial(
     store(out, 3)
     assert out.item() == 3
     assert compiled_on[2:] == [caller]
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() or current_platform.is_rocm()),
+    reason="Requires a GPU that Triton compiles for",
+)
+def test_compile_only_compiles_the_launched_variant_without_running_it(
+    monkeypatch,
+) -> None:
+    compiled: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "jit_post_compile_hook",
+        lambda **kwargs: compiled.append(kwargs["fn"].name),
+    )
+    out = torch.zeros(1, dtype=torch.int32, device=current_platform.device_type)
+    with triton_compile_only():
+        _warmup_store_kernel[(1,)](out, VALUE=41)
+    assert len(compiled) == 1
+    assert out.item() == 0
+
+    # The same launch outside the context runs, on the variant compiled above.
+    _warmup_store_kernel[(1,)](out, VALUE=41)
+    assert out.item() == 41
+    assert len(compiled) == 1
 
 
 def test_triton_launcher_supports_cpu_function_wrappers() -> None:
@@ -487,7 +513,7 @@ def test_warmup_pointer_specializes_like_the_live_tensor(
     """A stand-in must land on the same side of ROCm's 2 GiB buffer-ops window.
 
     KV-cache views sit in an allocation far past it, so a stand-in that keeps
-    the optimistic default range warms a ``tt.pointer_range`` specialization no
+    the optimistic default range warms a `tt.pointer_range` specialization no
     launch ever asks for, and the kernel JITs on its first real batch.
     """
     backend = pytest.importorskip("triton.backends.amd.compiler").HIPBackend
@@ -514,7 +540,7 @@ def test_warmup_pointer_specializes_like_the_live_tensor(
 def test_warmup_pointer_range_survives_the_fake_tensor_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A dispatcher that needs real tensors must not drop ``ptr_range_bytes``.
+    """A dispatcher that needs real tensors must not drop `ptr_range_bytes`.
 
     A dispatcher touching tensor APIs re-runs its case through fake tensors,
     so the declared range has to round-trip the stand-in as an attribute and
@@ -625,37 +651,3 @@ def test_triton_key_derivation_covers_autotune_configs_and_jit_identity(
     }
     assert {key.jit_function_id for key in autotune_keys} == {id(_binder_test_kernel)}
     assert autotune_keys.isdisjoint(other_kernel_keys)
-
-
-def test_compute_slot_mapping_uses_named_launcher_inputs(monkeypatch) -> None:
-    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-    from vllm.v1.worker.block_table import ComputeSlotMappingKernel
-
-    owner = ComputeSlotMappingKernel()
-    compile_key = owner.CompileKey(
-        kv_cache_block_size=16,
-        total_cp_world_size=2,
-        total_cp_rank=1,
-        cp_kv_cache_interleave_size=1,
-        block_table_stride=128,
-    )
-    launches: list[tuple[Any, ...]] = []
-
-    def launch(launch_spec: Any, inputs: Any) -> None:
-        launches.append((launch_spec, inputs))
-
-    monkeypatch.setattr(owner, "launch", launch)
-    owner.compile(compile_key)
-
-    (grid, kwargs), inputs = launches[0]
-    assert grid == (2,)
-    assert inputs["num_tokens"] == 2
-    assert inputs["block_table_stride"] == 128
-    assert kwargs == {
-        "KV_CACHE_BLOCK_SIZE": 16,
-        "TOTAL_CP_WORLD_SIZE": 2,
-        "TOTAL_CP_RANK": 1,
-        "CP_KV_CACHE_INTERLEAVE_SIZE": 1,
-        "PAD_ID": PAD_SLOT_ID,
-        "BLOCK_SIZE": owner.triton_block_size,
-    }

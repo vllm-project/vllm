@@ -9,7 +9,6 @@ from dataclasses import replace
 import torch
 from torch import nn
 
-import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
@@ -20,17 +19,16 @@ from vllm.distributed import (
 )
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.fused_embed_norm import has_full_vocab_on_rank
+from vllm.model_executor.layers.fused_moe import RoutedScaleMode
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    DCPGroupColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    GroupShape,
-    scaled_dequantize,
+from vllm.model_executor.layers.quantization.dequant_linear import (
+    DequantLinearMethod,
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -53,7 +51,7 @@ from vllm.models.deepseek_v32.nvidia.model import (
     DeepseekV32Model,
 )
 from vllm.platforms import current_platform
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MLAAttentionSpec
 
 from .attention import (
     Dots3NoteFlashAttnPrefillBackend,
@@ -107,7 +105,7 @@ class Dots3NoteMoE(DeepseekV2MoE):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         prefix: str = "",
-        apply_routed_scale_to_output: bool = False,
+        routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
     ) -> None:
         num_shared_experts = config.n_shared_experts
         routed_config = copy.copy(config)
@@ -118,7 +116,7 @@ class Dots3NoteMoE(DeepseekV2MoE):
             quant_config=quant_config,
             reduce_results=False,
             prefix=prefix,
-            apply_routed_scale_to_output=apply_routed_scale_to_output,
+            routed_scale_mode=routed_scale_mode,
         )
         self.n_shared_experts = num_shared_experts
         self.reduce_results = reduce_results
@@ -184,10 +182,7 @@ def _forward_note_mla(
     k_pe = k_rope_only_layernorm(k_pe).unsqueeze(1)
 
     q = attention.q_b_proj(q_c)[0]
-    heads = attention.num_heads
-    if attention.dcp_q_replicate:
-        heads *= attention.q_b_proj.group_size
-    q = q.view(-1, heads, attention.qk_head_dim)
+    q = q.unflatten(-1, (-1, attention.qk_head_dim))
     q[..., attention.qk_nope_head_dim :], k_pe = attention.rotary_emb(
         positions, q[..., attention.qk_nope_head_dim :], k_pe
     )
@@ -197,9 +192,6 @@ def _forward_note_mla(
     if llama_4_scaling is not None:
         q *= llama_4_scaling
 
-    q_dcp_replicated = None
-    if attention.dcp_q_replicate:
-        q_dcp_replicated, q = q, attention.q_b_proj._local_view(q)
     attn_out = attention.mla_attn(
         q,
         kv_c_normed,
@@ -208,7 +200,6 @@ def _forward_note_mla(
             hidden_states.shape[0],
             attention.num_heads * attention.v_head_dim,
         ),
-        q_dcp_replicated=q_dcp_replicated,
     )
 
     gate = g_proj(hidden_states)[0]
@@ -234,10 +225,13 @@ class Dots3NotePaddedMLAAttention(MLAAttention):
         assert physical_head_size >= self.head_size
         self.physical_head_size = physical_head_size
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpec:
-        spec = super().get_kv_cache_spec(vllm_config)
-        assert isinstance(spec, MLAAttentionSpec)
-        return replace(spec, head_size=self.physical_head_size)
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        layer_config = super().get_kv_cache_config(vllm_config)
+        assert isinstance(layer_config.spec, MLAAttentionSpec)
+        return replace(
+            layer_config,
+            spec=replace(layer_config.spec, head_size=self.physical_head_size),
+        )
 
 
 class Dots3NoteFullAttention(DeepseekV2MLAAttention):
@@ -277,6 +271,17 @@ class Dots3NoteFullAttention(DeepseekV2MLAAttention):
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=False,
         )
+        if self.indexer is not None:
+            # unlike DeepSeek-V3.2, a dots3 FP8 checkpoint also quantizes the
+            # indexer's weights_proj (see `init_indexer_wk_weights_proj`)
+            self.indexer.weights_proj = ReplicatedLinear(
+                config.hidden_size,
+                self.indexer.n_head,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{self.indexer.prefix}.weights_proj",
+            )
+            DequantLinearMethod.wrap(self.indexer.weights_proj)
         wrapper = self._modules.pop("mla_attn")
         inner_attention = wrapper.mla_attn
         vllm_config.compilation_config.static_forward_context.pop(
@@ -379,16 +384,8 @@ class Dots3NoteSlidingAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
-        qrep_enabled = (
-            envs.VLLM_DCP_Q_REPLICATE
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
-            and vllm_config.parallel_config.prefill_context_parallel_size <= 1
-        )
-        q_proj_cls = (
-            DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear
-        )
         q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
-        q_b_proj = q_proj_cls(
+        q_b_proj = ColumnParallelLinear(
             q_lora_rank,
             num_heads * qk_head_dim,
             bias=False,
@@ -457,7 +454,6 @@ class Dots3NoteSlidingAttention(nn.Module):
         self.indexer_rope_emb = None
         self.is_sparse = False
         self.skip_topk = False
-        self.dcp_q_replicate = getattr(q_b_proj, "qrep_active", False)
         self.attention_gate_type = gate_type
         self.q_lora_scale = (
             (config.hidden_size / q_lora_rank) ** 0.5 if apply_rescale else 1.0
@@ -474,7 +470,6 @@ class Dots3NoteSlidingAttention(nn.Module):
             q_lora_rank=q_lora_rank,
             kv_lora_rank=kv_lora_rank,
             kv_b_proj=kv_b_proj,
-            dcp_q_replicate=self.dcp_q_replicate,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
@@ -548,7 +543,7 @@ class Dots3NoteDecoderLayer(DeepseekV32DecoderLayer):
                 quant_config=quant_config,
                 reduce_results=False,
                 prefix=f"{prefix}.mlp",
-                apply_routed_scale_to_output=False,
+                routed_scale_mode=RoutedScaleMode.ROUTER,
             )
         else:
             self.mlp = DeepseekV2MLP(
@@ -581,7 +576,7 @@ class Dots3NoteModel(DeepseekV32Model):
         self.device = current_platform.device_type
         self.vocab_size = config.vocab_size
         self.use_sequence_parallel = False
-        self.is_v32 = True
+        self.use_residual_sequence_parallel = False
         self._weight_block_size = getattr(quant_config, "weight_block_size", None)
         self.topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -626,7 +621,6 @@ class Dots3NoteModel(DeepseekV32Model):
     def _adapt_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterator[tuple[str, torch.Tensor]]:
-        pending_indexer_fp8: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
         for name, weight in weights:
             if name.startswith("mtp."):
                 continue
@@ -639,47 +633,7 @@ class Dots3NoteModel(DeepseekV32Model):
                         and self.config.layer_types[layer_idx] == "sliding_attention"
                     ):
                         continue
-
-                projection = next(
-                    (
-                        candidate
-                        for candidate in ("wk", "weights_proj")
-                        if f".indexer.{candidate}." in name
-                    ),
-                    None,
-                )
-                is_fp8_weight = (
-                    name.endswith(".weight") and weight.dtype == torch.float8_e4m3fn
-                )
-                is_scale = "weight_scale" in name
-                if projection is not None and (is_fp8_weight or is_scale):
-                    layer_prefix = name.rsplit(f".{projection}.", 1)[0]
-                    key = (layer_prefix, projection)
-                    entry = pending_indexer_fp8.setdefault(key, {})
-                    entry["weight" if is_fp8_weight else "scale"] = weight
-                    if "weight" not in entry or "scale" not in entry:
-                        continue
-                    weight_fp8 = entry["weight"]
-                    scale_inv = entry["scale"]
-                    del pending_indexer_fp8[key]
-                    group_shape = GroupShape(
-                        weight_fp8.shape[0] // scale_inv.shape[0],
-                        weight_fp8.shape[1] // scale_inv.shape[1],
-                    )
-                    dequantized = scaled_dequantize(
-                        weight_fp8,
-                        scale_inv,
-                        group_shape=group_shape,
-                        out_dtype=torch.bfloat16,
-                    )
-                    yield f"{layer_prefix}.{projection}.weight", dequantized
-                    continue
             yield name, _pad_dense_mlp_weight(name, weight, self._weight_block_size)
-        if pending_indexer_fp8:
-            missing = ", ".join(
-                f"{prefix}.{proj}" for prefix, proj in pending_indexer_fp8
-            )
-            raise ValueError(f"Incomplete FP8 indexer weights: {missing}")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(self._adapt_weights(weights))

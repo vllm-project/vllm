@@ -231,7 +231,9 @@ class SamplingMainLoop {
         const int64_t token_begin = range_idx * range_size;
         const int64_t token_end =
             std::min(token_begin + range_size, vocab_size);
-        const int64_t req_state_idx = expanded_idx_mapping[token_idx];
+        // Without a request mapping every row is greedy.
+        const int64_t req_state_idx =
+            expanded_idx_mapping ? expanded_idx_mapping[token_idx] : -1;
         const bool valid_request = req_state_idx >= 0;
         const float temp = valid_request ? temperature[req_state_idx] : 0.0f;
         const scalar_t* row = logits + token_idx * logits_stride;

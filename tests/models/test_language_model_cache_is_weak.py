@@ -4,7 +4,7 @@
 
 A strong-keyed module-level dict pins every model ever loaded in the process
 for the life of the interpreter. In-process teardown
-(``VLLM_ENABLE_V1_MULTIPROCESSING=0``) then keeps the weights -- and the KV
+(`VLLM_ENABLE_V1_MULTIPROCESSING=0`) then keeps the weights -- and the KV
 cache aliased onto the model's layers -- resident after engine shutdown.
 """
 
@@ -73,8 +73,8 @@ def test_text_tower_without_loader_hook_is_found(text_model, marked, caplog):
     # Only token embeddings are needed to exercise text tower discovery.
     tower = cls.__new__(cls)
     nn.Module.__init__(tower)
-    tower.embeddings = nn.Module()
-    tower.embeddings.token_embedding = nn.Embedding(4, 2)
+    tower.embeddings = nn.Module()  # type: ignore[attr-defined]
+    tower.embeddings.token_embedding = nn.Embedding(4, 2)  # type: ignore[attr-defined]
     model = nn.Module()
     model.text_model = tower
     model._language_model_names = ["text_model"] if marked else []
@@ -86,7 +86,7 @@ def test_text_tower_without_loader_hook_is_found(text_model, marked, caplog):
     input_ids = torch.tensor([0, 1])
     torch.testing.assert_close(
         language_model.embed_input_ids(input_ids),
-        tower.embeddings.token_embedding.weight[:2],
+        tower.embeddings.token_embedding.weight[:2],  # type: ignore[attr-defined]
     )
     assert not caplog.records
 

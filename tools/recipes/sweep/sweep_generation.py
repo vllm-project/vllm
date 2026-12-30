@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
-from .runtime_tuning import WorkloadHints
+from core.tuning import WorkloadHints
+from hardware.gpu import GPULayoutPolicy
 
 SUPPORTED_TENSOR_PARALLEL_SIZES = frozenset({1, 2, 4, 8})
 
@@ -40,7 +40,7 @@ MIN_NUM_PROMPTS = 100
 MAX_NUM_PROMPTS = 1000
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ModelParallelMetadata:
     """Model dimensions needed to reject invalid MoE layouts before startup."""
 
@@ -532,6 +532,9 @@ def _write_run_script(
         )
 
     bench_cmd = " ".join(bench_parts)
+    sweep_command = "vllm bench sweep serve"
+    if experiment_name == "parallel-layout":
+        sweep_command = 'python3 "${SCRIPT_DIR}/isolated_parallel_sweep.py"'
     prepare_config = ""
     if prepare_config_rel is not None:
         prepare_config = f"""
@@ -568,6 +571,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${{BASH_SOURCE[0]}}")" && pwd)"
 CONFIG_PATH="${{SCRIPT_DIR}}/{config_rel}"
 ENV_PATH="${{SCRIPT_DIR}}/{env_rel}"
+SWEEP_PORT="${{VLLM_RECIPE_SWEEP_PORT:-8000}}"
 
 source "${{ENV_PATH}}"
 
@@ -582,19 +586,18 @@ fi
 # recipe tools may be newer than the installed vLLM package. Only pass the
 # resilience flag when this vLLM CLI actually supports it.
 CONTINUE_ON_ERROR_ARG=""
-if vllm bench sweep serve --help 2>&1 | grep -q -- "--continue-on-error"; then
+if vllm bench sweep serve --help 2>&1 | grep -- "--continue-on-error" >/dev/null; then
   CONTINUE_ON_ERROR_ARG="--continue-on-error"
 fi
 
-# On older vLLM versions, a failed benchmark aborts the sweep process. Retry the
-# interrupted sweep with --resume so one transient run failure does not discard
-# completed work or force a manual restart.
+# Avoid repeating deterministic startup failures by default. Users may opt in
+# to retrying an interrupted sweep with VLLM_RECIPE_SWEEP_RETRIES.
 SWEEP_RETRY_COUNT="${{VLLM_RECIPE_SWEEP_RETRY_COUNT:-0}}"
-MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-2}}"
+MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-0}}"
 
-{prepare_config}vllm bench sweep serve \
-  --serve-cmd "vllm serve --config '${{CONFIG_PATH}}'" \
-  --bench-cmd "{bench_cmd}" \
+{prepare_config}{sweep_command} \
+  --serve-cmd "vllm serve --config '${{CONFIG_PATH}}' --port ${{SWEEP_PORT}}" \
+  --bench-cmd "{bench_cmd} --port ${{SWEEP_PORT}}" \
   --serve-params "${{SCRIPT_DIR}}/{serve_params_name}" \
   --bench-params "${{SCRIPT_DIR}}/bench_params.json" \
   --output-dir "${{SCRIPT_DIR}}/results" \
@@ -816,11 +819,12 @@ def _write_post_benchmark_analysis_files(
         ("requirements.txt", "requirements.txt", False),
         ("VISUALIZATION.md", "VISUALIZATION.md", False),
     ):
-        source = (
-            source_dir / source_name
-            if source_name.endswith(".py")
-            else source_dir.parent / source_name
-        )
+        if source_name.endswith(".py"):
+            source = source_dir / source_name
+        elif source_name.endswith(".md"):
+            source = source_dir.parent / "docs" / source_name
+        else:
+            source = source_dir.parent / source_name
         target = directory / target_name
         target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
         if executable:
@@ -896,10 +900,14 @@ def write_parallel_layout_sweep_files(
     env_path: str,
     config: dict[str, Any],
     workload: WorkloadHints,
-    numa_node_count: int,
+    numa_node_count: int | None = None,
+    gpu_count: int | None = None,
+    gpu_layout_policy: GPULayoutPolicy | None = None,
     tune_scheduler: bool = False,
 ) -> list[Path]:
-    """Write a standalone NUMA-aware TP/DP sweep package."""
+    """Write a standalone CPU NUMA or GPU TP/DP sweep package."""
+    if (gpu_count is None) == (numa_node_count is None):
+        raise ValueError("Specify exactly one of gpu_count or numa_node_count")
     validate_sweep_workload(workload)
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -918,32 +926,57 @@ def write_parallel_layout_sweep_files(
     env_rel = _relative_to(directory, env_path)
     request_model, tokenizer = _benchmark_models(config)
 
-    _write_sweep_config(parallel_config, config)
+    if gpu_count is not None:
+        # Compare GPU layouts with the recipe's known scheduler baseline.
+        parallel_config.write_text(
+            yaml.safe_dump(config, sort_keys=False), encoding="utf-8"
+        )
+    else:
+        _write_sweep_config(parallel_config, config)
     benchmark_config_rel = initial_config_rel if tune_scheduler else parallel_config_rel
 
-    try:
-        model_metadata = inspect_model_parallel_metadata(config)
-    except Exception as exc:
-        print(
-            "Warning: could not inspect model parallel metadata; retaining the "
-            f"generic layouts and relying on sweep error isolation: {exc}",
-            file=sys.stderr,
+    if gpu_count is not None:
+        from .gpu_layouts import build_gpu_parallel_layout_plan
+
+        layout_policy = gpu_layout_policy or GPULayoutPolicy()
+        parallel_candidates, skipped_candidates = build_gpu_parallel_layout_plan(
+            config,
+            workload,
+            gpu_count,
+            tune_scheduler=tune_scheduler,
+            policy=layout_policy,
         )
-        model_metadata = UNKNOWN_MODEL_PARALLEL_METADATA
-    cpu_moe_dp_supported = (
-        cpu_supports_moe_dp_collectives() if model_metadata.is_moe else True
-    )
-    parallel_candidates, skipped_candidates = build_parallel_layout_plan(
-        config,
-        workload,
-        numa_node_count,
-        model_metadata=model_metadata,
-        cpu_moe_dp_supported=cpu_moe_dp_supported,
-        tune_scheduler=tune_scheduler,
-    )
+    else:
+        try:
+            model_metadata = inspect_model_parallel_metadata(config)
+        except Exception as exc:
+            print(
+                "Warning: could not inspect model parallel metadata; retaining the "
+                f"generic layouts and relying on sweep error isolation: {exc}",
+                file=sys.stderr,
+            )
+            model_metadata = UNKNOWN_MODEL_PARALLEL_METADATA
+        cpu_moe_dp_supported = (
+            cpu_supports_moe_dp_collectives() if model_metadata.is_moe else True
+        )
+        parallel_candidates, skipped_candidates = build_parallel_layout_plan(
+            config,
+            workload,
+            numa_node_count,
+            model_metadata=model_metadata,
+            cpu_moe_dp_supported=cpu_moe_dp_supported,
+            tune_scheduler=tune_scheduler,
+        )
     _write_json(parallel_params, parallel_candidates)
     _write_json(parallel_skips, skipped_candidates)
     _write_json(bench_params, build_bench_params(workload))
+    isolated_runner = directory / "isolated_parallel_sweep.py"
+    isolated_runner.write_text(
+        Path(__file__)
+        .with_name("isolated_parallel_sweep.py")
+        .read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     _write_run_script(
         run_parallel,
         config_rel=benchmark_config_rel,
@@ -965,7 +998,23 @@ def write_parallel_layout_sweep_files(
     )
 
     guide.write_text(
-        f"""# Parallel-Layout Sweep
+        (
+            f"""# Parallel-Layout Sweep ({layout_policy.title})
+
+This package evaluates bounded GPU TP/DP layouts with {gpu_count} visible GPUs.
+Model attention/KV head compatibility and available memory estimates are checked.
+Smaller TP candidates exceeding the estimated memory budget are skipped;
+actual memory fit is validated only when a candidate server starts.
+Review skipped candidates in `parallel_layout_skips.json`.
+Pass `--max-model-len` to the converter when needed, as large model context
+defaults may exceed available {layout_policy.memory_label} KV-cache memory.
+
+Run `./run_parallel_layout_sweep.sh --dry-run`, then run the sweep and
+`./recommend_parallel_layout.py`.
+{layout_policy.device_label} layouts do not assume host CPU NUMA.
+"""
+            if gpu_count is not None
+            else f"""# Parallel-Layout Sweep
 
 This package tunes only the NUMA-aware TP/DP layout.
 
@@ -1007,7 +1056,8 @@ parallel-layout-recommendation.json
 
 This mode stops after TP/DP selection. Use `--generate-full-sweep` when
 concurrency and scheduler tuning should follow automatically.
-""",
+"""
+        ),
         encoding="utf-8",
     )
     analysis_files = _write_post_benchmark_analysis_files(directory, workload=workload)
@@ -1017,6 +1067,7 @@ concurrency and scheduler tuning should follow automatically.
         parallel_skips,
         bench_params,
         run_parallel,
+        isolated_runner,
         recommend_parallel,
         guide,
         *analysis_files,
@@ -1095,6 +1146,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${{BASH_SOURCE[0]}}")" && pwd)"
 CONFIG_PATH="${{SCRIPT_DIR}}/{config_rel}"
 ENV_PATH="${{SCRIPT_DIR}}/{env_rel}"
+SWEEP_PORT="${{VLLM_RECIPE_SWEEP_PORT:-8000}}"
 
 source "${{ENV_PATH}}"
 
@@ -1110,22 +1162,22 @@ fi
 # resilience flag when this vLLM CLI actually supports it.
 CONTINUE_ON_ERROR_ARG=""
 if [[ "{int(use_adaptive_sla_search)}" == "1" ]] || \
-   vllm bench sweep serve_workload --help 2>&1 | grep -q -- "--continue-on-error"; then
+   vllm bench sweep serve_workload --help 2>&1 | \
+   grep -- "--continue-on-error" >/dev/null; then
   CONTINUE_ON_ERROR_ARG="--continue-on-error"
 fi
 
-# On older vLLM versions, a failed benchmark aborts the sweep process. Retry the
-# interrupted sweep with --resume so one transient run failure does not discard
-# completed work or force a manual restart.
+# Avoid repeating deterministic startup failures by default. Users may opt in
+# to retrying an interrupted sweep with VLLM_RECIPE_SWEEP_RETRIES.
 SWEEP_RETRY_COUNT="${{VLLM_RECIPE_SWEEP_RETRY_COUNT:-0}}"
-MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-2}}"
+MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-0}}"
 SERVER_READY_TIMEOUT="${{VLLM_RECIPE_SERVER_READY_TIMEOUT:-1800}}"
 
 run_concurrency_sweep() {{
   if [[ "{int(use_adaptive_sla_search)}" == "1" ]]; then
     python3 "${{SCRIPT_DIR}}/adaptive_concurrency.py" \
-      --serve-cmd "vllm serve --config '${{CONFIG_PATH}}'" \
-      --bench-cmd "{bench_cmd}" \
+      --serve-cmd "vllm serve --config '${{CONFIG_PATH}}' --port ${{SWEEP_PORT}}" \
+      --bench-cmd "{bench_cmd} --port ${{SWEEP_PORT}}" \
       --results-dir "${{SCRIPT_DIR}}/results/concurrency-tuning" \
       {adaptive_args_text} \
       --server-ready-timeout "${{SERVER_READY_TIMEOUT}}" \
@@ -1133,8 +1185,8 @@ run_concurrency_sweep() {{
       "$@"
   else
     vllm bench sweep serve_workload \
-      --serve-cmd "vllm serve --config '${{CONFIG_PATH}}'" \
-      --bench-cmd "{bench_cmd}" \
+      --serve-cmd "vllm serve --config '${{CONFIG_PATH}}' --port ${{SWEEP_PORT}}" \
+      --bench-cmd "{bench_cmd} --port ${{SWEEP_PORT}}" \
       --bench-params "${{SCRIPT_DIR}}/concurrency_bench_params.json" \
       --output-dir "${{SCRIPT_DIR}}/results" \
       --experiment-name concurrency-tuning \
@@ -1308,6 +1360,18 @@ has_stage() {{ [[ ",$STAGES," == *",$1,"* ]]; }}
 # arguments pass through multiple generated wrapper scripts.
 export VLLM_RECIPE_SERVER_READY_TIMEOUT="${{SERVER_READY_TIMEOUT}}"
 
+# Preserve the original sweep status even when reporting fails. Generate a
+# partial report on early termination as well as on successful completion.
+report_on_exit() {{
+  local rc=$?
+  trap - EXIT
+  if ! "${{SCRIPT_DIR}}/report.py" "${{RECOMMEND_SLA_ARGS[@]}}"; then
+    echo "Warning: HTML report generation failed." >&2
+  fi
+  exit "$rc"
+}}
+trap report_on_exit EXIT
+
 # Check dependencies before starting any benchmarks.
 if has_stage scheduler && ! has_stage concurrency &&
    [[ ! -f "${{SCRIPT_DIR}}/concurrency-recommendation.json" ]]; then
@@ -1339,9 +1403,6 @@ if has_stage scheduler; then
   fi
 fi
 
-if ! "${{SCRIPT_DIR}}/report.py" "${{RECOMMEND_SLA_ARGS[@]}}"; then
-  echo "Warning: sweep completed, but HTML report generation failed." >&2
-fi
 """
     path.write_text(script, encoding="utf-8")
     path.chmod(path.stat().st_mode | 0o111)
@@ -1400,9 +1461,10 @@ Or run each stage explicitly:
 ./recommend.py
 ```
 
-Generated recipe sweeps use `--continue-on-error`. An isolated warmup or
-benchmark invocation failure is recorded and skipped. A combination with no
-successful measured runs remains retryable with `--resume`.
+Generated recipe sweeps use `--continue-on-error` when supported by the
+installed CLI. A combination with no successful measured runs remains retryable
+with `--resume`. Automatic retries default to zero; set
+`VLLM_RECIPE_SWEEP_RETRIES` to opt in.
 """
     path.write_text(content, encoding="utf-8")
 
@@ -1464,7 +1526,9 @@ def write_full_sweep_files(
     env_path: str,
     config: dict[str, Any],
     workload: WorkloadHints,
-    numa_node_count: int,
+    numa_node_count: int | None = None,
+    gpu_count: int | None = None,
+    gpu_layout_policy: GPULayoutPolicy | None = None,
     tune_scheduler: bool = False,
 ) -> list[Path]:
     """Write TP/DP -> concurrency -> scheduler end-to-end tuning artifacts."""
@@ -1475,6 +1539,8 @@ def write_full_sweep_files(
         config=config,
         workload=workload,
         numa_node_count=numa_node_count,
+        gpu_count=gpu_count,
+        gpu_layout_policy=gpu_layout_policy,
         tune_scheduler=tune_scheduler,
     )
 

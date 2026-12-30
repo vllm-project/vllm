@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Layout plumbing for DeepSeek V4.1 mega attention.
 
-The kernel's Q and O layouts are produced by permuting ``wq_b`` rows and
-``wo_a`` columns in their weight loaders, so what has to hold is that the
+The kernel's Q and O layouts are produced by permuting `wq_b` rows and
+`wo_a` columns in their weight loaders, so what has to hold is that the
 permuted GEMMs agree with a reference that permutes the activation instead.
 """
 
@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.layers.quantization.modelopt import CkptCtx, KMxfp8Static
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.models.deepseek_v41.common.ops.fused_layout import (
     WV_GROUP_SIZE,
@@ -27,7 +28,7 @@ HEAD_DIM = 512
 
 
 def _load(checkpoint: torch.Tensor, perm: torch.Tensor, dim: int) -> torch.Tensor:
-    """Load ``checkpoint`` into a fresh parameter through a permuting loader."""
+    """Load `checkpoint` into a fresh parameter through a permuting loader."""
     param = torch.nn.Parameter(torch.empty_like(checkpoint), requires_grad=False)
     param.weight_loader = default_weight_loader
     permute_on_load(param, perm, dim)
@@ -40,9 +41,9 @@ def test_permuted_wq_b_gemm_matches_permuted_activation():
     torch.manual_seed(0)
     num_heads, q_lora_rank, num_tokens = 16, 64, 5
     weight = torch.randn(num_heads * HEAD_DIM, q_lora_rank)
-    # One scale row per weight row, as an MXFP8 wq_b shard carries.
-    scale = torch.randint(
-        0, 256, (num_heads * HEAD_DIM, q_lora_rank // 32), dtype=torch.uint8
+    # A [32, 32]-block checkpoint scale, which the MXFP8 loader row-expands.
+    block_scale = torch.randint(
+        0, 256, (num_heads * HEAD_DIM // 32, q_lora_rank // 32), dtype=torch.uint8
     )
     qr = torch.randn(num_tokens, q_lora_rank)
 
@@ -55,7 +56,16 @@ def test_permuted_wq_b_gemm_matches_permuted_activation():
     torch.testing.assert_close(fused, expected)
     # The scale has to follow its row, or dequant reads another row's scale.
     torch.testing.assert_close(loaded_weight, weight[perm])
-    torch.testing.assert_close(_load(scale, perm, dim=0), scale[perm])
+    scale = torch.nn.Parameter(
+        torch.empty(num_heads * HEAD_DIM, q_lora_rank // 32, dtype=torch.uint8),
+        requires_grad=False,
+    )
+    scale.weight_loader = KMxfp8Static.get_scale_weight_loader(
+        default_weight_loader, CkptCtx(scale_block_size=(32, 32))
+    )
+    permute_on_load(scale, perm, dim=0)
+    scale.weight_loader(scale, block_scale.view(torch.float8_e8m0fnu))
+    torch.testing.assert_close(scale.data, block_scale.repeat_interleave(32, 0)[perm])
 
 
 def test_permuted_wo_a_consumes_fused_output():

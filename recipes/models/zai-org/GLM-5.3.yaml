@@ -4,7 +4,7 @@ meta:
   provider: "GLM (Z-AI)"
   description: "GLM-5.3 — Frontier Coding with Emergent Cyber Capabilities"
   date_added: 2026-08-28
-  date_updated: 2026-10-19
+  date_updated: 2026-12-16
   tasks:
     - text
   performance_headline: "Latest GLM-5 series MoE — native FP8 by default, 5-token MTP, 1M context"
@@ -23,6 +23,10 @@ meta:
     # NVFP4 + --cpu-offload-gb on 1× GB300 (252 GB HBM + unified host RAM).
     # Do not raise taxonomy vram_gb — host RAM is recipe-specific, not HBM.
     dgx_station_gb300: verified
+    # FP8 + 2-token MTP validated 2026-12-13 on 8× Hygon BW1100 HCU/DCU (TP8).
+    # Channel INT4 W4A8 + 3-token MTP validated 2026-12-22 on the same node
+    # (TP8 + EP, DTK 26.10 / vLLM 0.28.1).
+    bw1100_8x: verified
 
 model:
   model_id: "zai-org/GLM-5.3"
@@ -62,13 +66,18 @@ features:
     args:
       - "--reasoning-parser"
       - "glm47"
+    hardware_overrides:
+      hcu:
+        args:
+          - "--reasoning-parser"
+          - "glm45"
   spec_decoding:
     description: "Speculative decoding — pick native MTP, DFlash2, or DSpark (external drafts)."
     default_mode: mtp
     modes:
       mtp:
         label: "MTP"
-        description: "Native multi-token prediction head. 5 draft tokens on NVIDIA/AMD, 4 on DGX Station (FlashInfer TRT-LLM MoE), 1 on Ascend (draft stays eager)."
+        description: "Native multi-token prediction head. 5 draft tokens on NVIDIA/AMD, 4 on DGX Station (FlashInfer TRT-LLM MoE), 2 on Hygon DCU, 1 on Ascend (draft stays eager)."
         args:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":5}'
@@ -77,12 +86,17 @@ features:
             args:
               - "--speculative-config"
               - '{"method":"mtp","num_speculative_tokens":4,"moe_backend":"flashinfer_trtllm"}'
+          hcu:
+            args:
+              - "--speculative-config"
+              - '{"method":"mtp","num_speculative_tokens":2}'
       dflash:
         label: "DFlash2"
         description: "External DFlash2 drafter (incoai/GLM-5.3-DFlash2). method is dflash; DFlash2 is selected by the draft architecture. num_speculative_tokens must be 7 (block_size 8 minus one)."
         variants: [default]
         hardware:
           amd: unsupported
+          hcu: unsupported
         args:
           - "--speculative-config"
           - '{"method":"dflash","model":"incoai/GLM-5.3-DFlash2","num_speculative_tokens":7}'
@@ -90,12 +104,33 @@ features:
         label: "DSpark"
         description: "External DSpark drafter (RedHatAI/GLM-5.3-speculator.dspark), with a Markov head and confidence head. The model card specifies 8 draft tokens."
         variants: [default]
+        hardware:
+          hcu: unsupported
         args:
           - "--speculative-config"
           - '{"method":"dspark","model":"RedHatAI/GLM-5.3-speculator.dspark","num_speculative_tokens":8}'
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool per data-parallel replica sized to serve the full 1,048,576-token context on each GPU; under PD, on decode."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    pd_roles: [decode]
+    hardware: { default: unsupported, h100: supported, h200: supported, b200: supported, gb200: supported, b300: supported, gb300: supported }
+    strategies: [single_node_tp, single_node_tep, multi_node_tp, multi_node_tep, pd_cluster]
+    hardware_overrides:
+      h100: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 88 } } }
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 220 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 702 } } }
+      gb200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 878 } } }
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2063 } } }
+      gb300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 790 } } }
+
 opt_in_features:
   - spec_decoding
+  - hisparse
 
 variants:
   default:
@@ -110,6 +145,35 @@ variants:
         extra_args:
           - "--max-model-len"
           - "262144"
+      # 8x Hygon BW1100 (1152 GiB total, 144 GiB/DCU): the 704 GiB FP8
+      # checkpoint (including MTP head and TP8 replicated layers) occupies
+      # 94.5 GiB/DCU in vLLM, leaving 35.0 GiB/DCU (601,472 tokens at
+      # fp8_ds_mla, 2.0x concurrency at 300K context) at --gpu-memory-utilization 0.92.
+      bw1100_8x:
+        docker_image: "harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10"
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker:
+            vllm_version: "0.18.1"
+        extra_env:
+          VLLM_HCU_USE_FLASHMLA: "1"
+        extra_args:
+          - "--trust-remote-code"
+          - "--tokenizer-mode"
+          - "auto"
+          - "--kv-cache-dtype"
+          - "fp8_ds_mla"
+          - "--max-model-len"
+          - "300000"
+          - "--max-num-batched-tokens"
+          - "8192"
+          - "--gpu-memory-utilization"
+          - "0.92"
+          - "--max-num-seqs"
+          - "64"
+          - "--block-size"
+          - "64"
   nvfp4:
     model_id: "Inferact/GLM-5.3-NVFP4"
     precision: nvfp4
@@ -127,8 +191,6 @@ variants:
           VLLM_ENGINE_READY_TIMEOUT_S: "900"
         extra_args:
           - "--trust-remote-code"
-          - "--gpu-memory-utilization"
-          - "0.97"
           - "--max-model-len"
           - "262144"
           - "--max-num-seqs"
@@ -163,6 +225,57 @@ variants:
           - "--kv-cache-dtype"
           - "fp8_ds_mla"
     description: "GPUStack Hopper-native W4A8 (gpustack/GLM-5.3-W4A8). Routed experts are INT4 group-128; non-expert layers stay FP8. Weights drop from 704 GB to 372 GB, roughly doubling KV cache on 8×H200/H20 with no measurable accuracy drop vs official FP8. CUTLASS W4A8 is SM90-only — H100/H200/H20; Blackwell and AMD are unsupported."
+  channel_int4_w4a8:
+    model_id: "hygon/GLM-5.3-Channel-INT4-w4a8"
+    hub: modelscope
+    precision: int4
+    label: "Channel INT4 W4A8 · ModelScope"
+    vram_minimum_gb: 468
+    precision_hardware:
+      brand: Hygon
+    supported_hardware: [bw1100_8x]
+    description: "Hygon's channel-wise INT4 W4A8 checkpoint for DCU, published on ModelScope. 282 shards, 363 GiB on disk — 52% of the FP8 checkpoint — so one 8x BW1100 node holds it with room for a long-context KV cache. Serves under DTK 26.10 (vLLM 0.28.1, vllm_hcu plugin) with FLASHMLA_SPARSE attention, fp8_ds_mla KV cache and the AITER MoE backend. The host ROCK driver must match the image's DTK release."
+    hardware_overrides:
+      bw1100_8x:
+        docker_image: "harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12"
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker:
+            vllm_version: "0.28.1"
+        extra_env:
+          NCCL_GRAPH_MIXING_SUPPORT: "1"
+        # Expert parallelism rides on the variant rather than the TEP strategy,
+        # which stays unsupported on HCU for the FP8 path.
+        extra_args:
+          - "--trust-remote-code"
+          - "--enable-expert-parallel"
+          - "--distributed-executor-backend"
+          - "mp"
+          - "--dtype"
+          - "bfloat16"
+          - "--safetensors-load-strategy"
+          - "prefetch"
+          - "--attention-backend"
+          - "FLASHMLA_SPARSE"
+          - "--kv-cache-dtype"
+          - "fp8_ds_mla"
+          - "--moe-backend"
+          - "aiter"
+          - "--all2all-backend"
+          - "allgather_reducescatter"
+          - "--tokenizer-mode"
+          - "auto"
+          - "--block-size"
+          - "64"
+          - "--enable-prefix-caching"
+          - "--no-async-scheduling"
+          - "--max-model-len"
+          - "262144"
+          - "--max-num-batched-tokens"
+          - "16384"
+          - "--max-num-seqs"
+          - "64"
   bf16:
     model_id: "zai-org/GLM-5.3-BF16"
     precision: bf16
@@ -177,6 +290,12 @@ compatible_strategies:
   - multi_node_tep
   - multi_node_dep
   - pd_cluster
+
+strategy_hardware:
+  single_node_tep:
+    hcu: unsupported
+  pd_cluster:
+    hcu: unsupported
 
 hardware_overrides:
   hopper:
@@ -194,6 +313,10 @@ hardware_overrides:
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
       VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: "1"
+  mi350x: &gfx950_sparse_mla
+    extra_env:
+      VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: "1"
+  mi355x: *gfx950_sparse_mla
 
 strategy_overrides: {}
 
@@ -201,6 +324,37 @@ hardware_notes:
   dgx_station_gb300:
     title: "CPU weight offload (NVFP4)"
     body: "1× GB300 (252 GB HBM) plus unified host RAM. NVFP4 offloads MoE expert weights (w13_weight, w2_weight) with --offload-backend uva and --cpu-offload-gb 222. Set VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY=1. Context is capped at 262K / 8 seqs. FP8/BF16 still do not fit this box."
+  bw1100_8x:
+    title: "Hygon BW1100 8x (DTK 26.04 / vLLM 0.18.1)"
+    body: "8× BW1100 (144 GiB HBM each, 1152 GiB total) serves the 704 GiB FP8 checkpoint via the SourceFind DTK 26.04 container (vLLM 0.18.1, vllm_hcu plugin) with VLLM_HCU_USE_FLASHMLA=1 (FLASHMLA_SPARSE + fp8_ds_mla KV cache). Loaded weights (including MTP and TP8 replicated layers) occupy 94.5 GiB/DCU, leaving 35.0 GiB/DCU (601,472 tokens, 2.0x concurrency at 300K context) at --gpu-memory-utilization 0.92. Because v0.18.1 predates VLLM_USE_RUST_FRONTEND, --tokenizer-mode glm5_next, and the glm47 reasoning parser, this image serves with the Python frontend (ignoring VLLM_USE_RUST_FRONTEND=1) and selects --tokenizer-mode auto and --reasoning-parser glm45."
+
+notes:
+  - title: "Match the host ROCK driver to the image's DTK release"
+    when: { hardware: [bw1100_8x] }
+    body: |
+      The container carries DTK but not the kernel driver, so the host's ROCK
+      release has to match the image. DTK 26.10 needs `rock-6.4.2-V2.1.0` or
+      newer; DTK 26.04 pairs with the 6.3.x line. Check with
+      `hy-smi --showdriverversion` on the host before starting.
+
+      A mismatch does not fail at load time. The driver initializes, `hy-smi`
+      lists every DCU, and Triton and `torch.compile` paths work, because they
+      compile on the host. Only the AOT code objects shipped in `flash_mla`
+      fail, as `no kernel image is available for execution on the device`
+      raised from inside a sparse MLA kernel — which reads as a missing kernel
+      for the GPU architecture rather than as a driver problem.
+  - title: "Two flags the builder cannot vary per variant"
+    when: { hardware: [bw1100_8x], variants: [channel_int4_w4a8] }
+    body: |
+      Feature and speculative-mode hardware overrides are keyed by hardware
+      alone, so both values below follow the DTK 26.04 FP8 path and have to be
+      changed by hand on this image:
+
+      - `--reasoning-parser glm45` → **`glm47`**. The 0.18.1 image predates the
+        glm47 reasoning parser; the DTK 26.10 image carries it.
+      - `num_speculative_tokens: 2` → **3**, with
+        `"use_local_argmax_reduction": false`, which is how the benchmarks
+        below were run.
 
 guide: |
   ## Overview
@@ -273,6 +427,11 @@ guide: |
     --moe-backend aiter
   ```
 
+  On MI350X/MI355X (gfx950), the command builder also sets `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`,
+  which runs sparse MLA on AITER's Triton kernel. On vLLM builds that include
+  [vllm-project/vllm#70230](https://github.com/vllm-project/vllm/pull/70230), this also lets long
+  prefills shard by token across TP ranks (ShardQ).
+
   Earlier validation on 8x MI325X with `vllm/vllm-openai-rocm:v0.29.0` served
   `--max-model-len 524288` at `--gpu-memory-utilization 0.80`, reporting a 1,477,168-token
   KV cache and 2.82x maximum concurrency. MTP is healthy there: a mean acceptance length of
@@ -281,6 +440,62 @@ guide: |
   On 8x MI350X with the same image and settings, it reports a 2,013,072-token KV cache and
   3.84x maximum concurrency, and MTP's mean acceptance length is 3.19 with 5 tokens drafted
   per step on a 512-token greedy generation.
+
+  ### FP8 on 8x Hygon BW1100 DCU
+
+  Select **BW1100 8x** under **Hygon** in the command builder above to generate the full DTK 26.04
+  `docker run` launch command (`harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10`).
+  On 8x BW1100 (144 GiB HBM per DCU, 1152 GiB total), the official `zai-org/GLM-5.3` FP8
+  checkpoint (704 GiB on disk) runs at TP8 with `VLLM_HCU_USE_FLASHMLA=1` (`FLASHMLA_SPARSE`
+  attention, `--kv-cache-dtype fp8_ds_mla`, and Triton FP8 MoE). Loaded model weights
+  (including MTP and TP8 replicated layers) occupy 94.5 GiB per DCU, leaving 35.0 GiB per DCU
+  for a 601,472-token KV cache (2.00x maximum concurrency at `--max-model-len 300000` and
+  `--gpu-memory-utilization 0.92`). Note that vLLM 0.18.1 serves with the Python frontend
+  (ignoring `VLLM_USE_RUST_FRONTEND=1`). Enabling **Speculative Decoding (MTP)** drafts 2 tokens
+  per step (`num_speculative_tokens: 2`), achieving a measured mean acceptance length of 2.08–2.34
+  across concurrent chat traffic. For multi-turn chat, pass `"chat_template_kwargs": {"clear_thinking": true}`
+  so prior turns' reasoning blocks are not re-prefilled.
+
+  ### Channel INT4 W4A8 on 8x Hygon BW1100 DCU
+
+  Hygon publishes a channel-wise INT4 W4A8 conversion on ModelScope
+  (`hygon/GLM-5.3-Channel-INT4-w4a8`) — 282 shards, 363 GiB, about half the FP8
+  checkpoint. Select **Channel INT4 W4A8 · ModelScope** with **BW1100 8x** under
+  **Hygon** to generate the DTK 26.10 `docker run` command
+  (`harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12`).
+
+  Check the host ROCK driver before anything else — DTK 26.10 needs
+  `rock-6.4.2-V2.1.0` or newer, and a mismatch surfaces as a missing-kernel error
+  deep in sparse MLA rather than as a driver problem. See the note above.
+
+  It serves at TP8 with expert parallelism, `--attention-backend FLASHMLA_SPARSE`,
+  `--kv-cache-dtype fp8_ds_mla`, `--moe-backend aiter`,
+  `--all2all-backend allgather_reducescatter` and `--enable-prefix-caching`, at
+  `--max-model-len 262144`. `NCCL_GRAPH_MIXING_SUPPORT=1` is required, and
+  `--no-async-scheduling` is set. Unlike the DTK 26.04 FP8 image, this build takes
+  the `glm47` reasoning and tool-call parsers; it still wants `--tokenizer-mode auto`
+  rather than `glm5_next`.
+
+  Measured on one 8x BW1100 node through the GPUStack benchmark (random inputs,
+  3,000 output tokens per request, MTP at 3 draft tokens). Both runs are small
+  samples, so read them as orders of magnitude rather than tuned numbers:
+
+  | | 64K in | 200K in |
+  | --- | --- | --- |
+  | Requests / mean concurrency | 9 / 6 | 10 / 5 |
+  | Total throughput | 1,423.94 tok/s | 1,773.05 tok/s |
+  | Input throughput | 1,784.01 tok/s | 1,890.50 tok/s |
+  | Output throughput | 63.75 tok/s | 26.20 tok/s |
+  | TTFT p50 / p99 | 73.4 s / 164.6 s | 95.5 s / 534.6 s |
+  | TPOT p50 / p99 | 69.5 ms / 107.8 ms | 94.9 ms / 231.0 ms |
+  | ITL p50 / p99 | 103.3 ms / 5,622 ms | 107.0 ms / 7,902 ms |
+  | Mean request latency | 278.4 s | 588.4 s |
+
+  A single stream with no competing load decodes at 38.45 tok/s. These are
+  prefill-bound shapes: at 200K input the node spends most of each request in
+  prefill, which is what pushes TTFT past a minute and stretches the p99 tail.
+  Shorten `--max-model-len` or lower `--max-num-seqs` if tail latency matters more
+  than aggregate throughput.
 
   ### FP8 on 8xB200 (full 1M context)
 
@@ -420,11 +635,13 @@ guide: |
 
   ## Troubleshooting
 
-  - **FP8 performance:** DeepGEMM is required — install via `install_deepgemm.sh`.
+  - **FP8 performance:** DeepGEMM is required — it is bundled in vLLM wheels, so no separate install is needed.
 
   ## References
 
   - [Model card](https://huggingface.co/zai-org/GLM-5.3)
   - [BF16 checkpoint](https://huggingface.co/zai-org/GLM-5.3-BF16)
   - [NVFP4 checkpoint (Inferact)](https://huggingface.co/Inferact/GLM-5.3-NVFP4)
+  - [Channel INT4 W4A8 checkpoint (Hygon, ModelScope)](https://modelscope.cn/models/hygon/GLM-5.3-Channel-INT4-w4a8)
   - [DSpark draft](https://huggingface.co/RedHatAI/GLM-5.3-speculator.dspark)
+  - [SourceFind Hygon DCU ModelZoo (GLM-5.3)](https://developer.sourcefind.cn/codes/modelzoo/glm-5.3)
