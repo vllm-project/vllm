@@ -451,6 +451,14 @@ def iter_store_chunks(
         for idx in decode_tail:
             block_mask[idx - start_chunk_idx] = True
 
+    if blocks_per_chunk == 1:
+        for chunk_idx in range(start_chunk_idx, end_chunk_idx):
+            if block_ids[chunk_idx] and (
+                block_mask is None or block_mask[chunk_idx - start_chunk_idx]
+            ):
+                yield chunk_idx
+        return
+
     # Leading nulls are safe only outside both the store mask and the reader's suffix.
     required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):

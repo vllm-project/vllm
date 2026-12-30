@@ -404,6 +404,8 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __getitem__(self, idx: slice) -> "_ChunkKeys": ...
 
     def __getitem__(self, idx: int | slice) -> "OffloadKey | _ChunkKeys":
+        if self.indices is None and type(idx) is int and idx >= 0:
+            return self._key(self.stride - 1 + idx * self.stride)
         index = self._range()[idx]
         if isinstance(index, range):
             return _ChunkKeys(
