@@ -1133,18 +1133,7 @@ def test_interns1_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
         )
 
 
-def _get_encoder_cudagraph_budgets(worker):
-    from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
-
-    runner = worker.model_runner
-    assert isinstance(runner, MMEncoderModelRunner)
-    manager = runner.model_state.encoder_runner.cudagraph_manager
-    assert manager is not None and manager.is_captured()
-    return manager.path_token_budgets
-
-
 @pytest.mark.core_model
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
 @pytest.mark.parametrize(
     ("model_id", "tile_tokens"),
     [
@@ -1155,28 +1144,38 @@ def _get_encoder_cudagraph_budgets(worker):
         ("nemotron_vl", 256),
     ],
 )
-def test_whole_tile_encoder_cudagraph_budgets(
-    model_id, tile_tokens, vllm_runner, monkeypatch
-):
+def test_whole_tile_encoder_cudagraph_budgets(dist_init, model_id, tile_tokens):
     """Fixed-size tiles get one budget per tile count, so small batches fit exactly."""
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    import torch
+
+    from vllm.config import CompilationConfig, ModelConfig, VllmConfig
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
     config = MODEL_CONFIGS[model_id]
-    with vllm_runner(
-        config.model,
-        mm_encoder_only=True,
-        dtype="bfloat16",
-        max_model_len=4096,
-        max_num_seqs=1,
-        limit_mm_per_prompt={"image": 1},
-        compilation_config={
-            "cudagraph_mode": "NONE",
-            "cudagraph_mm_encoder": True,
-            "encoder_cudagraph_token_budgets": [1024],
-        },
-        **(config.vllm_runner_kwargs | {"load_format": "dummy"}),
-    ) as model:
-        budgets = model.llm.collective_rpc(_get_encoder_cudagraph_budgets)
-    assert budgets == [{"default": list(range(tile_tokens, 1025, tile_tokens))}]
+    kwargs = config.vllm_runner_kwargs
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            config.model,
+            trust_remote_code=kwargs.get("trust_remote_code", False),
+            hf_overrides=kwargs.get("hf_overrides", {}),
+            max_model_len=4096,
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True, encoder_cudagraph_token_budgets=[1024]
+        ),
+    )
+    with torch.device("meta"):
+        model = initialize_model(vllm_config)
+    manager = EncoderCudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("meta"),
+        dtype=torch.bfloat16,
+        model=model,
+    )
+    assert manager.path_token_budgets == {
+        "default": list(range(tile_tokens, 1025, tile_tokens))
+    }
 
 
 @pytest.mark.parametrize(
