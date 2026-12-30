@@ -74,6 +74,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.session import (
 # Shared PYTHONHASHSEED used by the session under test and the fake peer's
 # ConnectMsg so the handshake succeeds unless a test overrides one side.
 _DEFAULT_HASH_SEED = "0"
+_DEFAULT_REFERENCE_HASH = b"reference"
 
 
 class FakeDataTransport:
@@ -381,6 +382,7 @@ def _make_session(
     peer_id: str = "peer:8000",
     local_id: str = "local:9000",
     local_hash_seed: str = _DEFAULT_HASH_SEED,
+    local_reference_hash: bytes = _DEFAULT_REFERENCE_HASH,
 ) -> tuple[P2PSession, FakeConnection, FakeDataTransport]:
     if conn is None:
         conn = FakeConnection(peer_id=peer_id)
@@ -392,6 +394,7 @@ def _make_session(
         transport=transport,
         local_block_len=transport.block_len,
         local_hash_seed=local_hash_seed,
+        local_reference_hash=local_reference_hash,
         conn=conn,
     )
     return session, conn, transport
@@ -647,6 +650,48 @@ class TestConnectHandshake:
         """Session advertises its own PYTHONHASHSEED in the ConnectMsg."""
         _, conn, _ = _make_session(local_hash_seed="777")
         assert conn._sent[0][ConnectMsg.HASH_SEED] == "777"
+
+    def test_reference_hash_mismatch_marks_dead(self):
+        """Peers that hash one block differently never find each other's blocks.
+
+        The seeds differ too: the error must still name the algorithm option.
+        """
+        _, peer_conn, _ = _make_session(
+            local_hash_seed="other", local_reference_hash=b"other"
+        )
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "--prefix-caching-hash-algo" in (session.death_reason or "")
+
+    def test_seed_mismatch_rejected_when_reference_hash_matches(self):
+        """The reference hash does not cover the seed."""
+        _, peer_conn, _ = _make_session(local_hash_seed="other")
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "PYTHONHASHSEED" in (session.death_reason or "")
+
+    def test_reference_hash_match_succeeds(self, caplog):
+        """Matching reference hashes register the peer without a warning."""
+        _, peer_conn, _ = _make_session()
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        with caplog.at_level(logging.WARNING):
+            session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert "--prefix-caching-hash-algo" not in caplog.text
+
+    def test_missing_reference_hash_allowed_with_warning(self, caplog):
+        """A peer that predates the field connects, and the log says so."""
+        session, conn, transport = _make_session()
+        conn.enqueue(_peer_connect_msg())  # no reference hash
+        with caplog.at_level(logging.WARNING):
+            session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert "--prefix-caching-hash-algo" in caplog.text
 
     def test_ucx_mode_advertised_in_connect_msg(self):
         """Session advertises the transport's UCX error handling mode."""
@@ -3506,6 +3551,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -3526,6 +3572,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         conn = FakeConnection(peer_id="peer:8000")
@@ -3548,6 +3595,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -4310,6 +4358,12 @@ class TestConnectMsgValidation:
         with pytest.raises(ValueError, match="hash_seed"):
             ConnectMsg.validate(msg)
 
+    def test_reference_hash_wrong_type(self):
+        msg = self._valid_msg()
+        msg[ConnectMsg.REFERENCE_HASH] = "not bytes"
+        with pytest.raises(ValueError, match="reference_hash"):
+            ConnectMsg.validate(msg)
+
 
 class TestFetchMsgValidation:
     def _valid_msg(self) -> dict:
@@ -4381,6 +4435,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
 
@@ -4408,6 +4463,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
 
@@ -4448,6 +4504,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
         session._connected_at = time.monotonic() - 5
@@ -4477,6 +4534,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
         before = session._last_activity_at
