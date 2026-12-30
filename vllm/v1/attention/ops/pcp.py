@@ -15,8 +15,8 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 
 @dataclass(slots=True)
-class PCPGlobalContext:
-    """Shared views for causal state and cache updates across PCP ranks.
+class PCPTokenLayout:
+    """Token order shared by causal state and cache updates across PCP ranks.
 
     Gather restores global token order from padded rank-major rows. Scatter
     selects this rank's outputs, masking any padding.
@@ -25,8 +25,7 @@ class PCPGlobalContext:
     restore_indices: torch.Tensor
     local_indices: torch.Tensor
     local_padding: torch.Tensor
-    block_tables: tuple[torch.Tensor, ...]
-    slot_mappings: torch.Tensor
+    num_tokens: int
 
     def gather(self, rows: torch.Tensor) -> torch.Tensor:
         gathered = get_pcp_group().all_gather(rows.contiguous(), dim=0)
@@ -38,7 +37,7 @@ class PCPGlobalContext:
         )
 
 
-def _pcp_context(layer_name: str) -> PCPGlobalContext | None:
+def _pcp_context(layer_name: str) -> PCPTokenLayout | None:
     # Profiling can omit the recurrent layers' metadata.
     metadata = get_forward_context().attn_metadata
     assert metadata is None or isinstance(metadata, dict)
@@ -46,7 +45,7 @@ def _pcp_context(layer_name: str) -> PCPGlobalContext | None:
     if layer is None:
         return None
     ctx = getattr(layer, "pcp", None)
-    assert isinstance(ctx, PCPGlobalContext)
+    assert isinstance(ctx, PCPTokenLayout)
     return ctx
 
 

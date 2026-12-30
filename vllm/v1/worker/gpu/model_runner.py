@@ -510,7 +510,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
-        self.model_state.pcp_manager = self.pcp_manager
         if self.pp_handler is not None:
             self.pp_handler.relay_positions = (
                 self.model_state.positions_depend_on_encoder
@@ -849,7 +848,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cp_interleave=self.cp_interleave,
         )
         if self.pcp_manager is not None:
-            self.pcp_manager.set_block_tables(self.block_tables)
+            self.pcp_manager.set_block_tables(self.block_tables, self.attn_groups)
         self.ubatch_runner = maybe_build_ubatch_runner(
             self.vllm_config,
             self.device,
@@ -1815,10 +1814,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if valid_state_slots:
             num_reqs = input_batch.num_reqs
             state_tables = block_tables
-            pcp = self.pcp_manager
-            if pcp is not None and pcp.global_context is not None:
-                state_tables = pcp.global_context.block_tables
-                num_reqs = pcp.global_batch.num_reqs
+            if input_batch.pcp is not None and (view := input_batch.pcp.global_view):
+                state_tables = view.block_tables
+                num_reqs = view.batch.num_reqs
 
             state_slots = torch.arange(
                 1, num_reqs + 1, dtype=torch.int32, device=self.device

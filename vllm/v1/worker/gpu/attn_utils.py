@@ -47,6 +47,7 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.ops.pcp import PCPTokenLayout
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.cudagraph_utils import (
         BatchExecutionDescriptor,
@@ -493,6 +494,19 @@ def build_slot_mappings_by_layer(
     return slot_mappings_by_layer
 
 
+def split_pcp_attn_groups(
+    attn_groups: list[list[AttentionGroup]],
+) -> tuple[list[list[AttentionGroup]], list[list[AttentionGroup]]]:
+    """Preserve cache group ids even when a group contains both layouts."""
+    local: list[list[AttentionGroup]] = [[] for _ in attn_groups]
+    global_: list[list[AttentionGroup]] = [[] for _ in attn_groups]
+    for i, groups in enumerate(attn_groups):
+        for group in groups:
+            target = global_ if group.backend.uses_global_pcp_batch else local
+            target[i].append(group)
+    return local, global_
+
+
 def build_attn_metadata(
     attn_groups: list[list[AttentionGroup]],
     num_reqs: int,
@@ -519,6 +533,7 @@ def build_attn_metadata(
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
     pcp_partitioned: bool = False,
+    pcp: "PCPTokenLayout | None" = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -584,6 +599,7 @@ def build_attn_metadata(
             slot_mapping=slot_mapping,
             causal=group_causal,
             pcp_partitioned=pcp_partitioned,
+            pcp=pcp,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
             positions=positions,

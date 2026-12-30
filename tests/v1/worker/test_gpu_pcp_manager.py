@@ -340,7 +340,7 @@ def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pc
     dummy = InputBatch.make_dummy(4, 4, buffers, max_query_len=1)
     captured, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
     assert manager.global_batch is captured
-    ctx = manager.global_context
+    ctx = captured.pcp.global_view.layout
 
     batch = InputBatch.make_dummy(1, 7, buffers, is_prefill=True, is_padding=False)
     batch.input_ids.copy_(torch.arange(7))
@@ -359,8 +359,8 @@ def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pc
     dummy = InputBatch.make_dummy(2, 2, buffers, max_query_len=1)
     staged, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
     assert manager.global_batch is staged
-    assert manager.global_context.block_tables[0].shape[0] == 2
-    assert manager.global_context.slot_mappings.shape == (1, 2)
+    assert staged.pcp.global_view.block_tables[0].shape[0] == 2
+    assert staged.pcp.global_view.slot_mappings.shape == (1, 2)
     manager.prepare_draft_prefill(staged, staged.input_ids)
     assert manager.draft_prefill_batch is None
 

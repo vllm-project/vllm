@@ -52,7 +52,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.pcp import PCPGlobalContext
+from vllm.v1.attention.ops.pcp import PCPTokenLayout
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     build_shardq_split,
@@ -755,7 +755,7 @@ class DeepseekV32IndexerMetadata:
     block_table: torch.Tensor | None = None
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
-    pcp: PCPGlobalContext | None = None
+    pcp: PCPTokenLayout | None = None
 
 
 @dataclass
@@ -2043,7 +2043,7 @@ class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         if pcp is not None:
             # Restore the compressed slots in the same order as K and gate.
             # Query metadata stays rank-local, including on idle ranks.
-            num_tokens = pcp.slot_mappings.shape[1]
+            num_tokens = pcp.num_tokens
             metadata.slot_mapping = torch.index_select(
                 metadata.slot_mapping,
                 0,

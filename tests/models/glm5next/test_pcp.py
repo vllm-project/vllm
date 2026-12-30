@@ -46,6 +46,7 @@ from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
@@ -162,21 +163,49 @@ def _partition(state, batch, layers, rank=0, mode=CUDAGraphMode.NONE):
     block_sizes = [spec.block_size for _, _, spec in layers]
     desc = BatchExecutionDescriptor(mode, batch.num_tokens_after_padding, None)
     device = torch.device("cpu")
-    columns = [state.num_speculative_tokens + 1] * len(block_sizes)
+    config = state.vllm_config
+    columns = [config.num_spec_tokens_for_verification + 1] * len(block_sizes)
     capacity = max(8, batch.num_tokens)
     tables = BlockTables(block_sizes, 4, capacity, columns, device)
-    state.pcp_manager = PCPManager(
-        state.vllm_config.parallel_config.prefill_context_parallel_size,
+    manager = PCPManager(
+        config.parallel_config.prefill_context_parallel_size,
         rank,
         device,
         shard_decode_requests=True,
         max_num_reqs=4,
         max_num_tokens=capacity,
-        block_tables=tables,
-        needs_global_context=True,
     )
-    local = state.pcp_manager.partition_batch(batch, desc)
-    return local, state.pcp_manager.global_context
+    groups = [
+        [AttentionGroup(backend, [name], spec, i)]
+        for i, (name, backend, spec) in enumerate(layers)
+    ]
+    manager.set_block_tables(tables, groups)
+    local = manager.partition_batch(batch, desc)
+    return local, local.pcp.global_view, manager
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_tail_writes_use_global_requests_without_mamba(
+    hybrid_config, dist_init, monkeypatch, rank
+):
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
+    device = torch.device("cpu")
+    with set_current_vllm_config(hybrid_config):
+        state = DefaultModelState(hybrid_config, torch.nn.Identity(), None, device)
+    batch = InputBatch.make_dummy(1, 1, InputBuffers(2, 2, device), max_query_len=1)
+    batch.positions.fill_(9)
+    local, view, _ = _partition(state, batch, [TAIL], rank=rank)
+    view.block_tables[0][:, 0] = 5
+    tail = _prepare(
+        state,
+        local,
+        [TAIL],
+        (torch.zeros(1, 1, dtype=torch.int32),),
+        torch.full((1, 2), -1),
+    )["tail"]
+    assert local.num_tokens == 1 - rank
+    assert tail.num_decodes == 1
+    assert tail.slot_mapping.tolist() == [41]
 
 
 def test_kda_idle_rank_updates_global_state(hybrid_config, state):
@@ -184,7 +213,7 @@ def test_kda_idle_rank_updates_global_state(hybrid_config, state):
     batch = InputBatch.make_dummy(
         1, 1, InputBuffers(2, 2, device), max_query_len=1, is_padding=False
     )
-    local, ctx = _partition(state, batch, [KDA], rank=1)
+    local, ctx, _ = _partition(state, batch, [KDA], rank=1)
     ctx.block_tables[0].fill_(8)
     ctx.slot_mappings.fill_(-1)
     metadata = _prepare(state, local, [KDA])
@@ -244,7 +273,7 @@ def test_pcp_prompt_tail_uses_rollback_states(state, prefix_hit):
     batch = _hybrid_batch(
         {"D": (16, 16, 4), "T": (32, 33, 4) if prefix_hit else (0, 1, 1)}, drafts
     )
-    local, ctx = _partition(state, batch, [KDA])
+    local, ctx, _ = _partition(state, batch, [KDA])
     ctx.block_tables[0].copy_(torch.arange(4, 12).view(2, 4))
     state.num_accepted_tokens_gpu[:2] = torch.tensor([4, 1])
     kda = _prepare(state, local, [KDA])["kda"]
@@ -284,8 +313,7 @@ def test_piecewise_pcp_updates_only_live_global_rows(state, monkeypatch):
     buffers = InputBuffers(4, 8, torch.device("cpu"))
     batch = InputBatch.make_dummy(3, 4, buffers, uniform_token_count=1)
     mode = CUDAGraphMode.PIECEWISE
-    local, ctx = _partition(state, batch, [KDA, INDEX], mode=mode)
-    manager = state.pcp_manager
+    local, ctx, manager = _partition(state, batch, [KDA, INDEX], mode=mode)
     local_tables = manager.get_dummy_block_tables(2)
     local_slots = manager.get_dummy_slot_mappings(4)
     ctx.block_tables[0][:, 0] = torch.tensor([4, 5, 6])
@@ -294,7 +322,7 @@ def test_piecewise_pcp_updates_only_live_global_rows(state, monkeypatch):
 
     metadata = _prepare(state, local, [KDA, INDEX], local_tables, local_slots, mode)
     kda, indexer = metadata["kda"], metadata["index"]
-    assert kda.pcp is indexer.pcp is ctx
+    assert kda.pcp is indexer.pcp is ctx.layout
     assert indexer.num_decode_tokens == 2
     assert indexer.block_table[:, 0].tolist() == [8, 12]
     assert kda.num_actual_tokens == 3
@@ -380,15 +408,15 @@ def test_kpool_writes_on_idle_rank(
             # Async scheduling has yet to account for three rejected drafts.
             batch.seq_lens_cpu_upper_bound[order.index("D")] += 3
         start += count
-        local, ctx = _partition(state, batch, [INDEX, TAIL], rank=7)
+        local, ctx, _ = _partition(state, batch, [INDEX, TAIL], rank=7)
         ctx.block_tables[1][:, 0] = batch.idx_mapping + 1
         assert batch.req_ids == list(order)
         # Encode request and position in each key. Simulate the other ranks'
         # gathered keys, gates and compressed slots on a singleton CPU group.
         req = batch.idx_mapping.repeat_interleave(batch.query_start_loc.diff())
         keys = batch.positions + 1000 * req
-        packet = torch.full_like(ctx.restore_indices, -1)
-        packet[ctx.restore_indices[: batch.num_tokens]] = keys
+        packet = torch.full_like(ctx.layout.restore_indices, -1)
+        packet[ctx.layout.restore_indices[: batch.num_tokens]] = keys
         slots = torch.where(packet % 4 == 3, packet // 4, -1)
         _slot_gather(monkeypatch, 7, slots.view(8, -1))
         metadata = _prepare(

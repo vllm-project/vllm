@@ -12,9 +12,10 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
+from vllm.v1.attention.ops.pcp import PCPTokenLayout
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.attn_utils import build_attn_metadata, split_pcp_attn_groups
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.rope import get_rope_state
@@ -253,6 +254,55 @@ class DefaultModelState(ModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
+        view = input_batch.pcp.global_view if input_batch.pcp is not None else None
+        if view is not None:
+            # Only the original requests carry recurrent state and draft offsets.
+            local_groups, attn_groups = split_pcp_attn_groups(attn_groups)
+            local_metadata = DefaultModelState._prepare_attn(
+                self,
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                local_groups,
+                kv_cache_config,
+                for_capture,
+                ubatch_idx,
+                pcp=view.layout,
+            )
+            input_batch = view.batch
+            block_tables = view.block_tables
+            slot_mappings = view.slot_mappings
+
+        metadata = self._prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture,
+            ubatch_idx,
+            model_specific_attn_metadata,
+            pcp=view.layout if view is not None else None,
+        )
+        if view is not None:
+            metadata.update(local_metadata)
+        return metadata
+
+    def _prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+        pcp: PCPTokenLayout | None = None,
+    ) -> dict[str, Any]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             # Use padded sizes - padding is handled by model_runner.prepare_attn.
             num_reqs = input_batch.num_reqs_after_padding
@@ -307,6 +357,7 @@ class DefaultModelState(ModelState):
             rswa_prefix_lens=input_batch.prompt_lens,
             req_idx=input_batch.idx_mapping_np,
             pcp_partitioned=input_batch.pcp is not None,
+            pcp=pcp,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,

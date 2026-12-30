@@ -13,7 +13,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops.pcp import (
-    PCPGlobalContext,
+    PCPTokenLayout,
     QuerySegment,
     segment_token_ids,
     zigzag_partition,
@@ -28,8 +28,19 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+    from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class PCPGlobalBatch:
+    """Original requests and their cache views for this step."""
+
+    batch: InputBatch
+    layout: PCPTokenLayout
+    block_tables: tuple[torch.Tensor, ...]
+    slot_mappings: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +62,7 @@ class PCPBatchMetadata:
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     # Maximum number of request segments over all PCP ranks, at least one.
     max_num_segments: int | None = None
+    global_view: PCPGlobalBatch | None = None
 
 
 class PCPManager:
@@ -108,20 +120,32 @@ class PCPManager:
         self._max_num_tokens = max_num_tokens
         self.needs_global_context = needs_global_context
         self._restore_idx_buffer = self._gather_idx_buffer = None
-        if needs_global_context:
+        self.set_block_tables(block_tables)
+
+    def set_block_tables(
+        self,
+        block_tables: BlockTables | None,
+        attn_groups: "list[list[AttentionGroup]] | None" = None,
+    ) -> None:
+        """Attach cache tables and allocate the layouts required by the backends."""
+        if attn_groups is not None:
+            self.needs_global_context = any(
+                group.backend.uses_global_pcp_batch
+                for groups in attn_groups
+                for group in groups
+            )
+        if self.needs_global_context and self._restore_idx_buffer is None:
+            max_num_tokens = self._max_num_tokens
             assert max_num_tokens is not None
             # PIECEWISE graphs retain views of the same indices used for partitioning
             # and sampling. Both permutations cover the padded all-gather.
             self._restore_idx_buffer = torch.empty(
-                max_num_tokens * pcp_world_size, dtype=torch.long, device=device
+                max_num_tokens * self.pcp_world_size,
+                dtype=torch.long,
+                device=self.device,
             )
             self._gather_idx_buffer = torch.empty_like(self._restore_idx_buffer)
 
-        self.set_block_tables(block_tables)
-
-    def set_block_tables(self, block_tables: BlockTables | None) -> None:
-        """Attach the KV block tables, which only exist after KV cache init."""
-        self.global_context: PCPGlobalContext | None = None
         self._block_tables = block_tables
         if block_tables is not None:
             self.cp_interleave = block_tables.cp_interleave
@@ -383,9 +407,9 @@ class PCPManager:
         start = self.pcp_rank * local_tokens
         return gathered[start : start + local_tokens]
 
-    def _build_global_context(
+    def _global_view(
         self, batch: InputBatch, local_tokens: int, *, dummy: bool = False
-    ) -> PCPGlobalContext | None:
+    ) -> PCPGlobalBatch | None:
         if not self.needs_global_context or self._block_tables is None:
             return None
         assert self._global_batch_slot_mappings is not None
@@ -401,10 +425,14 @@ class PCPManager:
             local = self._local_gather_idx
             restore[batch.num_tokens :].zero_()
         n = batch.num_reqs
-        return PCPGlobalContext(
-            restore_indices=restore,
-            local_indices=local,
-            local_padding=self.input_buffers.is_padding[:local_tokens],
+        return PCPGlobalBatch(
+            batch=batch,
+            layout=PCPTokenLayout(
+                restore_indices=restore,
+                local_indices=local,
+                local_padding=self.input_buffers.is_padding[:local_tokens],
+                num_tokens=batch.num_tokens,
+            ),
             block_tables=tuple(t[:n] for t in self._block_tables.input_block_tables),
             slot_mappings=self._global_batch_slot_mappings[:, : batch.num_tokens],
         )
@@ -592,9 +620,6 @@ class PCPManager:
             )
 
         # Sampling uses the global batch after the hidden states are restored.
-        self.global_context = self._build_global_context(
-            global_batch, num_local_tokens_padded
-        )
         self._local_batch = replace(
             input_batch,
             req_ids=local_req_ids,
@@ -611,6 +636,7 @@ class PCPManager:
             seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu_upper_bound_np),
             dcp_local_seq_lens=None,
             pcp=PCPBatchMetadata(
+                global_view=self._global_view(global_batch, num_local_tokens_padded),
                 global_num_tokens=global_batch.num_tokens,
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np
@@ -673,7 +699,6 @@ class PCPManager:
         num_tokens = input_batch.num_tokens_after_padding
         input_batch = replace(
             input_batch,
-            pcp=PCPBatchMetadata(),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
@@ -686,12 +711,12 @@ class PCPManager:
         )
         # Unsharded dummy runs bypass partition_batch. Use the staged views
         # so subsequent profiling context updates reach both layouts.
-        if self.needs_global_context:
+        view = self._global_view(input_batch, num_tokens, dummy=True)
+        if view is not None:
+            input_batch = replace(input_batch)
             self._global_batch = input_batch
             self._local_batch = None
-            self.global_context = self._build_global_context(
-                input_batch, num_tokens, dummy=True
-            )
+        input_batch.pcp = PCPBatchMetadata(global_view=view)
         return input_batch, dp_sync_state
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:
@@ -899,5 +924,4 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
-        needs_global_context=vllm_config.model_config.is_hybrid,
     )

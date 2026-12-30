@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
-    from vllm.v1.attention.ops.pcp import PCPGlobalContext
+    from vllm.v1.attention.ops.pcp import PCPTokenLayout
     from vllm.v1.kv_cache_interface import (
         KVCacheLayout,
         KVCacheSpec,
@@ -65,7 +65,7 @@ class AttentionBackend(ABC):
         "bfloat16",
     ]
 
-    # Storage-only backends can consume the unpartitioned batch under PCP.
+    # Build metadata from the original requests instead of rank-local segments.
     uses_global_pcp_batch: ClassVar[bool] = False
 
     # Does attention's forward() include kv cache update?
@@ -457,8 +457,8 @@ class CommonAttentionMetadata:
     describes the runtime forward layout only; the physical PCP topology lives
     in ParallelConfig."""
 
-    pcp: "PCPGlobalContext | None" = None
-    """Global token order and cache views for causal PCP updates."""
+    pcp: "PCPTokenLayout | None" = None
+    """Token order for causal PCP updates."""
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None

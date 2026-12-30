@@ -414,6 +414,8 @@ def _resolve_kda_decode_backend(
 
 
 class Glm5NextLinearAttentionBackend(GDNAttentionBackend):
+    uses_global_pcp_batch = True
+
     @classmethod
     def supports_pcp(cls) -> bool:
         return True
