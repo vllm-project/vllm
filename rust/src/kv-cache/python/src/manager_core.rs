@@ -5,6 +5,7 @@
 
 use std::cell::OnceCell;
 
+use pyo3::exceptions::PyIndexError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -123,13 +124,33 @@ impl NativeBlockView {
         self.groups.len()
     }
 
-    fn to_packed_bytes<'py>(&self, py: Python<'py>) -> Result<(Bound<'py, PyBytes>, Vec<usize>)> {
-        let slices: Vec<&[u32]> = self.groups.iter().map(|g| g.as_slice()).collect();
-        pack_slices_to_pybytes(py, &slices)
+    #[pyo3(signature = (group_ids=None))]
+    fn to_packed_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        group_ids: Option<Vec<isize>>,
+    ) -> Result<(Bound<'py, PyBytes>, Vec<usize>)> {
+        pack_slices_to_pybytes(py, &self.group_slices(group_ids)?)
     }
 
-    fn to_lists(&self) -> Vec<Vec<u32>> {
-        self.groups.iter().map(|g| g.as_slice().to_vec()).collect()
+    #[pyo3(name = "to_lists", signature = (group_ids=None))]
+    fn group_slices(&self, group_ids: Option<Vec<isize>>) -> PyResult<Vec<&[u32]>> {
+        let Some(ids) = group_ids else {
+            return Ok(self.groups.iter().map(BlockTable::as_slice).collect());
+        };
+        ids.into_iter()
+            .map(|id| {
+                let idx = if id < 0 {
+                    self.groups.len() as isize + id
+                } else {
+                    id
+                };
+                self.groups
+                    .get(idx as usize)
+                    .map(BlockTable::as_slice)
+                    .ok_or_else(|| PyIndexError::new_err("group index out of range"))
+            })
+            .collect()
     }
 }
 

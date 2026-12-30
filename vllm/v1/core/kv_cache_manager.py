@@ -183,6 +183,24 @@ class BlockHashInfo(NamedTuple):
     num_tokens: int | None = None
 
 
+def _connector_prefix_hit(
+    config: KVCacheConfig, per_group_hits: Sequence[int], fa_group_id: int
+) -> tuple[int, bool] | None:
+    """Return the local hit and divergence flag, or None to reconcile groups."""
+    fa_hit = per_group_hits[fa_group_id]
+    diverged = False
+    for hit, group in zip(per_group_hits, config.kv_cache_groups, strict=True):
+        if hit == fa_hit:
+            continue
+        # Only Mamba state can lag the full-attention hit among cacheable groups.
+        if hit > fa_hit or (
+            group.prefix_cacheable and not issubclass(group.manager_cls, MambaManager)
+        ):
+            return None
+        diverged = True
+    return fa_hit, diverged
+
+
 class KVCacheManager:
     def __init__(
         self,
@@ -578,22 +596,13 @@ class KVCacheManager:
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits) or any(
-            hit < per_group_hits[fa_group_id]
-            for hit, group in zip(
-                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
-            )
-            if group.prefix_cacheable
-            and not issubclass(group.manager_cls, MambaManager)
-        ):
-            # Attention KV must cover the local boundary; only a shorter Mamba
-            # state can be supplied by the connector.
+        hit = _connector_prefix_hit(self.kv_cache_config, per_group_hits, fa_group_id)
+        if hit is None:
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
-        blocks = self.create_kv_cache_blocks(computed)
+        num_local, diverged = hit
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
-        return blocks, num_local, 0, min(per_group_hits) < num_local
+        return self.create_kv_cache_blocks(computed), num_local, 0, diverged
 
     def allocate_slots(
         self,

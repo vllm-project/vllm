@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from typing import Any, Literal, overload
+from typing import Literal, overload
 
 import vllm._rust_kv_cache as native
 from vllm.distributed.kv_events import (
@@ -22,7 +22,7 @@ from vllm.v1.core.block_pool import build_block_stored_event
 from vllm.v1.core.kv_cache_coordinator import (
     _validate_prefix_cache_retention_interval,
 )
-from vllm.v1.core.kv_cache_manager import BlockHashInfo
+from vllm.v1.core.kv_cache_manager import BlockHashInfo, _connector_prefix_hit
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -119,17 +119,6 @@ class KVCacheBlockIds:
         self._view = view
         self._core = core
 
-    def _export_ids(
-        self, packed: bool
-    ) -> tuple[list[int], ...] | tuple[array[int], ...]:
-        if isinstance(self._view, tuple):
-            if packed:
-                return tuple(array("i", group) for group in self._view)
-            return tuple(group.copy() for group in self._view)
-        if packed:
-            return _unpack_to_arrays(*self._view.to_packed_bytes())
-        return tuple(self._view.to_lists())
-
     @overload
     def get_block_ids(
         self,
@@ -173,12 +162,19 @@ class KVCacheBlockIds:
         group_ids: Sequence[int] | None = None,
         packed: bool = False,
     ) -> tuple[list[int], ...] | tuple[array[int], ...] | None:
-        groups: tuple[Any, ...] = self._export_ids(packed)
-        if group_ids is not None:
-            groups = tuple(groups[i] for i in group_ids)
-            # Repeated group IDs must return independently mutable containers.
-            if len({id(group) for group in groups}) < len(groups):
-                groups = tuple(group[:] for group in groups)
+        view = self._view
+        if isinstance(view, tuple):
+            selected = view if group_ids is None else tuple(view[i] for i in group_ids)
+            if allow_none and not any(selected):
+                return None
+            if packed:
+                return tuple(array("i", group) for group in selected)
+            return tuple(group.copy() for group in selected)
+
+        if packed:
+            groups = _unpack_to_arrays(*view.to_packed_bytes(group_ids))
+        else:
+            groups = tuple(view.to_lists(group_ids))
         return None if allow_none and not any(groups) else groups
 
     def __add__(self, other: KVCacheBlockIds) -> KVCacheBlockIds:
@@ -186,7 +182,9 @@ class KVCacheBlockIds:
         return KVCacheBlockIds(tuple(a + b for a, b in groups), self._core)
 
     def new_empty(self) -> KVCacheBlockIds:
-        return KVCacheBlockIds(tuple([] for _ in self.get_block_ids()), self._core)
+        view = self._view
+        n = len(view) if isinstance(view, tuple) else view.num_groups()
+        return KVCacheBlockIds(tuple([] for _ in range(n)), self._core)
 
     def __repr__(self) -> str:
         return f"KVCacheBlockIds({self.get_block_ids()!r})"
@@ -749,18 +747,12 @@ class RustKVCacheManager:
         view, per_group_hits = self._core.match_prefix_per_group(
             request.block_hashes, max_len, request.num_tokens
         )
-        fa_hit = per_group_hits[fa_group_id]
-        if any(hit > fa_hit for hit in per_group_hits) or any(
-            hit < fa_hit
-            for hit, group in zip(
-                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
-            )
-            if group.prefix_cacheable
-            and not issubclass(group.manager_cls, MambaManager)
-        ):
+        hit = _connector_prefix_hit(self.kv_cache_config, per_group_hits, fa_group_id)
+        if hit is None:
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        return self._wrap_view(view), fa_hit, 0, min(per_group_hits) < fa_hit
+        num_local, diverged = hit
+        return self._wrap_view(view), num_local, 0, diverged
 
     def allocate_slots(
         self,

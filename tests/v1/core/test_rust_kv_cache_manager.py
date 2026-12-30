@@ -2503,7 +2503,7 @@ def test_rust_free_block_ids_is_atomic_on_invalid_id():
     assert mgr.get_num_free_blocks() == 15
 
 
-def test_rust_get_blocks_hash_queries_and_duplicate_group_ids():
+def test_rust_get_blocks_hash_queries():
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     cfg = _make_hybrid_kv_cache_config(16, num_blocks=32, spec_types=["full", "full"])
@@ -2538,12 +2538,28 @@ def test_rust_get_blocks_hash_queries_and_duplicate_group_ids():
         == py_view.get_num_hashed_blocks_per_group()
     )
 
-    # Duplicate group IDs produce independent containers.
-    for packed in (False, True):
-        dup = rs_view.get_block_ids(group_ids=[0, 0], packed=packed)
-        assert dup is not None
-        dup[0].append(999)
-        assert 999 not in dup[1]
+
+def test_block_id_group_selection(make_manager):
+    manager = make_manager(
+        _make_hybrid_kv_cache_config(16, num_blocks=32, spec_types=["full", "full"]),
+        max_model_len=256,
+        hash_block_size=16,
+    )
+    req = make_request("a", list(range(24)), 16, sha256)
+    allocated = manager.allocate_slots(req, 24)
+    assert allocated is not None
+    # Small allocations and request snapshots use different representations.
+    for blocks in (allocated, manager.get_blocks("a")):
+        assert blocks.new_empty().get_block_ids() == ([], [])
+        for packed in (False, True):
+            first, second = blocks.get_block_ids(packed=packed)
+            selected = blocks.get_block_ids(group_ids=[-1, 0, 1], packed=packed)
+            assert selected == (second, first, second)
+            selected[0].append(999)
+            assert selected[2] == second
+            assert blocks.get_block_ids(group_ids=[], packed=packed) == ()
+            with pytest.raises(IndexError):
+                blocks.get_block_ids(group_ids=[2], packed=packed)
 
 
 def _parameters(fn):
@@ -3928,7 +3944,7 @@ def test_rust_block_ids_from_token_first_of_and_evict_by_group_parity():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "evicted_group", [None, 1, 2], ids=["intact", "draft", "mamba"]
+    "evicted_group", [None, 0, 1, 2], ids=["intact", "full", "draft", "mamba"]
 )
 def test_rust_connector_lookup_reconciles_lagging_attention_group_parity(evicted_group):
     """Verify #66132: get_computed_blocks_for_connector falls back to reconciled
@@ -4004,7 +4020,7 @@ def test_rust_connector_lookup_reconciles_lagging_attention_group_parity(evicted
     py_res = run(KVCacheManager)
     rs_res = run(RustKVCacheManager)
     assert rs_res == py_res
-    if evicted_group == 1:
+    if evicted_group in (0, 1):
         assert py_res[2] == 0 and py_res[4] is False
     else:
         assert py_res[2] == 64 and py_res[4] is (evicted_group == 2)
