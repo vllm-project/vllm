@@ -1287,12 +1287,17 @@ def test_prompt_logprobs_bitwise_alone_vs_batched(
     # Drawn up front: the in-process engine also uses `random`.
     slots = [random.randint(0, num_fillers) for _ in targets]
 
+    tokenizer = AutoTokenizer.from_pretrained(TEST_MODEL)
+    filler_tokens = sum(len(tokenizer(p).input_ids) for p in fillers)
+    target_tokens = max(len(tokenizer(p).input_ids) for p in targets)
+
     llm = LLM(
         model=TEST_MODEL,
         max_num_seqs=num_fillers + 1,
-        # Room for every filler and a target in one step on any GPU.
-        max_num_batched_tokens=512 * num_fillers + 1024,
+        # Room for every filler and the longest target in one step.
+        max_num_batched_tokens=filler_tokens + target_tokens,
         max_model_len=4096,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
         dtype="auto",
         # Recompute the target every time instead of reusing cached blocks.
         enable_prefix_caching=False,
