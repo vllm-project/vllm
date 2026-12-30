@@ -183,7 +183,7 @@ class Qwen4MegaMoEWorkspace:
         self.tc_flags = torch.zeros(TC_FLAG_WORDS, dtype=torch.int32, device=device)
         self.tc_job_flags = torch.zeros(
             job_flag_words(geo, geo.num_ranks * self._tc_tokens, TC_OWN_HINTS[-1]),
-            dtype=torch.int32,
+            dtype=torch.int64,
             device=device,
         )
         self._num_sms = torch.cuda.get_device_properties(device).multi_processor_count

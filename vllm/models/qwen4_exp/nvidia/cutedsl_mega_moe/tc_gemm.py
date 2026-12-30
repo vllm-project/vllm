@@ -86,23 +86,23 @@ JOB_FLAGS = FC1_JOBS
 NB = 32
 # list positions in `vinfo` have 16 bits
 POS_LIMIT = 1 << 16
-# flag words: the last call's tag at 0, the call's first job number, FC2 jobs
-# that read their intermediates, the claim counter (128 B apart)
+# flag words: the last call's tag (int64) at 0, the call's first job number,
+# FC2 jobs that read their intermediates, the claim counter (128 B apart)
 _F_BASE = 16
 _F_USED = 32
 _F_CLAIM = 80
 FLAG_WORDS = 128
 QUEUE = 32
-# misc words: TMEM address, the call's tag, virtual experts, the CTA's first
-# claimed job number, jobs in the queue, the call's first job number, then
-# the staged FC2 stage per ring slot
-_M_TMEM = 0
-_M_TAG = 1
-_M_NV = 2
-_M_FIRST = 3
-_M_QLEN = 4
-_M_CBASE = 5
-_M_STAGED = 6
+# misc words: the call's tag (int64), TMEM address, virtual experts, the CTA's
+# first claimed job number, jobs in the queue, the call's first job number,
+# then the staged FC2 stage per ring slot
+_M_TAG = 0
+_M_TMEM = 2
+_M_NV = 3
+_M_FIRST = 4
+_M_QLEN = 5
+_M_CBASE = 6
+_M_STAGED = 7
 
 _EPI_BAR = 2
 
@@ -116,8 +116,8 @@ def max_vexperts(geo: EpGeometry, max_recv: int, nb: int, own_hint: int = 0) -> 
 
 
 def job_flag_words(geo: EpGeometry, max_recv: int, own_hint: int) -> int:
-    """Job flags of the TcGemms of up to `max_recv` received rows and of own
-    tables of up to `own_hint` tokens per source."""
+    """Job flags (int64) of the TcGemms of up to `max_recv` received rows and
+    of own tables of up to `own_hint` tokens per source."""
     return JOB_FLAGS * max(
         max_vexperts(geo, max_recv, NB), max_vexperts(geo, max_recv, NB, own_hint)
     )
@@ -394,6 +394,9 @@ class TcGemm:
     def _misc(self, base):
         return _smem(base + self.L.misc, self.L.misc_words)
 
+    def _tag(self, base):
+        return _smem(base + self.L.misc + _M_TAG * 4, 1, Int64, 8)
+
     @cute.jit
     def _claim(self, flags):
         """Lane 0: the next global job number (one claim per CTA past the
@@ -498,8 +501,9 @@ class TcGemm:
                 src = alpha2 + Int64(i - self.geo.local_experts) * 4
             alphas.append(_ldg(src, Float32))
         # the previous call's TcGemm set them; claim before the exchange lands
+        tag = self._tag(base)
         if tidx == 0:
-            misc[_M_TAG] = _ldg(flags, sem="relaxed", scope="sys") + 1
+            tag[0] = ptx.ld_relaxed_sys_b64(flags) + 1
             misc[_M_CBASE] = _ldg(flags + _F_BASE * 4, sem="relaxed", scope="sys")
         if warp == PROD_WARP:  # noqa: SIM102
             if cute.arch.lane_idx() == 0:
@@ -931,7 +935,7 @@ class TcGemm:
         lane = cute.arch.lane_idx()
         kw = warp - STG_WARP
         ns = self.L.nstages
-        tag = self._misc(base)[_M_TAG]
+        tag = self._tag(base)[0]
         total = nu * (FC1_JOBS + FC2_JOBS)
         s = Int32(0)
         k = Int32(0)
@@ -1015,10 +1019,10 @@ class TcGemm:
         ns = self.L.nstages
         v = g // FC2_JOBS
         _, start, cnt = self._info(base, v)
-        fl = ptx.gptr(wfl + (v * JOB_FLAGS + lane % JOB_FLAGS) * 4)
+        fl = ptx.gptr(wfl + (v * JOB_FLAGS + lane % JOB_FLAGS) * 8, Int64, 8)
         ok = Int32(0)
         while ok == Int32(0):
-            got = cute.arch.load(fl, Int32, sem="acquire", scope="gpu")
+            got = cute.arch.load(fl, Int64, sem="acquire", scope="gpu")
             ok = Int32(cute.arch.vote_all_sync(got == tag))
         cute.arch.sync_warp()
         pos = start + cutlass.min(lane, cnt - 1)
@@ -1040,7 +1044,7 @@ class TcGemm:
                     ptx.gptr(flags + _F_BASE * 4),
                     self._misc(base)[_M_CBASE] + nu * (FC1_JOBS + FC2_JOBS) + self.G,
                 )
-                cute.arch.store(ptx.gptr(flags), tag)
+                ptx.st_b64(flags, tag)
 
     @cute.jit
     def _epilogue(self, local, land, lws, gs2_ptr, acc, rq, rs, wfl, base, nu):
@@ -1051,7 +1055,7 @@ class TcGemm:
         misc = self._misc(base)
         alpha = _smem(base + L.alpha, 2 * self.geo.local_experts, Float32)
         gs2 = _ldg(gs2_ptr, Float32)
-        tag = misc[_M_TAG]
+        tag = self._tag(base)[0]
         tl = misc[_M_TMEM] + ((warp * 32) << 16) + L.acc_col
         total = nu * (FC1_JOBS + FC2_JOBS)
         s = Int32(0)
@@ -1090,7 +1094,7 @@ class TcGemm:
                 cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
                 if tidx == 0:
                     cute.arch.store(
-                        ptx.gptr(wfl + (v * JOB_FLAGS + jb) * 4),
+                        ptx.gptr(wfl + (v * JOB_FLAGS + jb) * 8, Int64, 8),
                         tag,
                         sem="release",
                         scope="gpu",

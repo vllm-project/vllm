@@ -569,11 +569,14 @@ def _epoch_words(workspace) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
 def _seed_epoch(workspace, epoch: int, lag: int) -> int:
     """With every rank idle: the epoch and the counters every call bumps to
     `epoch` (plus 1 to keep the epoch's parity: the parity sets alternate),
-    the flags that only some calls set `lag` below the next call's target.
-    Returns the epoch."""
+    the flags that only some calls set `lag` below the next call's target,
+    and TcGemm's last tag to `epoch + 1`, so that its next one crosses 2^31
+    or 2^32, with no job flag set. Returns the epoch."""
     torch.accelerator.synchronize()
     torch.distributed.barrier()
     every, some = _epoch_words(workspace)
+    workspace.tc_flags.view(torch.int64)[:1].fill_(epoch + 1)
+    workspace.tc_job_flags.zero_()
     epoch += (int(every[0]) - epoch) % 2
     for words in every:
         words.fill_(epoch)
@@ -668,8 +671,9 @@ def test_race_stress_100k(ep: int):
 @requires_sm100
 @pytest.mark.parametrize("ep", EP_SIZES)
 def test_epoch_wraparound(ep: int):
-    """Flags that only some variants set, 2^31 calls old and older, end no
-    wait early while the epoch crosses 2^31 and 2^32."""
+    """Flags that only some variants set, 2^31 calls old and older, and
+    TcGemm's job flags that no call set end no wait early while the epoch and
+    TcGemm's tag cross 2^31 and 2^32."""
     _run(_epoch_wraparound, ep)
 
 
