@@ -8,6 +8,16 @@ Two implementations, chosen by `wide.runtime.serves_wide`:
 
 ## Qwen3.8-Flash-Next specialized decode (wide)
 
+Off by default. To enable it on one MI350P or MI355X:
+
+```bash
+VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 \
+vllm serve amd/Qwen3.8-Flash-Next-Quark-MXFP4 --monokernel \
+  --kv-cache-dtype fp8 --max-model-len 32768 --max-num-seqs 256 \
+  --gpu-memory-utilization 0.9 --trust-remote-code \
+  --quantization-config.targets '{"*linear_attn.in_proj_qkv":"mxfp4","*linear_attn.in_proj_z":"mxfp4","*linear_attn.out_proj":"mxfp4"}'
+```
+
 `--monokernel` on gfx950 runs each pure decode step of 1 to 64 rows at TP1 on
 MI355X, and of 1 to 128 rows at TP1 on MI350P, of Qwen3.8-Flash-Next
 (`amd/Qwen3.8-Flash-Next-Quark-MXFP4`) as one persistent FlyDSL launch per
