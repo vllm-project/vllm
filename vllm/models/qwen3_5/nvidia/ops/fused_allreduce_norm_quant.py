@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """TP all-reduce + residual add + Gemma RMSNorm + consumer input quant.
 
-Calls FlashInfer's `kARResidualRMSNormOut{FP8,FP4}Quant` patterns directly
-(no torch.compile custom op) for static FP8 and NVFP4; dynamic FP8/INT8 and
-MXFP8 have no fused FlashInfer AR+quant pattern and run FlashInfer AR+norm
-followed by the standalone quantizer.
+Calls FlashInfer's `kARResidualRMSNormOut{FP8,FP4,MXFP8}Quant` patterns directly
+(no torch.compile custom op) for static FP8, NVFP4 and MXFP8; dynamic FP8/INT8
+run FlashInfer AR+norm followed by the standalone quantizer.
 
 Returns None when the fused kernel does not apply (FlashInfer or a supported
 workspace unavailable, or a batch above the workspace budget); the caller
@@ -27,9 +26,6 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
-from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-    mxfp8_e4m3_quantize,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleLayout,
@@ -49,7 +45,7 @@ logger = init_logger(__name__)
 _GEMMA_WEIGHT_BIAS = 1.0
 
 # Set when the quant workspace cannot be created for this TP group (e.g. the
-# trtllm backend across nodes); get_fi_ar_quant_workspace raises on every call.
+# trtllm backend across nodes); get_fi_ar_workspace raises on every call.
 _workspace_unsupported = False
 
 
@@ -80,7 +76,7 @@ def _get_workspace(hidden_states: torch.Tensor, tp_size: int):
         return None
 
     try:
-        workspace = fi_ar.get_fi_ar_quant_workspace(
+        workspace = fi_ar.get_fi_ar_workspace(
             world_size=tp_size,
             rank=get_tensor_model_parallel_rank(),
             max_token_num=max_token_num,
@@ -153,6 +149,17 @@ def fused_allreduce_gemma_rms_norm_quant(
         pattern = patterns.kARResidualRMSNormOutFP8Quant
         quant_out = torch.empty_like(hidden_states, dtype=current_platform.fp8_dtype())
         scale_out = None
+    elif key == kMxfp8Dynamic:
+        pattern = patterns.kARResidualRMSNormOutMXFP8Quant
+        quant_out = torch.empty_like(hidden_states, dtype=current_platform.fp8_dtype())
+        num_groups = hidden_size // 32
+        # Swizzled padding rows stay unwritten: they only reach unstored outputs.
+        scale_out = hidden_states.new_empty(
+            round_up(num_tokens, 128) * num_groups
+            if swizzled
+            else (num_tokens, num_groups),
+            dtype=torch.uint8,
+        )
     else:
         # Quantized after the AR+norm below.
         pattern = patterns.kARResidualRMSNorm
@@ -193,10 +200,6 @@ def fused_allreduce_gemma_rms_norm_quant(
     elif key == kInt8DynamicTokenSym:
         quant_out, scale_out, _ = ops.scaled_int8_quant(
             norm_out, None, None, symmetric=True
-        )
-    elif key == kMxfp8Dynamic:
-        quant_out, scale_out = mxfp8_e4m3_quantize(
-            norm_out, is_sf_swizzled_layout=swizzled
         )
     qa = QuantizedActivation(
         data=quant_out,
