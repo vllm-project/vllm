@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
+import math
 
 import torch
 
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 
 # MXFP8 constants
@@ -280,13 +282,17 @@ def mxfp8_e4m3_quant_dequant(
     return out
 
 
-@functools.cache
-def _flashinfer_mxfp8_quantize():
-    """FlashInfer's MXFP8 quantize when this device uses it, else None."""
+def _use_flashinfer_mxfp8_quantize() -> bool:
     from vllm.platforms import current_platform
     from vllm.utils.flashinfer import has_flashinfer
 
-    if current_platform.has_device_capability(100) and has_flashinfer():
+    return current_platform.has_device_capability(100) and has_flashinfer()
+
+
+@functools.cache
+def _flashinfer_mxfp8_quantize():
+    """FlashInfer's MXFP8 quantize when this device uses it, else None."""
+    if _use_flashinfer_mxfp8_quantize():
         from flashinfer import mxfp8_quantize
 
         return mxfp8_quantize
@@ -376,12 +382,18 @@ def mxfp8_e4m3_quantize_fake(
     alignment: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fake implementation for torch.compile tracing."""
-    fp_data = torch.empty_like(x, dtype=MXFP8_VALUE_DTYPE)
-
     block_size = MXFP8_BLOCK_SIZE
+    if _use_flashinfer_mxfp8_quantize():
+        # FlashInfer flattens leading dimensions and pads the last dimension.
+        rows = math.prod(x.shape[:-1])
+        # Keep the divisor nonzero even when tracing a symbolic alignment.
+        width = round_up(x.shape[-1], torch.sym_max(alignment, block_size))
+        fp_data = x.new_empty((rows, width), dtype=MXFP8_VALUE_DTYPE)
+    else:
+        fp_data = torch.empty_like(x, dtype=MXFP8_VALUE_DTYPE)
 
-    if x.ndim == 2:
-        M, N = x.shape
+    if fp_data.ndim == 2:
+        M, N = fp_data.shape
         K = (N + block_size - 1) // block_size
         if is_sf_swizzled_layout:
             M_padded = ((M + 127) // 128) * 128
@@ -390,7 +402,9 @@ def mxfp8_e4m3_quantize_fake(
                 M_padded * K_padded, dtype=MXFP8_SCALE_DTYPE, device=x.device
             )
         else:
-            scales = torch.empty((M, K), dtype=MXFP8_SCALE_DTYPE, device=x.device)
+            # The eager wrapper only reshapes linear scales for 2D inputs.
+            shape = (M, K) if x.ndim == 2 else (M * K,)
+            scales = x.new_empty(shape, dtype=MXFP8_SCALE_DTYPE)
     elif x.ndim == 3:
         B, M, N = x.shape
         K = (N + block_size - 1) // block_size

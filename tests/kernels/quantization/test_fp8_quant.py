@@ -13,6 +13,7 @@ from tests.kernels.quant_utils import (
 from tests.kernels.utils import opcheck
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import MXFP8_BLOCK_SIZE
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     get_fp8_min_max,
@@ -286,3 +287,17 @@ def test_static_fp8_quant_1d_scale(
     torch.testing.assert_close(ref_out.float(), ops_out.float(), rtol=0.12, atol=0.0)
 
     opcheck_fp8_quant(ops_out, x, scale=scale_1d, group_shape=group_shape)
+
+
+@pytest.mark.parametrize("batch_shape", [(5,), (2, 5)])
+@pytest.mark.parametrize("swizzled", [False, True])
+def test_mxfp8_quantize_fake_alignment(batch_shape, swizzled):
+    """Fake outputs must match FlashInfer when it pads K from 288 to 512."""
+    x = torch.ones(
+        (*batch_shape, 9 * MXFP8_BLOCK_SIZE), dtype=torch.bfloat16, device="cuda"
+    )
+    opcheck(
+        torch.ops.vllm.mxfp8_quantize.default,
+        (x, swizzled, 256),
+        test_utils=("test_faketensor",),
+    )
