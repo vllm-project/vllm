@@ -703,6 +703,27 @@ steps:
   - pytest -v -s tests/models/qwen4_exp/test_ple.py
   - pytest -v -s tests/models/qwen4_exp/test_hc_ops_amd.py
 
+- label: ":amd: (Strix Halo) [Nightly] Qwen4 Exp QSA"
+  key: amd-qwen4-exp-qsa-strix-halo
+  automatic_shard: true
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 40
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/amd/ops/qsa.py
+  - vllm/models/qwen4_exp/amd/qsa.py
+  - vllm/models/qwen4_exp/amd/qsa_indexer.py
+  - vllm/platforms/rocm.py
+  - tests/models/qwen4_exp/test_qsa_amd.py
+  - tests/models/qwen4_exp/test_qsa_prepare_amd.py
+  commands:
+  - pytest -v -s tests/models/qwen4_exp/test_qsa_amd.py tests/models/qwen4_exp/test_qsa_prepare_amd.py
+
 - label: ":computer: (CPU) Qwen4 Exp"
   key: qwen4-exp-unit-tests-cpu
   automatic_shard: true
