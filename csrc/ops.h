@@ -626,6 +626,14 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
                           torch::stable::Tensor& indices, int64_t numRows,
                           int64_t stride0, int64_t stride1, int64_t topK);
 
+#ifdef USE_ROCM
+void top_k_per_row_decode_remap(const torch::stable::Tensor& logits,
+                                const torch::stable::Tensor& seqLens,
+                                torch::stable::Tensor& indices,
+                                const torch::stable::Tensor& positions,
+                                int64_t block);
+#endif
+
 void persistent_topk(const torch::stable::Tensor& logits,
                      const torch::stable::Tensor& lengths,
                      torch::stable::Tensor& output,
@@ -900,7 +908,8 @@ void cp_gather_and_upconvert_fp8_kv_cache(
     std::optional<torch::stable::Tensor> host_row_ids = std::nullopt,
     std::optional<torch::stable::Tensor> device_row_ids = std::nullopt);
 
-// Gather and upconvert an nvfp4_ds_mla KV cache to a BF16 workspace
+// Gather and upconvert an nvfp4_ds_mla or dense-MLA nvfp4 KV cache to a BF16
+// workspace
 void cp_gather_and_upconvert_nvfp4_kv_cache(
     torch::stable::Tensor const& src_cache,         // [NUM_BLOCKS, BLOCK_SIZE,
                                                     // 352]
@@ -908,7 +917,9 @@ void cp_gather_and_upconvert_nvfp4_kv_cache(
     torch::stable::Tensor const& block_table,       // [BATCH, BLOCK_INDICES]
     torch::stable::Tensor const& workspace_starts,  // [BATCH]
     int64_t batch_size,
-    std::optional<torch::stable::Tensor> seq_starts = std::nullopt);
+    std::optional<torch::stable::Tensor> seq_starts = std::nullopt,
+    const std::string& kv_cache_dtype = "nvfp4_ds_mla",
+    std::optional<torch::stable::Tensor> scale = std::nullopt);
 
 // Indexer K quantization and cache function
 void indexer_k_quant_and_cache(

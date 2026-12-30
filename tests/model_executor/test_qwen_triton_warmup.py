@@ -107,6 +107,50 @@ def test_qwen_gdn_fused_mtp_warmup_covers_reachable_tile_sizes(
     assert tiles == ({32} if max_num_reqs == 1 else {32, 64, v})
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_gated_rms_norm_warmup_covers_strided_gate(tp_size: int) -> None:
+    """RMSNormGated reads Flash-Next's gate from packed QKVZ without compiling
+    after the warmup."""
+    import vllm.model_executor.layers.layernorm  # noqa: F401
+    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
+        layer_norm_fwd_kernel,
+    )
+
+    device = torch.device("cuda")
+    h, hv, v, max_num_tokens = 16 // tp_size, 48 // tp_size, 128, 64
+    config = replace(
+        _cuda_gdn_config(), h=h, hv=hv, k=128, v=v, norm_activation="sigmoid"
+    )
+    kernel = layer_norm_fwd_kernel.fn
+
+    def num_compiled() -> int:
+        return sum(len(cache[0]) for cache in kernel.device_caches.values())
+
+    kernel.device_caches.clear()
+    _warm_gated_rms_norm_kernel(device, config, max_num_tokens, config.conv_dtype)
+    warmed = num_compiled()
+    assert warmed > 0
+
+    weight = torch.ones(v, dtype=config.norm_weight_dtype, device=device)
+    for n in (1, 4, 8, 16, 33, max_num_tokens):
+        qkvz = torch.zeros(
+            n, config.conv_dim + hv * v, dtype=config.conv_dtype, device=device
+        )
+        gate = qkvz[:, config.conv_dim :].view(n, hv, v)
+        torch.ops.vllm.fla_rms_norm_gated(
+            torch.zeros_like(gate, memory_format=torch.contiguous_format),
+            gate,
+            weight,
+            1e-6,
+            None,
+            config.norm_before_gate,
+            config.norm_activation,
+        )
+    torch.accelerator.synchronize(device)
+    assert num_compiled() == warmed
+
+
 def _num_compiled_replayssm_kernels() -> int:
     kernel = replayssm_ops.fused_recurrent_gated_delta_rule_replayssm_kernel
     return sum(len(cache[0]) for cache in kernel.device_caches.values())

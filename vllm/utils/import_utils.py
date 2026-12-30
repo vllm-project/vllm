@@ -447,6 +447,24 @@ def has_deep_ep() -> bool:
     return _has_module("deep_ep")
 
 
+def has_deepsymm() -> bool:  # unref: ignore[unused-function]
+    """Whether the optional `deep_symm` package is available."""
+    return _has_module("deep_symm")
+
+
+@cache
+def mayiuse_deepklox() -> bool:
+    """Whether `deepklox` is installed and supported on the current Xe3P XPU."""
+    if not _has_module("deepklox"):
+        return False
+    import torch
+
+    try:
+        return bool(torch.ops._xpu_C.is_xe3p_arch())
+    except (AttributeError, RuntimeError):
+        return False
+
+
 DEEPEP_V2_MIN_NCCL_VERSION_RAW = 23004  # 2.30.4
 
 

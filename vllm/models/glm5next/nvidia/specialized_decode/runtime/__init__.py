@@ -87,7 +87,6 @@ def _unsupported_deployment(vllm_config) -> list[str]:
     import torch
 
     from vllm.config import CompilationMode, CUDAGraphMode
-    from vllm.platforms import current_platform
     from vllm.utils.import_utils import has_cutedsl
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
@@ -101,7 +100,7 @@ def _unsupported_deployment(vllm_config) -> list[str]:
     ]
     compilation = vllm_config.compilation_config
     graphs = compilation.cudagraph_mode
-    tp_sizes = (4, 8) if current_platform.is_device_capability_family(90) else (4,)
+    tp_sizes = (4, 8)
     checks = (
         (not has_cutedsl(), "missing CuTe DSL"),
         (model.dtype != torch.bfloat16, "activation dtypes other than BF16"),
@@ -120,7 +119,7 @@ def _unsupported_deployment(vllm_config) -> list[str]:
         (parallel.enable_expert_parallel, "expert parallelism"),
         (parallel.use_sequence_parallel_moe, "sequence-parallel MoE"),
         (parallel.use_ubatching, "DBO"),
-        (parallel.decode_context_parallel_size != 1, "decode context parallel"),
+        (parallel.max_dcp_size != 1, "decode context parallel"),
         (parallel.prefill_context_parallel_size != 1, "prefill context parallel"),
         (vllm_config.model_config.enable_sleep_mode, "sleep mode"),
         (vllm_config.lora_config is not None, "LoRA"),

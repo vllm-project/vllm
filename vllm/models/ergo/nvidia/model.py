@@ -33,6 +33,7 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
     SupportsEagle3,
+    SupportsLoRA,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.common.ops.sequence_parallel import (
@@ -306,13 +307,20 @@ class ErgoModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
-class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+class ErgoForCausalLM(nn.Module, SupportsEagle3, SupportsLoRA, MixtureOfExperts):
+    is_non_gated_moe = True
+    packed_modules_mapping = {"wqkv": ["wqkv"]}
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
             "layers.": "model.layers.",
             "norm.": "model.norm.",
             "output.": "lm_head.",
+        },
+        orig_to_new_substr={
+            ".self_attn.qkv_proj.": ".attention.wqkv.",
+            ".self_attn.o_proj.": ".attention.wo.",
         },
         orig_to_new_suffix={
             ".gate_kernel": ".gate.weight",

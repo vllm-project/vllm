@@ -119,7 +119,8 @@ class InputBatch:
     # (cudagraph capture) batches, which run the KV-sharing layers in full.
     fast_prefill: "FastPrefillBatchMetadata | None" = None
 
-    # Set only on a PCP rank-local batch.
+    # Set by PCPManager on PCP-partitioned batches, including capture and
+    # profiling batches (see CommonAttentionMetadata.pcp_partitioned).
     pcp: "PCPBatchMetadata | None" = None
 
     # [num_reqs] prefilling rows that schedule one new prompt token (excluding
@@ -145,10 +146,11 @@ class InputBatch:
         is_padding: bool = True,
         uniform_token_count: int | None = None,
         is_prefill: bool = False,
+        num_reqs_after_padding: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
-        num_reqs_after_padding = num_reqs
+        num_reqs_after_padding = max(num_reqs, num_reqs_after_padding or 0)
         num_tokens_after_padding = num_tokens
         if uniform_token_count is not None:
             # Keep the uniform rows; any remaining graph capacity is padding.
@@ -209,6 +211,23 @@ class InputBatch:
         seq_lens_cpu_upper_bound = torch.from_numpy(
             np.pad(num_scheduled_tokens, (0, num_reqs_after_padding - num_reqs))
         )
+        if is_prefill:
+            # PCP derives rank-local seq_lens from local_end_positions + 1;
+            # all-zero positions would collapse seq_lens to 1 < query_len.
+            local_pos = np.arange(num_tokens, dtype=np.int64) - np.repeat(
+                query_start_loc_np[:num_reqs], num_scheduled_tokens
+            )
+            positions[:num_tokens].copy_(torch.from_numpy(local_pos))
+            prefill_len_np = num_scheduled_tokens.copy()
+            is_prefilling_np = np.ones(num_reqs, dtype=np.bool_)
+            has_prefill = True
+            decode_graph_eligible = False
+        else:
+            prefill_len_np = np.zeros(num_reqs, dtype=np.int32)
+            is_prefilling_np = np.zeros(num_reqs, dtype=np.bool_)
+            has_prefill = False
+            decode_graph_eligible = True
+
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
@@ -228,16 +247,12 @@ class InputBatch:
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             dcp_local_seq_lens=None,
             num_computed_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-            prefill_len_np=(
-                num_scheduled_tokens.copy()
-                if is_prefill
-                else np.zeros(num_reqs, dtype=np.int32)
-            ),
+            prefill_len_np=prefill_len_np,
             num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-            is_prefilling_np=np.full(num_reqs, is_prefill, dtype=np.bool_),
-            has_prefill=is_prefill,
+            is_prefilling_np=is_prefilling_np,
+            has_prefill=has_prefill,
             max_seq_len_np=None,
-            decode_graph_eligible=not is_prefill,
+            decode_graph_eligible=decode_graph_eligible,
             input_ids=input_ids,
             positions=positions,
             is_padding=is_padding,

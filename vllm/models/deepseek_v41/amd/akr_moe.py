@@ -24,6 +24,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
@@ -62,8 +63,9 @@ def shared_takes_codes(m: int) -> bool:
     return plan == "stock" or (plan == "swiglu" and m <= SWIGLU_CODES_MAX_ROWS)
 
 
-def router_topk(moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """fp32 top-k weights and int32 expert ids, or None for the stock router."""
+def router_topk(moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+    """fp32 top-k weights, int32 expert ids and whether those ids are already
+    EPLB physical slots, or None for the stock router."""
     from vllm.model_executor.layers.fused_moe.router.base_router import (
         get_moe_padding_mask,
     )
@@ -78,11 +80,20 @@ def router_topk(moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | Non
     ):
         return None
     pad = get_moe_padding_mask(x.shape[0])
-    return router(
+    # The router maps to EPLB replicas and records their load in its top-k
+    # kernel, which saves MegaMoE's separate placement launch per layer.
+    eplb = moe.experts.router_eplb_args() if getattr(router, "eplb", False) else None
+    kwargs = {}
+    if eplb is not None:
+        kwargs["eplb"] = eplb
+        logger.info_once("amd_kernels router: EPLB placement in the router")
+    topk_weights, topk_ids = router(
         x,
         float(moe.routed_scaling_factor),
         is_padding=None if pad is None else pad.contiguous(),
+        **kwargs,
     )
+    return topk_weights, topk_ids, eplb is not None
 
 
 class SharedExpert:
@@ -267,12 +278,12 @@ def post_load(model, draft: bool) -> None:
             # any MoE route on: the shared expert runs serially (see above)
             mod.akr_serial_shared = True
             if ROUTES.on(route):
-                mod.akr_router = prepared(route, _router(mod))
+                refill_derived(mod, "akr_router", prepared(route, _router(mod)))
                 routers += mod.akr_router is not None
         elif isinstance(mod, DeepseekV4MLP) and ROUTES.on("shared_expert"):
             gate_up = prepared("shared_expert", _shared_gate_up(mod))
             if gate_up is not None:
-                mod.akr = SharedExpert(mod, gate_up)
+                refill_derived(mod, "akr", SharedExpert(mod, gate_up))
                 shared += 1
                 first_shared = first_shared or mod
     if first_shared is not None:
