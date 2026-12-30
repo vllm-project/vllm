@@ -1276,9 +1276,7 @@ class TieringOffloadingManager(OffloadingManager):
             if (
                 req_id not in self._prefetch_jobs
                 and self._prefetch_jobs
-                and not self._promotion_blocked_without_capacity(
-                    req_id, promotion_keys
-                )
+                and not self._promotion_blocked_without_capacity(req_id, promotion_keys)
             ):
                 self._close_prefetch_jobs()
                 return self.commit_hits(keys, positions, req_context)
