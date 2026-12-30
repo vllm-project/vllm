@@ -135,6 +135,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Glm5NextMTPModel",
+        "GlmLoopForCausalLM",
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopMTPModel",
         "GlmMoeDsaForCausalLM",
         "HYV4ForCausalLM",
         "HYV4FlashForCausalLM",
@@ -600,9 +603,10 @@ class VllmConfig:
     shutdown_timeout: int = Field(default=0, ge=0)
     """Shutdown grace period for in-flight requests. Shutdown will be delayed for
     up to this amount of time to allow already-running requests to complete. Any
-    remaining requests are aborted once the timeout is reached. The process can
-    take several more seconds to exit, so set any external kill timeout (such as
-    Kubernetes `terminationGracePeriodSeconds`) at least 10 seconds higher.
+    remaining requests fail with a retryable error once the timeout is reached.
+    The process can take several more seconds to exit, so set any external kill
+    timeout (such as Kubernetes `terminationGracePeriodSeconds`) at least 10
+    seconds higher.
     """
 
     def compile_factors(self, include_version: bool = True) -> CompileFactors:
@@ -1469,15 +1473,19 @@ class VllmConfig:
                 "Nonnegative hidden_state_layer_ids are incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        # DCP shards only the KV cache: every DCP rank routes the full batch, and
-        # rows are keyed by logical token position and DCP-scaled block hashes.
-        # PCP shards the tokens themselves, which capture cannot restore.
         if self.parallel_config.prefill_context_parallel_size > 1:
-            raise ValueError(
-                "AuxOutput Connector is incompatible with "
-                "prefill context parallelism (PCP > 1): auxiliary capture "
-                "does not gather PCP-sharded token rows."
-            )
+            if self.aux_output_config.aux_fields:
+                raise ValueError(
+                    "AuxOutput Connector is incompatible with "
+                    "prefill context parallelism (PCP > 1): auxiliary field "
+                    "capture does not gather PCP-sharded token rows."
+                )
+            if self.parallel_config.distributed_executor_backend == "external_launcher":
+                raise ValueError(
+                    "--enable-return-routed-experts is incompatible with "
+                    "external_launcher and prefill context parallelism "
+                    "(PCP > 1)."
+                )
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
@@ -3638,8 +3646,6 @@ class VllmConfig:
                 unsupported.append("prompt embeddings")
             if self.model_config.is_diffusion:
                 unsupported.append("diffusion models")
-            if self.model_config.logits_processors:
-                unsupported.append("custom logits processors")
 
         if self.parallel_config.decode_context_parallel_size > 1:
             unsupported.append("decode context parallelism")
@@ -4364,10 +4370,24 @@ class VllmConfig:
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
             )
+
+            connector_cls = KVConnectorFactory.get_connector_class(
+                self.kv_transfer_config
+            )
+            if not connector_cls.supports_replayssm(self.kv_transfer_config):
+                hint = (
+                    " For --kv-offloading-size with the native backend, set "
+                    "VLLM_USE_SIMPLE_KV_OFFLOAD=1."
+                    if self.kv_transfer_config.has_connector("OffloadingConnector")
+                    else ""
+                )
+                raise ValueError(
+                    "--use-replayssm is not supported by KV connector "
+                    f"{self.kv_transfer_config.kv_connector}.{hint}"
+                )
         return self
 
 
