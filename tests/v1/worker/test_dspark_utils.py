@@ -98,21 +98,49 @@ def test_dspark_parallel_config_preserves_eplb_for_dsv4_and_dsv41(
     assert draft_config.eplb_config is target_config.eplb_config
 
 
-def test_dspark_parallel_config_preserves_data_parallel_index():
-    target_config = ParallelConfig(distributed_executor_backend="mp")
-    target_config.data_parallel_index = 3
+@pytest.mark.parametrize(
+    ("enable_eplb", "draft_enable_eplb"),
+    [
+        (False, True),
+        (True, True),
+        (True, False),
+    ],
+)
+def test_dspark_parallel_config_preserves_data_parallel_index(
+    monkeypatch, enable_eplb: bool, draft_enable_eplb: bool
+):
+    if enable_eplb:
+        monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+
+    target_config = ParallelConfig(
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+        data_parallel_rank=1,
+        enable_expert_parallel=enable_eplb,
+        enable_eplb=enable_eplb,
+        eplb_config=EPLBConfig(num_redundant_experts=2 if enable_eplb else 0),
+        distributed_executor_backend="mp",
+    )
+    # Independent dense DP ranks reset data_parallel_rank to 0 while keeping
+    # the original replica index in data_parallel_index.
+    target_config.reconfigure_for_independent_dp_rank()
+    assert target_config.data_parallel_rank == 0
+    assert target_config.data_parallel_index == 1
+
     draft_model_config = _FakeModelConfig(
         hf_config=_FakeHFConfig(model_type="deepseek_v4")
     )
 
     draft_config = _get_dspark_parallel_config(
         target_config,
-        tensor_parallel_size=1,
+        tensor_parallel_size=2,
         draft_model_config=draft_model_config,
+        draft_enable_eplb=draft_enable_eplb,
     )
 
-    assert draft_config.data_parallel_index == 3
-    assert target_config.data_parallel_index == 3
+    assert draft_config.data_parallel_index == 1
+    assert target_config.data_parallel_index == 1
+    assert draft_config.enable_eplb == (enable_eplb and draft_enable_eplb)
 
 
 def test_dspark_parallel_config_can_disable_draft_eplb():
