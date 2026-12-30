@@ -18,6 +18,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
+    HiSparseHostManager,
     MambaManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
@@ -245,6 +246,44 @@ class KVCacheCoordinator(ABC):
                         else {}
                     ),
                 )
+        return num_blocks_to_allocate
+
+    def get_min_full_attention_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_local_computed_tokens: int,
+    ) -> int:
+        """Return a lower bound on GPU blocks needed for the full sequence.
+
+        Sums `get_num_blocks_to_allocate` across full-attention device groups
+        only (excluding `HiSparseHostManager`, which uses a private host pool).
+        Full-attention block requirements do not decrease with external KV hits,
+        so this lower bound holds regardless of what a KV connector matches.
+        """
+        num_blocks_to_allocate = 0
+        for i, manager in enumerate(self.single_type_managers):
+            if not isinstance(manager, FullAttentionManager) or isinstance(
+                manager, HiSparseHostManager
+            ):
+                continue
+            group_block_size = manager.block_size
+            num_full_blocks = min(
+                len(new_computed_blocks[i]),
+                num_local_computed_tokens // group_block_size,
+            )
+            aligned_blocks = new_computed_blocks[i][:num_full_blocks]
+            aligned_tokens = num_full_blocks * group_block_size
+            num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                request_id,
+                num_tokens,
+                aligned_blocks,
+                aligned_tokens,
+                aligned_tokens,
+                num_tokens,
+                apply_admission_cap=True,
+            )
         return num_blocks_to_allocate
 
     def allocate_new_computed_blocks(
