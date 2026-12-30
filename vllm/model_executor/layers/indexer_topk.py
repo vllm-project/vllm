@@ -4,6 +4,7 @@
 
 import functools
 import time
+from collections.abc import Callable
 
 import torch
 
@@ -12,6 +13,7 @@ from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_topk_varlen_gvr2
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -28,6 +30,9 @@ GVR2_PREFILL_MIN_ROWS = 1024
 # back to persistent_topk past it; explicit ``cooperative`` requests are
 # validated against the same bound.
 AUTO_COOPERATIVE_MAX_ROWS = 64
+
+# Decode rows per torch.topk call under VLLM_BATCH_INVARIANT.
+BATCH_INVARIANT_TOPK_ROWS = 256
 
 # ---------------------------------------------------------------------------
 # DeepSelect (vllm._deepselect_C)
@@ -148,6 +153,99 @@ def deep_select_topk(
 # ---------------------------------------------------------------------------
 # Backend selection
 # ---------------------------------------------------------------------------
+
+
+# A model's decode top-k kernel tried in place of `cooperative`:
+# (logits, row_ends, out, k) -> whether it ran.
+_cooperative_override: Callable[..., bool] | None = None
+
+
+def set_cooperative_override(kernel: Callable[..., bool] | None) -> None:
+    """Route decode top-k calls resolved to `cooperative` to `kernel`, which
+    falls back to cooperative by returning False."""
+    global _cooperative_override
+    _cooperative_override = kernel
+
+
+@triton.jit
+def _canonical_topk_kernel(
+    logits_ptr,
+    logits_stride,
+    row_starts_ptr,
+    row_ends_ptr,
+    topk_ptr,
+    topk_stride,
+    HAS_STARTS: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    start = tl.load(row_starts_ptr + row) if HAS_STARTS else 0
+    end = tl.load(row_ends_ptr + row)
+    scores = logits_ptr + row * logits_stride
+    out = topk_ptr + row * topk_stride
+    slots = tl.arange(0, TOPK)
+    picked = tl.load(out + slots)
+    is_picked = picked >= 0
+    values = tl.where(
+        is_picked,
+        tl.load(scores + start + picked, mask=is_picked, other=0.0).to(tl.float32),
+        float("inf"),
+    )
+    kth = tl.min(values, axis=0)
+    # The picked keys are an exact top-k: every key above the k-th is among
+    # them, so only the tied keys need choosing.
+    need = TOPK - tl.sum((is_picked & (values > kth)).to(tl.int32), axis=0)
+    # A row with nothing picked keeps its `-1` fill.
+    end = tl.where(tl.sum(is_picked.to(tl.int32), axis=0) > 0, end, start)
+    cols = tl.arange(0, BLOCK)
+    ties = 0
+    count = 0
+    for first in range(start, end, BLOCK):
+        col = first + cols
+        live = col < end
+        s = tl.load(scores + col, mask=live, other=float("-inf")).to(tl.float32)
+        tie = live & (s == kth)
+        tie_rank = ties + tl.cumsum(tie.to(tl.int32), axis=0)
+        chosen = (live & (s > kth)) | (tie & (tie_rank <= need))
+        slot = count + tl.cumsum(chosen.to(tl.int32), axis=0) - 1
+        tl.store(out + slot, (col - start).to(tl.int32), mask=chosen & (slot < TOPK))
+        ties += tl.sum(tie.to(tl.int32), axis=0)
+        count += tl.sum(chosen.to(tl.int32), axis=0)
+    tl.store(out + slots, tl.full((TOPK,), -1, tl.int32), mask=slots >= count)
+
+
+def _canonicalize_topk_rows(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor | None,
+    row_ends: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+) -> None:
+    """Rewrite each row's top-k as a deterministic set in ascending order,
+    `-1` fill last, in place.
+
+    top_k_per_row takes the keys tied at the k-th score, and writes all its
+    indices, in atomic order, so the selected set and the order sparse MLA
+    sums it in change from run to run. Each row keeps every key above its
+    k-th score and the lowest-index keys tied at it."""
+    rows = logits.shape[0]
+    if rows == 0:
+        return
+    assert topk_tokens == topk_indices.shape[1] and topk_indices.stride(1) == 1
+    assert logits.stride(1) == 1 and topk_tokens & (topk_tokens - 1) == 0
+    _canonical_topk_kernel[(rows,)](
+        logits,
+        logits.stride(0),
+        row_ends if row_starts is None else row_starts,
+        row_ends,
+        topk_indices,
+        topk_indices.stride(0),
+        HAS_STARTS=row_starts is not None,
+        TOPK=topk_tokens,
+        BLOCK=2048,
+        num_warps=8,
+    )
 
 
 @functools.cache
@@ -286,7 +384,13 @@ class SparseIndexerTopk(torch.nn.Module):
         self, logits: torch.Tensor, topk_tokens: int, num_rows: int
     ) -> bool:
         """Whether this decode call can consume BF16 without a full FP32 copy."""
-        if logits.dtype != torch.bfloat16 or logits.stride(1) != 1:
+        if (
+            logits.dtype != torch.bfloat16
+            or logits.stride(1) != 1
+            # Which backend runs, and so the logits' precision, follows the
+            # row count.
+            or envs.VLLM_BATCH_INVARIANT
+        ):
             return False
         if self._backend == "deep_select":
             return (
@@ -473,6 +577,7 @@ class SparseIndexerTopk(torch.nn.Module):
             logits.stride(1),
             topk_tokens,
         )
+        _canonicalize_topk_rows(logits, row_starts, row_ends, topk_indices, topk_tokens)
 
     def _cooperative_constraints(
         self, logits: torch.Tensor, topk_tokens: int, num_rows: int
@@ -502,6 +607,49 @@ class SparseIndexerTopk(torch.nn.Module):
                 "requires SM90+ and is not supported on the SM11x/SM12x families"
             )
         return failures
+
+    def _forward_batch_invariant(
+        self,
+        logits: torch.Tensor,
+        seq_lens: torch.Tensor,
+        next_n: int,
+        topk_indices: torch.Tensor,
+        topk_tokens: int,
+        max_seq_len: int,
+    ) -> None:
+        """Decode top-k of each row alone: tied keys lowest index first,
+        sorted ascending, as `forward_prefill` writes them.
+
+        The resolved backend follows the row count, and the stock kernels
+        take the keys tied at the k-th score in atomic order."""
+        num_rows = logits.shape[0]
+        row_ends = self._row_ends(seq_lens, next_n, num_rows)
+        logger.info_once("Sparse indexer decode top-k backend: torch (batch invariant)")
+        # The rows are max_model_len wide: drop the columns past the longest
+        # row (a host bound, so this stays capturable) to bound the temporaries.
+        width = min(logits.shape[1], max(max_seq_len, topk_tokens))
+        cols = torch.arange(width, device=logits.device)
+        for first in range(0, num_rows, BATCH_INVARIANT_TOPK_ROWS):
+            rows = slice(first, first + BATCH_INVARIANT_TOPK_ROWS)
+            ends = row_ends[rows]
+            valid = cols.unsqueeze(0) < ends.unsqueeze(1)
+            scores = logits[rows, :width].float().masked_fill(~valid, float("-inf"))
+            kth = scores.topk(topk_tokens, dim=-1).values[:, -1:]
+            above = scores > kth
+            at_kth = (scores == kth) & valid
+            need = topk_tokens - above.sum(dim=1, keepdim=True)
+            chosen = above | (at_kth & (at_kth.cumsum(dim=1) <= need))
+            # Chosen columns in ascending order, `-1` past the row's count.
+            rank = chosen.cumsum(dim=1) - 1
+            slot = torch.where(chosen, rank, topk_tokens)
+            out = torch.full(
+                (scores.shape[0], topk_tokens + 1),
+                -1,
+                dtype=torch.int32,
+                device=logits.device,
+            )
+            out.scatter_(1, slot, cols.to(torch.int32).expand_as(slot))
+            topk_indices[rows] = out[:, :topk_tokens]
 
     @staticmethod
     def _row_ends(seq_lens: torch.Tensor, next_n: int, num_rows: int) -> torch.Tensor:
@@ -538,11 +686,26 @@ class SparseIndexerTopk(torch.nn.Module):
         """Run the resolved decode top-k implementation, writing into
         topk_indices (int32, -1 fill for rows shorter than topk_tokens).
         """
+        if envs.VLLM_BATCH_INVARIANT:
+            self._forward_batch_invariant(
+                logits, seq_lens, next_n, topk_indices, topk_tokens, max_seq_len
+            )
+            return
         backend = self.resolve_backend(logits, topk_tokens, logits.shape[0])
         logger.info_once("Sparse indexer decode top-k backend: %s", backend)
         if backend == "deep_select":
             row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])
             deep_select_topk(logits, topk_tokens, end=row_ends, output_idx=topk_indices)
+        elif _cooperative_override is not None and (
+            backend == "cooperative"
+            and _cooperative_override(
+                logits,
+                self._row_ends(seq_lens, next_n, logits.shape[0]),
+                topk_indices,
+                topk_tokens,
+            )
+        ):
+            pass
         elif backend == "cooperative":
             (topk_workspace,) = current_workspace_manager().get_simultaneous(
                 ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
