@@ -19,6 +19,7 @@ variable "CACHE_CI"     { default = true }     # false (PR builds): skip the ful
 variable "BUILDKITE_COMMIT" { default = "" }   # the commit the kernel symbol map is stamped with
 variable "CONTEXT"      { default = "." }      # build.sh: .rocm-src, an export of HEAD
 variable "SCCACHE_BUCKET_NAME" { default = "" } # release: S3 sccache for the csrc compile (release-pipeline.yaml)
+variable "ROCM_STACK_ARGS" { default = "{}" }  # ROCm tip-of-tree (build.sh): JSON of the stack's ROCm build args
 
 function "cfrom" {   # trusted cache (CI only), plus this build's own cache when CACHE_TO points elsewhere
                      # (without its "ci" when CACHE_CI is false: nothing writes that)
@@ -58,7 +59,7 @@ target "_rocm" {
 target "_stack" {
   inherits   = ["_rocm"]
   target     = "final"
-  args       = { FA_ROCM_ARCH = CACHE == "" ? "" : CI_ARCH }   # release and local builds: every arch
+  args       = merge({ FA_ROCM_ARCH = CACHE == "" ? "" : CI_ARCH }, jsondecode(ROCM_STACK_ARGS))   # release and local builds: every arch
   tags       = [TAG]
   cache-from = cfrom(["stack"])
   cache-to   = cto("stack")
