@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import torch
 
 from tests.v1.core.utils import full_layer
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import EPLBConfig, ParallelConfig, SpeculativeConfig
+from vllm.config import EPLBConfig, LoadConfig, ParallelConfig, SpeculativeConfig
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu import eplb_utils, model_runner
@@ -141,6 +142,104 @@ def test_dspark_parallel_config_preserves_data_parallel_index(
     assert draft_config.data_parallel_index == 1
     assert target_config.data_parallel_index == 1
     assert draft_config.enable_eplb == (enable_eplb and draft_enable_eplb)
+
+
+def test_load_dspark_model_preserves_data_parallel_index_after_draft_overrides(
+    monkeypatch,
+):
+    """Draft EPLB overrides call replace() again and must not drop the DP index."""
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+        data_parallel_rank=1,
+        distributed_executor_backend="mp",
+    )
+    target_parallel.reconfigure_for_independent_dp_rank()
+    assert target_parallel.data_parallel_rank == 0
+    assert target_parallel.data_parallel_index == 1
+
+    draft_model_config = _FakeModelConfig(
+        hf_config=_FakeHFConfig(model_type="deepseek_v4")
+    )
+
+    class _FakeDraftSpecConfig:
+        apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
+        apply_draft_eplb_overrides = SpeculativeConfig.apply_draft_eplb_overrides
+        _apply_draft_eplb_override = SpeculativeConfig._apply_draft_eplb_override
+
+    spec_config = _FakeDraftSpecConfig()
+    spec_config.draft_model_config = draft_model_config
+    spec_config.draft_parallel_config = ParallelConfig(
+        tensor_parallel_size=2, distributed_executor_backend="mp"
+    )
+    spec_config.attention_backend = None
+    spec_config.moe_backend = None
+    spec_config.kv_cache_dtype = None
+    spec_config.draft_load_config = None
+    spec_config.draft_enable_eplb = False
+    spec_config.resolved_draft_num_redundant_experts = None
+
+    @dataclass(slots=True)
+    class _FakeAttentionConfig:
+        backend: object | None = None
+        use_non_causal: bool = False
+
+    @dataclass(slots=True)
+    class _FakeCacheConfig:
+        cache_dtype: str = "auto"
+        kv_cache_dtype_per_layer: dict[str, str] = field(default_factory=dict)
+
+    @dataclass(slots=True)
+    class _FakeVllmConfig:
+        parallel_config: ParallelConfig
+        speculative_config: object
+        attention_config: _FakeAttentionConfig = field(
+            default_factory=_FakeAttentionConfig
+        )
+        cache_config: _FakeCacheConfig = field(default_factory=_FakeCacheConfig)
+        load_config: LoadConfig = field(default_factory=LoadConfig)
+        quant_config: object | None = None
+
+    target_vllm_config = _FakeVllmConfig(
+        parallel_config=target_parallel,
+        speculative_config=spec_config,
+    )
+
+    class _Captured(Exception):
+        pass
+
+    captured: dict[str, object] = {}
+
+    def _fake_get_model(*, vllm_config, model_config):
+        captured["vllm_config"] = vllm_config
+        raise _Captured
+
+    monkeypatch.setattr("vllm.model_executor.model_loader.get_model", _fake_get_model)
+    monkeypatch.setattr(
+        "vllm.compilation.backends.set_model_tag",
+        lambda _: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.models.qwen3_dflash.dflash_has_any_non_causal",
+        lambda _: False,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.get_draft_load_config",
+        lambda _: LoadConfig(),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.models.utils.get_draft_quant_config",
+        lambda _: None,
+    )
+
+    import vllm.v1.worker.gpu.spec_decode.dspark.utils as dspark_utils
+
+    with pytest.raises(_Captured):
+        dspark_utils.load_dspark_model(object(), target_vllm_config)
+
+    draft_vllm_config = captured["vllm_config"]
+    assert draft_vllm_config.parallel_config.data_parallel_index == 1
+    assert target_vllm_config.parallel_config.data_parallel_index == 1
 
 
 def test_dspark_parallel_config_can_disable_draft_eplb():

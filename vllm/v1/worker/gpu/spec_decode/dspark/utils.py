@@ -134,6 +134,12 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             load_config=get_draft_load_config(vllm_config),
         )
     )
+    # `apply_draft_overrides()` can replace the parallel config again when it
+    # applies draft EPLB overrides. Restore the DP index on the final config so
+    # each DP replica keeps its own torch.compile cache directory.
+    draft_vllm_config.parallel_config.data_parallel_index = (
+        vllm_config.parallel_config.data_parallel_index
+    )
     # VllmConfig post-init restores the target's quant config because the target
     # config is retained for DSpark's target-layer metadata, so we must override it.
     draft_vllm_config.quant_config = get_draft_quant_config(vllm_config)
