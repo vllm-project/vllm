@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(),
     reason="AMD AttnRes requires ROCm",
 )
+attn_res_ops = importlib.import_module("vllm.models.kimi_k3.amd.ops.attn_res")
 
 
 def _randn_with_row_padding(*shape: int, padding: int = 0) -> torch.Tensor:
@@ -132,6 +134,103 @@ def test_amd_attn_res_batch_invariant(monkeypatch, num_blocks: int) -> None:
 
     assert isinstance(prefill, torch.Tensor) and isinstance(decode, torch.Tensor)
     torch.testing.assert_close(decode, prefill[:255], atol=0, rtol=0)
+
+
+BI_HIDDEN_SIZE = 7168
+BI_MAX_BLOCKS = 4
+BI_TARGETS = 5
+
+
+def _bi_inputs(num_tokens: int) -> dict[str, torch.Tensor]:
+    torch.manual_seed(0)
+    return dict(
+        prefix=_randn_with_row_padding(num_tokens, BI_HIDDEN_SIZE),
+        delta=0.3 * _randn_with_row_padding(num_tokens, BI_HIDDEN_SIZE),
+        blocks=_randn_with_row_padding(num_tokens, BI_MAX_BLOCKS, BI_HIDDEN_SIZE),
+        norm_weight=1 + 0.1 * _randn_with_row_padding(BI_HIDDEN_SIZE),
+        qk_weight=_randn_with_row_padding(BI_HIDDEN_SIZE) / BI_HIDDEN_SIZE**0.5,
+        output_norm_weight=1 + 0.1 * _randn_with_row_padding(BI_HIDDEN_SIZE),
+    )
+
+
+def _bi_run(
+    inputs: dict[str, torch.Tensor], rows: torch.Tensor, num_blocks: int
+) -> torch.Tensor:
+    # Indexing copies the rows, so the in-place delta add leaves inputs intact.
+    output = attn_res(
+        inputs["prefix"][rows],
+        inputs["delta"][rows],
+        inputs["blocks"][rows],
+        inputs["norm_weight"],
+        inputs["qk_weight"],
+        inputs["output_norm_weight"],
+        num_blocks,
+        -1,
+        1e-5,
+        1e-5,
+    )
+    assert isinstance(output, torch.Tensor)
+    return output
+
+
+@pytest.mark.parametrize("batch_size", [8, 64, 300, 1000])
+@pytest.mark.parametrize("num_blocks", range(BI_MAX_BLOCKS + 1))
+def test_amd_attn_res_batch_invariant_trailing_rows(
+    monkeypatch, num_blocks: int, batch_size: int
+) -> None:
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    inputs = _bi_inputs(batch_size + BI_TARGETS)
+    targets = torch.arange(BI_TARGETS, device="cuda")
+    others = torch.arange(BI_TARGETS, batch_size + BI_TARGETS, device="cuda")
+
+    alone = _bi_run(inputs, targets, num_blocks)
+    batched = _bi_run(inputs, torch.cat((others, targets)), num_blocks)
+
+    torch.testing.assert_close(batched[batch_size:], alone, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("num_blocks", range(BI_MAX_BLOCKS + 1))
+def test_amd_attn_res_batch_invariant_keeps_prefill_numerics(
+    monkeypatch, num_blocks: int
+) -> None:
+    inputs = _bi_inputs(1000)
+    rows = torch.arange(1000, device="cuda")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    default = _bi_run(inputs, rows, num_blocks)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    invariant = _bi_run(inputs, rows, num_blocks)
+
+    torch.testing.assert_close(invariant, default, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("gfx950", [False, True])
+@pytest.mark.parametrize("num_blocks", [0, 1, 4])
+def test_amd_attn_res_batch_invariant_launch_specialization(
+    monkeypatch, num_blocks: int, gfx950: bool
+) -> None:
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(attn_res_ops, "on_gfx950", lambda: gfx950)
+    launches: list[dict[str, object]] = []
+
+    class RecordingKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                keys = ("BLOCK_L", "num_warps", "LOOP_STAGES", "STREAM")
+                launches.append({key: kwargs[key] for key in keys})
+
+            return launch
+
+    monkeypatch.setattr(attn_res_ops, "_attn_res_kernel", RecordingKernel())
+    # CPU tensors: the kernel is never launched.
+    hidden_size = 128
+    weight = torch.ones(hidden_size, dtype=torch.bfloat16)
+    for num_tokens in (1, 255, 256, 1000):
+        prefix = torch.zeros(num_tokens, hidden_size, dtype=torch.bfloat16)
+        blocks = torch.zeros(num_tokens, num_blocks + 1, hidden_size).bfloat16()
+        attn_res(prefix, None, blocks, weight, weight, None, num_blocks, -1, 1e-5, 0.0)
+
+    assert len(launches) == 4
+    assert all(launch == launches[0] for launch in launches), launches
 
 
 @pytest.mark.parametrize(

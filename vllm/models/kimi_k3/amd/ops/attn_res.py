@@ -231,6 +231,9 @@ def attn_res(
             8,
             1,
         )
+    # STREAM only picks cache modifiers, which do not change bits. Batch
+    # invariance pins it so every batch size shares one specialization.
+    stream = on_gfx950() if envs.VLLM_BATCH_INVARIANT else is_prefill and on_gfx950()
     _attn_res_kernel[(num_tokens,)](
         prefix,
         delta,
@@ -257,7 +260,7 @@ def attn_res(
         BLOCK_L=block_l,
         BLOCK_D=triton.next_power_of_2(hidden_size),
         LOOP_STAGES=loop_stages,
-        STREAM=is_prefill and on_gfx950(),
+        STREAM=stream,
         num_warps=num_warps,
         num_stages=2,
     )
