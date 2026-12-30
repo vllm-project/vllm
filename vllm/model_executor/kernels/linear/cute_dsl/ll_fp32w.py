@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import logging
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -21,8 +20,6 @@ from ._ll_router_common import (
     use_pdl,
     validate_common_gemm_inputs,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def is_available() -> bool:

@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Correctness tests for the AMD Qwen4Exp hyper-connection kernels."""
 
+from dataclasses import dataclass
+
 import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.kernels.utils import opcheck
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.models.qwen4_exp.amd import hyperconnection  # noqa: F401
+from vllm.models.qwen4_exp.amd import hyperconnection
 from vllm.models.qwen4_exp.amd.ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -26,26 +27,56 @@ pytestmark = pytest.mark.skipif(
 )
 
 HC = 4
-HIDDEN_SIZE = 2560
-HYPER_HIDDEN_SIZE = HC * HIDDEN_SIZE
 EPS = 1e-6
-LORA_RANK = 320
-DOWN_N = LORA_RANK + HC + 12  # merged down+inject weight, 16-row padded
 NUM_TOKENS = [1, 17, 2048]
-# A [HIDDEN_SIZE] norm weight is shared by all streams; a [HYPER_HIDDEN_SIZE]
-# one is per branch (hc_per_branch_norm).
-NORM_SIZES = [HIDDEN_SIZE, HYPER_HIDDEN_SIZE]
+
+
+@dataclass(frozen=True)
+class Shape:
+    hidden: int
+    lora_rank: int
+
+    @property
+    def hyper(self) -> int:
+        return HC * self.hidden
+
+    @property
+    def down_n(self) -> int:
+        # merged down+inject weight, 16-row padded
+        return self.lora_rank + HC + (-(self.lora_rank + HC)) % 16
+
+
+# (hidden_size, hc_lowrank) of Qwen4Exp and Qwen4MoE.
+SHAPES = [Shape(2560, 320), Shape(2048, 256)]
+
+
+@pytest.fixture(params=SHAPES, ids=lambda s: f"h{s.hidden}")
+def shape(request: pytest.FixtureRequest) -> Shape:
+    return request.param
+
+
+def _norm_size(shape: Shape, per_branch: bool) -> int:
+    # A [hidden] norm weight is shared by all streams; a [HC * hidden] one is per
+    # branch (hc_per_branch_norm).
+    return shape.hyper if per_branch else shape.hidden
 
 
 def _randn(*shape: int) -> torch.Tensor:
     return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
 
 
+def _injection(shape: Shape, num_tokens: int) -> torch.Tensor:
+    # A column slice of the merged down+inject output, as in the model.
+    down = _randn(num_tokens, shape.down_n)
+    return down[:, shape.lora_rank : shape.lora_rank + HC]
+
+
 def _ref_grouped_gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    grouped = x.float().unflatten(-1, (HC, HIDDEN_SIZE))
+    hidden = x.shape[-1] // HC
+    grouped = x.float().unflatten(-1, (HC, hidden))
     variance = grouped.square().mean(-1, keepdim=True)
     normed = grouped * torch.rsqrt(variance + EPS)
-    weight = weight.float().reshape(-1, HIDDEN_SIZE)
+    weight = weight.float().reshape(-1, hidden)
     return (normed * (1.0 + weight)).flatten(-2).to(torch.bfloat16)
 
 
@@ -53,19 +84,19 @@ def _ref_hc_combine(
     residual: torch.Tensor, block_output: torch.Tensor, injection: torch.Tensor
 ) -> torch.Tensor:
     injection_weight = 2.0 * torch.sigmoid(injection.float() / HC)
-    expected = residual.float().unflatten(-1, (HC, HIDDEN_SIZE))
+    expected = residual.float().unflatten(-1, (HC, block_output.shape[-1]))
     expected = expected + block_output.float().unsqueeze(
         -2
     ) * injection_weight.unsqueeze(-1)
     return expected.flatten(-2).to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("norm_size", NORM_SIZES)
+@pytest.mark.parametrize("per_branch", [False, True])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-def test_grouped_gemma_rmsnorm(num_tokens: int, norm_size: int) -> None:
+def test_grouped_gemma_rmsnorm(shape: Shape, num_tokens: int, per_branch: bool) -> None:
     set_random_seed(0)
-    x = _randn(num_tokens, HYPER_HIDDEN_SIZE)
-    weight = _randn(norm_size)
+    x = _randn(num_tokens, shape.hyper)
+    weight = _randn(_norm_size(shape, per_branch))
 
     actual = grouped_gemma_rmsnorm(x, weight, EPS, HC)
 
@@ -73,10 +104,10 @@ def test_grouped_gemma_rmsnorm(num_tokens: int, norm_size: int) -> None:
 
 
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-def test_hc_silu(num_tokens: int) -> None:
+def test_hc_silu(shape: Shape, num_tokens: int) -> None:
     # lowrank is a column slice of the merged down+inject output, as in the model.
     set_random_seed(0)
-    lowrank = _randn(num_tokens, DOWN_N)[:, :LORA_RANK]
+    lowrank = _randn(num_tokens, shape.down_n)[:, : shape.lora_rank]
 
     actual = hc_silu(lowrank, HC)
 
@@ -85,27 +116,26 @@ def test_hc_silu(num_tokens: int) -> None:
 
 
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-def test_hc_gate_mix(num_tokens: int) -> None:
+def test_hc_gate_mix(shape: Shape, num_tokens: int) -> None:
     set_random_seed(0)
-    x = _randn(num_tokens, HYPER_HIDDEN_SIZE)
-    gate = _randn(num_tokens, HYPER_HIDDEN_SIZE)
+    x = _randn(num_tokens, shape.hyper)
+    gate = _randn(num_tokens, shape.hyper)
 
     actual = hc_gate_mix(x, gate, HC)
     expected = (
-        torch.sigmoid(gate.float().unflatten(-1, (HC, HIDDEN_SIZE)))
-        * x.float().unflatten(-1, (HC, HIDDEN_SIZE))
+        torch.sigmoid(gate.float().unflatten(-1, (HC, shape.hidden)))
+        * x.float().unflatten(-1, (HC, shape.hidden))
     ).mean(-2)
 
     torch.testing.assert_close(actual, expected.to(torch.bfloat16))
 
 
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-def test_hc_combine(num_tokens: int) -> None:
-    # injection is a column slice of the merged down+inject output, as in the model.
+def test_hc_combine(shape: Shape, num_tokens: int) -> None:
     set_random_seed(0)
-    block_output = _randn(num_tokens, HIDDEN_SIZE)
-    residual = _randn(num_tokens, HYPER_HIDDEN_SIZE)
-    injection = _randn(num_tokens, DOWN_N)[:, LORA_RANK : LORA_RANK + HC]
+    block_output = _randn(num_tokens, shape.hidden)
+    residual = _randn(num_tokens, shape.hyper)
+    injection = _injection(shape, num_tokens)
 
     actual = hc_combine(residual, block_output, injection, HC)
 
@@ -114,14 +144,14 @@ def test_hc_combine(num_tokens: int) -> None:
     )
 
 
-@pytest.mark.parametrize("norm_size", NORM_SIZES)
+@pytest.mark.parametrize("per_branch", [False, True])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-def test_hc_combine_norm(num_tokens: int, norm_size: int) -> None:
+def test_hc_combine_norm(shape: Shape, num_tokens: int, per_branch: bool) -> None:
     set_random_seed(0)
-    block_output = _randn(num_tokens, HIDDEN_SIZE)
-    residual = _randn(num_tokens, HYPER_HIDDEN_SIZE)
-    injection = _randn(num_tokens, DOWN_N)[:, LORA_RANK : LORA_RANK + HC]
-    weight = _randn(norm_size)
+    block_output = _randn(num_tokens, shape.hidden)
+    residual = _randn(num_tokens, shape.hyper)
+    injection = _injection(shape, num_tokens)
+    weight = _randn(_norm_size(shape, per_branch))
 
     actual, actual_norm = hc_combine_norm(
         residual, block_output, injection, weight, EPS, HC
@@ -154,13 +184,13 @@ def _assert_combine_and_mix_close(
     w_up: torch.Tensor,
 ) -> None:
     actual_out, actual_input, actual_injection = actual
+    hidden, lora_rank = block_output.shape[-1], w_up.shape[-1]
     expected = _ref_hc_combine(residual, block_output, injection)
     xn = _ref_grouped_gemma_rmsnorm(expected, norm_weight).float()
     down = xn @ w_down_inject.float().T
-    gate = F.silu(down[:, :LORA_RANK] / HC) @ w_up.float().T
+    gate = F.silu(down[:, :lora_rank] / HC) @ w_up.float().T
     expected_input = (
-        torch.sigmoid(gate.unflatten(-1, (HC, HIDDEN_SIZE)))
-        * xn.unflatten(-1, (HC, HIDDEN_SIZE))
+        torch.sigmoid(gate.unflatten(-1, (HC, hidden))) * xn.unflatten(-1, (HC, hidden))
     ).mean(-2)
     torch.testing.assert_close(actual_out, expected)
     torch.testing.assert_close(
@@ -168,7 +198,7 @@ def _assert_combine_and_mix_close(
     )
     torch.testing.assert_close(
         actual_injection,
-        down[:, LORA_RANK : LORA_RANK + HC].to(torch.bfloat16),
+        down[:, lora_rank : lora_rank + HC].to(torch.bfloat16),
         atol=3e-2,
         rtol=2e-2,
     )
@@ -176,25 +206,25 @@ def _assert_combine_and_mix_close(
 
 # Up to the cutoff (4) the op runs the two-stage skinny decode kernels; 5, 8 and
 # 64 run the Triton chain.
-@pytest.mark.parametrize("norm_size", NORM_SIZES)
+@pytest.mark.parametrize("per_branch", [False, True])
 @pytest.mark.parametrize("num_tokens", [1, 2, 3, 4, 5, 8, 64])
 def test_hc_two_stage_combine_and_mix(
-    aiter_enabled: None, num_tokens: int, norm_size: int
+    aiter_enabled: None, shape: Shape, num_tokens: int, per_branch: bool
 ) -> None:
     if not rocm_aiter_ops.is_hc_two_stage_enabled():
         pytest.skip("AITER FlyDSL two-stage HC kernels are not supported here")
     set_random_seed(0)
-    residual = _randn(num_tokens, HYPER_HIDDEN_SIZE)
-    block_output = _randn(num_tokens, HIDDEN_SIZE)
-    injection = _randn(num_tokens, DOWN_N)[:, LORA_RANK : LORA_RANK + HC]
-    norm_weight = _randn(norm_size)
-    w_down_inject = _randn(DOWN_N, HYPER_HIDDEN_SIZE) / HYPER_HIDDEN_SIZE**0.5
-    w_up = _randn(HYPER_HIDDEN_SIZE, LORA_RANK) / LORA_RANK**0.5
+    residual = _randn(num_tokens, shape.hyper)
+    block_output = _randn(num_tokens, shape.hidden)
+    injection = _injection(shape, num_tokens)
+    norm_weight = _randn(_norm_size(shape, per_branch))
+    w_down_inject = _randn(shape.down_n, shape.hyper) / shape.hyper**0.5
+    w_up = _randn(shape.hyper, shape.lora_rank) / shape.lora_rank**0.5
     w_down_inject_folded = rocm_aiter_ops.hc_fold_norm_weight(
         w_down_inject, norm_weight, HC
     )
     max_tokens = rocm_aiter_ops.hc_two_stage_max_tokens(
-        HYPER_HIDDEN_SIZE, DOWN_N, HC, LORA_RANK
+        shape.hyper, shape.down_n, HC, shape.lora_rank
     )
     assert max_tokens == rocm_aiter_ops._HC_TWO_STAGE_MAX_TOKENS
     args = (
@@ -207,16 +237,18 @@ def test_hc_two_stage_combine_and_mix(
         w_up,
         EPS,
         HC,
-        LORA_RANK,
+        shape.lora_rank,
         max_tokens,
     )
-    op = torch.ops.vllm.qwen4_exp_hc_two_stage_combine_and_mix
-
     _assert_combine_and_mix_close(
-        op(*args), residual, block_output, injection, norm_weight, w_down_inject, w_up
+        hyperconnection._hc_two_stage_combine_and_mix(*args),
+        residual,
+        block_output,
+        injection,
+        norm_weight,
+        w_down_inject,
+        w_up,
     )
-    if num_tokens in (2, 5):
-        opcheck(op, args)
 
 
 # Covers the module wiring: the norm fold in process_weights_after_loading and
@@ -227,6 +259,7 @@ def test_gated_residual_combine_and_mix(
     dist_init,
     aiter_enabled: None,
     monkeypatch: pytest.MonkeyPatch,
+    shape: Shape,
     num_tokens: int,
     hc_per_branch_norm: bool,
 ) -> None:
@@ -236,8 +269,8 @@ def test_gated_residual_combine_and_mix(
 
     config = HyperConnectionConfig(
         hc_count=HC,
-        hidden_size=HIDDEN_SIZE,
-        hc_lowrank=LORA_RANK,
+        hidden_size=shape.hidden,
+        hc_lowrank=shape.lora_rank,
         rms_norm_eps=EPS,
         hc_per_branch_norm=hc_per_branch_norm,
     )
@@ -252,10 +285,10 @@ def test_gated_residual_combine_and_mix(
     w_up = module.input_mix_weight_up.weight
     with torch.no_grad():
         norm_weight.copy_(_randn(norm_weight.numel()))
-        w_down_inject.copy_(_randn(DOWN_N, HYPER_HIDDEN_SIZE) / HYPER_HIDDEN_SIZE**0.5)
+        w_down_inject.copy_(_randn(shape.down_n, shape.hyper) / shape.hyper**0.5)
         # Checkpoints leave the 16-row alignment padding zero.
-        w_down_inject[LORA_RANK + HC :] = 0
-        w_up.copy_(_randn(HYPER_HIDDEN_SIZE, LORA_RANK) / LORA_RANK**0.5)
+        w_down_inject[shape.lora_rank + HC :] = 0
+        w_up.copy_(_randn(shape.hyper, shape.lora_rank) / shape.lora_rank**0.5)
     module.process_weights_after_loading()
 
     calls: list[int] = []
@@ -267,9 +300,9 @@ def test_gated_residual_combine_and_mix(
 
     monkeypatch.setattr(rocm_aiter_ops, "hc_two_stage_combine_and_mix", spy)
 
-    residual = _randn(num_tokens, HYPER_HIDDEN_SIZE)
-    block_output = _randn(num_tokens, HIDDEN_SIZE)
-    injection = _randn(num_tokens, DOWN_N)[:, LORA_RANK : LORA_RANK + HC]
+    residual = _randn(num_tokens, shape.hyper)
+    block_output = _randn(num_tokens, shape.hidden)
+    injection = _injection(shape, num_tokens)
     with torch.no_grad():
         actual = module.combine_and_mix(residual, block_output, injection)
 
@@ -310,7 +343,7 @@ def test_gated_residual_two_stage_needs_bf16(
     vllm_config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float16))
     monkeypatch.setattr(hyperconnection, "get_current_vllm_config", lambda: vllm_config)
     config = HyperConnectionConfig(
-        hc_count=HC, hidden_size=HIDDEN_SIZE, hc_lowrank=LORA_RANK, rms_norm_eps=EPS
+        hc_count=HC, hidden_size=2560, hc_lowrank=320, rms_norm_eps=EPS
     )
     with torch.device("cuda"):
         module = hyperconnection.GatedResidual(config)

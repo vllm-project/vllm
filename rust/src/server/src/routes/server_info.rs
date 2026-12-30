@@ -3,16 +3,15 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::error::ApiError;
 use crate::server_info::ServerInfoConfigFormat;
 use crate::state::AppState;
+use crate::utils::Json;
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,10 +45,6 @@ pub async fn server_info(
     params: Result<Query<ServerInfoParams>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(params) = params?;
-    Ok(
-        match state.server_info_response(params.config_format.into()) {
-            Some(response) => Json(response).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
-        },
-    )
+    let engine_core = state.engine_core().expect("route requires an engine-core connection");
+    Ok(Json(engine_core.server_info.response(params.config_format.into())).into_response())
 }

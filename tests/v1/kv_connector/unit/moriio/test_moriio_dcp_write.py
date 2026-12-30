@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MoRIIO WRITE into a decode instance with decode context parallelism (DCP)."""
 
+import contextlib
 import queue
 import threading
 from collections import OrderedDict
@@ -12,7 +13,10 @@ import msgspec
 import pytest
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio import (
+    moriio_connector,
+    moriio_engine,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
     HandshakeError,
@@ -47,6 +51,8 @@ from ..utils import make_moriio_writer
 pytestmark = pytest.mark.cpu_test
 
 BLOCK_SIZE = 64
+# A peer that shards every DCP-sharded layer of ours.
+PEER = SimpleNamespace(dcp_replicated_layers=[])
 NUM_BLOCKS = 24
 NOTIFY_PORT = 20000
 
@@ -211,8 +217,8 @@ def test_only_known_token_layouts_are_written_in_runs(specs, whole_block_layer):
     GLM-5, needs whole blocks, i.e. an interleave equal to the block size."""
     worker = _worker(0, 1, specs)
     for interleave in (1, 16):
-        assert worker._whole_block_dcp_layer(interleave) == whole_block_layer
-    assert worker._whole_block_dcp_layer(BLOCK_SIZE) is None
+        assert worker._whole_block_dcp_layer(interleave, PEER) == whole_block_layer
+    assert worker._whole_block_dcp_layer(BLOCK_SIZE, PEER) is None
 
 
 KDA = MambaSpec(
@@ -274,8 +280,8 @@ def test_handshake_accepts_each_model_at_its_interleaves(
     worker.layer_to_spec["not_transferred"] = GQA
     for interleave in (1, BLOCK_SIZE):
         kwargs = {
-            "non_mla_layer": worker._non_mla_dcp_layer(),
-            "whole_block_layer": worker._whole_block_dcp_layer(interleave),
+            "non_mla_layer": worker._non_mla_dcp_layer(PEER),
+            "whole_block_layer": worker._whole_block_dcp_layer(interleave, PEER),
         }
         if interleave in refused:
             with pytest.raises(ValueError, match=refused[interleave]):
@@ -531,21 +537,25 @@ def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:
     worker.world_size = 1 if is_producer else 2
     worker.use_mla = True
     worker._has_mamba = False
-    worker.layer_to_spec = {}
-    worker._transfer_layer_names = {f"mla{i}" for i in range(4)}
+    worker._single_kv_cache_group = True
+    worker.layer_to_spec = {f"mla{i}": SPECS["latent"] for i in range(4)}
+    worker._transfer_layer_names = set(worker.layer_to_spec)
     worker.moriio_config = SimpleNamespace(backend="xgmi", transfer_timeout=30.0)
     worker._moriio_handshake = handshake  # type: ignore[method-assign]
     worker._handshake_lock = threading.RLock()
     worker._handshake_initiation_executor = ThreadPoolExecutor(1)
     worker._handshake_futures = {}
     worker._eager_handshaked_engines = set()
+    worker._handshake_cooldowns = {}
     worker._remote_agents = {}
     worker.remote_moriio_metadata = {}
     worker.write_ready_flags = {}
     worker.load_ready_flag = {}
     worker._ready_requests = queue.Queue()
     worker._invalid_block_ids = set()
-    worker._reqs_to_send = {}
+    worker._failed_sync_recving = set()
+    worker._unzeroed_read_block_ids = set()
+    worker._failed_read_block_ids_to_zero = set()
     worker.tp_group = SimpleNamespace(cpu_group=None)
     worker.shutdown = lambda: None  # type: ignore[method-assign]
     return worker
@@ -654,6 +664,87 @@ def test_refused_write_handshake_fails_the_request_on_every_decode_rank(
     assert not writer.is_unconnected("t")
 
 
+def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
+    """Prefill TP4 -> decode TP2 of an MLA model whose drafter has 8 GQA KV
+    heads: one producer per decode rank writes, so half of the drafter's heads
+    would never arrive. The handshake refuses the decode, and the request's
+    first write tells it the transfer failed instead of the engine raising."""
+    peer = MoRIIOAgentMetadata(
+        engine_id="decode",
+        agent_metadata=b"",
+        kv_caches_base_addr=[],
+        num_blocks=NUM_BLOCKS,
+        block_len=0,
+        attn_backend_name="test",
+        tp_size=2,
+    )
+
+    @contextlib.contextmanager
+    def handshake_socket(_socket_type, _path):
+        frame = [b"", msgspec.msgpack.encode(peer)]
+        yield SimpleNamespace(send=lambda _m: None, recv_multipart=lambda: frame)
+
+    monkeypatch.setattr(moriio_connector, "zmq_ctx", handshake_socket)
+    worker = _handshake_worker(True, None)
+    del worker._moriio_handshake
+    handshake = worker._moriio_handshake
+    refusals = []
+
+    def recording_handshake(*args):
+        try:
+            return handshake(*args)
+        except Exception as e:
+            refusals.append(e)
+            raise
+
+    worker._moriio_handshake = recording_handshake  # type: ignore[method-assign]
+    worker.world_size = 4
+    worker.layer_to_spec["draft0"] = AttentionSpec(
+        block_size=BLOCK_SIZE, num_kv_heads=2, head_size=8, dtype=torch.uint8
+    )
+    worker._transfer_layer_names = set(worker.layer_to_spec)
+    worker.kv_caches = dict.fromkeys(worker.layer_to_spec)
+    worker.dcp_size, worker.cp_kv_cache_interleave_size = 1, 1
+    worker.block_size = BLOCK_SIZE
+    worker.sliding_window_reaches = []
+    wrapper = _wrapper()
+    sent = []
+
+    def send_notify(transfer_id, ip, port, message_type, message_fields=None):
+        sent.append((port, message_type))
+
+    wrapper.send_notify = send_notify  # type: ignore[method-assign]
+    worker.moriio_wrapper = wrapper
+    writer = worker._writer = make_moriio_writer(worker)
+    tasks = []
+
+    def write_blocks(req_id, meta, layer_name, kv_layer):
+        task = _write_task(layer_name, [5, 6], worker._write_tp_mapping(meta.tp_size))
+        task.dst_engine_id = meta.remote_engine_id
+        if writer.schedule_write(task):
+            tasks.append(task)
+
+    worker._write_blocks_for_req = write_blocks  # type: ignore[method-assign]
+    metadata = MoRIIOConnectorMetadata()
+    metadata.reqs_to_save["req"] = _req_meta("decode", tp_size=2)
+
+    for layer in worker.layer_to_spec:
+        worker.save_kv_layer(metadata, layer, kv_layer=None, attn_metadata=None)
+    worker._handshake_initiation_executor.shutdown()
+    (refusal,) = refusals
+    assert isinstance(refusal, HandshakeRefusedError)
+    assert "GQA layer draft0 of an MLA model has 8 KV heads" in str(refusal)
+    assert writer.is_unconnected("t")
+
+    wrapper.done_remote_allocate_req_dict["t"] = RemoteAllocInfo(
+        block_ids=[[7, 8]], decode_dp_rank=0
+    )
+    writer._execute_write_task(tasks[0])
+
+    assert sent == [(NOTIFY_PORT + get_port_offset(0, 0, 2), "write_failed")]
+    assert [ack.transfer_id for ack in wrapper.done_req_ids] == ["t"]
+
+
 def test_unconnected_fan_in_writer_tells_the_owning_rank_how_many_write():
     worker = _handshake_worker(True, _refuse)
     worker.tp_rank, worker.world_size, worker._has_mamba = 1, 2, True
@@ -695,16 +786,17 @@ VOTES = {"connected": 2, "refused": 1, "failed": 0}
         ("connected", "connected", False, "read"),
         ("refused", "connected", False, "fail"),
         ("connected", "refused", False, "fail"),
-        ("failed", "connected", False, "raise"),
-        ("refused", "refused", True, "raise"),
+        ("failed", "connected", False, "fail"),
+        ("refused", "refused", True, "recover"),
     ],
 )
 def test_read_refusal_fails_the_requests_on_every_tp_rank(
     monkeypatch, here, peer, has_mamba, outcome
 ):
     """A decode instance in READ mode fails the requests from a prefill
-    instance whose layout any TP rank refused, the same way on every rank,
-    and keeps running; any other handshake failure still fails the step."""
+    instance whose handshake any TP rank failed, refusals of its layout
+    included, the same way on every rank, and keeps running; with
+    recurrent state it still fails the step."""
 
     def handshake(*args):
         if here == "refused":
@@ -724,23 +816,29 @@ def test_read_refusal_fails_the_requests_on_every_tp_rank(
         (req_id, meta.local_block_ids)
     )
     worker._await_reads_issued_this_step = lambda: None  # type: ignore[method-assign]
+    worker._pop_done_transfers = set  # type: ignore[method-assign]
+    releases = []
+    worker._send_read_release = lambda transfer_id, host, ports: releases.append(  # type: ignore[method-assign]
+        (transfer_id, host)
+    )
     metadata = MoRIIOConnectorMetadata()
     metadata.reqs_to_recv["req"] = _req_meta("prefill", tp_size=2)
 
     if outcome == "raise":
-        with pytest.raises(HandshakeError, match="failing this step fast"):
+        with pytest.raises(HandshakeError, match="Eager MoRIIO handshake failed"):
             worker.start_load_kv(metadata)
     else:
         worker.start_load_kv(metadata)
     worker._handshake_initiation_executor.shutdown()
 
-    # A refused peer gets a read into no blocks, which only releases its blocks.
-    expected_reads = {"read": [("req", [[5, 6]])], "fail": [("req", [[]])]}
-    assert reads == expected_reads.get(outcome, [])
+    # A failed peer is not read; it is only asked to release its blocks.
+    assert reads == ([("req", [[5, 6]])] if outcome == "read" else [])
+    assert releases == ([("t", "prefill")] if outcome in ("fail", "recover") else [])
+    assert worker._failed_sync_recving == ({"req"} if outcome == "recover" else set())
     assert worker.get_block_ids_with_load_errors() == (
         {5, 6} if outcome == "fail" else set()
     )
-    # A refused peer is handshaked again for the next requests.
+    # Only a connected peer is marked as handshaked.
     assert worker._eager_handshaked_engines == (
         {"prefill:0"} if outcome == "read" else set()
     )

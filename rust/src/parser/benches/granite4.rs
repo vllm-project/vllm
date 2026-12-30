@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::hint::black_box;
 use std::time::Duration;
 
-use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use vllm_parser::tool::test_utils::{split_by_chars, test_tools};
-use vllm_parser::tool::{Granite4ToolParser, Tool, ToolParser};
+use vllm_parser::tool::{Granite4ToolParser, Tool, ToolParser, ToolParserContext};
 
 mod utils;
 use utils::{feed_parser, test_tokenizer};
@@ -27,7 +28,11 @@ fn object_args_fixture() -> String {
 }
 
 fn parser(tools: &[Tool]) -> Box<dyn ToolParser> {
-    Granite4ToolParser::create(tools, test_tokenizer()).expect("Granite4 parser should initialize")
+    Granite4ToolParser::create(ToolParserContext {
+        tools,
+        tokenizer: test_tokenizer(),
+    })
+    .expect("Granite4 parser should initialize")
 }
 
 fn run_stream_group(c: &mut Criterion, name: &str, tools: &[Tool], text: &str) {
