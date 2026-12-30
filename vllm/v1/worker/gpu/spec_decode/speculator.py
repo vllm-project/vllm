@@ -176,6 +176,18 @@ class DraftModelSpeculator(BaseSpeculator):
 
         assert vllm_config.speculative_config is not None
         self.speculative_config = vllm_config.speculative_config
+        if self.speculative_config.replicate_draft:
+            if not self.speculative_config.speculator_config.draft_has_own_vocab:
+                raise ValueError(
+                    "Only a standalone draft can use draft_tensor_parallel_size=1 "
+                    "with target TP > 1. Omit it to use the target TP size."
+                )
+            dcp = self.speculative_config.draft_decode_context_parallel_size
+            if (
+                dcp != 1
+                or self.speculative_config.draft_parallel_config.enable_expert_parallel
+            ):
+                raise ValueError("Replicated drafts need DCP=1 and EP disabled")
         self.method = self.speculative_config.method
         self.num_speculative_steps = self.speculative_config.num_speculative_tokens
         self.draft_model_config = self.speculative_config.draft_model_config
