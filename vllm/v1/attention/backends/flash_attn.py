@@ -781,8 +781,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     # For FA2, a graph is captured with max_query_len=1, (which is what we
     # capture by default for num_tokens <= max_num_seqs when there is no
     # spec-decode) then these graphs will not work for mixed prefill-decode
-    # (unlike FA3). This is due to FA2's special max_query_len=1 handling, see
-    # get_varlen_cudagraph_max_query_len.
+    # (unlike FA3). This is due to special max_query_len=1 packed-GQA handling
+    # in FA2.
     # In summary if we are running with spec decodes the graphs would
     # work for mixed prefill-decode and uniform-decode. But for non-spec decodes
     # the graphs would not work for mixed prefill-decode; sorta the inverse
@@ -813,31 +813,16 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         vllm_config: "VllmConfig",
         kv_cache_spec: "KVCacheSpec",
     ) -> int | None:
-        # Subclasses plan or decode differently and must declare their own bound.
-        if cls is not FlashAttentionMetadataBuilder:
-            return super().get_varlen_cudagraph_max_query_len(
-                vllm_config, kv_cache_spec
-            )
-        # build() splits DCP decode and prefill rows on host query lengths.
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
-            return None
+        # Subclasses plan or decode differently and must declare their own bound,
+        # and build() splits DCP rows on host query lengths.
         if (
-            cls.get_cudagraph_support(vllm_config, kv_cache_spec)
-            != AttentionCGSupport.UNIFORM_BATCH
-            or not isinstance(kv_cache_spec, AttentionSpec)
-            or get_flash_attn_version(
-                head_size=kv_cache_spec.head_size,
-                head_size_v=kv_cache_spec.head_size_v,
-            )
-            != 2
+            cls is not FlashAttentionMetadataBuilder
+            or vllm_config.parallel_config.decode_context_parallel_size > 1
+            or get_flash_attn_version() != 2
         ):
             return None
-        # FA2 special-cases max_seqlen_q == 1: it drops the causal mask (unless
-        # ALiBi) and, for GQA without a window or ALiBi, packs the query heads
-        # and ignores cu_seqlens_q. Otherwise it reads per-request offsets from
-        # the device cu_seqlens_q, and decode graphs are captured at the decode
-        # width, at least 2 with spec decoding, so they replay any decode batch
-        # up to that width.
+        # FA2 reads per-request offsets from the device cu_seqlens_q unless
+        # max_seqlen_q == 1, and these graphs are captured at the decode width.
         return max_decode_query_len(vllm_config)
 
     def _get_scheduler_metadata(
@@ -1053,8 +1038,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> FlashAttentionMetadata:
-        # Varlen decode graphs replay batches with other per-request lengths than
-        # the dummy batch, so the graph must not record a split of its requests.
+        # The graph replays batches whose per-request lengths differ from the
+        # dummy batch, so it must not record a split of the dummy requests.
         metadata = super().build_for_cudagraph_capture(common_attn_metadata)
         metadata.num_split_decodes = 0
         metadata.prefill_query_start_loc = None
@@ -1216,10 +1201,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             ) = split_decodes_and_prefills(common_attn_metadata, decode_threshold=1)
             if num_split_decodes and num_split_prefills:
                 assert num_split_decode_tokens == num_split_decodes
-                # Safe wrt CUDA graphs: build_for_cudagraph_capture drops the
-                # split. Host and device lengths agree here: they differ only if
-                # adaptive verification leaves the first request a draft, and
-                # then nothing is split.
+                # Safe wrt CUDA graphs: build_for_cudagraph_capture drops the split.
                 prefill_query_start_loc = (
                     query_start_loc[num_split_decodes:] - num_split_decodes
                 )

@@ -290,9 +290,7 @@ class Step5FlashAttentionMetadataBuilder(FlashAttentionMetadataBuilder):
 
 
 class Step5SplitKVMetadataBuilder(FlashAttentionMetadataBuilder):
-    """FlashAttention's builder for the split-KV backend. Its fused SWA decode
-    assumes uniform query lengths, so this subclass declares no varlen decode
-    cudagraph bound."""
+    """Declares no varlen decode bound: the fused SWA decode needs uniform lengths."""
 
 
 class Step5DSAMetadataBuilder(Step5FlashAttentionMetadataBuilder):

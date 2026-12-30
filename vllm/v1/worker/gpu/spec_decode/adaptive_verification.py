@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Adaptive verification for speculative decoding."""
+"""Adaptive verification for DSpark speculative decoding."""
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
