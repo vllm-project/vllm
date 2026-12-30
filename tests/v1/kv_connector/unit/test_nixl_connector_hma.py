@@ -18,6 +18,7 @@ from tests.v1.attention.utils import MockMambaBuilder
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
+    assert_kv_cache_empty,
 )
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig, set_current_vllm_config
@@ -1255,13 +1256,14 @@ def test_fewer_blocks_with_hma(monkeypatch, model_name, sw_size):
         engine_core_client = cast(Any, llm.llm_engine.engine_core)
         engine_core = engine_core_client.engine_core
         scheduler = engine_core.scheduler
-        kv_managers = scheduler.kv_cache_manager.coordinator.single_type_managers
-        # HMA enabled with FA + SWA groups
-        assert len(kv_managers) > 2
-        for kv_manager in kv_managers:
-            assert isinstance(kv_manager, (SlidingWindowManager, FullAttentionManager))
-        req_to_blocks = kv_managers[0].req_to_blocks
-        assert len(req_to_blocks) == 0
+        manager = scheduler.kv_cache_manager
+        groups = manager.kv_cache_config.kv_cache_groups
+        assert len(groups) > 2
+        for group in groups:
+            assert issubclass(
+                group.manager_cls, (SlidingWindowManager, FullAttentionManager)
+            )
+        assert_kv_cache_empty(manager)
 
         # Process some request with length exceeding the sliding window
         outputs = llm.generate(["hi" * 1401], sampling_params)

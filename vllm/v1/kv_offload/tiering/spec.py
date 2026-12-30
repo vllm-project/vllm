@@ -110,6 +110,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
+    # Secondary tiers store one copy per rank.
+    supports_per_group_layout = False
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
         "secondary_tiers",
@@ -564,9 +566,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             ):
                 logger.warning(
                     "Secondary-tier KV is only valid for engines with the same "
-                    "parallel configuration; sharing it across TP sizes needs "
-                    "canonical_layout=true in kv_connector_extra_config, "
-                    "parallelism-agnostic KV cache layers, and no PP, DCP or PCP."
+                    "parallel configuration; sharing it across TP and DCP sizes "
+                    "needs canonical_layout=true in kv_connector_extra_config, "
+                    "parallelism-agnostic KV cache layers, and no PP or PCP."
                 )
 
         return self._manager
