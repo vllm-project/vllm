@@ -19,7 +19,7 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
-from vllm.utils.import_utils import has_deep_symm_moe_tp
+from vllm.utils.import_utils import has_deepsymm
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
@@ -172,10 +172,10 @@ class DeepSymmSPMoE:
         """Bind the DeepSymm SPMoE manager and layer XPUExperts once ready."""
         if self._manager is not None:
             return
-        if not has_deep_symm_moe_tp():
+        if not has_deepsymm():
             raise ImportError(
                 f"{self.layer_name}: XPU sequence-parallel MoE requires "
-                "deep_symm.moe_tp (install DeepSymm from "
+                "deep_symm (install DeepSymm from "
                 "https://github.com/intel/DeepSymm)."
             )
         self._check_supported()

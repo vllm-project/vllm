@@ -13,12 +13,12 @@ import torch.nn.functional as F
 
 from tests.utils import init_test_distributed_environment, multi_gpu_test
 from vllm.platforms import current_platform
-from vllm.utils.import_utils import has_deep_symm_moe_tp
+from vllm.utils.import_utils import has_deepsymm
 from vllm.utils.network_utils import get_open_port
 
 _SKIP_NO_XPU_DEEPSYMM = pytest.mark.skipif(
-    not (current_platform.is_xpu() and has_deep_symm_moe_tp()),
-    reason="Requires XPU and deep_symm.moe_tp.",
+    not (current_platform.is_xpu() and has_deepsymm()),
+    reason="Requires XPU and deep_symm.",
 )
 
 NUM_EXPERTS = 8

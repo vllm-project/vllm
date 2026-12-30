@@ -57,6 +57,6 @@ steps:
   - vllm/model_executor/layers/fused_moe/experts/xpu_moe.py
   - vllm/models/common/xpu/sp_moe.py
   - vllm/utils/import_utils.py
-  - tests/models/common/test_xpu_sp_moe.py
+  - tests/models/common/xpu/test_sp_moe.py
   commands:
-    - pytest -v -s tests/models/common/test_xpu_sp_moe.py
+    - pytest -v -s tests/models/common/xpu/test_sp_moe.py
