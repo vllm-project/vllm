@@ -15,11 +15,13 @@ from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 
 from vllm import envs
+from vllm.engine.protocol import StreamingInput
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsTranscription
+from vllm.renderers.inputs.preprocess import extract_prompt_len
 
 from .protocol import (
     ErrorEvent,
@@ -228,6 +230,17 @@ class RealtimeConnection:
         prompt_token_ids_len: int = 0
         completion_tokens_len: int = 0
 
+        async def count_prompt_tokens() -> AsyncGenerator[StreamingInput, None]:
+            # Each input chunk adds its prompt to the session, so
+            # `output.prompt_token_ids` grows with every chunk and also holds
+            # earlier output tokens. Count what the chunks themselves carry.
+            nonlocal prompt_token_ids_len
+            async for streaming_input in streaming_input_gen:
+                prompt_token_ids_len += extract_prompt_len(
+                    self.serving.model_config, streaming_input.prompt
+                )
+                yield streaming_input
+
         try:
             # Create sampling params
             from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -243,7 +256,7 @@ class RealtimeConnection:
             # The engine will consume audio chunks as they arrive and
             # stream back transcription results incrementally
             result_gen = self.serving.engine_client.generate(
-                prompt=streaming_input_gen,
+                prompt=count_prompt_tokens(),
                 sampling_params=sampling_params,
                 request_id=request_id,
             )
@@ -251,9 +264,6 @@ class RealtimeConnection:
             # Stream results back to client as they're generated
             async for output in result_gen:
                 if output.outputs and len(output.outputs) > 0:
-                    if not prompt_token_ids_len and output.prompt_token_ids:
-                        prompt_token_ids_len = len(output.prompt_token_ids)
-
                     delta = output.outputs[0].text
                     full_text += delta
 
