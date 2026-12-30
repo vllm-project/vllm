@@ -6,7 +6,6 @@ mod features;
 mod types;
 mod validate;
 
-use std::collections::HashMap;
 use std::result::Result;
 use std::sync::Arc;
 
@@ -15,6 +14,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
+use indexmap::IndexMap;
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, error, info};
 use vllm_chat::multimodal::{MultimodalInput, RawMedia};
@@ -66,6 +66,9 @@ pub async fn generate(
     let request_context =
         resolve_request_context(&headers, "generate-tokens-", body.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(body.model.as_deref()).await;
+    lora_resolution.model_names.check(body.model.as_deref())?;
+    validate::validate_prompt_features(&body, &state.chat)?;
+    validate_request(&body)?;
 
     let mut media = MultimodalInput::default();
     if let Some(features) = body.features.take() {
@@ -91,6 +94,12 @@ pub async fn generate(
             };
             ApiError::invalid_request(format!("{context}: {}", e.as_report()), Some(param))
         })?;
+    let prompt_features = body
+        .return_prompt_features
+        .then(|| {
+            MultiModalFeatures::from_prompt_features(mm_features.as_deref().unwrap_or_default())
+        })
+        .transpose()?;
     let mm_info = body
         .return_token_ids
         .unwrap_or(false)
@@ -192,7 +201,9 @@ pub async fn generate(
             })
             .collect::<Result<Vec<_>, _>>()
     })?;
-    Ok(Json(merge_choice_responses(responses)).into_response())
+    let mut response = merge_choice_responses(responses);
+    response.features = prompt_features;
+    Ok(Json(response).into_response())
 }
 
 impl ChoiceResponse for GenerateResponse {
@@ -521,6 +532,7 @@ fn collect_generate(
         prompt_token_ids: return_token_ids.then(|| collected.prompt_token_ids.to_vec()),
         mm_placeholders,
         mm_hashes,
+        features: None,
         kv_transfer_params: collected.kv_transfer_params,
         ec_transfer_params: collected.ec_transfer_params,
         metrics: collected.spec_decode_metrics.map(|metrics| PerRequestMetrics {
@@ -537,7 +549,7 @@ fn extract_mm_response_info(features: Option<&[MmFeatureSpec]>) -> Option<MmResp
         return None;
     }
 
-    let mut by_modality = HashMap::<&str, Vec<(PlaceholderRangeInfo, &str)>>::new();
+    let mut by_modality = IndexMap::<&str, Vec<(PlaceholderRangeInfo, &str)>>::new();
     for feature in features {
         by_modality.entry(feature.modality.as_str()).or_default().push((
             PlaceholderRangeInfo {

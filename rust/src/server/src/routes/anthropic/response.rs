@@ -44,7 +44,9 @@ impl AnthropicError {
             ApiError::PayloadTooLarge { .. } => ErrorType::RequestTooLarge,
             ApiError::ModelNotFound { .. } | ApiError::NotFound { .. } => ErrorType::NotFoundError,
             ApiError::ServiceUnavailable { .. } => ErrorType::OverloadedError,
-            ApiError::ServerError { .. } => ErrorType::ApiError,
+            ApiError::ServerError { .. } | ApiError::MediaFragmentUnsupported => {
+                ErrorType::ApiError
+            }
         };
         ErrorResponse {
             error: ErrorDetail { kind, message },

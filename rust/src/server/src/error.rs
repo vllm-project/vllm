@@ -54,6 +54,8 @@ pub enum ApiError {
         message: String,
         param: Option<&'static str>,
     },
+    /// A fan-out coordinator can retry the full prompt on one encoder.
+    MediaFragmentUnsupported,
     /// An unexpected internal failure happened before streaming started.
     ServerError { message: String },
     /// The engine rejected the request with a retryable error.
@@ -69,6 +71,7 @@ impl ApiError {
             Self::Conflict { .. } => StatusCode::CONFLICT,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnprocessableEntity { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::MediaFragmentUnsupported => StatusCode::NOT_IMPLEMENTED,
             Self::ServerError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::JsonParseError { .. } | Self::InvalidQuery { .. } => StatusCode::BAD_REQUEST,
             Self::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
@@ -120,6 +123,11 @@ impl ApiError {
                 "UnprocessableEntityError",
                 message.clone(),
                 param.map(str::to_string),
+            ),
+            Self::MediaFragmentUnsupported => (
+                "MediaFragmentUnsupported",
+                "This request cannot be encoded as an independent media fragment.".to_string(),
+                None,
             ),
             Self::ServerError { message } => ("InternalServerError", message.clone(), None),
             Self::ServiceUnavailable { message } => {

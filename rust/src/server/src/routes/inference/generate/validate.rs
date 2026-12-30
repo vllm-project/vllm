@@ -1,11 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use vllm_chat::ChatLlm;
 use vllm_llm::LlmInfo;
 use vllm_text::TextDecodeOptions;
 
 use super::types::{GenerateOutputMode, GenerateRequest};
 use crate::error::{ApiError, bail_invalid_request};
+
+pub(super) fn validate_prompt_features(
+    request: &GenerateRequest,
+    chat: &ChatLlm,
+) -> Result<(), ApiError> {
+    if request.return_prompt_features
+        && (request.stream
+            || request.content_parts.as_ref().is_none_or(Vec::is_empty)
+            || request.features.is_some()
+            || !chat.supports_multimodal())
+    {
+        bail_invalid_request!(
+            param = "return_prompt_features",
+            "return_prompt_features requires a non-streaming request with raw content_parts \
+             only and a decoder-only multimodal model."
+        );
+    }
+    Ok(())
+}
 
 /// Validate raw token-generate protocol invariants and reject unimplemented
 /// request fields.
@@ -117,6 +137,23 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> 
             param = "trace_decode_token_ids",
             "trace_decode_token_ids is not supported."
         );
+    }
+    for (name, kwargs) in [
+        ("mm_processor_kwargs", &request.mm_processor_kwargs),
+        ("media_io_kwargs", &request.media_io_kwargs),
+    ] {
+        if kwargs.as_ref().is_some_and(|kwargs| !kwargs.is_empty()) {
+            bail_invalid_request!(param = name, "{name} is not supported.");
+        }
+    }
+    if request.encode_media_fragment.is_some() {
+        if !request.return_prompt_features {
+            bail_invalid_request!(
+                param = "encode_media_fragment",
+                "encode_media_fragment requires return_prompt_features."
+            );
+        }
+        return Err(ApiError::MediaFragmentUnsupported);
     }
 
     Ok(())

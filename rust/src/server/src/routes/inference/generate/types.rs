@@ -3,10 +3,13 @@
 
 use std::collections::HashMap;
 
+use indexmap::IndexMap;
 use llm_multimodal::MediaContentPart;
-use serde::{Deserialize, Serialize};
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use serde_with::DefaultOnNull;
+use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::output::{AuxObject, StopReason};
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_llm::WeightVersionSpan;
@@ -80,10 +83,18 @@ pub struct GenerateRequest {
     /// placeholders. With `features`, these placeholders must follow the last
     /// `features` range, which is left as is.
     pub content_parts: Option<Vec<MediaContentPart>>,
+    // Parse these unsupported options so validation can reject them explicitly.
+    pub mm_processor_kwargs: Option<HashMap<String, Value>>,
+    pub media_io_kwargs: Option<HashMap<String, Value>>,
+    #[serde(default, deserialize_with = "deserialize_media_fragment")]
+    pub encode_media_fragment: Option<MmModality>,
     /// Multimodal items already preprocessed by render, aligned with the
     /// expanded placeholders in `token_ids`.
     pub features: Option<MultiModalFeatures>,
     pub return_token_ids: Option<bool>,
+    /// Return the expanded prompt and metadata-only features for an EC consumer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_prompt_features: bool,
     pub output_mode: Option<GenerateOutputMode>,
     /// Whether reasoning has ended before the first generated token, as
     /// resolved by `/render`. `true` applies structured outputs from the first
@@ -94,6 +105,15 @@ pub struct GenerateRequest {
     pub reasoning_parser_kwargs: Option<ReasoningParserKwargs>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+// Read a string first so non-string values produce a field-level schema error.
+fn deserialize_media_fragment<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<MmModality>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|value| MmModality::deserialize(value.into_deserializer()))
+        .transpose()
 }
 
 /// Response level of the generate API, mirroring Python's `OutputMode`.
@@ -199,6 +219,8 @@ pub(super) struct GenerateResponse {
     pub prompt_token_ids: Option<Vec<u32>>,
     pub mm_placeholders: Option<MultiModalPlaceholders>,
     pub mm_hashes: Option<MultiModalHashes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub features: Option<MultiModalFeatures>,
     pub kv_transfer_params: Option<Value>,
     pub ec_transfer_params: Option<Value>,
     pub metrics: Option<PerRequestMetrics<SpeculativeDecodingMetrics>>,
@@ -209,10 +231,10 @@ pub(super) struct PerRequestMetrics<T> {
     pub speculative_decoding: T,
 }
 
-pub(super) type MultiModalPlaceholders = HashMap<String, Vec<PlaceholderRangeInfo>>;
+pub(super) type MultiModalPlaceholders = IndexMap<String, Vec<PlaceholderRangeInfo>>;
 
 /// Per-modality processor cache keys, parallel to [`MultiModalPlaceholders`].
-pub(super) type MultiModalHashes = HashMap<String, Vec<String>>;
+pub(super) type MultiModalHashes = IndexMap<String, Vec<String>>;
 
 /// The multimodal prompt layout a response echoes back, so a caller can send
 /// the items again as `features` without `kwargs_data`.

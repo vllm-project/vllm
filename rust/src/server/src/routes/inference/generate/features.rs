@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Render-time multimodal features passed from render to generate.
-
-use std::collections::HashMap;
+//! Multimodal features passed from render or an encoder to generate.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use thiserror_ext::AsReport as _;
 use vllm_engine_core_client::protocol::multimodal::{
@@ -18,6 +17,9 @@ use super::types::PlaceholderRangeInfo;
 use crate::error::{ApiError, bail_invalid_request, server_error};
 use crate::mm_wire;
 
+/// Modality order breaks ties when the consumer sorts shared spans by offset.
+type ModalityItems<T> = IndexMap<MmModality, Vec<T>>;
+
 /// Mirrors the Python vLLM `MultiModalFeatures` class.
 ///
 /// Each modality maps to parallel lists, one entry per item in placeholder
@@ -28,21 +30,22 @@ use crate::mm_wire;
 pub struct MultiModalFeatures {
     /// Item identifiers: the request's `uuid` for the item tagged `uuid:`,
     /// else its content hash tagged `content:`.
-    pub mm_hashes: HashMap<MmModality, Vec<String>>,
-    pub mm_placeholders: HashMap<MmModality, Vec<PlaceholderRangeInfo>>,
+    pub mm_hashes: ModalityItems<String>,
+    pub mm_placeholders: ModalityItems<PlaceholderRangeInfo>,
     /// Base64-encoded MessagePack `MultiModalKwargsItem`s. Render sets it only
     /// for `mm_payload: "tensors"`.
     #[serialize_always]
-    pub kwargs_data: Option<HashMap<MmModality, Vec<Option<String>>>>,
+    pub kwargs_data: Option<ModalityItems<Option<String>>>,
     /// Each item's `keep_on_cpu` fields, encoded like `kwargs_data`, which
     /// prefill still needs when the embeddings arrive through the EC
-    /// connector. Unset for `mm_payload: "none"` or when a modality has none.
+    /// connector. Render sets this to `null` for `mm_payload: "none"` or when
+    /// a modality has none. An encoder retains items with empty maps.
     #[serialize_always]
-    pub mm_metadata: Option<HashMap<MmModality, Vec<Option<String>>>>,
+    pub mm_metadata: Option<ModalityItems<Option<String>>>,
     /// Python's object-store references to processed tensors, which the Rust
     /// frontend does not load (it refuses `--mm-tensor-refs-config`). Modeled
     /// only so that a reference is rejected instead of ignored.
-    pub kwargs_refs: Option<HashMap<MmModality, Vec<Option<serde_json::Value>>>>,
+    pub kwargs_refs: Option<ModalityItems<Option<serde_json::Value>>>,
 }
 
 /// Which multimodal payload render returns, mirroring Python's `MMPayload`.
@@ -66,10 +69,31 @@ impl MultiModalFeatures {
         features: MmFeatures,
         payload: MmPayload,
     ) -> Result<Self, ApiError> {
-        let mut mm_hashes = HashMap::<_, Vec<_>>::new();
-        let mut mm_placeholders = HashMap::<_, Vec<_>>::new();
-        let mut kwargs_data = (payload == MmPayload::Tensors).then(HashMap::<_, Vec<_>>::new);
-        let mut mm_metadata = (payload != MmPayload::None).then(HashMap::<_, Vec<_>>::new);
+        Self::from_items(features, payload, |mut data| {
+            data.retain(|_, elem| elem.field.keep_on_cpu());
+            (!data.is_empty()).then_some(data)
+        })
+    }
+
+    /// An empty map tells the EC consumer the item needs no CPU fields.
+    /// A missing item would require a processor cache lookup.
+    pub(super) fn from_prompt_features(features: &[MmFeatureSpec]) -> Result<Self, ApiError> {
+        Self::from_items(
+            features.iter().map(MmFeatureSpec::cpu_subset),
+            MmPayload::Metadata,
+            Some,
+        )
+    }
+
+    fn from_items(
+        features: impl IntoIterator<Item = MmFeatureSpec>,
+        payload: MmPayload,
+        metadata_for: impl Fn(MmKwargsItem) -> Option<MmKwargsItem>,
+    ) -> Result<Self, ApiError> {
+        let mut mm_hashes = ModalityItems::new();
+        let mut mm_placeholders = ModalityItems::new();
+        let mut kwargs_data = (payload == MmPayload::Tensors).then(ModalityItems::new);
+        let mut mm_metadata = (payload != MmPayload::None).then(ModalityItems::new);
         for feature in features {
             let modality = feature.modality;
             let position = feature.mm_position;
@@ -84,18 +108,14 @@ impl MultiModalFeatures {
                     .transpose()
                     .map_err(|error| server_error!("{error}"))?,
             });
-            if let Some(mm_metadata) = &mut mm_metadata {
-                let metadata = feature
-                    .data
-                    .as_ref()
-                    .and_then(metadata_kwargs)
-                    .map(|metadata| encode_kwargs(&metadata))
-                    .transpose()?;
-                mm_metadata.entry(modality).or_default().push(metadata);
-            }
             if let Some(kwargs_data) = &mut kwargs_data {
-                let data = feature.data.map(|data| encode_kwargs(&data)).transpose()?;
+                let data = feature.data.as_ref().map(encode_kwargs).transpose()?;
                 kwargs_data.entry(modality).or_default().push(data);
+            }
+            if let Some(mm_metadata) = &mut mm_metadata {
+                let metadata = feature.data.and_then(&metadata_for);
+                let encoded = metadata.as_ref().map(encode_kwargs).transpose()?;
+                mm_metadata.entry(modality).or_default().push(encoded);
             }
         }
         let mm_metadata = mm_metadata
@@ -131,7 +151,7 @@ impl MultiModalFeatures {
             mut mm_metadata,
             kwargs_refs,
         } = self;
-        if kwargs_refs.iter().flat_map(HashMap::values).flatten().any(Option::is_some) {
+        if kwargs_refs.iter().flat_map(IndexMap::values).flatten().any(Option::is_some) {
             bail_invalid_request!(
                 param = "features",
                 "features.kwargs_refs is not supported; send kwargs_data or mm_metadata instead."
@@ -143,7 +163,7 @@ impl MultiModalFeatures {
                 "features.kwargs_data or mm_metadata is required; cache-only multimodal features are not supported."
             );
         }
-        let covers_hashes = |items: &Option<HashMap<MmModality, Vec<Option<String>>>>| {
+        let covers_hashes = |items: &Option<ModalityItems<Option<String>>>| {
             items.as_ref().is_none_or(|items| items.len() == mm_hashes.len())
         };
         if mm_placeholders.len() != mm_hashes.len()
@@ -158,7 +178,7 @@ impl MultiModalFeatures {
 
         let mut features = Vec::new();
         for (modality, hashes) in mm_hashes {
-            let placeholders = mm_placeholders.remove(&modality);
+            let placeholders = mm_placeholders.swap_remove(&modality);
             let kwargs_items = take_items(&mut kwargs_data, modality, hashes.len());
             let metadata_items = take_items(&mut mm_metadata, modality, hashes.len());
             let (Some(placeholders), Some(kwargs_items), Some(metadata_items)) =
@@ -228,23 +248,14 @@ impl MultiModalFeatures {
 }
 
 fn take_items(
-    items: &mut Option<HashMap<MmModality, Vec<Option<String>>>>,
+    items: &mut Option<ModalityItems<Option<String>>>,
     modality: MmModality,
     n: usize,
 ) -> Option<Vec<Option<String>>> {
     match items {
-        Some(items) => items.remove(&modality),
+        Some(items) => items.swap_remove(&modality),
         None => Some(vec![None; n]),
     }
-}
-
-fn metadata_kwargs(item: &MmKwargsItem) -> Option<MmKwargsItem> {
-    let metadata: MmKwargsItem = item
-        .iter()
-        .filter(|(_, elem)| elem.field.keep_on_cpu())
-        .map(|(key, elem)| (key.clone(), elem.clone()))
-        .collect();
-    (!metadata.is_empty()).then_some(metadata)
 }
 
 fn encode_kwargs(item: &MmKwargsItem) -> Result<String, ApiError> {
@@ -355,6 +366,21 @@ mod tests {
         let decoded: MultiModalFeatures = serde_json::from_value(json).unwrap();
 
         assert_eq!(decoded.into_prepared().unwrap(), prepared);
+    }
+
+    #[test]
+    fn prompt_features_preserve_shared_spans_and_parallel_metadata() {
+        let prepared = [
+            feature(MmModality::Video, 1, Some(vec![true, false])),
+            feature(MmModality::Audio, 1, Some(vec![false, true])),
+            metadata_feature(MmModality::Image, 4, true),
+            metadata_feature(MmModality::Image, 7, false),
+        ];
+        let features = MultiModalFeatures::from_prompt_features(&prepared).unwrap();
+        let wire = serde_json::to_vec(&features).unwrap();
+        let decoded: MultiModalFeatures = serde_json::from_slice(&wire).unwrap();
+        let expected: Vec<_> = prepared.iter().map(MmFeatureSpec::cpu_subset).collect();
+        assert_eq!(decoded.into_prepared().unwrap(), expected);
     }
 
     #[test]
