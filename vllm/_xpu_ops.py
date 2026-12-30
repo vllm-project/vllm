@@ -1604,6 +1604,8 @@ class xpu_ops:
         mask_mod: Callable | None = None,
         aux_tensors: list | None = None,
         is_mix_batch: bool = True,
+        bidir_range: torch.Tensor | None = None,
+        bidir_clamp: bool = False,
         **kwargs,
     ):
         assert cu_seqlens_k is not None or seqused_k is not None, (
@@ -1655,6 +1657,8 @@ class xpu_ops:
             v_descale=v_descale,
             dynamic_causal=dynamic_causal,
             is_mix_batch=is_mix_batch,
+            bidir_range=bidir_range,
+            bidir_clamp=bidir_clamp,
         )
 
     @staticmethod
@@ -1718,7 +1722,7 @@ class xpu_ops:
         return _mhc_pre(*args)
 
     @staticmethod
-    def mhc_pre_delayed(  # unref: ignore[unused-method]
+    def mhc_pre_delayed(
         residual: torch.Tensor,
         fn: torch.Tensor,
         hc_scale: torch.Tensor,
@@ -1749,7 +1753,7 @@ class xpu_ops:
         )
 
     @staticmethod
-    def mhc_fused_post_pre_delayed(  # unref: ignore[unused-method]
+    def mhc_fused_post_pre_delayed(
         x: torch.Tensor,
         residual: torch.Tensor,
         post_layer_mix: torch.Tensor,

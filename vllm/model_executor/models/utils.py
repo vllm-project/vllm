@@ -855,13 +855,16 @@ class DeepStackEmbeddingMixin:
     visual_dim: int
     multiscale_dim: int
     deepstack_num_level: int
+    deepstack_input_embeds: list[torch.Tensor]
+    deepstack_input_embeds_num_tokens: int
 
-    def _compute_deepstack_embeds(
+    def _resize_deepstack_input_embeds(self, num_tokens: int) -> None:
+        raise NotImplementedError
+
+    def _split_deepstack_embeds(
         self,
-        inputs_embeds: torch.Tensor,
         multimodal_embeddings: MultiModalEmbeddings,
-        is_multimodal: torch.Tensor,
-    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
+    ) -> tuple[MultiModalEmbeddings, list[torch.Tensor]]:
         main_embeds = []
         multiscale_embeds = []
         for embed in multimodal_embeddings:
@@ -875,6 +878,49 @@ class DeepStackEmbeddingMixin:
                 )
             main_embeds.append(main)
             multiscale_embeds.append(multiscale)
+        return main_embeds, multiscale_embeds
+
+    def _merge_deepstack_embeds(
+        self,
+        num_tokens: int,
+        multimodal_embeddings: MultiModalEmbeddings,
+        is_multimodal: torch.Tensor,
+    ) -> MultiModalEmbeddings:
+        """Split off main embeddings and write residuals into buffers."""
+        main_embeds, multiscale_embeds = self._split_deepstack_embeds(
+            multimodal_embeddings
+        )
+        buffers = getattr(self, "deepstack_input_embeds", None)
+        if not buffers:
+            return main_embeds
+        if num_tokens > buffers[0].size(0):
+            self._resize_deepstack_input_embeds(num_tokens)
+            buffers = self.deepstack_input_embeds
+        self.deepstack_input_embeds_num_tokens = num_tokens
+        for level, buffer in enumerate(buffers):
+            start = level * self.visual_dim
+            level_embeds = [
+                embed[..., start : start + self.visual_dim]
+                for embed in multiscale_embeds
+            ]
+            _merge_multimodal_embeddings(
+                inputs_embeds=buffer[:num_tokens],
+                multimodal_embeddings=(
+                    level_embeds[0] if len(level_embeds) == 1 else level_embeds
+                ),
+                is_multimodal=is_multimodal,
+            )
+        return main_embeds
+
+    def _compute_deepstack_embeds(
+        self,
+        inputs_embeds: torch.Tensor,
+        multimodal_embeddings: MultiModalEmbeddings,
+        is_multimodal: torch.Tensor,
+    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
+        main_embeds, multiscale_embeds = self._split_deepstack_embeds(
+            multimodal_embeddings
+        )
 
         deepstack_input_embeds = inputs_embeds.new_zeros(
             inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
