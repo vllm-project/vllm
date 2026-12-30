@@ -493,17 +493,18 @@ def test_terminal_cancel_after_refresh_blocks_retry(live_consumer, follower):
         assert mgr.complete("writer", writer["reservation_id"]) == (True, True)
 
 
-def test_stale_cancel_after_refresh_allows_retry(live_consumer):
+def test_refresh_is_idempotent_and_rejects_stale_ids(live_consumer):
     c = live_consumer
     mgr = c.worker._reservations
     res = c.client.request(c.addr, _reserve_payload("t", "h"))
     rid = res["reservation_id"]
     assert mgr.cancel("t", rid, abandon=True, refresh=True)
     assert not mgr.cancel("t", "stale")
-    assert not mgr.cancel("t", rid, abandon=True, refresh=True)
+    assert mgr.cancel("t", rid, abandon=True, refresh=True)
     retry = _reserve_and_complete(c.client, c.addr, "t", "h")
     assert retry["write"] is True
     assert retry["reservation_id"] != rid
+    assert not mgr.cancel("t", rid, abandon=True, refresh=True)
     assert not mgr.cancel("t", rid)
 
 

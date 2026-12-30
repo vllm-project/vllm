@@ -363,6 +363,8 @@ class ConsumerReservationManager:
                 self._reap_tombstones(time.monotonic())
                 return True
             if refresh:
+                if abandon and record.state is ConsumerReservationState.EXPIRED:
+                    return True
                 if not abandon or record.state not in _WRITER_OWNED_STATES:
                     return False
                 terminal = ConsumerReservationState.EXPIRED
