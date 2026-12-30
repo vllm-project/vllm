@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import lru_cache
+import inspect
+import os
 from typing import Any
 
 import torch
@@ -25,6 +28,35 @@ from vllm.utils.flashinfer import (
     flashinfer_convert_sf_to_mma_layout,
     has_flashinfer_b12x_moe,
 )
+
+# (B12xMoEWrapper.__init__ kwarg, public attr, private fallback attr)
+_B12X_SHARED_BUFFER_FIELDS = (
+    ("shared_static_workspace", "static_workspace", "_static_workspace"),
+    ("shared_dynamic_workspace", "dynamic_workspace", "_dynamic_workspace"),
+    ("shared_output", "output", "_moe_output"),
+)
+
+
+@lru_cache(maxsize=1)
+def _b12x_supports_shared_workspaces() -> bool:
+    from flashinfer.fused_moe import B12xMoEWrapper
+
+    try:
+        params = inspect.signature(B12xMoEWrapper.__init__).parameters
+    except (TypeError, ValueError):
+        return False
+    return all(kwarg in params for kwarg, _, _ in _B12X_SHARED_BUFFER_FIELDS)
+
+
+def _extract_shared_workspace_kwargs(wrapper: Any) -> dict[str, Any]:
+    shared: dict[str, Any] = {}
+    for kwarg, pub_attr, priv_attr in _B12X_SHARED_BUFFER_FIELDS:
+        val = getattr(wrapper, pub_attr, None)
+        if val is None:
+            val = getattr(wrapper, priv_attr, None)
+        if val is not None:
+            shared[kwarg] = val
+    return shared
 
 
 class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
@@ -86,8 +118,9 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             )
         self._activation_str = self._ACTIVATION_MAP[activation]
 
-        # Lazily created on first apply() call.
-        self._wrapper: Any | None = None
+        # Lazily created per execution context (manager, ubatch/lane, stream, device).
+        self._wrappers: dict[tuple[Any, ...], Any] = {}
+        self._private_wrapper: Any | None = None
         self.w1_sf_mma: torch.Tensor | None = None
         self.w2_sf_mma: torch.Tensor | None = None
 
@@ -232,14 +265,14 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
         # from pre-quantizing activations.
         return True
 
-    def _ensure_wrapper(self) -> None:
-        """Lazily create B12xMoEWrapper on first use."""
-        if self._wrapper is not None:
-            return
-
+    def _create_wrapper(
+        self,
+        device_idx: int,
+        shared_kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         from flashinfer.fused_moe import B12xMoEWrapper
 
-        self._wrapper = B12xMoEWrapper(
+        return B12xMoEWrapper(
             num_experts=self.global_num_experts,
             top_k=self.topk,
             hidden_size=self.hidden_dim,
@@ -247,8 +280,70 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             use_cuda_graph=True,
             max_num_tokens=self.max_num_tokens,
             num_local_experts=self.num_local_experts,
+            device=f"cuda:{device_idx}",
             activation=self._activation_str,
+            **(shared_kwargs or {}),
         )
+
+    def _get_wrapper(self, device: torch.device) -> Any:
+        """Return a B12xMoEWrapper for the current execution context.
+
+        When a WorkspaceManager is active, identically-shaped sequential MoE
+        layers on the same (manager, ubatch/lane, CUDA stream, device) share
+        one pre-allocated workspace bundle while keeping per-layer weight views
+        private.
+        """
+        device_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        ws_mgr = None
+        if _b12x_supports_shared_workspaces():
+            try:
+                from vllm.v1.worker.workspace import current_workspace_manager
+
+                ws_mgr = current_workspace_manager()
+            except (AssertionError, RuntimeError):
+                ws_mgr = None
+
+        if ws_mgr is None:
+            if self._private_wrapper is None:
+                self._private_wrapper = self._create_wrapper(device_idx)
+            return self._private_wrapper
+
+        stream_id = torch.cuda.current_stream(device_idx).cuda_stream
+        force_w4a16 = os.environ.get("FLASHINFER_B12X_FORCE_MOE_W4A16", "")
+        ctx_key = (
+            id(ws_mgr),
+            ws_mgr._get_workspace_id(),
+            stream_id,
+            device_idx,
+            force_w4a16,
+        )
+        wrapper = self._wrappers.get(ctx_key)
+        if wrapper is not None:
+            return wrapper
+
+        resource_key = (
+            "b12x_moe_workspace_bundle",
+            device_idx,
+            stream_id,
+            self.global_num_experts,
+            self.topk,
+            self.hidden_dim,
+            self.intermediate_size_per_partition,
+            self.max_num_tokens,
+            self.num_local_experts,
+            self.out_dtype,
+            self._activation_str,
+            force_w4a16,
+        )
+        shared_kwargs = ws_mgr.get_persistent_resource(
+            resource_key,
+            lambda: _extract_shared_workspace_kwargs(self._create_wrapper(device_idx)),
+        )
+        wrapper = self._create_wrapper(device_idx, shared_kwargs)
+        self._wrappers[ctx_key] = wrapper
+        return wrapper
 
     def apply(
         self,
@@ -281,9 +376,13 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             "process_weights_after_loading must run before FlashInferB12xExperts.apply"
         )
 
-        self._ensure_wrapper()
-        wrapper = self._wrapper
-        assert wrapper is not None
+        if hidden_states.dtype != torch.bfloat16:
+            raise ValueError(
+                f"FlashInferB12xExperts requires bfloat16 hidden_states, "
+                f"got {hidden_states.dtype}."
+            )
+
+        wrapper = self._get_wrapper(hidden_states.device)
 
         wrapper_output = wrapper.run(
             x=hidden_states,

@@ -350,5 +350,61 @@ def test_flashinfer_b12x_moe_relu2(
         )
 
 
+def test_flashinfer_b12x_moe_shared_workspace(workspace_init):
+    """Verify identically-shaped layers share B12xMoEWrapper workspaces on the
+    same CUDA stream while isolating distinct streams and distinct shapes."""
+    import inspect
+
+    from flashinfer.fused_moe import B12xMoEWrapper
+
+    init_params = inspect.signature(B12xMoEWrapper.__init__).parameters
+    if not (
+        "shared_static_workspace" in init_params
+        and "shared_dynamic_workspace" in init_params
+        and "shared_output" in init_params
+    ):
+        pytest.skip("Installed FlashInfer B12xMoEWrapper lacks shared workspace args")
+
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    def _make_experts(intermediate_size: int) -> FlashInferB12xExperts:
+        ones_e = torch.ones(8, device=device, dtype=torch.float32)
+        quant_config = nvfp4_moe_quant_config(
+            g1_alphas=ones_e,
+            g2_alphas=ones_e,
+            a1_gscale=ones_e,
+            a2_gscale=ones_e,
+        )
+        moe_config = make_dummy_moe_config(
+            num_experts=8,
+            experts_per_token=2,
+            hidden_dim=256,
+            intermediate_size=intermediate_size,
+            in_dtype=torch.bfloat16,
+        )
+        return FlashInferB12xExperts(moe_config=moe_config, quant_config=quant_config)
+
+    with set_current_vllm_config(
+        VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
+    ):
+        e0 = _make_experts(128)
+        e1 = _make_experts(128)
+        e_diff = _make_experts(256)
+
+        w0 = e0._get_wrapper(device)
+        w1 = e1._get_wrapper(device)
+        w_diff = e_diff._get_wrapper(device)
+
+        assert w1._static_workspace is w0._static_workspace
+        assert w1._moe_output is w0._moe_output
+        assert w_diff._static_workspace is not w0._static_workspace
+
+        other_stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(other_stream):
+            w_other = e1._get_wrapper(device)
+        assert w_other._static_workspace is not w0._static_workspace
+        assert w_other._moe_output is not w0._moe_output
+
+
 if __name__ == "__main__":
     test_flashinfer_b12x_moe(16, 128, 256, 8, 2, torch.bfloat16)
