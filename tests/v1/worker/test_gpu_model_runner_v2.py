@@ -1107,6 +1107,7 @@ def test_aux_hidden_export_preserves_generation_and_cached_rows(
         with vllm_runner(
             "Qwen/Qwen3-0.6B",
             max_model_len=128,
+            block_size=16,
             max_num_batched_tokens=16,
             enable_chunked_prefill=True,
             enable_prefix_caching=True,
