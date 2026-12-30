@@ -11,6 +11,7 @@ and ``DFlashSpeculator.attn_vllm_config`` so non-NVFP4 backends
 
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -46,9 +47,10 @@ class _SpeculativeConfig:
     attention_backend: str | None = None
     moe_backend: str | None = None
     kv_cache_dtype: str | None = None
+    draft_tensor_parallel_size: int | None = None
     draft_enable_eplb: bool = True
     resolved_draft_num_redundant_experts: int | None = None
-    draft_model_config: object = field(
+    draft_model_config: SimpleNamespace = field(
         default_factory=lambda: SimpleNamespace(
             use_mla=False,
             dtype=torch.bfloat16,
@@ -73,6 +75,7 @@ class _EPLBConfig:
 
 @dataclass(slots=True)
 class _ParallelConfig:
+    tensor_parallel_size: int = 1
     eplb_config: _EPLBConfig = field(default_factory=_EPLBConfig)
 
 
@@ -80,7 +83,7 @@ class _ParallelConfig:
 class _VllmConfig:
     attention_config: _AttentionConfig
     kernel_config: _KernelConfig
-    cache_config: object
+    cache_config: Any
     speculative_config: _SpeculativeConfig
     load_config: LoadConfig = field(default_factory=LoadConfig)
     parallel_config: _ParallelConfig = field(default_factory=_ParallelConfig)
