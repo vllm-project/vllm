@@ -269,7 +269,7 @@ def test_req_context_round_trips_as_plain_data():
 def test_streaming_resume_refreshes_recomputed_offload_keys(monkeypatch, lookahead):
     scheduler = _make_partial_tail_scheduler()
     scheduler.num_hash_lookahead_tokens = lookahead
-    scheduler.config = scheduler.config._replace(num_hash_lookahead_tokens=lookahead)
+    scheduler.config = replace(scheduler.config, num_hash_lookahead_tokens=lookahead)
     request = _make_real_partial_tail_request(scheduler, "stream", 160, resumable=True)
     state = scheduler._req_status[request.request_id]
     configs = scheduler.config.kv_group_configs
@@ -1232,8 +1232,8 @@ def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
 
 def test_aligned_boundary_store_maps_sparse_group_id_to_dense_transfer_slot():
     scheduler = _make_partial_tail_scheduler(
-        change_config=lambda config: config._replace(
-            kv_group_configs=(config.kv_group_configs[1],)
+        change_config=lambda config: replace(
+            config, kv_group_configs=(config.kv_group_configs[1],)
         )
     )
     _make_partial_tail_request(scheduler)
@@ -1893,7 +1893,7 @@ def test_sync_partial_tail_load_targets_hashed_blocks():
     """A sync load's blocks are hashed at allocation; the partial-tail load
     must still target them, matching the async case."""
     scheduler = _make_partial_tail_scheduler()
-    scheduler.config = scheduler.config._replace(sync_load_budget_bytes=1 << 40)
+    scheduler.config = replace(scheduler.config, sync_load_budget_bytes=1 << 40)
     request = _make_partial_tail_request(scheduler)
     req_status = scheduler._req_status["req"]
     _as_mock(scheduler.manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
@@ -1956,7 +1956,7 @@ def test_sync_load_budget_is_shared_per_step():
     scheduler = _make_partial_tail_scheduler()
     hit_bytes = 28 * scheduler.config.kv_bytes_per_token
     assert hit_bytes > 0
-    scheduler.config = scheduler.config._replace(sync_load_budget_bytes=hit_bytes)
+    scheduler.config = replace(scheduler.config, sync_load_budget_bytes=hit_bytes)
     first = _make_partial_tail_request(scheduler, request_id="a")
     second = _make_partial_tail_request(scheduler, request_id="b")
     _as_mock(scheduler.manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
@@ -2017,7 +2017,7 @@ def _make_sparse_retention_scheduler() -> OffloadingConnectorScheduler:
     # prefix_cache_retention_interval=0, the engine default: one Mamba state
     # per replay boundary.
     scheduler = _make_partial_tail_scheduler()
-    scheduler.config = scheduler.config._replace(retention_interval=0)
+    scheduler.config = replace(scheduler.config, retention_interval=0)
     return scheduler
 
 
@@ -2232,7 +2232,7 @@ def test_no_shared_prefix_junction_when_sparse_group_hits():
 
 def test_max_load_tokens_rounds_down_without_partial_tail():
     scheduler = _make_partial_tail_scheduler(
-        change_config=lambda config: config._replace(supports_partial_tail=False)
+        change_config=lambda config: replace(config, supports_partial_tail=False)
     )
     request = _make_partial_tail_request(
         scheduler, kv_transfer_params={"max_load_tokens": 20}
@@ -6223,10 +6223,10 @@ def test_short_hit_does_not_probe_past_the_full_attention_cap(request_runner):
     connector = runner.connector_scheduler
     req_status = connector._req_status["cap"]
     fa_keys = list(
-        req_status.group_states[connector._full_attention_groups[0]].offload_keys
+        req_status.group_states[connector.config.full_attention_groups[0]].offload_keys
     )
     swa_keys = list(
-        req_status.group_states[connector._sliding_window_groups[0]].offload_keys
+        req_status.group_states[connector.config.sliding_window_groups[0]].offload_keys
     )
     resident = set(fa_keys[: cap_tokens // 16]) | set(swa_keys[: cap_tokens // 4])
     runner.manager.lookup.side_effect = lambda batch, req_context: [
@@ -6366,8 +6366,8 @@ def test_small_hit_loads_synchronously(request_runner, async_scheduling: bool):
     )
     # Budget for exactly one chunk per step.
     config = runner.connector_scheduler.config
-    runner.connector_scheduler.config = config._replace(
-        sync_load_budget_bytes=tokens_per_chunk * config.kv_bytes_per_token
+    runner.connector_scheduler.config = replace(
+        config, sync_load_budget_bytes=tokens_per_chunk * config.kv_bytes_per_token
     )
 
     def store_all():
@@ -8444,10 +8444,8 @@ def test_async_load_fences_block_writes(
         connector = scheduler.connector
         assert isinstance(connector, OffloadingConnector)
         assert connector.connector_scheduler is not None
-        connector.connector_scheduler.config = (
-            connector.connector_scheduler.config._replace(
-                sync_load_budget_bytes=1 << 30
-            )
+        connector.connector_scheduler.config = replace(
+            connector.connector_scheduler.config, sync_load_budget_bytes=1 << 30
         )
 
     def prefill_and_finish(req: Request, *, complete_store: bool):
@@ -9068,7 +9066,7 @@ def test_sync_load_does_not_reoffer_chunks_stored_in_its_step(
         async_scheduling=async_scheduling,
     )
     config = runner.connector_scheduler.config
-    runner.connector_scheduler.config = config._replace(sync_load_budget_bytes=1 << 30)
+    runner.connector_scheduler.config = replace(config, sync_load_budget_bytes=1 << 30)
     offered: list = []
     refreshed: list = []
 
