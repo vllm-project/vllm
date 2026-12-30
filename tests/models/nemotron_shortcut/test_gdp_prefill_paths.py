@@ -221,7 +221,7 @@ def _exact_conv_split_norm(
 ):
     """The conv, SiLU and q/k L2 norm in FP64 from the same BF16 operands."""
     value, key, query = (
-        torch.zeros(x.size(0), n * w, dtype=torch.float64, device=x.device)
+        torch.zeros(x.size(0), n, w, dtype=torch.float64, device=x.device)
         for n, w in zip(gdp_conv_l2norm.HEADS, (64, 128, 128))
     )
     starts = qsl.tolist()
@@ -236,23 +236,24 @@ def _exact_conv_split_norm(
             seq[None], weight.double()[:, None], groups=seq.size(0)
         )[0].T
         v, k, q = torch.nn.functional.silu(conv).split(
-            [value.size(1), key.size(1), query.size(1)], dim=1
+            [value[0].numel(), key[0].numel(), query[0].numel()], dim=1
         )
-        value[start:end] = v
+        value[start:end] = v.view(-1, *value.shape[1:])
         for out, heads in ((key, k), (query, q)):
-            heads = heads.reshape(end - start, -1, 128)
+            heads = heads.view(-1, *out.shape[1:])
             norm = torch.rsqrt(heads.square().sum(-1, keepdim=True) + 1e-6)
-            out[start:end] = (heads * norm).flatten(1)
+            out[start:end] = heads * norm
     return value, key, query
 
 
-def _assert_within_a_bf16_step(actual: torch.Tensor, exact: torch.Tensor) -> None:
-    # Every element, so a single wrong head or token fails.
+def _assert_within_bf16_rounding(actual: torch.Tensor, exact: torch.Tensor) -> None:
+    # Every element, so a single wrong head or token fails. Key and query are
+    # rounded to BF16 before the norm and on output, up to 2^-7 of the head's
+    # largest value together; allow 2^-6.
     actual = actual.double()
     assert actual.shape == exact.shape
-    step = torch.exp2(torch.floor(torch.log2(exact.abs())) - 7)
-    step = step.clamp_min(torch.finfo(torch.bfloat16).tiny)
-    assert bool(((actual - exact).abs() <= step).all())
+    tol = exact.abs().amax(-1, keepdim=True) * 2**-6
+    assert bool(((actual - exact).abs() <= tol).all())
 
 
 needs_conv_l2norm = pytest.mark.skipif(
@@ -292,7 +293,7 @@ needs_conv_l2norm = pytest.mark.skipif(
 @pytest.mark.parametrize("dim_first", [False, True])
 @pytest.mark.parametrize("column", [0, 2560])
 def test_conv_l2norm_matches_conv_and_split_norm(lengths, dim_first, column):
-    """The CAKE kernels' value / key / query are within a BF16 step of the
+    """The CAKE kernels' value / key / query are within BF16 rounding of the
     exact form in every element (tanh-form SiLU, approximate rsqrt) over each
     kernel's token range, with the conv slice at its row's start or
     past the gate. The conv states equal theirs bit for bit: positions past
@@ -306,7 +307,7 @@ def test_conv_l2norm_matches_conv_and_split_norm(lengths, dim_first, column):
     _conv_split_norm(x, weight, expected_state, *tables)
     got = gdp_conv_l2norm.conv_l2norm(*operands)
     for actual, want in zip(got, exact, strict=True):
-        _assert_within_a_bf16_step(actual, want)
+        _assert_within_bf16_rounding(actual, want)
     assert _bits_equal(conv_state, expected_state)
     size = gdp_conv_l2norm.CHANNELS * STATE_LEN
     assert _bits_equal(pages[:, size:], before[:, size:])
@@ -328,7 +329,7 @@ def test_conv_l2norm_skips_the_null_slot():
     got = gdp_conv_l2norm.conv_l2norm(*operands)
     # causal_conv1d_fn leaves a null-slot sequence's rows unwritten.
     for actual, want in zip(got, exact, strict=True):
-        _assert_within_a_bf16_step(actual[50:], want[50:])
+        _assert_within_bf16_rounding(actual[50:], want[50:])
     assert _bits_equal(conv_state, expected_state)
 
 
@@ -349,8 +350,8 @@ def test_conv_l2norm_keeps_a_cancelling_residual():
     exact = _exact_conv_split_norm(x, weight, conv_state, *operands[3:])
     got = gdp_conv_l2norm.conv_l2norm(*operands)
     for actual, want in zip(got, exact, strict=True):
-        _assert_within_a_bf16_step(actual, want)
-    key = got[1][0, :128].double()
+        _assert_within_bf16_rounding(actual, want)
+    key = got[1][0, 0].double()
     assert abs(key.norm().item() - 1) < 1e-2
 
 
