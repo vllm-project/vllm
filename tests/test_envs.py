@@ -67,6 +67,15 @@ def test_allow_long_max_model_len_is_not_compile_factor(
     assert "VLLM_ALLOW_LONG_MAX_MODEL_LEN" not in envs.compile_factors()
 
 
+def test_log_model_inspection_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Model inspection only logs the module tree after creation.
+    monkeypatch.setenv("VLLM_LOG_MODEL_INSPECTION", "1")
+
+    assert "VLLM_LOG_MODEL_INSPECTION" not in envs.compile_factors()
+
+
 def test_frontend_and_install_envs_are_not_compile_factors(
     monkeypatch: pytest.MonkeyPatch,
 ):
