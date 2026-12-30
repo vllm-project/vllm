@@ -1576,9 +1576,11 @@ class TestHasPendingWork:
         """
         from unittest.mock import MagicMock
 
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.manager_session import (  # noqa: E501
+            ManagerSession,
+        )
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
             OffloadingConnectorScheduler,
-            _ManagerResults,
         )
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
             OffloadingConnector,
@@ -1603,14 +1605,12 @@ class TestHasPendingWork:
         )
         try:
             connector_scheduler = object.__new__(OffloadingConnectorScheduler)
-            connector_scheduler.manager = manager
+            connector_scheduler._session = ManagerSession(manager)
             connector_scheduler._job_statuses = {}
             connector_scheduler._reset_fence = {}
-            connector_scheduler._manager_results = _ManagerResults(
-                pending=manager.on_schedule_end(
-                    ScheduleEndContext(
-                        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
-                    )
+            connector_scheduler._session.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
                 )
             )
             connector = object.__new__(OffloadingConnector)
@@ -1642,9 +1642,11 @@ class TestHasPendingWork:
         driver, so the tiering manager must keep the engine stepping."""
         from unittest.mock import MagicMock
 
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.manager_session import (  # noqa: E501
+            ManagerSession,
+        )
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
             OffloadingConnectorScheduler,
-            _ManagerResults,
         )
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
             OffloadingConnector,
@@ -1671,14 +1673,12 @@ class TestHasPendingWork:
         try:
             assert manager._tier_poll_thread is None
             connector_scheduler = object.__new__(OffloadingConnectorScheduler)
-            connector_scheduler.manager = manager
+            connector_scheduler._session = ManagerSession(manager)
             connector_scheduler._job_statuses = {}
             connector_scheduler._reset_fence = {}
-            connector_scheduler._manager_results = _ManagerResults(
-                pending=manager.on_schedule_end(
-                    ScheduleEndContext(
-                        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
-                    )
+            connector_scheduler._session.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
                 )
             )
             connector = object.__new__(OffloadingConnector)

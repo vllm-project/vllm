@@ -5,14 +5,12 @@ import time
 from collections import Counter
 from collections.abc import (
     Callable,
-    Generator,
     Iterable,
     Iterator,
     Mapping,
     Sequence,
 )
 from collections.abc import Set as AbstractSet
-from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -35,6 +33,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventsTracker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.manager_session import (  # noqa: E501
+    ManagerSession,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (  # noqa: E501
     CommittedLoadPlan,
@@ -71,7 +72,6 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LoadStoreSpec,
     LookupResult,
-    OffloadingEvent,
     OffloadingManager,
     OffloadingParent,
     OffloadingSpec,
@@ -81,12 +81,10 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
-    StepResult,
     StoreTrigger,
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -192,43 +190,6 @@ def _create_req_context(req: Request) -> ReqContext:
         num_prompt_tokens=req.num_prompt_tokens,
         num_tokens=req.num_tokens,
     )
-
-
-@dataclass(slots=True)
-class _ManagerResults:
-    """Manager results that take_events() and get_stats() have not handed out."""
-
-    # The latest of StepResult.pending and on_schedule_end()'s answer. True
-    # until the first one, so the engine steps once to ask the manager.
-    pending: bool = True
-    events: list[OffloadingEvent] = field(default_factory=list)
-    stats: OffloadingStats | None = None
-    # Whether the cached events / stats need a new StepResult: before the first
-    # one, after take_events() / take_stats() consumes them, or after a
-    # schedule() runs so what is cached predates it.
-    events_stale: bool = True
-    stats_stale: bool = True
-
-    def add(self, result: StepResult) -> None:
-        self.pending = result.pending
-        self.events.extend(result.events)
-        if result.stats is not None:
-            if self.stats is None:
-                self.stats = result.stats
-            else:
-                self.stats.aggregate(result.stats)
-        self.events_stale = False
-        self.stats_stale = False
-
-    def take_events(self) -> list[OffloadingEvent]:
-        events, self.events = self.events, []
-        self.events_stale = True
-        return events
-
-    def take_stats(self) -> OffloadingStats | None:
-        stats, self.stats = self.stats, None
-        self.stats_stale = True
-        return stats
 
 
 class _StoreJobSink:
@@ -337,7 +298,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
             if group.host_resident in offload_pool_kinds
         )
-        self.manager: OffloadingManager = spec.get_manager(self)
+        self._session = ManagerSession(spec.get_manager(self))
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
         self._offloading_enabled = not spec.async_init
@@ -349,7 +310,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # it cannot write.
         self.access_mode: OffloadAccessMode = spec.access_mode
         self._connector_stats = OffloadingConnectorStats()
-        self._manager_results = _ManagerResults()
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
         # The static config facts ride on the first stats payload of this
@@ -478,69 +438,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
     # than raising.
     _retry_drains = False
 
-    # Holds the manager lock for the current schedule(), or None between steps.
-    # Read and written only by the scheduler thread, so it needs no
-    # synchronization of its own. Declared on the class so an instance built
-    # without __init__ still reads None rather than raising.
-    _step_region: ExitStack | None = None
-
-    # ------------------------------------------------------------------
-    # Manager exclusion
-    #
-    # The manager is entered from the scheduler thread and, for managers that
-    # run one, from a tier-poll thread. Manager methods never take their
-    # own lock, so the exclusion boundary lives here. manager.lock may be a
-    # no-op for a manager that needs no exclusion; it is entered regardless.
-    #
-    # schedule() holds one region for the whole step: opened by the first
-    # manager-touching hook and closed at the end of build_connector_meta.
-    # That span is required, not tidiness -- get_num_new_matched_tokens
-    # establishes lookup() HITs that update_state_after_alloc later pins with
-    # prepare_load(), and prepare_store() evicts after both. Releasing between
-    # them would let another thread evict a block the step already treated as
-    # present.
-    #
-    # Hooks outside schedule() use a short region instead, so the manager is
-    # free while the engine runs the model.
-    #
-    # The step region outlives any single call, so it cannot be a with-block;
-    # an ExitStack carries the entered lock from open to close instead.
-    # ------------------------------------------------------------------
-
-    def _acquire_step(self) -> None:
-        """Open the step-scoped region. Idempotent within a step."""
-        if self._step_region is not None:
-            return
-        region = ExitStack()
-        region.enter_context(self.manager.lock)
-        self._step_region = region
-
-    def _release_step(self) -> None:
-        """Close the step-scoped region, letting other threads in."""
-        region = self._step_region
-        if region is None:
-            return
-        self._step_region = None
-        region.close()
-
-    @contextmanager
-    def _manager_locked(self) -> Generator[None]:
-        """Hold the manager for the duration of one hook outside schedule().
-
-        None of these hooks can legitimately run inside the step-scoped region:
-        on_new_request comes from add_request, the rest from output processing
-        or a client RPC. So finding the region open here means a
-        previous schedule() raised between _acquire_step() and the release in
-        build_connector_meta. Recover instead of deadlocking.
-        """
-        if self._step_region is not None:
-            logger.error(
-                "Offloading manager lock was left held by a previous "
-                "schedule(); releasing it before continuing."
-            )
-            self._release_step()
-        with self.manager.lock:
-            yield
+    @property
+    def manager(self) -> OffloadingManager:
+        return self._session.manager
 
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState
@@ -1511,7 +1411,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         self._req_status[request.request_id] = req_status
         try:
-            with self._manager_locked():
+            with self._session.outside_step():
                 req_status.offloading_context = self.manager.on_new_request(
                     req_status.make_req_context()
                 )
@@ -1580,7 +1480,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         # First manager-touching hook of a step: opens the step-scoped region,
         # closed at the end of build_connector_meta.
-        self._acquire_step()
+        self._session.open_step()
 
         req_status = self._req_status[request.request_id]
         for group_state in req_status.group_states:
@@ -2088,8 +1988,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ):
         # A deferred async load arrives from update_from_output(), outside
         # schedule(): hold the manager for this call only.
-        in_step = self._step_region is not None
-        with nullcontext() if in_step else self.manager.lock:
+        with self._session.in_step_or_alone():
             self._update_state_after_alloc(
                 request, blocks, num_external_tokens, load_start_token
             )
@@ -2513,12 +2412,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> KVConnectorMetadata:
         # A step that scheduled nothing reaches build_connector_meta without
         # any earlier manager touch, so open the region here too.
-        self._acquire_step()
+        self._session.open_step()
         try:
             return self._build_connector_meta(scheduler_output)
         finally:
             # The step is over: hand the manager back.
-            self._release_step()
+            self._session.close_step()
 
     def _build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -2628,13 +2527,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # on_request_finished above. on_schedule_end is documented as running at
         # the end of schedule(), and callers rely on that to bound the step's
         # exclusive access to the manager.
-        self._manager_results.pending = self.manager.on_schedule_end(
-            schedule_end_context
-        )
-        # A result reported before this schedule() predates it, so the step's
-        # first reader asks again unless update_connector_output() reports.
-        self._manager_results.events_stale = True
-        self._manager_results.stats_stale = True
+        self._session.on_schedule_end(schedule_end_context)
         return meta
 
     def has_pending_push_work(self) -> bool:
@@ -2656,9 +2549,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def _has_pending_work(self) -> bool:
         return (
-            bool(self._job_statuses)
-            or bool(self._reset_fence)
-            or self._manager_results.pending
+            bool(self._job_statuses) or bool(self._reset_fence) or self._session.pending
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -2669,7 +2560,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 connectors output.
 
         """
-        with self._manager_locked():
+        with self._session.outside_step():
             self._update_connector_output(connector_output)
 
     def _update_connector_output(self, connector_output: KVConnectorOutput):
@@ -2818,17 +2709,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if transfers and self._draining_req_ids:
             # A completion can free tier room for a drain a pass declined.
             self._retry_drains = True
-        self._manager_results.add(
-            self.manager.on_step_end(StepEndContext(transfers=transfers))
-        )
+        self._session.on_step_end(StepEndContext(transfers=transfers))
         for req_id in done_req_ids:
             self._remove_request(req_id)
-
-    def _poll_manager_results(self) -> None:
-        """Get a StepResult when the cached view is stale (e.g. the step
-        reported no transfers, or its result was already consumed)."""
-        with self._manager_locked():
-            self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None
@@ -2836,9 +2719,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             stats = self._connector_stats
             self._connector_stats = OffloadingConnectorStats()
 
-        if self._manager_results.stats_stale:
-            self._poll_manager_results()
-        manager_stats = self._manager_results.take_stats()
+        manager_stats = self._session.take_stats()
         if manager_stats is not None:
             if stats is None:
                 stats = OffloadingConnectorStats(data=manager_stats.data)
@@ -2876,7 +2757,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # The tier-poll thread may be draining an off-step lookup for this
         # request. Hold the manager lock across the finish bookkeeping so its
         # eligibility check and lookup cannot interleave with this.
-        with self._manager_locked():
+        with self._session.outside_step():
             req_status = self._req_status.get(request.request_id)
             if req_status is None:
                 # Untracked request (offloading never started): no in-flight
@@ -2924,11 +2805,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             the underlying `OffloadingEvent` stream.
 
         """
-        if self._manager_results.events_stale:
-            self._poll_manager_results()
-        manager_events = self._manager_results.take_events()
+        manager_events = self._session.take_events()
         # Pending work can still emit events for requests already removed.
-        can_prune_retired = not self._manager_results.pending
+        can_prune_retired = not self._session.pending
         # Still a generator, so callers testing the result for truthiness keep
         # seeing a non-empty object the way they do today.
         yield from self._events_tracker.take_events(manager_events)
@@ -2980,7 +2859,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Held for the whole reset. manager.reset_cache() drains tiers by
         # polling them itself, so a tier-poll thread locked out here loses
         # nothing; it simply skips rounds until the reset completes.
-        with self._manager_locked():
+        with self._session.outside_step():
             self._reset_cache(core_block_ids)
 
     def _reset_cache(
@@ -3058,7 +2937,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # The reset can end the manager's pending work, e.g. by draining the
         # cascades in flight, so refresh the flag has_pending_push_work() reads.
-        self._manager_results.add(self.manager.on_step_end(StepEndContext()))
+        self._session.on_step_end(StepEndContext())
 
     def shutdown(self) -> None:
         self.manager.shutdown()
