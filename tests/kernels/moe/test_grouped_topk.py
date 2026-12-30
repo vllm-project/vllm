@@ -527,3 +527,63 @@ def test_grouped_topk_single_group_nonfinite_scores(
 
     torch.testing.assert_close(actual_ids, expected_ids)
     torch.testing.assert_close(actual_values, expected_values, atol=2e-5, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize("n_group", [16, 32])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_grouped_topk_more_than_8_groups(n_group: int, dtype: torch.dtype):
+    """Regression test: 9 <= n_group <= 32 with num_experts <= 256 must route
+    to the dynamic n_group-warp kernel instead of the fixed 8-warp small-expert
+    kernel (which only loads 8 groups and reads past smemGroupScores[8])."""
+    set_random_seed(0)
+    num_tokens, num_experts, topk_group, topk = 8, 256, 4, 8
+    logits = torch.full((num_tokens, num_experts), -10.0, dtype=dtype, device="cuda")
+    # Place all winning experts strictly in groups >= 8 (experts 128..255).
+    logits[:, 128:] = torch.randn((num_tokens, 128), dtype=dtype, device="cuda") + 8.0
+    bias = torch.zeros((num_experts,), dtype=dtype, device="cuda")
+
+    actual_values, actual_ids = fused_grouped_topk(
+        hidden_states=torch.empty((num_tokens, 0), dtype=dtype, device="cuda"),
+        gating_output=logits,
+        topk=topk,
+        renormalize=True,
+        e_score_correction_bias=bias,
+        num_expert_group=n_group,
+        topk_group=topk_group,
+        scoring_func="sigmoid",
+        routed_scaling_factor=1.0,
+    )
+    assert bool((actual_ids >= 128).all()), (
+        f"Expected all selected experts in [128, 256) for n_group={n_group}, "
+        f"got min id {int(actual_ids.min())}"
+    )
+    # Compare against PyTorch reference grouped top-k
+    scores = logits.float().sigmoid()
+    scores_for_choice = scores + bias.float().unsqueeze(0)
+    group_scores = (
+        scores_for_choice.view(num_tokens, n_group, -1)
+        .topk(2, dim=-1)[0]
+        .sum(dim=-1)
+    )
+    group_idx = torch.topk(group_scores, k=topk_group, dim=-1, sorted=False)[1]
+    group_mask = torch.zeros_like(group_scores)
+    group_mask.scatter_(1, group_idx, 1.0)
+    score_mask = (
+        group_mask.unsqueeze(-1)
+        .expand(num_tokens, n_group, num_experts // n_group)
+        .reshape(num_tokens, -1)
+    )
+    masked_scores = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
+    _, ref_ids = torch.topk(masked_scores, k=topk, dim=-1, sorted=False)
+    ref_values = scores.gather(1, ref_ids)
+    ref_values = ref_values / (ref_values.sum(dim=-1, keepdim=True) + 1e-20)
+    for row in range(num_tokens):
+        a_ids, a_ord = actual_ids[row].sort()
+        r_ids, r_ord = ref_ids[row].to(torch.int32).sort()
+        assert torch.equal(a_ids, r_ids)
+        torch.testing.assert_close(
+            actual_values[row][a_ord], ref_values[row][r_ord], atol=1e-2, rtol=1e-2
+        )
