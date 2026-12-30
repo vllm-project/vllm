@@ -357,16 +357,22 @@ class SchedulerOffloadConfig(NamedTuple):
 
 
 class _ChunkKeys(Sequence[OffloadKey]):
+    __slots__ = ("hashes", "group_idx_bytes", "stride", "indices", "built")
+
     def __init__(
         self,
         hashes: Sequence[bytes],
-        group_idx: int,
+        group_idx: int | bytes,
         stride: int,
         indices: range | None = None,
         built: dict[bytes, OffloadKey] | None = None,
     ):
         self.hashes = hashes
-        self.group_idx = group_idx
+        self.group_idx_bytes = (
+            group_idx
+            if isinstance(group_idx, bytes)
+            else group_idx.to_bytes(4, "big", signed=False)
+        )
         self.stride = stride
         self.indices = indices
         # Keys built so far, shared by every slice of the sequence. Keyed by
@@ -385,7 +391,7 @@ class _ChunkKeys(Sequence[OffloadKey]):
         block_hash = self.hashes[i]
         key = self.built.get(block_hash)
         if key is None:
-            key = make_offload_key(block_hash, self.group_idx)
+            key = OffloadKey(block_hash + self.group_idx_bytes)
             self.built[block_hash] = key
         return key
 
@@ -401,7 +407,7 @@ class _ChunkKeys(Sequence[OffloadKey]):
         index = self._range()[idx]
         if isinstance(index, range):
             return _ChunkKeys(
-                self.hashes, self.group_idx, self.stride, index, self.built
+                self.hashes, self.group_idx_bytes, self.stride, index, self.built
             )
         return self._key(index)
 
@@ -562,6 +568,9 @@ class RequestOffloadState:
     num_reported_hashes: int = 0
     last_reported_hash: BlockHash | None = None
     num_reported_boundary_keys: int = 0
+    # Monotonic insertion order in scheduler._req_status so same-step
+    # finalization preserves dict order without scanning all active requests.
+    order: int = 0
 
     def __post_init__(self) -> None:
         hashes = self.req.block_hashes
@@ -572,10 +581,13 @@ class RequestOffloadState:
             for group in self.config.kv_group_configs
         )
         params = self.req.kv_transfer_params
+        if not params:
+            self.load_tier_filter = TierFilter.ALL
+            return
         self.load_tier_filter = parse_load_tier_filter(params)
 
         # NOTE: This field is experimental and subject to change in the future.
-        raw = params.get("max_load_tokens") if params else None
+        raw = params.get("max_load_tokens")
         if type(raw) is int and raw >= 0:
             self.max_load_tokens = raw
             logger.debug(
