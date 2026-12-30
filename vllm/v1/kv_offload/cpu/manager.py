@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.cpu.common import (
     CPULoadStoreSpec,
     CPUOffloadingInfo,
     CPUOffloadingMetrics,
+    GroupSlotLayout,
 )
 from vllm.v1.kv_offload.cpu.hints import (
     DEFAULT_RETENTION_TTL_S,
@@ -96,6 +97,7 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
+        group_slot_layouts: Mapping[int, GroupSlotLayout] | None = None,
         default_retention_ttl_s: float = DEFAULT_RETENTION_TTL_S,
     ):
         self.medium: Medium = Medium.CPU
@@ -105,6 +107,8 @@ class CPUOffloadingManager(OffloadingManager):
         )
         self._num_allocated_chunks: int = 0
         self._free_list: list[int] = []
+        self._group_slot_layouts = dict(group_slot_layouts or {})
+        self._chunk_slots: dict[int, list[int]] = {}
         self.events: list[OffloadingEvent] | None = [] if enable_events else None
         policy_cls = CachePolicyFactory.get_cache_policy_cls(
             cache_policy, cache_policy_module_path
@@ -135,7 +139,9 @@ class CPUOffloadingManager(OffloadingManager):
         self._commit_pins: dict[str, set[OffloadKey]] = {}
         self._chunk_stats = OffloadingStats()
 
-        self._retention = RetentionLeases(self._policy, default_retention_ttl_s)
+        self._retention = RetentionLeases(
+            self._policy, num_chunks, default_retention_ttl_s
+        )
 
         # Number of chunk references. It is ordered so can evict the LRU entry in O(1).
         self.counts: OrderedDict[OffloadKey, int] | None = (
@@ -155,24 +161,29 @@ class CPUOffloadingManager(OffloadingManager):
         return len(self._free_list) + self._num_chunks - self._num_allocated_chunks
 
     def _allocate_chunks(self, keys: list[OffloadKey]) -> list[ChunkStatus]:
-        num_fresh = min(len(keys), self._num_chunks - self._num_allocated_chunks)
-        num_reused = len(keys) - num_fresh
-        assert len(self._free_list) >= num_reused
-
-        # allocate fresh chunks
-        chunks: list[ChunkStatus] = []
-        for _ in range(num_fresh):
-            chunks.append(ChunkStatus(self._num_allocated_chunks))
-            self._num_allocated_chunks += 1
-
-        # allocate reused chunks
-        for _ in range(num_reused):
-            chunks.append(ChunkStatus(self._free_list.pop()))
+        chunks = []
+        for key in keys:
+            num_slots = self._slots_per_key(key)
+            slots = []
+            for _ in range(num_slots):
+                if self._num_allocated_chunks < self._num_chunks:
+                    slots.append(self._num_allocated_chunks)
+                    self._num_allocated_chunks += 1
+                else:
+                    slots.append(self._free_list.pop())
+            chunk = ChunkStatus(slots[0], num_slots)
+            if num_slots > 1:
+                self._chunk_slots[chunk.chunk_id] = slots
+            chunks.append(chunk)
         return chunks
+
+    def _slots_per_key(self, key: OffloadKey) -> int:
+        layout = self._group_slot_layouts.get(get_offload_group_idx(key))
+        return layout.num_slots if layout else 1
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self._retention.on_chunk_evicted(key)
-        self._free_list.append(chunk.chunk_id)
+        self._free_list.extend(self._chunk_slots.pop(chunk.chunk_id, [chunk.chunk_id]))
 
     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.is_ready:
@@ -215,7 +226,7 @@ class CPUOffloadingManager(OffloadingManager):
                 continue
             applied += 1
             if chunk.ref_cnt == 0:
-                self._num_evictable_cache_chunks -= 1
+                self._num_evictable_cache_chunks -= chunk.num_slots
                 assert self._num_evictable_cache_chunks >= 0
                 self._remove_chunk(key, chunk)
                 removed_keys.append(key)
@@ -234,7 +245,29 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Iterable[OffloadKey],
         chunks: Iterable[ChunkStatus],
     ) -> CPULoadStoreSpec:
-        return CPULoadStoreSpec([chunk.chunk_id for chunk in chunks])
+        keys, chunks = list(keys), list(chunks)
+        assert len(keys) == len(chunks)
+        rank_chunk_ids = None
+        if any(chunk.num_slots > 1 for chunk in chunks):
+            rank_slots = [
+                self._group_slot_layouts[get_offload_group_idx(key)].rank_slot_ids
+                if chunk.num_slots > 1
+                else None
+                for key, chunk in zip(keys, chunks)
+            ]
+            num_ranks = len(next(s for s in rank_slots if s is not None))
+            rank_chunk_ids = [
+                [
+                    self._chunk_slots[chunk.chunk_id][slots[rank]]
+                    if slots is not None
+                    else chunk.chunk_id
+                    for chunk, slots in zip(chunks, rank_slots)
+                ]
+                for rank in range(num_ranks)
+            ]
+        return CPULoadStoreSpec(
+            [chunk.chunk_id for chunk in chunks], rank_chunk_ids=rank_chunk_ids
+        )
 
     def _record_accesses(
         self, keys: Collection[OffloadKey], counted: Collection[OffloadKey]
@@ -414,7 +447,7 @@ class CPUOffloadingManager(OffloadingManager):
     def _pin(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.ref_cnt == 0:
             self._policy.mark_non_evictable(key)
-            self._num_evictable_cache_chunks -= 1
+            self._num_evictable_cache_chunks -= chunk.num_slots
             assert self._num_evictable_cache_chunks >= 0
         chunk.ref_cnt += 1
 
@@ -470,6 +503,7 @@ class CPUOffloadingManager(OffloadingManager):
         """Drop one reference per chunk; a chunk left with none is evictable,
         or removed if it was invalidated."""
         evictable: list[OffloadKey] = []
+        evictable_slots = 0
         removed_keys: list[OffloadKey] = []
         for key in keys:
             chunk = self._policy.get(key)
@@ -483,8 +517,9 @@ class CPUOffloadingManager(OffloadingManager):
                 removed_keys.append(key)
             else:
                 evictable.append(key)
+                evictable_slots += chunk.num_slots
         if evictable:
-            self._num_evictable_cache_chunks += len(evictable)
+            self._num_evictable_cache_chunks += evictable_slots
             self._policy.mark_evictable(evictable)
         self._add_removed_event(removed_keys)
 
@@ -590,12 +625,16 @@ class CPUOffloadingManager(OffloadingManager):
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
             # Protected chunks are not evicted, so they are not room for the offer.
-            num_storable_keys = (
+            num_storable_slots = (
                 self._get_num_free_chunks()
                 + self._num_evictable_cache_chunks
-                - sum(1 for key in protected if self.is_evictable(key))
+                - sum(
+                    self._slots_per_key(key)
+                    for key in protected
+                    if self.is_evictable(key)
+                )
             )
-            if len(keys_to_store) > num_storable_keys:
+            if sum(map(self._slots_per_key, keys_to_store)) > num_storable_slots:
                 # Store the lowest positions, so that the groups stay aligned.
                 order = {
                     key: (
@@ -610,8 +649,13 @@ class CPUOffloadingManager(OffloadingManager):
                 # Retry each group from its first key that does not fit, resident
                 # keys included, as the connector offers all of them again.
                 group_cuts: dict[int, tuple[float, int]] = {}
-                for key in keys_by_position[num_storable_keys:]:
-                    group_cuts.setdefault(get_offload_group_idx(key), order[key])
+                for key in keys_by_position:
+                    group_idx = get_offload_group_idx(key)
+                    cost = self._slots_per_key(key)
+                    if group_idx in group_cuts or cost > num_storable_slots:
+                        group_cuts.setdefault(group_idx, order[key])
+                    else:
+                        num_storable_slots -= cost
                 keys_to_retry = [
                     key
                     for key in keys
@@ -628,8 +672,9 @@ class CPUOffloadingManager(OffloadingManager):
                         keys_to_retry=keys_to_retry,
                     )
 
-        self.allocation_sizes_in_current_batch.append(len(keys_to_store))
-        num_chunks_to_evict = len(keys_to_store) - self._get_num_free_chunks()
+        num_slots = sum(map(self._slots_per_key, keys_to_store))
+        self.allocation_sizes_in_current_batch.append(num_slots)
+        num_chunks_to_evict = num_slots - self._get_num_free_chunks()
 
         to_evict: list[OffloadKey] = []
         if num_chunks_to_evict > 0:
@@ -643,7 +688,7 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
 
             # cache-policy removes only idle chunks.
-            self._num_evictable_cache_chunks -= len(evicted)
+            self._num_evictable_cache_chunks -= sum(c.num_slots for _, c in evicted)
             assert self._num_evictable_cache_chunks >= 0
 
             now = monotonic()
@@ -660,6 +705,7 @@ class CPUOffloadingManager(OffloadingManager):
                     )
                 self._chunk_stats.increase_counter(
                     CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
+                    chunk.num_slots,
                     labelvalues=("true" if chunk.ever_used else "false",),
                 )
                 self._free_chunk(key, chunk)
@@ -674,7 +720,7 @@ class CPUOffloadingManager(OffloadingManager):
         for key, chunk in zip(keys_to_store, chunks):
             self._retention.on_key_inserted(key, chunk)
             self._policy.insert(key, chunk, positions.get(key), req_context)
-        self._num_write_pending_chunks += len(keys_to_store)
+        self._num_write_pending_chunks += num_slots
         state.inserted_keys.update(keys_to_store)
         # Promotions are not recorded, so a request-scoped invalidate keeps them.
         if record_stored and state.stored_chunks is not None:
@@ -716,6 +762,7 @@ class CPUOffloadingManager(OffloadingManager):
         stored_keys: list[OffloadKey] = []
         stored_positions: list[int | None] = []
         evictable: list[OffloadKey] = []
+        evictable_slots = 0
         removed_keys: list[OffloadKey] = []
 
         now = monotonic()
@@ -723,12 +770,13 @@ class CPUOffloadingManager(OffloadingManager):
             chunk = self._policy.get(key)
             if chunk is None or chunk.is_ready:
                 continue
-            self._num_write_pending_chunks -= 1
+            self._num_write_pending_chunks -= chunk.num_slots
             # An invalidated store is dropped like a failed one.
             if success and not chunk.invalidated:
                 chunk.ref_cnt = 0
                 chunk.ready_time = chunk.last_demand_time = now
                 evictable.append(key)
+                evictable_slots += chunk.num_slots
                 if self.events is not None:
                     stored_keys.append(key)
                     stored_positions.append(
@@ -738,7 +786,7 @@ class CPUOffloadingManager(OffloadingManager):
                 self._remove_chunk(key, chunk)
                 removed_keys.append(key)
         if evictable:
-            self._num_evictable_cache_chunks += len(evictable)
+            self._num_evictable_cache_chunks += evictable_slots
             self._policy.mark_evictable(evictable)
 
         if removed_keys and self.events is not None:
@@ -764,19 +812,28 @@ class CPUOffloadingManager(OffloadingManager):
         return removed_keys
 
     @override
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        self._retention.on_request_keys(req_context, keys, positions)
+
+    @override
     def on_request_finished(self, req_context: ReqContext) -> None:
         # A commit that never reached prepare_load (an abort, say) is released
         # here.
         self._release_commit_pins(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
-            self._retention.on_request_finished(req_context, ())
+            self._retention.on_request_finished(req_context, frozenset())
             return
         stored_chunks = state.stored_chunks
-        # Keys a request-scoped invalidate drops are not retained.
-        keys = state.seen_keys - (stored_chunks or {}).keys()
         # After policy finalization and all of the request's prepare_store calls.
-        outcomes = self._retention.on_request_finished(req_context, keys)
+        outcomes = self._retention.on_request_finished(
+            req_context, state.seen_keys, dropped_keys=(stored_chunks or {}).keys()
+        )
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
         if stored_chunks:
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
@@ -842,6 +899,7 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_write_pending_chunks = 0
 
         # Quarantined chunks stay allocated: a failed write may still touch them.
+        self._chunk_slots.clear()
         self._free_list = [
             chunk_id
             for chunk_id in reversed(range(self._num_allocated_chunks))
@@ -861,8 +919,10 @@ class CPUOffloadingManager(OffloadingManager):
                 continue
             self._policy.remove(key)
             self._retention.on_chunk_evicted(key)
-            self._num_write_pending_chunks -= 1
-            self._quarantined_chunk_ids.add(chunk.chunk_id)
+            self._num_write_pending_chunks -= chunk.num_slots
+            self._quarantined_chunk_ids.update(
+                self._chunk_slots.pop(chunk.chunk_id, [chunk.chunk_id])
+            )
             held.append(key)
         if held and self.events is not None:
             self.events.append(
