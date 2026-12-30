@@ -19,6 +19,7 @@ from typing_extensions import override
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import get_none_hash_seed
 from vllm.v1.kv_offload.base import (
     LookupResult,
@@ -40,7 +41,11 @@ from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
 from vllm.v1.kv_offload.tiering.p2p.control import ControlTransport, ZmqTransport
 from vllm.v1.kv_offload.tiering.p2p.data import DataTransport, NixlTransport
 from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
-from vllm.v1.kv_offload.tiering.p2p.session.protocol import TYPE_KEY, DisconnectMsg
+from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
+    TYPE_KEY,
+    ConnectMsg,
+    DisconnectMsg,
+)
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
@@ -368,14 +373,17 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._unbound_store_timeout_s = float(unbound_store_timeout_s)
 
         # Block hashes chain from NONE_HASH (see v1/core/kv_cache_utils.py).
-        # Peers whose seeds differ compute different hashes for identical
-        # content, so lookups silently miss and no KV crosses the wire. The
-        # seed is advertised and verified against each peer during the
-        # handshake, so a mismatch is rejected loudly instead of degrading
-        # silently. Resolved lazily in _get_hash_seed: this tier is built
-        # before init_none_hash runs, and a non-cryptographic hash algorithm
-        # seeds NONE_HASH randomly, so the value is only known afterwards.
+        # Peers whose algorithms or seeds differ compute different hashes for
+        # identical content, so lookups silently miss and no KV crosses the
+        # wire. The seed and the hash of a reference block are advertised and
+        # verified against each peer during the handshake, so a mismatch is
+        # rejected loudly instead of degrading silently. The seed is resolved
+        # lazily in _get_hash_seed: this tier is built before init_none_hash
+        # runs, and a non-cryptographic hash algorithm seeds NONE_HASH
+        # randomly, so the value is only known afterwards.
         self._hash_seed: str | None = None
+        hash_fn = get_hash_fn_by_name(offloading_spec.config.cache.hash_algo)
+        self._reference_hash = hash_fn(ConnectMsg.REFERENCE_BLOCK)
         if host is None:
             host = envs.VLLM_P2P_SIDE_CHANNEL_HOST
         if port is None:
@@ -977,6 +985,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 transport=self._data,
                 local_block_len=self._data.block_len,
                 local_hash_seed=self._get_hash_seed(),
+                local_reference_hash=self._reference_hash,
                 conn=conn,
             )
         except Exception:
@@ -1047,6 +1056,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     transport=self._data,
                     local_block_len=self._data.block_len,
                     local_hash_seed=self._get_hash_seed(),
+                    local_reference_hash=self._reference_hash,
                     conn=conn,
                 )
                 logger.info(
@@ -1086,8 +1096,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for job_id in close_result.failed_stores:
-                self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            for sr in close_result.stores:
+                self._finished_jobs.append(
+                    JobResult(job_id=sr.job_id, success=sr.success)
+                )
             self._retain(pid, close_result.retained)
             # Fail every live client-side request bound to the dead session so
             # lookup()/submit_load() return MISS/failed instead of retrying or
@@ -1319,8 +1331,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for job_id in close_result.failed_stores:
-                self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            for sr in close_result.stores:
+                self._finished_jobs.append(
+                    JobResult(job_id=sr.job_id, success=sr.success)
+                )
             self._retain(pid, close_result.retained)
             self._fail_requests_for_session(session)
             self._failed_serve_ctxs.extend(close_result.failed_serves)
@@ -1370,10 +1384,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     JobResult(
                         job_id=lr.job_id,
                         success=lr.success,
+                        successful_keys=lr.successful_keys,
                         deferred_release=lr.deferred_release,
                     )
                 )
-                if not lr.success and not lr.request_finished:
+                if (
+                    not lr.success
+                    and not lr.successful_keys
+                    and not lr.request_finished
+                ):
                     if owner_req_id is not None:
                         if owner_req_id in self._fetching:
                             self._failed_req_ids.add(owner_req_id)
