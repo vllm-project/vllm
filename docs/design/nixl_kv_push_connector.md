@@ -22,6 +22,26 @@ interactions specific to the push design. The pull-mode design is
 unchanged; the push connector reuses the same handshake, NIXL agent
 setup, and metadata path wherever possible.
 
+## Choosing when to dispatch decode
+
+The [push proxy example](../../examples/disaggregated/disaggregated_serving/disagg_proxy_pushconnector_demo.py)
+defaults to `--decode-allocation-policy early`. It submits both legs together,
+so D can hold KV blocks while the request is still in P's waiting queue.
+
+To keep that queueing time out of D's reservation, add
+`"push_prefill_start_endpoint": "tcp://127.0.0.1:5602"` to P's
+`kv_connector_extra_config` and start the proxy with
+`--decode-allocation-policy prefill_start --prefill-start-endpoint tcp://127.0.0.1:5602`.
+No change is needed on D. The proxy binds this address. For separate hosts,
+use a trusted private network reachable from P and one endpoint per proxy.
+
+P sends the transfer ID and uncached prompt length when the first nonempty
+prefill batch is scheduled. This marks admission, not GPU kernel execution.
+Only the proxy dispatches D. Allocation still depends on D's scheduler.
+The hint is nonblocking and carries no KV data. If it is lost, the successful
+prefill response releases D instead. This can delay the handshake on short
+requests or when D is busy. The existing KV lease must cover that delay.
+
 ## High-level flow
 
 ```mermaid
