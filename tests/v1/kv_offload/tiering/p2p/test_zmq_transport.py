@@ -701,6 +701,38 @@ class TestZmqReconnect:
             transport_b.close()
             ctx.destroy(linger=0)
 
+    def test_late_older_reply_does_not_replace_a_newer_opener(self):
+        """A delayed older reply cannot take over from a newer opener."""
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        peer_a, dealer, listener = _fake_peer(ctx, port_b)
+        poller = zmq.Poller()
+        poller.register(transport_b._router, zmq.POLLIN)
+        try:
+            conn = transport_b.connect(peer_a)
+            newer_opener = dealer(1, 8)
+            _send(newer_opener, 1)
+            assert _wait_for_messages(transport_b, conn, 1) == [{"n": 1}]
+            assert conn._peer_dealer is not None
+            assert conn._peer_dealer.nonce == (1, 8)
+            assert not conn._peer_dealer_confirmed
+
+            older_reply = _reply_dealer(ctx, peer_a, port_b, 1, 7, conn._own_dealer)
+            _send(older_reply, 2)
+            assert poller.poll(2000), "older reply never reached the ROUTER"
+            transport_b.poll()
+            assert not conn.recv()
+            assert conn._peer_dealer.nonce == (1, 8)
+
+            newer_reply = _reply_dealer(ctx, peer_a, port_b, 1, 9, conn._own_dealer)
+            _send(newer_reply, 3)
+            assert _wait_for_messages(transport_b, conn, 1) == [{"n": 3}]
+            assert conn._peer_dealer.nonce == (1, 9)
+            assert conn._peer_dealer_confirmed
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
     def test_unparsable_routing_id_is_dropped(self):
         """A sender whose routing id is not a transport's cannot break poll()."""
         transport_b, port_b = _make_transport()

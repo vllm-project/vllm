@@ -467,12 +467,17 @@ class ZmqTransport(ControlTransport):
             # A late reply to a released connection cannot bind its retry. A
             # reply that names this connection's DEALER is the peer it waits
             # for, so it also takes over a pairing no reply has confirmed.
+            peer_dealer = conn._peer_dealer if conn is not None else None
             if (
                 conn is not None
                 and conn._own_dealer == routing_id.replies_to
                 and (
-                    conn._peer_dealer in (None, routing_id)
-                    or not conn._peer_dealer_confirmed
+                    peer_dealer is None
+                    or peer_dealer == routing_id
+                    or (
+                        not conn._peer_dealer_confirmed
+                        and routing_id.nonce > peer_dealer.nonce
+                    )
                 )
             ):
                 conn._peer_dealer = routing_id
