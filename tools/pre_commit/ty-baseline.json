@@ -12869,22 +12869,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/v1/attention/backends/mla/flashattn_mla_sparse.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 49,
-        "lineCount": 11
-      }
-    ],
-    "vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 49,
-        "lineCount": 11
-      }
-    ],
     "vllm/v1/attention/backends/mla/flashmla_sparse.py": [
       {
         "rule": "missing-union-attribute",
