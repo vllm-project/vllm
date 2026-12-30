@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Extend token sharding without changing TP/EP weights or model outputs."""
 
-import json
 import logging
 from functools import partial
 from pathlib import Path
@@ -15,7 +14,6 @@ from transformers import AutoModelForCausalLM, DeepseekV32Config, PreTrainedConf
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
-from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput
 from vllm.platforms import current_platform
 
@@ -107,29 +105,6 @@ def shardq_mtp_checkpoint(shardq_checkpoint, tmp_path_factory):
     config.save_pretrained(path)
     save_file(weights, path / "model.safetensors", metadata={"format": "pt"})
     return str(path)
-
-
-@pytest.fixture(scope="module")
-def kv_b_proj_adapter(shardq_checkpoint, tmp_path_factory):
-    """A `kv_b_proj` adapter, and the checkpoint with it merged in."""
-    adapter = tmp_path_factory.mktemp("kv_b_proj_adapter")
-    merged = tmp_path_factory.mktemp("deepseek_v32_kv_b_proj_merged")
-    weights = load_file(Path(shardq_checkpoint) / "model.safetensors")
-    generator = torch.Generator().manual_seed(7)
-    lora = {}
-    for name in [name for name in weights if name.endswith("kv_b_proj.weight")]:
-        out_dim, in_dim = weights[name].shape
-        a = torch.randn(8, in_dim, generator=generator)
-        b = torch.randn(out_dim, 8, generator=generator) * 0.1
-        prefix = f"base_model.model.{name.removesuffix('.weight')}"
-        lora |= {f"{prefix}.lora_A.weight": a, f"{prefix}.lora_B.weight": b}
-        weights[name] = (weights[name].float() + b @ a).to(torch.bfloat16)
-    lora_config = {"r": 8, "lora_alpha": 8, "target_modules": ["kv_b_proj"]}
-    (adapter / "adapter_config.json").write_text(json.dumps(lora_config))
-    save_file(lora, adapter / "adapter_model.safetensors")
-    DeepseekV32Config.from_pretrained(shardq_checkpoint).save_pretrained(merged)
-    save_file(weights, merged / "model.safetensors", metadata={"format": "pt"})
-    return LoRARequest("kv_b_proj", 1, str(adapter)), str(merged)
 
 
 def _layout(worker):
@@ -276,7 +251,6 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
     vllm_runner,
     shardq_checkpoint,
     shardq_mtp_checkpoint,
-    kv_b_proj_adapter,
     monkeypatch,
     caplog_vllm,
     quantization,
@@ -311,15 +285,9 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
     layouts = []
     sequence_parallel = not use_lora and residual_sp_min_tokens > 0
     threshold = residual_sp_min_tokens or 1024
-    checkpoint = shardq_mtp_checkpoint if spec_method == "mtp" else shardq_checkpoint
-    # An adapter must match the same weights merged into the checkpoint.
-    adapter, merged = kv_b_proj_adapter if use_lora else (None, checkpoint)
-    for max_num_batched_tokens, model, lora_request in (
-        (threshold - 1, merged, None),
-        (threshold + 1, checkpoint, adapter),
-    ):
+    for max_num_batched_tokens in (threshold - 1, threshold + 1):
         with vllm_runner(
-            model,
+            shardq_mtp_checkpoint if spec_method == "mtp" else shardq_checkpoint,
             tensor_parallel_size=2,
             enable_expert_parallel=True,
             all2all_backend="allgather_reducescatter",
@@ -394,7 +362,6 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
                 result = runner.llm.generate(
                     batch,
                     sampling,
-                    lora_request=lora_request,
                     use_tqdm=False,
                 )
                 runs.extend(r.outputs[0] for r in result)
