@@ -129,6 +129,23 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+### Cache-aware prefill admission
+
+With prefix caching and FCFS, `--cache-aware-admission-window N` lets the scheduler reorder eligible requests among the first N waiting entries. By default, the longest cached prefix goes first. The window is disabled by default.
+
+To favor requests with less prefill work while accounting for their arrival times, try [UniBoost](https://arxiv.org/abs/2606.18431) with a fixed decay rate. For example, add these options to `vllm serve`:
+
+```bash
+--enable-prefix-caching --cache-aware-admission-window 32 \
+--cache-aware-admission-threshold 0 --uniboost-gamma 10
+```
+
+The scheduler refreshes the estimated remaining tokens on each eligible pass. It converts the estimate to seconds using 64 microseconds per token, with a one-token floor. At gamma 10 per second, a request can gain at most about 0.74 seconds of priority. Larger values approach arrival order. This bounds the priority boost, not total queueing time.
+
+The threshold controls the minimum KV cache usage for reordering (default 0.5). Setting it to zero enables reordering even with an empty cache. Choosing a shorter prefill can reduce protection for cached prefixes under memory pressure. Compare both latency and cache hit rate on your traffic.
+
+To adapt gamma online to the observed latency tail, add `--enable-uniboost-gamma-ada`. `--uniboost-gamma` is then the starting value. Every 256 completed requests, gamma moves by an exponential moving average toward a target that falls when P99/P95 is high (more shortest-work-first) and rises when the tail is flat (closer to arrival order). Gamma stays within [1, 200] per second. Aborted, ignored and failed requests are not sampled. Adaptive gamma needs wall-clock arrival times, so it targets single-rank deployments; all ranks of a TP or PP group must admit the same batch, and the two cannot be guaranteed to agree on the adaptive value.
+
 ## Prefill Progress
 
 `--enable-prefill-progress` makes the engine report, per request, how much prefill work it has left, so a router can price a running request by what remains instead of by what it estimated at admission. It is off by default and requires the Rust frontend: the value travels on the request's gRPC stream, which the Python OpenAI server does not serve.

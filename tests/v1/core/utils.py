@@ -98,6 +98,8 @@ def create_scheduler(
     per_request_spec_decode_metrics: str = "none",
     cache_aware_admission_window: int = 0,
     cache_aware_admission_threshold: float = 0.5,
+    uniboost_gamma: float | None = None,
+    enable_uniboost_gamma_ada: bool = False,
     enable_prefill_hold: bool = False,
     prefill_hold_max_wait: float = 1.0,
     scheduling_policy: SchedulerPolicy = "fcfs",
@@ -165,6 +167,8 @@ def create_scheduler(
         is_encoder_decoder=model_config.is_encoder_decoder,
         cache_aware_admission_window=cache_aware_admission_window,
         cache_aware_admission_threshold=cache_aware_admission_threshold,
+        uniboost_gamma=uniboost_gamma,
+        enable_uniboost_gamma_ada=enable_uniboost_gamma_ada,
         enable_prefill_hold=enable_prefill_hold,
         prefill_hold_max_wait=prefill_hold_max_wait,
         # Ensure admission/preemption mechanics are deterministic
