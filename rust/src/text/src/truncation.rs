@@ -48,7 +48,18 @@ impl PromptTruncation {
         Ok(Self { limit, side })
     }
 
-    pub(crate) fn apply(self, prompt_token_ids: &mut Vec<u32>, max_model_len: u32) -> Result<()> {
+    /// Truncate `prompt_token_ids` to the limit.
+    ///
+    /// `special_tokens_mask`, one entry per token, marks the special tokens the
+    /// tokenizer added to a text prompt. As in transformers' truncation, all of
+    /// them are kept and only the text is truncated, unless there are more of
+    /// them than the limit. Without a mask, the prompt is sliced as is.
+    pub(crate) fn apply(
+        self,
+        prompt_token_ids: &mut Vec<u32>,
+        special_tokens_mask: Option<&[bool]>,
+        max_model_len: u32,
+    ) -> Result<()> {
         let max_input_tokens = match self.limit {
             PromptTruncationLimit::InputBudget => max_model_len.saturating_sub(1),
             PromptTruncationLimit::Fixed(limit) => {
@@ -63,6 +74,27 @@ impl PromptTruncation {
         } as usize;
 
         if prompt_token_ids.len() <= max_input_tokens {
+            return Ok(());
+        }
+
+        let num_added =
+            special_tokens_mask.map_or(0, |mask| mask.iter().filter(|&&added| added).count());
+        if let Some(special_tokens_mask) = special_tokens_mask
+            && num_added > 0
+            && num_added <= max_input_tokens
+        {
+            let num_text = prompt_token_ids.len() - num_added;
+            let num_kept_text = max_input_tokens - num_added;
+            let kept_text = match self.side {
+                TruncationSide::Left => num_text - num_kept_text..num_text,
+                TruncationSide::Right => 0..num_kept_text,
+            };
+            let mut mask = special_tokens_mask.iter();
+            let mut text_index = 0..;
+            prompt_token_ids.retain(|_| {
+                *mask.next().expect("one mask entry per token")
+                    || kept_text.contains(&text_index.next().unwrap())
+            });
             return Ok(());
         }
 
@@ -110,7 +142,7 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(3),
             side: TruncationSide::Left,
         }
-        .apply(&mut left, 90)
+        .apply(&mut left, None, 90)
         .unwrap();
         assert_eq!(left, vec![3, 4, 5]);
 
@@ -119,9 +151,31 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(3),
             side: TruncationSide::Right,
         }
-        .apply(&mut right, 90)
+        .apply(&mut right, None, 90)
         .unwrap();
         assert_eq!(right, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn keeps_added_special_tokens_and_truncates_the_text() {
+        // `[CLS] 1 2 3 4 5 [SEP]` with the tokenizer's `[CLS]` and `[SEP]` marked.
+        let truncate = |limit, side| {
+            let mut prompt = vec![100, 1, 2, 3, 4, 5, 101];
+            let mask = [true, false, false, false, false, false, true];
+            PromptTruncation {
+                limit: PromptTruncationLimit::Fixed(limit),
+                side,
+            }
+            .apply(&mut prompt, Some(&mask), 90)
+            .unwrap();
+            prompt
+        };
+        assert_eq!(truncate(4, TruncationSide::Left), vec![100, 4, 5, 101]);
+        assert_eq!(truncate(4, TruncationSide::Right), vec![100, 1, 2, 101]);
+        assert_eq!(truncate(2, TruncationSide::Left), vec![100, 101]);
+        // With more added tokens than the limit, the prompt is sliced as is.
+        assert_eq!(truncate(1, TruncationSide::Left), vec![101]);
+        assert_eq!(truncate(1, TruncationSide::Right), vec![100]);
     }
 
     #[test]
@@ -131,7 +185,7 @@ mod tests {
             limit: PromptTruncationLimit::InputBudget,
             side: TruncationSide::Left,
         }
-        .apply(&mut prompt, 70)
+        .apply(&mut prompt, None, 70)
         .unwrap();
         assert_eq!(prompt.len(), 69);
     }
@@ -143,7 +197,7 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(80),
             side: TruncationSide::Left,
         }
-        .apply(&mut prompt, 70)
+        .apply(&mut prompt, None, 70)
         .unwrap_err();
         assert!(matches!(
             error,
@@ -158,7 +212,7 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(70),
             side: TruncationSide::Left,
         }
-        .apply(&mut prompt, 70)
+        .apply(&mut prompt, None, 70)
         .unwrap();
         assert_eq!(prompt, vec![1, 2, 3]);
     }
@@ -170,7 +224,7 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(0),
             side: TruncationSide::Left,
         }
-        .apply(&mut prompt, 90)
+        .apply(&mut prompt, None, 90)
         .unwrap();
         assert!(prompt.is_empty());
     }
@@ -183,7 +237,7 @@ mod tests {
                 limit: PromptTruncationLimit::Fixed(limit),
                 side: TruncationSide::Left,
             }
-            .apply(&mut prompt, 90)
+            .apply(&mut prompt, None, 90)
             .unwrap();
             assert_eq!(prompt, vec![1, 2, 3]);
         }

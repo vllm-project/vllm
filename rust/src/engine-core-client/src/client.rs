@@ -19,7 +19,7 @@ use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
 use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
-use crate::metrics::EngineSleepState;
+use crate::metrics::{EngineLoadReport, EngineSleepState};
 use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
@@ -711,6 +711,13 @@ impl EngineCoreClient {
         self.config.engine_stats_enabled
     }
 
+    /// Return the latest load of the connected engines, combined across
+    /// data-parallel engines. `None` when the engines do not record stats
+    /// (`--disable-log-stats`) or none has sent them yet.
+    pub fn load_report(&self) -> Option<EngineLoadReport> {
+        self.inner.load_report()
+    }
+
     /// Return whether the client still considers the engine healthy.
     pub fn is_healthy(&self) -> bool {
         self.inner.is_healthy()
@@ -813,8 +820,9 @@ impl EngineCoreClient {
         req.validate()?;
         if req.block_hashes.is_none()
             && let Some(hasher) = &self.prompt_block_hasher
+            && let Some(hash_request) = req.to_hash_request()
         {
-            req.block_hashes = hasher.hash_request(&req);
+            req.block_hashes = hasher.hash(hash_request);
         }
         trace!(
             request_id = %req.request_id,

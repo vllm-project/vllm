@@ -181,18 +181,15 @@ class ServingRender(BaseServing):
 
         # Resolve here what OpenAIServingChat passes to the engine:
         # `_grammar_from_parser` (set by `adjust_request`) is not serialized.
-        chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
-            request
+        chat_params = self.online_renderer.effective_chat_params(request)
+        chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
+        reasoning_parser_kwargs = self._reasoning_parser_kwargs(
+            request, chat_template_kwargs
         )
-        reasoning_parser_kwargs = self._reasoning_parser_kwargs(chat_template_kwargs)
         parser = None
         if reasoning_parser_kwargs is not None:
-            assert self.online_renderer.parser is not None
-            parser = self.online_renderer.parser(
-                self.online_renderer.renderer.get_tokenizer(),
-                request.tools,
-                chat_template_kwargs=reasoning_parser_kwargs.chat_template_kwargs,
-                model_config=self.model_config,
+            parser = self.online_renderer.make_parser(
+                request, reasoning_parser_kwargs.chat_template_kwargs
             )
         reasoning_ended = request.resolve_reasoning_ended(parser, token_ids)
 
@@ -235,11 +232,7 @@ class ServingRender(BaseServing):
             parallel_tool_calls=request.parallel_tool_calls,
             include_reasoning=request.include_reasoning,
             return_tokens_as_token_ids=request.return_tokens_as_token_ids,
-            # Like the derenderer, Harmony output is parsed without template
-            # kwargs.
-            chat_template_kwargs=(
-                {} if self.online_renderer.use_harmony else chat_template_kwargs
-            ),
+            chat_template_kwargs=chat_template_kwargs,
             history_tool_call_cnt=count_history_tool_calls(request),
         )
 
@@ -395,9 +388,7 @@ class ServingRender(BaseServing):
             ),
             sampling_params=params,
             model=request.model,
-            reasoning_parser_kwargs=self._reasoning_parser_kwargs(
-                self.online_renderer.effective_chat_template_kwargs(request)
-            ),
+            reasoning_parser_kwargs=self._reasoning_parser_kwargs(request),
             stream=bool(request.stream),
             cache_salt=request.cache_salt,
             priority=request.priority,
@@ -407,11 +398,16 @@ class ServingRender(BaseServing):
         )
 
     def _reasoning_parser_kwargs(
-        self, chat_template_kwargs: dict[str, Any]
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> ReasoningParserKwargs | None:
         parser_cls = self.online_renderer.parser
         if parser_cls is None or parser_cls.reasoning_parser_cls is None:
             return None
+        if chat_template_kwargs is None:
+            chat_params = self.online_renderer.effective_chat_params(request)
+            chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
         return ReasoningParserKwargs(chat_template_kwargs=chat_template_kwargs)
 
     def _placeholder_metadata_fields(self, modality: str) -> set[str]:

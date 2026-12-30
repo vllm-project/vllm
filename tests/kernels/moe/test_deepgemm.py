@@ -442,6 +442,14 @@ def run_single_case(m, n, k, topk, num_experts, block_size):
     assert diff < 0.001, f"Diff exceeded 1%: {diff}"
 
 
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
+def test_deepgemm_triton_fallback_workspace(disable_deepgemm_ue8m0, workspace_init):
+    # The gated w1 width is 1024, but w2's width of 512 selects Triton.
+    # DeepGEMM's FP8 scratch is too small for the BF16 activation.
+    torch.manual_seed(0)
+    run_single_case(1025, 512, 512, 2, 16, BLOCK_SIZE)
+
+
 # Note: N <= 512 will disable the deepgemm path due to performance issues.
 MNKs = [
     (1024, 768, 128),

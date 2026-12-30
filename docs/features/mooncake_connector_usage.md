@@ -303,3 +303,9 @@ Refer to these example scripts in the vLLM repository:
 
 - [run_mooncake_connector.sh](../../examples/disaggregated/mooncake_connector/run_mooncake_connector.sh)
 - [mooncake_connector_proxy.py](../../examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py)
+
+The single-host benchmark provides three profiles:
+
+- `demo` (default) runs Qwen2.5-7B-Instruct with TP1 prefill and TP1 decode.
+- `few-large-descriptors` runs Qwen3-32B with TP4 on both sides. Contiguous KV blocks can merge into larger descriptors.
+- `many-small-descriptors` runs Qwen3-32B with TP4 prefill and TP2 decode. Each sender writes part of each destination block, typically producing more, smaller descriptors.

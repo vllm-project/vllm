@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use super::*;
+use crate::IncrementalDecoder;
+use crate::incremental::tests::decoders;
 use crate::{AddedTokens, Result, Tokenizer, test_utils::TestTokenizer};
 
 const SPECIAL_TOKEN_ID: u32 = 0x100;
@@ -21,16 +23,11 @@ impl Tokenizer for PieceBackend {
     }
 
     fn decode(&self, token_ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
-        Ok(token_ids
-            .iter()
-            .map(|token_id| match token_id {
-                1 => "abcd",
-                2 => "ab",
-                3 => "<stop>",
-                4 => "",
-                _ => unreachable!("unexpected token id: {token_id}"),
-            })
-            .collect())
+        Ok(token_ids.iter().map(|&id| self.id_to_token(id).unwrap()).collect())
+    }
+
+    fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        self.id_to_token(id).map(String::into_bytes)
     }
 
     fn token_to_id(&self, _token: &str) -> Option<u32> {
@@ -38,7 +35,16 @@ impl Tokenizer for PieceBackend {
     }
 
     fn id_to_token(&self, id: u32) -> Option<String> {
-        Some(id.to_string())
+        Some(
+            match id {
+                1 => "abcd",
+                2 => "ab",
+                3 => "<stop>",
+                4 => "",
+                _ => unreachable!("unexpected token id: {id}"),
+            }
+            .to_owned(),
+        )
     }
 }
 
@@ -57,17 +63,20 @@ impl Tokenizer for Utf8SpecialBackend {
     }
 
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
-        let mut bytes = Vec::new();
-        for &token_id in token_ids {
-            if token_id == SPECIAL_TOKEN_ID {
-                if !skip_special_tokens {
-                    bytes.extend_from_slice(b"<special>");
-                }
-            } else {
-                bytes.push(token_id as u8);
-            }
-        }
+        let bytes: Vec<u8> = token_ids
+            .iter()
+            .filter(|&&id| !(skip_special_tokens && self.is_special_id(id)))
+            .flat_map(|&id| self.token_bytes(id).unwrap())
+            .collect();
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        Some(if self.is_special_id(id) {
+            b"<special>".to_vec()
+        } else {
+            vec![id as u8]
+        })
     }
 
     fn token_to_id(&self, _token: &str) -> Option<u32> {
@@ -103,7 +112,13 @@ fn decoded(text: &str, token_ids: &[u32], anchors: &[TokenAnchor]) -> DecodedTex
             .iter()
             .copied()
             .zip(anchors.iter().copied())
-            .map(|(token_id, anchor)| TokenAttribution { token_id, anchor })
+            // The token ID doubles as the position, so a test can follow each
+            // record through splits and appends.
+            .map(|(token_id, anchor)| TokenAttribution {
+                token_id,
+                position: token_id,
+                anchor,
+            })
             .collect(),
     }
 }
@@ -277,6 +292,42 @@ fn decoded_text_drain_prefix_preserves_order_across_anchor_kinds() {
     assert_eq!(dt, decoded("b", &[3, 4], &[visible(0), zero_width(1)]));
 }
 
+/// `prefix`, `append_prefix` and `discard_prefix` split as `drain_prefix`
+/// does.
+#[test]
+fn decoded_text_copied_and_discarded_prefixes_match_drain_prefix() {
+    let original = decoded(
+        "a你b",
+        &[1, 2, 3, 4, 5, 6, 7],
+        &[
+            visible(0),
+            visible(1),
+            visible(1),
+            visible(1),
+            zero_width(4),
+            visible(4),
+            zero_width(5),
+        ],
+    );
+    let receiver = decoded("x", &[9], &[visible(0)]);
+
+    for len in [0, 1, 4, 5] {
+        let mut drained = original.clone();
+        let prefix = drained.drain_prefix(len);
+        assert_eq!(original.prefix(len), prefix, "{len}");
+
+        let mut appended = receiver.clone();
+        appended.append_prefix(&original, len);
+        let mut expected = receiver.clone();
+        expected.append(prefix);
+        assert_eq!(appended, expected, "{len}");
+
+        let mut discarded = original.clone();
+        discarded.discard_prefix(len);
+        assert_eq!(discarded, drained, "{len}");
+    }
+}
+
 #[test]
 fn decoded_text_drain_prefix_then_append_reconstructs_original() {
     // ASCII, a byte-fallback group, and mid and trailing zero-width tokens.
@@ -303,7 +354,7 @@ fn decoded_text_drain_prefix_then_append_reconstructs_original() {
 }
 
 #[test]
-#[should_panic(expected = "is_char_boundary")]
+#[should_panic(expected = "not a char boundary")]
 fn decoded_text_drain_prefix_panics_off_char_boundary() {
     let mut dt = decoded("a你", &[1, 2], &[visible(0), visible(1)]);
 
@@ -322,11 +373,17 @@ struct AttributionCase<'a> {
 }
 
 fn run_attribution_case(case: AttributionCase<'_>) {
-    let mut decoder = case.tokenizer.create_decode_stream(
+    for mut decoder in decoders(
+        case.tokenizer,
         &case.prompt_token_ids,
         case.skip_special_tokens,
         case.min_bytes_to_buffer,
-    );
+    ) {
+        check_attribution(&case, &mut *decoder);
+    }
+}
+
+fn check_attribution(case: &AttributionCase<'_>, decoder: &mut dyn IncrementalDecoder) {
     let mut chunks = Vec::new();
 
     for token_id in &case.token_ids {
@@ -340,8 +397,22 @@ fn run_attribution_case(case: AttributionCase<'_>) {
         chunks.push(remaining);
     }
 
-    assert_eq!(chunks, case.expected_chunks, "chunks");
-    assert_eq!(full, case.expected_full, "full output");
+    // Positions count the pushed tokens across chunks.
+    let mut expected_chunks = case.expected_chunks.clone();
+    let mut expected_full = case.expected_full.clone();
+    for attributions in [
+        expected_chunks
+            .iter_mut()
+            .flat_map(|chunk| &mut chunk.attributions)
+            .collect::<Vec<_>>(),
+        expected_full.attributions.iter_mut().collect(),
+    ] {
+        for (attribution, position) in attributions.into_iter().zip(0..) {
+            attribution.position = position;
+        }
+    }
+    assert_eq!(chunks, expected_chunks, "chunks");
+    assert_eq!(full, expected_full, "full output");
     assert_eq!(
         full.attributions.len(),
         case.token_ids.len(),
@@ -363,8 +434,8 @@ fn run_attribution_case(case: AttributionCase<'_>) {
         reconstructed_text.push_str(&chunk.text);
         reconstructed_attributions.extend(chunk.attributions.iter().map(|attribution| {
             TokenAttribution {
-                token_id: attribution.token_id,
                 anchor: attribution.anchor.offset_by(i64::from(chunk_start)),
+                ..*attribution
             }
         }));
     }

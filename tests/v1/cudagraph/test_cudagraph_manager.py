@@ -889,9 +889,10 @@ def test_varlen_decode_graphs_take_the_decode_cap_as_a_token_budget(monkeypatch)
             if d.max_query_len is not None
         )
 
-    assert varlen_tokens([8, 64]) == varlen_tokens([24]) == [1, 2, 4, 8, 10, 12, 14, 16]
+    expected = [*range(1, 9), 10, 12, 14, 16]
+    assert varlen_tokens([8, 64]) == varlen_tokens([24]) == expected
     # The decode token budget bounds them like uniform decode graphs.
-    assert varlen_tokens([24], max_decode_tokens=10) == [1, 2, 4, 8, 10]
+    assert varlen_tokens([24], max_decode_tokens=10) == [*range(1, 9), 10]
 
 
 def test_decode_graphs_stay_within_the_recorded_max(monkeypatch):
@@ -1259,6 +1260,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         last_token_indices=None,
         current_draft_step=None,
         input_buffers=None,
+        early_exit=None,
         _copy_request_inputs=lambda *a, **kw: None,
     )
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
@@ -1424,10 +1426,10 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
     monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
     manager = spec_cudagraph_utils.SpeculatorCudaGraphManager(
         _create_decode_vllm_config(
-            capture_sizes=[4],
+            capture_sizes=[8],
             num_speculative_tokens=4,
             dynamic_spec_schedule=[(1, 2, 4), (3, 4, 2), (5, 6, 1), (7, 8, 0)],
-            decode_sizes=[4],
+            decode_sizes=[1, 4, 8],
         ),
         device=torch.device("cpu"),
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -1442,23 +1444,28 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
         MagicMock(),
         specialize_spec_tokens=specialize,
     )
-    captured_widths = [4, 2] if specialize else [4]
-    assert [c.kwargs["num_speculative_steps"] for c in forward.call_args_list] == (
-        captured_widths
-    )
+    # Batch 2 pads to 4, so that graph needs both K=4 and K=2. Batches
+    # padding to 8 only use K=0 or K=1 and never enter multi-step decode.
+    captured = [
+        (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
+    ]
+    if specialize:
+        assert captured == [(4, 4), (4, 2), (1, 4)]
+    else:
+        assert captured == [(8, 4), (4, 4), (1, 4)]
 
-    for k in (2, 4, 2, 3):
+    for n, k in [(3, 2), (2, 4), (4, 2), (3, 3)]:
         desc, _ = dispatch_cg_and_sync_dp(
             manager,
-            num_reqs=3,
-            num_tokens=3,
+            num_reqs=n,
+            num_tokens=n,
             uniform_token_count=1,
             dp_size=1,
             dp_rank=0,
         )
         desc = manager.specialize_spec_tokens(desc, k)
         captured_k = k if specialize else 4
-        if captured_k in captured_widths:
+        if (4, captured_k) in captured:
             assert desc.cg_mode == CUDAGraphMode.FULL
             assert desc.num_tokens == 4
             manager.run_fullgraph(desc)

@@ -110,7 +110,6 @@ async def test_agent_message_input(client: openai.AsyncOpenAI):
     assert "312" in response.output[-1].content[0].text
 
 
-@pytest.mark.skip_rust_frontend("rejects output logprobs")
 @pytest.mark.asyncio
 async def test_logprobs(client: openai.AsyncOpenAI):
     response = await client.responses.create(

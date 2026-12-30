@@ -802,6 +802,8 @@ def rearrange_expert_weights_inplace(
             ep_rank=ep_rank,
         )
 
+        communicator.record_buffer_consumed()
+
 
 def _map_old_expert_indices_with_rank_mapping(
     old_global_expert_indices: torch.Tensor,

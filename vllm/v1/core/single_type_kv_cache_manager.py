@@ -20,7 +20,6 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_block_hash,
     resolve_block_hashes,
-    trim_null_head,
 )
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import (
@@ -320,9 +319,9 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens_main_model: The number of tokens for the main model (aka target
                 model in spec decode). w/o spec decode, it is num_tokens;
                 with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, clamp by `num_required_blocks` by
-                `max_admission_blocks_per_request`for recycling-aware specs
-                (SWA, chunked-local).
+            apply_admission_cap: If True, bound the estimate for recycling-aware
+                specs (SWA, chunked-local) by `max_admission_blocks_per_request`
+                less the blocks the request will recycle.
             prefill_end: The token index the request's prefill ends at, the
                 same value the scheduler splits chunks against. Mamba uses it
                 to exclude decode/spec-verify steps from prefill checkpoint
@@ -333,19 +332,25 @@ class SingleTypeKVCacheManager(ABC):
             The number of blocks to allocate.
 
         """
-        num_required_blocks = cdiv(num_tokens, self.block_size)
-        if apply_admission_cap and self.max_admission_blocks_per_request is not None:
-            # Recycling-aware specs (SWA, chunked-local) cap the per-request
-            # reservation here so admission matches the startup pool sizer
-            # (`max_admission_blocks`). `remove_skipped_blocks` runs from
-            # `allocate_slots` before each chunk's `get_num_blocks_to_allocate`,
-            # so per-request peak real-held blocks <= this cap, which keeps
-            # `sum(reservations) <= pool` <=> `sum(peak_real_held) <= pool`.
-            # Drift between the two would re-introduce the deadlock from
-            # issue #39734 or, worse, mid-prefill OOM.
-            num_required_blocks = min(
-                num_required_blocks, self.max_admission_blocks_per_request
+        cap = self.max_admission_blocks_per_request
+        if apply_admission_cap and cap is not None:
+            # `remove_skipped_blocks` keeps a request's real-held blocks within
+            # the cap (the startup pool sizer's bound), so it draws at most the
+            # cap less the blocks it will recycle. Skipped blocks are null.
+            held = self.req_to_blocks.get(request_id, ())
+            return min(
+                self.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks,
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    prefill_end=prefill_end,
+                ),
+                max(cap - self._num_recyclable_blocks(held), 0),
             )
+        num_required_blocks = cdiv(num_tokens, self.block_size)
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
 
@@ -389,6 +394,25 @@ class SingleTypeKVCacheManager(ABC):
             # partial-hit CoW redirect.
             num_new_blocks += 1
         return num_new_blocks + num_evictable_blocks
+
+    def num_recyclable_hit_blocks(
+        self, new_computed_blocks: Sequence[KVCacheBlock]
+    ) -> int:
+        """Hit blocks another request will recycle. Sharing them raises its
+        capped estimate by as many."""
+        if self.max_admission_blocks_per_request is None:
+            return 0
+        return self._num_recyclable_blocks(new_computed_blocks)
+
+    @staticmethod
+    def _num_recyclable_blocks(blocks: Sequence[KVCacheBlock]) -> int:
+        """Live (non-null suffix) blocks that one request holds alone."""
+        num_blocks = 0
+        for block in reversed(blocks):
+            if block.is_null:
+                break
+            num_blocks += block.ref_cnt == 1
+        return num_blocks
 
     def add_local_computed_blocks(
         self,
@@ -717,34 +741,26 @@ class SingleTypeKVCacheManager(ABC):
         return None
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping and return its blocks without yet
-        returning them to the block pool. The caller is responsible for
-        eventually passing the returned blocks to `block_pool.free_blocks`,
-        freeing them in reverse order (so that tail blocks are evicted first).
+        """Detach the request's block table without releasing its references.
 
         Args:
             request_id: The request ID.
 
         Returns:
-            The request's blocks in allocation order, without the leading
-            null blocks (e.g. a sliding-window table's skipped prefix).
+            The request's block table: block `i` covers tokens
+            `[i * block_size, (i + 1) * block_size)`; skipped blocks are
+            null.
 
         """
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
-        return trim_null_head(req_blocks)
+        return req_blocks
 
-    def free(self, request_id: str) -> None:
-        """Free the blocks for the request.
-
-        Args:
-            request_id: The request ID.
-
-        """
-        # Free blocks in reverse order so that the tail blocks are freed first.
-        self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Cache blocks retained until the request stops computing."""
+        return None
 
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache blocks that are only retained once the request is freed."""
@@ -1267,9 +1283,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             alignment_tokens=alignment_tokens,
         )
 
-        # The number of contiguous blocks needed for a prefix cache hit.
+        # The number of contiguous blocks needed for a prefix cache hit: every
+        # block the hit retains (see get_num_skipped_tokens).
         sliding_window_contiguous_blocks = cdiv(
-            manager_config.params.sliding_window - 1, block_size
+            cls.sliding_window_reach(manager_config), block_size
         )
 
         # TODO: reduce i by sliding_window_contiguous_blocks when cache miss, to
@@ -1352,7 +1369,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             # drops a block that could serve a hit.
             return None
 
-        need = cdiv(manager_config.params.sliding_window - 1, block_size)
+        need = cdiv(cls.sliding_window_reach(manager_config), block_size)
 
         mask = [False] * (end_block - start_block)
 
@@ -1570,7 +1587,8 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
         cls, params: _TailBackedSlidingWindowManager.Params, block_size: int
     ) -> int:
         # Resend, extension, and shared-prefix boundaries.
-        return 3 * cdiv(params.sliding_window - 1, block_size)
+        num_retained_tokens = params.sliding_window - 1 + params.extra_retained_tokens
+        return 3 * cdiv(num_retained_tokens, block_size)
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
@@ -2875,9 +2893,8 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
-    def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache the held latest decode-crossed boundary state and deprioritize
-        superseded states."""
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state."""
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
@@ -2905,6 +2922,11 @@ class MambaManager(SingleTypeKVCacheManager):
                     materialized=True,
                 )
                 self._record_tip(request.request_id, blocks[idx])
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state and deprioritize
+        superseded states."""
+        self.cache_retained_blocks(request)
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 
@@ -3193,7 +3215,6 @@ class HiSparseHostManager(FullAttentionManager):
         assert self.coordinator is not None
         available = self.block_pool.get_num_free_blocks()
         if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
-            num_tokens += self.coordinator.import_step_tokens
             available -= self.coordinator.reserved_import_pages
             self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
         required = super().get_num_blocks_to_allocate(
@@ -3550,7 +3571,7 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         blocks = self.get_residency_row(request_id)
         self.residency_changes.pop(request_id, None)
         super().pop_blocks_for_free(request_id)
-        return trim_null_head(blocks)
+        return blocks
 
     def revive_device_pages(
         self,

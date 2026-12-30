@@ -1413,6 +1413,9 @@ class FusedMoEConfig:
     activation_situ_beta: float | None = None
     activation_situ_linear_beta: float | None = None
 
+    # Tanh clamp scale of CLAMPED_RELU2_NO_MUL.
+    activation_clamped_relu2_limit: float | None = None
+
     max_capture_size: int = 0
 
     # Set by __post_init__

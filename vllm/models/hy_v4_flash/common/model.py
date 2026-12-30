@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Vendor-neutral HYV4 Flash Engram setup and checkpoint loading."""
 
+from collections import defaultdict
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from typing import Any
@@ -96,10 +97,9 @@ class HYV4FlashModelMixin(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         parameters = dict(self.named_parameters())
-        expert_mapping = {
-            weight_name: (param_name, expert_id, shard)
-            for param_name, weight_name, expert_id, shard in self.get_expert_mapping()
-        }
+        expert_mapping: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+        for param_name, weight_name, expert_id, shard in self.get_expert_mapping():
+            expert_mapping[weight_name].append((param_name, expert_id, shard))
         loaded: set[str] = set()
         for name, value in HYV4_WEIGHTS_MAPPER.apply(weights):
             if is_pp_missing_parameter(name, self):
@@ -161,30 +161,34 @@ class HYV4FlashModelMixin(nn.Module):
                         else tensor.chunk(len(projections), dim=-2)
                     )
                     for projection, piece in zip(projections, pieces):
-                        param_name, mapped_expert, shard = expert_mapping[
-                            f"experts.{index}.{projection}."
-                        ]
+                        mapping = expert_mapping.get(f"experts.{index}.{projection}.")
+                        if not mapping:
+                            raise ValueError(f"Unknown Flash expert weight: {name}")
                         # ModelOpt NVFP4: weight_scale_2 and input_scale per expert
                         leaf = (
                             "input_scale"
                             if suffix == ".input_scale"
                             else f"weight{suffix}"
                         )
-                        target = f"{prefix}.{param_name}{leaf}"
-                        if target not in parameters:
-                            raise ValueError(f"Unknown Flash expert weight: {name}")
-                        parameter = parameters[target]
-                        success = parameter.weight_loader(
-                            parameter,
-                            piece,
-                            target,
-                            shard_id=shard,
-                            expert_id=mapped_expert,
-                            return_success=True,
-                        )
-                        if success:
-                            self._record_part(target, (mapped_expert, shard))
-                            loaded.add(target)
+                        for param_name, mapped_expert, shard in mapping:
+                            target = f"{prefix}.{param_name}{leaf}"
+                            if target not in parameters:
+                                raise ValueError(
+                                    f"Missing Flash expert parameter {target} "
+                                    f"for checkpoint weight {name}"
+                                )
+                            parameter = parameters[target]
+                            success = parameter.weight_loader(
+                                parameter,
+                                piece,
+                                target,
+                                shard_id=shard,
+                                expert_id=mapped_expert,
+                                return_success=True,
+                            )
+                            if success:
+                                self._record_part(target, (mapped_expert, shard))
+                                loaded.add(target)
                 continue
             if name not in parameters:
                 raise ValueError(f"Unknown Flash checkpoint weight: {name}")
@@ -244,7 +248,9 @@ class HYV4FlashModelMixin(nn.Module):
             ):
                 # Global input scales: every expert's row feeds one amax reduction.
                 expected = {
-                    (i, s) for i in range(self.config.num_experts) for s in shards
+                    (i, s)
+                    for i in range(module.expert_map_manager.global_num_experts)
+                    for s in shards
                 }
             if not (expected <= parts if per_tensor else parts == expected):
                 raise ValueError(f"Incomplete Flash checkpoint shards: {name}")

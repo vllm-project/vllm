@@ -50,6 +50,7 @@ from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVHeadSlotLayout,
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
@@ -190,7 +191,9 @@ def _spec(layer: Layer, num_heads: int, tp_size: int):
                 kv_quant_mode=KVQuantMode.NVFP4,
             )
         )
-        return replace(spec, kv_head_major_slots=layer.kind == "nvfp4_by_head")
+        if layer.kind == "nvfp4_by_head":
+            return replace(spec, head_slot_layout=KVHeadSlotLayout.HEAD_MAJOR)
+        return spec
     return gdn_spec(
         block_size=BLOCK_SIZE,
         shapes=(

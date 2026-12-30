@@ -10,6 +10,18 @@ from enum import Enum
 from typing import Any
 
 
+def check_bool_option(key: str, value: Any) -> bool:
+    """Return the value of a boolean option, rejecting any other type."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean, got {value!r}")
+    return value
+
+
+def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) -> bool:
+    """Read a boolean option, rejecting any other type."""
+    return check_bool_option(key, extra_config.get(key, default))
+
+
 class OffloadAccessMode(Enum):
     """Direction(s) in which an offloading connector may transfer data.
 
@@ -112,6 +124,9 @@ class OffloadingParallelConfig:
     # under any topology; for the canonical layout, the canonical page itself
     # is topology-free.
     is_parallelism_agnostic: bool
+    # True when each rank runs its own engine (torchrun-style launch) rather
+    # than one engine driving the workers over RPC.
+    per_rank_engine: bool = False
 
 
 @dataclass(frozen=True, slots=True)

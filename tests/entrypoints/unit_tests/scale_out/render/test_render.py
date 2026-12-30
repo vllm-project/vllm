@@ -12,6 +12,11 @@ import meteorjson
 import pytest
 from fastapi.responses import JSONResponse
 
+from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat import (
+    MockModelConfig,
+    MockParallelConfig,
+    MockVllmConfig,
+)
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -33,7 +38,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
-from vllm.renderers import BaseRenderer
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
@@ -78,26 +83,18 @@ def test_render_response_serializes_multimodal_data_with_meteorjson(
 
 def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     serving = ServingRender.__new__(ServingRender)
-    serving.model_config = SimpleNamespace(
-        max_model_len=100,
-        is_encoder_decoder=False,
-    )
+    serving.model_config = MockModelConfig()
     serving.default_sampling_params = {}
     serving.override_max_tokens = None
     serving.tool_server = MagicMock()
-    config = ChatTemplateConfig(trust_request_chat_template=True)
-    renderer = MagicMock(chat_template_config=config)
-    serving.online_renderer = MagicMock(renderer=renderer, chat_template_config=config)
-    serving.online_renderer.create_error_response = (
-        OnlineRenderer.create_error_response.__get__(serving.online_renderer)
+    config = MockVllmConfig(serving.model_config, MockParallelConfig())
+    renderer = HfRenderer(config, tokenizer=None)
+    renderer.set_chat_template_config(
+        ChatTemplateConfig(trust_request_chat_template=True)
     )
-    serving.online_renderer.validate_chat_template = (
-        OnlineRenderer.validate_chat_template.__get__(serving.online_renderer)
+    serving.online_renderer = OnlineRenderer(
+        serving.model_config, renderer, request_logger=None
     )
-    renderer.validate_chat_template = BaseRenderer.validate_chat_template.__get__(
-        renderer
-    )
-    serving.online_renderer.parser = None
     monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
     return serving
 
@@ -118,7 +115,6 @@ async def test_render_messages_resolves_disabled_thinking(
 ):
     serving = _build_serving_render(monkeypatch)
     serving._merge_inline_system = False
-    serving.online_renderer.model_config = serving.model_config
     serving._disabled_thinking_effort_resolver = DisabledThinkingEffortResolver(
         serving.online_renderer, configured_effort
     )
@@ -268,6 +264,7 @@ async def test_render_responses_returns_generate_request_without_stored_state(
     assert isinstance(response, GenerateRequest)
     assert response.token_ids == [7, 8, 9]
     assert response.request_id == request.request_id
+    assert response.reasoning_parser_kwargs is None
     assert response.sampling_params.max_tokens == 12
     assert response.model == MODEL_NAME
     assert response.stream is True
@@ -299,6 +296,7 @@ async def test_render_chat_hoists_transfer_params_out_of_extra_args(
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "Test prompt"}],
+        chat_template_kwargs={"enable_thinking": False},
         kv_transfer_params={"do_remote_prefill": True},
         ec_transfer_params={"remote": True},
         vllm_xargs={"foo": 1},
@@ -307,6 +305,9 @@ async def test_render_chat_hoists_transfer_params_out_of_extra_args(
     response = await serving.render_chat_request(request)
 
     assert isinstance(response, GenerateRequest)
+    assert response.reasoning_parser_kwargs is None
+    assert response.parse_context is not None
+    assert response.parse_context.chat_template_kwargs["enable_thinking"] is False
     assert response.kv_transfer_params == {"do_remote_prefill": True}
     assert response.ec_transfer_params == {"remote": True}
     assert response.sampling_params.extra_args == {"foo": 1}
@@ -434,27 +435,19 @@ async def test_render_responses_rejects_empty_token_ids(
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("use_harmony", [False, True])
 async def test_render_responses_carries_reasoning_parser_kwargs(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_harmony: bool
 ):
     """/v1/responses gives the engine's reasoning parser the effective template
     kwargs, so the rendered request must carry them to generate."""
     serving = _build_serving_render(monkeypatch)
     online = serving.online_renderer
+    online.use_harmony = use_harmony
     online.parser = MagicMock(reasoning_parser_cls=object)
     online.chat_template_config.chat_template = None
     online.chat_template_config.chat_template_content_format = "auto"
     online.chat_template_config.default_chat_template_kwargs = {"enable_thinking": True}
-    monkeypatch.setattr(
-        online.renderer,
-        "resolve_chat_params",
-        BaseRenderer.resolve_chat_params.__get__(online.renderer),
-    )
-    monkeypatch.setattr(
-        online,
-        "effective_chat_template_kwargs",
-        (OnlineRenderer.effective_chat_template_kwargs.__get__(online)),
-    )
     monkeypatch.setattr(
         online,
         "render_responses",
@@ -473,4 +466,7 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
     assert not isinstance(response, ErrorResponse)
     assert response.reasoning_parser_kwargs is not None
     kwargs = response.reasoning_parser_kwargs.chat_template_kwargs
-    assert kwargs["enable_thinking"] is False
+    if use_harmony:
+        assert kwargs == {}
+    else:
+        assert kwargs["enable_thinking"] is False

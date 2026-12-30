@@ -23,6 +23,10 @@ from vllm.distributed.aux_output_connector.connector import (
     object_put_timeout_s,
     retained_objects,
 )
+from vllm.distributed.aux_output_connector.fields import (
+    AuxFieldCapturer,
+    FieldCaptureContext,
+)
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjects,
     AuxObjectWriter,
@@ -38,7 +42,7 @@ from vllm.distributed.aux_output_connector.store import (
     BackgroundBlockObjectStore,
     BlockObjectStore,
 )
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     bind_routed_experts_capturer,
@@ -227,11 +231,14 @@ class PendingAuxOutput:
     request_ids: list[str]
     token_starts: np.ndarray
     query_start_loc: np.ndarray
-    # GPU snapshot taken on the main stream.
+    # GPU snapshots taken on the main stream.
     routed_experts_gpu: torch.Tensor | None = None
+    field_tensors_gpu: dict[str, torch.Tensor] = field(default_factory=dict)
+    extra_metadata: dict[str, str] = field(default_factory=dict)
     input_ids_gpu: torch.Tensor | None = None
     # Filled by enqueue_cpu_copy on the output copy stream.
     routed_experts: np.ndarray | None = None
+    field_arrays: dict[str, np.ndarray] = field(default_factory=dict)
     input_ids: np.ndarray | None = None
     num_sampled: np.ndarray | None = None
     num_rejected: np.ndarray | None = None
@@ -248,6 +255,10 @@ class PendingAuxOutput:
         if self.routed_experts_gpu is not None:
             self.routed_experts = self.connector._copy_to_pinned_cpu(
                 self.routed_experts_gpu, "routed_experts", slot
+            )
+        for name, tensor in self.field_tensors_gpu.items():
+            self.field_arrays[name] = self.connector._copy_to_pinned_cpu(
+                tensor, name, slot
             )
         if self.input_ids_gpu is not None:
             self.input_ids = self.connector._copy_to_pinned_cpu(
@@ -315,6 +326,7 @@ class AuxOutputWorkerConnector(ABC):
     _d2h_slot_cursor: int = 0
     _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
     _max_num_batched_tokens: int = 0
+    _field_capturer: AuxFieldCapturer | None = None
 
     def __init__(
         self,
@@ -323,13 +335,21 @@ class AuxOutputWorkerConnector(ABC):
         model: torch.nn.Module,
     ) -> None:
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        capturer = RoutedExpertsCapturer(
-            max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
-        )
-        layer_ids = bind_routed_experts_capturer(model, capturer)
-        if vllm_config.aux_output_config.compact_layers:
-            capturer.set_capture_layers(layer_ids)
-        self._capturer = capturer
+        aux_cfg = vllm_config.aux_output_config
+        self._model = model
+        self._capturer: RoutedExpertsCapturer | None = None
+        if aux_cfg.enable_return_routed_experts:
+            capturer = RoutedExpertsCapturer(
+                max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
+            )
+            layer_ids = bind_routed_experts_capturer(model, capturer)
+            if aux_cfg.compact_layers:
+                capturer.set_capture_layers(layer_ids)
+            self._capturer = capturer
+        # Field binders are bound on the owning output rank in
+        # `initialize_output_storage` so non-last PP / non-zero TP ranks stay
+        # free of capture hooks.
+        self._field_capturer = None
         self._vllm_config = vllm_config
         self._generation = 0
         self._step_metadata: AuxOutputConnectorMetadata | None = None
@@ -406,20 +426,46 @@ class AuxOutputWorkerConnector(ABC):
     @abstractmethod
     def _close_output_storage(self) -> Callable[[], None] | None: ...
 
-    def prepare_output(self, input_batch: InputBatch) -> PendingAuxOutput | None:
-        """Snapshot one step's R3 tensor for asynchronous CPU transfer."""
-        if not self._owns_output() or self._step_metadata is None:
+    def prepare_output(
+        self,
+        input_batch: InputBatch,
+        capture_ctx: FieldCaptureContext | None = None,
+    ) -> PendingAuxOutput | None:
+        """Snapshot one step's auxiliary tensors for asynchronous CPU transfer.
+
+        Called on every TP rank of the output PP stage so collective field
+        binders (such as vocab-parallel `topk_logprobs`) run in lockstep;
+        non-owning TP ranks drop their local results and return `None`.
+        """
+        if self._step_metadata is None or (
+            not self._owns_output() and self._field_capturer is None
+        ):
             return None
 
         request_ids = list(input_batch.req_ids)
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
+        field_tensors_gpu: dict[str, torch.Tensor] = {}
+        extra_metadata: dict[str, str] = {}
+        if self._field_capturer is not None:
+            field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
+                num_rows, capture_ctx
+            )
+        if not self._owns_output():
+            return None
+        routed_experts_gpu = (
+            self._capturer.snapshot_routing_data(num_rows)
+            if self._capturer is not None
+            else None
+        )
         pending_output = PendingAuxOutput(
             connector=self,
             request_ids=request_ids,
             token_starts=input_batch.num_computed_tokens_np,
             query_start_loc=query_start_loc,
-            routed_experts_gpu=self._capturer.snapshot_routing_data(num_rows),
+            routed_experts_gpu=routed_experts_gpu,
+            field_tensors_gpu=field_tensors_gpu,
+            extra_metadata=extra_metadata,
         )
         with self._lock:
             assert len(self._pending_outputs) < self._max_concurrent_batches, (
@@ -436,6 +482,9 @@ class AuxOutputWorkerConnector(ABC):
     def take_dropped_objects(self) -> list[str] | None:
         """Keys of the objects the writer dropped since the last call."""
         return None
+
+    def flush(self, timeout_s: float | None = None) -> None:  # noqa: B027
+        """Wait for all queued auxiliary-output writes to finish."""
 
     def begin_step(self, metadata: AuxOutputConnectorMetadata | None) -> None:
         """Apply one scheduler step's request and block-hash updates.
@@ -493,6 +542,7 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             return
 
         vllm_config = self._vllm_config
+        assert self._capturer is not None
         shape_per_token = self._capturer.shape_per_token
         dtype: np.dtype[Any] = np.dtype(self._capturer.output_dtype_name)
         num_objects, hash_block_size = retained_objects(vllm_config, kv_cache_config)
@@ -765,11 +815,21 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Connect the object store once the KV cache layout is resolved."""
-        # Every TP rank participates in capture collectives, but only the
-        # executor output rank writes objects.
-        if not get_tp_group().is_first_rank:
+        # Non-last PP stages never hold LM-head inputs or write objects.
+        if not get_pp_group().is_last_rank:
             return
+        is_output_rank = get_tp_group().is_first_rank
         config = self._vllm_config.aux_output_config
+        if config.aux_fields:
+            capturer = AuxFieldCapturer(
+                self._model, self._vllm_config, is_output_rank=is_output_rank
+            )
+            if capturer.has_fields:
+                self._field_capturer = capturer
+        # Every TP rank participates in collective field binders above, but
+        # only the executor output rank (TP0 on last PP stage) writes objects.
+        if not is_output_rank:
+            return
         self._writer = AuxObjectWriter(
             create_aux_object_store(
                 config.object_store, config.object_store_extra_config
@@ -796,20 +856,24 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 if self._writer is None or pending not in self._pending_outputs:
                     return {}
                 routed_experts = pending.routed_experts
+                field_arrays = pending.field_arrays
+                extra_meta = pending.extra_metadata or None
                 input_ids = pending.input_ids
                 for request_id, token_start, _, _, kept in pending.kept_slices():
                     assert input_ids is not None
                     fields: dict[str, np.ndarray] = {"token_ids": input_ids[kept]}
                     if routed_experts is not None:
                         fields["routed_experts"] = routed_experts[kept]
+                    fields.update((n, a[kept]) for n, a in field_arrays.items())
                     run = pending.runs[request_id]
-                    run.add(token_start, fields)
+                    run.add(token_start, fields, extra_metadata=extra_meta)
                     objects.extend(run.take_ready(recyclable=recyclable))
                 writer = self._writer
             finally:
                 if pending in self._pending_outputs:
                     self._pending_outputs.remove(pending)
                 pending.routed_experts_gpu = None
+                pending.field_tensors_gpu.clear()
                 pending.input_ids_gpu = None
         self._submit_to_writer(writer, objects, recyclable)
         return {}
@@ -818,6 +882,12 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         """Keys of the objects the writer dropped since the last call."""
         writer = self._writer
         return (writer.take_dropped() or None) if writer is not None else None
+
+    def flush(self, timeout_s: float | None = None) -> None:
+        """Wait for all queued asynchronous object-store writes to complete."""
+        writer = self._writer
+        if writer is not None:
+            writer.flush(timeout_s=timeout_s)
 
     def _flush_deferred_put(
         self, deferred: tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]

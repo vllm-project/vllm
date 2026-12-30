@@ -207,7 +207,7 @@ pub fn collected_logprobs_to_openai(
 }
 
 /// Format a token entry as either its decoded string or `token_id:{id}`.
-fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
+pub fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
     if as_token_id {
         format!("token_id:{}", entry.token_id)
     } else {

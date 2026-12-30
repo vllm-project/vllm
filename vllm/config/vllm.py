@@ -4,6 +4,7 @@
 import copy
 import getpass
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -42,7 +43,7 @@ from .diffusion import DiffusionConfig
 from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
-from .engram import EngramConfig, model_has_engram_layers
+from .engram import EngramConfig, is_ple_engram_model, model_has_engram_layers
 from .fault_tolerance import warn_ft_config_conflicts
 from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
@@ -64,7 +65,7 @@ from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
-from .speculative import SpeculativeConfig
+from .speculative import SpeculativeConfig, build_dynamic_sd_schedule_lookup
 from .structured_outputs import StructuredOutputsConfig
 from .utils import (
     CompileFactors,
@@ -105,9 +106,22 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
+_QWEN4_EXP_ARCHITECTURES = frozenset(
+    {
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpMTP",
+        "Clef2ForJointSchema",
+    }
+)
+
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
+        "BailingMoeV3ForCausalLM",
+        "BailingMoeV3MTPModel",
+        "BailingMoeV3VLForConditionalGeneration",
         "BeamForCausalLM",
         "DeepseekV32MTPModel",
         "DeepseekV32ForCausalLM",
@@ -139,14 +153,16 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
         "MistralLarge4ForCausalLM",
+        "Mistral5ForCausalLM",
+        "Mistral5ForConditionalGeneration",
+        "Mistral5MTP",
+        "MuseGlimmerForCausalLM",
+        "MuseGlimmerForConditionalGeneration",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen4ExpMTP",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
+        *_QWEN4_EXP_ARCHITECTURES,
     }
 )
 
@@ -172,19 +188,21 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         return (
             frozenset(
                 {
+                    "BailingMoeV3ForCausalLM",
+                    "BailingMoeV3MTPModel",
+                    "BailingMoeV3VLForConditionalGeneration",
                     "DeepseekV41ForCausalLM",
                     "HYV4ForCausalLM",
                     "HYV4VLForConditionalGeneration",
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
-                    "Qwen4ExpForCausalLM",
-                    "Qwen4ExpForConditionalGeneration",
-                    "Qwen4MoeForConditionalGeneration",
-                    "Qwen4ExpMTP",
+                    "MuseGlimmerForCausalLM",
+                    "MuseGlimmerForConditionalGeneration",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
+            | _QWEN4_EXP_ARCHITECTURES
         )
     if current_platform.is_cuda():
         # Qwen3.5 migrates to breakable CUDA graphs on NVIDIA and ROCm;
@@ -192,6 +210,8 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
     if current_platform.is_xpu():
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
+    if current_platform.is_cpu():
+        return frozenset()
     return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 
 
@@ -339,6 +359,7 @@ OPTIMIZATION_LEVEL_00 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": False,
+        "enable_triton_autotune": False,
     },
 }
 OPTIMIZATION_LEVEL_01 = {
@@ -360,6 +381,7 @@ OPTIMIZATION_LEVEL_01 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": True,
+        "enable_triton_autotune": False,
     },
 }
 OPTIMIZATION_LEVEL_02 = {
@@ -381,6 +403,7 @@ OPTIMIZATION_LEVEL_02 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": True,
+        "enable_triton_autotune": False,
     },
 }
 OPTIMIZATION_LEVEL_03 = {
@@ -402,6 +425,7 @@ OPTIMIZATION_LEVEL_03 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": True,
+        "enable_triton_autotune": False,
     },
 }
 
@@ -576,7 +600,9 @@ class VllmConfig:
     shutdown_timeout: int = Field(default=0, ge=0)
     """Shutdown grace period for in-flight requests. Shutdown will be delayed for
     up to this amount of time to allow already-running requests to complete. Any
-    remaining requests are aborted once the timeout is reached.
+    remaining requests are aborted once the timeout is reached. The process can
+    take several more seconds to exit, so set any external kill timeout (such as
+    Kubernetes `terminationGracePeriodSeconds`) at least 10 seconds higher.
     """
 
     def compile_factors(self, include_version: bool = True) -> CompileFactors:
@@ -619,7 +645,6 @@ class VllmConfig:
                 if self.kernel_config is not None
                 and self.compilation_config is not None
                 and self.compilation_config.mode == CompilationMode.NONE
-                and not self.compilation_config.compile_mm_encoder
                 else get_factors(self.kernel_config)
             ),
             "kv_transfer": get_factors(self.kv_transfer_config),
@@ -630,16 +655,6 @@ class VllmConfig:
             from vllm import __version__
 
             factors["version"] = __version__
-        # MM encoder compilation also depends on the MM encoder factors.
-        if (
-            self.model_config is not None
-            and self.model_config.multimodal_config is not None
-            and self.compilation_config is not None
-            and self.compilation_config.compile_mm_encoder
-        ):
-            factors["multimodal"] = (
-                self.model_config.multimodal_config.compile_factors()
-            )
         if isinstance(self.additional_config, SupportsCompileFactors):
             factors["additional"] = self.additional_config.compile_factors()
         elif self.additional_config:
@@ -840,8 +855,6 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
-        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
-
         dense_schedule = build_dynamic_sd_schedule_lookup(
             speculative_config.num_speculative_tokens_per_batch_size,
             vllm_max_batch_size=max_num_seqs,
@@ -1420,9 +1433,15 @@ class VllmConfig:
         """Reject configurations unsupported by enabled auxiliary outputs."""
         if not self.aux_output_config.enabled:
             return
+        if self.model_config.runner_type == "draft":
+            self.aux_output_config = AuxOutputConfig()
+            return
         if self.model_config.runner_type != "generate":
             raise ValueError("AuxOutput Connector only supports generate runners.")
-        if not self.model_config.is_moe:
+        if (
+            self.aux_output_config.enable_return_routed_experts
+            and not self.model_config.is_moe
+        ):
             raise ValueError("AuxOutput Connector only supports MoE models.")
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
@@ -1431,21 +1450,24 @@ class VllmConfig:
             and self.speculative_config.enable_adaptive_verification
         ):
             raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
+                "AuxOutput Connector is incompatible with "
                 "adaptive speculative verification."
             )
-        if self.parallel_config.pipeline_parallel_size > 1:
+        if (
+            self.aux_output_config.enable_return_routed_experts
+            and self.parallel_config.pipeline_parallel_size > 1
+        ):
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
         # DCP shards only the KV cache: every DCP rank routes the full batch, and
         # rows are keyed by logical token position and DCP-scaled block hashes.
-        # PCP shards the tokens themselves, which the capturer cannot restore.
+        # PCP shards the tokens themselves, which capture cannot restore.
         if self.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
-                "prefill context parallelism (PCP > 1): routed-expert capture "
+                "AuxOutput Connector is incompatible with "
+                "prefill context parallelism (PCP > 1): auxiliary capture "
                 "does not gather PCP-sharded token rows."
             )
 
@@ -1468,8 +1490,6 @@ class VllmConfig:
         )
 
         reason = direct_reload_refusal(self)
-        if reason is None and mode == "auto" and self.lora_config is not None:
-            reason = "LoRA"  # `auto` reloads LoRA models layerwise
         if reason and needs_direct:
             raise ValueError(
                 f"The {backend} weight-transfer backend requires direct "
@@ -1742,16 +1762,7 @@ class VllmConfig:
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
-        if (
-            self.engram_config.peer_group_size
-            and model_config is not None
-            and model_config.architecture
-            in (
-                "Qwen4ExpForCausalLM",
-                "Qwen4ExpForConditionalGeneration",
-                "Qwen4MoeForConditionalGeneration",
-            )
-        ):
+        if self.engram_config.peer_group_size and is_ple_engram_model(model_config):
             if self.parallel_config.use_ubatching:
                 raise ValueError(
                     "Qwen4Exp Engram pool does not support DBO or microbatching"
@@ -2237,6 +2248,14 @@ class VllmConfig:
                     "HiSparse requires --scheduler-reserve-full-isl; remove "
                     "--no-scheduler-reserve-full-isl."
                 )
+            if self.parallel_config.use_ubatching:
+                # Prefill steps stage host rows per step, not per microbatch,
+                # so only decode steps are microbatched.
+                logger.warning_once(
+                    "HiSparse microbatches only decode steps; ignoring "
+                    "dbo_prefill_token_threshold."
+                )
+                self.parallel_config.dbo_prefill_token_threshold = sys.maxsize
             if (
                 self.model_config is not None
                 and not hasattr(self.model_config.hf_text_config, "index_topk")
@@ -3638,7 +3657,7 @@ class VllmConfig:
             unsupported.append("expert parallel load balancing")
 
         if self.aux_output_config.enabled:
-            unsupported.append("routed-expert auxiliary outputs")
+            unsupported.append("auxiliary outputs")
 
         if self.lora_config and self.lora_config.enable_tower_connector_lora:
             unsupported.append("multimodal tower and connector LoRA")
@@ -3678,6 +3697,10 @@ class VllmConfig:
                 "it sizes the KV cache from measured memory, which "
                 "num_gpu_blocks_override overrides"
             )
+        elif cache_config.kv_cache_host_pinned:
+            unsupported = (
+                "kv_cache_host_pinned backs its KV cache with registered host memory"
+            )
         elif self.parallel_config.enable_elastic_ep:
             unsupported = (
                 "elastic EP scale-up skips warmup and reuses the profiled KV "
@@ -3703,9 +3726,10 @@ class VllmConfig:
             # and hsa_amd_portable_export_dmabuf accepts VMM ranges.
             platform_name = "ROCm" if current_platform.is_rocm() else "XPU"
             unsupported = (
-                f"on {platform_name}, UCX and RDMA cannot yet register "
+                f"on {platform_name}, UCX, RDMA and hipFile cannot yet register "
                 "driver-mapped memory, which connectors that register the KV "
-                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP) require"
+                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP, OffloadingConnector's "
+                "hipfile backend) require"
             )
         exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
         if exports_fd and (requested is False or unsupported is not None):
@@ -4123,20 +4147,66 @@ class VllmConfig:
 
     @model_validator(mode="after")
     def validate_nvfp4_kv_cache_with_mla(self) -> "VllmConfig":
-        if self.model_config is None:
+        if self.model_config is None or not self.model_config.use_mla:
             return self
-        # The ds_mla layouts are MLA-only by construction; the plain nvfp4
-        # layout (head_size//2 + head_size//16) does not apply to MLA.
+        cache_dtype = self.cache_config.cache_dtype
+        spec_config = self.speculative_config
+        draft_dtype = spec_config.kv_cache_dtype if spec_config else None
+        draft_model_config = spec_config.draft_model_config if spec_config else None
+        # Draft loaders rebuild this config with the draft's kv_cache_dtype as
+        # cache_dtype but keep the target's model config, so check that dtype
+        # against the draft model.
+        cache_model_config = (
+            draft_model_config
+            if draft_model_config is not None and cache_dtype == draft_dtype
+            else self.model_config
+        )
+        # The ds_mla layouts are MLA-only by construction and plain nvfp4 is
+        # the dense (FlashInfer MLA) layout; the other nvfp4 layouts
+        # (head_size//2 + head_size//16) do not apply to MLA.
+        sparse_mla = (
+            getattr(cache_model_config.hf_text_config, "index_topk", None) is not None
+        )
         if (
-            self.cache_config.cache_dtype.startswith("nvfp4")
-            and not self.cache_config.cache_dtype.endswith("_ds_mla")
-            and self.model_config.use_mla
+            cache_model_config.use_mla
+            and cache_dtype.startswith("nvfp4")
+            and not cache_dtype.endswith("_ds_mla")
+            and (cache_dtype != "nvfp4" or sparse_mla)
+        ):
+            if cache_model_config is self.model_config:
+                model, flag = "model", "--kv-cache-dtype"
+            else:
+                model, flag = "draft model", "speculative_config.kv_cache_dtype"
+            raise ValueError(
+                f"{cache_dtype} KV cache is not supported with this MLA "
+                f"(Multi-head Latent Attention) {model}. Please use a different "
+                f"{flag} (e.g., 'nvfp4' for dense MLA, 'fp8', 'auto', "
+                "or 'nvfp4_ds_mla' with a sparse MLA backend)."
+            )
+        if (
+            "nvfp4" in (cache_dtype, draft_dtype)
+            and self.model_config.is_hybrid
+            and self.cache_config.kv_cache_dtype_skip_layers
         ):
             raise ValueError(
-                "nvfp4 KV cache is not supported with MLA (Multi-head Latent "
-                "Attention) backends. Please use a different --kv-cache-dtype "
-                "(e.g., 'fp8', 'auto', or 'nvfp4_ds_mla' with a sparse MLA "
-                "backend) for MLA models such as DeepSeek."
+                "nvfp4 KV cache does not support --kv-cache-dtype-skip-layers on "
+                "hybrid MLA models: their page sizes cannot be unified."
+            )
+        # MLA draft layers gather context into a workspace typed by the target's
+        # KV dtype: BF16 for nvfp4, FP8 for fp8 under FP8 prefill.
+        if (
+            self.attention_config.use_prefill_query_quantization
+            and draft_model_config is not None
+            and draft_model_config.use_mla
+            and draft_dtype is not None
+            and "nvfp4" in (cache_dtype, draft_dtype)
+            and any(d.startswith("fp8") for d in (cache_dtype, draft_dtype))
+        ):
+            raise ValueError(
+                "FP8 prefill (use_prefill_query_quantization) does not support a "
+                f"{cache_dtype} KV cache with a {draft_dtype} draft KV cache; leave "
+                "speculative_config.kv_cache_dtype unset or set it to "
+                f"{cache_dtype!r}."
             )
         return self
 

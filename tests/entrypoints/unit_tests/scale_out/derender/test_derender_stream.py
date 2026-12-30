@@ -55,6 +55,7 @@ from vllm.renderers.online_derenderer import (
     _decode_params,
     _seed_stream_state,
 )
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -274,14 +275,7 @@ def derenderer(tokenizer, request):
     model_config.hf_config.model_type = "llama"
     model_config.model = MODEL_NAME
 
-    return OnlineDerenderer(
-        model_config=model_config,
-        renderer=renderer,
-        request_logger=None,
-        enable_auto_tools=False,
-        tool_parser=None,
-        reasoning_parser=None,
-    )
+    return OnlineDerenderer(OnlineRenderer(model_config, renderer, request_logger=None))
 
 
 @pytest.fixture(scope="module")
@@ -302,18 +296,15 @@ def parsed_derenderer(tokenizer):
     model_config.hf_config.model_type = "llama"
     model_config.model = MODEL_NAME
 
-    dr = OnlineDerenderer(
-        model_config=model_config,
-        renderer=renderer,
-        request_logger=None,
-        enable_auto_tools=True,
+    online_renderer = OnlineRenderer(
+        model_config, renderer, request_logger=None, enable_auto_tools=True
     )
-    dr.parser = _FakeParser
-    return dr
+    online_renderer.parser = _FakeParser
+    return OnlineDerenderer(online_renderer)
 
 
 def test_non_streaming_derender_initializes_parser_prefix(
-    derenderer, tokenizer, monkeypatch
+    parsed_derenderer, tokenizer, monkeypatch
 ):
     from unittest.mock import MagicMock
 
@@ -326,8 +317,9 @@ def test_non_streaming_derender_initializes_parser_prefix(
         None,
         [FunctionCall(name="tool", arguments="{}")],
     )
-    monkeypatch.setattr(derenderer, "parser", MagicMock(return_value=parser))
-    monkeypatch.setattr(derenderer, "enable_auto_tools", True)
+    monkeypatch.setattr(
+        parsed_derenderer.online_renderer, "parser", MagicMock(return_value=parser)
+    )
     generated_ids = tokenizer.encode("answer", add_special_tokens=False)
     response = GenerateTokensResponse(
         request_id="test",
@@ -346,7 +338,7 @@ def test_non_streaming_derender_initializes_parser_prefix(
         tools=_WEATHER_TOOLS,
     )
 
-    choices, _, _ = derenderer._derender_chat(response, request)
+    choices, _, _ = parsed_derenderer._derender_chat(response, request)
 
     parser.set_prompt_token_ids.assert_called_once_with([11, 12])
     assert choices[0].message.tool_calls[0].function.name == "tool"
@@ -395,11 +387,9 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
         model_config.model = MODEL_NAME
         model_config.try_get_generation_config.return_value = {}
         derenderer = OnlineDerenderer(
-            model_config=model_config,
-            renderer=renderer,
-            request_logger=None,
+            OnlineRenderer(model_config, renderer, request_logger=None)
         )
-        derenderer.parser = MagicMock(return_value=parser)
+        derenderer.online_renderer.parser = MagicMock(return_value=parser)
 
         def batch_content(token_ids: list[int], finish_reason: str) -> str:
             choice = GenerateTokensChoice(
@@ -446,7 +436,7 @@ _WEATHER_TOOLS = [
     ["auto", "required", {"type": "function", "function": {"name": "get_weather"}}],
 )
 def test_derender_text_choices_builds_request_from_parse_context(
-    derenderer, monkeypatch, tool_choice
+    parsed_derenderer, monkeypatch, tool_choice
 ):
     """Every tool_choice survives the synthetic request validators, the
     history count is seeded and parallel_tool_calls=false keeps one call."""
@@ -459,8 +449,9 @@ def test_derender_text_choices_builds_request_from_parse_context(
             FunctionCall(name="get_weather", arguments="{}"),
         ],
     )
-    monkeypatch.setattr(derenderer, "parser", MagicMock(return_value=parser))
-    monkeypatch.setattr(derenderer, "enable_auto_tools", True)
+    monkeypatch.setattr(
+        parsed_derenderer.online_renderer, "parser", MagicMock(return_value=parser)
+    )
     parse_context = ParseContext.model_validate(
         {
             "tools": _WEATHER_TOOLS,
@@ -471,7 +462,7 @@ def test_derender_text_choices_builds_request_from_parse_context(
     )
     output = MagicMock(text="raw", token_ids=[1, 2], finish_reason="stop")
 
-    ((message, finish_reason),), _ = derenderer._derender_text_choices(
+    ((message, finish_reason),), _ = parsed_derenderer._derender_text_choices(
         [output], parse_context.to_chat_request(), 3, [11]
     )
 
@@ -486,7 +477,7 @@ def test_derender_text_choices_builds_request_from_parse_context(
 
 @pytest.mark.parametrize("tool_choice", ["none", None])
 def test_derender_text_choices_drops_tool_calls_without_tool_choice(
-    derenderer, monkeypatch, tool_choice
+    parsed_derenderer, monkeypatch, tool_choice
 ):
     """Generate output_mode="derender" drops tool calls a parser returned
     for tool_choice "none" (Harmony ignores it) or null, like coupled chat."""
@@ -496,14 +487,15 @@ def test_derender_text_choices_drops_tool_calls_without_tool_choice(
         None,
         [FunctionCall(name="get_weather", arguments="{}")],
     )
-    monkeypatch.setattr(derenderer, "parser", MagicMock(return_value=parser))
-    monkeypatch.setattr(derenderer, "enable_auto_tools", True)
+    monkeypatch.setattr(
+        parsed_derenderer.online_renderer, "parser", MagicMock(return_value=parser)
+    )
     parse_context = ParseContext.model_validate(
         {"tools": _WEATHER_TOOLS, "tool_choice": tool_choice}
     )
     output = MagicMock(text="raw", token_ids=[1, 2], finish_reason="stop")
 
-    ((message, finish_reason),), _ = derenderer._derender_text_choices(
+    ((message, finish_reason),), _ = parsed_derenderer._derender_text_choices(
         [output], parse_context.to_chat_request(), 0, None
     )
 
@@ -956,7 +948,7 @@ class TestPromptSeededLeadingSpace:
             ):
                 return DeltaMessage(content=delta_text) if delta_text else None
 
-        monkeypatch.setattr(parsed_derenderer, "parser", _EchoParser)
+        monkeypatch.setattr(parsed_derenderer.online_renderer, "parser", _EchoParser)
         prompt_ids, output_ids, expected = leading_space_ids
 
         chunk, _ = await parsed_derenderer.derender_chat_stream(
@@ -1563,7 +1555,9 @@ class TestDerenderChatStreamParsed:
                 self.num_calls += 1
                 return DeltaMessage(content=str(self.num_calls))
 
-        monkeypatch.setattr(parsed_derenderer, "parser", _CallCountingParser)
+        monkeypatch.setattr(
+            parsed_derenderer.online_renderer, "parser", _CallCountingParser
+        )
         chat_request = _chat_request()
 
         _, state = await parsed_derenderer.derender_chat_stream(
@@ -1891,15 +1885,16 @@ def harmony_derenderer(harmony_tokenizer):
     model_config.hf_text_config.model_type = "gpt_oss"
     model_config.hf_overrides = None
 
-    dr = OnlineDerenderer(
-        model_config=model_config,
-        renderer=renderer,
+    online_renderer = OnlineRenderer(
+        model_config,
+        renderer,
         request_logger=None,
         enable_auto_tools=True,
         tool_parser="openai",
         reasoning_parser="openai_gptoss",
     )
-    assert dr.use_harmony
+    dr = OnlineDerenderer(online_renderer)
+    assert dr.online_renderer.use_harmony
     assert dr.parser is HarmonyParser
     return dr
 

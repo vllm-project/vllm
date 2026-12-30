@@ -10,7 +10,7 @@ without retention leases.
 
 import heapq
 import random
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 import pytest
 
@@ -18,13 +18,8 @@ from vllm.v1.kv_offload.base import OffloadKey, ReqContext, make_offload_key
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
     ChunkStatus,
-    order_request_keys,
 )
-from vllm.v1.kv_offload.cpu.policies.lru import (
-    _SUBLIST_LOAD,
-    LRUCachePolicy,
-    _SortedEntries,
-)
+from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 
 _HeapEntry = tuple[bool, tuple[int, int], OffloadKey]
 
@@ -97,10 +92,13 @@ class _HeapLRUReference(CachePolicy):
         return self.chunks.get(key)
 
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self,
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
+        req_context: ReqContext,
     ) -> None:
         self.chunks[key] = chunk
-        position = req_context.get_offload_key_position(key)
         if position is None:
             self._next_rank += 1
             self._ranks[key] = (self._next_rank, 0)
@@ -118,12 +116,13 @@ class _HeapLRUReference(CachePolicy):
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
     ) -> None:
         request_rank = self._get_request_rank(req_context)
         updated_evictable = []
         for key in keys:
-            position = req_context.get_offload_key_position(key)
+            position = positions.get(key)
             if position is None or key not in self.chunks:
                 continue
             # All batches share one request rank; later positions precede
@@ -138,14 +137,13 @@ class _HeapLRUReference(CachePolicy):
 
     def on_request_finished(
         self,
-        key_groups: Sequence[Sequence[OffloadKey]],
-        insertion_only_keys: set[OffloadKey],
+        keys: Sequence[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
-        del insertion_only_keys, reused_keys
+        del reused_keys
         self._request_ranks.pop(req_context.req_id, None)
-        self._update_recency(reversed(order_request_keys(key_groups, req_context)))
+        self._update_recency(reversed(keys))
 
     def clear(self) -> None:
         self.chunks.clear()
@@ -268,7 +266,7 @@ def test_lru_eviction_matches_heap_reference(seed: int):
     )
     reference, policy = policies
     keyspace = [_key(i) for i in range(capacity * 3)]
-    contexts: list[ReqContext] = []
+    contexts: list[tuple[ReqContext, dict[OffloadKey, int]]] = []
     next_chunk_id = 0
 
     for op in range(800):
@@ -277,14 +275,11 @@ def test_lru_eviction_matches_heap_reference(seed: int):
             positions = {
                 key: rng.randrange(4096) * 16 for key in sample if rng.random() < 0.9
             }
-            ctx = ReqContext(
-                req_id=f"req-{seed}-{op}", _offload_key_positions=positions
-            )
-            contexts.append(ctx)
+            contexts.append((ReqContext(req_id=f"req-{seed}-{op}"), positions))
             if len(contexts) > 6:
                 contexts.pop(rng.randrange(len(contexts)))
-        ctx = rng.choice(contexts)
-        request_keys = list(ctx._offload_key_positions)
+        ctx, positions = rng.choice(contexts)
+        request_keys = list(positions)
         kind = rng.random()
 
         if kind < 0.25:
@@ -299,7 +294,7 @@ def test_lru_eviction_matches_heap_reference(seed: int):
                 chunk = ChunkStatus(next_chunk_id)
                 chunk.ref_cnt = 0 if ready else -1
                 chunk.lease_cnt = lease_count
-                p.insert(key, chunk, ctx)
+                p.insert(key, chunk, positions.get(key), ctx)
             next_chunk_id += 1
         elif kind < 0.42:
             pending = sorted(
@@ -334,11 +329,11 @@ def test_lru_eviction_matches_heap_reference(seed: int):
                 continue
             keys = rng.sample(request_keys, rng.randrange(1, len(request_keys) + 1))
             for p in policies:
-                p.on_request_access(keys, ctx)
+                p.on_request_access(keys, positions, ctx)
         elif kind < 0.76:
-            groups = (tuple(request_keys),)
+            ordered = sorted(request_keys, key=positions.__getitem__)
             for p in policies:
-                p.on_request_finished(groups, set(), set(), ctx)
+                p.on_request_finished(ordered, set(), ctx)
         elif kind < 0.94:
             n = rng.randrange(0, 8)
             protected = set(rng.sample(keyspace, rng.randrange(0, 12)))
@@ -372,16 +367,14 @@ def test_lru_eviction_matches_heap_reference(seed: int):
 def test_lru_finished_request_ranks_are_appended_to_the_tail():
     policy = LRUCachePolicy(16)
     index = policy._indexes[False]
-    positions: dict[OffloadKey, int] = {}
-    ctx = ReqContext(req_id="r", _offload_key_positions=positions)
+    ctx = ReqContext(req_id="r")
     keys = [_key(i) for i in range(8)]
     for i, key in enumerate(keys):
-        positions[key] = (i + 1) * 16
-        policy.insert(key, _ready_chunk(i), ctx)
+        policy.insert(key, _ready_chunk(i), (i + 1) * 16, ctx)
     # Tails precede heads within the running request: out of tail order.
     assert len(index.sorted_ranks) == len(keys) - 1
 
-    policy.on_request_finished((tuple(keys),), set(), set(), ctx)
+    policy.on_request_finished(keys, set(), ctx)
 
     assert list(index.tail) == list(reversed(keys))
     assert not index.sorted_ranks
@@ -391,23 +384,18 @@ def test_lru_finished_request_ranks_are_appended_to_the_tail():
 def test_lru_running_request_chunks_are_evicted_by_provisional_rank():
     policy = LRUCachePolicy(16)
     running_keys = [_key(i) for i in range(4)]
-    running = ReqContext(
-        req_id="running",
-        _offload_key_positions={
-            key: (i + 1) * 16 for i, key in enumerate(running_keys)
-        },
-    )
+    running = ReqContext(req_id="running")
     # The running request takes its rank first, then a later request finishes.
-    policy.insert(running_keys[0], _ready_chunk(0), running)
+    policy.insert(running_keys[0], _ready_chunk(0), 16, running)
     finished = ReqContext(req_id="finished")
     finished_key = _key(50)
-    policy.insert(finished_key, _ready_chunk(50), finished)
-    policy.on_request_finished(((finished_key,),), set(), set(), finished)
+    policy.insert(finished_key, _ready_chunk(50), None, finished)
+    policy.on_request_finished([finished_key], set(), finished)
     # More chunks of the running request complete after that: they are not
     # newer than the finished chunk, so they go to the sorted part.
     for i, key in enumerate(running_keys[1:], start=1):
         chunk = ChunkStatus(i)
-        policy.insert(key, chunk, running)
+        policy.insert(key, chunk, (i + 1) * 16, running)
         chunk.ref_cnt = 0
         policy.mark_evictable(key)
     assert set(running_keys[1:]) <= set(policy._indexes[False].sorted_ranks)
@@ -424,13 +412,11 @@ def test_lru_running_request_chunks_are_evicted_by_provisional_rank():
 def test_lru_failed_eviction_keeps_the_index_unchanged():
     policy = LRUCachePolicy(16)
     index = policy._indexes[False]
-    positions: dict[OffloadKey, int] = {}
-    running = ReqContext(req_id="running", _offload_key_positions=positions)
+    running = ReqContext(req_id="running")
     keys = [_key(i) for i in range(6)]
     for i, key in enumerate(keys):
-        positions[key] = (i + 1) * 16
-        policy.insert(key, _ready_chunk(i), running)
-    policy.on_request_finished((tuple(keys[:3]),), set(), set(), running)
+        policy.insert(key, _ready_chunk(i), (i + 1) * 16, running)
+    policy.on_request_finished(keys[:3], set(), running)
     before = (list(index.tail.items()), list(index.sorted_entries))
 
     assert policy.evict(4, set(keys[:3])) is None
@@ -442,14 +428,11 @@ def test_lru_failed_eviction_keeps_the_index_unchanged():
 def test_lru_pinning_and_removal_unindex_chunks():
     policy = LRUCachePolicy(16)
     keys = [_key(i) for i in range(5)]
-    ctx = ReqContext(
-        req_id="r",
-        _offload_key_positions={key: (i + 1) * 16 for i, key in enumerate(keys)},
-    )
+    ctx = ReqContext(req_id="r")
     for i, key in enumerate(keys[:4]):
-        policy.insert(key, _ready_chunk(i), ctx)
+        policy.insert(key, _ready_chunk(i), (i + 1) * 16, ctx)
     # A store that is still in flight, then fails.
-    policy.insert(keys[4], ChunkStatus(4), ctx)
+    policy.insert(keys[4], ChunkStatus(4), 80, ctx)
 
     policy.mark_non_evictable(keys[0])
     policy.chunks[keys[0]].ref_cnt = 1
@@ -467,32 +450,10 @@ def test_lru_negative_eviction_count_keeps_entries():
     policy = LRUCachePolicy(1)
     key = _key(0)
     chunk = _ready_chunk(0)
-    policy.insert(key, chunk, ReqContext(req_id="r"))
+    policy.insert(key, chunk, None, ReqContext(req_id="r"))
 
     assert policy.evict(-1, set()) == []
     assert policy.evict(1, set()) == [(key, chunk)]
-
-
-def test_sorted_entries_matches_sorted_list_across_sublist_splits():
-    rng = random.Random(0)
-    entries = _SortedEntries()
-    expected: list[tuple[tuple[int, int], OffloadKey]] = []
-    for i in range(6 * _SUBLIST_LOAD):
-        entry = ((rng.randrange(1000), -rng.randrange(1000)), _key(i))
-        entries.add(entry)
-        expected.append(entry)
-    expected.sort()
-    assert list(entries) == expected
-    assert len(entries._lists) > 1
-
-    rng.shuffle(expected)
-    removed, kept = expected[: len(expected) // 2], expected[len(expected) // 2 :]
-    for entry in removed:
-        entries.remove(entry)
-    assert list(entries) == sorted(kept)
-    assert len(entries) == len(kept)
-    with pytest.raises(ValueError):
-        entries.remove(removed[0])
 
 
 def _ready_chunk(chunk_id: int) -> ChunkStatus:

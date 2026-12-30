@@ -913,24 +913,55 @@ def test_hybrid_model_verifies_mamba_state(connector, corrupt):
 
 
 @pytest.mark.cpu_test
-def test_loads_reported_failed_are_not_verified():
+@pytest.mark.parametrize("early_checksums", [False, True])
+def test_loads_reported_failed_are_not_verified(early_checksums):
     """A load the connector reports failed, by request or by its blocks, is
-    left to the scheduler's own handling, even if it finishes in a later step."""
+    not verified even if its checksums arrived before the failure."""
     sched = _cpu_scheduler(_kv_cache_config(HEADS, LAYERS))
     for req_id, block_ids in (
         ("invalid", [1, 2]),
-        ("unverified", [3, 4]),
+        ("control", [3, 4]),
         ("failed", [5, 6]),
     ):
         sched._recvs[req_id] = _Pending(
             KVChecksumBlocks(num_tokens=2 * BLOCK_SIZE, groups={0: (0, block_ids)})
         )
+    values = np.array([11, 22], dtype=np.uint64)
+    if early_checksums:
+        payload = KVChecksumPayload(
+            tp_size=1,
+            num_tokens=2 * BLOCK_SIZE,
+            groups={0: (999, BLOCK_SIZE, 0, values)},
+        ).to_bytes()
+        early = KVChecksumRecord(
+            rank=(0, 0, 0),
+            checksums={},
+            skipped_groups=frozenset(),
+            fingerprints={0: 999},
+            received=dict.fromkeys(("invalid", "control", "failed"), payload),
+        )
+        output = KVConnectorOutput(kv_checksums=[early])
+        sched.update_from_output(output)
+        assert not output.failed_recving
+
     output = KVConnectorOutput(invalid_block_ids={2}, failed_recving={"failed"})
     sched.update_from_output(output)
     assert output.failed_recving == {"failed"}
-    output = KVConnectorOutput(finished_recving={"invalid", "unverified", "failed"})
+    assert output.invalid_block_ids == {2}
+
+    # Only the control has a local checksum, so it needs the early report to
+    # verify. Verifying either failed load would add it to failed_recving.
+    local = KVChecksumRecord(
+        rank=(0, 0, 0),
+        checksums={"control": {0: KVChecksumGroup(0, [(1, 0)], values[:, None])}},
+        skipped_groups=frozenset(),
+        fingerprints={0: 999},
+    )
+    output = KVConnectorOutput(
+        finished_recving={"invalid", "control", "failed"}, kv_checksums=[local]
+    )
     sched.update_from_output(output)
-    assert output.failed_recving == {"unverified"}
+    assert output.failed_recving == (set() if early_checksums else {"control"})
 
 
 @_NEEDS_TRITON

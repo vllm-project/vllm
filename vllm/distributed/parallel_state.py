@@ -2209,6 +2209,7 @@ def initialize_model_parallel(
     assert torch.distributed.is_initialized()
 
     from vllm.config import get_current_vllm_config
+    from vllm.config.engram import is_ple_engram_model
 
     config = get_current_vllm_config()
     data_parallel_size = config.parallel_config.data_parallel_size
@@ -2310,12 +2311,7 @@ def initialize_model_parallel(
             # Qwen4Exp only shares its PLE table over this group. embedding_across_dp
             # spreads the table's vocab over the DP ranks, so they hold different rows.
             or (
-                config.model_config.architecture
-                in (
-                    "Qwen4ExpForCausalLM",
-                    "Qwen4ExpForConditionalGeneration",
-                    "Qwen4MoeForConditionalGeneration",
-                )
+                is_ple_engram_model(config.model_config)
                 and engram_config.dp_shared_memory
                 and not engram_config.embedding_across_dp
             )
@@ -2725,7 +2721,7 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
         from vllm.triton_utils import HAS_TRITON
 
         if HAS_TRITON:
-            from vllm.v1.sample.ops.topk_topp_triton import reset_buffer_cache
+            from vllm.v1.worker.gpu.sample.topk_topp_triton import reset_buffer_cache
 
             reset_buffer_cache()
         torch.accelerator.empty_cache()

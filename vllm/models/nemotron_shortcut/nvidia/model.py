@@ -46,7 +46,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.reload import weight_update_active
-from vllm.model_executor.models.interfaces import IsHybrid, SupportsPP
+from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
+    IsHybrid,
+    SupportsEagle3,
+    SupportsPP,
+)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -192,7 +197,9 @@ class NemotronShortcutSparseAttention(nn.Module):
         )
         self.attn = SdsaAttention(
             num_heads=self.num_heads,
-            sdsa_config=get_sdsa_config(config, self.indexer["k_proj"]),
+            sdsa_config=get_sdsa_config(
+                config, cache_config.cache_dtype, self.indexer["k_proj"]
+            ),
             buffers=sdsa_buffers,
             cache_config=cache_config,
             quant_config=quant_config,
@@ -241,11 +248,20 @@ class NemotronShortcutWideResidualRead(nn.Module):
         super().__init__()
         self.num_streams = config.wide_residual_num_streams
         self.logit = nn.Parameter(torch.empty(self.num_streams))
+        # sigmoid(logit), set once the weights are loaded.
+        self.register_buffer(
+            "factors",
+            torch.empty(self.num_streams, dtype=torch.float32),
+            persistent=False,
+        )
+
+    def process_weights_after_loading(self) -> None:
+        with torch.no_grad():
+            self.factors.copy_(torch.sigmoid(self.logit.float()))
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
         streams = streams.unflatten(-1, (self.num_streams, -1))
-        factors = torch.sigmoid(self.logit.float()).to(streams.dtype)
-        return torch.matmul(factors, streams)
+        return torch.matmul(self.factors.to(streams.dtype), streams)
 
 
 class NemotronShortcutWideResidualConnection(nn.Module):
@@ -261,23 +277,41 @@ class NemotronShortcutWideResidualConnection(nn.Module):
             self.retention_logit = nn.Parameter(torch.empty(self.num_streams))
         else:
             self.register_parameter("retention_logit", None)
+        # The ports' factors, set once the weights are loaded: sigmoid(r_k),
+        # 2 sigmoid(w_k) and gamma_k = 1 - max_forget * sigmoid(-g_k).
+        factors = torch.empty(self.num_streams, dtype=torch.float32)
+        self.register_buffer("read_factors", factors.clone(), persistent=False)
+        self.register_buffer("write_factors", factors.clone(), persistent=False)
+        self.register_buffer(
+            "retention_factors",
+            None if self.retention_logit is None else factors,
+            persistent=False,
+        )
+
+    def process_weights_after_loading(self) -> None:
+        with torch.no_grad():
+            self.read_factors.copy_(torch.sigmoid(self.read_logit.float()))
+            self.write_factors.copy_(2.0 * torch.sigmoid(self.write_logit.float()))
+            if self.retention_logit is not None:
+                self.retention_factors.copy_(
+                    1.0
+                    - self.retention_max_forget
+                    * torch.sigmoid(-self.retention_logit.float())
+                )
 
     def read(self, streams: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
         streams = streams.unflatten(-1, (self.num_streams, -1))
-        factors = torch.sigmoid(self.read_logit.float()).to(streams.dtype)
+        factors = self.read_factors.to(streams.dtype)
         return norm(torch.matmul(factors, streams).to(norm.weight.dtype))
 
     def write(self, streams: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
         """`Y_k = gamma_k X_k + 2 sigmoid(w_k) U` for every stream `k`."""
         streams = streams.unflatten(-1, (self.num_streams, -1))
         update = update.to(streams.dtype).unsqueeze(-2)
-        write = 2.0 * torch.sigmoid(self.write_logit.float())
-        write = write.to(streams.dtype).unsqueeze(-1)
-        if self.retention_logit is not None:
-            retention = 1.0 - self.retention_max_forget * torch.sigmoid(
-                -self.retention_logit.float()
-            )
-            streams = streams * retention.to(streams.dtype).unsqueeze(-1)
+        write = self.write_factors.to(streams.dtype).unsqueeze(-1)
+        if self.retention_factors is not None:
+            retention = self.retention_factors.to(streams.dtype).unsqueeze(-1)
+            streams = streams * retention
         return torch.addcmul(streams, update, write).flatten(-2)
 
 
@@ -473,12 +507,16 @@ class ShortcutMoELayer(nn.Module):
         # The attention or GDP op ends a piecewise CUDA graph piece, which must
         # not end with the dispatch still in flight.
         dispatch = self.moe.receive_staged(dispatch, projections)
-        streams = self.mixer_residual_connection.write(streams, self.mix(*projections))
+        mixer_output = self.mix(*projections)
+        streams = self.mixer_residual_connection.write(streams, mixer_output)
 
         shared_input = self.moe_residual_connection.read(
             streams, self.pre_moe_layernorm
         )
-        combine = self.moe.run_staged_experts(dispatch, streams)
+        # The routed experts only need ordering after the mixer. The mixer output
+        # gives it, while the written streams (fp32, num_streams * hidden wide)
+        # would make inductor materialize a copy of them for the opaque op.
+        combine = self.moe.run_staged_experts(dispatch, mixer_output)
         moe_output = self.moe.finish_staged(combine, shared_input)
         if self.shortcut_post_norm is not None:
             moe_output = self.shortcut_post_norm(moe_output)
@@ -649,7 +687,7 @@ def load_nemotron_shortcut_weights(
 
 
 def check_supported(vllm_config: VllmConfig) -> None:
-    """Refuse deployments the GDP mixers cannot serve, with every reason."""
+    """Refuse unsupported Nemotron Shortcut deployments, with every reason."""
     reasons = []
     if vllm_config.cache_config.use_replayssm:
         reasons.append(
@@ -662,6 +700,11 @@ def check_supported(vllm_config: VllmConfig) -> None:
         # `packed_sdsa_block_size` sizes the block for the whole model's row;
         # a stage's row holds only its own layers.
         reasons.append("Pipeline parallelism is not supported yet")
+    if (
+        vllm_config.cache_config.kv_cache_dtype_skip_layers
+        and vllm_config.model_config.hf_text_config.index_topk is not None
+    ):
+        reasons.append("SDSA does not support --kv-cache-dtype-skip-layers")
     if reasons:
         raise ValueError(
             "Nemotron Shortcut cannot run this configuration: " + "; ".join(reasons)
@@ -678,7 +721,7 @@ ALL_LAYER_TYPES = {
 
 
 @support_torch_compile
-class NemotronShortcutTextModel(nn.Module):
+class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         check_supported(vllm_config)
@@ -773,34 +816,52 @@ class NemotronShortcutTextModel(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        aux_hidden_states: list[torch.Tensor] = []
         if get_pp_group().is_first_rank:
             if inputs_embeds is None:
                 inputs_embeds = self.embed_tokens(input_ids)
+            if 0 in self.aux_hidden_state_layers:
+                aux_hidden_states.append(inputs_embeds)
             # Every block reads and writes the replicated full-width stream.
             streams = inputs_embeds.repeat(1, self.config.wide_residual_num_streams)
             if self.config.residual_in_fp32:
                 streams = streams.float()
-            # Single-stage only: all blocks plus the final readout norm.
-            if self.resid_quant:
-                return _resid_quant.forward_backbone(self, streams)
-            if self.resid_fast:
-                return _resid_fast.forward_backbone(self, streams)
         else:
             assert intermediate_tensors is not None
             streams = intermediate_tensors["hidden_states"]
 
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
-            streams = layer(streams)
+        if self.resid_quant:
+            hidden_states = _resid_quant.forward_backbone(
+                self, streams, aux_hidden_states
+            )
+        elif self.resid_fast:
+            hidden_states = _resid_fast.forward_backbone(
+                self, streams, aux_hidden_states
+            )
+        else:
+            layers = islice(self.layers, self.start_layer, self.end_layer)
+            for i, layer in enumerate(layers, start=self.start_layer):
+                streams = layer(streams)
+                if i + 1 in self.aux_hidden_state_layers:
+                    aux_hidden_states.append(self._read_aux_hidden(streams))
 
-        if not get_pp_group().is_last_rank:
-            return IntermediateTensors({"hidden_states": streams})
+            if not get_pp_group().is_last_rank:
+                return IntermediateTensors({"hidden_states": streams})
 
-        hidden_states = self.residual_readout(streams).to(self.norm.weight.dtype)
-        return self.norm(hidden_states)
+            hidden_states = self.residual_readout(streams).to(self.norm.weight.dtype)
+            hidden_states = self.norm(hidden_states)
+
+        if aux_hidden_states:
+            return hidden_states, aux_hidden_states
+        return hidden_states
+
+    def _read_aux_hidden(self, streams: torch.Tensor) -> torch.Tensor:
+        streams = streams.unflatten(-1, (self.config.wide_residual_num_streams, -1))
+        return streams.mean(dim=-2).to(self.norm.weight.dtype)
 
 
-class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid):
+class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SupportsEagle3):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
@@ -851,7 +912,7 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.model(
             input_ids=input_ids,
             positions=positions,

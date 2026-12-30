@@ -140,6 +140,7 @@ class EngineCoreOutput(
     error: RequestError | None = None
     watermarking: bool | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    remaining_prefill_tokens: object | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -301,6 +302,7 @@ outputs = EngineCoreOutputs(
             error=RequestError("engine_paused", "Generation is paused.", True),
             watermarking=True,
             aux_objects=[("job/@none/ab", 0, 16)],
+            remaining_prefill_tokens=4,
             routed_experts=[
                 np.arange(4, dtype=np.uint8).reshape(2, 1, 2).dtype.str,
                 [2, 1, 2],
@@ -414,12 +416,13 @@ def engine_output_wire(
     request_id: str,
     *,
     new_prompt_logprobs_tensors=None,
+    pooling_output=None,
 ):
     return [
         request_id,
         [7, 8],
         new_prompt_logprobs_tensors,
-        None,
+        pooling_output,
         int(FinishReason.LENGTH),
     ]
 
@@ -450,6 +453,17 @@ multipart_logprobs = engine_outputs_wire(
         np.array([1, 2], dtype=np.int64),
         [0],
     ),
+)
+
+multipart_pooling_output = engine_outputs_wire(
+    engine_output_wire(
+        "embed-1",
+        pooling_output=(
+            "float32",
+            [2],
+            np.array([0.25, -0.5], dtype=np.float32).tobytes(),
+        ),
+    )
 )
 
 
@@ -584,6 +598,8 @@ class EngineCoreReadyResponse:
     device_type: str | None = None
     kv_connectors: list[str] = field(default_factory=list)
     kv_cache_metrics: bool = False
+    supported_tasks: tuple[str, ...] = ()
+    pooling_task: str | None = None
 
 
 ready_response = EngineCoreReadyResponse(
@@ -604,6 +620,8 @@ ready_response = EngineCoreReadyResponse(
     instance_id="test-instance",
     supports_lora=True,
     max_loras=8,
+    supported_tasks=("generate", "embed"),
+    pooling_task="embed",
     weight_transfer_backend="nccl",
     enable_sleep_mode=True,
     supports_draft_weight_updates=True,
@@ -792,6 +810,12 @@ print(msgspec.msgpack.encode(mooncake_stats).hex())
 print(msgspec.msgpack.encode(mooncake_transfer_stats).hex())
 print(msgspec.msgpack.encode(umbp_stats).hex())
 print(msgspec.msgpack.encode(multi_connector_stats).hex())
+print(
+    " ".join(
+        frame.hex()
+        for frame in encode_output_frames(multipart_pooling_output, size_threshold=1)
+    )
+)
 print(msgspec.msgpack.encode(ready_response).hex())
 print(extended_outputs_bytes.hex())
 print(msgspec.msgpack.encode(lora_request).hex())

@@ -57,6 +57,26 @@ async fn overrides_keep_configs_alive_across_clones_and_isolate_instances() {
 }
 
 #[tokio::test]
+async fn overrides_name_the_source_config_that_fails() {
+    let source = tempdir().unwrap();
+    fs::write(source.path().join("tokenizer.json"), "{}").unwrap();
+    let patch = serde_json::from_value(json!({"vocab_size": 20})).unwrap();
+    let mut errors = String::new();
+    for config in ["{", "[]"] {
+        fs::write(source.path().join("config.json"), config).unwrap();
+        let mut files =
+            ResolvedModelFiles::new(source.path().to_str().unwrap(), None).await.unwrap();
+        errors += &files.apply_overrides(&patch).unwrap_err().to_report_string();
+        errors += "\n";
+    }
+
+    expect![[r#"
+        tokenizer error: failed to materialize HF overrides: failed to parse <dir>/config.json: EOF while parsing an object at line 1 column 1
+        tokenizer error: failed to materialize HF overrides: HF model config <dir>/config.json must be a JSON object
+    "#]].assert_eq(&errors.replace(source.path().to_str().unwrap(), "<dir>"));
+}
+
+#[tokio::test]
 async fn resolved_model_files_prefers_absolute_local_model_dir() {
     let dir = tempdir().expect("create temp dir");
     fs::write(dir.path().join("tokenizer.json"), "{}").expect("write tokenizer");
@@ -751,7 +771,7 @@ async fn partial_hub_cache_handles_files_the_hub_fails_to_serve() {
         request /test/model/resolve/<commit>/generation_config.json: 1
         no_exist: chat_template.jinja, chat_template.json, preprocessor_config.json, processor_config.json, tokenizer_config.json, video_preprocessor_config.json
         == listed tokenizer answers 503
-        error: tokenizer error: failed to download 'tokenizer.json' for model 'test/model': request error: HTTP status server error (503 Service Unavailable) for url (<hub>/test/model/resolve/<commit>/tokenizer.json)
+        error: tokenizer error: failed to download 'tokenizer.json' for model 'test/model' at commit '<commit>': request error: HTTP status server error (503 Service Unavailable) for url (<hub>/test/model/resolve/<commit>/tokenizer.json)
         request /api/models/test/model/revision/<commit>: 1
         request /test/model/resolve/<commit>/tokenizer.json: 1
         no_exist: tokenizer_config.json

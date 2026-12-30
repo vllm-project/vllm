@@ -869,11 +869,13 @@ class SupportsPP(Protocol):
         *,
         intermediate_tensors: "IntermediateTensors | None",
     ) -> "Tensor | IntermediateTensors | tuple[Tensor, list[Tensor]]":
-        """Accept [`IntermediateTensors`][vllm.sequence.IntermediateTensors] when
-        PP rank > 0.
+        """On every stage except the first, accept the previous stage's
+        [`IntermediateTensors`][vllm.sequence.IntermediateTensors].
 
-        Return [`IntermediateTensors`][vllm.sequence.IntermediateTensors] only
-        for the last PP rank.
+        On every stage except the last, return
+        [`IntermediateTensors`][vllm.sequence.IntermediateTensors] for the next stage.
+        The last stage returns the final hidden states and, when requested,
+        auxiliary hidden states.
         """
         ...
 
@@ -1197,11 +1199,14 @@ def get_mixture_of_experts_model(model: object) -> MixtureOfExperts | None:
         return model
 
     if isinstance(model, SupportsMultiModal):
+        from .utils import StageMissingLayer
+
         try:
             mm_language_model = model.get_language_model()
-            return (
-                mm_language_model if is_mixture_of_experts(mm_language_model) else None
-            )
+            if not isinstance(mm_language_model, StageMissingLayer) and (
+                is_mixture_of_experts(mm_language_model)
+            ):
+                return mm_language_model
         except NotImplementedError:
             logger.info_once("Cannot fetch language_model from MultiModal model")
             return None

@@ -240,6 +240,25 @@ class TieringMetricsTracker:
                     labelvalues=label,
                 )
 
+    def add_tier_label(
+        self, tier_idx: int, tier_stats: OffloadingConnectorStats
+    ) -> None:
+        tier_label = self.tier_label(tier_idx)
+        _, values = tier_stats.metric_sections()
+        for name, label_values in values.items():
+            values[name] = {
+                tier_label + labelvalues: value
+                for labelvalues, value in label_values.items()
+            }
+
+    def record_tier_ready(self, tiers: list[SecondaryTierManager]) -> None:
+        for i, tier in enumerate(tiers):
+            self._stats.set_gauge(
+                TieringOffloadingMetrics.TIER_READY,
+                int(tier.is_ready()),
+                labelvalues=self.tier_label(i),
+            )
+
     def take_stats(self) -> OffloadingConnectorStats | None:
         active_transfer_stats = OffloadingConnectorStats()
         self._observe_active_transfer_stats(active_transfer_stats)
@@ -315,7 +334,8 @@ class TieringMetricsTracker:
         """
         self._stats.observe_histogram(
             TieringOffloadingMetrics.PROMOTION_LATENCY,
-            time.monotonic() - job_metadata.transfer_job.submit_time,
+            (time.monotonic() if result.finished_at is None else result.finished_at)
+            - job_metadata.transfer_job.submit_time,
             (
                 *self.tier_label(job_metadata.tier_idx),
                 "success" if result.success else "failure",

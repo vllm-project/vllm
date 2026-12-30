@@ -24,7 +24,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.datastructures import State
 
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from tests.multimodal.utils import create_long_gop_video
+from vllm.config import DeviceConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.structured_decisions.api_router import (
     register_structured_decisions_api_router,
@@ -91,7 +92,12 @@ from vllm.model_executor.models.nemotron_packed_layout import (
     STATE_END_TOKEN_ID,
 )
 from vllm.multimodal.inputs import PlaceholderRange
-from vllm.multimodal.media import MediaConnector, MediaWithBytes
+from vllm.multimodal.media import (
+    ImageMediaIO,
+    MediaConnector,
+    MediaWithBytes,
+    VideoMediaIO,
+)
 from vllm.outputs import (
     CompletionOutput,
     PoolingOutput,
@@ -154,8 +160,9 @@ def test_strategy_selection():
     # Clef-Omni scores options with its head, so it reads no logprobs.
     clef = model("ClefOmniForJointSchema", "raw_logits")
     assert select_read_strategy(clef, ("token_classify",)) is JointSchemaStrategy
-    clef_flash = model("ClefFlashForJointSchema", "raw_logits")
-    assert select_read_strategy(clef_flash, ("token_classify",)) is ClefFlashStrategy
+    for architecture in ("ClefFlashForJointSchema", "Clef2ForJointSchema"):
+        clef_vl = model(architecture, "raw_logits")
+        assert select_read_strategy(clef_vl, ("token_classify",)) is ClefFlashStrategy
     d3 = model("D3ForSequenceClassification", "raw_logits")
     assert select_read_strategy(d3, ("classify",)) is D3Strategy
     kanana = model("KananaVDecideModel", "raw_logits")
@@ -750,7 +757,7 @@ async def test_joint_schema_reads_media_before_the_state(
     image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
     rendered: dict[str, Any] = {}
 
-    async def process_for_engine_async(prompt, arrival_time):
+    async def process_for_engine_async(prompt, arrival_time, **kwargs):
         rendered.update(prompt)
         # The image's placeholder expands to three tokens.
         ids = [
@@ -823,7 +830,7 @@ async def test_joint_schema_video_audio_follows_model_modalities(
 
     strategy.__dict__["_connector"] = FakeConnector()
 
-    async def process_for_engine_async(prompt, arrival_time):
+    async def process_for_engine_async(prompt, arrival_time, **kwargs):
         rendered.clear()
         rendered.update(prompt)
         return mm_input(prompt["prompt_token_ids"], {}, {}, {})
@@ -870,6 +877,51 @@ async def test_joint_schema_video_audio_follows_model_modalities(
     )
     assert isinstance(response, ErrorResponse)
     assert response.error.code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_frames", [8, 120], ids=["min_frames", "max_frames"])
+async def test_clef_flash_video_sampling_matches_hf(
+    num_frames, knowline_tokenizer, request
+):
+    from transformers.video_utils import VideoMetadata
+
+    config = ModelConfig(
+        model="Qwen/Qwen3.5-0.8B",
+        dtype="float32",
+        mm_processor_kwargs={"videos_kwargs": {"max_frames": 6}},
+    )
+    vllm_config = VllmConfig(model_config=config, device_config=DeviceConfig("cpu"))
+    renderer = HfRenderer(vllm_config, knowline_tokenizer)
+    request.addfinalizer(renderer.shutdown)
+    online_renderer = OnlineRenderer(config, renderer, request_logger=None)
+    strategy = ClefFlashStrategy(
+        ReadContext(make_engine(online_renderer), online_renderer)
+    )
+
+    clip = create_long_gop_video(num_frames=num_frames, fps=24)
+    url = "data:video/mp4;base64," + base64.b64encode(clip).decode()
+    prompt = await strategy._render_media({"video": [url]}, cache_salt=None)
+
+    frames, metadata = (
+        VideoMediaIO(ImageMediaIO(), num_frames=-1).load_bytes(clip).media
+    )
+    metadata.pop("do_sample_frames", None)
+    processor = renderer.get_mm_processor().info.get_video_processor()
+    expected = processor(
+        videos=[frames],
+        video_metadata=[VideoMetadata(**metadata)],
+        do_sample_frames=True,
+        max_frames=6,
+        do_rescale=False,
+        do_normalize=False,
+        return_tensors="pt",
+    )
+    video = prompt["mm_kwargs"]["video"][0]
+    assert video is not None
+    torch.testing.assert_close(
+        video["pixel_values_videos"].data, expected["pixel_values_videos"]
+    )
 
 
 D3_TEMPERATURE = 2.0
@@ -2122,7 +2174,10 @@ async def test_knowline_trusted_request_template(
     monkeypatch.setattr(
         renderer,
         "chat_template_config",
-        ChatTemplateConfig(trust_request_chat_template=True),
+        ChatTemplateConfig(
+            trust_request_chat_template=True,
+            default_chat_template_kwargs={"continue_final_message": True},
+        ),
     )
     engine = knowline_reader.context.engine_client
     request = StructuredDecisionRequest(

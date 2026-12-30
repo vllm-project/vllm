@@ -29,6 +29,7 @@ use llm_multimodal::{
 };
 
 use super::transform::resize_lanczos_pil_rgb;
+use crate::multimodal::models::PreProcessorConfigExt;
 
 /// 80ms @ 24kHz per latent token (mirrors vLLM `WAVEFORM_PER_TOKEN`).
 pub(crate) const WAVEFORM_PER_TOKEN: usize = 1920;

@@ -48,7 +48,9 @@ def _make_model_runner_output(
     )
 
 
-def _create_deferring_scheduler(scheduling_policy="fcfs"):
+def _create_deferring_scheduler(
+    scheduling_policy="fcfs", *, enable_prefix_caching=False
+):
     """Async scheduler with deferred block freeing forced on.
 
     The production gate additionally requires a PD KV-consumer connector;
@@ -58,6 +60,7 @@ def _create_deferring_scheduler(scheduling_policy="fcfs"):
         model=MODEL,
         async_scheduling=True,
         scheduling_policy=scheduling_policy,
+        enable_prefix_caching=enable_prefix_caching,
     )
     scheduler.defer_block_free = True
     return scheduler
@@ -143,7 +146,7 @@ def test_gate_disabled_without_connector():
 
 
 def test_finish_defers_free_until_inflight_step_done():
-    scheduler = _create_deferring_scheduler()
+    scheduler = _create_deferring_scheduler(enable_prefix_caching=True)
     pool = scheduler.kv_cache_manager.block_pool
     num_free_initially = pool.get_num_free_blocks()
 
@@ -165,6 +168,14 @@ def test_finish_defers_free_until_inflight_step_done():
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
+
+    # Leave just one cached block. The deferred drain must evict the tail first.
+    pool.get_new_blocks(num_free_initially - 1)
+    (replay,) = create_requests(num_requests=1, num_tokens=NUM_PROMPT_TOKENS)
+    assert (
+        scheduler.kv_cache_manager.get_computed_blocks(replay)[1]
+        == scheduler.block_size
+    )
 
 
 def test_finish_frees_immediately_when_no_inflight_step():

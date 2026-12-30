@@ -11,7 +11,8 @@ use vllm_text::tokenizer::{AddedTokens, Tokenizer};
 
 use crate::EffortValue;
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureRequestOptions, assert_tool_declaration_lists_tools_up_front, fixture_chat_request,
+    tool_search_request,
 };
 
 use super::{
@@ -423,9 +424,14 @@ fn rejects_continue_final_message() {
 }
 
 #[test]
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render_token_ids);
+}
+
+#[test]
 fn renders_developer_messages_as_system() {
     let request = ChatRequest {
-        messages: vec![ChatMessage::developer("rules", None)],
+        messages: vec![ChatMessage::developer("rules")],
         ..ChatRequest::for_test()
     };
 

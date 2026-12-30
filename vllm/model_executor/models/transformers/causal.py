@@ -341,7 +341,7 @@ class CausalMixin(VllmModelForTextGeneration, Base):
             quant_config=self.quant_config,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
-        if self._get_tie_word_embeddings():
+        if self.config.tie_word_embeddings:
             for module in self.model.get_input_embeddings().modules():
                 if isinstance(module, VocabParallelEmbedding):
                     self.lm_head = self.lm_head.tie_weights(module)

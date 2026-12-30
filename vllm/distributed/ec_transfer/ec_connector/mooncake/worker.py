@@ -634,7 +634,7 @@ class ECMooncakeWorker:
                 if not spec.local:
                     # The spec's id is one shard's; cancel by transfer.
                     self._reservations.cancel(spec.transfer_id, "")
-                self._completed_loads.add(spec.mm_hash)
+                self._completed_loads.add(spec.transfer_id)
                 continue
             if spec.local:
                 tensor = self._consumer_memory.take_resident(
@@ -648,10 +648,21 @@ class ECMooncakeWorker:
                     logger.warning("EC Mooncake pushed load failed: %s", e)
                     tensor = None
             if tensor is None:
-                self._failed_loads.add(spec.mm_hash)
+                self._failed_loads.add(spec.transfer_id)
             else:
                 encoder_cache[spec.mm_hash] = tensor
-                self._completed_loads.add(spec.mm_hash)
+                self._completed_loads.add(spec.transfer_id)
+
+        # After the loads, so one dispatched before the finish is dropped too.
+        dropped = []
+        for mm_hash in metadata.dropped:
+            tensor = encoder_cache.get(mm_hash)
+            resident = self._consumer_memory.resident_tensor(mm_hash)
+            if tensor is not None and tensor is resident:
+                del encoder_cache[mm_hash]
+                dropped.append(mm_hash)
+        if dropped:
+            self._reservations.retire_stale(encoder_cache, dropped)
 
     def _push_batch(self, pushes: list[ProducerPushRecord]) -> None:
         started_at = time.monotonic()
