@@ -13,13 +13,12 @@ vary with the token count `M`: the tile config, and the 16-divisibility of
 CUDA graph capture only reach a few of the combinations, so the first request
 landing on an uncompiled one pays the Triton JIT mid-serving.
 
-This walks the `M` values that can select a distinct tile config, each
-paired with a neighbour that flips the 16-divisibility of
-`num_valid_tokens` so both divisibility variants get compiled, and runs
-the expert GEMMs once for every value.
+This evaluates the same selection logic for every `M` in the token budget and
+runs the expert GEMMs once per distinct combination.
 """
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -32,30 +31,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
-
-# M values that can select a distinct tile config: the union of the tuned
-# config-file keys and the `get_default_config` breakpoints. Larger batches
-# reuse the largest entry's config.
-_WARMUP_M_GRID = (
-    1,
-    2,
-    4,
-    8,
-    16,
-    24,
-    32,
-    48,
-    64,
-    96,
-    128,
-    256,
-    512,
-    1024,
-    1536,
-    2048,
-    3072,
-    4096,
-)
 
 
 def _triton_experts(module: torch.nn.Module) -> "TritonExperts | None":
@@ -78,6 +53,7 @@ def _naive_block_assignment_max_m(
     global_num_experts: int,
     top_k: int,
     expert_map: torch.Tensor | None,
+    device: torch.device,
 ) -> int:
     """Largest M that still takes the naive block assignment path.
 
@@ -86,52 +62,44 @@ def _naive_block_assignment_max_m(
     """
     if expert_map is not None:
         return 0
-    return global_num_experts // (top_k * 4)
+    max_m = global_num_experts // (top_k * 4)
+    return min(max_m, 1) if current_platform.is_integrated_gpu(device.index) else max_m
 
 
-def _divisibility_companion(m: int, top_k: int, max_tokens: int) -> int | None:
-    """An M near `m` whose `num_valid_tokens` flips 16-divisibility.
+def _warmup_m_values(
+    max_tokens: int,
+    top_k: int,
+    num_experts: int,
+    naive_max_m: int,
+    get_configs: Callable[[int], tuple[dict[str, Any], ...]],
+) -> list[int]:
+    """Return the smallest M of every `fused_moe_kernel` variant in the budget.
 
-    `num_valid_tokens` is `M * top_k`, and Triton keys its 16-divisibility
-    separately, so a tile config needs both a divisible and a non-divisible
-    representative. `m + 1` does not guarantee that: with `top_k=1` neither
-    24 nor 25 is divisible. Scan the 16 neighbours that span every residue,
-    preferring larger M but falling back to smaller ones at the token budget.
-
-    Returns `None` when no neighbour flips the predicate, which happens when
-    `top_k` is a multiple of 16 -- then `M * top_k` is always divisible and
-    the non-divisible variant does not exist.
+    `get_configs` returns the tile configs an M selects, GEMM1's first. `EM` and
+    `num_valid_tokens` are the values `invoke_fused_moe_triton_kernel` passes;
+    Triton specializes on each separately.
     """
-    want_divisible = (m * top_k) % 16 != 0
-    candidates = list(range(m + 1, m + 16 + 1)) + list(range(m - 1, m - 16 - 1, -1))
-    for candidate in candidates:
-        if not 0 < candidate <= max_tokens:
-            continue
-        if (((candidate * top_k) % 16) == 0) == want_divisible:
-            return candidate
-    return None
 
+    def int_specialization(value: int) -> int | bool:
+        return value if value == 1 else value % 16 == 0
 
-def _warmup_m_values(max_tokens: int, naive_max_m: int, top_k: int) -> list[int]:
-    values: set[int] = set()
-
-    def add_with_companion(m: int) -> None:
-        if not 0 < m <= max_tokens:
-            return
-        values.add(m)
-        companion = _divisibility_companion(m, top_k, max_tokens)
-        if companion is not None:
-            values.add(companion)
-
-    for m in _WARMUP_M_GRID:
-        if m > max_tokens:
-            break
-        add_with_companion(m)
-    # The tile config just above the naive cutoff is shared by too few grid
-    # entries to be guaranteed both divisibility classes, so pin it explicitly.
-    add_with_companion(naive_max_m + 1)
-    add_with_companion(max_tokens)
-    return sorted(values)
+    variants: dict[str, int] = {}
+    for m in range(1, max_tokens + 1):
+        configs = get_configs(m)
+        block_m = configs[0]["BLOCK_SIZE_M"]
+        num_valid_tokens = m * top_k
+        em = min(
+            num_valid_tokens * block_m,
+            num_valid_tokens + num_experts * (block_m - 1),
+        )
+        key = (
+            configs,
+            m <= naive_max_m,
+            int_specialization(num_valid_tokens),
+            int_specialization(em),
+        )
+        variants.setdefault(repr(key), m)
+    return sorted(variants.values())
 
 
 def _sample_local_expert_ids(
@@ -200,6 +168,10 @@ def _warmup_expert_gemms(
     layer: "RoutedExperts",
     max_tokens: int,
 ) -> None:
+    from vllm.model_executor.layers.fused_moe.fused_moe import (
+        get_moe_configs,
+        try_get_optimal_moe_config,
+    )
     from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
 
     w13 = layer.w13_weight
@@ -218,12 +190,28 @@ def _warmup_expert_gemms(
         )
         return
 
+    num_experts = w13.size(0) if layer.expert_map is None else layer.global_num_experts
+    config_name = quant_config.config_name(quant_config.quant_dtype or act_dtype)
+    down_configs = (
+        get_moe_configs(w13.size(0), w2.size(2), config_name, 128, 128, down_moe=True)
+        if quant_config.use_fp8_w8a8 and experts.block_shape == [128, 128]
+        else None
+    )
+
+    def get_configs(m: int) -> tuple[dict[str, Any], ...]:
+        config = try_get_optimal_moe_config(
+            w13.size(), w2.size(), top_k, config_name, m, experts.block_shape
+        )
+        if not down_configs:
+            return (config,)
+        return (config, down_configs[min(down_configs, key=lambda k: abs(k - m))])
+
     m_values = _warmup_m_values(
         max_tokens,
-        _naive_block_assignment_max_m(
-            layer.global_num_experts, top_k, layer.expert_map
-        ),
         top_k,
+        num_experts,
+        _naive_block_assignment_max_m(num_experts, top_k, layer.expert_map, device),
+        get_configs,
     )
     max_m = m_values[-1]
 
@@ -301,9 +289,7 @@ def triton_moe_warmup(worker: "Worker") -> None:
     if worker.model_runner.is_pooling_model:
         return
 
-    # Above the largest grid entry the tile config no longer changes, so
-    # there is nothing to gain from warming the full token budget.
-    max_tokens = min(worker.scheduler_config.max_num_batched_tokens, _WARMUP_M_GRID[-1])
+    max_tokens = worker.scheduler_config.max_num_batched_tokens
     if max_tokens <= 0:
         return
 

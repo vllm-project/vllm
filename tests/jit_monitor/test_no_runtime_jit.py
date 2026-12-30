@@ -32,10 +32,16 @@ _INCOMPLETE_WARMUP = pytest.mark.skip(
 class JitModel:
     model: str
     draft: str | None = None
+    moe_backend: str = "auto"
+    prefill_len: int | None = None
+    """Run one greedy prefill of this length instead of the shape battery."""
 
 
 JIT_MONITOR_MODELS = [
     JitModel("Qwen/Qwen3-0.6B"),
+    # 36 tokens on 2 experts: neither `num_valid_tokens` (72) nor `EM` (134) of
+    # `fused_moe_kernel` is a multiple of 16.
+    JitModel("TitanML/tiny-mixtral", moe_backend="triton", prefill_len=36),
     pytest.param(
         JitModel("deepseek-ai/DeepSeek-V2-Lite-Chat"),
         marks=_INCOMPLETE_WARMUP,
@@ -126,6 +132,7 @@ def can_run_without_jit(spec: JitModel):
         # cuda graphs cover captured decode shapes, run eager.
         enforce_eager=False,
         jit_monitor_mode="error",
+        moe_backend=spec.moe_backend,
         speculative_config={
             "model": spec.draft,
             "num_speculative_tokens": 2,
@@ -135,7 +142,11 @@ def can_run_without_jit(spec: JitModel):
     )
 
     try:
-        _run_shape_battery(llm)
+        if spec.prefill_len is None:
+            _run_shape_battery(llm)
+        else:
+            prompt = TokensPrompt(prompt_token_ids=[1] * spec.prefill_len)
+            llm.generate(prompt, SamplingParams(temperature=0.0, max_tokens=1))
     except Exception as e:
         # The monitor's message contains "during inference"; distinguish a real
         # JIT miss from an unrelated crash.
