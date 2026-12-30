@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
     context_anchor_rows,
 )
 from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpine2SpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dspine.nvfp4_kv import read_qsa_nvfp4_rows
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
@@ -393,17 +394,38 @@ class DSpine2Speculator(DraftModelSpeculator):
         self, attn: nn.Module, physical: torch.Tensor, valid: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         cache = attn.kv_cache
-        if not isinstance(cache, torch.Tensor) or cache.dtype != torch.bfloat16:
-            raise NotImplementedError("DSpine2 requires BF16 QSA KV on CUDA.")
-        if (
-            cache.ndim != 4
-            or cache.shape[1] != attn.num_kv_heads
-            or cache.shape[-1] != 2 * attn.head_dim
-        ):
+        if not isinstance(cache, torch.Tensor):
+            raise NotImplementedError("DSpine2 requires BF16 or NVFP4 QSA KV.")
+        if cache.dtype not in (torch.bfloat16, torch.uint8):
+            raise NotImplementedError(
+                "DSpine2 requires BF16 or NVFP4 QSA KV; "
+                f"got {cache.dtype}."
+            )
+        if cache.ndim != 4 or cache.shape[1] != attn.num_kv_heads:
             raise ValueError("Expected QSA cache [pages, heads, tokens, K+V].")
         page, token, mask = qsa_page_indices(
             physical, valid, cache.shape[0], cache.shape[2]
         )
+        if cache.dtype == torch.uint8:
+            is_nvfp4 = (
+                getattr(attn, "kv_cache_dtype", None) == "nvfp4"
+                or getattr(getattr(attn, "impl", None), "is_nvfp4", False)
+            )
+            if not is_nvfp4:
+                raise NotImplementedError(
+                    "DSpine2 requires NVFP4 QSA KV for uint8 caches."
+                )
+            row_valid = ~mask.squeeze(-1).squeeze(-1)
+            return read_qsa_nvfp4_rows(
+                cache,
+                page,
+                token,
+                row_valid.contiguous(),
+                num_kv_heads=attn.num_kv_heads,
+                head_dim=attn.head_dim,
+            )
+        if cache.shape[-1] != 2 * attn.head_dim:
+            raise ValueError("Expected QSA cache [pages, heads, tokens, K+V].")
         rows = cache.transpose(1, 2)[page, token].masked_fill_(mask, 0)
         return rows[..., : attn.head_dim], rows[..., attn.head_dim :]
 

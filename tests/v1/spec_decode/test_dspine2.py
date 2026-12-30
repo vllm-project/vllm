@@ -873,6 +873,77 @@ def test_b8_commits_only_verified_rows(offset):
     assert not spec._bnd_valid[7].any()
 
 
+def test_nvfp4_qsa_reader_dequantizes_physical_rows():
+    from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim
+    from vllm.v1.worker.gpu.spec_decode.dspine.nvfp4_kv import (
+        _dequantize_nvfp4_rows_torch,
+    )
+
+    head_dim = 256
+    cache_head_size = nvfp4_kv_cache_full_dim(head_dim)
+    spec = object.__new__(DSpine2Speculator)
+    spec.device = torch.device("cpu")
+    table = torch.tensor([[1, 2, 3]], dtype=torch.int32)
+    spec.block_tables = SimpleNamespace(
+        input_block_tables=[table], block_sizes=[2]
+    )
+    spec._kv_group_by_qsa_lid = {23: 0}
+    cache = torch.zeros(
+        (3, 2, 2, 2 * cache_head_size), dtype=torch.uint8
+    )
+
+    def pack(codes: torch.Tensor) -> torch.Tensor:
+        packed = (codes[0::2] | (codes[1::2] << 4)).to(torch.uint8)
+        scales = torch.full(
+            (head_dim // 16,), 0x38, dtype=torch.uint8
+        )  # E4M3 1.0
+        return torch.cat((packed, scales))
+
+    k_codes = torch.arange(head_dim, dtype=torch.int32) % 16
+    v_codes = (torch.arange(head_dim, dtype=torch.int32) + 5) % 16
+    cache[1, 0, 0, :cache_head_size] = pack(k_codes)
+    cache[1, 0, 0, cache_head_size:] = pack(v_codes)
+    # Fill another row with the opposite code mapping to check head/token indexing.
+    other_k = (k_codes + 7) % 16
+    cache[2, 1, 1, :cache_head_size] = pack(other_k)
+    cache[2, 1, 1, cache_head_size:] = pack((v_codes + 7) % 16)
+
+    attn = SimpleNamespace(
+        kv_cache=cache,
+        kv_cache_dtype="nvfp4",
+        num_kv_heads=2,
+        head_dim=head_dim,
+        layer_name="x",
+    )
+    spec._qsa_layers = {23: attn}
+    reader = spec._make_qsa_kv_reader(1)
+    positions = torch.tensor([[0, 1, 2, 3, 4, 5]], dtype=torch.int32)
+    counts = torch.tensor([4], dtype=torch.int32)
+    k, v = reader(23, positions, counts)
+    assert k.shape == v.shape == (1, 6, 2, head_dim)
+    expected_k = _dequantize_nvfp4_rows_torch(
+        pack(k_codes)[None, :], head_dim
+    )[0]
+    expected_v = _dequantize_nvfp4_rows_torch(
+        pack(v_codes)[None, :], head_dim
+    )[0]
+    torch.testing.assert_close(k[0, 0, 0], expected_k)
+    torch.testing.assert_close(v[0, 0, 0], expected_v)
+    # Position 3 maps to page 2, token 1, head 1; the other filled row.
+    expected_other_k = _dequantize_nvfp4_rows_torch(
+        pack(other_k)[None, :], head_dim
+    )[0]
+    expected_other_v = _dequantize_nvfp4_rows_torch(
+        pack((v_codes + 7) % 16)[None, :], head_dim
+    )[0]
+    torch.testing.assert_close(k[0, 3, 1], expected_other_k)
+    torch.testing.assert_close(v[0, 3, 1], expected_other_v)
+    assert not k[0, 1].any() and not v[0, 1].any()
+    assert not k[0, 2].any() and not v[0, 2].any()
+    assert not k[0, 3, 0].any() and not v[0, 3, 0].any()
+    assert (k[0, 4:] == 0).all() and (v[0, 4:] == 0).all()
+
+
 def test_qsa_two_heads_with_packed_norm_and_no_history():
     model = object.__new__(Qwen4DSpine2DraftModel)
     model.local_q_heads = model.local_kv_heads = 2
