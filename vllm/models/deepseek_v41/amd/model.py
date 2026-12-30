@@ -897,6 +897,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 metadata_prefixes,
                 self.layers[cut].attn.swa_cache_layer.prefix,
                 lambda: any(i < cut for i in self.aux_hidden_state_layers),
+                finalize=self._finalize_replay_rows,
             )
             logger.info_once(
                 "Decoder SWA bounded replay: in eager prefill steps, layer %d "
@@ -1184,6 +1185,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             num_tokens = hidden_states.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
+        if pre_mix is None:
+            # The replay batch collapsed and normed its rows already
+            # (`_finalize_replay_rows`); the trimmed rows are not computed.
+            if len(aux_hidden_states) > 0:
+                return hidden_states, aux_hidden_states
+            return hidden_states
+
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference applies via
         # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
@@ -1359,6 +1367,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         elif ran_layers:
             hidden_states = self.mhc_post(hidden_states, residual, post_mix, res_mix)
         return (hidden_states, pre_mix, *cut_aux, *aux)
+
+    def _finalize_replay_rows(
+        self, hidden_states: torch.Tensor, pre_mix: torch.Tensor
+    ) -> torch.Tensor | None:
+        """`DecoderReplayLayers.finalize`: `forward`'s final hc collapse and norm
+        on the replay rows only, unless the pre-collapse hidden states of every
+        row are needed (the MTP hidden buffer)."""
+        if self._mtp_hidden_buffer is not None or not get_pp_group().is_last_rank:
+            return None
+        hidden_states = torch.ops.vllm.hc_collapse_triton(hidden_states, pre_mix)
+        return self.norm(hidden_states)
 
     def _decoder_replay_supported(self, vllm_config: VllmConfig, cut: int) -> bool:
         """Whether this rank may replay from layer `cut` on; warns when not."""
