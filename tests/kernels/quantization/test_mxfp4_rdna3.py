@@ -65,6 +65,40 @@ def _repack(w_packed, scale_e8m0):
     return b_q, b_scale
 
 
+def _assert_within_rounding(out, x, w_deq):
+    """Bound the error by eps * sum|x||w|: a K-term dot product rounds with the
+    accumulated magnitude, not with the result."""
+    ref = x.double() @ w_deq.double().t()
+    accum = x.abs().double() @ w_deq.abs().double().t()
+    tol = 0.5 * torch.finfo(out.dtype).eps * accum + 1e-3
+    err = (out.double() - ref).abs()
+    worst = int(err.nan_to_num(float("inf")).argmax())
+    assert bool((err <= tol).all()), (
+        f"error {err.flatten()[worst]:.4f} exceeds the rounding bound "
+        f"{tol.flatten()[worst]:.4f} at flat index {worst} "
+        f"(got {out.flatten()[worst]}, expected {ref.flatten()[worst]:.4f})"
+    )
+
+
+# "cancel": each half of K sums to +-2^16, past the fp16 max, and the total is
+# 0. "overflow": the second half sums to -2^15, so the total is +2^15, which
+# fits. A reduction that rounds partial sums to fp16 gives NaN or inf.
+PARTIAL_SUM_CASES = ["cancel", "overflow"]
+
+
+def _partial_sum_weights(lead, N, K, case, dev):
+    """MXFP4 weights for `x = 256` everywhere; K is a power of two >= 512."""
+    # E2M1 0x2 is +1.0 and 0xA is -1.0; |w| = 512 / K so that 256 * |w| * K/2
+    # is 2^16, and E8M0 127 is a scale of 1.
+    e = 127 + 9 - (K.bit_length() - 1)
+    w_packed = torch.full((*lead, N, K // 2), 0x22, dtype=torch.uint8, device=dev)
+    w_packed[..., K // 4 :] = 0xAA
+    scale_e8m0 = torch.full((*lead, N, K // 32), e, dtype=torch.uint8, device=dev)
+    if case == "overflow":
+        scale_e8m0[..., K // 64 :] = e - 1
+    return w_packed, scale_e8m0
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("M", [1, 16, 64, 128])
 @pytest.mark.parametrize("N,K", [(64, 256), (256, 512), (128, 4096)])
@@ -77,28 +111,15 @@ def test_mxfp4_wmma_matches_dequant_reference(dtype, M, N, K):
     scale_e8m0 = torch.randint(124, 131, (N, K // 32), dtype=torch.uint8, device=dev)
     x = torch.randn(M, K, dtype=dtype, device=dev) * 0.1
 
-    w_deq = _dequant_ref(w_packed, scale_e8m0)  # [N, K] fp32
-    ref = (x.double() @ w_deq.double().t()).float()
-
     b_q, b_scale = _repack(w_packed, scale_e8m0)
     out = torch.ops._rocm_C.mxfp4_gemm_rdna3(x, b_q, b_scale)
 
     assert out.shape == (M, N)
-    # A K-term dot product rounds with the *accumulated* magnitude, not with the
-    # result: these are full-range E2M1 codes, so at K=4096 sum|x||w| is ~2e3
-    # while the sums themselves cancel down to ~1e2. Rounding the exact result
-    # to bf16 already misses by ~0.5 there, so a fixed atol cannot work. Bound
-    # the kernel by eps * sum|x||w| instead; measured slack is ~7x (the kernel
-    # lands at 0.06-0.08 of this bound across dtypes and shapes, roughly twice
-    # the unavoidable output-rounding floor).
-    accum = x.abs().float() @ w_deq.abs().t()
-    tol = 0.5 * torch.finfo(dtype).eps * accum + 1e-3
-    err = (out.float() - ref).abs()
-    worst = int(err.argmax())
-    assert bool((err <= tol).all()), (
-        f"error {err.flatten()[worst]:.4f} exceeds the rounding bound "
-        f"{tol.flatten()[worst]:.4f} at flat index {worst}"
-    )
+    # Full-range E2M1 codes: at K=4096 sum|x||w| is ~2e3 while the sums cancel
+    # down to ~1e2, and rounding the exact result to bf16 already misses by ~0.5,
+    # so a fixed atol cannot work. Measured slack is ~7x (the kernel lands at
+    # 0.06-0.08 of the bound, roughly twice the output-rounding floor).
+    _assert_within_rounding(out, x, _dequant_ref(w_packed, scale_e8m0))
 
 
 def _swigluoai_interleaved(h: torch.Tensor) -> torch.Tensor:
@@ -140,24 +161,21 @@ def test_mxfp4_gemm_extreme_scales_fp16(s8, M):
     assert bool((err <= tol).all()), f"max error {err.max():.3e}"
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("case", PARTIAL_SUM_CASES)
 @pytest.mark.parametrize("K", [512, 4096])
 @pytest.mark.parametrize("M", [1, 8, 16, 64, 128])
-def test_mxfp4_gemm_split_k_partials_cancel_fp16(M, K):
-    """Each K-split partial overflows fp16 while the full sum is 0; the
-    reduction must not round partials to the output dtype."""
+def test_mxfp4_gemm_partial_sums_past_fp16_range(M, K, case, dtype):
+    """Partial sums past the fp16 range: the reduction must not round them to
+    the output dtype."""
     dev = "cuda"
     N = 64
-    # E2M1 code 0x2 is +1.0 and 0xA is -1.0; E8M0 127 is a scale of 1.
-    w_packed = torch.full((N, K // 2), 0x22, dtype=torch.uint8, device=dev)
-    w_packed[:, K // 4 :] = 0xAA
-    scale_e8m0 = torch.full((N, K // 32), 127, dtype=torch.uint8, device=dev)
-    x = torch.full((M, K), 256.0, dtype=torch.float16, device=dev)
+    w_packed, scale_e8m0 = _partial_sum_weights((), N, K, case, dev)
+    x = torch.full((M, K), 256.0, dtype=dtype, device=dev)
 
     b_q, b_scale = _repack(w_packed, scale_e8m0)
     out = torch.ops._rocm_C.mxfp4_gemm_rdna3(x, b_q, b_scale)
-    # The WMMA accumulator is not bit-exact on cancellation (~2^-22 per 256);
-    # the failure being guarded against is inf/NaN.
-    torch.testing.assert_close(out, torch.zeros_like(out), atol=1e-3, rtol=0)
+    _assert_within_rounding(out, x, _dequant_ref(w_packed, scale_e8m0))
 
 
 def _make_mxfp4_moe(E, K, N, top_k, activation, with_bias, dtype, dev):
@@ -267,21 +285,31 @@ def test_rdna3_mxfp4_experts_match_dequant_reference(M, activation, with_bias, d
     assert rel < 2e-2, f"relative L2 error {rel:.4f}"
 
 
-@pytest.mark.parametrize("block_size_m", [1, 4, 32])
-def test_moe_mxfp4_gemm_partial_sums_cancel_fp16(block_size_m):
-    """MoE counterpart of the dense cancellation test: each half of K sums past
-    the fp16 range while the full sum is 0."""
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("case", ["random", *PARTIAL_SUM_CASES])
+@pytest.mark.parametrize("K", [512, 4096])
+# 1 and 4 are the scalar tiles, 32 and 64 the WMMA ones.
+@pytest.mark.parametrize("block_size_m", [1, 4, 32, 64])
+def test_moe_mxfp4_gemm_matches_dequant_reference(block_size_m, K, case, dtype):
+    """One MoE GEMM per kernel variant against the fp32 dequantized weights,
+    including partial sums past the fp16 range."""
+    torch.manual_seed(0)
     dev = "cuda"
-    M, N, K = 64, 128, 512
-    w_packed = torch.full((1, N, K // 2), 0x22, dtype=torch.uint8, device=dev)
-    w_packed[:, :, K // 4 :] = 0xAA
-    scale_e8m0 = torch.full((1, N, K // 32), 127, dtype=torch.uint8, device=dev)
+    M, N = 64, 128
+    if case == "random":
+        w_packed = torch.randint(0, 256, (1, N, K // 2), dtype=torch.uint8, device=dev)
+        scale_e8m0 = torch.randint(
+            124, 131, (1, N, K // 32), dtype=torch.uint8, device=dev
+        )
+        x = torch.randn(M, K, dtype=dtype, device=dev) * 0.1
+    else:
+        w_packed, scale_e8m0 = _partial_sum_weights((1,), N, K, case, dev)
+        x = torch.full((M, K), 256.0, dtype=dtype, device=dev)
     b_q, b_scale = repack_experts_rdna3(w_packed, scale_e8m0, deinterleave=False)
-    x = torch.full((M, K), 256.0, dtype=torch.float16, device=dev)
     topk_ids = torch.zeros(M, 1, dtype=torch.int32, device=dev)
     sti, eid, ntp = moe_align_block_size(topk_ids, block_size_m, 1)
 
-    out = torch.zeros(M, N, dtype=torch.float16, device=dev)
+    out = torch.zeros(M, N, dtype=dtype, device=dev)
     torch.ops._rocm_C.moe_mxfp4_gemm_rdna3(
         x,
         out,
@@ -297,7 +325,7 @@ def test_moe_mxfp4_gemm_partial_sums_cancel_fp16(block_size_m):
         0,
         None,
     )
-    torch.testing.assert_close(out, torch.zeros_like(out), atol=1e-3, rtol=0)
+    _assert_within_rounding(out, x, _dequant_ref(w_packed[0], scale_e8m0[0]))
 
 
 @pytest.mark.parametrize("M", [1, 64])
