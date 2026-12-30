@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
@@ -166,7 +167,23 @@ def gather_draft_sampled(
     return draft_sampled, pos
 
 
-class RejectionSampler:
+class RejectionSampler(ABC):
+    """Verifies a step's drafts and samples the target's tokens."""
+
+    enable_adaptive_verification: bool = False
+
+    @abstractmethod
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None = None,
+        num_drafts: torch.Tensor | None = None,
+    ) -> SamplerOutput:
+        raise NotImplementedError
+
+
+class ChainRejectionSampler(RejectionSampler):
     def __init__(
         self,
         sampler: Sampler,

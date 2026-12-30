@@ -7,7 +7,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejec
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+    RejectionSampler,
     _iter_request_chunks,
     get_max_chunk_logits,
 )
@@ -85,7 +87,7 @@ def _tree_accept_kernel(
     )
 
 
-class TreeRejectionSampler:
+class TreeRejectionSampler(RejectionSampler):
     """Verifies tree drafts (`InputBatch.spec_tree_parents`) by sample and
     match. The target samples every verify row as the sampler would, seeded by
     the row's (depth) position. From the root, the child whose draft is its
@@ -96,8 +98,6 @@ class TreeRejectionSampler:
     Outputs the accepted path as a chain, and leaves its rows in
     `InputBatch.spec_tree_path` for the speculator. Draft logits are not used,
     and logprobs are not computed."""
-
-    enable_adaptive_verification = False
 
     def __init__(
         self,
@@ -141,7 +141,7 @@ class TreeRejectionSampler:
         self,
         logits: torch.Tensor,
         input_batch: InputBatch,
-        draft_logits: object = None,
+        draft_logits: DraftLogitsCache | None = None,
         num_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
         # Draft early exit needs adaptive verification, which trees refuse.

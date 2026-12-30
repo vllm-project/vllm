@@ -1648,10 +1648,10 @@ def test_spec_tree_check_fails_closed_on_target_backends_only():
 
     tree_group = group("TREE", True, ["target.0"])
     check_spec_tree_support(
-        [[tree_group], [group("CHAIN", False, ["draft.0"])]], {"target.0"}
+        [[tree_group], [group("CHAIN", False, ["draft.0"])]], {"draft.0"}
     )
     with pytest.raises(ValueError, match="CHAIN"):
         check_spec_tree_support(
             [[tree_group, group("CHAIN", False, ["target.1", "draft.0"])]],
-            {"target.0", "target.1"},
+            {"draft.0"},
         )

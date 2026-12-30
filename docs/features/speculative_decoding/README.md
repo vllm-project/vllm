@@ -161,11 +161,11 @@ A preempted request's slot is freed without a hook, and the request is added
 again when it resumes, so keep such state per slot and reset it in
 `add_request`.
 
-To draft trees instead of chains, set `drafts_trees` on the speculator's
-`SpeculatorConfig` and, in `propose`, write `spec_tree_parents`: an int32
+To draft trees instead of chains, subclass `DraftModelSpeculator`, set
+`drafts_trees` on its `SpeculatorConfig`, allocate `spec_tree_parents` in
+`__init__` and write it in `propose`: an int32
 `[max_num_reqs, num_speculative_tokens + 1]` tensor holding, per
-request-state slot, each verify row's parent (`-1` for the root). The model
-runner then:
+request-state slot, each verify row's parent (`-1` for the root). vLLM then:
 
 - positions each verify row at its depth in the tree; KV slots stay in chain
   order;

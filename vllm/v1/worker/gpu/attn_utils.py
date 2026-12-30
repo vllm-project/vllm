@@ -230,7 +230,7 @@ def get_kv_sharing_fast_prefill_eligible_layers(
 
 def check_spec_tree_support(
     attn_groups: list[list[AttentionGroup]],
-    target_layer_names: set[str] | None,
+    draft_layer_names: set[str],
 ) -> None:
     """Fail closed for a speculator that drafts trees: every target layer's
     backend, recurrent ones included, must verify them. Draft layers verify
@@ -241,10 +241,7 @@ def check_spec_tree_support(
             for groups in attn_groups
             for group in groups
             if not group.backend.supports_spec_tree_verify
-            and (
-                target_layer_names is None
-                or not target_layer_names.isdisjoint(group.layer_names)
-            )
+            and not draft_layer_names.issuperset(group.layer_names)
         }
     )
     if unsupported:

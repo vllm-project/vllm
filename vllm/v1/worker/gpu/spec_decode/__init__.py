@@ -25,7 +25,10 @@ def init_speculator(
     The speculator is constructed with `(vllm_config, device)`, plus
     `req_states` if its constructor accepts it.
     """
-    from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+    from vllm.v1.worker.gpu.spec_decode.speculator import (
+        BaseSpeculator,
+        DraftModelSpeculator,
+    )
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
@@ -34,13 +37,12 @@ def init_speculator(
     if qualname is None:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
     speculator_cls = resolve_obj_by_qualname(qualname)
-    if not (
-        isinstance(speculator_cls, type) and issubclass(speculator_cls, BaseSpeculator)
-    ):
+    # DraftModelSpeculator builds tree verification.
+    base = DraftModelSpeculator if speculator_config.drafts_trees else BaseSpeculator
+    if not (isinstance(speculator_cls, type) and issubclass(speculator_cls, base)):
         raise TypeError(
             f"speculator_class '{qualname}' of {type(speculator_config).__name__} "
-            f"must be a subclass of {BaseSpeculator.__module__}."
-            f"{BaseSpeculator.__qualname__}."
+            f"must be a subclass of {base.__module__}.{base.__qualname__}."
         )
     # BaseSpeculator doesn't define the constructor signature.
     factory = cast(Callable[..., "BaseSpeculator"], speculator_cls)
