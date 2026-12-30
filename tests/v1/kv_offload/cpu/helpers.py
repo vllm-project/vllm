@@ -11,6 +11,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalPageMapping,
     CopyRun,
 )
+from vllm.v1.kv_offload.cpu.common import GroupSlotLayout
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 PAGE_SIZE = mmap.PAGESIZE
@@ -82,3 +83,24 @@ def _nhd_mapping() -> CanonicalPageMapping:
         CopyRun(512, 2304, 128, 4, 128, 512),
     )
     return CanonicalPageMapping(4096, 1024, runs, 1, 0, True)
+
+
+def slot_layouts(
+    slot_counts: dict[int, int],
+    rank_slot_ids: dict[int, tuple[int, ...]] | None = None,
+) -> dict[int, GroupSlotLayout]:
+    """Slot layouts by group; by default rank r of a split group uses slot r."""
+    rank_slot_ids = rank_slot_ids or {}
+    num_ranks = max(
+        [len(slots) for slots in rank_slot_ids.values()] or slot_counts.values()
+    )
+    return {
+        group_id: GroupSlotLayout(
+            num_slots,
+            rank_slot_ids.get(
+                group_id, tuple(range(num_slots)) if num_slots > 1 else (0,) * num_ranks
+            ),
+            (0,) * num_ranks,
+        )
+        for group_id, num_slots in slot_counts.items()
+    }

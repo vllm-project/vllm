@@ -84,6 +84,11 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    # CPU-tier bytes of one copy of this group's block (unpadded pages).
+    kv_bytes_per_block: int = 0
+    # True when this group's KV is the same on every TP rank, so the CPU tier
+    # keeps one copy for all ranks.
+    replicated_layout: bool = False
     # This group's layer names on each pipeline stage, by PP rank. Empty with
     # one stage.
     stage_layer_names: tuple[tuple[str, ...], ...] = ()
@@ -105,6 +110,8 @@ class OffloadingCacheConfig:
     tokens_per_hash: int
     # Blocks coalesced into one offload chunk.
     blocks_per_chunk: int
+    # Algorithm of the block hashes (`--prefix-caching-hash-algo`).
+    hash_algo: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,11 +163,8 @@ class OffloadingConfig:
     model: OffloadingModelConfig
     cache: OffloadingCacheConfig
     parallel: OffloadingParallelConfig
-    # True when the offloaded bytes of every worker are expected to be
-    # byte-identical per block (pure-MLA model, single-node TP-only
-    # parallelism), enabling a single-copy host layout in backends that
-    # support it. Aggregate layout decision; per-layer replication metadata
-    # is planned for CanonicalKVCacheRef (#48408).
+    # True when every group uses a single-copy host layout. Mixed layouts
+    # use the per-group values and are not parallelism-agnostic.
     replicated_layout: bool = False
     # True when the canonical per-layer host byte layout was requested via
     # kv_connector_extra_config; certified per-layer at worker registration.
