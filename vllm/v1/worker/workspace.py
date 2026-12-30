@@ -176,13 +176,16 @@ class WorkspaceManager:
         dtype: torch.dtype,
         *,
         zero_init: bool = False,
+        alloc_context: Callable[[], AbstractContextManager] = nullcontext,
     ) -> torch.Tensor:
         """Get a fixed-shape tensor, optionally zeroed on first allocation only."""
         factory = torch.zeros if zero_init else torch.empty
-        workspace = self.get_persistent_resource(
-            (torch.Tensor, key),
-            lambda: factory(shape, dtype=dtype, device=self._device),
-        )
+
+        def _allocate() -> torch.Tensor:
+            with alloc_context():
+                return factory(shape, dtype=dtype, device=self._device)
+
+        workspace = self.get_persistent_resource((torch.Tensor, key), _allocate)
         if workspace.shape != shape or workspace.dtype != dtype:
             raise ValueError(
                 f"Persistent workspace {key!r} has shape={workspace.shape}, "
