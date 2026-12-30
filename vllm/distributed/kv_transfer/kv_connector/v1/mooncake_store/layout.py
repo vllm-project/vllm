@@ -6,7 +6,7 @@
 """Store keys and tensor layouts for MooncakeStoreConnector."""
 
 import hashlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import NamedTuple
@@ -21,7 +21,13 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import BlockHash
-from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, group_kernel_blocks
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheBlockSpan,
+    KVCacheViews,
+    MambaSpec,
+    group_kernel_blocks,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
@@ -134,13 +140,13 @@ class StoreLayout:
 
     def register_kv_caches(
         self,
-        kv_caches: Sequence[torch.Tensor],
+        kv_caches: KVCacheViews,
         num_blocks: int,
-        layer_names: Sequence[str] | None = None,
+        layer_names: Sequence[str],
+        *,
+        split: int,
     ) -> None:
-        """Build descriptors from the local KV cache tensors, which may hold
-        several kernel blocks per manager block. `layer_names` names each
-        tensor's layer; layouts with layer ranges need it."""
+        """Build descriptors for this group's layers in the shared KV cache."""
         raise NotImplementedError
 
     def prepare_values(
@@ -168,56 +174,95 @@ class LayerRangeObjects:
 
 def _object_order(
     range_objects: LayerRangeObjects,
-    num_caches: int,
-    layer_names: Sequence[str] | None,
+    layer_names: Sequence[str],
 ) -> list[tuple[int, int]]:
     """(Cache index, range index) of each KV cache tensor in Store object
     order. The views of one layer keep their order."""
-    if layer_names is None or len(layer_names) != num_caches:
-        raise ValueError("Store layer ranges need the layer name of each KV cache")
     slots = [range_objects.layers[name] for name in layer_names]
     if len({range_index for range_index, _ in slots}) != len(range_objects.metadata):
         raise ValueError("No KV cache for some Store layer ranges")
-    order = sorted(range(num_caches), key=lambda index: slots[index])
+    order = sorted(range(len(layer_names)), key=lambda index: slots[index])
     return [(index, slots[index][0]) for index in order]
 
 
-def _layer_block_segments(
-    cache: torch.Tensor, num_blocks: int
-) -> list[tuple[int, int, int]]:
-    """Gapless byte runs of one layer's block, as (address in block 0, block
-    stride, length).
+def _buffer_for_range(buffers: Sequence[torch.Tensor], start: int, end: int) -> int:
+    for tensor in buffers:
+        base = tensor.data_ptr()
+        if base <= start and end <= base + tensor.nbytes:
+            return base
+    raise ValueError("Store page outside registration tensors")
 
-    A manager block is a run of consecutive kernel blocks, so it is one run
-    whenever each kernel block is. This is decided before grouping: tail
-    padding in every kernel block makes the grouped block non-dense although
-    no other block's data sits in the gaps.
-    """
-    block_compact = is_non_overlapping_and_dense(cache[0])
-    cache = group_kernel_blocks(cache, num_blocks)
-    element_size = cache.element_size()
-    if not block_compact:
-        # One run per head, copying only that head's block (in a
-        # block-outermost buffer the block stride spans every head).
-        segments = []
-        for head_idx in range(cache.shape[1]):
-            head_cache = cache[:, head_idx]
-            assert is_non_overlapping_and_dense(head_cache[0])
-            segments.append(
-                (
-                    head_cache.data_ptr(),
-                    head_cache.stride(0) * element_size,
-                    head_cache[0].numel() * element_size,
-                )
+
+def _payload_span(
+    spans: tuple[KVCacheBlockSpan, ...], offset: int, size: int
+) -> KVCacheBlockSpan:
+    start = spans[0].offset + offset
+    for span in spans:
+        if span.offset <= start < start + size <= span.offset + span.length:
+            return span
+    raise ValueError("Store payload outside its KV cache page")
+
+
+def _live_layer_cache(
+    views: KVCacheViews, name: str, num_blocks: int, split: int
+) -> tuple[torch.Tensor, int, tuple[KVCacheBlockSpan, ...]]:
+    """Limit a TP-shared layer to committed rows before grouping kernel blocks."""
+    cache = views[name]
+    if not isinstance(cache, torch.Tensor):
+        raise ValueError("Multi-component KV caches require rank-local Store")
+    rows = num_blocks * split
+    if cache.shape[0] < rows:
+        raise ValueError("Store view has fewer rows than the live KV blocks")
+    spans = views.memory.layer_spans[name]
+    return cache[:rows], views.memory.address(spans[0]), spans
+
+
+def _layer_block_segments(
+    views: KVCacheViews, name: str, num_blocks: int, split: int
+) -> Iterator[tuple[int, int, int, int]]:
+    """Exclude page padding, preserving gaps between a tensor's kernel blocks."""
+    memory = views.memory
+    spans = memory.layer_spans[name]
+    stride = spans[0].block_stride
+    buffers = memory.registration_tensors[spans[0].pool]
+    cache = views[name]
+    rows = num_blocks * split
+    if not isinstance(cache, torch.Tensor):
+        # Components may occupy the gaps between each other's rows.
+        components = [part for part in cache if part.numel()]
+        if not components:
+            raise ValueError("Expected at least one non-empty KV cache component")
+        for component in components:
+            step = component.stride(0) * component.element_size()
+            if (
+                component.shape[0] < rows
+                or component[0].nbytes * split > stride
+                or (rows > 1 and step * split != stride)
+            ):
+                raise ValueError("Store component and KV cache block geometry disagree")
+            if not is_non_overlapping_and_dense(component[0]):
+                raise ValueError("Store component requires dense kernel rows")
+            last = component[rows - 1]
+            buffer = _buffer_for_range(
+                buffers, component.data_ptr(), last.data_ptr() + last.nbytes
             )
-        return segments
-    # Up to the last byte of this layer's block: a grouped manager block can
-    # be compact yet gapped by kernel-block tail padding.
-    block = cache[0]
-    block_bytes = (
-        sum((n - 1) * s for n, s in zip(block.shape, block.stride())) + 1
-    ) * element_size
-    return [(cache.data_ptr(), cache.stride(0) * element_size, block_bytes)]
+            for row in component[:split]:
+                yield row.data_ptr(), stride, row.nbytes, buffer
+        return
+    if cache.shape[0] < rows:
+        raise ValueError("Store view has fewer rows than the live KV blocks")
+    if len(spans) > 1 and (split != 1 or cache.shape[1] != len(spans)):
+        raise ValueError("Invalid head-split Store page")
+    row = cache[0] if len(spans) == 1 else cache[0, 0]
+    if not is_non_overlapping_and_dense(row):
+        raise ValueError("Store requires dense kernel rows")
+    size = (split - 1) * (stride // split) + row.nbytes
+    for span in spans:
+        if not 0 < size <= span.length:
+            raise ValueError("Store payload outside its KV cache page")
+        start = memory.address(span)
+        end = start + (num_blocks - 1) * stride + span.length
+        yield start, stride, size, _buffer_for_range(buffers, start, end)
 
 
 class RankLocalStoreLayout(StoreLayout):
@@ -260,21 +305,21 @@ class RankLocalStoreLayout(StoreLayout):
 
     def register_kv_caches(
         self,
-        kv_caches: Sequence[torch.Tensor],
+        kv_caches: KVCacheViews,
         num_blocks: int,
-        layer_names: Sequence[str] | None = None,
+        layer_names: Sequence[str],
+        *,
+        split: int,
     ) -> None:
         """Adjacent byte runs in one buffer, such as the layers of one KV cache
         spec in a block-outermost buffer, form one segment."""
         # Segments as [address, block stride, length, buffer address].
         ranges: list[list[list[int]]] = [[] for _ in self._key_prefixes]
-        for cache_index, range_index in _object_order(
-            self.range_objects, len(kv_caches), layer_names
-        ):
-            cache = kv_caches[cache_index]
-            buffer = cache.untyped_storage().data_ptr()
+        for cache_index, range_index in _object_order(self.range_objects, layer_names):
             segments = ranges[range_index]
-            for addr, block_stride, length in _layer_block_segments(cache, num_blocks):
+            for addr, block_stride, length, buffer in _layer_block_segments(
+                kv_caches, layer_names[cache_index], num_blocks, split
+            ):
                 last = segments[-1] if segments else None
                 if (
                     last is not None
@@ -504,7 +549,6 @@ class TPShardedStoreLayout(StoreLayout):
 
 
 class _AttentionCache(NamedTuple):
-    block_stride: int
     kernel_stride: int
     head_stride: int
     state_stride: int
@@ -641,7 +685,7 @@ class AttentionStoreLayout(TPShardedStoreLayout):
         if kernel_blocks * num_states != expected_states:
             raise ValueError("Attention cache state count does not match its spec")
         element_size = cache.element_size()
-        block_stride, kernel_stride, head_stride, state_stride, content_stride = (
+        _, kernel_stride, head_stride, state_stride, content_stride = (
             stride * element_size for stride in cache.stride()
         )
         content_bytes = content * element_size
@@ -651,7 +695,6 @@ class AttentionStoreLayout(TPShardedStoreLayout):
         ):
             raise ValueError("TP-shared Mooncake store requires packed KV content")
         return _AttentionCache(
-            block_stride,
             kernel_stride,
             head_stride,
             state_stride,
@@ -663,26 +706,29 @@ class AttentionStoreLayout(TPShardedStoreLayout):
 
     def register_kv_caches(
         self,
-        kv_caches: Sequence[torch.Tensor],
+        kv_caches: KVCacheViews,
         num_blocks: int,
-        layer_names: Sequence[str] | None = None,
+        layer_names: Sequence[str],
+        *,
+        split: int,
     ) -> None:
         """Build descriptors from the local KV cache tensors, one per layer.
         With layer ranges, a tensor's segments go to its range's slots in
         Store object order."""
-        if len(kv_caches) != len(self.layer_specs):
+        if len(layer_names) != len(self.layer_specs):
             raise ValueError("Store layout needs one KV cache tensor per layer spec")
         order = (
-            [(index, 0) for index in range(len(kv_caches))]
+            [(index, 0) for index in range(len(layer_names))]
             if self.range_objects is None
-            else _object_order(self.range_objects, len(kv_caches), layer_names)
+            else _object_order(self.range_objects, layer_names)
         )
         templates: list[list[tuple[list[int], list[int], list[int]]]] = [
             [([], [], []) for _ in self.store_shard_ids]
             for _ in range(self.chunks_per_block)
         ]
         for cache_index, range_index in order:
-            cache, spec = kv_caches[cache_index], self.layer_specs[cache_index]
+            name, spec = layer_names[cache_index], self.layer_specs[cache_index]
+            cache, base, spans = _live_layer_cache(kv_caches, name, num_blocks, split)
             first_slot = range_index * self.shards_per_rank
             strides = self._cache_strides(cache, spec, num_blocks)
             for chunk_index, chunk_templates in enumerate(templates):
@@ -699,8 +745,9 @@ class AttentionStoreLayout(TPShardedStoreLayout):
                     for offset, size in self._shard_segments(
                         strides, head_start, state_start, state_end
                     ):
-                        addr_bases.append(cache.data_ptr() + offset)
-                        block_strides.append(strides.block_stride)
+                        span = _payload_span(spans, offset, size)
+                        addr_bases.append(base + offset)
+                        block_strides.append(span.block_stride)
                         sizes.append(size)
 
         self._set_segment_templates(templates)
@@ -895,16 +942,19 @@ class MambaStoreLayout(TPShardedStoreLayout):
 
     def register_kv_caches(
         self,
-        kv_caches: Sequence[torch.Tensor],
+        kv_caches: KVCacheViews,
         num_blocks: int,
-        layer_names: Sequence[str] | None = None,
+        layer_names: Sequence[str],
+        *,
+        split: int,
     ) -> None:
         templates: list[tuple[list[int], list[int], list[int]]] = [
             ([], [], []) for _ in range(self.shards_per_rank)
         ]
-        for cache, spec, segments in zip(
-            kv_caches, self.layer_specs, self._segments, strict=True
+        for name, spec, segments in zip(
+            layer_names, self.layer_specs, self._segments, strict=True
         ):
+            cache, base, spans = _live_layer_cache(kv_caches, name, num_blocks, split)
             if cache.ndim != 4 or tuple(cache.shape[:3]) != (num_blocks, 1, 1):
                 raise ValueError(
                     "TP-shared MambaSpec store requires logical cache shape "
@@ -915,7 +965,6 @@ class MambaStoreLayout(TPShardedStoreLayout):
                 raise ValueError(
                     "TP-shared MambaSpec store requires packed state bytes"
                 )
-            block_stride = cache.stride(0) * element_size
             content_bytes = cache.shape[3] * element_size
             if content_bytes < spec.state_content_size_bytes:
                 raise ValueError("MambaSpec cache does not contain the complete state")
@@ -924,7 +973,8 @@ class MambaStoreLayout(TPShardedStoreLayout):
                     offset, shard_size = self._shard_slice(
                         segment, shard_index, self.shards_per_rank
                     )
-                    addr_bases.append(cache.data_ptr() + offset)
-                    block_strides.append(block_stride)
+                    span = _payload_span(spans, offset, shard_size)
+                    addr_bases.append(base + offset)
+                    block_strides.append(span.block_stride)
                     sizes.append(shard_size)
         self._set_segment_templates([templates])

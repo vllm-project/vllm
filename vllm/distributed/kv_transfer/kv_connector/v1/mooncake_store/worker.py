@@ -19,7 +19,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -107,9 +107,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
-    group_kernel_blocks,
 )
 
 from .metrics import MooncakeStoreConnectorStats
@@ -1634,27 +1634,6 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
     return shared
 
 
-KVCacheMapping = Mapping[str, torch.Tensor | Sequence[torch.Tensor]]
-
-
-def _component_views(
-    components: Sequence[torch.Tensor], num_blocks: int
-) -> list[torch.Tensor]:
-    """Keep gaps between kernel blocks out of a component's payload."""
-    views: list[torch.Tensor] = []
-    for component in components:
-        if not component.numel():
-            continue
-        if component.shape[0] != num_blocks and not component.is_contiguous():
-            # Another component can occupy the gaps between kernel blocks.
-            views.extend(group_kernel_blocks(component, num_blocks).unbind(1))
-        else:
-            views.append(component)
-    if not views:
-        raise ValueError("Expected at least one non-empty KV cache component")
-    return views
-
-
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
@@ -2439,10 +2418,7 @@ class MooncakeStoreWorker:
                 for g_idx in range(len(self.token_dbs))
             )
 
-    def register_kv_caches(
-        self,
-        kv_caches: KVCacheMapping,
-    ) -> None:
+    def register_kv_caches(self, kv_caches: KVCacheViews) -> None:
         """Register KV cache tensors and start transfer threads."""
         if self._capacity_only:
             return
@@ -2458,48 +2434,48 @@ class MooncakeStoreWorker:
             )
 
         assert self.store is not None
-        # Address of each registered region -> whether it is host memory.
-        regions: dict[int, bool] = {}
-        for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
-            num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
-            layer_names: list[str] = []
-            group_tensors: list[torch.Tensor] = []
-            for name in group.layer_names:
-                cache = kv_caches[name]
-                if isinstance(cache, torch.Tensor):
-                    layer_names.append(name)
-                    group_tensors.append(cache)
-                    continue
-                if not isinstance(db.store_layout, RankLocalStoreLayout):
-                    raise ValueError(
-                        "Multi-component KV caches require rank-local Store"
-                    )
-                views = _component_views(cache, num_blocks)
-                layer_names.extend([name] * len(views))
-                group_tensors.extend(views)
-            for cache in group_tensors:
-                storage = cache.untyped_storage()
-                addr, length = storage.data_ptr(), storage.nbytes()
-                if addr in regions:
-                    continue
-                regions[addr] = group.host_resident
-                if not register_kv:
-                    continue
+        config = self._kv_cache_config
+        memory = kv_caches.memory
+        pools: dict[int, bool] = {}
+        for gid, db in zip(
+            config.prefix_cacheable_group_ids, self.token_dbs, strict=True
+        ):
+            # Use the local block size, before the coordinator scales it for DCP.
+            group = config.kv_cache_groups[gid]
+            if not group.kv_cache_specs:
+                continue
+            pool = config.block_pool_ids[gid]
+            pools[pool] = group.host_resident
+            kernel_size = kv_caches.kernel_block_sizes[gid]
+            if kernel_size <= 0 or group.block_size % kernel_size:
+                raise ValueError("Invalid Store kernel block size")
+            db.store_layout.register_kv_caches(
+                kv_caches,
+                config.pool_num_blocks(pool),
+                group.layer_names,
+                split=group.block_size // kernel_size,
+            )
+
+        regions = {
+            tensor.data_ptr(): (tensor.nbytes, host)
+            for pool, host in pools.items()
+            for tensor in memory.registration_tensors[pool]
+        }
+
+        if register_kv:
+            for addr, (length, host) in regions.items():
                 if (ret := self.store.register_buffer(addr, length)) != 0:
                     raise RuntimeError(
                         f"Mooncake register_buffer failed for {addr:#x} "
                         f"len {length}: {ret}"
                     )
-                if not group.host_resident:
+                if not host:
                     self._device_regions[addr] = length
-            db.store_layout.register_kv_caches(
-                group_tensors, num_blocks, layer_names=layer_names
-            )
         logger.info(
             "Registered KV caches: num_groups=%d, num_regions=%d (host=%d)",
             len(self.token_dbs),
             len(regions),
-            sum(regions.values()),
+            sum(host for _, host in regions.values()),
         )
 
         # Start transfer threads

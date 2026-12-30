@@ -264,10 +264,15 @@ Cache groups marked `prefix_cacheable=False` are excluded from shared-layout
 validation, Store transfers, and prefix lookup. Unsupported layouts in participating
 groups use the rank-local fallback.
 
-For backends such as vLLM-Ascend that return multiple tensors per layer,
-use rank-local Store with the same component order and layout on all ranks.
-Leave `store_tp_size` unset and `enable_store_tp_lcm` disabled. Use a distinct
-`cache_prefix` for deployments with incompatible layouts.
+Backends must pass `KVCacheViews` with the core's `KVCacheMemory` and
+`kernel_block_sizes`. Converting the views to a plain dictionary drops the
+metadata that Store needs to register backed memory and locate each layer.
+
+For layers with multiple tensors, each component's kernel rows must be dense
+and fit within the layer's declared spans. Use rank-local Store with the same
+component order and layout on all ranks. Leave `store_tp_size` unset and
+`enable_store_tp_lcm` disabled. Use a distinct `cache_prefix` for deployments
+with incompatible layouts.
 
 When `enable_store_tp_lcm` is absent or false, `prefill_tp_sizes` has no effect.
 
