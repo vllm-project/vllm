@@ -740,6 +740,8 @@ fn block_text(block: &AssistantContentBlock) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use serde_json::Value;
 
     use super::*;
@@ -887,8 +889,9 @@ mod tests {
         }
 
         let items = streamer.into_output_items();
-        assert!(
-            matches!(&items[..], [ResponseOutputItem::Message { .. }]),
+        assert_matches!(
+            &items[..],
+            [ResponseOutputItem::Message { .. }],
             "{items:?}"
         );
     }
