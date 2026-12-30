@@ -159,6 +159,12 @@ completion = client.chat.completions.create(
 
 ## API Reference
 
+For both Completions and Chat Completions, pass `structured_outputs` as a JSON
+object, such as `{"choice": ["yes", "no"]}`. A string such as `"json"` returns
+HTTP 400. For Chat Completions, `messages` must be an array. If you select a
+function by name with `tool_choice`, each entry in `tools` must specify a
+`function.name` and one must match the selected name.
+
 ### Completions API
 
 Our Completions API is compatible with [OpenAI's Completions API](https://platform.openai.com/docs/api-reference/completions);

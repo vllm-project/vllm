@@ -943,10 +943,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if not isinstance(data, dict):
             return data
 
-        if data.get("structured_outputs", None) is None:
+        structured_outputs_kwargs = data.get("structured_outputs")
+        if not isinstance(structured_outputs_kwargs, (dict, StructuredOutputsParams)):
             return data
 
-        structured_outputs_kwargs = data["structured_outputs"]
         # structured_outputs may arrive as a dict (from JSON/raw kwargs) or
         # as a StructuredOutputsParams dataclass instance.
         is_dataclass = isinstance(structured_outputs_kwargs, StructuredOutputsParams)
@@ -1050,8 +1050,16 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 f" in `tool_choice`! {correct_usage_message}",
                 parameter="tool_choice.function.name",
             )
-        if any(tool["function"]["name"] == function_name for tool in tools):
-            return data
+        return data
+
+    @model_validator(mode="after")
+    def check_named_tool_choice(self) -> "ChatCompletionRequest":
+        if not isinstance(self.tool_choice, ChatCompletionNamedToolChoiceParam):
+            return self
+
+        function_name = self.tool_choice.function.name
+        if any(tool.function.name == function_name for tool in self.tools or ()):
+            return self
         raise VLLMValidationError(
             f"The tool `{function_name}` specified in `tool_choice` does not"
             " match any of the specified `tools`",
@@ -1102,7 +1110,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
         """
         if not isinstance(data, dict):
             return data
-        messages = data.get("messages", [])
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return data
         for msg in messages:
             # Check if this is a system message
             if isinstance(msg, dict) and msg.get("role") == "system":

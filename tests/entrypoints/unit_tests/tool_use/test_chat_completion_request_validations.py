@@ -126,6 +126,12 @@ def test_chat_completion_request_tool_choice_matrix(
         assert request.tool_choice == expected_tool_choice
 
 
+@pytest.mark.parametrize("tools", [3, [3], [{}], [{"function": {}}]])
+def test_malformed_tools_rejected_before_named_tool_match(tools):
+    with pytest.raises(ValidationError, match="tools"):
+        ChatCompletionRequest.model_validate(_request_payload(tools, NAMED_TOOL_CHOICE))
+
+
 def test_reasoning_content_normalized_to_reasoning():
     request = ChatCompletionRequest.model_validate(
         {
@@ -231,6 +237,11 @@ def test_multiple_structured_outputs_rejected():
                 },
             }
         )
+
+
+def test_scalar_messages_is_a_validation_error():
+    with pytest.raises(ValidationError, match="messages"):
+        ChatCompletionRequest.model_validate({"model": "test", "messages": 3})
 
 
 SAMPLE_TOOL_CALL = {

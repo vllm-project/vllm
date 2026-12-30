@@ -880,6 +880,25 @@ async def test_echo_logprob_completion_with_return_token_ids(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("endpoint", "inputs"),
+    [
+        ("/completions", {"prompt": "Hi"}),
+        ("/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
+    ],
+)
+async def test_scalar_structured_outputs_returns_400(
+    client: openai.AsyncOpenAI, endpoint: str, inputs: dict
+) -> None:
+    with pytest.raises(BadRequestError, match="structured_outputs"):
+        await client.post(
+            endpoint,
+            body={"model": MODEL_NAME, **inputs, "structured_outputs": "json"},
+            cast_to=dict,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "model_name",
     [MODEL_NAME],
 )
