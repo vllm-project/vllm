@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
+use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use serde_with::DefaultOnNull;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
@@ -24,7 +26,7 @@ use crate::routes::openai::utils::types::{
 /// Like Python and OpenAI, a batch holds either texts or token-ID lists, not
 /// a mix of both. An empty array is a single empty token-ID prompt, so there
 /// is always at least one prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum CompletionPrompt {
     Single(Prompt),
@@ -39,6 +41,103 @@ impl CompletionPrompt {
             Self::Single(prompt) => vec![prompt],
             Self::Texts(texts) => texts.into_iter().map(Prompt::Text).collect(),
             Self::TokenIds(token_ids) => token_ids.into_iter().map(Prompt::TokenIds).collect(),
+        }
+    }
+}
+
+// Read one element at a time. Deriving untagged deserialization for both
+// CompletionPrompt and Prompt would buffer a flat ID list twice.
+enum PromptValue {
+    Text(String),
+    TokenId(u32),
+    TokenIds(Vec<u32>),
+    Texts(Vec<String>),
+    TokenIdLists(Vec<Vec<u32>>),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for PromptValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PromptVisitor;
+
+        impl<'de> Visitor<'de> for PromptVisitor {
+            type Value = PromptValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a prompt or a prompt element")
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<PromptValue, E> {
+                Ok(PromptValue::Text(text.to_owned()))
+            }
+
+            fn visit_string<E>(self, text: String) -> Result<PromptValue, E> {
+                Ok(PromptValue::Text(text))
+            }
+
+            fn visit_u64<E>(self, id: u64) -> Result<PromptValue, E> {
+                Ok(u32::try_from(id).map_or(PromptValue::Invalid, PromptValue::TokenId))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<PromptValue, A::Error> {
+                use PromptValue::{Invalid, Text, Texts, TokenId, TokenIdLists, TokenIds};
+
+                let mut prompt = match seq.next_element()? {
+                    None => return Ok(TokenIds(Vec::new())),
+                    Some(TokenId(id)) => TokenIds(vec![id]),
+                    Some(Text(text)) => Texts(vec![text]),
+                    Some(TokenIds(ids)) => TokenIdLists(vec![ids]),
+                    _ => Invalid,
+                };
+                while let Some(item) = seq.next_element()? {
+                    match (&mut prompt, item) {
+                        (TokenIds(ids), TokenId(id)) => ids.push(id),
+                        (Texts(texts), Text(text)) => texts.push(text),
+                        (TokenIdLists(batch), TokenIds(ids)) => batch.push(ids),
+                        _ => prompt = Invalid,
+                    }
+                }
+                Ok(prompt)
+            }
+
+            // Finish reading the field even on a type mismatch so JSON syntax
+            // errors take precedence and type errors stay at body.prompt.
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PromptValue, A::Error> {
+                while map.next_entry::<String, PromptValue>()?.is_some() {}
+                Ok(PromptValue::Invalid)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<PromptValue, E> {
+                Ok(PromptValue::Invalid)
+            }
+
+            fn visit_unit<E>(self) -> Result<PromptValue, E> {
+                Ok(PromptValue::Invalid)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<PromptValue, E> {
+                Ok(PromptValue::Invalid)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<PromptValue, E> {
+                Ok(PromptValue::Invalid)
+            }
+        }
+
+        deserializer.deserialize_any(PromptVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for CompletionPrompt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match PromptValue::deserialize(deserializer)? {
+            PromptValue::Text(text) => Ok(Self::Single(Prompt::Text(text))),
+            PromptValue::TokenIds(ids) => Ok(Self::Single(Prompt::TokenIds(ids))),
+            PromptValue::Texts(texts) => Ok(Self::Texts(texts)),
+            PromptValue::TokenIdLists(batch) => Ok(Self::TokenIds(batch)),
+            PromptValue::TokenId(_) | PromptValue::Invalid => Err(de::Error::custom(
+                "data did not match any variant of untagged enum CompletionPrompt",
+            )),
         }
     }
 }
@@ -351,6 +450,7 @@ mod tests {
     use vllm_text::Prompt;
 
     use super::CompletionRequest;
+    use crate::utils::Json;
 
     #[test]
     fn prompt_accepts_one_prompt_or_a_batch_of_one_kind() {
@@ -372,8 +472,48 @@ mod tests {
             prompts(json!([[1], [2, 3]])).unwrap(),
             [Prompt::TokenIds(vec![1]), Prompt::TokenIds(vec![2, 3])]
         );
+        assert_eq!(
+            prompts(json!([[], [0, u32::MAX]])).unwrap(),
+            [
+                Prompt::TokenIds(vec![]),
+                Prompt::TokenIds(vec![0, u32::MAX])
+            ]
+        );
         // Like Python, a batch does not mix texts and token IDs.
         prompts(json!(["a", [1]])).unwrap_err();
+    }
+
+    #[test]
+    fn invalid_prompt_keeps_the_field_error_and_json_syntax_takes_precedence() {
+        let error = |prompt: &str| {
+            let body = format!(r#"{{"prompt":{prompt}}}"#);
+            let Err(error) = Json::<CompletionRequest>::from_bytes(body.as_bytes()) else {
+                panic!("accepted invalid prompt {prompt}");
+            };
+            error.to_error_response().error
+        };
+        for prompt in [
+            "1",
+            "[1,-1]",
+            "[1,4294967296]",
+            "[1,2.0]",
+            "[1,null]",
+            "[true]",
+            "[{}]",
+            r#"[1,"2"]"#,
+            "[[1],2]",
+            "[[1],[-1]]",
+            "[[[1]]]",
+        ] {
+            assert_eq!(
+                error(prompt).param.as_deref(),
+                Some("body.prompt"),
+                "{prompt}"
+            );
+        }
+        let syntax = error("[1,-1,]");
+        assert_eq!(syntax.param, None);
+        assert!(syntax.message.contains("trailing comma"), "{syntax:?}");
     }
 
     /// Python declares these fields `bool | None`, so an explicit `null` means
