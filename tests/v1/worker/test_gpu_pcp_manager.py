@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 import torch
 
-from tests.config_utils import create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
@@ -38,12 +37,16 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
             max_dcp_size=1,
             pipeline_parallel_size=1,
             dcp_comm_backend="ag_rs",
+            pcp_shard_decode_requests=True,
+            cp_kv_cache_interleave_size=1,
+            enable_expert_parallel=True,
         ),
         model_config=SimpleNamespace(
             use_mla=True,
             is_encoder_decoder=False,
             hf_text_config=SimpleNamespace(),
         ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
         lora_config=None,
         speculative_config=None,
         compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
@@ -584,7 +587,7 @@ def test_dummy_context_updates_pcp_local_block_tables():
 
 
 @pytest.mark.parametrize(
-    ("extra_hf", "expected_topk"),
+    ("hf_fields", "expected_topk"),
     [
         ({}, None),
         ({"index_topk": 2048}, 2048),
@@ -592,55 +595,15 @@ def test_dummy_context_updates_pcp_local_block_tables():
     ],
 )
 def test_maybe_build_pcp_manager_sets_uncompressed_index_topk(
-    monkeypatch, extra_hf, expected_topk
+    monkeypatch, hf_fields, expected_topk
 ):
-    """Enable sparse PCP balancing only when `index_topk` is in token units."""
-    from transformers import DeepseekV3Config
-
-    from vllm.platforms.cpu import CpuPlatform
-
-    if not torch.cuda.is_available():
-        monkeypatch.setattr("vllm.platforms.current_platform", CpuPlatform())
-        monkeypatch.setattr(
-            CpuPlatform,
-            "uses_standalone_cpu_model_runner",
-            classmethod(lambda cls: False),
-        )
     monkeypatch.setattr(
         pcp_manager_module, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0)
     )
-    hf_cfg = DeepseekV3Config(
-        architectures=["DeepseekV3ForCausalLM"],
-        hidden_size=256,
-        intermediate_size=512,
-        num_hidden_layers=2,
-        num_attention_heads=8,
-        num_key_value_heads=8,
-        vocab_size=128,
-        q_lora_rank=64,
-        kv_lora_rank=512,
-        qk_nope_head_dim=128,
-        qk_rope_head_dim=64,
-        v_head_dim=128,
-        max_position_embeddings=4096,
-        n_routed_experts=0,
-        n_shared_experts=0,
-        num_experts_per_tok=0,
-        **extra_hf,
-    ).to_dict()
-    vllm_config = create_test_vllm_config(
-        hf_cfg,
-        model_config_kwargs={"dtype": "bfloat16", "enforce_eager": True},
-        parallel_config=ParallelConfig(
-            prefill_context_parallel_size=2,
-            distributed_executor_backend="mp",
-        ),
-    )
-    manager = maybe_build_pcp_manager(
-        vllm_config, torch.device("cpu"), supports_mm_inputs=False
-    )
-    assert manager is not None
-    assert manager.index_topk == expected_topk
+    config = _make_config(CUDAGraphMode.NONE)
+    config.model_config.hf_text_config = SimpleNamespace(**hf_fields)
+    manager = maybe_build_pcp_manager(config, torch.device("cpu"), False)
+    assert manager is not None and manager.index_topk == expected_topk
 
 
 @pytest.mark.parametrize(
@@ -655,7 +618,6 @@ def test_maybe_build_pcp_manager_sets_uncompressed_index_topk(
     ],
 )
 def test_sparse_pcp_balances_visible_keys(monkeypatch, total, requests, prefix, dcp):
-    """Sparse PCP balances visible keys across ranks and restores padded outputs."""
     monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
     device = torch.device("cpu")
     batch = InputBatch.make_dummy(
@@ -664,10 +626,7 @@ def test_sparse_pcp_balances_visible_keys(monkeypatch, total, requests, prefix, 
     batch.input_ids.copy_(torch.arange(total))
     batch.positions.add_(prefix)
     batch.num_computed_tokens_np.fill(prefix)
-    batch.num_computed_prefill_tokens_np.fill(prefix)
     batch.prefill_len_np += prefix
-    batch.seq_lens += prefix
-    batch.seq_lens_cpu_upper_bound += prefix
     ids, work, sizes = [], [], []
     for rank in range(8):
         manager = PCPManager(
@@ -683,7 +642,7 @@ def test_sparse_pcp_balances_visible_keys(monkeypatch, total, requests, prefix, 
         peak = manager.get_num_tokens_for_dispatch(
             batch.num_scheduled_tokens,
             batch.is_prefilling_np,
-            batch.num_computed_prefill_tokens_np,
+            batch.num_computed_tokens_np,
         )
         local = manager.partition_batch(
             batch,
