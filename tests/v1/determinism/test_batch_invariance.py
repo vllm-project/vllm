@@ -1298,20 +1298,20 @@ def test_prompt_logprobs_bitwise_batch_invariance_bs1_vs_bsN(
         enable_prefix_caching=False,
         attention_config={"backend": backend},
     )
-    client = llm.llm_engine.engine_core
-    assert isinstance(client, InprocClient)
-    scheduler = client.engine_core.scheduler
-    steps: list[dict[str, int]] = []
-    schedule = scheduler.schedule
-
-    def record_steps(*args, **kwargs):
-        output = schedule(*args, **kwargs)
-        if output.num_scheduled_tokens:
-            steps.append(dict(output.num_scheduled_tokens))
-        return output
-
-    monkeypatch.setattr(scheduler, "schedule", record_steps)
     try:
+        client = llm.llm_engine.engine_core
+        assert isinstance(client, InprocClient)
+        scheduler = client.engine_core.scheduler
+        steps: list[dict[str, int]] = []
+        schedule = scheduler.schedule
+
+        def record_steps(*args, **kwargs):
+            output = schedule(*args, **kwargs)
+            if output.num_scheduled_tokens:
+                steps.append(dict(output.num_scheduled_tokens))
+            return output
+
+        monkeypatch.setattr(scheduler, "schedule", record_steps)
         sp = SamplingParams(temperature=0.0, max_tokens=1, prompt_logprobs=5)
 
         failures = []
