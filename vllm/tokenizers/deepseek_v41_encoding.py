@@ -517,13 +517,17 @@ def render_message(
             prompt += task_sp_token
 
     elif (
-        messages[index].get("role") in ["user", "developer"]
-        or (messages[index].get("role") == "system" and index > 0)
+        role in ["user", "developer"]
+        or (
+            role == "system"
+            and (index > 0 or is_last or messages[index + 1].get("role") == "assistant")
+        )
         # A final assistant message left open by wo_eos is not followed by a turn.
         or (is_last and role == "assistant" and not wo_eos)
     ):
-        # Normal generation: append Assistant + thinking token
-        # (mid-conversation system messages also trigger the assistant header)
+        # Normal generation: append Assistant + thinking token. A system message
+        # also opens a turn when it is mid-conversation, trailing, or precedes
+        # an assistant turn.
         prompt += ASSISTANT_SP_TOKEN
         if not drop_thinking and thinking_mode == "thinking":
             prompt += thinking_start_token

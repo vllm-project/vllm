@@ -86,7 +86,10 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     compilation = vllm_config.compilation_config
     cudagraph_mode = compilation.cudagraph_mode
     requirements = {
-        "a GB300 (SM103) GPU": current_platform.is_device_capability(103),
+        "a B200 or GB300 (SM100 or SM103) GPU": (
+            current_platform.is_device_capability(100)
+            or current_platform.is_device_capability(103)
+        ),
         "tensor parallel size 4 without pipeline, data, expert or context "
         "parallelism or micro-batching": (
             parallel.tensor_parallel_size == 4
@@ -169,23 +172,6 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     return DecodeConfig(
         autotune=kernel.enable_flashinfer_autotune,
         jit_warmup=bool(kernel.enable_jit_warmup),
-    )
-
-
-def records_decode_metadata(vllm_config: VllmConfig) -> bool:
-    """Whether SM80 records the attention metadata builds of FULL
-    decode steps (`runtime/metadata_graphs.py`): with FULL decode CUDA
-    graphs, without micro-batching or context parallelism."""
-    from .ampere import is_ampere
-
-    parallel = vllm_config.parallel_config
-    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
-    return (
-        is_ampere()
-        and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-        and not parallel.use_ubatching
-        and parallel.decode_context_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
     )
 
 
