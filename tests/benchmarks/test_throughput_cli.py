@@ -9,7 +9,9 @@ serve-side dataset coverage.
 """
 
 import json
+import os
 import subprocess
+import sys
 import warnings
 from argparse import Namespace
 from types import SimpleNamespace
@@ -30,6 +32,7 @@ from transformers import (
 
 from vllm.benchmarks.datasets import SampleRequest
 from vllm.benchmarks.throughput import (
+    _count_hf_output_tokens,
     _run_hf_requests,
     _run_vllm_chat_requests,
     _to_serve_args,
@@ -105,7 +108,7 @@ def test_hf_throughput_mixed_length_generation(tiny_hf_throughput_model):
 
     class RecordingTokenizer(TokenizersBackend):
         def batch_decode(self, sequences, **kwargs):
-            self.generated = sequences[:, -1].tolist()
+            self.generated = torch.as_tensor(sequences)[:, -1].tolist()
             return super().batch_decode(sequences, **kwargs)
 
     tokenizer = RecordingTokenizer(
@@ -175,6 +178,89 @@ def test_hf_throughput_cli_tokenizer_without_pad_token(
     result = subprocess.run(command, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert json.loads(results.read_text(encoding="utf-8"))["num_requests"] == 2
+
+
+@pytest.mark.parametrize(("eos_token_id", "output_tokens"), [(None, 24), (2, 6)])
+def test_bench_throughput_hf_counts_all_generated_sequences(
+    tmp_path, eos_token_id, output_tokens
+):
+    vocab = {"[PAD]": 0, "[UNK]": 1, **{f"word{i}": i + 2 for i in range(62)}}
+    backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = Whitespace()
+    TokenizersBackend(
+        tokenizer_object=backend, pad_token="[PAD]", unk_token="[UNK]"
+    ).save_pretrained(tmp_path)
+    config = GPT2Config(
+        vocab_size=len(vocab),
+        n_positions=32,
+        n_embd=16,
+        n_head=1,
+        n_layer=1,
+        pad_token_id=0,
+        bos_token_id=None,
+        eos_token_id=eos_token_id,
+    )
+    model = GPT2LMHeadModel(config)
+    extra_args = []
+    if eos_token_id is not None:
+        assert model.generation_config is not None
+        model.generation_config.return_dict_in_generate = True
+        model.generation_config.suppress_tokens = [
+            token_id for token_id in vocab.values() if token_id != eos_token_id
+        ]
+        extra_args.append("--disable-detokenize")
+    model.save_pretrained(tmp_path)
+    output_path = tmp_path / "throughput.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.cli.main",
+            "bench",
+            "throughput",
+            "--backend",
+            "hf",
+            "--model",
+            str(tmp_path),
+            "--hf-max-batch-size",
+            "2",
+            "--dataset-name",
+            "random",
+            "--num-prompts",
+            "2",
+            "--random-input-len",
+            "8",
+            "--random-output-len",
+            "4",
+            "--random-range-ratio",
+            "0",
+            "--n",
+            "3",
+            "--dtype",
+            "float32",
+            "--output-json",
+            str(output_path),
+            *extra_args,
+        ],
+        env={**os.environ, "VLLM_TARGET_DEVICE": "cpu", "OMP_NUM_THREADS": "1"},
+        capture_output=True,
+        text=True,
+    )
+    print(result.stdout)
+    print(result.stderr)
+
+    assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+    assert f"Total num output tokens:  {output_tokens}\n" in result.stdout
+    assert json.loads(output_path.read_text())["total_num_tokens"] == 16 + output_tokens
+
+
+def test_hf_output_count_includes_eos_and_excludes_trailing_padding():
+    sequences = [
+        [5, 9, 1, 5, 5, 5],
+        [5, 9, 6, 5, 5, 5],
+        [5, 9, 1, 2, 3, 4],
+    ]
+    assert _count_hf_output_tokens(sequences, prompt_width=2, eos_token_ids={5, 6}) == 7
 
 
 def test_bench_throughput_accepts_custom_audio_args():
