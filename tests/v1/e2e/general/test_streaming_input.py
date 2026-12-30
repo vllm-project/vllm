@@ -538,6 +538,29 @@ async def test_streaming_input_per_chunk_sampling_params(engine: AsyncLLM):
 
 
 @pytest.mark.asyncio(loop_scope="module")
+async def test_streaming_input_chunk_cut_mid_character(engine: AsyncLLM):
+    """A chunk that stops partway through a character must not leak U+FFFD into
+    the next chunk's text."""
+    tokenizer = engine.input_processor.get_tokenizer()
+    emoji_ids = tokenizer.encode("😀", add_special_tokens=False)
+    ok_ids = tokenizer.encode(" ok", add_special_tokens=False)
+    assert len(emoji_ids) == 2 and len(ok_ids) == 1
+
+    async def inputs() -> AsyncGenerator[StreamingInput, None]:
+        for prompt, token_id in (("Hello", emoji_ids[0]), (" there", ok_ids[0])):
+            params = get_sampling_params(max_tokens=1)
+            params.allowed_token_ids = [token_id]
+            yield StreamingInput(prompt=prompt, sampling_params=params)
+
+    outputs, full_text = await collect_outputs(
+        engine.generate(inputs(), get_sampling_params(), "test_cut_mid_character")
+    )
+    token_ids = [t for out in outputs for c in out.outputs for t in c.token_ids]
+    assert token_ids == [emoji_ids[0], ok_ids[0]]
+    assert full_text == " ok"
+
+
+@pytest.mark.asyncio(loop_scope="module")
 async def test_streaming_input_empty_generator(engine: AsyncLLM):
     """Test behavior when the input generator yields nothing.
 
