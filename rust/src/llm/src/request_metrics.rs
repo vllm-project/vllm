@@ -560,7 +560,7 @@ fn prompt_token_source_labels(
 }
 
 /// Time between two engine lifecycle timestamps, or `None` if the request
-/// finished before reaching either of them.
+/// finished before reaching either of them or they are out of order.
 fn duration(end: f64, start: f64) -> Option<f64> {
     (end > 0.0 && start > 0.0 && end >= start).then_some(end - start)
 }
