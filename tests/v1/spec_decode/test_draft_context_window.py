@@ -25,7 +25,7 @@ from vllm.v1.worker.gpu.attn_utils import init_attn_backend
 from vllm.v1.worker.gpu.spec_decode.utils import check_draft_context_window
 
 TARGET = "NousResearch/Meta-Llama-3.1-8B-Instruct"
-DRAFTER = "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B"
+DRAFTER = "vllm/EAGLE3-LLaMA3.1-Instruct-8B"
 
 
 @pytest.mark.parametrize("window", [None, 2048])

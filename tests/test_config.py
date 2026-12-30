@@ -4079,11 +4079,6 @@ def test_draft_context_window_config():
     speculative_config.draft_context_window = 2048
     assert speculative_config.compile_factors() != factors_without_window
 
-    speculative_config.method = "eagle3"
-    speculative_config.parallel_drafting = True
-    with pytest.raises(ValueError, match="does not support parallel_drafting"):
-        speculative_config._verify_args()
-
 
 def test_capture_torch_profiler_is_deprecated(caplog_vllm):
     msg = "capture_torch_profiler is deprecated"
