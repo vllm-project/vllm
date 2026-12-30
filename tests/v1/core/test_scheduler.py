@@ -1676,6 +1676,45 @@ def test_uniboost_refreshes_waiting_work_after_prefix_fill(async_scheduling):
     assert scheduler.schedule().num_scheduled_tokens == {"warm": 16}
 
 
+def test_uniboost_recomputes_work_after_prefix_eviction():
+    """Evicting the counted prefix while a request waits must raise its work.
+
+    The estimator memoizes the cached prefix; it has to notice the counted
+    blocks being evicted, not just more blocks being cached. Otherwise W keeps
+    scoring as nearly free after other traffic takes its blocks.
+    """
+    scheduler, warm, _ = _setup_cache_aware(
+        num_tokens=48,
+        num_blocks=5,
+        block_size=16,
+        cache_aware_admission_window=4,
+        uniboost_gamma=10,
+    )
+    short = create_requests(2, num_tokens=32, req_ids=["unused", "short"])[1]
+    short.arrival_time = warm.arrival_time
+
+    # A pass while W's prefix is cached remembers the hit: 32 of 48 tokens
+    # cached, so 16 tokens of work.
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(warm) == 32
+    assert scheduler.prefill_estimator.num_prefill_tokens(warm) == 16
+
+    # A 64-token cold prompt takes all four usable blocks and evicts W's.
+    evictor = create_requests(2, num_tokens=64, req_ids=["unused2", "evictor"])[1]
+    scheduler.add_request(evictor)
+    output = scheduler.schedule()
+    assert "evictor" in output.num_scheduled_tokens
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(warm) == 0
+    scheduler.finish_requests("evictor", RequestStatus.FINISHED_LENGTH_CAPPED)
+
+    # The memoized hit is gone: W now has 48 tokens of work vs S's 32.
+    assert scheduler.prefill_estimator.num_prefill_tokens(warm) == 48
+
+    # So S is admitted first. With the stale hit W (16 < 32) would have won.
+    scheduler.add_request(warm)
+    scheduler.add_request(short)
+    assert scheduler.schedule().scheduled_new_reqs[0].req_id == "short"
+
+
 @pytest.mark.parametrize("gamma", [0, -1, float("nan"), float("inf")])
 def test_uniboost_rejects_invalid_gamma(gamma):
     with pytest.raises(ValueError, match="uniboost_gamma"):
