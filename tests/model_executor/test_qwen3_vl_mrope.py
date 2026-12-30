@@ -14,6 +14,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.multimodal.utils import get_mm_embedding_ranges
 from vllm.multimodal.video_prune import evs, vidcom2
 
 
@@ -446,3 +447,123 @@ def test_pruned_video_prefix_cache_hit_matches_recompute(
         positions[:, video_end:], recomputed[:, video_end:], rtol=0, atol=0
     )
     assert delta == recomputed_delta
+
+
+def _video_embedding(
+    ids: torch.Tensor, positions: torch.Tensor, span: PlaceholderRange
+) -> torch.Tensor:
+    start, end = span.offset, span.offset + span.length
+    media = ids[start:end]
+    channels = torch.vstack(
+        (
+            positions[:, start:end] - positions[0, start],
+            media == VISION_START_TOKEN_ID,
+            media == VIDEO_TOKEN_ID,
+        )
+    )
+    return torch.cat([torch.zeros(span.length, 1), channels.T], dim=1)
+
+
+@pytest.mark.parametrize("split", [1, 4, -3], ids=["timestamp", "video", "last-frame"])
+def test_pruned_video_chunked_prefill(split: int):
+    """The positions consumed by each chunk must match the retained rows."""
+    grid = (4, 2, 2)
+    tokens, features, _, next_pos = _build_prompt(["video"], grid, 1, 8)
+    raw, _, original, _ = _build_prompt(["video"], grid, 1, None)
+    ids = torch.tensor(raw)
+    # The prompt puts all eight tokens in frame zero. The encoder keeps
+    # [4, 2, 0, 2], interleaved with timestamps and vision markers.
+    keep = ids != VIDEO_TOKEN_ID
+    rows = (~keep).nonzero().flatten()
+    keep[rows[:6]] = True
+    keep[rows[-2:]] = True
+    expected = original[:, keep]
+    placeholder = features[0].mm_position
+    start, end = placeholder.offset, placeholder.offset + placeholder.length
+    embedding = _video_embedding(ids[keep], expected, placeholder)
+    model = Qwen3VLForConditionalGeneration
+    positions, _ = model._get_mrope_input_positions(tokens, features, DummyConfig())
+    boundary = start + split if split > 0 else end + split
+    for lo, hi in [(0, boundary), (boundary, len(tokens))]:
+        chunk = embedding[max(lo, start) - start : min(hi, end) - start]
+        _, positions, delta = model._recompute_mrope_positions(
+            tokens,
+            [chunk],
+            positions,
+            lo,
+            VISION_START_TOKEN_ID,
+            IMAGE_TOKEN_ID,
+            VIDEO_TOKEN_ID,
+            multimodal_ranges=get_mm_embedding_ranges(features, lo, hi),
+        )
+        torch.testing.assert_close(
+            positions[:, lo:hi], expected[:, lo:hi], rtol=0, atol=0
+        )
+    assert len(tokens) + delta == next_pos
+
+
+def test_two_pruned_videos_single_prefill():
+    """Each video must use its own placeholder start even in a single chunk."""
+    layout = ["video", "video"]
+    grid = (4, 2, 4)
+    tokens, features, _, _ = _build_prompt(layout, grid, 1, 16)
+    raw, _, original, next_pos = _build_prompt(layout, grid, 1, None)
+    ids = torch.tensor(raw)
+    keep = ids != VIDEO_TOKEN_ID
+    first, second = (~keep).nonzero().flatten().chunk(2)
+    # Keep [8, 6, 0, 2] patches across the first video's frames and 4 per
+    # frame in the second, while the prompt packs 16 into each first frame.
+    keep[first[:14]] = True
+    keep[first[-2:]] = True
+    keep[second[::2]] = True
+    expected = original[:, keep]
+    retained_ids = ids[keep]
+    embeddings = [
+        _video_embedding(retained_ids, expected, feature.mm_position)
+        for feature in features
+    ]
+
+    model = Qwen3VLForConditionalGeneration
+    positions, _ = model._get_mrope_input_positions(tokens, features, DummyConfig())
+    _, actual, delta = model._recompute_mrope_positions(
+        tokens,
+        embeddings,
+        positions,
+        0,
+        VISION_START_TOKEN_ID,
+        IMAGE_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        multimodal_ranges=get_mm_embedding_ranges(features, 0, len(tokens)),
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert len(tokens) + delta == next_pos
+
+
+@pytest.mark.parametrize("suffix", [0, 1])
+def test_pruned_video_bf16_end_position(suffix: int):
+    """A partial cache hit must preserve the grid end and the decode offset."""
+    tokens, features, _, _ = _build_prompt(["video"], (112, 4, 5), 1, 1120)
+    span = features[0].mm_position
+    end = span.offset + span.length
+    tokens = tokens[: end + suffix]
+    model = Qwen3VLForConditionalGeneration
+    positions, delta = model._get_mrope_input_positions(tokens, features, DummyConfig())
+
+    # The final frame retains its bottom-right patch. Its width coordinate
+    # (1117) and the end marker (1118) both round up to 1120 in BF16.
+    tail = torch.tensor(
+        [[0, 1113, 1116, 1117, 0, 1], [0, 1118, 1118, 1118, 0, 0]],
+        dtype=torch.bfloat16,
+    )
+    _, updated, new_delta = model._recompute_mrope_positions(
+        tokens,
+        [tail],
+        positions,
+        end - 2,
+        VISION_START_TOKEN_ID,
+        IMAGE_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        multimodal_ranges=get_mm_embedding_ranges(features, end - 2, len(tokens)),
+    )
+    assert new_delta == delta
+    torch.testing.assert_close(updated[:, end - 1 :], positions[:, end - 1 :])
