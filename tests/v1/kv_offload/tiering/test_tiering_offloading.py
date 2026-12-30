@@ -25,6 +25,7 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import (
+    TEST_HASH_ALGO,
     flatten_stats,
     make_offloading_config,
     positions_for,
@@ -5617,7 +5618,9 @@ class TestTieringOffloadingManagerWithFsTier:
             extra_config={},
             engine_id="test-engine",
             model=OffloadingModelConfig(name="test-model", dtype="float32"),
-            cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+            cache=OffloadingCacheConfig(
+                tokens_per_hash=16, blocks_per_chunk=1, hash_algo=TEST_HASH_ALGO
+            ),
             parallel=OffloadingParallelConfig(
                 rank=0,
                 world_size=1,
