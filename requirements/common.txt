@@ -37,6 +37,7 @@ pyzmq >= 25.0.0
 msgspec
 mistral_common[image] >= 1.13.1, < 2.0.0
 opencv-python-headless >= 4.13.0    # required for video IO
+opencv-python-headless == 5.1.0.95; platform_system == "Linux" and (platform_machine == "x86_64" or platform_machine == "aarch64")  # Required for FIPS environments
 pyyaml
 six>=1.16.0; python_version > '3.11' # transitive dependency of pandas that needs to be the latest version for python 3.12
 setuptools>=78.1.1,<81.0.0; python_version > '3.11' # used by triton; >=78.1.1 for GHSA-5rjg-fvgr-3xxf (83.x needed for GHSA-h35f-9h28-mq5c deferred)

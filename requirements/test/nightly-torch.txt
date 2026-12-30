@@ -26,6 +26,7 @@ matplotlib # required for qwen-vl test
 mistral_common[image,audio] >= 1.13.1, < 2.0.0 # required for voxtral test
 num2words # required for smolvlm test
 opencv-python-headless >= 4.13.0 # required for video test
+opencv-python-headless == 5.1.0.95; platform_system == "Linux" and (platform_machine == "x86_64" or platform_machine == "aarch64")  # Required for FIPS environments
 datamodel_code_generator>=0.81.0 # required for minicpm3 test
 lm-eval[api]>=0.4.12 # required for model evaluation test
 mteb[bm25s]>=2, <3 # required for mteb test
