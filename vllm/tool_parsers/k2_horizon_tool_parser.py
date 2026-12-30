@@ -153,6 +153,16 @@ class K2HorizonToolParser(ToolParser):
         tool_format: str,
     ) -> list[str] | None:
         """Split a tool-call group into call bodies, or None if malformed."""
+        if tool_format != "json" and any(
+            cls._TOOL_CALL_START in group_body[lo:hi]
+            for lo, hi in cls._literal_regions(group_body, 0, tool_format)
+        ):
+            # The argument value paired with a closing tag from a later call,
+            # so its own </ifm|arg_value> is missing. The XML formats have no
+            # escape syntax, so this is indistinguishable from a value that
+            # literally contains the next call's markup; fail closed instead
+            # of merging the calls.
+            return None
         bodies: list[str] = []
         pos = 0
         n = len(group_body)
