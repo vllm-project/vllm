@@ -45,6 +45,10 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
     w_loc = 512
     qsa_head_dim = 256
     pass1_topk = 1024
+    qsp_hop_layers = (3, 4)
+    qsp_top_m = 16
+    qsp_minimal_spine = True
+    tail_use_self_attn = False
 
     @property
     def num_lookahead_tokens(self) -> int:
@@ -100,6 +104,7 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
         for key, value in dimensions.items():
             if getattr(hf, key, value) != value:
                 raise ValueError(f"DSpine2 requires {key}={value}.")
+        new_schema = bool(raw.get("qsp_minimal_spine", False))
         expected = {
             **dimensions,
             "qsa_head_dim": cls.qsa_head_dim,
@@ -115,14 +120,20 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
             "enable_clsm_gdn": True,
             "enable_qsp_bridge": True,
             "qsp_core_k": 8192,
-            "qsp_num_clusters": 1024,
-            "qsp_cluster_cap": 256,
-            "qsp_top_clusters": 2,
+            **(
+                {}
+                if new_schema
+                else {
+                    "qsp_num_clusters": 1024,
+                    "qsp_cluster_cap": 256,
+                    "qsp_top_clusters": 2,
+                }
+            ),
             "qsp_translator_rank": 384,
             "qsp_spine_dim": 512,
             "qsp_num_heads": 8,
             "tail_mode": "causal_dual",
-            "tail_intermediate_size": 2048,
+            "tail_intermediate_size": 4096 if new_schema else 2048,
             "tail_num_heads": 16,
             "k_sel": cls.k_sel,
             "w_loc": cls.w_loc,
@@ -132,6 +143,19 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
             actual = raw.get(key, value)
             if actual != value or isinstance(actual, bool) != isinstance(value, bool):
                 raise ValueError(f"DSpine2 requires {key}={value!r}, got {actual!r}.")
+        if new_schema:
+            for key, value in {
+                "use_per_layer_ctx_inject": True,
+                "clsm_gate_mode": "static",
+                "qsp_top_m": 16,
+                "qsp_inject_pos": "pre_mlp",
+                "qsp_hop_layers": [3, 4],
+                "qsp_minimal_spine": True,
+                "tail_use_self_attn": False,
+                "tail_use_lm_head_emb": False,
+            }.items():
+                if raw.get(key) != value:
+                    raise ValueError(f"DSpine2 new schema requires {key}={value!r}.")
 
     @classmethod
     def apply_options(cls, spec: SpeculativeConfig) -> None:

@@ -157,6 +157,18 @@ class Qwen4DSpine2DraftModel(nn.Module):
 
     def _validate_codebook(self, raw: dict[str, torch.Tensor]) -> None:
         core_ids = raw["bridge.core_ids"]
+        # The latest checkpoint replaces the cluster/router codebook with a
+        # minimal top-M spine. It retains only the 8K core vocabulary.
+        if "bridge.cluster_token_ids" not in raw:
+            if core_ids.dtype != torch.int64 or core_ids.shape != (8192,):
+                raise ValueError("DSpine2 bridge.core_ids must be int64[8192].")
+            if (core_ids < 0).any() or (core_ids >= self.vocab_size).any():
+                raise ValueError("DSpine2 core token ID outside target vocabulary.")
+            if torch.unique(core_ids).numel() != 8192:
+                raise ValueError(
+                    "DSpine2 bridge.core_ids must contain 8192 unique IDs."
+                )
+            return
         cluster_ids = raw["bridge.cluster_token_ids"]
         cluster_valid = raw["bridge.cluster_valid_mask"]
         cluster_novel = raw["bridge.cluster_is_novel"]
@@ -242,8 +254,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
         core_ids = raw["bridge.core_ids"]
         self.emb_core = self.embed_w.index_select(0, core_ids)
         self.lm_head_core = self.lm_head_w.index_select(0, core_ids)
-        self.cluster_token_ids = raw["bridge.cluster_token_ids"]
-        self.cluster_is_novel = raw["bridge.cluster_is_novel"].bool()
+        self.new_schema = "bridge.cluster_token_ids" not in raw
+        self.cluster_token_ids = (
+            raw["bridge.cluster_token_ids"] if not self.new_schema else None
+        )
+        self.cluster_is_novel = (
+            raw["bridge.cluster_is_novel"].bool() if not self.new_schema else None
+        )
 
         def scaled(name: str, scale: torch.Tensor) -> torch.Tensor:
             return (raw[name].float() * scale.float()).bfloat16().contiguous()
@@ -297,20 +314,33 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 gq = shard(f"{gp}.q_proj.weight")
                 gz = shard(f"{gp}.in_proj_z.weight")
                 conv_q = shard(f"{gp}.conv_q_weight").bfloat16()
-                gdn = {
-                    "mode": mode,
-                    "target_lid": target_lid,
-                    "w_q": gq,
-                    "norm_w": bf16(f"{gp}.norm.weight"),
-                    "out_proj": shard(f"{gp}.out_proj.weight", dim=1),
-                    "gate_base_scale": raw[f"{cp}.base_scale"].float(),
-                    "gate_h_down_w": bf16(f"{cp}.h_down.weight"),
-                    "gate_s_down_w": shard(
-                        f"{cp}.s_down.weight", dim=1, widths=(16, 16)
-                    ).float(),
-                    "gate_s_down_b": raw[f"{cp}.s_down.bias"].float(),
-                    "gate_up_w": bf16(f"{cp}.gate_up.weight"),
-                }
+                if self.new_schema:
+                    gdn = {
+                        "mode": mode,
+                        "target_lid": target_lid,
+                        "static_gate": True,
+                        "w_q": gq,
+                        "norm_w": bf16(f"{gp}.norm.weight"),
+                        "out_proj": (
+                            shard(f"{gp}.out_proj.weight", dim=1)
+                            * bf16(f"{cp}.base_scale").float()[:, None]
+                        ).to(torch.bfloat16),
+                    }
+                else:
+                    gdn = {
+                        "mode": mode,
+                        "target_lid": target_lid,
+                        "w_q": gq,
+                        "norm_w": bf16(f"{gp}.norm.weight"),
+                        "out_proj": shard(f"{gp}.out_proj.weight", dim=1),
+                        "gate_base_scale": raw[f"{cp}.base_scale"].float(),
+                        "gate_h_down_w": bf16(f"{cp}.h_down.weight"),
+                        "gate_s_down_w": shard(
+                            f"{cp}.s_down.weight", dim=1, widths=(16, 16)
+                        ).float(),
+                        "gate_s_down_b": raw[f"{cp}.s_down.bias"].float(),
+                        "gate_up_w": bf16(f"{cp}.gate_up.weight"),
+                    }
                 if mode == "readonly":
                     gdn["w_z"] = gz
                     gdn["conv_w"] = conv_q
@@ -368,48 +398,112 @@ class Qwen4DSpine2DraftModel(nn.Module):
             return scaled(f"bridge.{proj}.{hop}.weight", raw[f"bridge.{scales}"][hop])
 
         self.qsp_hops: list[dict[str, Any]] = []
-        for hop in range(4):
-            # Each hop combines shared projections with hop-specific weights.
-            rgd = packed("bridge", f"read_gate.{hop}", f"read_down.{hop}")
-            hn = packed("bridge", "pfx_q", "gate_q", f"ctx_mods.{hop}")
-            en = packed(
-                "bridge", "pfx_k", "pfx_v", "adj_v", "gate_e", f"steer_e_projs.{hop}"
+        cfg_dspine = getattr(self.hf_config, "dspine2_config", {}) or {}
+        self.qsp_hop_layers = tuple(
+            cfg_dspine.get("qsp_hop_layers", [0, 1, 2, 3])
+        )
+        if self.new_schema:
+            shared_q = bf16("bridge.pfx_q.weight")
+            shared_kv = torch.cat(
+                (bf16("bridge.pfx_k.weight"), bf16("bridge.pfx_v.weight")), dim=0
             )
-            beta = 0.5 + 11.5 * raw["bridge.raw_inv_temp"][hop].float().sigmoid()
-            self.qsp_hops.append(
-                {
-                    "read_norm_w": bf16(f"bridge.read_norms.{hop}.weight"),
-                    "w_read_gd": rgd,
-                    "read_up_w": scaled_hop("read_up", "read_res_scales", hop),
-                    "router_w": bf16(f"bridge.cluster_routers.{hop}.weight"),
-                    "beta": beta,
-                    "emb_norm_w": bf16(f"bridge.emb_norms.{hop}.weight"),
-                    "state_norm_w": bf16(f"bridge.state_norms.{hop}.weight"),
-                    "w_hn_all": hn,
-                    "w_en_all": en,
-                    "gate_bias": raw["bridge.gate_biases"][hop].float().contiguous(),
-                    "rec_bias": raw["bridge.rec_gate_biases"][max(0, hop - 1)]
-                    .float()
-                    .contiguous(),
-                    "write_proj": bf16(f"bridge.write_projs.{hop}.weight"),
-                    "write_scale": raw["bridge.write_scales"][hop].float(),
-                    "steer_out": scaled_hop("steer_out_projs", "steer_scales", hop),
-                }
-            )
-        self.innov_norm_w = bf16("bridge.innov_norm.weight")
-        self.spine_norm_w = bf16("bridge.spine_norm.weight")
-        self.innov_down_w = bf16("bridge.innov_down.weight")
-        self.innov_up_w = bf16("bridge.innov_up.weight")
+            for hop in range(len(self.qsp_hop_layers)):
+                read_up = (
+                    (
+                        raw[f"bridge.read_up.{hop}.weight"].float()
+                        * raw["bridge.read_res_scales"][hop].float()
+                    )
+                    .bfloat16()
+                    .contiguous()
+                )
+                self.qsp_hops.append(
+                    {
+                        "read_norm_w": bf16(f"bridge.read_norms.{hop}.weight"),
+                        "w_read_gd": torch.cat(
+                            (
+                                bf16(f"bridge.read_gate.{hop}.weight"),
+                                bf16(f"bridge.read_down.{hop}.weight"),
+                            )
+                        ),
+                        "read_up_w": read_up,
+                        "beta": 0.5
+                        + 11.5 * torch.sigmoid(raw["bridge.raw_inv_temp"][hop].float()),
+                        "emb_norm_w": bf16(f"bridge.emb_norms.{hop}.weight"),
+                        "state_norm_w": bf16(f"bridge.state_norms.{hop}.weight"),
+                        "w_q_spine": shared_q,
+                        "w_kv_spine": shared_kv,
+                        "write_proj": bf16(f"bridge.write_projs.{hop}.weight"),
+                        "write_scale": raw["bridge.write_scales"][hop].float(),
+                    }
+                )
+        else:
+            for hop in range(4):
+                # Each hop combines shared projections with hop-specific weights.
+                rgd = packed("bridge", f"read_gate.{hop}", f"read_down.{hop}")
+                hn = packed("bridge", "pfx_q", "gate_q", f"ctx_mods.{hop}")
+                en = packed(
+                    "bridge",
+                    "pfx_k",
+                    "pfx_v",
+                    "adj_v",
+                    "gate_e",
+                    f"steer_e_projs.{hop}",
+                )
+                beta = 0.5 + 11.5 * raw["bridge.raw_inv_temp"][hop].float().sigmoid()
+                self.qsp_hops.append(
+                    {
+                        "read_norm_w": bf16(f"bridge.read_norms.{hop}.weight"),
+                        "w_read_gd": rgd,
+                        "read_up_w": scaled_hop("read_up", "read_res_scales", hop),
+                        "router_w": bf16(f"bridge.cluster_routers.{hop}.weight"),
+                        "beta": beta,
+                        "emb_norm_w": bf16(f"bridge.emb_norms.{hop}.weight"),
+                        "state_norm_w": bf16(f"bridge.state_norms.{hop}.weight"),
+                        "w_hn_all": hn,
+                        "w_en_all": en,
+                        "gate_bias": raw["bridge.gate_biases"][hop]
+                        .float()
+                        .contiguous(),
+                        "rec_bias": raw["bridge.rec_gate_biases"][max(0, hop - 1)]
+                        .float()
+                        .contiguous(),
+                        "write_proj": bf16(f"bridge.write_projs.{hop}.weight"),
+                        "write_scale": raw["bridge.write_scales"][hop].float(),
+                        "steer_out": scaled_hop("steer_out_projs", "steer_scales", hop),
+                    }
+                )
+        self.innov_norm_w = (
+            bf16("bridge.innov_norm.weight") if not self.new_schema else None
+        )
+        self.spine_norm_w = (
+            bf16("bridge.spine_norm.weight") if not self.new_schema else None
+        )
+        self.innov_down_w = (
+            bf16("bridge.innov_down.weight") if not self.new_schema else None
+        )
+        self.innov_up_w = (
+            bf16("bridge.innov_up.weight") if not self.new_schema else None
+        )
 
         self.tail_hn_w = bf16("tail_corrector.h_norm.weight")
         self.tail_en_w = bf16("tail_corrector.embed_norm.weight")
-        self.tail_ln_w = bf16("tail_corrector.lm_norm.weight")
+        self.tail_ln_w = (
+            bf16("tail_corrector.lm_norm.weight") if not self.new_schema else None
+        )
         self.tail_w_gu = packed("tail_corrector", "gate_proj", "up_proj")
         self.tail_down_w = bf16("tail_corrector.down_proj.weight")
-        self.tail_pfx_norm_w = bf16("tail_corrector.pfx_norm.weight")
-        self.tail_w_qkv = packed("tail_corrector", "pfx_q", "pfx_k", "pfx_v")
-        self.tail_pfx_o_w = bf16("tail_corrector.pfx_o.weight")
-        self.tail_alibi = alibi(16)
+        self.tail_pfx_norm_w = (
+            bf16("tail_corrector.pfx_norm.weight") if not self.new_schema else None
+        )
+        self.tail_w_qkv = (
+            packed("tail_corrector", "pfx_q", "pfx_k", "pfx_v")
+            if not self.new_schema
+            else None
+        )
+        self.tail_pfx_o_w = (
+            bf16("tail_corrector.pfx_o.weight") if not self.new_schema else None
+        )
+        self.tail_alibi = alibi(16) if not self.new_schema else None
 
         raw.check_complete()
         self._raw_state.clear()
@@ -683,6 +777,46 @@ class Qwen4DSpine2DraftModel(nn.Module):
         q_steer = F.linear(steer_in, hv["steer_out"])
         return h_wb, e_in, u_next, q_steer
 
+    def _qsp_hop_minimal(
+        self,
+        hop: int,
+        h: torch.Tensor,
+        raw_e_a: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None]:
+        """Reference PyTorch form of the new two-hop top-M QSP spine."""
+        hv = self.qsp_hops[hop]
+        c, bsz, hidden = h.shape
+        sender = _rmsnorm(h[:, :-1], hv["read_norm_w"], self.eps)
+        read = sender + _mlp(sender, hv["w_read_gd"], hv["read_up_w"])
+        logits = F.linear(read.reshape(-1, hidden), self.lm_head_core)
+        top = logits.topk(self.speculator_config_class.qsp_top_m, dim=-1).indices
+        probs = (logits.gather(1, top) * hv["beta"]).softmax(-1)
+        pred = (
+            torch.einsum("nm,nmh->nh", probs.float(), self.emb_core[top].float())
+            .to(torch.bfloat16)
+            .view(c, bsz - 1, hidden)
+        )
+        e_in = torch.cat((raw_e_a[:, None], pred), dim=1)
+        q = F.linear(_rmsnorm(h, hv["state_norm_w"], self.eps), hv["w_q_spine"])
+        kv = F.linear(_rmsnorm(e_in, hv["emb_norm_w"], self.eps), hv["w_kv_spine"])
+        q = q.view(c, bsz, 8, 64).float().transpose(1, 2)
+        k, v = kv.chunk(2, dim=-1)
+        k = k.view(c, bsz, 8, 64).float().transpose(1, 2)
+        v = v.view(c, bsz, 8, 64).float().transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-1, -2)) * (64.0**-0.5)
+        scores = scores + self.qsp_alibi[None]
+        causal = torch.ones(bsz, bsz, device=h.device, dtype=torch.bool).tril()
+        u = torch.softmax(scores.masked_fill(~causal, -torch.inf), dim=-1)
+        u = torch.matmul(u, v).transpose(1, 2).reshape(c, bsz, 512)
+        delta = F.linear(u.to(torch.bfloat16), hv["write_proj"])
+        rms = AdjacentCausalInjection.rms(h, min_variance=1e-30)
+        return (
+            (h.float() + rms * hv["write_scale"] * delta.float()).to(torch.bfloat16),
+            e_in,
+            u,
+            None,
+        )
+
     @torch.no_grad()
     def forward_draft_step(
         self,
@@ -790,28 +924,44 @@ class Qwen4DSpine2DraftModel(nn.Module):
                     gdn_state_slots[target_lid],
                     valid_prev,
                 )
-                s_lat = F.linear(qsa_stats, gd["gate_s_down_w"])
-                if self.tp_size > 1:
-                    # Reduce both projections and the gate statistics together.
-                    partial = torch.cat(
-                        (
-                            ao.view(n_rows, hidden).float(),
-                            go.view(n_rows, hidden).float(),
-                            s_lat,
-                        ),
-                        dim=1,
-                    )
-                    merged = tensor_model_parallel_all_reduce(partial)
-                    ao_part, go_part, s_lat = merged.split(
-                        (hidden, hidden, s_lat.shape[1]), dim=1
-                    )
-                    ao = ao_part.bfloat16().view(c, bsz, hidden)
-                    go = go_part.bfloat16().view(c, bsz, hidden)
-                s_lat = s_lat + gd["gate_s_down_b"]
+                if gd.get("static_gate", False):
+                    if self.tp_size > 1:
+                        merged = tensor_model_parallel_all_reduce(
+                            torch.cat(
+                                (
+                                    ao.view(n_rows, hidden).float(),
+                                    go.view(n_rows, hidden).float(),
+                                ),
+                                dim=1,
+                            )
+                        )
+                        ao, go = merged.split((hidden, hidden), dim=1)
+                        ao = ao.bfloat16().view(c, bsz, hidden)
+                        go = go.bfloat16().view(c, bsz, hidden)
+                    ao = (ao + go).to(torch.bfloat16)
+                else:
+                    s_lat = F.linear(qsa_stats, gd["gate_s_down_w"])
+                    if self.tp_size > 1:
+                        # Reduce both projections and the gate statistics together.
+                        partial = torch.cat(
+                            (
+                                ao.view(n_rows, hidden).float(),
+                                go.view(n_rows, hidden).float(),
+                                s_lat,
+                            ),
+                            dim=1,
+                        )
+                        merged = tensor_model_parallel_all_reduce(partial)
+                        ao_part, go_part, s_lat = merged.split(
+                            (hidden, hidden, s_lat.shape[1]), dim=1
+                        )
+                        ao = ao_part.bfloat16().view(c, bsz, hidden)
+                        go = go_part.bfloat16().view(c, bsz, hidden)
+                    s_lat = s_lat + gd["gate_s_down_b"]
             ao = ao + F.linear(
                 F.silu(F.linear(ao, lp["qsa_oadapt_down"])), lp["qsa_oadapt_up"]
             )
-            if gd is not None:
+            if gd is not None and not gd.get("static_gate", False):
                 lat_g = F.silu(
                     F.linear(
                         hn_conv.reshape(n_rows, hidden), gd["gate_h_down_w"]
@@ -831,7 +981,12 @@ class Qwen4DSpine2DraftModel(nn.Module):
             hn_conv = _sublayer_conv(hn, mk, lp["mlp_conv_base"], 0)
             mo = _mlp(hn_conv, lp["mlp_w_gu"], lp["mlp_down"])
             h = h + _sublayer_conv(mo, mk, lp["mlp_conv_base"], 1)
-            if li < len(self.qsp_hops):
+            if self.new_schema:
+                if li in self.qsp_hop_layers:
+                    h, e_in_last, u_spine, q_steer = self._qsp_hop_minimal(
+                        self.qsp_hop_layers.index(li), h, raw_e_a
+                    )
+            elif li < len(self.qsp_hops):
                 h, e_in_last, u_spine, q_steer = self._qsp_hop(li, h, raw_e_a, u_spine)
 
         h_raw = _rmsnorm(h, self.final_norm_w, eps)
@@ -846,7 +1001,24 @@ class Qwen4DSpine2DraftModel(nn.Module):
             (c, 16, bsz, 128), device=anc_tok.device, dtype=torch.float32
         )
         v_tail = torch.empty_like(k_tail)
-        # The b8 checkpoint always runs four QSP hops before the tail.
+        if self.new_schema:
+            assert e_in_last is not None
+            for s in range(bsz):
+                e = self.embed_w[cur_tok]
+                cat = torch.cat(
+                    (
+                        _rmsnorm(h_raw[:, s], self.tail_hn_w, eps),
+                        _rmsnorm(e, self.tail_en_w, eps),
+                    ),
+                    dim=-1,
+                )
+                x = h_raw[:, s] + _mlp(cat, self.tail_w_gu, self.tail_down_w)
+                cids = p1_cand_ids[:, s].long()
+                scores = _candidate_logits(x[:, None], self.lm_head_w, cids)
+                cur_tok = cids.gather(1, scores.argmax(-1)).squeeze(1)
+                out_toks[:, s] = cur_tok
+            return out_toks, p1_cand_ids
+        # The legacy checkpoint runs four QSP hops before the tail.
         assert e_in_last is not None and u_spine is not None
         spine = _rmsnorm(u_spine.bfloat16(), self.spine_norm_w, eps)
         for s in range(bsz):
