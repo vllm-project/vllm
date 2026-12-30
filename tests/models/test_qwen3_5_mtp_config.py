@@ -129,7 +129,14 @@ def test_mtp_override_downloads_real_hf_hub_configs(
     assert cfg.n_predict == 1
 
 
-@pytest.mark.parametrize("variant", ["text", "moe_text", "multimodal"])
+def _as_generic_config(config: PreTrainedConfig) -> PreTrainedConfig:
+    # Preserve the instance type even when the class has no model_type default.
+    return PreTrainedConfig(**(config.to_dict() | {"model_type": config.model_type}))
+
+
+@pytest.mark.parametrize(
+    "variant", ["text", "moe_text", "multimodal", "generic_text", "generic_moe_text"]
+)
 @pytest.mark.parametrize(
     ("mtp_layers", "num_spec_tokens", "index_share", "multi_module"),
     [
@@ -151,7 +158,8 @@ def test_mtp_num_hidden_layers_selects_multi_module_mtp(
     `text_config` when multimodal), not `num_nextn_predict_layers`. MTP index
     sharing is only supported by the single-module speculator."""
     multimodal = variant == "multimodal"
-    moe = variant == "moe_text"
+    generic = variant.startswith("generic_")
+    moe = variant.endswith("moe_text")
     config_cls = Qwen3_5MoeTextConfig if moe else Qwen3_5TextConfig
     text_config = config_cls(
         hidden_size=64,
@@ -163,7 +171,10 @@ def test_mtp_num_hidden_layers_selects_multi_module_mtp(
         vocab_size=128,
         mtp_num_hidden_layers=mtp_layers,
     )
-    text_config.rope_parameters.update(mrope_section=[2, 1, 1], mrope_interleaved=True)
+    if not generic:
+        text_config.rope_parameters.update(
+            mrope_section=[2, 1, 1], mrope_interleaved=True
+        )
     hf_config: PreTrainedConfig
     if multimodal:
         hf_config = Qwen3_5Config(
@@ -182,7 +193,10 @@ def test_mtp_num_hidden_layers_selects_multi_module_mtp(
         num_speculative_tokens=num_spec_tokens,
         index_share_for_mtp_iteration=index_share,
         target_model_config=ModelConfig(
-            model=str(tmp_path), tokenizer_mode="skip", max_model_len=2048
+            model=str(tmp_path),
+            tokenizer_mode="skip",
+            max_model_len=2048,
+            hf_overrides=_as_generic_config if generic else {},
         ),
         target_parallel_config=ParallelConfig(),
     )
