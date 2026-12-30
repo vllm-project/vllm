@@ -20,13 +20,19 @@ import numpy as np
 import pytest
 
 from tests.v1.kv_offload.conftest import (
+    TEST_HASH_ALGO,
     elapse_p2p_retention_window,
     make_offloading_config,
     positions_for,
 )
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
-from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
+from vllm.utils.hashing import get_hash_fn_by_name, sha256
+from vllm.v1.core import kv_cache_utils
+from vllm.v1.core.kv_cache_utils import (
+    DEFAULT_NONE_HASH_SEED,
+    hash_block_tokens,
+    init_none_hash,
+)
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -168,6 +174,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._bp_detector = None
     mgr._local_id = "127.0.0.1:7777"
     mgr._hash_seed = "0"
+    mgr._reference_hash = b"reference"
     mgr._finished_jobs = []
     mgr._failed_req_ids = set()
     mgr._fetching = {}
@@ -221,11 +228,16 @@ def _attach_fake_transports(mgr: P2PSecondaryTierManager) -> None:
 
 
 def _init_offloading_spec(
-    *, store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
+    *,
+    store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
+    hash_algo: str = TEST_HASH_ALGO,
 ) -> SimpleNamespace:
     """Minimal offloading_spec for driving the real __init__."""
     return SimpleNamespace(
-        config=SimpleNamespace(parallel=SimpleNamespace(data_parallel_index=0)),
+        config=SimpleNamespace(
+            parallel=SimpleNamespace(data_parallel_index=0),
+            cache=SimpleNamespace(hash_algo=hash_algo),
+        ),
         async_init=False,
         blocks_per_chunk=1,
         store_triggers=store_triggers,
@@ -238,7 +250,9 @@ def _init_offloading_spec(
 
 
 class TestInitHashSeed:
-    def _build(self, monkeypatch) -> P2PSecondaryTierManager:
+    def _build(
+        self, monkeypatch, hash_algo: str = TEST_HASH_ALGO
+    ) -> P2PSecondaryTierManager:
         monkeypatch.setattr(manager_module, "NixlTransport", lambda *a, **k: object())
         monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
         monkeypatch.setattr(
@@ -247,7 +261,7 @@ class TestInitHashSeed:
             lambda **k: SimpleNamespace(get_run_config=lambda: {}),
         )
         return P2PSecondaryTierManager(
-            offloading_spec=_init_offloading_spec(),
+            offloading_spec=_init_offloading_spec(hash_algo=hash_algo),
             parent_ctx=_parent_ctx(memoryview(bytearray(16))),
         )
 
@@ -279,6 +293,35 @@ class TestInitHashSeed:
             manager_module, "get_none_hash_seed", lambda: "random-seed-abc"
         )
         assert mgr._get_hash_seed() == "random-seed-abc"
+
+    @pytest.mark.parametrize(
+        "algo, other", [("sha256", "sha256_cbor"), ("sha256_cbor", "sha256")]
+    )
+    def test_reference_hash_depends_only_on_the_algorithm(
+        self, monkeypatch, algo, other
+    ):
+        """NONE_HASH is process-global: a second engine may set it with another
+        algorithm, and the tier is built before its own engine sets it."""
+        monkeypatch.setattr(kv_cache_utils, "_NONE_HASH_SEED", None)
+        # Set before deleting: it may not exist yet, and this restores it.
+        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", b"", raising=False)
+        monkeypatch.delattr(kv_cache_utils, "NONE_HASH")
+        before = self._build(monkeypatch, hash_algo=algo)._reference_hash
+
+        monkeypatch.setenv("PYTHONHASHSEED", "1")
+        init_none_hash(get_hash_fn_by_name(other))
+
+        assert self._build(monkeypatch, hash_algo=algo)._reference_hash == before
+        assert self._build(monkeypatch, hash_algo=other)._reference_hash != before
+
+    @pytest.mark.parametrize("algo", ["sha256", "sha256_cbor"])
+    def test_reference_hash_is_computed_like_a_block_hash(self, monkeypatch, algo):
+        """Else equal reference hashes would say nothing about real blocks."""
+        parent, tokens, extra_keys = ConnectMsg.REFERENCE_BLOCK
+        mgr = self._build(monkeypatch, hash_algo=algo)
+        assert mgr._reference_hash == hash_block_tokens(
+            get_hash_fn_by_name(algo), parent, tokens, extra_keys
+        )
 
 
 class TestBackpressureRejected:
@@ -847,6 +890,7 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
         transport=FakeDataTransport(),
         local_block_len=4096,
         local_hash_seed="0",
+        local_reference_hash=b"reference",
         conn=conn,
     )
     _activate(session, conn, peer_id=peer)
@@ -932,6 +976,7 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
         transport=FakeDataTransport(),
         local_block_len=4096,
         local_hash_seed="0",
+        local_reference_hash=b"reference",
         conn=conn,
     )
     _activate(session, conn, peer_id=peer)
@@ -1289,7 +1334,12 @@ class _FakeSession:
         return SessionCloseResult(
             failed_jobs=self._close_jobs,
             failed_req_ids=self._close_req_ids,
-            failed_stores=self._close_stores,
+            stores=[
+                s
+                if isinstance(s, StoreResult)
+                else StoreResult(job_id=s, success=False)
+                for s in self._close_stores
+            ],
             failed_serves=self._close_failed_serves,
             retained=self._close_retained,
         )
@@ -2936,6 +2986,51 @@ class TestConnectionDeathMidTransfer:
         assert (900, True) not in finishes
         assert "req-store" in mgr_a._unbound_stores
 
+    def test_unbound_replay_on_faulting_tick_surfaces_failed_store(self):
+        """Unbound store bound on a peer-fault tick must still report failure."""
+        from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
+
+        mgr_a, mgr_b = _build_paired_managers()
+        params_b = _remote_prefiller_kv_params("A", 1, kv_request_id="req-fault")
+        mgr_b.on_new_request(_req_context(params_b, req_id="req-fault"))
+        list(mgr_b.get_finished_jobs())
+        list(mgr_a.get_finished_jobs())
+        list(mgr_b.get_finished_jobs())
+
+        # Park an unbound store on producer mgr_a before FetchMsg arrives.
+        mgr_a.submit_store(
+            _job_metadata(
+                job_id=77,
+                keys=[OffloadKey(b"k1")],
+                chunk_ids=[0],
+                kv_params=_remote_decoder_kv_params("req-fault"),
+            )
+        )
+        # Deliver a FetchMsg directly into A's inbound connection alongside a
+        # data-plane peer fault on the same poll tick so A disconnects, binds
+        # and finalizes job 77 into _pending_store_results, and reaps B:2.
+        conn_to_b = mgr_a._sessions["B:2"]._conn
+        assert isinstance(conn_to_b, _LoopbackConnection)
+        conn_to_b._inbox.append(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.ROUND_SEQ: 0,
+                FetchMsg.KV_REQUEST_ID: "req-fault",
+                FetchMsg.KEYS: [b"k1"],
+                FetchMsg.BLOCK_INDEXES: [0],
+            }
+        )
+        orig_poll = mgr_a._data.poll
+        mgr_a._data.poll = lambda peer_id=None: PollResult(
+            done=orig_poll(peer_id).done,
+            failed=[],
+            peer_fault="NIXL_ERR_REMOTE_DISCONNECT" if peer_id == "B:2" else None,
+        )
+
+        results = list(mgr_a.get_finished_jobs())
+        assert results.count(JobResult(job_id=77, success=False)) == 1
+
 
 # ---------------------------------------------------------------------------
 # Tests for host/port resolution in __init__ (env-var defaults)
@@ -2988,7 +3083,8 @@ class TestBindHostPortDefaults:
             blocks_per_chunk=1,
             store_triggers=(StoreTrigger.ON_COMPUTE,),
             config=SimpleNamespace(
-                parallel=SimpleNamespace(data_parallel_index=dp_index)
+                parallel=SimpleNamespace(data_parallel_index=dp_index),
+                cache=SimpleNamespace(hash_algo=TEST_HASH_ALGO),
             ),
         )
         return P2PSecondaryTierManager(spec, _parent_ctx(memoryview(b"")), **kwargs)
@@ -3546,6 +3642,7 @@ def test_reset_cache_aborts_load_from_silent_peer(monkeypatch, manager_lock):
         transport=FakeDataTransport(),
         local_block_len=4096,
         local_hash_seed="0",
+        local_reference_hash=b"reference",
         conn=conn,
     )
     _activate(session, conn, peer_id=peer)
@@ -4540,6 +4637,7 @@ class TestFailedRequestIsolation:
             transport=FakeDataTransport(),
             local_block_len=4096,
             local_hash_seed="0",
+            local_reference_hash=b"reference",
             conn=conn,
         )
         _activate(session, conn, peer_id=peer)
