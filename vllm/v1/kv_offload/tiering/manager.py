@@ -2016,11 +2016,27 @@ class TieringOffloadingManager(OffloadingManager):
             dropped = set(dropped_keys)
             stored = [key for key in keys if key not in dropped]
         if success and stored:
+            # A resumed ON_HIT offer can park this request's own pending
+            # compute write. The cascade below already covers those keys.
+            if state.pending_cascade_keys:
+                completed = set(stored)
+                state.pending_cascade_keys = [
+                    key for key in state.pending_cascade_keys if key not in completed
+                ]
+                for key in completed:
+                    state.pending_cascade_positions.pop(key, None)
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
             position_of = None
             for tier_idx, tier in enumerate(self.secondary_tiers):
                 if skip_tiers is not None and tier_idx in skip_tiers:
+                    continue
+                # An earlier request computed a hit's chunks, so only a
+                # request-level tier takes them.
+                if trigger is StoreTrigger.ON_HIT and (
+                    state.request_level_tiers is None
+                    or tier_idx not in state.request_level_tiers
+                ):
                     continue
                 if not self._should_store_to_tier(tier, len(stored)):
                     continue
@@ -2515,12 +2531,12 @@ class TieringOffloadingManager(OffloadingManager):
         self._shutdown_tiers()
 
     def _shutdown_tiers(self) -> None:
-        shutdown_error: Exception | None = None
+        failed = False
         for tier_idx, tier in enumerate(self.secondary_tiers):
             try:
                 tier.shutdown()
-            except Exception as exc:
-                shutdown_error = exc
+            except Exception:
+                failed = True
                 logger.exception(
                     "Failed to shut down secondary tier #%d "
                     "(tier_type=%s, impl_class=%s)",
@@ -2529,7 +2545,5 @@ class TieringOffloadingManager(OffloadingManager):
                     type(tier).__name__,
                 )
 
-        if shutdown_error is not None:
-            raise shutdown_error
-
-        self.primary_tier.shutdown()
+        if not failed:
+            self.primary_tier.shutdown()
