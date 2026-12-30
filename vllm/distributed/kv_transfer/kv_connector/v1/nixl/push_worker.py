@@ -48,6 +48,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
+    _is_remote_disconnect,
     _RemoteStage,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -140,7 +141,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._kv_ready_events: dict[ReqId, torch.cuda.Event] = {}
 
         # Cross-thread channels.
-        self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+        # Registrations, with the (PP, TP) ranks of P that already have them and
+        # when to give up on the others.
+        self._reg_send_inbox = queue.Queue[
+            tuple[str, dict[str, Any], set[tuple[int, int]], float]
+        ]()
+        get_config = self.kv_transfer_config.get_from_extra_config
+        self._push_registration_timeout = float(
+            get_config(
+                "push_registration_timeout", get_config("decoder_kv_blocks_ttl", 480)
+            )
+        )
         self._finished_blocks_inbox = queue.Queue[
             tuple[str, BlockIds, TransferId, bytes | None]
         ]()
@@ -240,8 +251,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # --- D-side: registrations to send to P via NIXL ---
         if metadata.push_registrations:
+            deadline = time.perf_counter() + self._push_registration_timeout
             for req_id, reg_data in metadata.push_registrations.items():
-                self._reg_send_inbox.put((req_id, reg_data))
+                self._reg_send_inbox.put((req_id, reg_data, set(), deadline))
             self._push_writer_wake.set()
 
         # Batch + lease tracking (same as pull).
@@ -300,13 +312,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         while not self._push_writer_stop.is_set():
             try:
-                # 1. D registrations to send.
-                while not self._push_writer_stop.is_set():
-                    try:
-                        rid, rd = self._reg_send_inbox.get_nowait()
-                    except queue.Empty:
+                # 1. D registrations to send, once per pass: each may be held again.
+                for _ in range(self._reg_send_inbox.qsize()):
+                    if self._push_writer_stop.is_set():
                         break
-                    self._send_registration_to_p(rid, rd)
+                    self._send_registration_to_p(*self._reg_send_inbox.get_nowait())
 
                 # 2. Deferred P→D pushes whose handshake just completed; do xfer now
                 while not self._push_writer_stop.is_set():
@@ -408,12 +418,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self,
         req_id: str,
         reg_data: dict[str, Any],
+        sent: set[tuple[int, int]],
+        deadline: float,
     ) -> None:
         """Handshake (if needed) then send PUSH_REG. `send_notif` always
         executes on the writer; the handshake runs on the background executor
         and the request is re-queued onto `_reg_send_inbox` once it
         completes (at which point `_ensure_handshake` returns `None` and we
         send directly)."""
+        if req_id not in self._recving_metadata or time.perf_counter() > deadline:
+            return
         remote_pp_size = reg_data.get("remote_pp_size", 1)
         fut = self._ensure_handshake(
             reg_data["remote_engine_id"],
@@ -427,7 +441,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             notif_agents_only=True,
         )
         if fut is None:
-            self._do_send_reg_notif(req_id, reg_data)
+            if self._do_send_reg_notif(req_id, reg_data, sent):
+                self._reg_send_inbox.put((req_id, reg_data, sent, deadline))
             return
 
         def _on_handshake(
@@ -438,24 +453,30 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             try:
                 f.result()
             except Exception as e:
-                self._log_failure(
-                    failure_type="push_reg_handshake_failed", req_id=rid, error=e
-                )
-                self._failed_recv_reqs.put(rid)
-                return
+                # After a lost connection, P may be writing: hold it instead.
+                if rd["remote_engine_id"] not in self._lost_agents:
+                    self._log_failure(
+                        failure_type="push_reg_handshake_failed", req_id=rid, error=e
+                    )
+                    self._failed_recv_reqs.put(rid)
+                    return
             # Re-queue for the writer to send now that the handshake is done.
-            self._reg_send_inbox.put((rid, rd))
+            self._reg_send_inbox.put((rid, rd, sent, deadline))
             # Wake the writer so it sends the PUSH_REG promptly even if
             # otherwise parked.
             self._push_writer_wake.set()
 
         fut.add_done_callback(_on_handshake)
 
-    def _do_send_reg_notif(self, req_id: str, reg_data: dict[str, Any]) -> None:
+    def _do_send_reg_notif(
+        self, req_id: str, reg_data: dict[str, Any], sent: set[tuple[int, int]]
+    ) -> bool:
+        """Send PUSH_REG to P's ranks not in `sent`. Return whether to try again."""
         engine_id = reg_data["remote_engine_id"]
-        notif_msg = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg_data)
         # _remote_agents is mutated on other threads; snapshot under the lock.
         with self._handshake_lock:
+            if engine_id in self._lost_agents:
+                return True
             agents = dict(self._remote_agents.get(engine_id) or {})
         if not agents:
             logger.error(
@@ -465,10 +486,15 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             )
             self.xfer_stats.record_failed_notification()
             self._failed_recv_reqs.put(req_id)
-            return
+            return False
+        notif_msg = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg_data)
+        hold = False
         for rank, agent_name in agents.items():
+            if rank in sent:
+                continue
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_msg)
+                sent.add(rank)
             except Exception as e:
                 self._log_failure(
                     failure_type="push_reg_notif_failed",
@@ -479,9 +505,28 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 self.xfer_stats.record_failed_notification()
                 # Earlier registrations may still trigger WRITEs into D's blocks.
                 # Keep the receive pending until those writes are finished.
+                hold |= self._handle_failed_notif(engine_id, agent_name, e)
         logger.debug(
             "Sent PUSH_REG for %s to engine %s (%dB)", req_id, engine_id, len(notif_msg)
         )
+        return hold
+
+    def _handle_failed_notif(
+        self, engine_id: EngineId, agent_name: str, error: Exception
+    ) -> bool:
+        # Replace the lost connection only: receives may still wait for P, whose
+        # other ranks may be writing to them.
+        with self._handshake_lock:
+            if _is_remote_disconnect(error):
+                if engine_id not in self._lost_agents:
+                    backoff = self._start_backoff(engine_id, time.perf_counter())
+                    logger.warning(
+                        "NIXL lost the connection to remote engine %s; reconnecting%s.",
+                        engine_id,
+                        f" after a {backoff:.0f}s backoff" if backoff else "",
+                    )
+                self._lost_agents.setdefault(engine_id, set()).add(agent_name)
+            return engine_id in self._lost_agents
 
     # --- Matching helpers --------------------------------------------- #
 
@@ -527,9 +572,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             super()._evict_stale_engines()
 
     def _engines_with_inflight_transfers(self) -> set[EngineId]:
-        # Called by the eviction above, under ``_sending_transfers_lock``.
-        busy = super()._engines_with_inflight_transfers()
-        return busy | set(self._inflight_pushes.values())
+        # Called by the eviction above, under ``_sending_transfers_lock``. Receives have
+        # no handles here, so all of them count.
+        receiving = {
+            meta.remote.engine_id
+            for meta in list(self._recving_metadata.values())
+            if meta.remote is not None
+        }
+        return receiving | set(self._inflight_pushes.values())
 
     def _do_start_push_kv(
         self,
