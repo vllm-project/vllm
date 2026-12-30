@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from operator import attrgetter
 from typing import Any
 
@@ -896,26 +896,21 @@ class BlockPool:
             self._maybe_evict_cached_block(block)
 
     def can_reset_prefix_cache(
-        self, deferred_blocks: Collection[KVCacheBlock] = ()
+        self, deferred_blocks: Sequence[KVCacheBlock] = ()
     ) -> bool:
-        """Return whether every non-null in-use block is accounted for by
-        `deferred_blocks`, logging a warning otherwise."""
-        num_deferred_only = 0
+        """Check that only deferred frees hold references to non-null blocks."""
+        num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
         if deferred_blocks:
-            deferred_ref_counts: Counter[int] = Counter()
-            for block in deferred_blocks:
-                if block.is_null or block.pool is not self._weak_self:
-                    continue
-                deferred_ref_counts[block.block_id] += 1
-
-            num_deferred_only = sum(
-                1
-                for block_id, count in deferred_ref_counts.items()
-                if self.blocks[block_id].ref_cnt == count
+            # A shared block can still have a live owner in addition to deferred frees.
+            deferred_refs = Counter(
+                block.block_id
+                for block in deferred_blocks
+                if not block.is_null and block.pool is self._weak_self
             )
-        num_used_blocks = (
-            self.num_gpu_blocks - self.get_num_free_blocks() - num_deferred_only
-        )
+            num_used_blocks -= sum(
+                self.blocks[block_id].ref_cnt == count
+                for block_id, count in deferred_refs.items()
+            )
         if num_used_blocks != 1:  # The null block is always marked as used
             logger.warning(
                 "Failed to reset prefix cache because some "
@@ -926,6 +921,7 @@ class BlockPool:
         return True
 
     def _clear_prefix_cache(self) -> None:
+        """Call only after can_reset_prefix_cache succeeds for every pool."""
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
@@ -950,25 +946,9 @@ class BlockPool:
         if self.enable_kv_cache_events:
             self.kv_event_queue.append(AllBlocksCleared())
 
-    def reset_prefix_cache(
-        self, deferred_blocks: Collection[KVCacheBlock] = ()
-    ) -> bool:
-        """Reset prefix cache. This function may be used in RLHF
-        flows to invalidate prefix caching after the weights are updated,
-        or used for resetting prefix caching status for benchmarking.
-
-        Args:
-            deferred_blocks: Blocks held solely in the scheduler's deferred-free
-                queue awaiting an in-flight GPU step. They remain fenced (not
-                returned to the free queue) while their prefix-cache hashes are
-                cleared.
-
-        Returns:
-            bool: True if the prefix cache is successfully reset,
-            False otherwise.
-
-        """
-        if not self.can_reset_prefix_cache(deferred_blocks):
+    def reset_prefix_cache(self) -> bool:
+        """Reset this pool's prefix cache if all non-null blocks are free."""
+        if not self.can_reset_prefix_cache():
             return False
         self._clear_prefix_cache()
         return True

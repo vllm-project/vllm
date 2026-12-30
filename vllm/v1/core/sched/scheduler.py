@@ -3883,9 +3883,6 @@ class Scheduler(SchedulerInterface):
                 )
             # For logging.
             timestamp = time.monotonic()
-            # Invalidate all the current running requests KV's by pushing them to
-            # the waiting queue. In this case, we can reduce the ref count of all
-            # the kv blocks to 0 and thus we can make sure the reset is successful.
             # Preempt in reverse order so the requests will be added back to the
             # running queue in FIFO order.
             while self.running:

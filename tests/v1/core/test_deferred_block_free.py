@@ -673,78 +673,64 @@ def test_abort_deferred_async_load_frees_after_inflight_step():
 
 
 def test_reset_prefix_cache_with_inflight_deferred_frees():
-    """reset_prefix_cache(reset_running_requests=True) must succeed when
-    preempted requests' blocks (including shared prefix blocks) are held in
-    deferred_frees, while keeping them fenced until in-flight steps finish.
-    """
+    """Reset invalidates shared prefixes without reusing blocks still in flight."""
     scheduler = _create_deferring_scheduler(enable_prefix_caching=True)
     manager = scheduler.kv_cache_manager
     num_free_initially = manager.get_num_free_blocks()
 
-    # Two requests sharing a common prefix so deferred_frees holds both
-    # unique blocks (ref_cnt=1) and shared blocks (ref_cnt=2).
     req1, req2 = create_requests(
-        num_requests=2, num_tokens=NUM_PROMPT_TOKENS, max_tokens=2, same_prompt=True
+        num_requests=2,
+        num_tokens=NUM_PROMPT_TOKENS,
+        same_prompt=True,
+        stop_token_ids=[STOP_TOKEN_ID],
     )
     scheduler.add_request(req1)
     out0 = scheduler.schedule()
     scheduler.add_request(req2)
     out1 = scheduler.schedule()
-    num_free_running = manager.get_num_free_blocks()
-    assert num_free_running < num_free_initially
+    # The second request hits both full blocks of the 33-token prompt.
+    assert out1.num_scheduled_tokens[req2.request_id] == 1
+    scheduler.update_from_output(out0, _make_model_runner_output(out0))
 
-    assert scheduler.reset_prefix_cache(reset_running_requests=True) is True
+    num_free_running = manager.get_num_free_blocks()
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
     assert not scheduler.running
-    assert len(scheduler.deferred_frees) == 2
-    # Deferred blocks stay fenced (not returned to the free queue yet).
     assert manager.get_num_free_blocks() == num_free_running
 
-    # Prefix cache hashes were cleared.
     (probe,) = create_requests(
         num_requests=1, num_tokens=NUM_PROMPT_TOKENS, same_prompt=True
     )
     assert manager.get_computed_blocks(probe)[1] == 0
 
-    # Reschedule while in-flight steps are still pending, then drain all steps.
+    # Resume both requests before the old step completes.
     out2 = scheduler.schedule()
-    assert out2.total_num_scheduled_tokens > 0
-    scheduler.update_from_output(out0, _make_model_runner_output(out0))
+    assert set(out2.num_scheduled_tokens) == {req1.request_id, req2.request_id}
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
 
-    # Finish the resumed requests and verify no blocks are leaked.
-    scheduler.update_from_output(out2, _make_model_runner_output(out2))
-    while scheduler.has_unfinished_requests():
-        out = scheduler.schedule()
-        scheduler.update_from_output(out, _make_model_runner_output(out))
-    assert not scheduler.deferred_frees
+    scheduler.update_from_output(
+        out2, _make_model_runner_output(out2, token_id=STOP_TOKEN_ID)
+    )
+    assert not scheduler.has_unfinished_requests()
     assert manager.get_num_free_blocks() == num_free_initially
 
 
 def test_reset_prefix_cache_without_preempt_deferred_frees():
-    """reset_prefix_cache(reset_running_requests=False) still fails while a
-    request is running, but succeeds once only deferred_frees hold blocks.
-    """
+    """Aborting the last live owner allows reset before the GPU step completes."""
     scheduler = _create_deferring_scheduler(enable_prefix_caching=True)
     manager = scheduler.kv_cache_manager
     num_free_initially = manager.get_num_free_blocks()
 
     request, out0, out1 = _setup_request_with_inflight_step(scheduler)
-    assert scheduler.reset_prefix_cache(reset_running_requests=False) is False
-
-    # Abort while in-flight steps remain: blocks move into deferred_frees.
-    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    num_free_after_abort = manager.get_num_free_blocks()
-    assert len(scheduler.deferred_frees) == 1
-    assert num_free_after_abort < num_free_initially
-
-    assert scheduler.reset_prefix_cache(reset_running_requests=False) is True
-    # Deferred blocks remain fenced until the in-flight steps complete.
-    assert manager.get_num_free_blocks() == num_free_after_abort
-
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
+    assert not scheduler.reset_prefix_cache()
+
+    num_free_running = manager.get_num_free_blocks()
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.reset_prefix_cache()
+    assert manager.get_num_free_blocks() == num_free_running
+
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
-    assert not scheduler.deferred_frees
     assert manager.get_num_free_blocks() == num_free_initially
     assert all(
         info.block_hash is None
