@@ -67,7 +67,7 @@ what may differ.
 
 <sup>4</sup> MLA KV cache is replicated across TP workers, so heterogeneous TP works but there is no head-splitting. When P TP > D TP, only a single read is executed (redundant ranks are skipped). D TP > P TP also works.
 
-<sup>5</sup> Hybrid SSM/Mamba models (including GDN, GDP, and KDA) support heterogeneous TP in both directions with both the default `SD` conv-state layout and `DS` (`VLLM_SSM_CONV_STATE_LAYOUT=DS`), provided one TP size is an integer multiple of the other. Mamba2 additionally requires both TP sizes to divide `n_groups` unless groups are replicated across ranks. Asymmetric `num_speculative_tokens` between P and D requires the default `SD` layout (which transfers only the canonical `d_conv - 1` history rows).
+<sup>5</sup> Hybrid SSM/Mamba models (including GDN, GDP, and KDA) support heterogeneous TP in both directions with the default `SD` conv-state layout, provided one TP size is an integer multiple of the other. Mamba2 additionally requires both TP sizes to divide `n_groups` unless groups are replicated across ranks. Keep the default `SD` layout whenever speculative decoding is enabled — asymmetric `num_speculative_tokens` between P and D requires `SD` (which transfers only the canonical `d_conv - 1` history rows). `VLLM_SSM_CONV_STATE_LAYOUT=DS` is only useful for heterogeneous TP without speculative decoding (fewer conv descriptors per layer) and requires matching `num_speculative_tokens` if speculative decoding is enabled.
 
 <sup>6</sup> HMA (required by hybrid models) does not support different remote block sizes.
 
