@@ -5,6 +5,7 @@
     python benchmarks/kv_offload/benchmark_manager.py --num-keys 256 11520
     python benchmarks/kv_offload/benchmark_manager.py --manager cpu
 
+Mixed scenarios alternate between CPU and secondary hits, starting with CPU.
 For commit misses, all other keys live in the secondary tier (in the CPU
 cache for --manager cpu). CPU hits include releasing the pins. Secondary
 hits include queuing promotions, but not submitting or cancelling them.
@@ -16,6 +17,7 @@ import math
 import statistics
 import threading
 import time
+from itertools import cycle
 from unittest.mock import Mock
 
 from tabulate import tabulate
@@ -38,14 +40,16 @@ from vllm.v1.kv_offload.tiering.manager import (
 )
 
 LOOKUPS = {
-    "lookup-miss": LookupResult.MISS,
-    "lookup-cpu-hit": LookupResult.HIT,
-    "lookup-secondary-hit": LookupResult.HIT_PENDING,
+    "lookup-miss": (LookupResult.MISS,),
+    "lookup-cpu-hit": (LookupResult.HIT,),
+    "lookup-secondary-hit": (LookupResult.HIT_PENDING,),
+    "lookup-mixed": (LookupResult.HIT, LookupResult.HIT_PENDING),
 }
 SCENARIOS = (
     *LOOKUPS,
     "commit-cpu-hit-release",
     "commit-secondary-hit",
+    "commit-mixed",
     "commit-first-miss",
     "commit-middle-miss",
     "commit-last-miss",
@@ -96,6 +100,9 @@ def _make_manager(
     with manager.lock:
         if scenario in ("lookup-cpu-hit", "commit-cpu-hit-release"):
             _seed_cpu(primary, keys, positions)
+        elif scenario.endswith("-mixed"):
+            _seed_cpu(primary, keys[::2], positions[::2])
+            secondary.chunks.update(dict.fromkeys(keys[1::2], True))
         elif scenario != "lookup-miss":
             secondary.chunks.update(dict.fromkeys(resident, True))
     return manager
@@ -113,7 +120,8 @@ def _measure(
         start = time.perf_counter_ns()
         results = manager.lookup(keys, ctx)
         elapsed = time.perf_counter_ns() - start
-        assert len(results) == len(keys) and all(r is expected for r in results)
+        assert len(results) == len(keys)
+        assert all(r is want for r, want in zip(results, cycle(expected)))
         return elapsed
 
     release = scenario == "commit-cpu-hit-release"
@@ -170,15 +178,21 @@ def main() -> None:
         parser.error("key counts and iterations must be positive, warmup nonnegative")
 
     supported = [
-        s for s in SCENARIOS if args.manager == "tiering" or "secondary" not in s
+        s
+        for s in SCENARIOS
+        if args.manager == "tiering" or not s.endswith(("-secondary-hit", "-mixed"))
     ]
     scenarios = args.scenarios or supported
     if not set(scenarios).issubset(supported):
-        parser.error("secondary hits require --manager tiering")
+        parser.error("secondary and mixed hits require --manager tiering")
 
     rows = []
     for scenario in scenarios:
         for n in args.num_keys:
+            if n == 1 and scenario.endswith("-mixed"):
+                if args.scenarios:
+                    parser.error("mixed scenarios require at least two keys")
+                continue
             median, p95 = benchmark(
                 args.manager, scenario, n, args.warmup, args.num_iterations
             )
