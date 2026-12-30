@@ -29,6 +29,8 @@ const STRING_DELIM: &str = "<|\"|>";
 const CALL_PREFIX: &str = "call:";
 /// Bare header prefix some Gemma4 checkpoints emit instead of [`CALL_PREFIX`].
 const BARE_CALL_PREFIX: &str = ":";
+/// Misspelled header prefix some Gemma4 checkpoints emit instead of [`CALL_PREFIX`].
+const UNDERSCORE_CALL_PREFIX: &str = "_call:";
 
 type Gemma4Input<'i> = Partial<&'i str>;
 
@@ -335,7 +337,11 @@ fn tool_call_start_event(input: &mut Gemma4Input<'_>) -> ModalResult<Gemma4Event
 /// Parse a Gemma4 tool-call header, or a whole name-only call.
 fn tool_call_header_event(input: &mut Gemma4Input<'_>) -> ModalResult<Gemma4Event> {
     let (name, body) = seq!(
-        _: alt((literal(CALL_PREFIX), literal(BARE_CALL_PREFIX))),
+        _: alt((
+            literal(CALL_PREFIX),
+            literal(BARE_CALL_PREFIX),
+            literal(UNDERSCORE_CALL_PREFIX),
+        )),
         gemma4_tool_name,
         alt((
             literal("{").value(Some(Gemma4CallBody::Braced)),
@@ -870,6 +876,44 @@ mod tests {
                         json!({ "location": "London" })
                     ),
                     (Some("set".to_string()), json!({ "flag": true })),
+                ],
+                "{case}"
+            );
+        };
+
+        let output = test_parser().parse_complete(wire).unwrap();
+        assert_output(&output, "complete");
+        for split in 0..=wire.len() {
+            let output = collect_stream(&[&wire[..split], &wire[split..]]);
+            assert_output(&output, &format!("split {split}"));
+        }
+    }
+
+    #[test]
+    fn gemma4_accepts_underscore_call_prefix_at_every_split() {
+        let wire = concat!(
+            "One moment.",
+            "<|tool_call>_call:get_weather{location:<|\"|>London<|\"|>}<tool_call|>",
+            "<|tool_call>_call:get_status{}<tool_call|>",
+        );
+        let assert_output = |output: &UnifiedParserOutput, case: &str| {
+            assert_eq!(output.normal_text(), "One moment.", "{case}");
+            let calls = output
+                .calls()
+                .into_iter()
+                .map(|call| {
+                    let arguments = serde_json::from_str::<Value>(&call.arguments).unwrap();
+                    (call.name.clone(), arguments)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                calls,
+                [
+                    (
+                        Some("get_weather".to_string()),
+                        json!({ "location": "London" })
+                    ),
+                    (Some("get_status".to_string()), json!({})),
                 ],
                 "{case}"
             );
