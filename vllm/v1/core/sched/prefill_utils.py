@@ -69,7 +69,7 @@ class WaitingPrefillEstimator:
             # No full-attention probe groups: nothing cheap to probe per block.
             return False
         block_hash = block_hashes[last_block]
-        return all(
-            kv_cache_manager.has_cached_block(block_hash, group_id)
-            for group_id in group_ids
+        return (
+            kv_cache_manager.block_pool.get_cached_block(block_hash, group_ids)
+            is not None
         )
