@@ -3299,8 +3299,9 @@ class LookupKeyClient:
     def close(self):
         for req_id in list(self._lookups):
             self.discard(req_id)
-        self.executor.shutdown(wait=False, cancel_futures=True)
+        self.executor.shutdown(wait=True, cancel_futures=True)
         self.socket.close(linger=0)
+        self.ctx.term()
 
 
 def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
