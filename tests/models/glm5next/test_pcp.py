@@ -239,7 +239,8 @@ def _prepare(state, local, groups, tables=(), slots=None, mode=CUDAGraphMode.NON
 
 
 def _partition(state, batch, layers, rank=0, mode=CUDAGraphMode.NONE):
-    block_sizes = [spec.block_size for _, _, spec in layers]
+    specs = list(dict.fromkeys(spec for _, _, spec in layers))
+    block_sizes = [spec.block_size for spec in specs]
     desc = BatchExecutionDescriptor(mode, batch.num_tokens_after_padding, None)
     device = torch.device("cpu")
     config = state.vllm_config
@@ -254,12 +255,12 @@ def _partition(state, batch, layers, rank=0, mode=CUDAGraphMode.NONE):
         max_num_reqs=4,
         max_num_tokens=capacity,
     )
-    groups = [
-        [AttentionGroup(backend, [name], spec, i)]
-        for i, (name, backend, spec) in enumerate(layers)
-    ]
+    groups = [[] for _ in specs]
+    for name, backend, spec in layers:
+        i = specs.index(spec)
+        groups[i].append(AttentionGroup(backend, [name], spec, i))
     manager.set_block_tables(tables)
-    manager.enable_global_view()
+    manager.set_attn_groups(groups)
     local = manager.partition_batch(batch, desc)
     return local, local.pcp.global_view, groups, manager
 
@@ -312,8 +313,8 @@ def test_pcp_routes_backends_sharing_one_cache_group(state):
     batch = InputBatch.make_dummy(
         2, 2, InputBuffers(2, 2, torch.device("cpu")), max_query_len=1
     )
-    local, view, groups, _ = _partition(state, batch, [KDA], rank=1)
-    groups[0].append(AttentionGroup(GDNAttentionBackend, ["gdn"], KDA[2], 0))
+    gdn = ("gdn", GDNAttentionBackend, KDA[2])
+    local, view, groups, _ = _partition(state, batch, [KDA, gdn], rank=1)
     view.block_tables[0][:, 0] = torch.tensor([4, 5])
     metadata = _prepare(
         state,

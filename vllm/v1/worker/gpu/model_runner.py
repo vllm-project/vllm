@@ -850,12 +850,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
-            if any(
-                group.backend.uses_global_pcp_batch
-                for groups in self.attn_groups
-                for group in groups
-            ):
-                self.pcp_manager.enable_global_view()
+            self.pcp_manager.set_attn_groups(self.attn_groups)
         self.ubatch_runner = maybe_build_ubatch_runner(
             self.vllm_config,
             self.device,

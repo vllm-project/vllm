@@ -517,23 +517,14 @@ def build_attn_metadata_for_batch(
 ) -> dict[str, Any]:
     view = input_batch.pcp.global_view if input_batch.pcp is not None else None
     if view is not None:
-        # A cache group can contain backends using different token orders.
-        local_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
-        global_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
-        for i, groups in enumerate(attn_groups):
-            for group in groups:
-                if group.backend.uses_global_pcp_batch:
-                    global_groups[i].append(group)
-                else:
-                    local_groups[i].append(group)
-
+        groups = view.attn_groups.for_batch(attn_groups)
         # Request metadata is indexed by the original batch, not local segments.
         local_metadata = _build_attn_metadata_for_view(
             input_batch,
             cudagraph_mode,
             block_tables,
             slot_mappings,
-            local_groups,
+            groups.local_groups,
             kv_cache_config,
             capture_max_seq_len,
             ubatch_idx,
@@ -544,7 +535,7 @@ def build_attn_metadata_for_batch(
         input_batch = view.batch
         block_tables = view.block_tables
         slot_mappings = view.slot_mappings
-        attn_groups = global_groups
+        attn_groups = groups.global_groups
 
     metadata = _build_attn_metadata_for_view(
         input_batch,
