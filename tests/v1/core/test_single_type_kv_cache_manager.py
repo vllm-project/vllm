@@ -10,6 +10,7 @@ from tests.v1.core.utils import new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -29,6 +30,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
     MambaSpec,
 )
 from vllm.v1.request import Request
@@ -781,6 +784,109 @@ def test_external_kpool_tail_zeroing(record_for_zeroing):
     assert manager.take_new_block_ids() == []
     assert manager.allocate_new_blocks("request", 20, 20) == []
     assert manager.take_new_block_ids() == []
+
+
+@pytest.mark.parametrize("needs_kv_cache_zeroing", [False, True])
+@pytest.mark.parametrize("zeroes_new_blocks", [False, True])
+def test_circular_buffer_zeroes_new_blocks_param_and_reuse(
+    needs_kv_cache_zeroing: bool,
+    zeroes_new_blocks: bool,
+):
+    assert (
+        CircularBufferManager.config(zeroes_new_blocks=True)
+        != CircularBufferManager.config()
+    )
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float32)
+    kv_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {
+                    "ring": CircularBufferManager.layer_config(
+                        spec, zeroes_new_blocks=zeroes_new_blocks
+                    )
+                }
+            )
+        ],
+        needs_kv_cache_zeroing=needs_kv_cache_zeroing,
+    )
+    mgr = KVCacheManager(kv_config, 128, 4, 4, enable_caching=False)
+    expect = needs_kv_cache_zeroing and zeroes_new_blocks
+
+    req_a = Request("a", list(range(16)), SamplingParams(), None)
+    assert mgr.allocate_slots(req_a, num_new_tokens=16) is not None
+    bid_a = mgr.get_block_ids("a")[0][0]
+    assert mgr.take_new_block_ids() == ([bid_a] if expect else [])
+
+    req_a.num_computed_tokens = 16
+    assert mgr.allocate_slots(req_a, num_new_tokens=1) is not None
+    assert mgr.take_new_block_ids() == []
+
+    mgr.free(req_a)
+    req_b = Request("b", list(range(8)), SamplingParams(), None)
+    assert mgr.allocate_slots(req_b, num_new_tokens=8) is not None
+    bid_b = mgr.get_block_ids("b")[0][0]
+    assert bid_b == bid_a
+    assert mgr.take_new_block_ids() == ([bid_b] if expect else [])
+
+
+@pytest.mark.parametrize("skip_ring_zeroing", [False, True])
+def test_circular_buffer_zeroing_external_load_and_async_failure(
+    skip_ring_zeroing: bool,
+):
+    attn = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    ring = AttentionSpec(block_size=6, num_kv_heads=1, head_size=8, dtype=torch.float32)
+    kv_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(attn)}),
+            KVCacheGroup.from_layers(
+                {
+                    "ring": CircularBufferManager.layer_config(
+                        ring, zeroes_new_blocks=True
+                    )
+                }
+            ),
+        ],
+        needs_kv_cache_zeroing=True,
+    )
+    mgr = KVCacheManager(kv_config, 256, 48, 16, enable_caching=True)
+    hashes = [BlockHash(f"h{i}".encode().ljust(32, b"\0")) for i in range(6)]
+
+    seed = Request(
+        "seed", list(range(64)), SamplingParams(), None, block_hashes=hashes[:4]
+    )
+    assert mgr.allocate_slots(seed, num_new_tokens=48) is not None
+    mgr.take_new_block_ids()
+    mgr.free(seed)
+    mgr.new_step_starts()
+
+    req = Request("req", list(range(96)), SamplingParams(), None, block_hashes=hashes)
+    computed, num_local, _ = mgr.get_computed_blocks(req)
+    assert num_local == 48
+    assert (
+        mgr.allocate_slots(
+            req,
+            num_new_tokens=0,
+            num_new_computed_tokens=num_local,
+            new_computed_blocks=computed,
+            num_external_computed_tokens=16,
+            delay_cache_blocks=True,
+            skip_zeroing_group_ids=(0, 1) if skip_ring_zeroing else (0,),
+        )
+        is not None
+    )
+    attn_ids, ring_ids = mgr.get_block_ids("req")
+    assert mgr.take_new_block_ids() == ([] if skip_ring_zeroing else ring_ids)
+
+    mgr.record_blocks_for_zeroing("req", start_token=48)
+    assert set(mgr.take_new_block_ids()) == {attn_ids[3], ring_ids[0]}
+    mgr.record_blocks_for_zeroing("req", start_token=16)
+    assert set(mgr.take_new_block_ids()) == {*attn_ids[1:], ring_ids[0]}
 
 
 def test_sliding_window_records_new_blocks_for_zeroing():

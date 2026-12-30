@@ -24,6 +24,7 @@ from vllm.v1.core.kv_cache_utils import (
     trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
@@ -1185,13 +1186,15 @@ class KVCacheManager:
         """Re-record the request's blocks from start_token onwards for
         zeroing, e.g. blocks a failed async KV load left unwritten.
 
-        start_token must be block-aligned: zeroing a partially-valid block
-        would wipe its valid prefix.
+        start_token must be block-aligned for positional groups: zeroing a
+        partially-valid block would wipe its valid prefix.
         """
         for mgr in self.coordinator.single_type_managers:
             if mgr.records_new_block_ids:
-                assert start_token % mgr.block_size == 0
-                start_idx = start_token // mgr.block_size
+                # A ring holds one block for the entire request.
+                offset = 0 if isinstance(mgr, CircularBufferManager) else start_token
+                assert offset % mgr.block_size == 0
+                start_idx = offset // mgr.block_size
                 blocks = mgr.req_to_blocks[request_id]
                 mgr.new_block_ids.extend(blk.block_id for blk in blocks[start_idx:])
 

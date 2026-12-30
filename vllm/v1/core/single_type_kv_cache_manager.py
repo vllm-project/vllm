@@ -225,7 +225,9 @@ class SingleTypeKVCacheManager(ABC):
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
         # Record newly allocated block ids only when worker-side zeroing will
         # consume them and this manager's blocks get zeroed.
-        self._record_new_block_ids = needs_kv_cache_zeroing and self.zeroes_new_blocks
+        self._record_new_block_ids = (
+            needs_kv_cache_zeroing and self._zeroes_new_blocks()
+        )
         self.new_block_ids: list[int] = []
 
         # Mapping from request ID to blocks to track the blocks allocated
@@ -576,6 +578,9 @@ class SingleTypeKVCacheManager(ABC):
         """Leading blocks that allocations, including external-token ones,
         leave null beyond the attention skip."""
         return 0
+
+    def _zeroes_new_blocks(self) -> bool:
+        return self.zeroes_new_blocks
 
     @property
     def records_new_block_ids(self) -> bool:
@@ -1790,10 +1795,19 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     reads the open group's committed keys from the ring.
     """
 
+    @dataclass(frozen=True, slots=True)
+    class Params(SingleTypeKVCacheManager.Params):
+        zeroes_new_blocks: bool = False
+
     zeroes_new_blocks: ClassVar[bool] = False
 
     uses_slot_mapping: ClassVar[bool] = False
     block_table_token_alignment: ClassVar[int | None] = None
+
+    def _zeroes_new_blocks(self) -> bool:
+        params = self.manager_config.params
+        assert isinstance(params, CircularBufferManager.Params)
+        return self.zeroes_new_blocks or params.zeroes_new_blocks
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
