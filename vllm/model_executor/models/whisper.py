@@ -852,6 +852,11 @@ class WhisperForConditionalGeneration(
     supports_temperature_fallback = True
     supported_languages = ISO639_1_SUPPORTED_LANGS
 
+    # Whisper's translate task always produces English: the decoder prompt
+    # carries `<|translate|>` with no target-language slot, so an omitted
+    # `to_language` still yields English output.
+    default_translation_language = "en"
+
     @classmethod
     def validate_language(cls, language: str | None) -> str | None:
         if language is None:
