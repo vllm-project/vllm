@@ -312,23 +312,17 @@ def test_mtp_routing_follows_rejections_on_replay(group):
 
 @pytest.mark.parametrize("one_sided", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("full_graph", [False, True])
-def test_graph_pieces_join_the_dispatch_before_they_end(
-    group, dtype, one_sided, full_graph
-):
+def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype, one_sided):
     """Piecewise capture splits the stages at the mixer's attention op, here
     between the two graphs: the first must join the dispatch it forked, or
-    its capture fails. A full graph joins there too with `joins_in_full_graph`
-    (DCP's NVFP4 KV compaction)."""
+    its capture fails."""
     moe = _moe(dtype, one_sided)
-    moe.runner.joins_in_full_graph = full_graph
     routed, shared = _inputs(moe)
     _warm_up(moe, routed, shared)
     pool = torch.cuda.graph_pool_handle()
     before, after = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-    mode = CUDAGraphMode.FULL if full_graph else CUDAGraphMode.PIECEWISE
     with set_forward_context(
-        None, get_current_vllm_config(), cudagraph_runtime_mode=mode
+        None, get_current_vllm_config(), cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
     ):
         with torch.cuda.graph(before, pool=pool):
             dispatch = moe.begin_staged(routed)
@@ -349,11 +343,10 @@ def test_graph_pieces_join_the_dispatch_before_they_end(
 
 
 @pytest.mark.parametrize("one_sided", [False, True])
-def test_eager_steps_join_the_dispatch_before_the_mixer(group, one_sided):
-    """Outside a full-graph capture (eager steps, including the eager warmup
-    before each full-graph capture), the compute stream waits for the side
-    stream's dispatch at `receive_staged`, so the two never run concurrently
-    with the mixer's attention or GDP op."""
+def test_eager_steps_overlap_the_dispatch_with_the_mixer(group, one_sided):
+    """In eager steps `receive_staged` does not wait: the side stream's
+    dispatch keeps running beside the mixer's attention or GDP op, and the
+    experts stage waits for it."""
     moe = _moe(torch.bfloat16, one_sided)
     routed, shared = _inputs(moe)
     projection = shared * 0.5
@@ -369,7 +362,7 @@ def test_eager_steps_join_the_dispatch_before_the_mixer(group, one_sided):
     # The dispatch ran on the side stream.
     assert len(group.streams) == 1
     assert torch.cuda.current_stream().cuda_stream not in group.streams
-    assert moe.experts._dispatch_done.query()
+    assert not moe.experts._dispatch_done.query()
 
     combine = moe.run_staged_experts(dispatch, projection)
     output = moe.finish_staged(combine, shared)
