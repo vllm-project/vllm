@@ -176,7 +176,8 @@ class _Layout:
         ):
             n += 1
         self.nstages = n
-        assert self._place(n) <= cap, self.smem
+        self._place(n)
+        assert self.smem <= cap, self.smem
         # one CTA per SM: a CTA can claim a job while it waits for all of TMEM
         assert 2 * self.smem > cap
         # own tables: the experts' row masks live in the ring while the
