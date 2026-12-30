@@ -35,6 +35,7 @@ from vllm.config.utils import (
     CompileFactors,
     config,
     get_compile_factors,
+    get_from_deprecated_env_if_set,
     getattr_iter,
 )
 from vllm.logger import init_logger
@@ -243,11 +244,11 @@ class ModelConfig:
       segment-based chat encoder (no `--trust-remote-code` required); selected
       automatically for `Qwen4MoeForConditionalGeneration`.
     - "glm5_next" uses the "hf" tokenizer and renderer on the Python frontend;
-      the Rust frontend renders GLM-5.3 and GLM-5.3-Flash prompts natively,
-      and selects this under "auto" for the `glm5_next` model type
-      (GLM-5.3-Flash). GLM-5.3-Flash multimodal inputs require the Rust
-      frontend; Python supports text-only inference with image and video
-      limits set to zero.
+      the Rust frontend renders GLM-5.3, GLM-5.3-Flash and GLM-5.4 prompts
+      natively, and selects this under "auto" for the `glm5_next`
+      (GLM-5.3-Flash) and `glm_loop` (GLM-5.4) model types. Multimodal inputs
+      of these two require the Rust frontend; Python supports text-only
+      inference with image and video limits set to zero.
     - "intellect4" will always use the "hf" tokenizer but render chat
       prompts with the INTELLECT-4 encoding instead of a Jinja template.
       INTELLECT-4 checkpoints are `DeepseekV4ForCausalLM`, so "auto" does
@@ -331,6 +332,12 @@ class ModelConfig:
     - -1 or 'auto' -> Automatically choose the maximum model length that fits in
       GPU memory. This will use the model's maximum context length if it fits,
       otherwise it will find the largest length that can be accommodated."""
+    allow_long_max_model_len: bool = False
+    """Allow specifying a `max_model_len` greater than the maximum length
+    derived from the model's config.json. Use with extreme caution: positions
+    exceeding the derived maximum can produce NaNs with relative position
+    encodings (RoPE) or out-of-bounds errors with absolute position
+    encodings."""
     spec_target_max_model_len: int | None = None
     """Specify the maximum length for spec decoding draft models."""
     quantization: QuantizationMethods | str | None = None
@@ -563,6 +570,7 @@ class ModelConfig:
             "allowed_local_media_path",
             "allowed_media_domains",
             "tokenizer_revision",
+            "allow_long_max_model_len",
             "spec_target_max_model_len",
             "enforce_eager",
             "allow_deprecated_quantization",
@@ -834,6 +842,14 @@ class ModelConfig:
                     f"You can pass `--convert {convert_option} to adapt "
                     "it into a pooling model."
                 )
+        if (
+            self.convert_type != "none"
+            and self.convert_type not in _RUNNER_CONVERTS[self.runner_type]
+        ):
+            raise ValueError(
+                f"`--convert {self.convert_type}` requires `--runner pooling`, "
+                f"got `--runner {self.runner_type}`."
+            )
 
         # Note: Initialize these attributes early because transformers fallback
         # may fail to load dynamic modules in child processes
@@ -954,6 +970,18 @@ class ModelConfig:
         if self.get_sliding_window() == 0:
             self.disable_sliding_window = True
             self.hf_text_config.sliding_window = None
+
+        if (
+            get_from_deprecated_env_if_set(
+                "VLLM_ALLOW_LONG_MAX_MODEL_LEN",
+                removal_version="v0.38.0",
+                field_name="--allow-long-max-model-len",
+            )
+            is not None
+        ):
+            self.allow_long_max_model_len = (
+                self.allow_long_max_model_len or envs.VLLM_ALLOW_LONG_MAX_MODEL_LEN
+            )
 
         self.original_max_model_len = self.max_model_len
         self.max_model_len = self.get_and_verify_max_len(self.max_model_len)
@@ -2544,6 +2572,7 @@ class ModelConfig:
             sliding_window=self.get_sliding_window(),
             spec_target_max_model_len=self.spec_target_max_model_len,
             encoder_config=self.encoder_config,
+            allow_long_max_model_len=self.allow_long_max_model_len,
         )
         logger.info("Using max model len %s", max_model_len)
         return max_model_len
@@ -2930,6 +2959,7 @@ def _get_and_verify_max_len(
     sliding_window: int | None,
     spec_target_max_model_len: int | None = None,
     encoder_config: dict[str, Any] | None = None,
+    allow_long_max_model_len: bool = False,
 ) -> int:
     """Get and verify the model's maximum length."""
     if max_model_len == -1:
@@ -3050,18 +3080,20 @@ def _get_and_verify_max_len(
                 f"{model_max_length} in model's config.json)."
             )
             warning = (
-                "VLLM_ALLOW_LONG_MAX_MODEL_LEN must be used with extreme "
-                "caution. If the model uses relative position encoding (RoPE), "
-                "positions exceeding derived_max_model_len lead to nan. If the "
-                "model uses absolute position encoding, positions exceeding "
+                "allow_long_max_model_len (--allow-long-max-model-len) must "
+                "be used with extreme caution. If the model uses relative "
+                "position encoding (RoPE), positions exceeding "
+                "derived_max_model_len lead to nan. If the model uses "
+                "absolute position encoding, positions exceeding "
                 "derived_max_model_len will cause a CUDA array out-of-bounds "
                 "error."
             )
-            if envs.VLLM_ALLOW_LONG_MAX_MODEL_LEN:
+            if allow_long_max_model_len:
                 logger.warning_once("%s %s", msg, warning)
             else:
                 raise ValueError(
                     f"{msg} To allow overriding this maximum, set "
-                    f"the env var VLLM_ALLOW_LONG_MAX_MODEL_LEN=1. {warning}"
+                    f"`--allow-long-max-model-len` "
+                    f"(or `allow_long_max_model_len=True`). {warning}"
                 )
     return int(max_model_len)
