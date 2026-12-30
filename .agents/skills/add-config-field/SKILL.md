@@ -45,6 +45,26 @@ Do not declare `X | None = None` and then add `assert x is not None`,
 `# type: ignore[assignment]` or a `None`-skipping validator. Those are the
 signs that the field should be `RuntimeDefault()`.
 
+## Platform validation
+
+For generic capabilities that out-of-tree platform plugins may also implement,
+delegate validation to a `Platform` `@classmethod` capability hook (search for
+`def supports_` on `Platform`) or the platform's `check_and_update_config`
+instead of hard-coding an in-tree allow-list:
+
+```python
+# Avoid: blocks out-of-tree platforms from opting in
+if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+    raise NotImplementedError(...)
+
+# Prefer: in-tree defaults live on Platform, OOT plugins can override
+if not current_platform.supports_foo():
+    raise NotImplementedError(...)
+```
+
+Direct `is_cuda()` / `is_rocm()` / `is_device_capability(...)` checks remain
+appropriate for genuinely vendor- or architecture-specific flags.
+
 ## Check it
 
 ```bash

@@ -223,8 +223,7 @@ impl RiptokenBackend {
 
     fn decode(&self, token_ids: &[u32]) -> String {
         let bytes = self.inner.decode_bytes(token_ids);
-        // TODO: use `from_utf8_lossy_owned` once it's stabilized.
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8_lossy_owned(bytes)
     }
 
     fn token_to_id(&self, token: &str) -> Option<u32> {
@@ -250,8 +249,7 @@ impl TiktokenRsBackend {
             })
             .collect();
         let bytes: Vec<u8> = self.inner._decode_native_and_split(safe_ids).flatten().collect();
-        // TODO: use `from_utf8_lossy_owned` once it's stabilized.
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8_lossy_owned(bytes)
     }
 
     fn token_to_id(&self, token: &str) -> Option<u32> {
@@ -574,7 +572,11 @@ impl Tokenizer for TiktokenTokenizer {
                     }
                     Backend::Riptoken(backend) => backend.inner.encode(text, &allowed_special()),
                     Backend::TiktokenRs(backend) => {
-                        backend.inner.encode(text, &allowed_special()).0
+                        backend
+                            .inner
+                            .encode(text, &allowed_special())
+                            .map_err(|error| backend!("tiktoken-rs failed to encode: {error}"))?
+                            .0
                     }
                 }
             }
@@ -832,7 +834,7 @@ mod tests {
         for backend in backends {
             let ids = backend.encode("你!", false).unwrap();
             let bytes = ids.iter().map(|&id| backend.token_bytes(id).unwrap()).collect::<Vec<_>>();
-            assert_eq!(bytes, [[0xe4], [0xbd], [0xa0], [b'!']]);
+            assert_eq!(bytes, [[0xe4], [0xbd], [0xa0], *b"!"]);
             for (&id, bytes) in ids.iter().zip(&bytes) {
                 assert_eq!(
                     backend.decode(&[id], false).unwrap(),
