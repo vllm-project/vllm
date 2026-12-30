@@ -364,27 +364,6 @@ def test_parse_records_action_outcomes() -> None:
     assert all(action_type != "cpu.other" for action_type, _ in actions.outcomes)
 
 
-def test_parse_rejects_retains_beyond_the_lease_cap() -> None:
-    assert hints_module.MAX_LEASES_PER_REQUEST == 4
-    envelope = _env(
-        [
-            *(_act("cpu.retain", lease_id=f"L{i}") for i in range(5)),
-            # A lease that is in already, and one that replaces a released lease.
-            _act("cpu.retain", lease_id="L0", ttl_s=600),
-            _act("cpu.release", lease_id="L1"),
-            _act("cpu.retain", lease_id="L5", ttl_s=60),
-        ]
-    )
-    actions = parse_cpu_actions(envelope, None, default_ttl_s=30.0)
-
-    assert actions.retains == {"L0": 600.0, "L2": 30.0, "L3": 30.0, "L5": 60.0}
-    assert actions.outcomes == {
-        ("cpu.retain", "applied"): 6,
-        ("cpu.retain", "rejected"): 1,
-        ("cpu.release", "applied"): 1,
-    }
-
-
 def test_parse_counts_every_action_of_an_unsupported_protocol_version() -> None:
     envelope = _env(
         [_act("cpu.retain", lease_id="L1"), _act("other.retain", lease_id="L2")],
@@ -833,7 +812,7 @@ def test_refreshed_lease_does_not_collect_evicted_keys(
     for i in range(10):
         _store(mgr, [_key(i)], retain="L1")
     # Two chunks and at most as many missing ones.
-    assert len(mgr._retention._key_to_leases) <= 4
+    assert len(mgr._retention._num_leases) <= 4
     assert _store(mgr, [_key(20)]) == [_key(8)]
 
 
@@ -856,7 +835,7 @@ def test_ended_lease_does_not_retain_a_late_chunk(clock: _FakeClock) -> None:
     _store(mgr, [k1, k2, k3])
     assert _retained(mgr) == 0
     assert not mgr._retention._pending_retains
-    assert not mgr._retention._key_to_leases
+    assert not mgr._retention._num_leases
 
 
 def test_shared_envelope_children_each_retain_their_keys(clock: _FakeClock) -> None:
@@ -943,6 +922,22 @@ def test_retain_covers_reused_keys_and_max_leases(
     assert _store(mgr, [k5], retain="L2") == [k3]
     assert _store(mgr, [_key(6)]) == [k4]
     assert _store(mgr, [_key(7)]) == [k5]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_leases_of_one_request_end_one_by_one(clock: _FakeClock, policy: str) -> None:
+    """A request that starts sub-agents retains its chunks once for each of them,
+    so the chunks stay retained until the last of these leases ends."""
+    mgr = CPUOffloadingManager(num_chunks=4, cache_policy=policy)
+    retains = [
+        _act("cpu.retain", lease_id=f"child-{i}", ttl_s=60.0 * i) for i in (1, 2, 3, 4)
+    ]
+    _store(mgr, [_key(1), _key(2)], ctx=_ctx(*retains))
+    _send(mgr, _act("cpu.release", lease_id="child-4"))
+    for num_retained in (2, 2, 0):
+        clock.advance(60.0)
+        mgr.on_schedule_end(_STEP)
+        assert _retained(mgr) == num_retained
 
 
 def test_reset_cache_drops_leases_and_pending_retains(clock: _FakeClock) -> None:
@@ -1044,7 +1039,7 @@ def test_retained_gauge_counts_a_chunk_once_under_two_leases(
     # A second lease over a chunk that already carries one raises lease_cnt but
     # must not count the chunk twice.
     _reuse(mgr, [k1], _act("cpu.retain", lease_id="L2"))
-    assert mgr._retention._key_to_leases[k1] == {"L1", "L2"}
+    assert mgr._retention._num_leases[k1] == 2
     assert _retained(mgr) == 2
     _assert_split(mgr)
 

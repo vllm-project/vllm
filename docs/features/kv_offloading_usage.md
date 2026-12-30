@@ -333,9 +333,9 @@ kv_hints = KvHintsEnvelope(
 | `cpu.invalidate` | `lease_id`, or `scope: "request"` | With `lease_id`, ends the lease like `cpu.release` and drops its chunks from the CPU tier. With `scope: "request"`, drops the chunks the request stores when it finishes. Either way a chunk that another live lease retains stays, and a chunk in use is dropped once its transfers finish. |
 
 - `lease_id` is a string of 1 to 256 characters. Without one, `cpu.retain` and `cpu.release` use the request's `session_id`, and are skipped when the request has none; `cpu.invalidate` needs it or `scope`.
+- A request can carry several `cpu.retain` actions, each with its own `lease_id`. An agent that starts sub-agents from its context can retain the shared prefix once for each of them: the chunks stay retained until the last of these leases ends.
 - `ttl_s` is a positive number of seconds, capped at 3600. When it is omitted or `null`, the lease gets `default_retention_ttl_s` from `kv_connector_extra_config` (300 by default).
 - `cpu.retain` never makes the tier store a chunk. With a `store_threshold` of 2 or more, the tier does not store a chunk the first time a request brings it, so the new chunks of a session's first turn are retained only from the next turn on, if it comes before the lease ends.
-- A request can retain its chunks under up to 4 leases. A `cpu.retain` for another lease in the same envelope is rejected.
 - A lease ends when its TTL passes, on `cpu.release` or `cpu.invalidate`, or when the CPU cache is reset. The tier tracks up to 64,000 leases; a `cpu.retain` that would start another one is dropped. A retain adds missing chunks only while all leases together track fewer of them than the tier has room for, so it can cover just the start of a prompt.
 - An envelope whose `protocol_version` is not `0.1` is skipped, and so is a `cpu.*` action of another type, or one whose `action_version` major is not `1`, whose `action_id` repeats an earlier one in the envelope, or whose `lease_id`, `scope` or `ttl_s` is invalid. `vllm:kv_offload_hint_actions` counts each action by outcome (see [KV hint action metrics](#kv-hint-action-metrics)).
 
@@ -363,7 +363,7 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 | --- | --- |
 | `applied` | The action parsed and was accepted; a later release can still cancel a pending retain. |
 | `ignored` | Unknown action type, unsupported action or protocol version, or a duplicate `action_id`. |
-| `rejected` | Malformed payload: invalid lease id, scope or TTL. Also a `cpu.retain` for a fifth lease in one envelope. |
+| `rejected` | Malformed payload: invalid lease id, scope or TTL. |
 
 ## KV hint key metrics
 
