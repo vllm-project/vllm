@@ -516,21 +516,27 @@ def test_conflicting_duplicate_reserve_does_not_poison_active_transfer(
     assert c.sched._transfers.get("t1").state is SchedulerTransferState.LOADING
 
 
+def _wait_for_transfer_state(
+    sched: scheduler_mod.ECMooncakeScheduler,
+    transfer_id: str,
+    state: SchedulerTransferState,
+) -> None:
+    rec = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        sched._drain_pending = True
+        sched._drain_push_notifications()
+        rec = sched._transfers.get(transfer_id)
+        if rec is not None and rec.state is state:
+            return
+        time.sleep(0.005)
+    pytest.fail(f"Expected {transfer_id} to reach {state}, last record: {rec}")
+
+
 def test_abandon_after_ready_event_fails_fast_without_dispatching_load(live_consumer):
     c = live_consumer
     res = _reserve_and_complete(c.client, c.addr, "t-late-abandon", "h-late")
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        c.sched._drain_pending = True
-        c.sched._drain_push_notifications()
-        rec = c.sched._transfers.get("t-late-abandon")
-        if rec is not None and rec.state is SchedulerTransferState.AVAILABLE:
-            break
-        time.sleep(0.005)
-    assert (
-        c.sched._transfers.get("t-late-abandon").state
-        is SchedulerTransferState.AVAILABLE
-    )
+    _wait_for_transfer_state(c.sched, "t-late-abandon", SchedulerTransferState.AVAILABLE)
 
     cancel_reply = c.client.request(
         c.addr,
@@ -538,6 +544,11 @@ def test_abandon_after_ready_event_fails_fast_without_dispatching_load(live_cons
     )
     assert cancel_reply["cancelled"] is True
 
+    # The cancel reply and failure event travel over separate sockets.
+    # Wait for the event before the late request can start a load.
+    _wait_for_transfer_state(
+        c.sched, "t-late-abandon", SchedulerTransferState.UNAVAILABLE
+    )
     req = _request("req-late", ("h-late", "t-late-abandon"))
     assert _wait_for_unavailable(c.sched, req) == {"req-late"}
     assert c.sched._transfers.take_loads_to_dispatch() == []
