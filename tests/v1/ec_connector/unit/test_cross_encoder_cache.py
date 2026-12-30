@@ -28,6 +28,9 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakePushSpec,
     ECMooncakeWorkerMetadata,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.metrics import (
+    ECMooncakeMetricName,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store import (
     backend as store_backend,
 )
@@ -945,10 +948,11 @@ def store_admission_scheduler(monkeypatch):
         def batch_is_exist(self, keys):
             return [1] * len(keys)
 
+    native = ExistingStore()
     monkeypatch.setattr(
         scheduler,
         "create_mooncake_embedding_lookup_client",
-        lambda: store_client.MooncakeEmbeddingStoreClient(ExistingStore()),
+        lambda: store_client.MooncakeEmbeddingStoreClient(native),
     )
     config = create_ec_vllm_config(
         ec_role="ec_producer", dtype=torch.float32, encoder_output_widths={"image": 2}
@@ -964,9 +968,63 @@ def store_admission_scheduler(monkeypatch):
     instance.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
     instance.bind_encoder_cache_reservation(manager.reserve_loads)
     try:
-        yield instance, manager
+        yield instance, manager, native
     finally:
         instance.shutdown()
+
+
+@pytest.mark.parametrize("collect_stats", [True, False])
+@pytest.mark.parametrize(
+    "states,keys,hits,failures",
+    [
+        ([1, 0, 1], 3, 2, 0),
+        ([0, 0, 0], 3, 0, 0),
+        ([], 3, 0, 1),  # A short response raises EmbeddingStoreOperationError.
+        (None, 0, 0, 1),
+    ],
+)
+def test_store_lookup_metrics_on_retry(
+    store_admission_scheduler, monkeypatch, collect_stats, states, keys, hits, failures
+):
+    """Failed calls count keys, setup failures do not, and retries do not recount."""
+    from tests.v1.core.utils import create_requests
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as sched
+
+    connector, _, native = store_admission_scheduler
+    lookup = MagicMock(return_value=states)
+    if states is None:
+        lookup.side_effect = OSError("Store unavailable")
+        monkeypatch.setattr(sched, "create_mooncake_embedding_lookup_client", lookup)
+    else:
+        native.batch_is_exist = lookup
+    connector.set_collect_stats(collect_stats)
+    # Hits exceed the staging buffer, so only _tried filters retries.
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=24,
+        mm_positions=[[PlaceholderRange(i * 8, length=8) for i in range(3)]],
+    )
+    assert connector.prepare_encoder_inputs(request, [0, 1, 2])
+    assert connector.prepare_encoder_inputs(request, [0, 1, 2])
+    assert lookup.call_count == 1
+
+    stats = connector.get_ec_connector_stats()
+    if collect_stats:
+        assert stats is not None
+        expected = {
+            name: value
+            for name, value in (
+                (ECMooncakeMetricName.STORE_LOOKUPS, keys),
+                (ECMooncakeMetricName.STORE_HITS, hits),
+                (ECMooncakeMetricName.STORE_LOOKUP_FAILURES, failures),
+            )
+            if value
+        }
+        assert stats.reduce() == expected
+    else:
+        assert stats is None
+        connector.set_collect_stats(True)
+    assert connector.get_ec_connector_stats() is None
 
 
 def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
@@ -1103,7 +1161,7 @@ def test_demand_read_preserves_reservations_until_completion(
     native = DelayedStore()
     client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
     loader = StoreLoadWorker(client, KEY)
-    scheduler, manager = store_admission_scheduler
+    scheduler, manager, _ = store_admission_scheduler
     request, shared_request = create_requests(
         num_requests=2,
         num_tokens=12,

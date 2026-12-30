@@ -32,7 +32,7 @@ class _StatsKey:
 
 
 class ECMooncakeMetricName:
-    """Producer push, consumer load, and transfer lifecycle metrics."""
+    """Producer push, consumer load, Store lookup, and transfer lifecycle metrics."""
 
     PUSH_BYTES = "vllm:ec_mooncake_push_bytes"
     PUSH_TIME = "vllm:ec_mooncake_push_time_seconds"
@@ -43,6 +43,9 @@ class ECMooncakeMetricName:
     LOAD_FAILURES = "vllm:ec_mooncake_load_failures"
     EXPIRED_TRANSFERS = "vllm:ec_mooncake_expired_transfers"
     UNAVAILABLE_REQUESTS = "vllm:ec_mooncake_unavailable_requests"
+    STORE_LOOKUPS = "vllm:ec_mooncake_store_lookups"
+    STORE_HITS = "vllm:ec_mooncake_store_hits"
+    STORE_LOOKUP_FAILURES = "vllm:ec_mooncake_store_lookup_failures"
 
 
 _COUNTER_METRICS: dict[str, str] = {
@@ -72,6 +75,18 @@ _COUNTER_METRICS: dict[str, str] = {
     ),
     ECMooncakeMetricName.UNAVAILABLE_REQUESTS: (
         "Requests marked unavailable due to Mooncake EC transfer failures or timeouts."
+    ),
+    ECMooncakeMetricName.STORE_LOOKUPS: (
+        "Candidate keys submitted to scheduler Mooncake EC Store batch_exists, "
+        "including failed calls."
+    ),
+    ECMooncakeMetricName.STORE_HITS: (
+        "Keys reported present by scheduler Mooncake EC Store batch_exists "
+        "before load admission."
+    ),
+    ECMooncakeMetricName.STORE_LOOKUP_FAILURES: (
+        "Failed scheduler Mooncake EC Store lookup batches, including "
+        "recoverable lookup client setup errors."
     ),
 }
 
