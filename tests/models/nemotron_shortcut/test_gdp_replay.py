@@ -173,19 +173,25 @@ def _op_without_stochastic_rounding(*args, lower_bound=None, hist_bank=None):
 
 
 @pytest.mark.parametrize(
-    "op, missing",
+    "op, materialize, missing",
     [
-        (_flashinfer_gdp_conv_replay, False),
-        (_op_without_lower_bound, True),
-        (_op_without_stochastic_rounding, True),
+        (_flashinfer_gdp_conv_replay, _flashinfer_gdp_conv_replay, False),
+        (_op_without_lower_bound, _flashinfer_gdp_conv_replay, True),
+        (_op_without_stochastic_rounding, _flashinfer_gdp_conv_replay, True),
+        (_flashinfer_gdp_conv_replay, _op_without_stochastic_rounding, True),
+        (_flashinfer_gdp_conv_replay, None, True),
     ],
 )
-def test_start_up_needs_flashinfers_gdp_conv_replay_api(monkeypatch, op, missing):
+def test_start_up_needs_flashinfers_gdp_conv_replay_api(
+    monkeypatch, op, materialize, missing
+):
     """A FlashInfer build whose op lacks the keywords the layer passes fails
     at start-up, not at the first decode."""
     module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
     module.gdp_conv_replay = op
     module.gdp_gated_rmsnorm = _FakeOp().gdp_gated_rmsnorm
+    module.gdp_conv_replay_materialize_tables = lambda *args: ()
+    module.gdp_conv_replay_materialize = materialize
     if "flashinfer" not in sys.modules:
         monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
     monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
@@ -307,6 +313,30 @@ def _spec_metadata(slots, query_lens, num_accepted, num_spec):
         spec_query_start_loc=loc,
         num_accepted_tokens=torch.tensor(num_accepted, dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("decode_first", [False, True])
+def test_indexed_prefill_excludes_padded_null_slots(decode_first):
+    md = SimpleNamespace(
+        num_prefills=1, num_decodes=int(decode_first), spec_sequence_masks=None
+    )
+    starts = torch.tensor([0, 3, 3, 3], dtype=torch.int32)
+    slots = torch.tensor([9, 0, 0], dtype=torch.int32)
+    initial = torch.tensor([True, False, False])
+    if decode_first:
+        md.prefill_query_start_loc = starts
+        md.prefill_state_indices = slots
+        md.prefill_has_initial_state = initial
+    else:
+        md.non_spec_query_start_loc = starts
+        md.non_spec_state_indices_tensor = slots
+        md.has_initial_state = initial
+
+    loc, indices, resume, conv = NemotronShortcutGDPMixer._prefill_inputs(md)
+    assert loc.tolist() == [0, 3]
+    assert indices.tolist() == [9]
+    assert resume.tolist() == [True]
+    assert conv is (None if decode_first else md)
 
 
 def test_the_planner_resets_the_blocks_a_step_prefills(forward_context):

@@ -284,6 +284,12 @@ _GDP_REPLAY_KERNELS = (
         ("lower_bound", "stochastic_rounding"),
     ),
     ("flashinfer.gdp_conv_replay_decode", "gdp_gated_rmsnorm", ()),
+    ("flashinfer.gdp_conv_replay_decode", "gdp_conv_replay_materialize_tables", ()),
+    (
+        "flashinfer.gdp_conv_replay_decode",
+        "gdp_conv_replay_materialize",
+        ("stochastic_rounding",),
+    ),
 )
 
 
@@ -784,9 +790,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # trackers (Mamba-2, Gated DeltaNet), which GDP replay does not use.
         self.use_gdp_replayssm = cache_config is not None and cache_config.use_replayssm
         if missing := missing_gdp_kernels(self.use_gdp_replayssm):
+            hint = (
+                " Install a FlashInfer build with flashinfer-ai/flashinfer#10771."
+                if self.use_gdp_replayssm
+                else ""
+            )
             raise RuntimeError(
-                "The GDP mixer needs FlashInfer's GDP kernels; missing: "
-                + ", ".join(missing)
+                f"Missing FlashInfer GDP kernels: {', '.join(missing)}.{hint}"
             )
 
         self.num_heads = divide(config.gdp_num_heads, tp_size)
@@ -1218,22 +1228,25 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         conv's launch metadata covers the decode rows, so the conv derives its
         own from the prefill rows."""
         if md.spec_sequence_masks is None and md.num_decodes > 0:
-            assert md.prefill_query_start_loc is not None
-            assert md.prefill_state_indices is not None
-            return (
-                md.prefill_query_start_loc,
-                md.prefill_state_indices,
-                md.prefill_has_initial_state,
-                None,
-            )
-        assert md.non_spec_query_start_loc is not None
-        assert md.non_spec_state_indices_tensor is not None
-        return (
-            md.non_spec_query_start_loc,
-            md.non_spec_state_indices_tensor,
-            md.has_initial_state,
-            md,
-        )
+            starts = md.prefill_query_start_loc
+            slots = md.prefill_state_indices
+            initial = md.prefill_has_initial_state
+            conv_metadata = None
+        else:
+            starts = md.non_spec_query_start_loc
+            slots = md.non_spec_state_indices_tensor
+            initial = md.has_initial_state
+            conv_metadata = md
+        assert starts is not None and slots is not None
+        # Zero-length padding rows share the null block. In-place cuDNN
+        # prefill requires a distinct destination for every sequence.
+        n = md.num_prefills
+        if slots.numel() > n:
+            starts = starts[: n + 1]
+            slots = slots[:n]
+            if initial is not None:
+                initial = initial[:n]
+        return starts, slots, initial, conv_metadata
 
     def _replay_rows(
         self,

@@ -197,6 +197,7 @@ def _prefill_gates_kernel(
     slots,
     index_stride,
     has_state,
+    has_state_stride,
     indices,
     H: tl.constexpr,
     NH: tl.constexpr,
@@ -233,7 +234,7 @@ def _prefill_gates_kernel(
         slot = tl.load(slots + row * index_stride)
         if tile == 0:
             tl.store(indices + row, slot)
-        if (slot != NULL) & (tl.load(has_state + row) == 0):
+        if (slot != NULL) & (tl.load(has_state + row * has_state_stride) == 0):
             offsets = tile * BLOCK + tl.arange(0, BLOCK)
             tl.store(
                 pool + slot.to(tl.int64) * slot_stride + offsets,
@@ -277,6 +278,7 @@ def prefill_gates(
         slots,
         slots.stride(0),
         has_state,
+        has_state.stride(0),
         indices,
         H=heads,
         NH=nh,

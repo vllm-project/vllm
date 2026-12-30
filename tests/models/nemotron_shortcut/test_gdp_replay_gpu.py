@@ -344,7 +344,7 @@ def test_indexed_prefill_overwrites_only_live_slots(forward_context, dtype):
     pool[4].fill_(float("nan"))
     before = raw.clone()
     slots = torch.tensor([[4, 0], [1, 0]], dtype=torch.int32, device="cuda")[:, 0]
-    resume = torch.tensor([False, True], device="cuda")
+    resume = torch.tensor([False, False, True, False], device="cuda")[::2]
     cu = _loc([37, 36])
 
     def rand(t, d):
