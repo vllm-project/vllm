@@ -617,7 +617,7 @@ Inside that subdirectory, blocks are sharded across hash-prefix subdirectories t
         <hash_hex>.bin        # full block hash (in hex)
 ```
 
-`config.json` records the run (block size, number of KV groups, etc.) and is written on first start. A block file holds the KV of all workers. `<rank>` is 0 unless each rank runs its own scheduler (`external_launcher`). `FSOffloadingSpec` uses the same naming scheme but writes one file per worker, except in the MLA setup listed in [Direct Storage Setup](#direct-storage-setup).
+`config.json` records the run (block size, number of KV groups, etc.) and is written on first start. A block file holds the KV of all workers. `<rank>` is 0 unless each rank runs its own scheduler (`external_launcher`). `FSOffloadingSpec` uses the same naming scheme but writes one file per worker, unless every worker holds the same KV (see [Direct Storage Setup](#direct-storage-setup)).
 
 #### Cross-Process Sharing
 

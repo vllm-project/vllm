@@ -139,7 +139,7 @@ class FSOffloadingWorker(OffloadingWorker):
 
         Args:
             file_ops: list of (file_path, ops) pairs. A stored file must be
-                at least self._min_file_size bytes long.
+                at least `min_file_size` bytes long.
             is_store: True for device->file, False for file->device.
             ready_event: device data is not valid until this event
                 completes. Honor it with ready_event.synchronize() on an
@@ -351,11 +351,12 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
 
     @abstractmethod
     def write_block(self, file_path: str, ops: list[FileOp]) -> int:
-        """Write device data to a file of at least self._min_file_size bytes. Raise
-        on a short write: a load cannot notice it in a padded file.
+        """Write device data to a file of at least `min_file_size` bytes. Raise
+        on a short write: in a padded file it reads back as zeros.
 
         Returns:
             The bytes written without padding, or zero if the file was skipped.
+
         """
 
     @abstractmethod

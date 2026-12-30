@@ -87,16 +87,16 @@ class FSOffloadingSpec(OffloadingSpec):
         self.enable_kv_events = get_bool_option(
             self.extra_config, "enable_kv_events", False
         )
-        # The FS tier reads whole CPU rows and deletes shorter files. Only a file
-        # with all KV of a chunk is padded to the row: the tier must not load a
-        # file with one rank's part.
+        # The `fs` secondary tier reads whole CPU rows and deletes shorter files.
+        # Only a file with all KV of a chunk is padded to the row: the tier must
+        # not load a file with one rank's part.
         self.min_file_size = 0
         if config.replicated_layout or config.parallel.world_size == 1:
             self.min_file_size = round_up(
                 config.worker_kv_bytes_per_block * self.blocks_per_chunk,
                 SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
             )
-        # Same naming as the FS secondary tier, so either can read the other's
+        # Same naming as the `fs` secondary tier, so either can read the other's
         # files (with one rank, or KV replicated across ranks).
         self.file_mapper = FileMapper.from_offloading_spec(
             root_dir=self.root_dir,
