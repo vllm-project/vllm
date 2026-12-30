@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 import pytest
 
 from tests.v1.kv_connector.unit.utils import occupy_free_blocks
-from vllm.config import VllmConfig
+from vllm.config import MultiModalConfig, VllmConfig
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -157,9 +157,14 @@ def test_gate_disabled_without_connector():
 @pytest.mark.parametrize("scheduling_policy", ["fcfs", "priority"])
 def test_preemption_drains_recomputable_victim(scheduling_policy):
     # Model one in-flight batch on a PD consumer, including on CPU.
-    with patch.object(VllmConfig, "max_concurrent_batches", new=2):
+    with patch.object(
+        VllmConfig,
+        "max_concurrent_batches",
+        new_callable=PropertyMock,
+        return_value=2,
+    ):
         scheduler = create_scheduler(
-            model="llava-hf/llava-1.5-7b-hf",
+            model=MODEL,
             async_scheduling=True,
             scheduling_policy=scheduling_policy,
             block_size=64,
@@ -167,6 +172,9 @@ def test_preemption_drains_recomputable_victim(scheduling_policy):
             use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
             kv_role="kv_consumer",
         )
+    scheduler.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
     (text,) = create_requests(1, num_tokens=66, max_tokens=80, req_ids=["text"])
     scheduler.add_request(text)
     mm_requests = []

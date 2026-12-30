@@ -1035,8 +1035,11 @@ class Scheduler(SchedulerInterface):
                             prefer_recomputable_victim
                             and preempted_req.request_id in num_scheduled_tokens
                         ):
-                            # Let an earlier victim's in-flight writes drain
-                            # instead of extending its fence on every step.
+                            # Keep draining scoped to recomputable-victim
+                            # preference so default PRIORITY preemption
+                            # behavior stays unchanged. Let an earlier victim's
+                            # in-flight writes drain instead of extending its
+                            # fence on every step.
                             self._draining_preemption_victim = preempted_req
                         break
 
@@ -2190,6 +2193,8 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
+        if request is self._draining_preemption_victim:
+            self._draining_preemption_victim = None
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -3761,6 +3766,8 @@ class Scheduler(SchedulerInterface):
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
+        if request is self._draining_preemption_victim:
+            self._draining_preemption_victim = None
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)

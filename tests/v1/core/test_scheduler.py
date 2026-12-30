@@ -12057,3 +12057,43 @@ def test_preemption_default_guard_keeps_tail_victim_fcfs():
     assert "text_0" in out.num_scheduled_tokens
     assert mm_req.status == RequestStatus.PREEMPTED
     assert [r.request_id for r in scheduler.running] == ["text_0"]
+
+
+def test_preemption_ec_connector_guard_keeps_tail_victim_fcfs():
+    """When an EC connector is configured, FCFS preemption keeps its standard
+    tail-victim behavior because metadata-only MM requests can reload
+    embeddings from the connector."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=4,
+        enable_prefix_caching=False,
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    assert scheduler.ec_connector is not None
+    scheduler.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
+
+    (text_req,) = create_requests(1, num_tokens=16)
+    text_req.request_id = "text_0"
+    (mm_req,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_1"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_req.request_id = "mm_1"
+
+    scheduler.add_request(text_req)
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out, ModelRunnerOutput(req_ids=["text_0"], sampled_token_ids=[[1]])
+    )
+    _add_running_metadata_only_mm_request(scheduler, mm_req)
+
+    out = scheduler.schedule()
+    assert "text_0" in out.num_scheduled_tokens
+    assert mm_req.status == RequestStatus.PREEMPTED
+    assert [r.request_id for r in scheduler.running] == ["text_0"]
