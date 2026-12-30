@@ -12,6 +12,7 @@ its num_computed_tokens then measures how much offloaded KV actually loaded.
 Expected hits: How many tokens we expect to load for different attention patterns;
 """
 
+from collections import Counter
 from unittest.mock import patch
 
 import pytest
@@ -214,25 +215,25 @@ def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
     _run(layout, prompt_chunks, expected_hit_tokens)
 
 
-def test_request_without_promotion_room_counts_once():
+def test_request_without_promotion_space_counts_once():
     """A hit larger than the CPU tier is refused until the connector asks for
     what fits. The exported counter rises once for the request."""
     get_stats = OffloadingConnector.get_kv_connector_stats
-    requests = []
+    requests = Counter()
 
     def record_requests(self):
         stats = get_stats(self)
         if stats is not None:
-            requests.append(
-                stats.reduce().get(
-                    TieringOffloadingMetrics.PROMOTION_NO_ROOM_REQUESTS, 0
+            requests.update(
+                stats.data["data"].get(
+                    TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS, {}
                 )
             )
         return stats
 
     with patch.object(OffloadingConnector, "get_kv_connector_stats", record_requests):
         _run("full", 16, CAPACITY_CHUNKS * BS)
-    assert sum(requests) == 1
+    assert requests == {("no_space",): 1}
 
 
 @pytest.mark.parametrize("prompt_chunks", [16, 24])

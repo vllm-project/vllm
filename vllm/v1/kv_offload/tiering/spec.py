@@ -252,16 +252,20 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     "primary tier could not allocate space. "
                     "DEPRECATED in v0.37.0, hidden in v0.38.0 and removed in "
                     "v0.39.0. Use "
-                    "vllm:kv_offload_tiering_promotion_no_room_requests instead."
+                    "vllm:kv_offload_tiering_promotion_failed_requests instead."
                 ),
             )
         )
-        metrics[TieringOffloadingMetrics.PROMOTION_NO_ROOM_REQUESTS] = (
+        metrics[TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS] = (
             OffloadingCounterMetadata(
                 documentation=(
-                    "Number of requests with a promotion that the primary tier "
-                    "had no space for."
+                    "Number of requests with a failed promotion, labeled by "
+                    "reason: no_space if the primary tier had no space for it, "
+                    "transfer_error if its transfer failed. A request counts "
+                    "once per reason, and so does each lookup or fetch of a "
+                    "P2P peer."
                 ),
+                labelnames=("reason",),
             )
         )
         metrics[TieringOffloadingMetrics.PRIMARY_WRITE_USAGE_PERC] = (

@@ -1767,17 +1767,18 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(second, [16, 32, 48], other) is None
         assert self.manager.commit_hits(second[:2], [16, 32], other) is not None
 
-    def test_request_without_promotion_room_counts_once(self, manager_setup):
-        """A request whose promotions have no room counts once, however often it
-        asks and also if admitted ones lose their room later. One that only waits
+    def test_request_without_promotion_space_counts_once(self, manager_setup):
+        """A request whose promotions have no space counts once, however often it
+        asks and also if admitted ones lose their space later. One that only waits
         on another request's promotions does not count."""
+        failed_requests = TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS
 
         def take_counters() -> tuple[float, float]:
-            """Requests without room and admitted promotions that lost theirs."""
+            """Requests without space and admitted promotions that lost theirs."""
             stats = self.manager.get_stats()
             values = {} if stats is None else flatten_stats(stats)
             return (
-                values.get(TieringOffloadingMetrics.PROMOTION_NO_ROOM_REQUESTS, 0),
+                values.get(f"{failed_requests}:{('no_space',)}", 0),
                 values.get(TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES, 0),
             )
 
@@ -1795,7 +1796,7 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(secondary, positions, _CTX) is None
         assert self.manager.commit_hits(secondary, positions, _CTX) is None
         assert self.manager.commit_hits(secondary[:3], positions[:3], _CTX) is not None
-        # The three queued promotions leave room for two more.
+        # The three queued promotions leave space for two more.
         assert self.manager.commit_hits(secondary[3:], positions[3:], late) is None
         # Neither a set that fits nor one that never does needs its own promotion,
         # also if no tier has one of its keys.
