@@ -92,7 +92,7 @@ parquet = { version = "59.2.0", default-features = false, features = ["json", "s
 paste = "1.0.15"
 pcre2 = "0.2.11"
 pin-project-lite = "0.2.17"
-prometheus-client = "0.24.0"
+prometheus-client = "0.26.0"
 prost = "0.14.3"
 prost-types = "0.14.3"
 protox = "0.10.0"

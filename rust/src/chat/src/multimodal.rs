@@ -63,7 +63,7 @@ mod video;
 use self::expand::{expand_prompt_token_ids, replacement_range};
 pub use self::input::{MultimodalInput, RawMedia, RawMediaAtPlaceholder};
 pub(crate) use self::models::register_builtin;
-pub use self::registry::MultimodalRegistry;
+pub use self::registry::{MultimodalOverrides, MultimodalRegistry};
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 use self::tracker::{AsyncMultiModalTracker, RawMediaInput, TrackedRawMedia};
@@ -711,12 +711,14 @@ impl MultimodalModelInfo {
         media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
+        let overrides = registry.overrides(&context.metadata());
         let (image, video) = Self::resolve_vision_lanes(
             &context,
             model_spec,
             preprocessor_config,
             video_preprocessor_config,
             registry,
+            &overrides,
         )?;
         let audio = Self::resolve_audio_lane(&context, model_spec, &audio_preprocessor_config)?;
 
@@ -804,14 +806,14 @@ impl MultimodalModelInfo {
             .map(|modality| {
                 let limit = (limit_mm_per_prompt.get(&modality))
                     .and_then(MmLimitSpec::count)
-                    .or_else(|| registry.default_item_limit(&context.metadata(), modality))
+                    .or_else(|| overrides.default_item_limits.get(&modality).copied())
                     .unwrap_or(DEFAULT_MM_ITEMS_PER_PROMPT);
                 (modality, limit)
             })
             .collect();
 
         Ok(Some(Self {
-            splits_prompt_at_images: registry.splits_prompt_at_images(&context.metadata()),
+            splits_prompt_at_images: overrides.split_prompt_at_images,
             context,
             placeholder_token_ids,
             image,
@@ -847,6 +849,7 @@ impl MultimodalModelInfo {
         preprocessor_config: PreProcessorConfig,
         video_preprocessor_config: PreProcessorConfig,
         registry: &MultimodalRegistry,
+        overrides: &MultimodalOverrides,
     ) -> Result<(Option<VisionModalitySupport>, Option<VisionModalitySupport>)> {
         // Warn and disable the modality if the placeholder resolution fails.
         let resolve_placeholder =
@@ -868,8 +871,7 @@ impl MultimodalModelInfo {
                 .resolve_vision_processor(raw_spec, &preprocessor_config, Modality::Image)?
                 .map(|processor| VisionModalitySupport {
                     spec: ResolvedMultimodalSpec {
-                        separate_items: registry
-                            .preprocesses_images_separately(&context.metadata()),
+                        separate_items: overrides.separate_images,
                         expands_by_size: registry.image_expansion_by_size.contains(raw_spec.name()),
                         ..ResolvedMultimodalSpec::new(raw_spec, Modality::Image)
                     },
@@ -883,7 +885,7 @@ impl MultimodalModelInfo {
 
         let video = if let Some(mut placeholder) = resolve_placeholder(Modality::Video) {
             placeholder.wrapped_marker_token_ids =
-                registry.video_wrapper(&context.metadata()).map(|(start, end)| {
+                overrides.video_wrapper(&context.metadata()).map(|(start, end)| {
                     [&[start], placeholder.marker_token_ids.as_slice(), &[end]].concat()
                 });
             // Placeholder expansion attributes marker sequences to modalities,
@@ -905,7 +907,7 @@ impl MultimodalModelInfo {
                     )?
                     .map(|processor| VisionModalitySupport {
                         spec: ResolvedMultimodalSpec {
-                            renamed_metadata: registry.renamed_video_metadata(&context.metadata()),
+                            renamed_metadata: overrides.renamed_video_metadata.clone(),
                             ..ResolvedMultimodalSpec::new(raw_spec, Modality::Video)
                         },
                         placeholder,
