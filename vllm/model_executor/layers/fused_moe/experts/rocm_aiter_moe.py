@@ -734,6 +734,10 @@ class AiterUnquantizedExperts(AiterExperts):
     _AITER_QUANT_TYPE = AiterQuantType.NO
 
     @staticmethod
+    def _supports_batch_invariance() -> bool:
+        return rocm_aiter_ops.fused_moe_is_batch_invariant(AiterQuantType.NO)
+
+    @staticmethod
     def is_supported_config(
         cls, moe_config, weight_key, activation_key, activation_format
     ):

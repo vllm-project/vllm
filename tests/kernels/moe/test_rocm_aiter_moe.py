@@ -2389,3 +2389,23 @@ def test_aiter_moe_alignment_rule_holds_across_block_m(intermediate, num_tokens)
         intermediate % alignment == 0
     )
     assert _aiter_accepts_intermediate(padded, num_tokens)
+
+
+@pytest.mark.skipif(not on_gfx942(), reason="gfx942-only AITER mode")
+@pytest.mark.parametrize("aiter_has_mode", [False, True])
+def test_aiter_unquantized_moe_batch_invariance_follows_aiter(
+    aiter_has_mode: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """The unquantized AITER experts report batch-invariance support only
+    when the installed AITER has the bf16 mode; otherwise Triton serves."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterUnquantizedExperts,
+    )
+
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "fused_moe_has_bf16_batch_invariant_mode",
+        classmethod(lambda cls: aiter_has_mode),
+    )
+    assert AiterUnquantizedExperts._supports_batch_invariance() is aiter_has_mode

@@ -444,6 +444,12 @@ def _rocm_aiter_fused_moe_impl(
     ):
         # AITER raises NotImplementedError for what this mode does not cover.
         extra_kwargs["deterministic"] = True
+        if int(quant_method) == 0:
+            # The mode only accepts the preshuffled weight layout. Unquantized
+            # weights are stored that way after loading but, unlike FP8
+            # weights, do not carry the tag.
+            w1.is_shuffled = True
+            w2.is_shuffled = True
 
     return fused_moe(
         hidden_states,
@@ -3393,20 +3399,41 @@ class rocm_aiter_ops:
         return hasattr(fused_moe_module, "_check_deterministic_fp8_supported")
 
     @classmethod
+    @if_aiter_supported
+    @functools.cache
+    def fused_moe_has_bf16_batch_invariant_mode(cls) -> bool:
+        """Probe whether AITER's fused MoE has a batch-invariant mode for
+        unquantized bf16 weights.
+
+        Added in https://github.com/ROCm/aiter/pull/10041 (after v0.1.34). AITER
+        has no public probe for this, so look for the mode's own check.
+        """
+        try:
+            import importlib
+
+            fused_moe_module = importlib.import_module("aiter.fused_moe")
+        except ImportError:
+            return False
+        return hasattr(fused_moe_module, "_check_deterministic_bf16_supported")
+
+    @classmethod
     def fused_moe_is_batch_invariant(cls, quant_method: int) -> bool:
         """Whether AITER's fused MoE is batch invariant, with `deterministic=True`,
         for weights of this `aiter.QuantType` on this GPU.
 
-        gfx942 only: FP8 weights with one scale per 128x128 block or per output
-        channel.
+        gfx942 only: unquantized bf16 weights, and FP8 weights with one scale
+        per 128x128 block or per output channel.
         """
         from vllm.platforms.rocm import on_gfx942
 
+        if not on_gfx942():
+            return False
+        # QuantType: No.
+        if int(quant_method) == 0:
+            return bool(cls.fused_moe_has_bf16_batch_invariant_mode())
         # QuantType: per_Token, per_1x128, per_128x128.
-        return (
-            on_gfx942()
-            and int(quant_method) in (2, 4, 5)
-            and bool(cls.fused_moe_has_fp8_batch_invariant_mode())
+        return int(quant_method) in (2, 4, 5) and bool(
+            cls.fused_moe_has_fp8_batch_invariant_mode()
         )
 
     @classmethod
