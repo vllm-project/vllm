@@ -2416,6 +2416,60 @@ def test_rust_lookup_partition_matches_python_prefix_lookup_groups():
     assert rs_res == ((48, 32), 32, 48)
 
 
+class _FailingHashList:
+    def __init__(self, hashes: list[BlockHash]) -> None:
+        self._hashes = hashes
+        self._reads = 0
+
+    def __len__(self) -> int:
+        return len(self._hashes)
+
+    def __getitem__(self, idx: int) -> BlockHash:
+        self._reads += 1
+        if self._reads == 2:
+            raise RuntimeError("forced hash read failure")
+        return self._hashes[idx]
+
+
+@pytest.mark.parametrize("on_free", [False, True])
+def test_failed_retained_cache_preserves_blocks_and_discards_events(on_free):
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    cfg = _make_hybrid_kv_cache_config(16, 16, ["full", "mamba", "mamba"])
+    cfg.prefix_cache_retention_interval = 0
+    mgr = RustKVCacheManager(
+        cfg,
+        max_model_len=256,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_kv_cache_events=True,
+    )
+    initial_free = mgr.get_num_free_blocks()
+    req = make_request("req", list(range(16)), 16, sha256)
+    req.append_output_token_ids(list(range(16, 32)))
+    assert mgr.allocate_slots(req, 32, delay_cache_blocks=True) is not None
+    req.num_computed_tokens = 32
+    blocks = mgr.get_block_ids(req.request_id)
+    hashes = req.block_hashes
+    req.block_hashes = _FailingHashList(hashes)  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="forced hash read failure"):
+        if on_free:
+            mgr.free(req)
+        else:
+            mgr.cache_retained_blocks(req)
+    assert mgr.get_block_ids(req.request_id) == blocks
+
+    other = make_request("other", list(range(100, 132)), 16, sha256)
+    assert mgr.allocate_slots(other, 32, delay_cache_blocks=True) is not None
+    assert mgr.take_events() == []
+
+    req.block_hashes = hashes
+    mgr.free(req)
+    mgr.free(other)
+    assert mgr.get_num_free_blocks() == initial_free
+    assert mgr.reset_prefix_cache()
+
+
 def test_rust_failed_cache_does_not_misattribute_events_to_next_request():
     """A2 regression: an error mid-caching must not leave uncommitted Stored
     events in Rust to be emitted under a subsequent request."""
@@ -2442,20 +2496,6 @@ def test_rust_failed_cache_does_not_misattribute_events_to_next_request():
         enable_caching=True,
         enable_kv_cache_events=True,
     )
-
-    class _FailingHashList:
-        def __init__(self, hashes: list[BlockHash]) -> None:
-            self._hashes = hashes
-            self._reads = 0
-
-        def __len__(self) -> int:
-            return len(self._hashes)
-
-        def __getitem__(self, idx: int) -> BlockHash:
-            self._reads += 1
-            if self._reads == 2:
-                raise RuntimeError("forced hash read failure")
-            return self._hashes[idx]
 
     req_a = make_request("req_a", list(range(16)), 16, sha256)
     req_a.block_hashes = _FailingHashList(req_a.block_hashes)  # type: ignore[assignment]

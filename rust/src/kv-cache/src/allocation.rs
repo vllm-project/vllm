@@ -203,15 +203,14 @@ impl KVCacheCoordinator {
             return Ok(outcome);
         }
 
-        let event_checkpoint = self.pool.raw_events_len();
-        let cache_res: Result<()> = (|| {
-            if self.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
-                let block_hashes = if self.config.enable_caching {
+        self.with_stored_events(|coord| {
+            if coord.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
+                let block_hashes = if coord.config.enable_caching {
                     Some(request.block_hashes()?)
                 } else {
                     None
                 };
-                self.prepare_prefill_checkpoints(
+                coord.prepare_prefill_checkpoints(
                     outputs,
                     req_id,
                     request_id,
@@ -223,8 +222,8 @@ impl KVCacheCoordinator {
                 )?;
             }
 
-            if self.config.enable_caching
-                && self.needs_caching(
+            if coord.config.enable_caching
+                && coord.needs_caching(
                     req_id,
                     num_tokens_main_model,
                     processed_computed_tokens,
@@ -235,15 +234,15 @@ impl KVCacheCoordinator {
                 if num_tokens_to_cache > 0 {
                     let shared_prefix_boundary = if let Some(shared) = cached_shared_boundary {
                         shared
-                    } else if self.has_mamba_prefix_cached
-                        || self.config.retention_interval.is_some()
+                    } else if coord.has_mamba_prefix_cached
+                        || coord.config.retention_interval.is_some()
                     {
                         request.shared_prefix_boundary()?
                     } else {
                         0
                     };
                     let block_hashes = request.block_hashes()?;
-                    self.cache_blocks_by_id(
+                    coord.cache_blocks_by_id(
                         outputs,
                         req_id,
                         request_id,
@@ -256,11 +255,7 @@ impl KVCacheCoordinator {
                 }
             }
             Ok(())
-        })();
-        if let Err(err) = cache_res {
-            self.pool.drop_stored_events_since(event_checkpoint);
-            return Err(err);
-        }
+        })?;
         Ok(outcome)
     }
 }

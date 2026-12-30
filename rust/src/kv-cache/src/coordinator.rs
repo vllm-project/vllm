@@ -701,6 +701,15 @@ impl KVCacheCoordinator {
         })
     }
 
+    // Stored events borrow their request context from the caller at drain time.
+    pub(crate) fn with_stored_events<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let checkpoint = self.pool.raw_events_len();
+        operation(self).inspect_err(|_| self.pool.drop_stored_events_since(checkpoint))
+    }
+
     pub(crate) fn cache_blocks_by_id(
         &mut self,
         outputs: &mut StepOutputs,
@@ -736,12 +745,8 @@ impl KVCacheCoordinator {
             req_num_computed_tokens,
             reachable_boundaries: &boundaries_buf[..boundaries_len],
         };
-        let event_checkpoint = self.pool.raw_events_len();
         for mgr in &mut self.managers {
-            if let Err(err) = mgr.cache_blocks(&mut self.pool, outputs, &self.config, &ctx) {
-                self.pool.drop_stored_events_since(event_checkpoint);
-                return Err(err);
-            }
+            mgr.cache_blocks(&mut self.pool, outputs, &self.config, &ctx)?;
         }
         Ok(())
     }
@@ -763,16 +768,18 @@ impl KVCacheCoordinator {
             .req_ids
             .get(request_id)
             .ok_or_else(|| KVCacheError::unknown_request(request_id))?;
-        self.cache_blocks_by_id(
-            outputs,
-            req_id,
-            request_id,
-            block_hashes,
-            num_tokens,
-            num_prompt_tokens,
-            shared_prefix_boundary,
-            req_num_computed_tokens,
-        )
+        self.with_stored_events(|coord| {
+            coord.cache_blocks_by_id(
+                outputs,
+                req_id,
+                request_id,
+                block_hashes,
+                num_tokens,
+                num_prompt_tokens,
+                shared_prefix_boundary,
+                req_num_computed_tokens,
+            )
+        })
     }
 
     fn build_free_context<'a>(
@@ -879,10 +886,12 @@ impl KVCacheCoordinator {
             0,
             false,
         )?;
-        for mgr in &mut self.managers {
-            mgr.cache_retained_blocks(&mut self.pool, &self.config, &ctx)?;
-        }
-        Ok(())
+        self.with_stored_events(|coord| {
+            for mgr in &mut coord.managers {
+                mgr.cache_retained_blocks(&mut coord.pool, &coord.config, &ctx)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn free(
@@ -929,17 +938,15 @@ impl KVCacheCoordinator {
             shared_prefix_boundary,
             is_finished_normally,
         )?;
-        let event_checkpoint = self.pool.raw_events_len();
-        let mut tables = Vec::with_capacity(self.managers.len());
-        for mgr in &mut self.managers {
-            if let Err(err) = mgr.cache_blocks_on_free(&mut self.pool, outputs, &self.config, &ctx)
-            {
-                self.pool.drop_stored_events_since(event_checkpoint);
-                return Err(err);
+        // Keep every table attached until all fallible cache operations succeed.
+        self.with_stored_events(|coord| {
+            for mgr in &mut coord.managers {
+                mgr.cache_blocks_on_free(&mut coord.pool, outputs, &coord.config, &ctx)?;
             }
-            tables.push(mgr.pop_blocks_for_free(req_id));
-        }
-        // Only unmap and recycle ReqId after all managers have succeeded.
+            Ok(())
+        })?;
+        let tables: Vec<_> =
+            self.managers.iter_mut().map(|mgr| mgr.pop_blocks_for_free(req_id)).collect();
         self.req_ids.remove(request_id);
         Ok(self.order_blocks_for_free(&tables))
     }

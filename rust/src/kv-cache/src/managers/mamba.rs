@@ -249,8 +249,6 @@ impl MambaManager {
         let Some(state) = self.requests.get_mut(&ctx.req_id) else {
             return Ok(());
         };
-        let hit_hash = state.req_hit.take();
-        let tip = state.req_tip.take();
         if !ctx.is_finished_normally {
             return Ok(());
         }
@@ -265,6 +263,8 @@ impl MambaManager {
         } else {
             None
         };
+        let hit_hash = state.req_hit.take();
+        let tip = state.req_tip.take();
         if let Some(jh) = &junction_hash {
             self.tips.remove(jh);
         }
