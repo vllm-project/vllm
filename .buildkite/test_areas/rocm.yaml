@@ -1,0 +1,21 @@
+group: ROCm
+depends_on:
+  - image-build-amd
+steps:
+- label: ":amd: (Strix Halo) [Nightly] Smoke"
+  key: amd-smoke-strix-halo
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 20
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/envs.py
+  - vllm/logger.py
+  - vllm/platforms/
+  - vllm/plugins/
+  - vllm/utils/
+  - examples/basic/offline_inference/generate.py
+  commands:
+  - python3 examples/basic/offline_inference/generate.py --model Qwen/Qwen3-0.6B --gpu-memory-utilization 0.6
