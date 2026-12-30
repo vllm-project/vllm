@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from unittest.mock import MagicMock
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import load_file
 from torch import nn
 
+from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.lora.layers import (
@@ -27,11 +29,13 @@ from vllm.lora.model_manager import (
     LoRAMapping,
     LoRAModelManager,
     LRUCacheLoRAModelManager,
+    from_layer,
 )
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 from vllm.model_executor.layers.fused_moe import GateLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.platforms import current_platform
 
@@ -376,6 +380,62 @@ def test_dedup_shared_module_across_paths(
     assert f"moe.runner.{alias_name}" not in manager.modules
 
 
+def test_alias_held_by_a_wrapped_runner(
+    default_vllm_config, dist_init, dummy_model, monkeypatch
+):
+    """When LoRA wraps the MoE runner that holds an alias, the alias must be
+    rewired on the runner the wrapper forwards to, not on the wrapper: the
+    runner's forward reads its own attribute, so it would bypass LoRA."""
+
+    class _Runner(nn.Module):
+        def __init__(self, gate: nn.Module):
+            super().__init__()
+            self.moe_config = replace(make_dummy_moe_config(), is_lora_enabled=True)
+            self.gate = gate
+
+    class _RunnerWithLoRA(BaseLayerWithLoRA):
+        def __init__(self, base_layer: nn.Module):
+            super().__init__()
+            self.base_layer = base_layer
+
+        def set_mapping(self, punica_wrapper) -> None:
+            pass
+
+    class _Block(nn.Module):
+        def __init__(self, gate: nn.Module):
+            super().__init__()
+            self.gate = gate
+            self.runner = _Runner(gate)
+
+    def wrap_runner(layer, *args, **kwargs):
+        if isinstance(layer, _Runner):
+            return _RunnerWithLoRA(layer)
+        return from_layer(layer, *args, **kwargs)
+
+    monkeypatch.setattr("vllm.lora.model_manager.MoERunner", _Runner)
+    monkeypatch.setattr("vllm.lora.model_manager.from_layer", wrap_runner)
+    model = dummy_model
+    model.add_module("moe", _Block(ReplicatedLinear(10, 4, bias=False)))
+
+    manager = LoRAModelManager(
+        model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=8, max_cpu_loras=8, max_loras=8, lora_dtype=DEFAULT_DTYPE
+        ),
+        torch.device(DEVICES[0]),
+        default_vllm_config,
+    )
+
+    canonical = manager.model.get_submodule("moe.gate")
+    runner = manager.model.get_submodule("moe.runner")
+    assert isinstance(canonical, ReplicatedLinearWithLoRA)
+    assert isinstance(runner, _RunnerWithLoRA)
+    assert runner.base_layer.gate is canonical
+
+
 def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):
     """The dedup logic must NOT collapse `lm_head` even when it is reachable
     from another attribute path (tied-embedding models do
@@ -416,6 +476,48 @@ def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):
         manager.model.get_submodule("logits_processor"), LogitsProcessorWithLoRA
     )
     assert "lm_head" in manager.modules
+
+
+@pytest.mark.parametrize("target_modules", [["lm_head"], ["dense1", "lm_head"], None])
+def test_dummy_lora_covers_lm_head(
+    default_vllm_config, dist_init, dummy_model, target_modules
+):
+    """The warmup dummy LoRA must include lm_head. Its LoRA wrapper is
+    registered as `lm_head` but mounted at `logits_processor`, so it is not
+    found by walking the module tree. With an lm_head-only target the dummy
+    LoRA was empty and adding it raised StopIteration.
+    """
+    from vllm.lora.layers import LogitsProcessorWithLoRA
+
+    rank = 8
+    manager = LoRAModelManager(
+        dummy_model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=rank,
+            max_cpu_loras=8,
+            max_loras=8,
+            lora_dtype=DEFAULT_DTYPE,
+            target_modules=target_modules,
+            enable_embedding_modules=target_modules is None,
+        ),
+        torch.device(DEVICES[0]),
+        default_vllm_config,
+    )
+    lm_head = manager.modules["lm_head"]
+    assert isinstance(lm_head, LogitsProcessorWithLoRA)
+
+    dummy = manager.create_dummy_lora(1, rank, EMBEDDING_MODULES)
+
+    assert set(dummy.loras) == set(manager.modules)
+    lm_head_lora = dummy.loras["lm_head"]
+    assert lm_head_lora.lora_a.shape == (rank, lm_head.lora_a_stacked[0].shape[-1])
+    assert lm_head_lora.lora_b.shape == (lm_head.lora_b_stacked[0].shape[-2], rank)
+
+    assert manager.add_adapter(dummy)
+    assert manager.activate_adapter(1)
 
 
 def test_skip_unsupported_matched_modules(default_vllm_config, dist_init, dummy_model):
@@ -542,12 +644,21 @@ def test_pin_memory_for_packed_lora(count_pins, v_only):
     assert len(count_pins) == 2 * sum(t is not None for t in subloras)
 
 
-def test_3d_moe_lora_pinned_once(count_pins):
-    num_experts, rank = 2, 4
-    module = MagicMock(spec=FusedMoE3DWithLoRA)
-    module.w13_lora_a_stacked = (torch.zeros(1, num_experts, rank, 8),)
-    module.global_num_experts = num_experts
-    module.ep_rank = 0
+@pytest.mark.parametrize(
+    ("num_experts", "ep_size", "ep_rank", "local_experts"),
+    [(2, 1, 0, slice(0, 2)), (5, 2, 1, slice(3, 5))],
+)
+def test_3d_moe_lora_pinned_once(
+    count_pins, num_experts, ep_size, ep_rank, local_experts
+):
+    rank = 4
+    module = FusedMoE3DWithLoRA.__new__(FusedMoE3DWithLoRA)
+    nn.Module.__init__(module)
+    module.moe_config = SimpleNamespace(
+        num_experts=num_experts,
+        moe_parallel_config=SimpleNamespace(ep_rank=ep_rank, ep_size=ep_size),
+    )
+    module.w13_lora_a_stacked = (torch.zeros(1, 2, rank, 8),)
 
     gate_up = LoRALayerWeights(
         "experts.base_layer",
@@ -564,11 +675,17 @@ def test_3d_moe_lora_pinned_once(count_pins):
         torch.randn(8, rank * num_experts),
     )
     lora_model = LoRAModel(1, rank, {"experts.base_layer": gate_up, "experts": down})
+    expected_gate_a = gate_up.lora_a.reshape(num_experts, rank, 8)[local_experts]
+    expected_down_b = down.lora_b.reshape(8, rank, num_experts)[
+        ..., local_experts
+    ].permute(2, 0, 1)
 
     _bare_manager(modules={"experts": module})._create_merged_loras_inplace(lora_model)
 
     assert list(lora_model.loras) == ["experts"]
     assert len(count_pins) == 4
+    torch.testing.assert_close(lora_model.loras["experts"].lora_a[0], expected_gate_a)
+    torch.testing.assert_close(lora_model.loras["experts"].lora_b[1], expected_down_b)
 
 
 @pytest.mark.parametrize("ep_size", [1, 2, 3])
@@ -586,8 +703,7 @@ def test_dummy_3d_moe_lora_is_sized_by_global_experts(ep_size):
             self.w13_lora_a_stacked = (torch.zeros(1, local, rank, 8),)
             self.global_num_experts = global_experts
 
-    manager = _bare_manager()
-    manager.model = nn.ModuleDict({"experts": FusedMoE3DWithLoRA()})
+    manager = _bare_manager(modules={"experts": FusedMoE3DWithLoRA()})
     manager.supported_lora_modules = ["experts"]
     manager._match_target_modules = lambda name: True
     manager._get_punica_wrapper = lambda name: object()
@@ -795,8 +911,10 @@ def test_lru_lora_model_manager(default_vllm_config, dist_init, dummy_model, dev
     assert manager.lora_index_to_id[0] == 1
     assert manager.lora_index_to_id[1] == 2
 
-    # Add over capacity
+    # Checking membership must leave adapter 1 first in line for eviction.
+    assert manager.has_adapter(1)
     assert manager.add_adapter(model_lora3)
+    assert not manager.has_adapter(1)
     assert manager.add_adapter(model_lora4)
     assert manager.activate_adapter(3)
     assert manager.activate_adapter(4)

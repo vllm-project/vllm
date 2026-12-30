@@ -155,20 +155,37 @@ def _merge_embeds(
             transformers.BatchFeature(data_merged),
             {},
         )
-        parsed_fields = {key: parsed_configs[key].field for key in first_keys}
+        parsed_fields = {
+            key: parsed_configs[key].field for key in first_keys & parsed_configs.keys()
+        }
         keys_to_update = [
             key
-            for key in first_keys
+            for key, field in parsed_fields.items()
             if (
-                fields[key] != parsed_fields[key]
+                fields[key] != field
                 and not isinstance(fields[key], _BatchedSingleItemField)
             )
         ]
 
         for key in keys_to_update:
-            data_merged[key] = parsed_fields[key]._reduce_data(
+            field = parsed_fields[key]
+            data_merged[key] = field._reduce_data(
                 [item[key] for item in data_items], pin_memory=False
             )
+            # Concatenation hides per-item sizes, so check them against the
+            # metadata-derived slices.
+            if isinstance(field, MultiModalFlatField) and field.slices:
+                slices = [
+                    s if isinstance(s, slice) else s[field.dim] for s in field.slices
+                ]
+                if [s.stop - s.start for s in slices] != [
+                    item[key].shape[field.dim] for item in data_items
+                ]:
+                    raise VLLMValidationError(
+                        f"Each item's {key} must match the size given by its metadata."
+                    )
+    except VLLMValidationError:
+        raise
     except Exception:
         logger.exception(
             "Error when parsing merged embeddings. "
@@ -234,11 +251,13 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         self,
         model_config: ModelConfig,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        mm_processor: BaseMultiModalProcessor | None = None,
     ):
         super().__init__()
 
         self._model_config = model_config
         self._media_io_kwargs = media_io_kwargs
+        self._mm_processor = mm_processor
 
         self._items_by_modality = defaultdict[str, list[_T]](list)
         # Track original modality for each vision_chunk item (image or video)
@@ -291,7 +310,10 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         return MULTIMODAL_REGISTRY
 
     @cached_property
-    def mm_processor(self):
+    def mm_processor(self) -> BaseMultiModalProcessor:
+        # Renderers pass their own processor so that none is built for each request
+        if self._mm_processor is not None:
+            return self._mm_processor
         return self.mm_registry.create_processor(self.model_config)
 
     @property
@@ -326,7 +348,12 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         else:
             self._items_by_modality[original_modality].append(item)
 
-        return self.model_cls.get_placeholder_str(modality, num_items)
+        placeholder = self.model_cls.get_placeholder_str(modality, num_items)
+        if placeholder is None:
+            placeholder = self.mm_processor.info.get_placeholder_str(
+                modality, num_items
+            )
+        return placeholder
 
     def _validate_add(self, modality: ModalityStr) -> tuple[str, str, bool, int] | None:
         """Validate that one more item of the modality can be tracked."""

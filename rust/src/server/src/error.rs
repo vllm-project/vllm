@@ -2,15 +2,18 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
-use axum::Json;
 use axum::extract::rejection::{BytesRejection, FailedToBufferBody, JsonRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use regex::Regex;
 use thiserror_ext::{AsReport as _, Construct, Macro};
 use vllm_engine_core_client::protocol::output::RequestError;
 
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
+use crate::utils::Json;
+use crate::utils::json::path_segments;
 
 /// Small OpenAI-style error family used by the minimal HTTP layer.
 #[derive(Debug, Construct, Macro)]
@@ -72,9 +75,18 @@ impl ApiError {
         }
     }
 
-    /// Convert this error into the vLLM JSON error payload: `type` names the
-    /// error class as the Python frontend does, and `code` is the HTTP status.
+    /// Convert this error into the vLLM JSON error payload sent to clients:
+    /// `type` names the error class as the Python frontend does, `code` is the
+    /// HTTP status, and the message goes through [`sanitize_message`].
     pub fn to_error_response(&self) -> ErrorResponse {
+        let mut response = self.to_unsanitized_error_response();
+        response.error.message = sanitize_message(&response.error.message);
+        response
+    }
+
+    /// [`Self::to_error_response`] without [`sanitize_message`], for server
+    /// logs only.
+    pub fn to_unsanitized_error_response(&self) -> ErrorResponse {
         let (error_type, message, param) = match self {
             Self::InvalidRequest { message, param } => (
                 "BadRequestError",
@@ -126,6 +138,33 @@ impl ApiError {
     }
 }
 
+/// Strip memory addresses, traceback frames and file paths from an error
+/// message sent to clients, with the patterns of Python's `sanitize_message`
+/// in `vllm/entrypoints/serve/exception_handling/utils.py`.
+///
+/// Errors pass through every layer unredacted, the gRPC hop to a remote worker
+/// included; this is the one place that decides what a client sees, for
+/// local and remote errors alike.
+pub fn sanitize_message(message: &str) -> String {
+    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" at 0x[0-9a-fA-F]+>").unwrap());
+    static TRACEBACK_FRAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\n?\s*File "[^"]+", line \d+, in \S+(\n\s+.*)?"#).unwrap());
+    static SYSTEM_PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"/(?:home|usr|opt|var|tmp|root|lib|mnt|srv)(?:/[\w.\-]+)+").unwrap()
+    });
+    // Python makes the repeated group atomic to bound backtracking; this
+    // engine runs in linear time, and the group matches the same text either
+    // way, since a segment can only end where `/` or `.` follows.
+    static FILE_PATH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:/[\w\-]+)+/[\w\-]+\.\w+").unwrap());
+
+    let message = ADDRESS.replace_all(message, ">");
+    let message = TRACEBACK_FRAME.replace_all(&message, "");
+    let message = SYSTEM_PATH.replace_all(&message, "<path>");
+    let message = FILE_PATH.replace_all(&message, "<path>");
+    message.trim().to_string()
+}
+
 /// Bound the client-supplied model name echoed in an error message to 256
 /// characters, like Python.
 fn truncate_echoed_model(model: &str) -> Cow<'_, str> {
@@ -141,13 +180,9 @@ impl From<JsonRejection> for ApiError {
         if exceeds_body_limit(&error) {
             return Self::payload_too_large(error.body_text());
         }
-        // Axum deserializes JSON bodies through `serde_path_to_error`. Report
-        // the failing path as `body.<path>` on schema/type mismatches (like
-        // FastAPI's `loc`), while keeping syntax/EOF/content-type errors unset.
-        let param = matches!(&error, JsonRejection::JsonDataError(_))
-            .then(|| serde_rejection_param::<serde_json::Error>("body", &error))
-            .flatten();
-        Self::json_parse_error(error.body_text(), param)
+        // `crate::utils::Json` deserializes bodies itself, so this is a
+        // missing JSON content type or a body that could not be buffered.
+        Self::json_parse_error(error.body_text(), None)
     }
 }
 
@@ -180,44 +215,22 @@ fn exceeds_body_limit(error: &JsonRejection) -> bool {
 
 /// Extract a FastAPI-style `<prefix>.<path>` parameter name from an Axum
 /// rejection wrapping `serde_path_to_error::Error<E>`.
-///
-/// Note: because Serde buffers `#[serde(flatten)]` fields before deserializing
-/// the flattened struct, `serde_path_to_error` reports the path up to the
-/// enclosing struct (or `None` when flattened at the root).
 fn serde_rejection_param<E: std::error::Error + 'static>(
     prefix: &str,
     error: &(dyn std::error::Error + 'static),
 ) -> Option<String> {
-    use std::fmt::Write as _;
-
-    use serde_path_to_error::Segment;
-
     let path = std::iter::successors(Some(error), |error| error.source())
         .find_map(|error| error.downcast_ref::<serde_path_to_error::Error<E>>())?
         .path();
-    let mut out = String::new();
-    for segment in path {
-        match segment {
-            Segment::Map { key } => {
-                let _ = write!(out, ".{key}");
-            }
-            Segment::Seq { index } => {
-                let _ = write!(out, ".{index}");
-            }
-            // Skip Rust enum variant names and unknown placeholders so
-            // internal type names do not leak into `param`.
-            Segment::Enum { .. } | Segment::Unknown => {}
-        }
-    }
+    let out: String = path_segments(path).map(|segment| format!(".{segment}")).collect();
     (!out.is_empty()).then(|| format!("{prefix}{out}"))
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = self.to_error_response();
-        let mut response = (self.status_code(), Json(body.clone())).into_response();
-        // For `--log-error-stack`.
-        response.extensions_mut().insert(body);
+        let mut response = (self.status_code(), Json(self.to_error_response())).into_response();
+        // For `--log-error-stack`, which logs the message unsanitized.
+        response.extensions_mut().insert(self.to_unsanitized_error_response());
         response
     }
 }
@@ -298,6 +311,89 @@ mod tests {
         assert_eq!(
             message(format!("{kept}x")),
             format!("The model `{kept}...` does not exist. Valid aliases: base.")
+        );
+    }
+
+    /// The cases of Python's `test_error_sanitization.py`, plus error chains
+    /// as this server writes them; the results match Python's.
+    #[test]
+    fn sanitize_message_strips_addresses_tracebacks_and_paths() {
+        let messages = [
+            "cannot identify image file <_io.BytesIO object at 0x7a95e299e750>",
+            "<PIL.PngImagePlugin.PngImageFile image mode=RGB size=8x8 at 0x7f3c1a2b4d90>",
+            "Error processing <_io.BytesIO object at 0xdeadbeef>: invalid header",
+            "<obj at 0xaaa> and <obj at 0xbbb>",
+            "1 validation error:\n  {'type': 'list_type', 'loc': ('body', 'messages')}\n\n  File \
+             \"/usr/local/lib/python3.12/dist-packages/vllm/entrypoints/serve/utils/api_utils.py\", \
+             line 40, in create_chat_completion\n    POST /v1/chat/completions",
+            "Error in /home/user/project/vllm/server.py",
+            "Error in /app/server.py",
+            "Error in /workspace/server.py",
+            "<Request at 0x7f123> failed at /usr/local/lib/python3.12/dist-packages/vllm/server.py",
+            "failed to open /mnt/models/llama: No such file or directory (os error 2)",
+            "POST /v1/chat/completions failed",
+            "Invalid value for field 'body.messages'",
+            "No adapter found for /not/an/adapter",
+            "chat stream failed: remote error: Internal: engine failed during generation",
+        ];
+        let rendered = messages
+            .iter()
+            .map(|message| format!("{message:?}\n  => {:?}", sanitize_message(message)))
+            .join("\n");
+        expect![[r#"
+            "cannot identify image file <_io.BytesIO object at 0x7a95e299e750>"
+              => "cannot identify image file <_io.BytesIO object>"
+            "<PIL.PngImagePlugin.PngImageFile image mode=RGB size=8x8 at 0x7f3c1a2b4d90>"
+              => "<PIL.PngImagePlugin.PngImageFile image mode=RGB size=8x8>"
+            "Error processing <_io.BytesIO object at 0xdeadbeef>: invalid header"
+              => "Error processing <_io.BytesIO object>: invalid header"
+            "<obj at 0xaaa> and <obj at 0xbbb>"
+              => "<obj> and <obj>"
+            "1 validation error:\n  {'type': 'list_type', 'loc': ('body', 'messages')}\n\n  File \"/usr/local/lib/python3.12/dist-packages/vllm/entrypoints/serve/utils/api_utils.py\", line 40, in create_chat_completion\n    POST /v1/chat/completions"
+              => "1 validation error:\n  {'type': 'list_type', 'loc': ('body', 'messages')}"
+            "Error in /home/user/project/vllm/server.py"
+              => "Error in <path>"
+            "Error in /app/server.py"
+              => "Error in <path>"
+            "Error in /workspace/server.py"
+              => "Error in <path>"
+            "<Request at 0x7f123> failed at /usr/local/lib/python3.12/dist-packages/vllm/server.py"
+              => "<Request> failed at <path>"
+            "failed to open /mnt/models/llama: No such file or directory (os error 2)"
+              => "failed to open <path>: No such file or directory (os error 2)"
+            "POST /v1/chat/completions failed"
+              => "POST /v1/chat/completions failed"
+            "Invalid value for field 'body.messages'"
+              => "Invalid value for field 'body.messages'"
+            "No adapter found for /not/an/adapter"
+              => "No adapter found for /not/an/adapter"
+            "chat stream failed: remote error: Internal: engine failed during generation"
+              => "chat stream failed: remote error: Internal: engine failed during generation""#]]
+        .assert_eq(&rendered);
+    }
+
+    /// Python bounds its backtracking on slash-separated input with no file
+    /// extension (GHSA-f2g9-pmwr-xwc7); here the input passes through whole.
+    #[test]
+    fn sanitize_message_keeps_long_slash_runs() {
+        let message = "/a".repeat(50_000);
+        assert_eq!(sanitize_message(&message), message);
+    }
+
+    /// Clients get the sanitized message; `--log-error-stack` reads the
+    /// unsanitized one from the response extensions.
+    #[tokio::test]
+    async fn error_response_sanitizes_body_but_not_logged_message() {
+        let response =
+            server_error!("failed to load /mnt/models/llama/config.json: <obj at 0xdead>")
+                .into_response();
+        let logged = response.extensions().get::<ErrorResponse>().unwrap().error.message.clone();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let sent: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent.error.message, "failed to load <path>: <obj>");
+        assert_eq!(
+            logged,
+            "failed to load /mnt/models/llama/config.json: <obj at 0xdead>"
         );
     }
 
@@ -643,79 +739,5 @@ mod tests {
         assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         let response = api_error.to_error_response();
         assert!(response.error.message.starts_with("failed to submit completion request:"));
-    }
-
-    #[test]
-    fn json_rejection_reports_body_path_for_data_errors_only() {
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        struct Item {
-            count: u32,
-        }
-
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        enum Mode {
-            Nested { limit: u32 },
-        }
-
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        struct Flattened {
-            extra: Option<u32>,
-        }
-
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        struct Body {
-            required: String,
-            temperature: Option<f32>,
-            stream_interval: Option<std::num::NonZeroU32>,
-            items: Option<Vec<Item>>,
-            mode: Option<Mode>,
-            #[serde(flatten)]
-            flattened: Flattened,
-        }
-
-        let cases = [
-            (
-                r#"{"required":"ok","temperature":"hot"}"#,
-                Some("body.temperature"),
-            ),
-            (
-                r#"{"required":"ok","stream_interval":0}"#,
-                Some("body.stream_interval"),
-            ),
-            (
-                r#"{"required":"ok","items":[{"count":"bad"}]}"#,
-                Some("body.items.0.count"),
-            ),
-            (
-                r#"{"required":"ok","mode":{"Nested":{"limit":"bad"}}}"#,
-                Some("body.mode.limit"),
-            ),
-            // Root-level `#[serde(flatten)]` buffers fields in Serde before
-            // deserializing the inner struct, so no leaf path is recorded.
-            (r#"{"required":"ok","extra":"bad"}"#, None),
-            (r#"{}"#, None),
-            (r#"{"required":"ok","temperature":"#, None),
-        ];
-        for (payload, expected_param) in cases {
-            let rejection = Json::<Body>::from_bytes(payload.as_bytes()).unwrap_err();
-            let api_error = ApiError::from(rejection);
-            assert_eq!(
-                api_error.status_code(),
-                StatusCode::BAD_REQUEST,
-                "{payload}"
-            );
-            let response = api_error.to_error_response();
-            assert_eq!(response.error.error_type, "Bad Request", "{payload}");
-            assert_eq!(
-                response.error.param.as_deref(),
-                expected_param,
-                "{payload} -> {:?}",
-                response.error
-            );
-        }
     }
 }

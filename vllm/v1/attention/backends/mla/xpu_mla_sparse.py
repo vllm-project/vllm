@@ -45,10 +45,6 @@ class XPUMLASparseBackend(AttentionBackend):
         return align_blocks_to_rows(spec)
 
     @staticmethod
-    def get_metadata_cls() -> type["XPUMLASparseMetadata"]:
-        return XPUMLASparseMetadata
-
-    @staticmethod
     def get_builder_cls() -> type["XPUMLASparseMetadataBuilder"]:
         return XPUMLASparseMetadataBuilder
 
@@ -75,7 +71,7 @@ class XPUMLASparseMetadata(SparseMLACommonMetadata):
 
 class XPUMLASparseMetadataBuilder(SparseMLACommonMetadataBuilder[XPUMLASparseMetadata]):
     metadata_cls = XPUMLASparseMetadata
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
 
     def __init__(
         self,

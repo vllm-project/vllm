@@ -434,19 +434,6 @@ class ResponseTemplateToolParser(ToolParser):
         return ResponseTemplateParser
 
 
-def response_template_parser_cls(
-    split_parser_cls: type[ReasoningParser] | type[ToolParser],
-) -> type[ResponseTemplateParser] | None:
-    """The response-template parser that a registered reasoning or tool parser
-    stands for, or `None` for any other parser."""
-    if issubclass(
-        split_parser_cls,
-        (ResponseTemplateReasoningParser, ResponseTemplateToolParser),
-    ):
-        return split_parser_cls.unified_parser_cls()
-    return None
-
-
 class _DeltaBuilder:
     """Accumulates one `DeltaMessage`."""
 

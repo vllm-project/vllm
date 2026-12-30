@@ -121,6 +121,20 @@ pub fn decode_ids(tokenizer: &dyn Tokenizer, ids: &[u32]) -> DecodedText {
     decoder.flush(None).unwrap().1
 }
 
+/// The piece the real decoder emits for a special token it skips: no text,
+/// one zero-width token.
+#[cfg(test)]
+pub fn skipped_special_token() -> DecodedText {
+    const ID: u32 = 0xF000;
+    let tokenizer =
+        vllm_tokenizer::test_utils::TestTokenizer::new().with_special_token("<|skipped|>", ID);
+    let mut decoder = tokenizer.create_decode_stream(&[], true, 0);
+    decoder.push_token(ID).unwrap();
+    let piece = decoder.next_chunk().expect("a piece for the skipped token");
+    assert_eq!(piece.text, "");
+    piece
+}
+
 /// Push chunks through a streaming parser as the frontend delivers them, and
 /// coalesce its tool-call deltas.
 ///
