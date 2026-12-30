@@ -938,6 +938,9 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    # Whether the spec can keep one CPU copy of TP-replicated groups next to
+    # per-rank copies of split groups.
+    supports_per_group_layout: ClassVar[bool] = False
     STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
         StoreTrigger.ON_COMPUTE,
     )
