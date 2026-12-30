@@ -733,6 +733,26 @@ class TestZmqReconnect:
             transport_b.close()
             ctx.destroy(linger=0)
 
+    def test_takeover_discards_stale_frames_queued_in_inbox(self):
+        """A stale opener's queued frames are dropped when a reply takes over."""
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        peer_a, dealer, listener = _fake_peer(ctx, port_b)
+        try:
+            conn = transport_b.connect(peer_a)
+            stale = dealer(1, 0)
+            _send(stale, 1)
+            live = _reply_dealer(ctx, peer_a, port_b, 1, 1, conn._own_dealer)
+            _send(live, 2)
+            # Let both frames reach the ROUTER before polling so the stale
+            # opener is still buffered when the reply takes over.
+            time.sleep(0.05)
+            transport_b.poll()
+            assert conn.recv() == [{"n": 2}]
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
     def test_unparsable_routing_id_is_dropped(self):
         """A sender whose routing id is not a transport's cannot break poll()."""
         transport_b, port_b = _make_transport()

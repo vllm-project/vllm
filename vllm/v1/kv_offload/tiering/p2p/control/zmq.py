@@ -204,6 +204,10 @@ class ZmqConnection(ControlConnection):
         """Buffer an incoming message."""
         self._inbox.append(msg)
 
+    def discard_incoming(self) -> None:
+        """Drop messages buffered from a superseded pairing."""
+        self._inbox.clear()
+
     def mark_dead(self) -> None:
         """Mark connection as disconnected.
 
@@ -480,6 +484,8 @@ class ZmqTransport(ControlTransport):
                     )
                 )
             ):
+                if peer_dealer is not None and peer_dealer != routing_id:
+                    conn.discard_incoming()
                 conn._peer_dealer = routing_id
                 conn._peer_dealer_confirmed = True
                 conn.enqueue(msg)
