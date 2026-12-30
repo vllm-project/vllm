@@ -640,7 +640,7 @@ class MoRIIOWriter:
             dcp_write = (
                 dcp_size > 1
                 and self.worker.dcp_size == 1
-                and self.worker.layer_to_spec[task.layer_name].dcp_sharded
+                and self.worker._peer_shards_layer(task.layer_name, remote_moriio_meta)
             )
             skip = request_info.num_skip_blocks
             if not isinstance(skip, int):
@@ -758,6 +758,7 @@ class MoRIIOWriter:
                 local_slots,
                 remote_slots,
                 remote_tp_size=task.remote_tp_size,
+                remote_moriio_meta=remote_moriio_meta,
             )
         else:
             local, remote, sizes, n_conv = self.worker._compute_mamba_slice_offsets(

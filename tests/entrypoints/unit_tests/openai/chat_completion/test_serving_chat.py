@@ -602,6 +602,8 @@ async def test_chat_full_generator_parse_runs_off_event_loop():
     parser_release = threading.Event()
     parser_thread_id: int | None = None
     parser_released = False
+    loop = asyncio.get_running_loop()
+    loop_free_while_counting = False
 
     class BlockingParser:
         tool_parser_cls = None
@@ -617,6 +619,10 @@ async def test_chat_full_generator_parse_runs_off_event_loop():
             return None, model_output, None
 
         def count_reasoning_tokens(self, token_ids):
+            nonlocal loop_free_while_counting
+            loop_ran = threading.Event()
+            loop.call_soon_threadsafe(loop_ran.set)
+            loop_free_while_counting = loop_ran.wait(timeout=1)
             return 0
 
     parser = BlockingParser()
@@ -652,6 +658,7 @@ async def test_chat_full_generator_parse_runs_off_event_loop():
 
     assert parser_thread_id != threading.get_ident()
     assert parser_released
+    assert loop_free_while_counting
     assert not isinstance(response, ErrorResponse)
     assert response.choices[0].message.content == "Hello"
 

@@ -87,6 +87,8 @@ impl Hf3fsMetrics {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use itertools::Itertools as _;
 
@@ -130,7 +132,7 @@ mod tests {
             "save_duration": [0.25, 0.5], "load_duration": [0.125], "num_failed_save": 1,
             "num_failed_load": 0, "num_transfer_task": 4
         }));
-        assert!(matches!(stats, KvConnectorStats::Hf3fs(_)));
+        assert_matches!(stats, KvConnectorStats::Hf3fs(_));
         handles.kv_connector.record(&stats);
 
         expect![[r#"
@@ -146,7 +148,7 @@ mod tests {
             "save_duration": [], "load_duration": [0.25], "num_failed_save": 0,
             "num_failed_load": 2, "num_transfer_task": 1
         }}));
-        assert!(matches!(&stats, KvConnectorStats::Multi(stats) if stats.hf3fs.is_some()));
+        assert_matches!(&stats, KvConnectorStats::Multi(stats) if stats.hf3fs.is_some());
         handles.kv_connector.record(&stats);
 
         expect![[r#"
