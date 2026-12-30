@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Lookup of the RDNA attention kernels built into `_rocm_C`.
+"""Lookup of the RDNA attention kernels registered in `torch.ops._rocm_C`.
 
 Each entry of `csrc/rocm/rdna_{decode,prefill}_configs.h` is one
 build, with its shape and launch knobs as compile-time constants; those of
@@ -138,7 +138,7 @@ def _lookup_key(v: KernelVariant) -> tuple:
 def _built_fields(op_name: str, fields: tuple[str, ...]) -> list[dict[str, int]]:
     """The entries of a table in _rocm_C as fields, by index."""
     with contextlib.suppress(ImportError):
-        import vllm._rocm_C  # noqa: F401
+        import vllm._C  # noqa: F401
     try:
         flat = getattr(torch.ops._rocm_C, op_name)()
     except (AttributeError, RuntimeError):

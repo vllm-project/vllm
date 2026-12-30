@@ -363,6 +363,23 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
     state._keeps_rows_np[1] = True
     state.prepare_attn(batch, CUDAGraphMode.NONE, BLOCK_TABLES, slots, [], GROUPS)
     assert state.decoder_replay_layers.replay_batch is None
+    # Replay CUDA-graph capture passes an unexpanded 1-token dummy batch; on
+    # PCP>1 its gathered replay sub-batch must still be marked PCP-partitioned.
+    dummy = InputBatch.make_dummy(1, 1, InputBuffers(16, 1024, DEVICE))
+    state._prepare_replay_batch(
+        dummy,
+        CUDAGraphMode.NONE,
+        BLOCK_TABLES,
+        torch.full((2, 1), -1, dtype=torch.int64, device=DEVICE),
+        [],
+        GROUPS,
+        state._replay_start[:1].zero_(),
+        capture_desc=BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 1, None),
+    )
+    capture_build = state.builds[-1]
+    assert capture_build.batch.pcp is not None
+    assert capture_build.batch.pcp.global_num_tokens is None
+    assert capture_build.slot_mappings.shape == (2, 2)
 
 
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])

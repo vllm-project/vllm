@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import importlib.util
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -24,6 +25,7 @@ from tests.v1.kv_connector.umbp_test_utils import (
     _WorkerHandle,
     handshake,
     install_memory_runtime,
+    make_kv_cache_manager,
     make_kv_caches,
     make_request,
     make_scheduler_output,
@@ -40,7 +42,10 @@ from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorRole,
+    KVLoadRange,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     connector as umbp_connector,
 )
@@ -81,7 +86,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
 from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
@@ -134,8 +138,11 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
         _SchedulerHandle({}),
         BlockIdentityCodec(UMBPNamespace("lookahead")),
     )
-    pool = BlockPool(8, True, 16, enable_kv_cache_events=False)
-    scheduler.bind_gpu_block_pool(pool)
+    kv_cache_manager = make_kv_cache_manager(
+        kv_config, num_gpu_blocks=8, hash_block_size=16, enable_kv_cache_events=False
+    )
+    pool = kv_cache_manager.block_pool
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     blocks = pool.get_new_blocks(2)
     block_ids = ([block.block_id for block in blocks],)
     init_none_hash(sha256)
@@ -1402,9 +1409,11 @@ def test_kv_consumer_never_stores(kv_role):
     assert bool(metadata.store_requests) == (kv_role != "kv_consumer")
 
 
-@pytest.mark.parametrize("resident", [False, True])
-def test_restored_prefix_skips_resident_blocks(resident):
-    """A restored block that is still in the pool is not stored again."""
+@pytest.mark.parametrize("local_hit", [False, True])
+@pytest.mark.parametrize("resident", [False, True, None])
+def test_prefix_hit_skips_resident_blocks(resident, local_hit):
+    """A prefix-hit block, local or restored, that is still in the pool is not
+    stored again; one the pool lost, or whose lookup failed, is."""
     codec = BlockIdentityCodec(UMBPNamespace("restored-residency"))
     handle = _SchedulerHandle({})
     scheduler = UMBPStoreConnectorScheduler(
@@ -1413,23 +1422,152 @@ def test_restored_prefix_skips_resident_blocks(resident):
     request = make_request(
         "req",
         num_tokens=49,
+        num_computed_tokens=32 if local_hit else 0,
         block_hashes=[b"a", b"b", b"c"],
         block_ids=([1, 2, 3],),
     )
     scheduler.update_state_after_alloc(
         request, SimpleNamespace(get_block_ids=lambda group_ids: request.block_ids), 0
     )
-    scheduler._request_trackers["req"].load_spec = LoadSpec(0, 32)
-    handle.hits = {codec.key(h, 0): resident for h in (b"a", b"b")}
+    if not local_hit:
+        scheduler._request_trackers["req"].load_spec = LoadSpec(0, 32)
+    hit_keys = [codec.key(h, 0) for h in (b"a", b"b")]
+    handle.hits = dict.fromkeys(hit_keys, resident)
+    scheduled_tokens = {"req": 48 - request.num_computed_tokens}
     meta = scheduler.build_connector_meta(
-        make_scheduler_output(new_reqs=[request], scheduled_tokens={"req": 48})
+        make_scheduler_output(new_reqs=[request], scheduled_tokens=scheduled_tokens)
     )
 
     stored = [b"c"] if resident else [b"a", b"b", b"c"]
     assert [plan.key for plan in meta.iter_store_plans()] == [
         codec.key(h, 0) for h in stored
     ]
+    assert handle.queries == [hit_keys]
     scheduler.close()
+
+
+def _hit_request(request_id: str, hashes: list[bytes], block_ids: list[int]):
+    """A new request whose first 32 tokens (two blocks) are a local prefix hit
+    and whose third block is computed."""
+    return make_request(
+        request_id,
+        num_tokens=49,
+        num_computed_tokens=32,
+        block_hashes=hashes,
+        block_ids=(block_ids,),
+    )
+
+
+def _admit(scheduler, request) -> None:
+    scheduler.update_state_after_alloc(
+        request, SimpleNamespace(get_block_ids=lambda group_ids: request.block_ids), 0
+    )
+
+
+def _stored_keys(meta, request_id: str) -> list[str]:
+    return list(meta.store_requests[request_id].keys)
+
+
+def test_enable_lookup_false_stores_a_local_hit_without_lookups():
+    """With `enable_lookup=false` the connector never asks the pool: a local
+    prefix hit is stored whole, as before."""
+    codec = BlockIdentityCodec(UMBPNamespace("no-lookup-residency"))
+    handle = _SchedulerHandle(dict.fromkeys([codec.key(b"a", 0)], True))
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "enable_lookup": False}),
+        _kv_cache_config(),
+        handle,
+        codec,
+    )
+    request = _hit_request("req", [b"a", b"b", b"c"], [1, 2, 3])
+    _admit(scheduler, request)
+    meta = scheduler.build_connector_meta(
+        make_scheduler_output(new_reqs=[request], scheduled_tokens={"req": 16})
+    )
+    assert _stored_keys(meta, "req") == [codec.key(h, 0) for h in (b"a", b"b", b"c")]
+    assert handle.queries == []
+    scheduler.close()
+
+
+def test_new_requests_share_one_residency_lookup():
+    """The prefix hits of every request admitted in a step are checked in one
+    lookup; each request skips only its own resident blocks."""
+    codec = BlockIdentityCodec(UMBPNamespace("batched-residency"))
+    handle = _SchedulerHandle(dict.fromkeys([codec.key(b"a1", 0)], True))
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded"}), _kv_cache_config(), handle, codec
+    )
+    first = _hit_request("r1", [b"a1", b"b1", b"c1"], [1, 2, 3])
+    second = _hit_request("r2", [b"a2", b"b2", b"c2"], [4, 5, 6])
+    _admit(scheduler, first)
+    _admit(scheduler, second)
+    meta = scheduler.build_connector_meta(
+        make_scheduler_output(
+            new_reqs=[first, second], scheduled_tokens={"r1": 16, "r2": 16}
+        )
+    )
+    assert handle.queries == [[codec.key(h, 0) for h in (b"a1", b"b1", b"a2", b"b2")]]
+    assert _stored_keys(meta, "r1") == [codec.key(h, 0) for h in (b"b1", b"c1")]
+    assert _stored_keys(meta, "r2") == [codec.key(h, 0) for h in (b"a2", b"b2", b"c2")]
+    scheduler.close()
+
+
+class _ThreadRecordingHandle(_SchedulerHandle):
+    """Records the thread of every lookup; lookups of `gated` keys wait for
+    `gate`."""
+
+    def __init__(self, hits, gated=()):
+        super().__init__(hits)
+        self.threads: list[str] = []
+        self.gated = list(gated)
+        self.gate = threading.Event()
+
+    def lookup(self, keys):
+        self.threads.append(threading.current_thread().name)
+        if self.gated and list(keys) == self.gated:
+            self.gate.wait(timeout=10)
+        return super().lookup(keys)
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_lookup_async_checks_hit_residency_off_the_scheduler_thread(answered):
+    """With `lookup_async=true` the residency of a local prefix hit is looked
+    up with the request's pool lookup, on a lookup thread. Its resident blocks
+    are skipped if the answer is back when the request is scheduled; otherwise
+    the hit is stored whole. The scheduler thread never looks up."""
+    codec = BlockIdentityCodec(UMBPNamespace("async-residency"))
+    hit_keys = [codec.key(h, 0) for h in (b"a", b"b")]
+    handle = _ThreadRecordingHandle(
+        dict.fromkeys(hit_keys, True), gated=() if answered else hit_keys
+    )
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "lookup_async": True}),
+        _kv_cache_config(),
+        handle,
+        codec,
+    )
+    request = _hit_request("req", [b"a", b"b", b"c"], [1, 2, 3])
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (None, False)
+    scheduler._pending_lookups["req"].future.result(timeout=10)
+    if answered:
+        scheduler._hit_residency_lookups["req"].future.result(timeout=10)
+    assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+    _admit(scheduler, request)
+    meta = scheduler.build_connector_meta(
+        make_scheduler_output(new_reqs=[request], scheduled_tokens={"req": 16})
+    )
+    stored = [b"c"] if answered else [b"a", b"b", b"c"]
+    assert _stored_keys(meta, "req") == [codec.key(h, 0) for h in stored]
+    handle.gate.set()
+    scheduler.close()
+    assert handle.threads
+    assert all(name.startswith("umbp-lookup") for name in handle.threads)
+    # An unanswered residency lookup may be cancelled before it starts.
+    queries = set(map(tuple, handle.queries))
+    assert (codec.key(b"c", 0),) in queries
+    assert queries <= {tuple(hit_keys), (codec.key(b"c", 0),)}
+    assert not answered or tuple(hit_keys) in queries
+    assert not scheduler._hit_residency_lookups
 
 
 def test_store_event_owns_refs_until_all_ranks_finish():
@@ -1444,15 +1582,9 @@ def test_store_event_owns_refs_until_all_ranks_finish():
         BlockIdentityCodec(UMBPNamespace("store-refs")),
         RankTopology(tp_size=2),
     )
-    block = SimpleNamespace(block_id=4)
-    freed = []
-    scheduler.bind_gpu_block_pool(
-        SimpleNamespace(
-            blocks=[None, None, None, None, block],
-            touch=lambda blocks: None,
-            free_blocks=lambda blocks: freed.extend(blocks),
-        )
-    )
+    kv_cache_manager = make_kv_cache_manager(num_gpu_blocks=8)
+    block = kv_cache_manager.block_pool.blocks[4]
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     request = make_request(
         "store-refs",
         num_tokens=16,
@@ -1465,6 +1597,7 @@ def test_store_event_owns_refs_until_all_ranks_finish():
     metadata = scheduler.build_connector_meta(
         make_scheduler_output(new_reqs=[request], scheduled_tokens={request.req_id: 16})
     )
+    assert block.ref_cnt == 1
     one_rank = SimpleNamespace(
         kv_connector_worker_meta=UMBPConnectorWorkerMetadata(
             store_events={metadata.store_event: StoreEventResult(1)}
@@ -1472,17 +1605,17 @@ def test_store_event_owns_refs_until_all_ranks_finish():
     )
 
     scheduler.update_connector_output(one_rank)
-    assert freed == []
+    assert block.ref_cnt == 1
     assert scheduler.has_pending_push_work()
     assert not scheduler.reset_store()
 
     scheduler.update_connector_output(one_rank)
-    assert freed == [block]
+    assert block.ref_cnt == 0
     assert not scheduler.has_pending_push_work()
     assert scheduler.reset_store()
     # A late report for a finished event releases nothing twice.
     scheduler.update_connector_output(one_rank)
-    assert freed == [block]
+    assert block.ref_cnt == 0
 
 
 def test_store_events_deduplicate_in_flight_shared_prefix_objects():
@@ -1492,14 +1625,9 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
         _SchedulerHandle([]),
         BlockIdentityCodec(UMBPNamespace("event-refs")),
     )
-    pinned, freed = [], []
-    scheduler.bind_gpu_block_pool(
-        SimpleNamespace(
-            blocks=list(range(8)),
-            touch=lambda blocks: pinned.extend(blocks),
-            free_blocks=lambda blocks: freed.extend(blocks),
-        )
-    )
+    kv_cache_manager = make_kv_cache_manager(num_gpu_blocks=8)
+    block = kv_cache_manager.block_pool.blocks[4]
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     events = []
     for request_id in ("first", "second"):
         request = make_request(
@@ -1517,7 +1645,7 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
             make_scheduler_output(new_reqs=[request], scheduled_tokens={request_id: 16})
         )
         events.append(metadata.store_event)
-    assert pinned == [4]
+    assert block.ref_cnt == 1
     assert events == [0, -1]
 
     for event_id in (-1, 0):
@@ -1528,7 +1656,7 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
                 ),
             )
         )
-        assert len(freed) == (1 if event_id == 0 else 0)
+        assert block.ref_cnt == (0 if event_id == 0 else 1)
         assert scheduler.has_pending_push_work() == (event_id != 0)
 
 
@@ -2084,8 +2212,13 @@ def test_embedded_runtime_register_store_and_load(monkeypatch):
         load_worker.shutdown()
 
 
-@pytest.mark.parametrize(("tp_size", "dcp_size"), [(2, 1), (2, 2), (4, 2), (8, 8)])
-def test_embedded_tp_dcp_rank_store_completeness(monkeypatch, tp_size, dcp_size):
+@pytest.mark.parametrize(
+    ("tp_size", "model_dcp", "dcp_size"),
+    [(2, 1, 1), (2, 2, 2), (4, 2, 2), (8, 8, 8), (4, 1, 4)],
+)
+def test_embedded_tp_dcp_rank_store_completeness(
+    monkeypatch, tp_size, model_dcp, dcp_size
+):
     """A prefix is reusable only after every actual TP worker publishes."""
     install_memory_runtime(monkeypatch)
     config = _kv_cache_config()
@@ -2096,7 +2229,8 @@ def test_embedded_tp_dcp_rank_store_completeness(monkeypatch, tp_size, dcp_size)
     }
     parallel = {
         "tensor_parallel_size": tp_size,
-        "decode_context_parallel_size": dcp_size,
+        "decode_context_parallel_size": model_dcp,
+        "max_dcp_size": dcp_size,
         "world_size": tp_size,
     }
     token_count = 32 * dcp_size
@@ -2583,3 +2717,36 @@ def test_only_derived_umbp_namespaces_restore_canonical_kv(config, expected):
     connector_cls = KVConnectorFactory.get_connector_class(config)
 
     assert connector_cls.only_restores_canonical_kv(config) is expected
+
+
+@pytest.mark.parametrize(
+    "end_token",
+    [
+        32,
+        # The scheduler shortened the range: load block 1's whole object.
+        20,
+    ],
+)
+def test_scheduler_loads_only_the_assigned_range(end_token):
+    """An earlier connector covers the first block of the hit."""
+    codec = BlockIdentityCodec(UMBPNamespace("range"))
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "load_async": True}),
+        _kv_cache_config(),
+        _SchedulerHandle([True, True]),
+        codec,
+    )
+    request = make_request("range", num_tokens=48, block_hashes=[b"a", b"b", b"c"])
+    blocks = SimpleNamespace(get_block_ids=lambda group_ids: ([7, 8, 9],))
+    try:
+        assert scheduler.supports_load_range
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+        scheduler.update_state_after_alloc_for_range(
+            request, blocks, KVLoadRange(16, end_token)
+        )
+        metadata = scheduler.build_connector_meta(make_scheduler_output())
+        assert [(p.key, p.block_id) for p in metadata.load_requests["range"]] == [
+            (codec.key(b"b", group_id=0), 8)
+        ]
+    finally:
+        scheduler.close()

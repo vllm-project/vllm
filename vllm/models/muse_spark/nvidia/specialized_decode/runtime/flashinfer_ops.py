@@ -520,7 +520,7 @@ def stock_all_reduce(communicator) -> tuple[Any, str | None]:
     is this one), and the backend its workspace resolved to
     (VLLM_FLASHINFER_ALLREDUCE_BACKEND; auto: MNNVL, on one node TRT-LLM where
     MNNVL has no multicast). Creates the workspace on first use, collectively
-    over the TP group, as the stock path does; vLLM keeps one per process, so
+    over the TP group, as the stock path does; vLLM keeps one per row size, so
     every caller reads the same backend."""
     from vllm.distributed.device_communicators.flashinfer_all_reduce import (
         get_fi_ar_workspace,
@@ -542,7 +542,7 @@ def stock_all_reduce(communicator) -> tuple[Any, str | None]:
     workspace = get_fi_ar_workspace(
         world_size=wrapper.world_size,
         rank=wrapper.rank,
-        max_token_num=wrapper.max_num_tokens,
+        max_token_num=wrapper.max_num_tokens(HIDDEN, torch.bfloat16),
         hidden_dim=HIDDEN,
         dtype=torch.bfloat16,
         group=wrapper.group,

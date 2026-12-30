@@ -16,6 +16,7 @@ use vllm_chat::{
     ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
+use vllm_llm::MmInputFormat;
 use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_text::TextRequestProcessor;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
@@ -242,19 +243,16 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
     .with_accept_any(config.skip_model_name_validation);
     validate_lora_modules(&served_model_names, &config.lora_modules)?;
     // Only multimodal preprocessing reads the dtype.
-    let model_dtype = (loaded.chat_backend.multimodal_model_info().is_some()).then(|| {
-        (config.dtype).unwrap_or_else(|| auto_model_dtype(loaded.text_backend.config_dtype()))
-    });
-    if let Some(model_dtype) = model_dtype {
-        info!(
-            dtype = model_dtype.as_str(),
-            "multimodal preprocessing enabled"
-        );
+    let dtype =
+        (config.dtype).unwrap_or_else(|| auto_model_dtype(loaded.text_backend.config_dtype()));
+    if loaded.chat_backend.multimodal_model_info().is_some() {
+        info!(dtype = dtype.as_str(), "multimodal preprocessing enabled");
     }
     let max_model_len = config.max_model_len.unwrap_or(u32::MAX);
     let text = TextRequestProcessor::new(loaded.text_backend, max_model_len)
         .with_max_logprobs(config.max_logprobs);
-    let chat = ChatRequestProcessor::new(loaded.chat_backend, model_dtype, config.max_model_len)
+    let format = MmInputFormat::Features { dtype };
+    let chat = ChatRequestProcessor::new(loaded.chat_backend, format, config.max_model_len)
         .with_tool_strict_level(config.tool_strict_level)
         .with_reasoning_effort_map(
             config
@@ -297,9 +295,7 @@ pub async fn serve_render(
         host: config.host.clone(),
         port: config.port,
     };
-    let listener = Listener::bind(&listener_mode)
-        .await
-        .with_context(|| format!("failed to bind {}:{}", config.host, config.port))?;
+    let listener = Listener::bind("render server", &listener_mode).await?;
     let address = listener.local_addr_display()?;
     let scheme = if server_tls.is_some() {
         "https"
@@ -333,7 +329,7 @@ mod tests {
         let modules = |specs: &[&str]| -> Vec<LoraModulePath> {
             specs.iter().map(|spec| spec.parse().unwrap()).collect()
         };
-        assert!(validate_lora_modules(&served, &modules(&["a=org/a", "b=org/b"])).is_ok());
+        validate_lora_modules(&served, &modules(&["a=org/a", "b=org/b"])).unwrap();
         assert!(validate_lora_modules(&served, &modules(&["qwen=org/a"])).is_err());
         assert!(validate_lora_modules(&served, &modules(&["a=org/a", "a=org/b"])).is_err());
     }
