@@ -613,6 +613,7 @@ class CPUOffloadingManager(OffloadingManager):
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
+        extra_protected: Iterable[OffloadKey] = (),
     ) -> PrepareStoreOutput | None:
         if not isinstance(keys, list):
             keys = list(keys)
@@ -788,7 +789,11 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
-            evicted = self._policy.evict(num_chunks_to_evict, protected)
+            extended = protected.union(extra_protected)
+            evicted = self._policy.evict(num_chunks_to_evict, extended)
+            if evicted is None and len(extended) > len(protected):
+                # Evicting an extra protected chunk beats failing the write.
+                evicted = self._policy.evict(num_chunks_to_evict, protected)
             if evicted is None:
                 return None
 

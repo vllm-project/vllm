@@ -300,12 +300,17 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         keys: Collection[OffloadKey],
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
+        *,
+        extra_protected: Iterable[OffloadKey] = (),
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger.
 
-        Positions may be empty, e.g. for a peer's claim.
+        Positions may be empty, e.g. for a peer's claim. Eviction spares the
+        keys in `extra_protected`, unless the write would fail without them.
         """
-        return self._prepare_store(keys, positions, req_context)
+        return self._prepare_store(
+            keys, positions, req_context, extra_protected=extra_protected
+        )
 
     def complete_write(
         self,
@@ -1344,7 +1349,12 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._pin_readable(state, list(state.plan_sources))
         primary_write_result = self.primary_tier.prepare_write(
-            offload_keys, positions, req_context
+            offload_keys,
+            positions,
+            req_context,
+            extra_protected=chain.from_iterable(
+                plan.plan_sources for plan in self._pending_promotion_plans()
+            ),
         )
 
         if primary_write_result is None:
@@ -1414,15 +1424,11 @@ class TieringOffloadingManager(OffloadingManager):
         """
         return self.primary_tier.is_invalidated(key)
 
-    def _count_pending_evictable_residents(
-        self,
-        residents: Collection[OffloadKey] = (),
-    ) -> int:
-        """Count evictable primary chunks that `residents` and plans with
-        unmaterialized promotions will pin before allocating. Cancelled and
+    def _pending_promotion_plans(self) -> Iterable[RequestState]:
+        """Yield the state of each request whose current plan has an
+        unmaterialized promotion, once per such promotion. Cancelled and
         allocation-failed promotion jobs are excluded via `is_pending_alloc`,
         since they will never claim primary slots."""
-        pending_residents = set(residents)
         pending_promotions = chain(
             (
                 (req_id, entry.keys)
@@ -1437,7 +1443,17 @@ class TieringOffloadingManager(OffloadingManager):
         )
         for req_id, offload_keys in pending_promotions:
             if (state := self._promotion_req_state(req_id, offload_keys)) is not None:
-                pending_residents.update(state.plan_sources)
+                yield state
+
+    def _count_pending_evictable_residents(
+        self,
+        residents: Collection[OffloadKey] = (),
+    ) -> int:
+        """Count evictable primary chunks that `residents` and plans with
+        unmaterialized promotions will pin before allocating."""
+        pending_residents = set(residents)
+        for state in self._pending_promotion_plans():
+            pending_residents.update(state.plan_sources)
         return sum(
             bool(self.primary_tier.is_evictable(key)) for key in pending_residents
         )
@@ -1658,25 +1674,20 @@ class TieringOffloadingManager(OffloadingManager):
         if tiers is not None:
             allowed = {self._tier_index[tier] for tier in tiers}
 
-        entries: list[tuple[int, PendingPromotion]] = []
-        if req_ids is None:
-            for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
-                entries.extend((tier_idx, entry) for entry in pending_by_ctx.values())
-            self._pending_load_submissions.clear()
-        else:
-            wanted = set(req_ids)
-            for tier_idx in list(self._pending_load_submissions):
-                if allowed is not None and tier_idx not in allowed:
-                    continue
-                pending_by_ctx = self._pending_load_submissions[tier_idx]
-                for req_id in list(pending_by_ctx):
-                    if req_id in wanted:
-                        entries.append((tier_idx, pending_by_ctx.pop(req_id)))
-                if not pending_by_ctx:
-                    del self._pending_load_submissions[tier_idx]
-
+        wanted = set(req_ids) if req_ids is not None else None
+        entries = [
+            (tier_idx, req_id)
+            for tier_idx, pending_by_ctx in self._pending_load_submissions.items()
+            if allowed is None or tier_idx in allowed
+            for req_id in pending_by_ctx
+            if wanted is None or req_id in wanted
+        ]
         submitted: set[str] = set()
-        for idx, (tier_idx, entry) in enumerate(entries):
+        for tier_idx, req_id in entries:
+            pending_by_ctx = self._pending_load_submissions[tier_idx]
+            entry = pending_by_ctx.pop(req_id)
+            if not pending_by_ctx:
+                del self._pending_load_submissions[tier_idx]
             tier = self.secondary_tiers[tier_idx]
             alloc_fn = functools.partial(self._promotion_allocation, tier_idx)
             job_id = self._next_job_id()
@@ -1710,10 +1721,6 @@ class TieringOffloadingManager(OffloadingManager):
                 # retrying a failing submit forever.
                 self._forget_promotions(entry.keys)
                 self._promotion_failed_requests.add(entry.req_context.req_id)
-                for retry_tier_idx, retry_entry in entries[idx + 1 :]:
-                    self._pending_load_submissions.setdefault(retry_tier_idx, {})[
-                        retry_entry.req_context.req_id
-                    ] = retry_entry
                 raise
             submitted.add(entry.req_context.req_id)
         return submitted
