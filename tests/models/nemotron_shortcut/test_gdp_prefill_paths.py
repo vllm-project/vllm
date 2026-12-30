@@ -5,7 +5,7 @@ they replace: the one-launch front end against the conv, split-norm and gates
 kernels; the split-norm against the copies and l2norm launches; PDL launches
 against plain ones; the split prefill's gather and scatter against
 index_select / index_copy_; and the mixed-step fork against the serial order.
-The one-kernel conv + split-norm (gdp_conv_l2norm.py) is not bit-identical and
+FlashInfer's one-kernel conv + split-norm is not bit-identical and
 is compared within a tolerance."""
 
 import pytest
@@ -13,7 +13,6 @@ import torch
 
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
 from vllm.models.nemotron_shortcut.nvidia import (
-    gdp_conv_l2norm,
     gdp_front,
     gdp_pdl,
     gdp_splitgather,
@@ -171,14 +170,27 @@ def test_split_norm_matches_l2norm(num_tokens):
         assert _bits_equal(actual, want.view(actual.shape)), name
 
 
+# The GDP layer shape FlashInfer's conv + split-norm kernel is built for: value
+# (64 wide), key and query (128 wide) heads, and the in_proj row width.
+CONV_HEADS = (120, 120, 40)
+CONV_CHANNELS = 120 * 64 + 160 * 128
+CONV_ROW = 40 * 64 + CONV_CHANNELS + 4 * 40
+
+
+def _conv_l2norm(*operands):
+    from flashinfer.cake_gdp import cake_gdp_prefill_conv_l2norm
+
+    return cake_gdp_prefill_conv_l2norm(*operands, null_slot=NULL_BLOCK_ID)
+
+
 def _conv_l2norm_case(lengths, dim_first, column, seed=0):
-    """(pages, operands) of gdp_conv_l2norm.conv_l2norm on the mixer's layouts:
+    """(pages, operands) of the FlashInfer conv + split-norm on the mixer's layouts:
     the conv slice of in_proj rows, the conv state of page-strided slots
     ([slots, dim, STATE_LEN] as the mixer views either layout) and a
     block-table column of slots. Empty sequences sit on the pad slot."""
     device = torch.device(current_platform.device_type)
     torch.manual_seed(seed)
-    dim, stride = gdp_conv_l2norm.CHANNELS, gdp_conv_l2norm.ROW_STRIDE
+    dim, stride = CONV_CHANNELS, CONV_ROW
     num_tokens, nseq = sum(lengths), len(lengths)
     rows = torch.randn(num_tokens, stride, device=device).to(torch.bfloat16)
     x = rows[:, column : column + dim]
@@ -211,7 +223,7 @@ def _conv_split_norm(x, weight, conv_state, cache_indices, has_initial_state, qs
         cache_indices=cache_indices,
         query_start_loc=qsl,
     ).transpose(0, 1)
-    expected = split_heads_l2norm(conv, *gdp_conv_l2norm.HEADS)
+    expected = split_heads_l2norm(conv, *CONV_HEADS)
     assert expected is not None
     return expected
 
@@ -224,17 +236,18 @@ def _assert_close(actual: torch.Tensor, want: torch.Tensor) -> None:
     assert close.float().mean().item() >= 0.99
 
 
+def _conv_l2norm_supported() -> bool:
+    if not current_platform.is_cuda():
+        return False
+    from flashinfer.cake_gdp import is_cake_gdp_prefill_conv_l2norm_supported
+
+    return is_cake_gdp_prefill_conv_l2norm_supported(
+        torch.device("cuda"), CONV_HEADS, 64, 128, 4, CONV_ROW, torch.bfloat16
+    )
+
+
 needs_conv_l2norm = pytest.mark.skipif(
-    not gdp_conv_l2norm.supported(
-        gdp_conv_l2norm.HEADS,
-        64,
-        128,
-        gdp_conv_l2norm.WIDTH,
-        gdp_conv_l2norm.ROW_STRIDE,
-        torch.bfloat16,
-        torch.bfloat16,
-    ),
-    reason="needs SM100 or SM103",
+    not _conv_l2norm_supported(), reason="needs SM100 or SM103"
 )
 
 
@@ -272,11 +285,11 @@ def test_conv_l2norm_matches_conv_and_split_norm(lengths, dim_first, column):
     before = pages.clone()
     expected_state = conv_state.clone()
     expected = _conv_split_norm(x, weight, expected_state, *tables)
-    got = gdp_conv_l2norm.conv_l2norm(*operands)
+    got = _conv_l2norm(*operands)
     for actual, want in zip(got, expected):
         _assert_close(actual, want)
     assert _bits_equal(conv_state, expected_state)
-    size = gdp_conv_l2norm.CHANNELS * STATE_LEN
+    size = CONV_CHANNELS * STATE_LEN
     assert _bits_equal(pages[:, size:], before[:, size:])
     # `before` is laid out as `pages`, so the state view carries over.
     before_state = before.as_strided(conv_state.shape, conv_state.stride())
@@ -292,7 +305,7 @@ def test_conv_l2norm_skips_the_null_slot():
     cache_indices[0] = NULL_BLOCK_ID
     expected_state = conv_state.clone()
     expected = _conv_split_norm(x, weight, expected_state, cache_indices, *tables)
-    got = gdp_conv_l2norm.conv_l2norm(*operands)
+    got = _conv_l2norm(*operands)
     # causal_conv1d_fn leaves a null-slot sequence's rows unwritten.
     for actual, want in zip(got, expected):
         _assert_close(actual[50:], want[50:])

@@ -59,7 +59,6 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.models.nemotron_shortcut.nvidia import (
-    gdp_conv_l2norm,
     gdp_front,
     gdp_pdl,
     gdp_prefill_fast,
@@ -754,21 +753,28 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # a CUDA graph capture. A build error raises.
             device = torch.device("cuda", torch.accelerator.current_device_index())
             gdp_recur.precompile(self.num_spec + 1, device)
-        # The prefill conv, head split and q/k L2 norm as one kernel where it is
-        # built for this layer (gdp_conv_l2norm.py); built and loaded now.
-        self._conv_l2norm = gdp_conv_l2norm.supported(
-            heads=(n * self.num_heads, n * self.num_groups, self.num_groups),
-            head_dim=self.head_dim,
-            key_head_dim=self.key_head_dim,
-            kernel_size=self.conv_kernel_size,
-            row_width=self.value_dim + self.conv_dim + (n + 1) * self.num_heads,
-            dtype=self.conv1d.weight.dtype,
-            state_dtype=get_kv_cache_torch_dtype(
-                vllm_config.cache_config.mamba_cache_dtype, self.conv1d.weight.dtype
-            ),
+        # The prefill conv, head split and q/k L2 norm as one FlashInfer kernel
+        # where it serves this layer; built and loaded now.
+        from flashinfer import cake_gdp
+
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        dtype = self.conv1d.weight.dtype
+        self._in_proj_width = self.value_dim + self.conv_dim + (n + 1) * self.num_heads
+        state_dtype = get_kv_cache_torch_dtype(
+            vllm_config.cache_config.mamba_cache_dtype, dtype
         )
-        if self._conv_l2norm:
-            gdp_conv_l2norm.prepare(torch.accelerator.current_device_index())
+        self._conv_l2norm = None
+        if state_dtype == dtype and cake_gdp.is_cake_gdp_prefill_conv_l2norm_supported(
+            device,
+            (n * self.num_heads, n * self.num_groups, self.num_groups),
+            self.head_dim,
+            self.key_head_dim,
+            self.conv_kernel_size,
+            self._in_proj_width,
+            dtype,
+        ):
+            cake_gdp.cake_gdp_prefill_conv_l2norm_warmup(device)
+            self._conv_l2norm = cake_gdp.cake_gdp_prefill_conv_l2norm
         # With prefix caching, the prefill checkpoint is exported from inside
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
@@ -1456,16 +1462,20 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 if checkpoint is not None
                 else None
             )
-            if self._conv_l2norm and mixed_vkq.stride(0) == gdp_conv_l2norm.ROW_STRIDE:
+            if (
+                self._conv_l2norm is not None
+                and mixed_vkq.stride(0) == self._in_proj_width
+            ):
                 # Conv, split and q/k L2 norm in one launch on the in_proj rows
                 # (a gathered step's rows are a dense copy).
-                value, key, query = gdp_conv_l2norm.conv_l2norm(
+                value, key, query = self._conv_l2norm(
                     mixed_vkq,
                     conv_weights,
                     conv_state,
                     state_indices,
                     attn_metadata.has_initial_state,
                     query_start_loc,
+                    null_slot=NULL_BLOCK_ID,
                 )
                 n = self.num_householder
                 heads = (
