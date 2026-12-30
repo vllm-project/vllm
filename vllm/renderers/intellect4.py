@@ -17,8 +17,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.tokenizers.hf import HfTokenizer
 from vllm.utils.async_utils import make_async
@@ -117,6 +115,12 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         self._intellect4_tokenizer = HfBackedIntellect4Tokenizer(self.get_tokenizer())
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # The agent turn is implicit and needs no generation prompt.
+        return False
+
     def _render(
         self,
         messages: list[ChatCompletionMessageParam],
@@ -145,8 +149,8 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, _, _ = parse_chat_messages(
-            messages, self.model_config, content_format="string"
+        conversation, _, _ = self._parse_chat_messages(
+            messages, params, content_format="string"
         )
         token_ids = self._render(messages, params)
         return conversation, parse_dec_only_prompt(token_ids)
@@ -156,8 +160,8 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, _, _ = await parse_chat_messages_async(
-            messages, self.model_config, content_format="string"
+        conversation, _, _ = await self._parse_chat_messages_async(
+            messages, params, content_format="string"
         )
         token_ids = await self._render_async(messages, params)
         return conversation, parse_dec_only_prompt(token_ids)
