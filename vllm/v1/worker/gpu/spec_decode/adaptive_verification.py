@@ -3,7 +3,7 @@
 """Adaptive verification for DSpark speculative decoding."""
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -53,7 +53,7 @@ def resolve_adaptive_cudagraph_mode(
 
 
 @contextmanager
-def fixed_draft_counts(model_runner: "GPUModelRunner") -> Iterator[None]:
+def fixed_draft_counts(model_runner: "GPUModelRunner") -> Generator[None]:
     """Verify fixed draft counts: adaptive costs are calibrated during
     capture, after the warmups."""
     adaptive_verification = model_runner.adaptive_verification
