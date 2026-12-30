@@ -309,7 +309,11 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         keys in `extra_protected`, unless the write would fail without them.
         """
         return self._prepare_store(
-            keys, positions, req_context, extra_protected=extra_protected
+            keys,
+            positions,
+            req_context,
+            declined_keys=(),
+            extra_protected=extra_protected,
         )
 
     def complete_write(

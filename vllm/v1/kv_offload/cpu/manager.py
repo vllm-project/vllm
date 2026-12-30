@@ -647,7 +647,7 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
         *,
-        declined_keys: Collection[OffloadKey] = (),
+        declined_keys: Collection[OffloadKey],
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
