@@ -24,7 +24,7 @@ from vllm.v1.core.block_pool import build_block_stored_event
 from vllm.v1.core.kv_cache_coordinator import (
     _validate_prefix_cache_retention_interval,
 )
-from vllm.v1.core.kv_cache_manager import BlockHashInfo, KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import BlockHashInfo
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -183,7 +183,7 @@ class KVCacheBlockIds:
                 groups = tuple(group[:] for group in groups)
         return None if allow_none and not any(groups) else groups
 
-    def __add__(self, other: _BlockInput) -> KVCacheBlockIds:
+    def __add__(self, other: KVCacheBlockIds) -> KVCacheBlockIds:
         groups = zip(self.get_block_ids(), other.get_block_ids(), strict=True)
         return KVCacheBlockIds(tuple(a + b for a, b in groups), self._core)
 
@@ -214,7 +214,6 @@ class KVCacheBlockIds:
         return tuple(self._core.count_hashed_view(self._view))
 
 
-_BlockInput = KVCacheBlockIds | KVCacheBlocks
 _Blocks = TypeVar("_Blocks", default=Any)
 
 # Deferred frees return these references unchanged to the owning manager.
@@ -421,20 +420,6 @@ class RustKVCacheManager:
             for group in groups
         )
 
-        cache_hit_alignment_tokens = (
-            effective_block_sizes[0]
-            if self._num_groups == 1
-            else (hash_block_size if enable_partial_hash_hits else scheduler_block_size)
-        )
-        self._has_prefix_cached_mamba = any(
-            isinstance(g.manager_config.params, MambaManager.Params)
-            and g.manager_config.params.enable_prefix_caching
-            for g in groups
-        )
-        self.state_checkpoint_alignment = (
-            cache_hit_alignment_tokens if self._has_prefix_cached_mamba else None
-        )
-
         if watermark < 0:
             raise ValueError("watermark must be non-negative")
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
@@ -455,6 +440,7 @@ class RustKVCacheManager:
             group_configs,
             lookup_group_ids,
         )
+        self.state_checkpoint_alignment = self._core.state_checkpoint_alignment
         self.empty_kv_cache_blocks = KVCacheBlockIds(
             tuple([] for _ in range(self._num_groups)), self._core
         )
@@ -707,7 +693,9 @@ class RustKVCacheManager:
         self, request: Request
     ) -> tuple[str, Sequence[BlockHash] | None, int, int, int, bool]:
         processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
-        pass_hashes = self.enable_caching and self._has_prefix_cached_mamba
+        pass_hashes = (
+            self.enable_caching and self.state_checkpoint_alignment is not None
+        )
         return (
             request.request_id,
             request.block_hashes if pass_hashes else None,
@@ -750,15 +738,10 @@ class RustKVCacheManager:
     ) -> int:
         return self._core.get_request_remaining_blocks(request, num_extra_tokens)
 
-    def num_recyclable_hit_blocks(self, new_computed_blocks: _BlockInput) -> int:
+    def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlockIds) -> int:
         if new_computed_blocks is self.empty_kv_cache_blocks:
             return 0
-        computed: native.NativeBlockView | Sequence[Sequence[int]] = (
-            new_computed_blocks._view
-            if isinstance(new_computed_blocks, KVCacheBlockIds)
-            else new_computed_blocks.get_block_ids()
-        )
-        return self._core.num_recyclable_hit_blocks(computed)
+        return self._core.num_recyclable_hit_blocks(new_computed_blocks._view)
 
     def get_cached_block_id(self, block_hash: BlockHash, group_id: int) -> int | None:
         return self._core.get_cached_block_id(block_hash, group_id)
@@ -898,7 +881,7 @@ class RustKVCacheManager:
         request: Request,
         num_new_tokens: int,
         num_new_computed_tokens: int = 0,
-        new_computed_blocks: _BlockInput | None = None,
+        new_computed_blocks: KVCacheBlockIds | None = None,
         num_lookahead_tokens: int = 0,
         num_external_computed_tokens: int = 0,
         delay_cache_blocks: bool = False,
@@ -909,16 +892,12 @@ class RustKVCacheManager:
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
     ) -> KVCacheBlockIds | None:
-        computed: native.NativeBlockView | Sequence[Sequence[int]] | None
-        if (
-            new_computed_blocks is None
+        computed = (
+            None
+            if new_computed_blocks is None
             or new_computed_blocks is self.empty_kv_cache_blocks
-        ):
-            computed = None
-        elif isinstance(new_computed_blocks, KVCacheBlockIds):
-            computed = new_computed_blocks._view
-        else:
-            computed = new_computed_blocks.get_block_ids()
+            else new_computed_blocks._view
+        )
         watermark_blocks = (
             self.watermark_blocks
             if (
@@ -957,7 +936,9 @@ class RustKVCacheManager:
         processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
         self._core.cache_retained_blocks(
             request.request_id,
-            request.block_hashes if self._has_prefix_cached_mamba else None,
+            request.block_hashes
+            if self.state_checkpoint_alignment is not None
+            else None,
             processed,
             request.num_prompt_tokens,
         )
@@ -1104,14 +1085,11 @@ class RustKVCacheManager:
         return stats
 
     def truncate_computed_blocks(
-        self, blocks: _BlockInput, num_computed_tokens: int
+        self, blocks: KVCacheBlockIds, num_computed_tokens: int
     ) -> KVCacheBlockIds:
-        view = (
-            blocks._view
-            if isinstance(blocks, KVCacheBlockIds)
-            else blocks.get_block_ids()
+        return self._wrap_view(
+            self._core.truncate_view(blocks._view, num_computed_tokens)
         )
-        return self._wrap_view(self._core.truncate_view(view, num_computed_tokens))
 
     def take_events(self) -> list[KVCacheEvent]:
         events = self._kv_event_queue
@@ -1199,12 +1177,7 @@ class RustKVCacheManager:
     def new_step_starts(self) -> None:
         self._core.new_step_starts()
 
-    def defers_hit(self, new_computed_blocks: _BlockInput) -> bool:
+    def defers_hit(self, new_computed_blocks: KVCacheBlockIds) -> bool:
         if new_computed_blocks is self.empty_kv_cache_blocks:
             return False
-        computed: native.NativeBlockView | Sequence[Sequence[int]] = (
-            new_computed_blocks._view
-            if isinstance(new_computed_blocks, KVCacheBlockIds)
-            else new_computed_blocks.get_block_ids()
-        )
-        return self._core.defers_hit(computed)
+        return self._core.defers_hit(new_computed_blocks._view)

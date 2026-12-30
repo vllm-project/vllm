@@ -73,6 +73,11 @@ impl KVCacheManager {
         self.coordinator.full_attention_group_id
     }
 
+    pub fn state_checkpoint_alignment(&self) -> Option<usize> {
+        let coord = &self.coordinator;
+        coord.has_mamba_prefix_cached.then_some(coord.config.cache_hit_alignment_tokens)
+    }
+
     pub fn find_longest_cache_hit(
         &self,
         block_hashes: &dyn BlockHashSource,

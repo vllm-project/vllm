@@ -950,6 +950,11 @@ impl KVCacheManagerCore {
     }
 
     #[getter]
+    fn state_checkpoint_alignment(&self) -> Option<usize> {
+        self.inner.state_checkpoint_alignment()
+    }
+
+    #[getter]
     fn num_free_blocks(&self) -> usize {
         self.inner.num_free_blocks()
     }

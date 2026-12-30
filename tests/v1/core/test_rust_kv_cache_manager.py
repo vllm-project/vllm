@@ -1815,9 +1815,7 @@ def test_rust_allocate_slots_exercises_all_request_contract_fields():
 
 
 def test_rust_core_allocate_slots_typed_computed_blocks_contract():
-    """Verify KVCacheManagerCore.allocate_slots rejects untyped new_computed_blocks
-    with TypeError (no silent _view fallback), while RustKVCacheManager unwraps
-    both NativeBlockView and plain KVCacheBlocks with full Python parity."""
+    """Only the adapter unwraps computed blocks for native allocation."""
     from vllm.v1.core.rust_kv_cache_manager import KVCacheBlockIds, RustKVCacheManager
 
     bs = 16
@@ -1869,39 +1867,18 @@ def test_rust_core_allocate_slots_typed_computed_blocks_contract():
         rs_mgr._core.allocate_slots(object(), 1)  # type: ignore[arg-type]
     assert rs_mgr._core.num_free_blocks == free_before
 
-    # Both KVCacheBlockIds (NativeBlockView fast path) and plain
-    # KVCacheBlocks (get_block_ids path) succeed through RustKVCacheManager.
     py_req_view = make_request("c_view", prompt + [9999], bs, sha256)
     py_computed, py_hits, _ = py_mgr.get_computed_blocks(py_req_view)
     assert py_hits == hit_tokens
-    py_alloc_a = py_mgr.allocate_slots(
+    py_alloc = py_mgr.allocate_slots(
         py_req_view, 1, py_hits, new_computed_blocks=py_computed
     )
-    rs_alloc_a = rs_mgr.allocate_slots(
+    rs_alloc = rs_mgr.allocate_slots(
         rs_req, 1, hit_tokens, new_computed_blocks=rs_computed
     )
-    assert py_alloc_a is not None and rs_alloc_a is not None
+    assert py_alloc is not None and rs_alloc is not None
     assert len(rs_mgr.get_block_ids("c_view")[0]) == len(
         py_mgr.get_block_ids("c_view")[0]
-    )
-
-    py_req_plain = make_request("c_plain", prompt + [8888], bs, sha256)
-    rs_req_plain = make_request("c_plain", prompt + [8888], bs, sha256)
-    py_c2, py_h2, _ = py_mgr.get_computed_blocks(py_req_plain)
-    rs_c2, rs_h2, _ = rs_mgr.get_computed_blocks(rs_req_plain)
-    assert rs_c2.get_block_ids() == py_c2.get_block_ids()
-    plain_blocks = py_c2
-    assert not isinstance(plain_blocks, KVCacheBlockIds)
-
-    py_alloc_b = py_mgr.allocate_slots(
-        py_req_plain, 1, py_h2, new_computed_blocks=py_c2
-    )
-    rs_alloc_b = rs_mgr.allocate_slots(
-        rs_req_plain, 1, rs_h2, new_computed_blocks=plain_blocks
-    )
-    assert py_alloc_b is not None and rs_alloc_b is not None
-    assert len(rs_mgr.get_block_ids("c_plain")[0]) == len(
-        py_mgr.get_block_ids("c_plain")[0]
     )
     assert rs_mgr.get_num_free_blocks() == py_mgr.get_num_free_blocks()
 
