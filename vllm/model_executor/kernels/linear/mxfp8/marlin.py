@@ -18,6 +18,8 @@ from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 class MarlinMxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A16 GEMM via Marlin (SM80+)."""
 
+    backend = "marlin"
+
     @classmethod
     def _supports_quant_scheme(
         cls, weight_key: QuantKey | None, activation_key: QuantKey | None

@@ -77,8 +77,10 @@ from .dev import (
     bf_hi,
     bf_lo,
     butterfly,
+    e4m3_dword,
     fresh,
     hw_rsq,
+    inv_kv_scale,
     ld_f32,
     ld_i32,
     ld_vec,
@@ -95,7 +97,18 @@ from .dev import (
     wave_sum,
     xred,
 )
-from .k3 import _lay, bf_mma_operand, bf_tile_load, o_gate, route_token_reg, sel_peer
+from .k3 import (
+    _lay,
+    bf_mma_operand,
+    bf_tile_load,
+    f8_mma_operand,
+    f8_tile_load,
+    kofs,
+    o_gate,
+    route_token_reg,
+    row_scale,
+    sel_peer,
+)
 
 W = 8  # ranks in the TP = EP group
 HID = 8192
@@ -161,6 +174,9 @@ class Build:
     next_rope: bool = True  # the next layer has RoPE (SWA) or not (full, NoPE)
     # this layer's verify attention fused at the HA head ("swa" / "full")
     attn: str = ""
+    # e4m3 qkvg / pooler / unpooler rows with fp32 row scales (fp8_per_channel), read W8A16
+    fp8: bool = False
+    kv_fp8: bool = False  # e4m3 KV cache (HB insert, HA fused attention); else bf16
 
     @property
     def bnd(self):
@@ -272,6 +288,20 @@ def build(key: Build):
     lay, _ = scratch_layout(S, W, key.bnd)
     play, _ = peer_layout(S, W, key.bnd)
     tag_par = lambda tag: tag & 1
+    # e4m3 qkvg / pooler / unpooler (W8A16): f8_tile_load tiles, the B operand in the same K
+    # permutation, row scales on each tile's partial (k3.f8_tile_load)
+    F8 = key.fp8
+    WS = {}  # the row-scale pointers (kernel arguments of fp8 builds only)
+
+    def wtile(w, ws, row16, ldk, k, lane):
+        if F8:
+            return f8_tile_load(w, row16, ldk, k, lane, WS[ws])
+        return bf_tile_load(w, row16, ldk, k, lane)
+
+    def wop(ops, qq, lane):
+        if F8:
+            return f8_mma_operand(ops, qq, lane)
+        return bf_mma_operand(ops, qq, lane)
 
     @fx.struct
     class RouteLds:
@@ -297,7 +327,7 @@ def build(key: Build):
         from . import attn_frag
 
         assert key.attn in ("swa", "full"), key
-        FA = attn_frag.make(S // 8, key.attn == "swa")
+        FA = attn_frag.make(S // 8, key.attn == "swa", kv_fp8=key.kv_fp8)
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
         _KEYSTR = _KEYSTR + FA.key
@@ -332,8 +362,9 @@ def build(key: Build):
         pr: fx.Array[fx.Float32, 512 + 64 if BND else 8, 16]
         red4: fx.Array[fx.Float32, 32, 16]
 
-    name_a = f"muse_k5a_s{S}" + (f"_fa{key.attn}" if key.attn else "")
-    name_b = f"muse_k5b_s{S}_r{int(key.next_rope)}"
+    f8 = "_f8" if F8 else ""
+    name_a = f"muse_k5a_s{S}" + (f"_fa{key.attn}" if key.attn else "") + f8
+    name_b = f"muse_k5b_s{S}_r{int(key.next_rope)}" + f8
 
     # ------------------------------------------------------------ shared helpers
     def red_at(red, base_tile, rr, tt):
@@ -654,7 +685,7 @@ def build(key: Build):
         wp = []
         for ci in range_constexpr(CA):
             c = wave + WAVES * ci
-            wp.append(bf_tile_load(w_pre, rb * 16, HID, kq * QH + c * KCH, lane))
+            wp.append(wtile(w_pre, "pre", rb * 16, HID, kq * QH + c * KCH, lane))
         return wr, wp
 
     @traced
@@ -711,7 +742,7 @@ def build(key: Build):
             xpar = par
         wf = [wr[d].bitcast(fx.Float32) for d in range(KPT)]
         wa = [
-            [bf_mma_operand(wp[ci], qq, lane).bitcast(fx.BFloat16) for qq in range(4)]
+            [wop(wp[ci], qq, lane).bitcast(fx.BFloat16) for qq in range(4)]
             for ci in range(CA)
         ]
         QV = QH // 8  # 16-B vectors a token row of the x tile
@@ -746,7 +777,10 @@ def build(key: Build):
             for ci in range_constexpr(CA):
                 c = wave + WAVES * ci
                 for qq in range_constexpr(4):
-                    kk = c * KCH + 8 * g + 32 * qq
+                    if const_expr(F8):
+                        kk = c * KCH + kofs(g, qq)
+                    else:
+                        kk = c * KCH + 8 * g + 32 * qq
                     bvs.append(
                         fx.Vector(
                             fx.ptr_load(
@@ -767,6 +801,7 @@ def build(key: Build):
             for ci in range_constexpr(CA):
                 for qq in range_constexpr(4):
                     acc = mfma_bf16(wa[ci][qq], bvs[ci * 4 + qq], acc)
+            acc = row_scale(acc, wp[0], F8)
             fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
             gpu.barrier()
             # branch-free stores (dropped out-of-range offsets): no waitcnt drain at a join
@@ -1228,8 +1263,8 @@ def build(key: Build):
         for ci in range_constexpr(CP):
             c = wave + WAVES * ci
             ops.append(
-                bf_tile_load(
-                    w_pp, (bid // KSP) * 16, DM, kh * (DM // KSP) + c * KCH, lane
+                wtile(
+                    w_pp, "pp", (bid // KSP) * 16, DM, kh * (DM // KSP) + c * KCH, lane
                 )
             )
         return ops
@@ -1321,12 +1356,38 @@ def build(key: Build):
         gpu.barrier()
         mb_ = own_peer + fx.Int64(play["moem"][0])
         pa = [
-            [bf_mma_operand(ppo[ci], qq, lane).bitcast(fx.BFloat16) for qq in range(4)]
+            [wop(ppo[ci], qq, lane).bitcast(fx.BFloat16) for qq in range(4)]
             for ci in range(CP)
         ]
 
         def pb_loads(rt):
             # MOEM block layout [par][b][t][16 columns]: columns kk .. kk+8 = block kk / 16, half (kk % 16) / 8
+            if const_expr(F8):
+                return [
+                    ld_vec(
+                        mb_,
+                        (
+                            (
+                                par * BLOCKS
+                                + (
+                                    kh * (DM // KSP)
+                                    + (wave + WAVES * ci) * KCH
+                                    + kofs(g, qq)
+                                )
+                                // 16
+                            )
+                            * S
+                            + 16 * rt
+                            + t
+                        )
+                        * 8
+                        + 4 * (qq % 2),
+                        4,
+                        XCM,
+                    ).bitcast(fx.BFloat16)
+                    for ci in range(CP)
+                    for qq in range(4)
+                ]
             return [
                 ld_vec(
                     mb_,
@@ -1363,6 +1424,7 @@ def build(key: Build):
             for ci in range_constexpr(CP):
                 for qq in range_constexpr(4):
                     acc = mfma_bf16(pa[ci][qq], cur[ci * 4 + qq], acc)
+            acc = row_scale(acc, ppo[0], F8)
             fx.ptr_store(acc, red + ((rt * WAVES + wave) * 64 + lane) * 4)
         gpu.barrier()
         if const_expr(BND):
@@ -1625,8 +1687,9 @@ def build(key: Build):
         k8 = bid % 8
         gq = bid // 8
         return [
-            bf_tile_load(
+            wtile(
                 w_qkvg,
+                "qkvg",
                 fx.min(NQT * gq + n, NQTILES - 1) * 16,
                 HID,
                 k8 * (HID // 8) + wave * KCH,
@@ -1673,11 +1736,22 @@ def build(key: Build):
             xb = own_peer + fx.Int64(play["xn"][0])
             xpar = par
         qa = [
-            [bf_mma_operand(q_ops[n], qq, lane).bitcast(fx.BFloat16) for qq in range(4)]
+            [wop(q_ops[n], qq, lane).bitcast(fx.BFloat16) for qq in range(4)]
             for n in range(NQT)
         ]
 
         def qb_loads(rt):
+            if const_expr(F8):
+                return [
+                    ld_vec(
+                        xb,
+                        (xpar * S + 16 * rt + t) * (HID // 2)
+                        + (k8 * (HID // 8) + wave * KCH + kofs(g, qq)) // 2,
+                        4,
+                        XCM,
+                    ).bitcast(fx.BFloat16)
+                    for qq in range(4)
+                ]
             return [
                 ld_vec(
                     xb,
@@ -1700,6 +1774,7 @@ def build(key: Build):
                     acc = fx.Vector.filled(4, 0.0, fx.Float32)
                     for qq in range_constexpr(4):
                         acc = mfma_bf16(qa[n][qq], bs[qq], acc)
+                    acc = row_scale(acc, q_ops[n], F8)
                     fx.ptr_store(
                         acc, red + (((rt * WAVES + wave) * NQT + n) * 64 + lane) * 4
                     )
@@ -1744,6 +1819,7 @@ def build(key: Build):
                     acc = fx.Vector.filled(4, 0.0, fx.Float32)
                     for qq in range_constexpr(4):
                         acc = mfma_bf16(qa[n][qq], bs[qq], acc)
+                    acc = row_scale(acc, q_ops[n], F8)
                     fx.ptr_store(acc, red + ((wave * NQT + n) * 64 + lane) * 4)
                 gpu.barrier()
                 for it_ in range_constexpr((NQT * 128 + THREADS - 1) // THREADS):
@@ -1830,6 +1906,8 @@ def build(key: Build):
         slots,
         cos_sin,
         pos,
+        k_scale,
+        v_scale,
         tag,
         health,
         tid,
@@ -1844,7 +1922,8 @@ def build(key: Build):
         element (slot >> 4) * bstride + (kv * 16 + (slot & 15)) * 128 + 64 isv + 2p, bstride = v_cache (a
         value); each half wave stores with its own wave-uniform 64-bit block base (readlane of its slot);
         slot < 0 and tt >= nrows skipped. Rows tt >= nrows are not real rows (their q is written, their KV
-        is not)."""
+        is not). kv_fp8: e4m3 bytes (element = byte) scaled by 1 / *k_scale or *v_scale, one dword a lane
+        pair (e4m3_dword)."""
         row0 = (hh * HD) // 2 + p
         got = mb_poll(
             tag,
@@ -1875,20 +1954,23 @@ def build(key: Build):
         else:
             kv = hh - HQ - isv.select(fx.Int32(HKV), fx.Int32(0))
             slot = ld_i32(slots, fx.min(tt, nrows - 1) * 2)
+            if const_expr(key.kv_fp8):
+                w8 = e4m3_dword(o0, o1, inv_kv_scale(isv.select(v_scale, k_scale)))
             for half in range_constexpr(2):
                 sl = readlane(slot, 32 * half)
                 tl_ = readlane(tt, 32 * half)
                 mine = ((tid % 64) >= 32) if half == 1 else ((tid % 64) < 32)
                 if (sl >= 0) & (tl_ < nrows):
-                    base = k_cache + (
-                        fx.Int64(sl >> 4) * v_cache
-                        + fx.Int64(
-                            (kv * 16 + (sl & 15)) * 128
-                            + isv.select(fx.Int32(HD), fx.Int32(0))
+                    eoff = fx.Int64(sl >> 4) * v_cache + fx.Int64(
+                        (kv * 16 + (sl & 15)) * 128
+                        + isv.select(fx.Int32(HD), fx.Int32(0))
+                    )
+                    if const_expr(key.kv_fp8):
+                        st_if(mine & (p % 2 == 0), w8, k_cache + eoff, p // 2)
+                    elif mine:
+                        bo.buffer_store(
+                            bf16_pair(o0, o1), rsrc(k_cache + eoff * fx.Int64(2)), p
                         )
-                    ) * fx.Int64(2)
-                    if mine:
-                        bo.buffer_store(bf16_pair(o0, o1), rsrc(base), p)
 
     @traced
     def head_finish(
@@ -1899,6 +1981,8 @@ def build(key: Build):
         slots,
         cos_sin,
         pos,
+        k_scale,
+        v_scale,
         tag,
         health,
         tid,
@@ -1920,6 +2004,8 @@ def build(key: Build):
                     slots,
                     cos_sin,
                     pos,
+                    k_scale,
+                    v_scale,
                     tag,
                     health,
                     tid,
@@ -1989,7 +2075,10 @@ def build(key: Build):
         g_stride: Int32,
         s_full: Int32,
         nrows: Int32,
+        wsc,
     ):
+        if const_expr(F8):
+            WS.update(pre=wsc[0])
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         lane = tid % 64
@@ -2111,6 +2200,8 @@ def build(key: Build):
         slots: Int64,
         cos_sin: Int64,
         pos: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         epoch: Int64,
         health: Int64,
@@ -2129,7 +2220,10 @@ def build(key: Build):
         so_off: Int32,
         gather: Int32,
         nrows: Int32,
+        wsc,
     ):
+        if const_expr(F8):
+            WS.update(pp=wsc[0], qkvg=wsc[1])
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         lane = tid % 64
@@ -2216,6 +2310,8 @@ def build(key: Build):
             slots,
             cos_sin,
             pos,
+            k_scale,
+            v_scale,
             tag,
             health,
             tid,
@@ -2259,6 +2355,7 @@ def build(key: Build):
         g_stride: Int32,
         s_full: Int32,
         nrows: Int32,
+        w_pre_s: Int64,
         stream: fx.Stream = fx.Stream(None),
     ):
         _ = _KEYSTR
@@ -2294,6 +2391,7 @@ def build(key: Build):
             g_stride,
             s_full,
             nrows,
+            (w_pre_s,) if F8 else (),
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     @flyc.jit
@@ -2314,6 +2412,8 @@ def build(key: Build):
         slots: Int64,
         cos_sin: Int64,
         pos: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         epoch: Int64,
         health: Int64,
@@ -2332,6 +2432,8 @@ def build(key: Build):
         so_off: Int32,
         gather: Int32,
         nrows: Int32,
+        w_pp_s: Int64,
+        w_qkvg_s: Int64,
         stream: fx.Stream = fx.Stream(None),
     ):
         _ = _KEYSTR
@@ -2352,6 +2454,8 @@ def build(key: Build):
             slots,
             cos_sin,
             pos,
+            k_scale,
+            v_scale,
             scratch,
             epoch,
             health,
@@ -2370,15 +2474,20 @@ def build(key: Build):
             so_off,
             gather,
             nrows,
+            (w_pp_s, w_qkvg_s) if F8 else (),
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     _BUILDS[key] = (compiled_once(launch_a), compiled_once(launch_b))
     return _BUILDS[key]
 
 
-def build_vllm(S=32, W=8, next_rope=True, attn=""):
+def build_vllm(S=32, W=8, next_rope=True, attn="", fp8=False, kv_fp8=False):
     """The HA / HB build vLLM launches for S rows (32 / 64 / 96 / 128) of a TP = EP = 8 group;
     next_rope: the next layer has RoPE (HB); attn = "swa" / "full": this layer's verify attention
-    fused at the HA head."""
+    fused at the HA head; fp8: e4m3 qkvg / pooler / unpooler with fp32 row scales (W8A16),
+    32 rows only (larger steps run the stock FP8 layers); kv_fp8: e4m3 KV cache."""
     assert W == 8 and S in (32, 64, 96, 128), (S, W)
-    return Build(S=S, next_rope=bool(next_rope), attn=attn)
+    assert not fp8 or S == 32, S
+    return Build(
+        S=S, next_rope=bool(next_rope), attn=attn, fp8=bool(fp8), kv_fp8=bool(kv_fp8)
+    )

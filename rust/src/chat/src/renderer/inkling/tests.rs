@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use expect_test::{ExpectFile, expect_file};
+use expect_test::{ExpectFile, expect, expect_file};
 use serde_json::json;
 use thiserror_ext::AsReport;
 use vllm_text::tokenizer::{AddedTokens, Tokenizer};
 
 use crate::EffortValue;
-use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
+use crate::renderer::test_utils::{
+    FixtureRequestOptions, assert_tool_declaration_lists_tools_up_front, fixture_chat_request,
+    tool_search_request,
+};
 
 use super::{
     AUDIO_END, AUDIO_SOFT_PLACEHOLDER, CONTENT_AUDIO_INPUT, CONTENT_IMAGE,
@@ -218,8 +222,9 @@ fn rejects_tool_response_video() {
         ..ChatRequest::for_test()
     };
     let error = renderer().render(&request).unwrap_err();
-    assert!(
-        matches!(error, Error::UnsupportedMultimodalContent("video_url")),
+    assert_matches!(
+        error,
+        Error::UnsupportedMultimodalContent("video_url"),
         "{}",
         error.as_report()
     );
@@ -407,12 +412,12 @@ fn rejects_continue_final_message() {
     };
 
     let error = renderer().render(&request).unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::UnsupportedContinueFinalMessage {
             renderer: "Inkling"
         }
-    ));
+    );
     assert_eq!(
         error.kind(),
         crate::ErrorKind::invalid_param("continue_final_message")
@@ -421,9 +426,14 @@ fn rejects_continue_final_message() {
 }
 
 #[test]
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render_token_ids);
+}
+
+#[test]
 fn renders_developer_messages_as_system() {
     let request = ChatRequest {
-        messages: vec![ChatMessage::developer("rules", None)],
+        messages: vec![ChatMessage::developer("rules")],
         ..ChatRequest::for_test()
     };
 
@@ -464,4 +474,38 @@ fn coerces_tool_call_arguments_that_are_not_an_object_to_empty() {
         assert_eq!(render_arguments(arguments), empty, "{arguments:?}");
     }
     assert_ne!(render_arguments(r#"{"city":"Paris"}"#), empty);
+}
+
+#[test]
+fn replayed_tool_arguments_spell_floats_like_python() {
+    let request = ChatRequest {
+        messages: vec![ChatMessage::assistant_blocks(vec![
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "call_1".to_string(),
+                name: "tune".to_string(),
+                arguments: r#"{"rate": 1e-05, "count": 6.02e+23}"#.to_string(),
+            }),
+        ])],
+        ..ChatRequest::for_test()
+    };
+    let prompt = render_symbolic_tokens(&render_token_ids(&request));
+    assert!(
+        prompt.contains(r#"{"name":"tune","args":{"count":6.02e+23,"rate":1e-05}}"#),
+        "{prompt}"
+    );
+}
+
+/// Inkling has no form of a tool reference: a tool search result is one text
+/// block of the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render_symbolic_tokens(&render_token_ids(&tool_search_request(&[
+        "get_weather",
+        "get_time",
+    ])));
+    let result = prompt.split_once(MESSAGE_TOOL).unwrap().1;
+    let result = result.split_once(END_MESSAGE).unwrap().0;
+    expect![[r#"
+        tool_search<|content_text|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }

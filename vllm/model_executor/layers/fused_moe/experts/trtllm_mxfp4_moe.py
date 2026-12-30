@@ -304,6 +304,10 @@ class TrtLlmMxfp4ExpertsMonolithic(
         return True
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
@@ -447,6 +451,10 @@ class TrtLlmMxfp4ExpertsModularBase(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsMo
         moe_config.limit_deferred_moe_finalize(
             self._max_supported_tokens(self.topk, moe_config.num_experts)
         )
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
 
     @staticmethod
     def _supports_parallel_config(
