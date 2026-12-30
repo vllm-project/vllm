@@ -137,8 +137,8 @@ def test_write_consumer_abort_while_waiting(
     monkeypatch.setattr(connector, "send_notify_block", lambda **kw: None)
     release = MagicMock()
     monkeypatch.setattr(connector, "_send_transfer_release", release)
-    pool = scheduler.kv_cache_manager.block_pool
-    free_before = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    free_before = manager.get_num_free_blocks()
     transfer_id = "xfer-abort"
 
     num_tokens = 4 * scheduler.block_size
@@ -151,14 +151,14 @@ def test_write_consumer_abort_while_waiting(
     _step(scheduler, worker)
     request_id = request.request_id
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    held_free = pool.get_num_free_blocks()
+    held_free = manager.get_num_free_blocks()
     assert held_free < free_before
 
     if not completion_before_abort:
         scheduler.finish_requests(request_id, RequestStatus.FINISHED_ABORTED)
         _step(scheduler, worker)
         assert request_id in scheduler.requests
-        assert pool.get_num_free_blocks() == held_free
+        assert manager.get_num_free_blocks() == held_free
         assert connector.transfer_id_to_request_id == {transfer_id: request_id}
         assert connector.request_id_to_transfer_id == {request_id: transfer_id}
 
@@ -176,7 +176,7 @@ def test_write_consumer_abort_while_waiting(
             assert rejected.request_id not in scheduler.requests
             assert connector.transfer_id_to_request_id == {transfer_id: request_id}
             assert connector.request_id_to_transfer_id == {request_id: transfer_id}
-            assert pool.get_num_free_blocks() == held_free
+            assert manager.get_num_free_blocks() == held_free
 
     wrapper.write_done.add(transfer_id)
     _step(scheduler, worker)
@@ -188,7 +188,7 @@ def test_write_consumer_abort_while_waiting(
     assert not connector.request_id_to_transfer_id
     assert not connector._write_recvs_in_flight
     assert not worker._unmatched_write_completions
-    assert pool.get_num_free_blocks() == free_before
+    assert manager.get_num_free_blocks() == free_before
 
 
 @pytest.mark.cpu_test
@@ -198,8 +198,8 @@ def test_write_consumer_rejection_without_receive_releases_prefill(monkeypatch):
     connector = _moriio_scheduler(scheduler)
     release = MagicMock()
     monkeypatch.setattr(connector, "_send_transfer_release", release)
-    pool = scheduler.kv_cache_manager.block_pool
-    free_before = pool.get_num_free_blocks()
+    manager = scheduler.kv_cache_manager
+    free_before = manager.get_num_free_blocks()
     request = create_request(num_tokens=1, do_remote_prefill=True)
     _setup_kv_transfer_request(request, fake_transfer_id="xfer-rejected")
 
@@ -211,7 +211,7 @@ def test_write_consumer_rejection_without_receive_releases_prefill(monkeypatch):
     assert not connector.transfer_id_to_request_id
     assert not connector.request_id_to_transfer_id
     assert not connector._write_recvs_in_flight
-    assert pool.get_num_free_blocks() == free_before
+    assert manager.get_num_free_blocks() == free_before
 
 
 @pytest.mark.cpu_test
