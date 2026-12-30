@@ -143,9 +143,10 @@ cargo run --manifest-path rust/Cargo.toml -p vllm-cmd --release -- \
   --host 127.0.0.1 --max-model-len 32768
 ```
 
-It exposes `/v1/chat/completions/render` and `/v1/completions/render`. Only
-tokenizer, model and processor configuration files are loaded; model weights,
-PyTorch, and vLLM kernels are not required.
+It exposes `/v1/chat/completions/render`, `/v1/completions/render`,
+`/v1/messages/render` and `/v1/responses/render`. Only tokenizer, model and
+processor configuration files are loaded; model weights, PyTorch, and vLLM
+kernels are not required.
 
 For multimodal models, chat render fetches and preprocesses images, video and
 audio, and returns them as the `features` object that `/inference/v1/generate`

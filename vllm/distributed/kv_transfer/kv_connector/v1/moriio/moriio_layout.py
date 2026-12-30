@@ -3,7 +3,7 @@
 
 from collections.abc import Callable, Mapping
 from functools import cache
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
+    KVHeadSlotLayout,
     MambaSpec,
     MLAAttentionSpec,
     group_kernel_blocks,
@@ -120,6 +121,17 @@ def is_mla_cache_layer(
     except KeyError as e:
         raise ValueError(f"Missing KV cache spec for layer {layer_name}") from e
     return isinstance(spec, MLAAttentionSpec)
+
+
+def is_tp_replicated_layer(
+    layer_to_spec: Mapping[str, KVCacheSpec], layer_name: str
+) -> bool:
+    """Whether every TP rank holds the whole cache of a layer: an MLA latent,
+    or a cache declaring one TP shard (e.g. a sparse indexer's tail ring)."""
+    spec = layer_to_spec[layer_name]
+    return is_mla_cache_layer(layer_to_spec, layer_name) or (
+        isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
+    )
 
 
 def _spec_dim_matches(value: int, expected: int | None) -> bool:
@@ -395,10 +407,7 @@ def iter_layer_registration_regions(
         conv, ssm = kda_conv_ssm(kv_cache, spec)
         geom = get_mamba_transfer_geometry(conv, ssm)
         return [(conv, geom.conv_region_len), (ssm, geom.ssm_region_len)]
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec),
-    )
+    geometry = get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec)
     region_len = geometry.num_blocks * geometry.regions_per_block * geometry.block_len
     if geometry.regions_per_block == 1:
         # Padded/interleaved pages stride past block_len: register the strided
@@ -477,19 +486,26 @@ def compute_block_transfer_offsets(
     merge_fn: Callable[
         [list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]
     ] = merge_contiguous_offsets,
+    remote_block_stride_bytes: int | None = None,
 ) -> tuple[list[int], list[int], list[int]]:
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(
-            layer_name, kv_cache, layer_to_spec, remote_num_blocks
-        ),
+    """`remote_block_stride_bytes` is the peer's block stride, when it differs
+    from this worker's (a pipeline stage under a block-outer layout)."""
+    geometry = get_layer_transfer_geometry(
+        layer_name, kv_cache, layer_to_spec, remote_num_blocks
     )
     validate_transfer_block_ids(
         local_block_ids, remote_block_ids, geometry.num_blocks, remote_num_blocks
     )
     element_size = kv_cache.element_size()
+    local_stride = geometry.block_stride * element_size
+    remote_stride = remote_block_stride_bytes or local_stride
     transfer_size_byte = geometry.block_len
     per_block = geometry.transfers_per_block
+    if per_block == 2 and remote_stride != local_stride:
+        raise ValueError(
+            f"MoRIIO cannot copy layer {layer_name}: its K and V regions are "
+            "split and the peer's block stride differs from this worker's"
+        )
     total = len(local_block_ids) * per_block
     offset_local = [0] * total
     offset_remote = [0] * total
@@ -497,8 +513,8 @@ def compute_block_transfer_offsets(
 
     w = 0
     for lb, rb in zip(local_block_ids, remote_block_ids):
-        offset_local[w] = element_size * (lb * geometry.block_stride)
-        offset_remote[w] = element_size * (rb * geometry.block_stride)
+        offset_local[w] = lb * local_stride
+        offset_remote[w] = rb * remote_stride
         w += 1
         if per_block == 2:
             assert geometry.local_kv_stride is not None
@@ -553,10 +569,7 @@ def get_token_run_table(
         or spec.state_content_bytes is not None
     ):
         return None
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec),
-    )
+    geometry = get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec)
     if geometry.block_len != geometry.block_size * geometry.slot_size_bytes:
         return None
     if spec.head_size != latent_size:
@@ -575,9 +588,11 @@ def compute_token_run_offsets(
     merge_fn: Callable[
         [list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]
     ] = merge_contiguous_offsets,
+    remote_block_stride_bytes: int | None = None,
 ) -> tuple[list[int], list[int], list[int]]:
     """Offsets copying runs of `run_tokens` tokens between blocks of the
-    same layout.
+    same layout. `remote_block_stride_bytes` is the peer's block stride, when it
+    differs from this worker's.
 
     `runs` holds the local block id and slot and the remote block id and
     slot of each run's first token.
@@ -590,11 +605,8 @@ def compute_token_run_offsets(
             f"MoRIIO cannot copy layer {layer_name} in runs of {run_tokens} tokens"
         )
     offsets, sizes = table
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(
-            layer_name, kv_cache, layer_to_spec, remote_num_blocks
-        ),
+    geometry = get_layer_transfer_geometry(
+        layer_name, kv_cache, layer_to_spec, remote_num_blocks
     )
     local_blocks, local_slots, remote_blocks, remote_slots = runs
     for side, blocks, num_blocks in (
@@ -604,8 +616,9 @@ def compute_token_run_offsets(
         if len(blocks) and not 0 <= blocks.min() <= blocks.max() < num_blocks:
             raise ValueError(f"{side} block ids are outside [0, {num_blocks})")
     block_stride = geometry.block_stride * kv_cache.element_size()
+    remote_block_stride = remote_block_stride_bytes or block_stride
     local = (local_blocks * block_stride)[:, None] + offsets[local_slots // run_tokens]
-    remote = (remote_blocks * block_stride)[:, None] + offsets[
+    remote = (remote_blocks * remote_block_stride)[:, None] + offsets[
         remote_slots // run_tokens
     ]
     return merge_fn(
@@ -906,7 +919,7 @@ def get_nvfp4_page_split(spec: KVCacheSpec | None) -> Nvfp4PageSplit | None:
         return None
     split = Nvfp4PageSplit(spec.head_size // 2, spec.head_size // 16)
     if (
-        spec.kv_head_major_slots
+        spec.head_slot_layout != KVHeadSlotLayout.OPAQUE
         or spec.head_size_v != spec.head_size
         or spec.num_heads != 2 * spec.num_kv_heads
         or spec.state_content_bytes != sum(split)
@@ -915,7 +928,7 @@ def get_nvfp4_page_split(spec: KVCacheSpec | None) -> Nvfp4PageSplit | None:
             "MoRIIO cannot slice KV heads of this packed NVFP4 page: "
             f"num_head_slots={spec.num_head_slots}, "
             f"state_content_bytes={spec.state_content_bytes}, "
-            f"kv_head_major_slots={spec.kv_head_major_slots}"
+            f"head_slot_layout={spec.head_slot_layout}"
         )
     return split
 

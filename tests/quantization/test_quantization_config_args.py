@@ -25,6 +25,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
     kInt4Static32,
+    kInt8Static32Sym,
     kInt8StaticChannelSym,
     kLutBStatic,
     kMxfp4Dynamic,
@@ -108,6 +109,24 @@ def test_args_string_shorthand_missing_slot_raises():
     # has no defined spec and should raise rather than silently no-op.
     with pytest.raises(ValueError, match="does not define a linear spec"):
         quant_config_args(linear="int8_per_channel_weight_only")
+
+
+@pytest.mark.parametrize("field", ["lm_head", "draft_lm_head"])
+def test_args_lm_head_fields_take_linear_values(field):
+    assert getattr(
+        quant_config_args(**{field: "nvfp4_weight_only"}), field
+    ) == QuantSpec(weight=kNvfp4Static)
+    # A bare weight name resolves through the weight names.
+    assert getattr(
+        quant_config_args(**{field: "int8_per_group_32"}), field
+    ) == QuantSpec(weight=kInt8Static32Sym)
+    with pytest.raises(ValueError, match="does not define a linear spec"):
+        quant_config_args(**{field: "nvfp4_per_token"})
+
+
+def test_args_reject_lm_head_with_draft_lm_head():
+    with pytest.raises(ValueError, match="cannot be combined"):
+        quant_config_args(lm_head="fp8_per_channel", draft_lm_head="fp8_per_channel")
 
 
 @pytest.mark.parametrize(

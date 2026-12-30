@@ -4,13 +4,15 @@
 
 import mmap
 import os
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager, nullcontext
 
 import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm.config import get_current_vllm_config
+from vllm.device_allocator.alloc_conf import set_alloc_conf
 from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
 from vllm.distributed.engram_pool import EngramTable, get_engram_pool
 from vllm.logger import init_logger
@@ -56,6 +58,26 @@ __all__ = [
     "Qwen4ExpPLEUnquantizedEmbeddingMethod",
     "Qwen4ExpNGramEmbedding",
 ]
+
+
+_PINNED_ROUND_THRESHOLD = "pinned_max_round_threshold_mb"
+
+
+@contextmanager
+def _exact_size_pinned_allocations() -> Generator[None, None, None]:
+    """Allocate pinned host blocks above 1 GiB at their exact size, then restore
+    the allocator config. Torch rounds pinned blocks up to a power of two by
+    default. A threshold the user set is kept."""
+    conf = torch._C._accelerator_getAllocatorSettings()
+    fields = [field for field in conf.split(",") if field]
+    if any(field.partition(":")[0] == _PINNED_ROUND_THRESHOLD for field in fields):
+        yield
+        return
+    set_alloc_conf(",".join([*fields, f"{_PINNED_ROUND_THRESHOLD}:1024"]))
+    try:
+        yield
+    finally:
+        set_alloc_conf(conf)
 
 
 def _maps_entry(ptr: int) -> tuple[str, int]:
@@ -468,18 +490,23 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             and get_etp_group().world_size == get_tp_group().world_size
             and embedding_cls is not Qwen4ExpPLEDiskOffloadEmbedding
         )
-        self.ngram_embedding = embedding_cls(
-            padded_vocab_size,
-            self.head_dim,
-            params_dtype=params_dtype,
-            padding_size=divisor,
-            prefix=embedding_prefix,
-            embedding_method=embedding_quant_method,
-            num_ngram_heads=self.ngram_heads,
-            max_total_tokens=max_total_tokens,
-            data_parallel_rank=data_parallel_rank,
-            reduce_results=not self.use_reduce_scatter,
-        )
+        with (
+            _exact_size_pinned_allocations()
+            if issubclass(embedding_cls, Qwen4ExpPLEPinnedHostEmbedding)
+            else nullcontext()
+        ):
+            self.ngram_embedding = embedding_cls(
+                padded_vocab_size,
+                self.head_dim,
+                params_dtype=params_dtype,
+                padding_size=divisor,
+                prefix=embedding_prefix,
+                embedding_method=embedding_quant_method,
+                num_ngram_heads=self.ngram_heads,
+                max_total_tokens=max_total_tokens,
+                data_parallel_rank=data_parallel_rank,
+                reduce_results=not self.use_reduce_scatter,
+            )
         if self.ngram_embedding.supports_prefetch:
             # The side-stream lookup outlives eager-break args, whose
             # graph-pool storage later segments may reuse.

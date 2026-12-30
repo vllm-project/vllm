@@ -11,11 +11,11 @@ import torch
 
 from tests.utils import TestFP8Layer
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
-    AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8.aiter import (
+    AiterHipbMMPerTokenFp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearLayerConfig,
+from vllm.model_executor.kernels.linear.fp8.base import (
+    Fp8LinearLayerConfig,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
@@ -55,8 +55,8 @@ def _make_config(
     weight_quant_key=kFp8StaticChannelSym,
     out_dtype: torch.dtype = torch.bfloat16,
     weight_shape: tuple[int, int] = (512, 4096),
-) -> FP8ScaledMMLinearLayerConfig:
-    return FP8ScaledMMLinearLayerConfig(
+) -> Fp8LinearLayerConfig:
+    return Fp8LinearLayerConfig(
         weight_quant_key=weight_quant_key,
         activation_quant_key=kFp8DynamicTokenSym,
         weight_shape=weight_shape,
@@ -128,7 +128,7 @@ def test_hipb_mm_kernel_requires_hipbmm_flag(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("VLLM_ROCM_USE_AITER_LINEAR_HIPBMM", raising=False)
     rocm_aiter_ops.refresh_env_variables()
 
-    is_supported, reason = AiterHipbMMPerTokenFp8ScaledMMLinearKernel.is_supported()
+    is_supported, reason = AiterHipbMMPerTokenFp8LinearKernel.is_supported()
 
     assert not is_supported
     assert reason == (
@@ -166,7 +166,7 @@ def test_hipb_mm_flag_enables_hip_online_tuning(
 
 
 def test_hipb_mm_kernel_can_implement_success(enable_hipb_mm_kernel):
-    can_implement, reason = AiterHipbMMPerTokenFp8ScaledMMLinearKernel.can_implement(
+    can_implement, reason = AiterHipbMMPerTokenFp8LinearKernel.can_implement(
         _make_config()
     )
 
@@ -187,37 +187,37 @@ def test_hipb_mm_kernel_can_implement_success(enable_hipb_mm_kernel):
         ),
         (
             _make_config(weight_shape=(8, 4090)),
-            (
-                "requires N >= 16 and both N and K divisible by 16, "
-                "received N=8 and K=4090."
-            ),
+            "requires both N and K divisible by 16, received N=8 and K=4090.",
         ),
     ],
 )
 def test_hipb_mm_kernel_can_implement_rejects_unsupported_configs(
     enable_hipb_mm_kernel,
-    config: FP8ScaledMMLinearLayerConfig,
+    config: Fp8LinearLayerConfig,
     expected_reason: str,
 ):
-    can_implement, reason = AiterHipbMMPerTokenFp8ScaledMMLinearKernel.can_implement(
-        config
-    )
+    can_implement, reason = AiterHipbMMPerTokenFp8LinearKernel.can_implement(config)
 
     assert not can_implement
     assert reason == expected_reason
 
 
 @pytest.mark.parametrize(
-    "scale_shape",
-    [(512, 1), (512,), (1, 512)],
-    ids=["2d_col", "1d_modelopt", "2d_row"],
+    ("scale_shape", "weight_shape"),
+    [
+        pytest.param((512, 1), (512, 4096), id="2d_col"),
+        pytest.param((512,), (512, 4096), id="1d_modelopt"),
+        pytest.param((1, 512), (512, 4096), id="2d_row"),
+        pytest.param((512, 1), (512, 4128), id="2d_col-k4128"),
+        pytest.param((512, 1), (512, 4112), id="2d_col-k4112"),
+    ],
 )
 def test_hipb_mm_kernel_process_weights_after_loading_shuffles_weights(
     enable_hipb_mm_kernel,
     scale_shape: tuple[int, ...],
+    weight_shape: tuple[int, int],
 ):
-    weight_shape = (512, 4096)
-    kernel = AiterHipbMMPerTokenFp8ScaledMMLinearKernel(
+    kernel = AiterHipbMMPerTokenFp8LinearKernel(
         _make_config(weight_shape=weight_shape),
         layer_param_names=("weight", "weight_scale", "input_scale", "input_scale_ub"),
     )
@@ -243,9 +243,11 @@ def test_hipb_mm_kernel_process_weights_after_loading_shuffles_weights(
     # to live in _rocm_aiter_hipb_mm_fp8_impl, so the stored weight is the
     # shuffled tensor with a trailing `.t()` view, and the stored weight scale
     # is its transposed-contiguous form.
+    k_pad = -weight_shape[1] % 64
     expected_weight = rocm_aiter_ops.shuffle_weight(
-        original_weight.t().contiguous()
+        torch.nn.functional.pad(original_weight.t().contiguous(), (0, k_pad))
     ).t()
+    assert layer.weight.shape == (weight_shape[1] + k_pad, weight_shape[0])
     torch.testing.assert_close(layer.weight, expected_weight)
 
     assert layer.weight_scale.shape == (1, weight_shape[0])
@@ -269,7 +271,7 @@ def test_hipb_mm_kernel_forward_matches_raw_aiter_hipb_mm(enable_hipb_mm_kernel)
         input_dtype=torch.bfloat16,
         out_dtype=torch.bfloat16,
         device=torch.device("cuda"),
-        force_kernel=AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
+        force_kernel=AiterHipbMMPerTokenFp8LinearKernel,
     )
 
     # hipb_mm uses a transposed-result GEMM internally, so the flattened token
@@ -309,7 +311,7 @@ def test_hipb_mm_kernel_forward_matches_raw_aiter_hipb_mm(enable_hipb_mm_kernel)
         _skip_if_no_hipb_mm_solution(exc)
         raise
 
-    assert isinstance(layer.kernel, AiterHipbMMPerTokenFp8ScaledMMLinearKernel)
+    assert isinstance(layer.kernel, AiterHipbMMPerTokenFp8LinearKernel)
     assert out.shape == (2, 16, weight_shape[0])
     torch.testing.assert_close(out, expected)
 
@@ -330,12 +332,15 @@ def _ptpc_fp8_reference(
     return (x_dequant @ w_dequant.t() + bias.to(torch.float32)).to(torch.bfloat16)
 
 
-def test_hipb_mm_kernel_forward_accuracy(enable_hipb_mm_kernel):
+# 4128 (K % 64 == 32) and 4112 (K % 32 == 16) need the K padding.
+@pytest.mark.parametrize("k", [4096, 4128, 4112])
+def test_hipb_mm_kernel_forward_accuracy(enable_hipb_mm_kernel, k: int):
     """Kernel output should match a dequantized fp32 reference within
     fp8 per-token / per-channel quantization noise."""
-    weight_shape = (512, 4096)  # (N, K)
+    weight_shape = (512, k)  # (N, K)
     num_tokens = 32
-    _check_bpreshuffle_runtime_support(weight_shape, num_tokens=num_tokens)
+    # Probe at K % 64 == 0: the probe shuffles an unpadded weight.
+    _check_bpreshuffle_runtime_support((512, 4096), num_tokens=num_tokens)
 
     fp8_dtype = current_platform.fp8_dtype()
     fp8_max = get_fp8_min_max()[1]
@@ -358,7 +363,7 @@ def test_hipb_mm_kernel_forward_accuracy(enable_hipb_mm_kernel):
     layer.input_scale = None
     layer.input_scale_ub = None
 
-    kernel = AiterHipbMMPerTokenFp8ScaledMMLinearKernel(
+    kernel = AiterHipbMMPerTokenFp8LinearKernel(
         _make_config(weight_shape=weight_shape),
         layer_param_names=("weight", "weight_scale", "input_scale", "input_scale_ub"),
     )
@@ -375,7 +380,7 @@ def test_hipb_mm_kernel_forward_accuracy(enable_hipb_mm_kernel):
     expected = _ptpc_fp8_reference(x, w_dequant, bias, fp8_dtype, fp8_max)
 
     assert out.shape == (num_tokens, weight_shape[0])
-    # K=4096 fp8 reduction leaves room for accumulation order drift and
+    # The fp8 reduction over K leaves room for accumulation order drift and
     # catastrophic cancellation on near-zero outputs; tolerances are loose
     # enough to absorb that but tight enough to catch wrong layouts, missing
     # bias, swapped scales, etc.
@@ -414,7 +419,7 @@ def test_hipb_mm_kernel_1d_vs_2d_scale_forward_bit_exact(enable_hipb_mm_kernel):
         layer.weight_scale = torch.nn.Parameter(ws.clone(), requires_grad=False)
         layer.input_scale = None
         layer.input_scale_ub = None
-        kernel = AiterHipbMMPerTokenFp8ScaledMMLinearKernel(
+        kernel = AiterHipbMMPerTokenFp8LinearKernel(
             _make_config(weight_shape=weight_shape),
             layer_param_names=(
                 "weight",
@@ -465,7 +470,7 @@ def test_hipb_mm_kernel_online_tuning_writes_csv(
         input_dtype=torch.bfloat16,
         out_dtype=torch.bfloat16,
         device=torch.device("cuda"),
-        force_kernel=AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
+        force_kernel=AiterHipbMMPerTokenFp8LinearKernel,
     )
 
     # The effective heuristic N dimension is the flattened token count.
@@ -528,9 +533,7 @@ def test_fbgemm_fp8_with_hipb_mm_clips_input_scale_ub(
             prefix="proj",
         )
     assert isinstance(layer.quant_method, FBGEMMFp8LinearMethod)
-    assert isinstance(
-        layer.quant_method.fp8_linear, AiterHipbMMPerTokenFp8ScaledMMLinearKernel
-    )
+    assert isinstance(layer.quant_method.fp8_linear, AiterHipbMMPerTokenFp8LinearKernel)
 
     # Serialized FBGEMM checkpoints store float8_e4m3fn weights + (N, 1) fp32 scale.
     layer.weight.weight_loader(

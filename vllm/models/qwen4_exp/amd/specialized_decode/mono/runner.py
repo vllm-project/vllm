@@ -14,6 +14,7 @@ import torch
 from . import layout as LY
 from .common import guard
 from .common.peer import PeerBuffer
+from .common.plan import BLOCKS
 from .config import GDN_VAL_DIM, HIDDEN, MAX_L, MAX_R, MAX_T, MonoBuild
 
 
@@ -80,6 +81,13 @@ class MonoRunner:
     ):
         ensure_writable_flydsl_cache()
         self.device = torch.device(device)
+        # every workgroup of a launch waits on the others, so all BLOCKS must be
+        # resident (one a CU); with fewer CUs a launch would only end at its deadline
+        cus = torch.cuda.get_device_properties(self.device).multi_processor_count
+        if cus < BLOCKS:
+            raise RuntimeError(
+                f"Qwen4 monokernel: {cus} CUs (a launch needs {BLOCKS}, a whole GPU)"
+            )
         self.max_layers = int(max_layers)
         # word 0: the step epoch; the guard's deadline and error words follow
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)

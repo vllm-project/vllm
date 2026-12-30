@@ -193,35 +193,11 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
     return index_head_dim + index_head_dim // 128 * 4
 
 
-# Which packed fp8_ds_mla record a V4.1 layer writes. FlashMLA decodes
-# DeepSeek's V4.1 record -- all 512 dims (RoPE included) as fp8 e4m3 with one
-# UE8M0 scale per 32 dims, each token's 512 data bytes followed by its 16 scale
-# bytes -- only in its SM100 sparse-decode kernels. Every other arch keeps the
-# V4 record: 448 fp8 NoPE + 64 bf16 RoPE plus 7 UE8M0 scales of 64 dims and a
-# pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
-# too (nvidia/specialized_decode/ampere).
+# SM100 uses V4.1 MXFP8 records (512 E4M3 values including RoPE and 16 UE8M0
+# scales). Hopper keeps FlashMLA's 584-byte V4 layout (448 FP8 NoPE, 64 BF16
+# RoPE, 7 UE8M0 scales and a pad byte).
 def _use_v41_mxfp8_kv_record() -> bool:
-    if current_platform.is_device_capability_family(100):
-        return True
-    if not current_platform.is_cuda():
-        return False
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import is_ampere
-
-    return is_ampere()
-
-
-def _indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
-    """Whether the index K cache is MXFP4. The Ampere kernels decide it
-    themselves (nvidia/specialized_decode/ampere)."""
-    if current_platform.is_cuda():
-        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-            indexer_uses_fp4,
-            is_ampere,
-        )
-
-        if is_ampere():
-            return indexer_uses_fp4(vllm_config)
-    return dsa_indexer_uses_fp4(vllm_config)
+    return current_platform.is_device_capability_family(100)
 
 
 def _resolve_dsv4_kv_cache_dtype(
@@ -289,9 +265,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     # bf16 / per-tensor fp8 KV row. Backends can override the instance hook when
     # a single attention class dispatches across arch-specific layouts.
     use_fp8_ds_mla_layout: ClassVar[bool] = True
-    # The compressor of kv-source layers; a platform subclass swaps in one
-    # that writes its compressed KV record with its own kernel.
-    compressor_cls: ClassVar[type[DeepseekCompressor]] = DeepseekCompressor
     # Prefill is processed in fixed-size chunks; this bounds the bf16 kv-gather
     # workspace allocated in _forward_prefill and is also read by the dummy-run
     # path to pre-reserve that workspace.
@@ -368,11 +341,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """The indexer for this layer's index K cache. A platform subclass
         returns one that writes and scores its own cache layout."""
         return DeepseekV4Indexer
-
-    def _indexer_cache_cls(self) -> type["DeepseekV4IndexerCache"]:
-        """The index K cache layer, which names the indexer metadata
-        backend. A platform subclass returns one with its own builder."""
-        return DeepseekV4IndexerCache
 
     @classmethod
     def _wo_a_quant_config(
@@ -545,9 +513,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             # wk/k_norm); non-owning index sources share the K cache of the
             # latest kv source below them (its indexer produces the keys).
             if self.is_kv_source:
-                index_k_cache = self._indexer_cache_cls()(
+                index_k_cache = DeepseekV4IndexerCache(
                     head_dim=_indexer_k_cache_head_dim(
-                        config.index_head_dim, _indexer_uses_fp4(vllm_config)
+                        config.index_head_dim, dsa_indexer_uses_fp4(vllm_config)
                     ),
                     dtype=torch.uint8,
                     prefix=f"{prefix}.indexer.k_cache",
@@ -678,7 +646,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # source's compressed cache through the forward context.
         self.compressor = None
         if self.is_kv_source:
-            self.compressor = self.compressor_cls(
+            self.compressor = DeepseekCompressor(
                 vllm_config=vllm_config,
                 compress_ratio=self.compress_ratio,
                 hidden_size=self.hidden_size,
@@ -814,6 +782,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         qr_kv, kv_score, _ = self._run_parallel_input_projections(hidden_states)
         _, _, kv = self._split_qkv_and_norm(qr_kv)
         cache_positions = positions
+        pcp_partitioned = False
         if isinstance(attn_metadata, dict):
             # The KV half of _fused_qnorm_rope_kv_insert, bit for bit, without
             # the unused query; same as dspark's _insert_context_kv.
@@ -821,8 +790,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             swa_metadata = cast(
                 "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
             )
+            pcp_partitioned = swa_metadata.pcp_partitioned
             cache_kv, slot_mapping = kv, swa_metadata.slot_mapping
-            if self.use_pcp:
+            if pcp_partitioned:
                 cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
                 assert swa_metadata.cache_slot_mapping is not None
                 assert swa_metadata.cache_positions is not None
@@ -842,7 +812,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
         if self.compressor is not None:
             latent = self.compressor(kv_score, positions)
-            if self.use_pcp and latent is not None:
+            if pcp_partitioned and latent is not None:
                 latent = get_pcp_group().all_gather(latent, dim=0)
             self.compressor.insert_cache(latent, cache_positions, self.rotary_emb)
             if self.indexer is not None and self.indexer.owns_k:
@@ -971,9 +941,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         index_q_scale: torch.Tensor | None = None
         index_weights_out: torch.Tensor | None = None
         latent: torch.Tensor | None = None
+        swa_metadata = (
+            cast(
+                "DeepseekSparseSWAMetadata | None",
+                attn_metadata.get(self.swa_cache_layer.prefix),
+            )
+            if isinstance(attn_metadata, dict)
+            else None
+        )
+        pcp_partitioned = swa_metadata is not None and swa_metadata.pcp_partitioned
         # Keep PCP collectives on one stream in the same order on every rank.
         aux_stream = (
-            aux_streams[0] if aux_streams is not None and not self.use_pcp else None
+            aux_streams[0] if aux_streams is not None and not pcp_partitioned else None
         )
 
         if compressor is not None:
@@ -991,11 +970,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         cache_latent = latent
         cache_positions = positions
-        if self.use_pcp and latent is not None:
-            assert isinstance(attn_metadata, dict)
-            swa_metadata = cast(
-                "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
-            )
+        if pcp_partitioned and latent is not None:
+            assert swa_metadata is not None
             assert swa_metadata.cache_positions is not None
             cache_latent = get_pcp_group().all_gather(latent, dim=0)
             cache_positions = swa_metadata.cache_positions
@@ -1181,7 +1157,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         cos_sin_cache = self.rotary_emb.cos_sin_cache
         cache_dtype = swa_kv_cache.dtype
         slot_mapping = swa_metadata.slot_mapping
-        if self.use_pcp:
+        if swa_metadata.pcp_partitioned:
             cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
             assert swa_metadata.cache_slot_mapping is not None
             assert swa_metadata.cache_positions is not None
@@ -1484,7 +1460,7 @@ class DeepseekV4Indexer(nn.Module):
         self.q_lora_rank = q_lora_rank  # 1280
         self.compress_ratio = compress_ratio
         self.owns_k = owns_k
-        self.use_fp4_kv = _indexer_uses_fp4(vllm_config)
+        self.use_fp4_kv = dsa_indexer_uses_fp4(vllm_config)
         logger.info_once(
             "Using %s indexer cache for Lightning Indexer.",
             "MXFP4" if self.use_fp4_kv else "FP8",
@@ -1637,19 +1613,26 @@ class DeepseekV4Indexer(nn.Module):
             self.use_fp4_kv,
         )
 
+    def projects_weights(self, hidden_states: torch.Tensor) -> bool:
+        return False
+
     def forward_q(
         self,
         qr: torch.Tensor | QuantizedActivation,
         qr_scale: torch.Tensor | None,
-        indexer_weights: torch.Tensor,
+        indexer_weights: torch.Tensor | None,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
+        hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Build the indexer queries: wq_b over qr plus fused RoPE/quant.
 
         Split out so the ROCm layer can schedule it apart from
         `_produce_k` (e.g. on an aux stream once `qr` is ready).
         """
+        if indexer_weights is None:
+            assert hidden_states is not None
+            indexer_weights, _ = self.weights_proj(hidden_states)
         q = self._wq_b_proj(qr, qr_scale)
         q = q.view(-1, self.n_head, self.head_dim)
         q_quant, weights = fused_indexer_q_rope_quant(

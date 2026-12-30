@@ -1168,8 +1168,9 @@ __global__ void __launch_bounds__(WarpTopKLaunchConfig<MaxNumExperts>::BlockDim)
     }
 
     float lane_unbiased = 0.0F;
-    if (lane < topk_i32 && lane_score != InvalidScore && lane_expert >= 0 &&
-        lane_expert < num_experts_i32) {
+    if (lane < topk_i32 && lane_expert >= 0 && lane_expert < num_experts_i32 &&
+        lane_score != InvalidScore) {
+      // Adding the bias rounds; subtracting it cannot recover the weight.
       lane_unbiased =
           apply_scoring<SF>(cuda_cast<float, T>(token_scores[lane_expert]));
     }
