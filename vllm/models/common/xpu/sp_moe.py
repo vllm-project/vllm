@@ -441,7 +441,7 @@ direct_register_custom_op(
 )
 
 
-def init_sp_moes(model: torch.nn.Module) -> None:  # unref: ignore[unused-function]
+def init_sp_moes(model: torch.nn.Module) -> None:
     """Finalize every `DeepSymmSPMoE` held as `sp_moe` by a module."""
     for module in model.modules():
         sidecar = getattr(module, "sp_moe", None)
