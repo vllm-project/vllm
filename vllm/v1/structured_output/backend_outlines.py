@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from re import _constants, _parser  # type: ignore[attr-defined]
 from typing import TYPE_CHECKING
@@ -39,19 +40,23 @@ class OutlinesBackend(StructuredOutputBackend):
     def __post_init__(self):
         self.vocabulary = get_outlines_vocabulary(self.tokenizer)
         self.cache = get_outlines_cache()
+        self._cache_lock = threading.Lock()
 
     def _compile_index(
         self, regex_string: str, vocabulary: OutlinesVocabulary
     ) -> oc.Index:
         cache_key = f"{vocabulary._hash}_{regex_string}"
-        if cache_key in self.cache:
-            return self.cache[cache_key]
+        with self._cache_lock:
+            cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         index = compile_regex_with_timeout(
             lambda pat: oc.Index(pat, vocabulary.inner),
             regex_string,
         )
-        self.cache[cache_key] = index
+        with self._cache_lock:
+            self.cache[cache_key] = index
 
         return index
 
