@@ -3512,6 +3512,53 @@ def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
         remap(logits, ends, out, positions[:, :1], 2**31)
 
 
+def _canonical_topk_reference(logits, row_starts, row_ends, topk):
+    """Every key above a row's k-th score plus its lowest-index keys tied at
+    it, ascending with `-1` fill (rows shorter than `topk` keep all keys)."""
+    out = torch.full((logits.shape[0], topk), -1, dtype=torch.int32)
+    for r in range(logits.shape[0]):
+        start, end = int(row_starts[r]), int(row_ends[r])
+        scores = logits[r, start:end].double().cpu()
+        if end - start <= topk:
+            out[r, : end - start] = torch.arange(end - start)
+            continue
+        kth = scores.topk(topk).values[-1]
+        above = scores > kth
+        ties = (scores == kth).nonzero().squeeze(1)[: topk - int(above.sum())]
+        chosen = above.clone()
+        chosen[ties] = True
+        out[r] = chosen.nonzero().squeeze(1).to(torch.int32)
+    return out
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA top-k kernels")
+def test_prefill_topk_is_deterministic_and_sorted() -> None:
+    """Prefill top-k rows hold the same keys in ascending order on every run,
+    tied keys at the k-th score lowest index first: a tied row would
+    otherwise pick its keys, and sparse MLA sum them, in atomic order."""
+    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+
+    set_random_seed(0)
+    topk, rows, width = 2048, 12, 9000
+    # Few distinct values, so most rows tie at the k-th score.
+    logits = torch.randint(0, 64, (rows, width), device="cuda").float()
+    logits[1] = torch.randn(width, device="cuda")
+    row_starts = torch.tensor(
+        [0, 0, 5, 100, 0, 7, 0, 0, 3000, 0, 1, 0], dtype=torch.int32, device="cuda"
+    )
+    row_ends = torch.tensor(
+        [9000, 9000, 4000, 2148, 2047, 9000, 0, 2048, 8999, 6000, 2050, 1],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    expected = _canonical_topk_reference(logits, row_starts, row_ends, topk)
+    topk_op = get_indexer_topk("auto")
+    for _ in range(3):
+        out = torch.full((rows, topk), 7, dtype=torch.int32, device="cuda")
+        topk_op.forward_prefill(logits, row_starts, row_ends, out, topk)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
 def _skip_unordered_gfx950_decode(top_k: int) -> None:
     """On gfx950, unit-stride decode with k = 512 runs the topK512 kernel, which
     keeps the sorting path and is not index-ordered (nor is the k = 1024 split
@@ -3520,7 +3567,7 @@ def _skip_unordered_gfx950_decode(top_k: int) -> None:
         pytest.skip("gfx950's k = 512 decode kernel is not index-ordered")
 
 
-def _canonical_topk_reference(
+def _canonical_topk_expected(
     logits: torch.Tensor,
     row_ends: torch.Tensor,
     top_k: int,
@@ -3604,7 +3651,7 @@ def test_top_k_per_row_prefill_canonical_and_repeatable(
 
     first = run()
     torch.testing.assert_close(
-        first, _canonical_topk_reference(logits, row_ends, top_k), rtol=0, atol=0
+        first, _canonical_topk_expected(logits, row_ends, top_k), rtol=0, atol=0
     )
     for _ in range(10):
         assert torch.equal(run(), first)
@@ -3646,7 +3693,7 @@ def test_top_k_per_row_decode_canonical_and_repeatable(
 
     first = run()
     torch.testing.assert_close(
-        first, _canonical_topk_reference(logits, seq_lens, top_k), rtol=0, atol=0
+        first, _canonical_topk_expected(logits, seq_lens, top_k), rtol=0, atol=0
     )
     for _ in range(10):
         assert torch.equal(run(), first)
@@ -3701,7 +3748,7 @@ def test_top_k_per_row_prefill_canonical_layouts(
     first = run()
     torch.testing.assert_close(
         first,
-        _canonical_topk_reference(logits, row_ends, top_k, row_starts),
+        _canonical_topk_expected(logits, row_ends, top_k, row_starts),
         rtol=0,
         atol=0,
     )
@@ -3734,7 +3781,7 @@ def test_top_k_per_row_decode_canonical_strided(num_cols: int, top_k: int) -> No
         logits, 1, seq_lens, out, batch_size, logits.stride(0), 2, top_k
     )
     torch.testing.assert_close(
-        out, _canonical_topk_reference(logits, seq_lens, top_k), rtol=0, atol=0
+        out, _canonical_topk_expected(logits, seq_lens, top_k), rtol=0, atol=0
     )
 
 
@@ -3845,7 +3892,7 @@ def test_top_k_per_row_nan_and_special_values(
 
     first = run()
     torch.testing.assert_close(
-        first, _canonical_topk_reference(logits, row_ends, top_k), rtol=0, atol=0
+        first, _canonical_topk_expected(logits, row_ends, top_k), rtol=0, atol=0
     )
     assert (first >= 0).all()
     for _ in range(3):
@@ -3923,7 +3970,7 @@ def test_top_k_per_row_decode_split_special_values(top_k: int) -> None:
     first = run()
     assert (first[seq_lens > k] >= 0).all()
     torch.testing.assert_close(
-        first, _canonical_topk_reference(logits, seq_lens, k), rtol=0, atol=0
+        first, _canonical_topk_expected(logits, seq_lens, k), rtol=0, atol=0
     )
     for _ in range(3):
         assert torch.equal(run(), first)

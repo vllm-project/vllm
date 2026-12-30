@@ -429,7 +429,7 @@ function(set_gencode_flags_for_srcs)
 endfunction()
 
 #
-# Add CUDA sources to an extension when the compiler and target architectures
+# Add CUDA sources to _C when the compiler and target architectures
 # support them. See the examples at the top of this file.
 #
 # optional_cuda_sources(<name>
@@ -437,16 +437,13 @@ endfunction()
 #   [PREFER_ARCHS <archs>]         - replace matching targets with these variants
 #   [EXTRA_ARCHS <archs>]          - add specializations within selected families
 #   SRCS <src>...                  - built for the selected archs
-#   [EXT <prefix>]                 - extension to add to (default
-#                                    VLLM_STABLE_EXT): SRCS go to <prefix>_SRC,
-#                                    DEFINES to <prefix>_DEFINES
 #   [DEFINES <def>...]             - extension compile definitions
 #   [COMPILE_OPTIONS <opt>...]     - extra CUDA compile options for SRCS
 #   [INCLUDE_DIRECTORIES <dir>...] - extra include directories for SRCS
 # )
 #
 function(optional_cuda_sources NAME)
-  cmake_parse_arguments(ocs "" "EXT"
+  cmake_parse_arguments(ocs "" ""
     "ARCHS;PREFER_ARCHS;EXTRA_ARCHS;SRCS;DEFINES;COMPILE_OPTIONS;INCLUDE_DIRECTORIES"
     ${ARGN})
   if(NOT ocs_ARCHS)
@@ -454,9 +451,6 @@ function(optional_cuda_sources NAME)
   endif()
   if("ALL" IN_LIST ocs_ARCHS AND NOT ocs_ARCHS STREQUAL "ALL")
     message(FATAL_ERROR "${NAME} cannot combine ARCHS ALL with explicit targets")
-  endif()
-  if(NOT ocs_EXT)
-    set(ocs_EXT VLLM_STABLE_EXT)
   endif()
   cuda_archs_for_sources(_archs "${CUDA_ARCHS}" "${ocs_ARCHS}"
     "${ocs_PREFER_ARCHS}" "${ocs_EXTRA_ARCHS}")
@@ -474,8 +468,8 @@ function(optional_cuda_sources NAME)
     set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY INCLUDE_DIRECTORIES
       ${ocs_INCLUDE_DIRECTORIES})
   endif()
-  set(${ocs_EXT}_SRC ${${ocs_EXT}_SRC} ${ocs_SRCS} PARENT_SCOPE)
-  set(${ocs_EXT}_DEFINES ${${ocs_EXT}_DEFINES} ${ocs_DEFINES} PARENT_SCOPE)
+  set(VLLM_STABLE_EXT_SRC ${VLLM_STABLE_EXT_SRC} ${ocs_SRCS} PARENT_SCOPE)
+  set(VLLM_STABLE_EXT_DEFINES ${VLLM_STABLE_EXT_DEFINES} ${ocs_DEFINES} PARENT_SCOPE)
   message(STATUS "Building ${NAME} for archs: ${_archs}")
 endfunction()
 
