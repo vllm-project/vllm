@@ -1980,6 +1980,76 @@ class TestTieringOffloadingManager:
             chunks, [16, 32, 48], later_context
         ).sources == dict.fromkeys(chunks, CacheHitSource.HOST)
 
+    @pytest.mark.parametrize("submitted", [False, True])
+    def test_shared_promotion_keeps_source_until_completion(
+        self, manager_setup, submitted
+    ):
+        keys = to_keys([1])
+        self.secondary_tier1.chunks[keys[0]] = True
+        waiter = ReqContext(req_id="waiter")
+        for ctx in (_CTX, waiter):
+            self._start_request(ctx)
+            self._commit_promotion(keys, ctx)
+        if submitted:
+            self._simulate_on_schedule_end()
+
+        with patch.object(
+            self.secondary_tier1,
+            "on_request_finished",
+            wraps=self.secondary_tier1.on_request_finished,
+        ) as finish:
+            self.manager.on_request_finished(_CTX)
+            finish.assert_not_called()
+            if not submitted:
+                self._simulate_on_schedule_end()
+                finish.assert_not_called()
+            self._simulate_on_schedule_end()
+            assert self.manager.lookup(keys, waiter)[0] is LookupResult.HIT
+            finish.assert_called_once_with(_CTX)
+        self.manager.on_request_finished(waiter)
+
+    def test_shared_promotion_releases_source_when_waiter_drops_key(
+        self, manager_setup
+    ):
+        local, remote = to_keys([1, 2])
+        waiter = ReqContext(req_id="waiter")
+        self._start_request()
+        self._start_request(waiter)
+        self._write_primary([local], waiter)
+        self.secondary_tier1.chunks[remote] = True
+        self._commit_promotion([remote])
+        assert self.manager.commit_hits([local, remote], [16, 32], waiter) is not None
+
+        with patch.object(self.secondary_tier1, "on_request_finished") as finish:
+            self.manager.on_request_finished(_CTX)
+            finish.assert_not_called()
+            assert self.manager.commit_hits([local], [16], waiter) is not None
+            finish.assert_called_once_with(_CTX)
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup([remote], waiter)[0] is LookupResult.MISS
+
+    @pytest.mark.parametrize("reset", [False, True])
+    def test_pending_store_finish_skips_originating_tier(self, manager_setup, reset):
+        keys = to_keys([1])
+        trigger = StoreTrigger.ON_COMPUTE
+        parent = self.manager._tier_parents[self.secondary_tier2]
+        parent.on_new_request(_CTX)
+        assert self.manager.prepare_store(keys, [16], _CTX, trigger=trigger)
+        with (
+            patch.object(self.secondary_tier1, "on_request_finished") as other,
+            patch.object(self.secondary_tier2, "on_request_finished") as origin,
+        ):
+            parent.on_request_finished(_CTX)
+            other.assert_not_called()
+            if reset:
+                self.manager.reset_cache()
+            else:
+                self.manager.complete_store(keys, [16], _CTX, trigger=trigger)
+                self._simulate_on_schedule_end()
+            other.assert_called_once_with(_CTX)
+            origin.assert_not_called()
+
     def test_finished_request_drops_queued_promotion(self, manager_setup):
         """A finished request's already-submitted promotion runs to
         completion, while its queued-but-unsubmitted promotion is dropped
