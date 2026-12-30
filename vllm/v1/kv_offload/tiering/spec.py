@@ -15,6 +15,17 @@ Configuration via kv_connector_extra_config:
   - cache_policy_module_path: (optional) Python import path to load
     eviction_policy from when it names an out-of-tree CachePolicy not
     registered via CachePolicyFactory
+  - secondary_min_load_tokens: (optional) Minimum remaining uncomputed prompt
+    tokens required before querying secondary tiers (default: 0, disabled)
+  - recompute_ms_per_1k_tokens: (optional) Estimated GPU prefill recompute cost
+    in ms per 1k tokens for dynamic secondary-tier recompute-vs-load gating
+    (default: 0.0, disabled)
+  - h2d_ms_per_1k_tokens: (optional) Estimated CPU->GPU H2D copy cost in ms per
+    1k tokens subtracted from recompute savings (default: 1.2)
+  - secondary_latency_ema_alpha: (optional) EMA smoothing factor for live
+    secondary lookup and promotion latency tracking (default: 0.25)
+  - secondary_latency_decay_s: (optional) Exponential decay time constant in
+    seconds for secondary latency EMAs during idle periods (default: 5.0)
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
@@ -117,6 +128,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         "backpressure",
         "secondary_tiers",
         "tier_poll_interval_s",
+        "secondary_min_load_tokens",
+        "recompute_ms_per_1k_tokens",
+        "h2d_ms_per_1k_tokens",
+        "secondary_latency_ema_alpha",
+        "secondary_latency_decay_s",
     }
 
     @classmethod
@@ -443,6 +459,21 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 f"disable the tier-poll thread, got {tier_poll_interval_s!r}"
             )
         self.tier_poll_interval_s = float(tier_poll_interval_s)
+        self.secondary_min_load_tokens = int(
+            self.extra_config.get("secondary_min_load_tokens", 0)
+        )
+        self.recompute_ms_per_1k_tokens = float(
+            self.extra_config.get("recompute_ms_per_1k_tokens", 0.0)
+        )
+        self.h2d_ms_per_1k_tokens = float(
+            self.extra_config.get("h2d_ms_per_1k_tokens", 1.2)
+        )
+        self.secondary_latency_ema_alpha = float(
+            self.extra_config.get("secondary_latency_ema_alpha", 0.25)
+        )
+        self.secondary_latency_decay_s = float(
+            self.extra_config.get("secondary_latency_decay_s", 5.0)
+        )
 
         # Backpressure config is merged field-by-field in priority order
         # (highest first):
@@ -550,6 +581,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
                     offloading_parent=offloading_parent,
+                    secondary_min_load_tokens=self.secondary_min_load_tokens,
+                    recompute_ms_per_1k_tokens=self.recompute_ms_per_1k_tokens,
+                    h2d_ms_per_1k_tokens=self.h2d_ms_per_1k_tokens,
+                    secondary_latency_ema_alpha=self.secondary_latency_ema_alpha,
+                    secondary_latency_decay_s=self.secondary_latency_decay_s,
                 )
                 self._manager = tiering_manager
             except Exception:

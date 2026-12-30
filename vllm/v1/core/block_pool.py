@@ -683,6 +683,7 @@ class BlockPool:
         moved: list[KVCacheBlock] = []
         for block in blocks:
             if block.ref_cnt == 0 and block.prev_free_block is not None:
+                block.hit_count = 0
                 self.free_block_queue.remove(block)
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
@@ -726,6 +727,8 @@ class BlockPool:
             # candidate), so remove it.
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
+            if block.block_hash is not None:
+                block.hit_count += 1
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block.block_id)
@@ -743,8 +746,12 @@ class BlockPool:
                 priority.
 
         """
-        # Identify blocks with hash (LRU cache) and without it (never match APC)
+        # Scan-resistant 2-tier LRU:
+        #   - uncached -> head (evict 1st)
+        #   - single-use cached (hit_count == 0) -> probationary tier (evict 2nd)
+        #   - reused cached (hit_count >= 1) -> bounded protected tail (evict last)
         blocks_to_evict_last = []
+        blocks_probationary = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
         for block in ordered_blocks:
@@ -760,14 +767,19 @@ class BlockPool:
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
-                else:
-                    # FIFO reuse of cached blocks for LRU eviction behavior.
+                elif block.hit_count > 0:
+                    # Proven reused prefix block: protect from 1-shot cold scans.
                     blocks_to_evict_last.append(block)
+                else:
+                    # Single-use cached block: LRU within probationary tier.
+                    blocks_probationary.append(block)
 
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
-        # Blocks to reuse last are appended to the end of the free queue.
-        self.free_block_queue.append_n(blocks_to_evict_last)
+        # Single-use cached blocks sit ahead of the protected tail.
+        self.free_block_queue.insert_probationary_n(blocks_probationary)
+        # Reused blocks sit in the bounded protected LRU tail.
+        self.free_block_queue.append_n(blocks_to_evict_last, protected=True)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
 

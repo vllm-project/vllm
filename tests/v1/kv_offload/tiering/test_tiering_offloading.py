@@ -6586,5 +6586,99 @@ class TestTieringOffloadingManagerWithFsTier:
                 )
 
 
+def test_secondary_lookup_recompute_vs_load_crossover(manager_lock):
+    """Cost-aware secondary lookup gate skips slow secondary lookups when GPU
+    recompute is faster, and TieringOffloadingSpec accepts the new keys."""
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=4, mmap_region=None)
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            extra_config={
+                "cpu_bytes_to_use": 1 << 20,
+                "secondary_min_load_tokens": 2048,
+                "recompute_ms_per_1k_tokens": 40.0,
+                "h2d_ms_per_1k_tokens": 2.0,
+                "secondary_latency_ema_alpha": 1.0,
+                "secondary_latency_decay_s": 1.0,
+            }
+        )
+    )
+    assert spec.secondary_min_load_tokens == 2048
+    assert spec.recompute_ms_per_1k_tokens == 40.0
+
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+
+    class CountingSecondary(MetricsSecondaryTierManager):
+        def __init__(self):
+            super().__init__(spec, parent_ctx, "disk")
+            self.calls = 0
+            self.lookup_result = LookupResult.HIT
+
+        def lookup(self, keys, req_context):
+            self.calls += 1
+            return [self.lookup_result] * len(keys)
+
+    sec = CountingSecondary()
+    manager = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[sec],
+        secondary_min_load_tokens=2048,
+        recompute_ms_per_1k_tokens=40.0,
+        h2d_ms_per_1k_tokens=2.0,
+        secondary_latency_ema_alpha=1.0,
+        secondary_latency_decay_s=1.0,
+    )
+    try:
+        key = to_keys([1])
+        # 1) Static floor: rem=1024 < 2048 -> skip secondary lookup.
+        short_ctx = ReqContext(
+            req_id="short", num_prompt_tokens=1024, num_computed_tokens=0
+        )
+        manager.on_new_request(short_ctx)
+        assert manager.lookup(key, short_ctx) == [LookupResult.MISS]
+        assert sec.calls == 0
+
+        # 2) Above static floor with zero EMA -> allow secondary lookup.
+        med_ctx = ReqContext(
+            req_id="med", num_prompt_tokens=3000, num_computed_tokens=0
+        )
+        manager.on_new_request(med_ctx)
+        assert manager.lookup(key, med_ctx) == [LookupResult.HIT_PENDING]
+        assert sec.calls == 1
+
+        # 3) Dynamic EMA crossover: 300 ms secondary overhead exceeds net
+        # recompute for 4k tokens (4 * (40 - 2) = 152 ms), so skip 4k but
+        # still allow 10k tokens (10 * 38 = 380 ms > 300 ms).
+        now = time.monotonic()
+        manager._observe_secondary_lookup_latency(0, 0.200, now)
+        manager._observe_secondary_promo_latency(0, 0.100, now)
+
+        mid_ctx = ReqContext(
+            req_id="mid", num_prompt_tokens=4000, num_computed_tokens=0
+        )
+        manager.on_new_request(mid_ctx)
+        assert manager.lookup(key, mid_ctx) == [LookupResult.MISS]
+        assert sec.calls == 1
+
+        long_ctx = ReqContext(
+            req_id="long", num_prompt_tokens=10000, num_computed_tokens=0
+        )
+        manager.on_new_request(long_ctx)
+        assert manager.lookup(key, long_ctx) == [LookupResult.HIT_PENDING]
+        assert sec.calls == 2
+
+        # 4) After EMA decays during idle, 4k tokens is allowed again.
+        manager._tier_lookup_updated_at[0] = now - 10.0
+        manager._tier_promo_updated_at[0] = now - 10.0
+        mid2_ctx = ReqContext(
+            req_id="mid2", num_prompt_tokens=4000, num_computed_tokens=0
+        )
+        manager.on_new_request(mid2_ctx)
+        assert manager.lookup(key, mid2_ctx) == [LookupResult.HIT_PENDING]
+        assert sec.calls == 3
+    finally:
+        manager.shutdown()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -20,6 +20,7 @@ Key Design Principles:
 """
 
 import functools
+import math
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -135,6 +136,12 @@ class RequestState:
     # Settled attempts in a row that got no primary slots. A preemption and a
     # cache reset start the count again.
     num_lost_attempts: int = 0
+
+    # Per-request latched lookup decisions for cost-aware recompute-vs-load gating.
+    skip_lookup_tiers: set[int] | None = None
+    allow_lookup_tiers: set[int] | None = None
+    # Per-tier first RETRY timestamp for live async lookup latency EMA.
+    lookup_retry_since: dict[int, float] | None = None
 
     def restart_promotion_attempts(self) -> None:
         """Start the count of lost attempts again, without those still open."""
@@ -493,6 +500,11 @@ class TieringOffloadingManager(OffloadingManager):
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
         offloading_parent: OffloadingParent | None = None,
+        secondary_min_load_tokens: int = 0,
+        recompute_ms_per_1k_tokens: float = 0.0,
+        h2d_ms_per_1k_tokens: float = 1.2,
+        secondary_latency_ema_alpha: float = 0.25,
+        secondary_latency_decay_s: float = 5.0,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -510,6 +522,18 @@ class TieringOffloadingManager(OffloadingManager):
                 state. The manager calls it at its poll safe points when a
                 tier signals, through its parent handle, that an async lookup
                 has resolved.
+            secondary_min_load_tokens: Minimum remaining uncomputed prompt
+                tokens required before probing secondary tiers. Zero disables
+                the static floor.
+            recompute_ms_per_1k_tokens: Estimated GPU prefill recompute time
+                in milliseconds per 1k tokens for dynamic recompute-vs-load
+                gating. Zero disables dynamic gating.
+            h2d_ms_per_1k_tokens: Estimated CPU-to-GPU H2D copy time in
+                milliseconds per 1k tokens subtracted from recompute savings.
+            secondary_latency_ema_alpha: Smoothing factor for per-tier lookup
+                and promotion latency EMAs.
+            secondary_latency_decay_s: Exponential decay constant in seconds
+                for per-tier latency EMAs when a tier goes idle.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -589,6 +613,18 @@ class TieringOffloadingManager(OffloadingManager):
             if tier.access_mode.can_read
         )
         self._tier_poll_interval_s = tier_poll_interval_s
+        self._secondary_min_load_tokens = max(0, int(secondary_min_load_tokens))
+        self._recompute_ms_per_1k_tokens = max(0.0, float(recompute_ms_per_1k_tokens))
+        self._h2d_ms_per_1k_tokens = max(0.0, float(h2d_ms_per_1k_tokens))
+        self._latency_ema_alpha = min(
+            1.0, max(0.01, float(secondary_latency_ema_alpha))
+        )
+        self._latency_decay_s = max(0.5, float(secondary_latency_decay_s))
+        n_sec = len(self.secondary_tiers)
+        self._tier_lookup_ema_s: list[float] = [0.0] * n_sec
+        self._tier_promo_ema_s: list[float] = [0.0] * n_sec
+        self._tier_lookup_updated_at: list[float] = [0.0] * n_sec
+        self._tier_promo_updated_at: list[float] = [0.0] * n_sec
         self._tier_poll_stop = threading.Event()
         self._tier_poll_thread: threading.Thread | None = None
         self._start_tier_poll_thread()
@@ -863,6 +899,10 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_update_plan_sources(job_metadata, failed_keys, skipped_keys)
 
         if successful_keys:
+            now = time.monotonic()
+            self._observe_secondary_promo_latency(
+                job_metadata.tier_idx, now - transfer_job.submit_time, now
+            )
             self.primary_tier.complete_write(
                 successful_keys,
                 transfer_job.positions,
@@ -1149,6 +1189,103 @@ class TieringOffloadingManager(OffloadingManager):
             )
         return results
 
+    def _decayed_ema(self, val: float, updated_at: float, now: float) -> float:
+        if val <= 0.0 or updated_at <= 0.0:
+            return 0.0
+        dt = max(0.0, now - updated_at)
+        return val * math.exp(-dt / self._latency_decay_s)
+
+    def _observe_secondary_lookup_latency(
+        self, tier_idx: int, elapsed_s: float, now: float
+    ) -> None:
+        if elapsed_s < 0.0:
+            return
+        prev = self._decayed_ema(
+            self._tier_lookup_ema_s[tier_idx],
+            self._tier_lookup_updated_at[tier_idx],
+            now,
+        )
+        a = self._latency_ema_alpha
+        self._tier_lookup_ema_s[tier_idx] = (
+            elapsed_s if prev == 0.0 else (1.0 - a) * prev + a * elapsed_s
+        )
+        self._tier_lookup_updated_at[tier_idx] = now
+
+    def _observe_secondary_promo_latency(
+        self, tier_idx: int, elapsed_s: float, now: float
+    ) -> None:
+        if elapsed_s < 0.0:
+            return
+        prev = self._decayed_ema(
+            self._tier_promo_ema_s[tier_idx],
+            self._tier_promo_updated_at[tier_idx],
+            now,
+        )
+        a = self._latency_ema_alpha
+        self._tier_promo_ema_s[tier_idx] = (
+            elapsed_s if prev == 0.0 else (1.0 - a) * prev + a * elapsed_s
+        )
+        self._tier_promo_updated_at[tier_idx] = now
+
+    def _should_skip_secondary_lookup(
+        self, tier_idx: int, req_context: ReqContext
+    ) -> bool:
+        if (
+            self._secondary_min_load_tokens <= 0
+            and self._recompute_ms_per_1k_tokens <= 0.0
+        ):
+            return False
+        state = self._req_state.get(req_context.req_id)
+        if state is not None:
+            if state.skip_lookup_tiers and tier_idx in state.skip_lookup_tiers:
+                return True
+            if state.allow_lookup_tiers and tier_idx in state.allow_lookup_tiers:
+                return False
+
+        num_prompt = req_context.num_prompt_tokens
+        num_comp = req_context.num_computed_tokens
+        if num_prompt is None or num_comp is None:
+            return False
+        rem = max(0, num_prompt - num_comp)
+
+        skip = False
+        if (
+            self._secondary_min_load_tokens > 0
+            and rem < self._secondary_min_load_tokens
+        ):
+            skip = True
+        elif self._recompute_ms_per_1k_tokens > self._h2d_ms_per_1k_tokens:
+            now = time.monotonic()
+            est_lookup = self._decayed_ema(
+                self._tier_lookup_ema_s[tier_idx],
+                self._tier_lookup_updated_at[tier_idx],
+                now,
+            )
+            est_promo = self._decayed_ema(
+                self._tier_promo_ema_s[tier_idx],
+                self._tier_promo_updated_at[tier_idx],
+                now,
+            )
+            est_load_overhead_s = est_lookup + est_promo
+            net_recomp_s = (
+                (rem / 1000.0)
+                * (self._recompute_ms_per_1k_tokens - self._h2d_ms_per_1k_tokens)
+                / 1000.0
+            )
+            if est_load_overhead_s > net_recomp_s:
+                skip = True
+
+        if state is not None:
+            if skip:
+                if state.skip_lookup_tiers is None:
+                    state.skip_lookup_tiers = set()
+                state.skip_lookup_tiers.add(tier_idx)
+            else:
+                if state.allow_lookup_tiers is None:
+                    state.allow_lookup_tiers = set()
+                state.allow_lookup_tiers.add(tier_idx)
+        return skip
+
     def _lookup_secondary(
         self,
         keys: Sequence[OffloadKey],
@@ -1162,14 +1299,20 @@ class TieringOffloadingManager(OffloadingManager):
         sources: list[int | None] | None = None,
     ) -> list[int]:
         """Record the first eligible hit per key and return unresolved indices."""
+        req_state = self._req_state.get(req_context.req_id)
         for i, tier in enumerate(self.secondary_tiers):
             if i == exclude_tier_idx or not tier.access_mode.can_read:
                 continue
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
+            if self._should_skip_secondary_lookup(i, req_context):
+                continue
             tier_keys = [keys[idx] for idx in unresolved]
+            probe_start = time.monotonic()
             tier_results = probe(i, tier_keys)
+            now = time.monotonic()
 
+            any_retry = False
             remaining: list[int] = []
             for idx, result in zip(unresolved, tier_results, strict=True):
                 if result is LookupResult.HIT:
@@ -1180,7 +1323,16 @@ class TieringOffloadingManager(OffloadingManager):
                     # A later hit supersedes a retry; a miss does not.
                     if result is LookupResult.RETRY:
                         results[idx] = result
+                        any_retry = True
                     remaining.append(idx)
+            if req_state is not None:
+                if any_retry:
+                    if req_state.lookup_retry_since is None:
+                        req_state.lookup_retry_since = {}
+                    req_state.lookup_retry_since.setdefault(i, probe_start)
+                elif req_state.lookup_retry_since and i in req_state.lookup_retry_since:
+                    first_t = req_state.lookup_retry_since.pop(i)
+                    self._observe_secondary_lookup_latency(i, now - first_t, now)
             unresolved = remaining
             if not unresolved:
                 break
