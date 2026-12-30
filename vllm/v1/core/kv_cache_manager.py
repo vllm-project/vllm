@@ -722,6 +722,8 @@ class KVCacheManager:
                 "computed tokens to adopt"
             )
 
+        if num_new_computed_tokens > 0 and num_external_computed_tokens == 0:
+            request.sparse_kv_group_skips = None
         self._sync_sparse_kv_group_skips(request)
 
         if new_computed_blocks is not None:

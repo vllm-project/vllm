@@ -4454,7 +4454,7 @@ def test_bolt_mkkv_v2_extract_capture_and_reinject_roundtrip(tmp_path: Path):
         "expected_system_prompt_sha256": sys_sha,
         "expected_base_fingerprint": bfp_hex,
         "expected_is_oscar_rv_folded": False,
-        "manifest_hmac_key": hmac_key.decode("utf-8"),
+        "manifest_hmac_key_hex": hmac_key.hex(),
         "require_manifest": True,
         "require_system_prompt_sha256": True,
         "require_base_fingerprint": True,
@@ -5959,3 +5959,150 @@ def test_pass2_handle_raw_sidecar_capture_salt_leak_swa_rollback_and_nested_thin
         }
         with pytest.raises(MongrelKVSecurityError):
             sched.on_new_request(req_ctk)
+
+
+def test_sparse_skip_retry_local_hit_running_decode_and_partial_mkkv_zeroing(
+    tmp_path: Path,
+):
+    """Regression coverage for:
+    1) Local prefix hit >= end_token clears sparse_kv_group_skips.
+    2) Successful retry after deferred_error re-arms sparse_kv_group_skips.
+    3) Deferred error uses lcm scheduler_block_size so partial_tail cannot drop it,
+       and allocate_slots clears sparse_kv_group_skips when local hit runs with ext=0.
+    4) Running/decode steps do not demand phantom SWA blocks under sparse skip.
+    5) Partial MKKV scope (donor_23_only) zeroes uncovered global layers.
+    6) Unsupported 'manifest_hmac_key' extra config key fails closed."""
+    # 6) manifest_hmac_key fails closed (must use manifest_hmac_key_file or _hex)
+    bad_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "manifest_hmac_key": "raw-secret",
+        },
+        block_size=16,
+    )
+    kv_cfg_bad, _ = _make_bolt_hybrid_kv_cache_config(bad_cfg, num_blocks=16)
+    with pytest.raises(ValueError, match="manifest_hmac_key_hex"):
+        MongrelKVConnector(bad_cfg, KVConnectorRole.SCHEDULER, kv_cfg_bad)
+
+    # Setup hybrid Bolt HMA: Global bs=16 (gid=0), SWA bs=32 (gid=1), lcm=32
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=64, seed=211)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=64, layers_kv=layers_kv
+    )
+    (tmp_path / "p64.mkkv").write_bytes(blob)
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    kv_cfg, _ = _make_bolt_hybrid_kv_cache_config(cfg, num_blocks=32)
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    assert isinstance(sched.connector, MongrelKVConnector)
+
+    # 1) Local hit >= end_token clears sparse_kv_group_skips
+    req1 = create_request(num_tokens=80, max_tokens=4)
+    req1.kv_transfer_params = {"mongrel_kv_page": "p64.mkkv", "pos_offset": 0}
+    sched.connector.on_new_request(req1)
+    assert req1.sparse_kv_group_skips == {1: 64}
+    ext, load_async = sched.connector.get_num_new_matched_tokens(req1, 64)
+    assert (ext, load_async) == (0, False)
+    assert req1.sparse_kv_group_skips is None
+
+    # 2) Deferred error clears skip, then aligned retry re-arms sparse_kv_group_skips
+    req2 = create_request(num_tokens=112, max_tokens=4)
+    req2.kv_transfer_params = {"mongrel_kv_page": "p64.mkkv", "pos_offset": 32}
+    sched.connector.on_new_request(req2)
+    assert req2.sparse_kv_group_skips == {1: 64}
+    ext_err, _ = sched.connector.get_num_new_matched_tokens(req2, 0)
+    assert ext_err is not None and ext_err >= 32  # >= lcm(16, 32)
+    assert req2.sparse_kv_group_skips is None
+    ext_ok, _ = sched.connector.get_num_new_matched_tokens(req2, 32)
+    assert ext_ok == 64
+    assert req2.sparse_kv_group_skips == {1: 64}
+
+    # 3) Deferred error on small page returns >= lcm(16, 32) = 32 to beat partial_tail
+    small_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=8, seed=212)
+    (tmp_path / "p8.mkkv").write_bytes(
+        encode_mkkv_v1(
+            scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=8, layers_kv=small_kv
+        )
+    )
+    req3 = create_request(num_tokens=64, max_tokens=2)
+    req3.kv_transfer_params = {"mongrel_kv_page": "p8.mkkv", "pos_offset": 32}
+    sched.connector.on_new_request(req3)
+    # end_token - num_computed = 40 - 16 = 24 < lcm(16, 32) = 32; must return >= 32!
+    ext_small_err, _ = sched.connector.get_num_new_matched_tokens(req3, 16)
+    assert ext_small_err is not None and ext_small_err >= 32
+
+    # 3b) allocate_slots with local hit and ext=0 clears stale sparse_kv_group_skips
+    req3b = create_request(num_tokens=48, max_tokens=2)
+    req3b.sparse_kv_group_skips = {1: 16}
+    empty_blocks = sched.kv_cache_manager.empty_kv_cache_blocks
+    sched.kv_cache_manager.allocate_slots(
+        req3b,
+        num_new_tokens=16,
+        new_computed_blocks=empty_blocks,
+        num_new_computed_tokens=16,
+        num_external_computed_tokens=0,
+    )
+    assert req3b.sparse_kv_group_skips is None
+    sched.kv_cache_manager.free(req3b)
+
+    # 4) Running/decode steps do not demand phantom SWA blocks under sparse skip
+    req4 = create_request(num_tokens=132, max_tokens=10)
+    req4.sparse_kv_group_skips = {1: 128}
+    blocks4 = sched.kv_cache_manager.allocate_slots(
+        req4,
+        num_new_tokens=4,
+        num_external_computed_tokens=128,
+    )
+    assert blocks4 is not None
+    req4.num_computed_tokens = 132
+    swa_mgr = sched.kv_cache_manager.coordinator.single_type_managers[1]
+    assert len(swa_mgr.req_to_blocks[req4.request_id]) == 1
+    # First decode step (total 133 tokens, compacted SWA 5 tokens <= 32): 0 new SWA blocks!
+    needed_decode_swa = swa_mgr.get_num_blocks_to_allocate(
+        request_id=req4.request_id,
+        num_tokens=133,
+        new_computed_blocks=(),
+        total_computed_tokens=132,
+        num_local_computed_tokens=132,
+        num_tokens_main_model=133,
+    )
+    assert needed_decode_swa == 0
+    sched.kv_cache_manager.free(req4)
+
+    # 5) Partial MKKV scope (donor_23_only) zeroes uncovered global layers 5, 11, 17
+    d23_kv = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=16, seed=213)
+    (tmp_path / "d23.mkkv").write_bytes(
+        encode_mkkv_v1(
+            scope="donor_23_only", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=d23_kv
+        )
+    )
+    kv_cfg5, caches5 = _make_bolt_hybrid_kv_cache_config(
+        cfg, num_blocks=32, dtype=torch.float32
+    )
+    for cname, tensor in caches5.items():
+        tensor.fill_(7.5)
+    sched5 = _make_hybrid_scheduler(cfg, kv_cfg5)
+    worker5 = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg5)
+    worker5.register_kv_caches(caches5)
+    req5 = create_request(num_tokens=32, max_tokens=2)
+    req5.kv_transfer_params = {"mongrel_kv_page": "d23.mkkv", "pos_offset": 0}
+    sched5.add_request(req5)
+    out5 = sched5.schedule()
+    meta5 = out5.kv_connector_metadata
+    assert isinstance(meta5, MongrelKVConnectorMetadata) and len(meta5.loads) == 1
+    task5 = meta5.loads[0]
+    worker5.bind_connector_metadata(meta5)
+    worker5.start_load_kv(_make_dummy_forward_context())
+    xfer5 = worker5.get_transfer_results(set())
+    worker5.clear_connector_metadata()
+    assert not xfer5.failed_sync_recving
+    gblk = task5.block_ids_by_group[0][0]
+    # Populated layer 23 holds injected data; uncovered global layers 5, 11, 17 are zeroed!
+    assert not torch.all(caches5["model.layers.23.self_attn.attn"][gblk] == 0)
+    for uncov_lid in (5, 11, 17):
+        assert torch.all(
+            caches5[f"model.layers.{uncov_lid}.self_attn.attn"][gblk] == 0
+        )

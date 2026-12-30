@@ -362,13 +362,14 @@ class SingleTypeKVCacheManager(ABC):
             )
         skip = self._req_kv_pos_skip.get(request_id, 0)
         if skip > 0:
-            num_tokens = max(num_local_computed_tokens, num_tokens - skip)
-            total_computed_tokens = max(
-                num_local_computed_tokens, total_computed_tokens - skip
+            floor = (
+                0
+                if request_id in self.num_cached_block
+                else num_local_computed_tokens
             )
-            num_tokens_main_model = max(
-                num_local_computed_tokens, num_tokens_main_model - skip
-            )
+            num_tokens = max(floor, num_tokens - skip)
+            total_computed_tokens = max(floor, total_computed_tokens - skip)
+            num_tokens_main_model = max(floor, num_tokens_main_model - skip)
         num_required_blocks = cdiv(num_tokens, self.block_size)
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)

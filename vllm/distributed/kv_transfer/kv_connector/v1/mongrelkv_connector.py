@@ -599,6 +599,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._layer_bindings: dict[str, _LayerBinding] = {}
         self._bindings_by_index: dict[int, list[_LayerBinding]] = {}
         self._hash_block_size: int = int(vllm_config.cache_config.block_size)
+        self._scheduler_block_size: int = int(vllm_config.cache_config.block_size)
         self._build_layer_bindings(kv_cache_config)
 
         # Dynamic model/RoPE discovery from hf_config + KVCacheConfig
@@ -646,6 +647,11 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 expected_folded = bfp_obj["is_oscar_rv_folded"]
 
         hmac_key: bytes | None = None
+        if "manifest_hmac_key" in extra and extra["manifest_hmac_key"] is not None:
+            raise ValueError(
+                "Use 'manifest_hmac_key_file' or 'manifest_hmac_key_hex' "
+                "instead of 'manifest_hmac_key'"
+            )
         if extra.get("manifest_hmac_key_file"):
             hmac_key = read_hmac_key_file(extra["manifest_hmac_key_file"])
         elif extra.get("manifest_hmac_key_hex"):
@@ -804,6 +810,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._bindings_by_index.clear()
         if kv_cache_config.kv_cache_groups:
             self._hash_block_size = math.gcd(
+                *(g.block_size for g in kv_cache_config.kv_cache_groups)
+            )
+            self._scheduler_block_size = math.lcm(
                 *(g.block_size for g in kv_cache_config.kv_cache_groups)
             )
         for gid, group in enumerate(kv_cache_config.kv_cache_groups):
@@ -2298,6 +2307,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         plan.deferred_error = None
         end_token = plan.pos_offset + plan.total_tokens
         if num_computed_tokens >= end_token:
+            request.sparse_kv_group_skips = None
             return 0, False
         if num_computed_tokens != plan.pos_offset:
             err_msg = (
@@ -2314,12 +2324,17 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     max(
                         1,
                         end_token - num_computed_tokens,
-                        self._hash_block_size,
+                        self._scheduler_block_size,
                     ),
                     max_ext,
                 )
                 return err_tokens, False
             return 0, False
+        request.sparse_kv_group_skips = (
+            {gid: plan.total_tokens for gid in plan.unpopulated_swa_group_ids}
+            if plan.unpopulated_swa_group_ids
+            else None
+        )
         return plan.total_tokens, False
 
     def update_state_after_alloc(
@@ -3109,6 +3124,57 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 zero_targets.append((kv_cache, kblk_spans))
         return zero_targets
 
+    def _stage_unpopulated_partial_mkkv_zero_blocks(
+        self,
+        task: MongrelKVLoadTask,
+        populated_cache_ids: set[int],
+        already_zeroed_cache_ids: set[int],
+    ) -> list[tuple[torch.Tensor, list[tuple[int, int]]]]:
+        """Zero allocated continuation blocks for attention layers not covered
+        by a partial MKKV scope (e.g., ``fa_plus_22``, ``donor_23_only``) while
+        never clobbering populated or shared-KV donor tensors."""
+        assert self._kv_caches is not None
+        zero_targets: list[tuple[torch.Tensor, list[tuple[int, int]]]] = []
+        seen_ids = set(populated_cache_ids) | set(already_zeroed_cache_ids)
+        for binding in self._layer_bindings.values():
+            if (
+                not isinstance(binding.spec, AttentionSpec)
+                or binding.is_mamba
+                or binding.indexer_kind is not None
+            ):
+                continue
+            kv_cache = self._kv_caches.get(binding.layer_name)
+            if kv_cache is None or id(kv_cache) in seen_ids:
+                continue
+            seen_ids.add(id(kv_cache))
+            group_blocks = task.block_ids_by_group[binding.group_id]
+            prefix_blocks = task.start_token // binding.group_block_size
+            boundary_off = task.start_token % binding.group_block_size
+            num_kblocks = kv_cache.shape[0]
+            kernel_bs = kv_cache.shape[2]
+            blocks_per_page = binding.group_block_size // kernel_bs
+            kblk_spans: list[tuple[int, int]] = []
+            for idx in range(prefix_blocks, len(group_blocks)):
+                blk_id = group_blocks[idx]
+                if blk_id == NULL_BLOCK_ID or blk_id < 0:
+                    continue
+                if idx == prefix_blocks and boundary_off > 0:
+                    first_sub = boundary_off // kernel_bs
+                    first_slot = boundary_off % kernel_bs
+                    for sub in range(first_sub, blocks_per_page):
+                        kb = blk_id * blocks_per_page + sub
+                        if 0 <= kb < num_kblocks:
+                            slot_start = first_slot if sub == first_sub else 0
+                            kblk_spans.append((kb, slot_start))
+                else:
+                    for sub in range(blocks_per_page):
+                        kb = blk_id * blocks_per_page + sub
+                        if 0 <= kb < num_kblocks:
+                            kblk_spans.append((kb, 0))
+            if kblk_spans:
+                zero_targets.append((kv_cache, kblk_spans))
+        return zero_targets
+
     def _execute_load_task(self, task: MongrelKVLoadTask) -> None:
         if task.forced_error is not None:
             raise MongrelKVCodecError(task.forced_error)
@@ -3127,12 +3193,14 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]
         ] = []
         staged_swa_zeros = self._stage_unpopulated_swa_zero_blocks(task)
+        has_mkkv_page = False
 
         for page_spec in task.pages:
             page = self._read_and_verify_page_on_worker(page_spec)
             delta_pos = page_spec.token_offset - page_spec.captured_token_origin
 
             if isinstance(page, MkkvPage):
+                has_mkkv_page = True
                 if page.n_tokens != page_spec.n_tokens:
                     raise MongrelKVCodecError(
                         f"MKKV n_tokens changed ({page.n_tokens} != "
@@ -3429,6 +3497,15 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     )
             else:
                 raise MongrelKVCodecError(f"Unsupported page object: {type(page)}")
+
+        if has_mkkv_page:
+            populated_cache_ids = {id(kv_cache) for _, kv_cache, _, _, _ in staged_attn}
+            already_zeroed_cache_ids = {id(kv_cache) for kv_cache, _ in staged_swa_zeros}
+            staged_swa_zeros.extend(
+                self._stage_unpopulated_partial_mkkv_zero_blocks(
+                    task, populated_cache_ids, already_zeroed_cache_ids
+                )
+            )
 
         # Phase 2: Atomic commit into live KV caches with rollback on error.
         attn_undo: list[
