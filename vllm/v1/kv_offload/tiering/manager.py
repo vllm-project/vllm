@@ -573,6 +573,12 @@ class TieringOffloadingManager(OffloadingManager):
         )
         self._tier_poll_interval_s = tier_poll_interval_s
         self._tier_poll_stop = threading.Event()
+        # Refresh walks all readable tiers. A lookup worker can only vouch
+        # for its own tier, so keep mixed configurations on the step path.
+        if offloading_parent is not None and len(self.secondary_tiers) == 1:
+            tier = self.secondary_tiers[0]
+            if tier.supports_lookup_refresh and tier.access_mode.can_read:
+                tier.lookup_refresh = self._try_refresh_lookups
         self._tier_poll_thread: threading.Thread | None = None
         self._start_tier_poll_thread()
 
@@ -1717,6 +1723,23 @@ class TieringOffloadingManager(OffloadingManager):
                 raise
             submitted.add(entry.req_context.req_id)
         return submitted
+
+    def _try_refresh_lookups(self, drain: Callable[[set[str]], None]) -> None:
+        """Start promotions between steps, or leave results for the scheduler."""
+        if not self._lock.acquire(blocking=False):
+            return
+        gate = self._processed_jobs_this_step
+        try:
+            if self._tier_poll_stop.is_set():
+                return
+            # Re-entering lookup must not poll transfers on the lookup worker.
+            self._processed_jobs_this_step = True
+            drain(self._ready_lookups)
+            if self._ready_lookups:
+                self._process_ready_lookups(self.secondary_tiers)
+        finally:
+            self._processed_jobs_this_step = gate
+            self._lock.release()
 
     def _process_ready_lookups(
         self, tiers: Collection[SecondaryTierManager] | None = None

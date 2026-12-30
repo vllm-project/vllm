@@ -90,6 +90,7 @@ class FileSystemTierManager(SecondaryTierManager):
     """
 
     allows_deferred_primary: ClassVar[bool] = True
+    supports_lookup_refresh: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
 
     def __init__(
@@ -368,7 +369,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
-        self._lookup_manager.flush()
+        self._lookup_manager.flush(self.lookup_refresh)
 
     @override
     def shutdown(self) -> None:

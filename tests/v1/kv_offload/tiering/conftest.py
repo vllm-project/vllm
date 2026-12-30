@@ -50,6 +50,28 @@ def manager_lock() -> threading.Lock:
     return threading.Lock()
 
 
+def assert_lookup_refresh(tier: SecondaryTierManager, key: OffloadKey) -> None:
+    """An async hit should notify the parent without another scheduler step."""
+    ctx = ReqContext(req_id="hit")
+    ready: set[str] = set()
+    refreshed = threading.Event()
+
+    def refresh(drain: Callable[[set[str]], None]) -> None:
+        with tier.manager_lock:
+            drain(ready)
+        refreshed.set()
+
+    assert tier.supports_lookup_refresh
+    tier.lookup_refresh = refresh
+    assert tier.lookup([key], ctx) == [LookupResult.RETRY]
+    tier.on_schedule_end(
+        ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
+    )
+    assert refreshed.wait(timeout=5)
+    assert ready == {ctx.req_id}
+    assert tier.lookup([key], ctx) == [LookupResult.HIT]
+
+
 def make_gqa_offloading_spec(
     tp_size: int,
     *,

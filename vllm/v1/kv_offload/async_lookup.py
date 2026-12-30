@@ -24,9 +24,8 @@ reset() without holding the manager lock.
   per step) and read by the background thread (get).  reset() also empties
   it under the manager lock.  queue.SimpleQueue is thread-safe.
 
-* _pending_results is written by the background thread (put) and read by
-  the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
-  thread-safe by design.
+* _pending_results is written by the background thread (put) and drained
+  under the manager lock, including by an optional batch completion callback.
 
 * _first_live_generation is written by reset() under the manager lock and
   read by the background thread without it.  A stale read only costs an
@@ -36,9 +35,9 @@ lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
 the entire batch as a single queue item so the background thread sees one
 batch per step.
-Results are drained on the first lookup after each flush and at flush().
-Shutdown clears cached verdicts and pending probes before joining the worker,
-then drains and discards any remaining results.
+Results are drained at lookup or flush, or on a successful completion refresh.
+Shutdown cancels pending probes and joins the worker before clearing state
+that a refresh may still be using.
 In-flight lookups with no remaining request references
 are retained until drained or reset, allowing new requests to share
 the same probe; a successful store drops such an orphan instead (see
@@ -49,7 +48,7 @@ import queue
 import threading
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -57,6 +56,9 @@ from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
 logger = init_logger(__name__)
+
+# The parent decides whether it can drain now, under its own lock.
+LookupRefresh = Callable[[Callable[[set[str]], None]], None]
 
 
 class LookupPhase(Enum):
@@ -102,7 +104,7 @@ class AsyncLookupManager(ABC):
     ) -> None:
         self._tier_type = tier_type
 
-        # key → LookupState; scheduler-owned, no lock needed.
+        # key → LookupState; protected by the manager lock.
         self._lookup_state: dict[OffloadKey, LookupState] = {}
         # req_id → keys looked up by that request (reverse index for cleanup).
         self._req_keys: dict[str, set[OffloadKey]] = {}
@@ -119,14 +121,14 @@ class AsyncLookupManager(ABC):
         # Scheduler → worker: one full step's batch per item.
         # None is used as a shutdown sentinel.
         self._lookup_queue: queue.SimpleQueue[
-            list[tuple[OffloadKey, str, int]] | None
+            tuple[list[tuple[OffloadKey, str, int]], LookupRefresh | None] | None
         ] = queue.SimpleQueue()
 
         # Worker → scheduler: completed request-group result batches.
-        # Each item is a list of (key, generation) pairs and the parallel hits.
-        # SimpleQueue is explicitly thread-safe for one writer / one reader.
+        # Each item holds (key, generation) pairs and their hits, or a refresh
+        # error that must be raised on the scheduler thread.
         self._pending_results: queue.SimpleQueue[
-            tuple[list[tuple[OffloadKey, int]], list[bool]]
+            tuple[list[tuple[OffloadKey, int]], list[bool]] | Exception
         ] = queue.SimpleQueue()
         self._need_to_drain: bool = False
 
@@ -186,14 +188,15 @@ class AsyncLookupManager(ABC):
             results.append(state.result)
         return results
 
-    def flush(self) -> None:
+    def flush(self, refresh: LookupRefresh | None = None) -> None:
         """Post this step's accumulated keys to the worker thread.
 
         Called once per step from on_schedule_end() after all lookup() calls
         are done. The worker receives the full batch and processes it during
         the model-execution window, maximising time available before the next
         step's drain_results(). Also drains completed lookups when there
-        are no new keys to submit.
+        are no new keys to submit. If provided, refresh runs once on the
+        worker after a batch with hits and may drain under the manager lock.
         """
         self.drain_results()
         self._need_to_drain = True
@@ -209,18 +212,21 @@ class AsyncLookupManager(ABC):
             state.phase = LookupPhase.IN_FLIGHT
             in_flight_batch.append(entry)
         if in_flight_batch:
-            self._lookup_queue.put(in_flight_batch)
+            self._lookup_queue.put((in_flight_batch, refresh))
 
-    def drain_results(self) -> None:
+    def drain_results(self, ready: set[str] | None = None) -> None:
         """Apply pending worker results to _lookup_state.
 
-        Called from lookup(), flush(), and shutdown() on the scheduler thread.
+        Optionally collect live requests with newly resolved hits.
         """
         while True:
             try:
-                entries, hits = self._pending_results.get_nowait()
+                item = self._pending_results.get_nowait()
             except queue.Empty:
                 break
+            if isinstance(item, Exception):
+                raise item
+            entries, hits = item
             # Checked here because an assertion in the worker thread would only
             # kill that thread and leave its lookups in flight forever.
             assert len(hits) == len(entries), (
@@ -245,6 +251,8 @@ class AsyncLookupManager(ABC):
                 )
                 state.result = result
                 state.phase = LookupPhase.RESOLVED
+                if result and ready is not None:
+                    ready.update(state.request_ids)
 
     def mark_miss(self, keys: Collection[OffloadKey]) -> None:
         """Force the cached verdict for `keys` to False after a failed load, so
@@ -300,10 +308,16 @@ class AsyncLookupManager(ABC):
 
     def reset(self) -> None:
         """Discard cached and outstanding probes without waiting for the worker."""
-        # Keep generations increasing so late results cannot match new probes.
+        self._cancel_pending()
+        self._clear_state()
+
+    def _clear_state(self) -> None:
         self._lookup_state.clear()
         self._req_keys.clear()
         self._lookup_batch.clear()
+
+    def _cancel_pending(self) -> None:
+        # Keep generations increasing so late results cannot match new probes.
         self._first_live_generation = self._next_generation
         while True:
             try:
@@ -313,10 +327,20 @@ class AsyncLookupManager(ABC):
 
     def shutdown(self) -> None:
         """Discard pending probes and wait for the active lookup to finish."""
-        self.reset()
+        self._cancel_pending()
         self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
         self._thread.join()
-        self.drain_results()
+        # An active refresh may still have needed the request state until join.
+        self._clear_state()
+        while not self._pending_results.empty():
+            item = self._pending_results.get_nowait()
+            if isinstance(item, Exception):
+                # No scheduler remains to receive it. Finish tier teardown.
+                logger.error(
+                    "Unconsumed lookup refresh failure on %s",
+                    self._tier_type,
+                    exc_info=item,
+                )
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -327,15 +351,18 @@ class AsyncLookupManager(ABC):
             pending = self._lookup_queue.get()
             if pending is None:
                 break
-            self._process_batch(pending)
+            self._process_batch(*pending)
             # Drop the batch before blocking on the next queue read.
             del pending
 
-    def _process_batch(self, pending: list[tuple[OffloadKey, str, int]]) -> None:
+    def _process_batch(
+        self, pending: list[tuple[OffloadKey, str, int]], refresh: LookupRefresh | None
+    ) -> None:
         batches: dict[str, list[tuple[OffloadKey, int]]] = defaultdict(list)
         for key, req_id, generation in pending:
             batches[req_id].append((key, generation))
 
+        has_hit = False
         for entries in batches.values():
             # reset() clears _lookup_batch, so a batch never mixes generations
             # from before and after a reset. One entry represents the group.
@@ -356,3 +383,13 @@ class AsyncLookupManager(ABC):
             # Post each completed request group before processing the next
             # group. The lists are not modified after they are enqueued.
             self._pending_results.put((entries, hits))
+            if refresh is not None and not has_hit:
+                has_hit = any(hits)
+
+        # Never interrupt probes within a step to run a connector lookup.
+        if refresh is not None and has_hit:
+            try:
+                refresh(self.drain_results)
+            except Exception as exc:
+                # Surface invariant failures to the scheduler, not just the worker.
+                self._pending_results.put(exc)

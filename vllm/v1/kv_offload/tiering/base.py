@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.tiering.backpressure import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
+    from vllm.v1.kv_offload.async_lookup import LookupRefresh
     from vllm.v1.kv_offload.base import OffloadingSpec
 
 
@@ -345,6 +346,11 @@ class SecondaryTierManager(ABC):
     # serve_external_requests() alone does not opt in: setting this asserts
     # the tier tolerates those calls off the scheduler thread.
     tolerates_off_thread_polling: ClassVar[bool] = False
+
+    # Opt in only if the lookup worker can submit loads and is joined
+    # before the tier releases transfer resources. This does not enable polling.
+    supports_lookup_refresh: ClassVar[bool] = False
+    lookup_refresh: "LookupRefresh | None" = None
 
     # Direction(s) in which this tier may transfer data. The default keeps an
     # instance built without __init__ (a stub, a test double) readable as

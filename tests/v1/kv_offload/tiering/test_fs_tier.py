@@ -22,6 +22,7 @@ import torch
 
 from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
 from tests.v1.kv_offload.tiering.conftest import (
+    assert_lookup_refresh,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
 )
@@ -258,6 +259,15 @@ def test_lookup_empty_tier(fs_tier):
     tier, _ = fs_tier
     results = lookup_and_wait(tier, [key(1), key(2)])
     assert results == [LookupResult.MISS, LookupResult.MISS]
+
+
+def test_lookup_hit_refreshes_before_next_step(fs_tier, monkeypatch):
+    import vllm.v1.kv_offload.fs.lookup as lookup_mod
+
+    monkeypatch.setattr(lookup_mod, "_HAS_BATCH_LOOKUP_C", True)
+    monkeypatch.setattr(lookup_mod, "batch_lookup_C", lambda _: [True], raising=False)
+    tier, _ = fs_tier
+    assert_lookup_refresh(tier, key(1))
 
 
 def test_store_creates_file_and_lookup_succeeds(fs_tier):
