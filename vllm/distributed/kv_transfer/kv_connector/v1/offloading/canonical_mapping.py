@@ -518,8 +518,22 @@ def canonical_total_kv_heads(vllm_config: "VllmConfig") -> int:
     """
     model_config = vllm_config.model_config
     total = model_config.get_total_num_kv_heads()
-    counts = model_config.get_distinct_total_num_kv_heads()
-    if counts[0] <= 0 or any(total % c != 0 for c in counts):
+    if total <= 0:
+        return 0
+    counts = {total}
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    swa_heads = getattr(hf_text_config, "swa_num_key_value_heads", None)
+    if type(swa_heads) is int:
+        counts.add(swa_heads)
+    arch_config = getattr(model_config, "model_arch_config", None)
+    overrides = getattr(arch_config, "per_layer_overrides", None)
+    if isinstance(overrides, (list, tuple)):
+        for layer in overrides:
+            if isinstance(layer, dict):
+                layer_heads = layer.get("total_num_kv_heads")
+                if type(layer_heads) is int:
+                    counts.add(layer_heads)
+    if min(counts) <= 0 or any(total % c != 0 for c in counts):
         return 0
     return total
 

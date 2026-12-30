@@ -11,7 +11,6 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     sliding_window_layer,
 )
-from vllm.config import ModelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
     _opaque_fallback_mapping,
@@ -932,10 +931,6 @@ def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     config.parallel_config.world_size = pp * tp * pcp
     config.parallel_config.rank = 0
     config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
-    config.model_config.model_arch_config.per_layer_overrides = None
-    config.model_config.get_distinct_total_num_kv_heads.side_effect = lambda: (
-        ModelConfig.get_distinct_total_num_kv_heads(config.model_config)
-    )
     return config
 
 
