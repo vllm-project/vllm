@@ -670,13 +670,24 @@ class OffloadingManager(ABC):
         """Called with `lock` held once all workers can take transfers."""
         return
 
-    def reset_cache(self) -> None:
-        """Evict all tracked blocks and reset internal state."""
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
+        """Evict all tracked blocks and reset internal state.
+
+        `flushed_keys` are the keys of transfers still in flight at the reset;
+        their chunks stay reserved under `reset_id` until `on_reset_flushed()`.
+        Overlapping resets must use distinct `reset_id` values.
+        """
         return
 
-    def on_reset_flushed(self) -> None:
-        """Called once workers have reported every job in flight at the last
-        reset_cache(); blocks it freed are no longer written by them."""
+    def on_reset_flushed(
+        self, fatal_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
+        """Release chunks reserved by `reset_id` once its flushed jobs report.
+
+        Reserved chunks for `fatal_keys` remain permanently unavailable.
+        """
         return
 
     def config_info(self) -> Sequence[ConfigInfoMapping]:
