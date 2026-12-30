@@ -50,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state imp
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers import (  # noqa: E501
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
+    OnHitStoreHandler,
     OnPreemptionStoreHandler,
     StoreTriggerHandler,
 )
@@ -486,10 +487,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if handler_cls is None:
                 raise ValueError(f"Unsupported store trigger: {trigger!r}")
             handler_classes.append(handler_cls)
+        if StoreTrigger.ON_COMPUTE in self.config.store_triggers:
+            # After ON_COMPUTE, so that a chunk offered by both counts as new
+            # and reaches the tiers that take only new chunks.
+            handler_classes.append(OnHitStoreHandler)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
         }
+        if StoreTrigger.ON_HIT in self._store_handlers:
+            order = list(self._store_handlers)
+            assert order.index(StoreTrigger.ON_COMPUTE) < order.index(
+                StoreTrigger.ON_HIT
+            )
 
     # Read by has_pending_push_work() and the store sinks. Declared on the
     # class so an instance built without __init__ still reads False rather
@@ -1605,6 +1615,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_state.block_ids.clear()
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
+        req_status.admission_pending = True
         req_status.num_offload_hit_tokens = 0
 
         if req_status.transfer_jobs:
@@ -1644,7 +1655,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._maybe_observe_lookup_async_delay(req_status)
         if num_hit_tokens == 0:
             self._release_plan(req_status)
-        req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
         # The tokens this connector's own lookup committed are readable from
         # its tiers, so the store path may start after them.
         req_status.num_offload_hit_tokens = num_hit_tokens or 0
@@ -1732,12 +1742,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         committed = self.manager.commit_hits(
             plan.keys, plan.positions, req_status.make_req_context()
         )
-        if committed is None:
+        req_status.load_sources = dict(committed.sources) if committed else {}
+        if committed is None or committed.readable:
             req_status.committed_plan = None
-            req_status.load_sources = {}
             return False
-        req_status.load_sources = dict(committed.sources)
-        return not committed.readable
+        return True
 
     def _commit_load(
         self,
@@ -1788,13 +1797,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
 
         req_status.load_sources = dict(committed.sources)
-        req_status.committed_plan = CommittedLoadPlan(
-            tuple(keys), tuple(positions), inputs
-        )
         # The walk just looked up every committed key; one it saw pending is
         # still pending, so wait and commit the plan again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]
         if unreadable or not committed.readable:
+            req_status.committed_plan = CommittedLoadPlan(
+                tuple(keys), tuple(positions), inputs
+            )
             logger.debug(
                 "Offloading manager committed %d keys for %s with %d unreadable; "
                 "deferring until the committed set is readable",
@@ -1862,7 +1871,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             keys, positions = self._keys_to_commit(req_status, num_cached_tokens)
             committed = self.manager.commit_hits(keys, positions, req_context)
             if committed is None:
-                req_status.committed_plan = None
                 req_status.partial_tail_boundary = None
                 req_status.load_sources = {}
                 return 0
@@ -1872,11 +1880,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # The winner holds a commit: its own probe or the re-commit above.
         assert committed is not None
         num_hit_tokens = num_cached_tokens - local_tokens
-        req_status.committed_plan = CommittedLoadPlan(
-            tuple(keys), tuple(positions), inputs
-        )
         readable = self._confirm_readable(req_status, num_cached_tokens, probe)
         if not (readable and committed.readable):
+            req_status.committed_plan = CommittedLoadPlan(
+                tuple(keys), tuple(positions), inputs
+            )
             return None
         return num_hit_tokens
 
@@ -2241,15 +2249,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 
-        for handler in self._store_handlers.values():
-            handler.on_load_scheduled(req_status, num_cached_tokens)
-
         src_spec = self.manager.prepare_load(
             keys_to_load,
             positions,
             req_status.make_req_context(),
         )
-        req_status.committed_plan = None
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
@@ -2334,7 +2338,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         adopted_tokens = num_computed_tokens - local_prefix_tokens
                         if adopted_tokens < hit_tokens:
                             req_status.num_offload_hit_tokens = adopted_tokens
-                            req_status.update_num_hit_chunks(num_computed_tokens)
                 for group_idx, group_blocks in enumerate(block_id_groups):
                     if group_idx not in self._groups_sharing_offload_pool:
                         continue
@@ -2344,6 +2347,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     self._current_batch_write_candidate_block_ids.update(
                         bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                     )
+
+            if is_full_table and req_status.admission_pending:
+                # Only now is the hit final: Core can shorten it after the
+                # lookup, and an async load can fail.
+                req_status.admission_pending = False
+                # A sibling connector can load tokens that our tiers lack.
+                hit_tokens = min(
+                    req_status.req.num_computed_tokens,
+                    req_status.num_locally_computed_tokens
+                    + req_status.num_offload_hit_tokens,
+                )
+                for handler in self._store_handlers.values():
+                    handler.on_request_admitted(req_status, hit_tokens)
 
         self._current_batch_write_candidate_block_ids.update(
             bid for bid in scheduler_output.new_block_ids_to_zero or () if bid != 0
