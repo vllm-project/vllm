@@ -3548,7 +3548,7 @@ def test_prefill_topk_canonicalization_drops_out_of_range_indices() -> None:
     ops.top_k_per_row_prefill(
         logits, row_starts, row_ends, indices, rows, width, 1, topk
     )
-    for row, bad_index in enumerate([width, 1 << 30]):
+    for row, bad_index in enumerate([width, 2**30]):
         best = logits[row].argmax().to(torch.int32)
         indices[row, (indices[row] == best).nonzero()[0]] = bad_index
 
