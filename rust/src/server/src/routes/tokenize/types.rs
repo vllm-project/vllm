@@ -57,6 +57,7 @@ impl TokenizeCompletionRequest {
     /// Lower this tokenize body into a [`TextRequest`] for prompt tokenization.
     pub fn into_text_request(self, request_id: String) -> TextRequest {
         TextRequest {
+            prompt_embeds: None,
             request_id,
             prompt: Prompt::Text(self.prompt),
             mm_inputs: None,

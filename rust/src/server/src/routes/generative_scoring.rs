@@ -98,6 +98,7 @@ pub async fn generative_scoring(
                 [&query_token_ids[..], &item_token_ids].concat()
             };
             let text_request = TextRequest {
+                prompt_embeds: None,
                 request_id: format!("{request_id}-{index}"),
                 prompt: Prompt::TokenIds(prompt_token_ids),
                 mm_inputs: None,

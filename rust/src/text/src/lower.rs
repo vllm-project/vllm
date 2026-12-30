@@ -107,6 +107,7 @@ pub fn lower_text_request(
         reasoning_parser_kwargs: Some(request.reasoning_parser_kwargs.clone()),
         reasoning_ended: request.reasoning_ended,
         lora_request: request.lora_request.clone(),
+        prompt_embeds: request.prompt_embeds.take(),
         arrival_time: request.arrival_time,
         trace_headers: None,
         stop_strings: request

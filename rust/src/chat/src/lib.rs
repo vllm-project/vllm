@@ -296,6 +296,7 @@ impl ChatRequestProcessor {
         let (prompt, mm_inputs) =
             self.finalize_rendered_prompt(&request, rendered, mm_cache).await?;
         let text_request = TextRequest {
+            prompt_embeds: None,
             request_id: request.request_id,
             prompt,
             mm_inputs,

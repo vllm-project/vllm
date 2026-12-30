@@ -558,6 +558,11 @@ impl TextLlm {
         mut request: TextRequest,
         params: BeamSearchParams,
     ) -> Result<PreparedBeamSearch> {
+        if request.prompt_embeds.is_some() {
+            return Err(Error::UnsupportedWithBeamSearch {
+                param: "prompt_embeds",
+            });
+        }
         validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
         let BeamSearchParams {
             beam_width,

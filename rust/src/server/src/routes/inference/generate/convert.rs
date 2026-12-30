@@ -105,6 +105,7 @@ pub(super) fn prepare_generate_request(
     );
 
     let text_request = TextRequest {
+        prompt_embeds: None,
         request_id: ctx.request_id.clone(),
         prompt: Prompt::TokenIds(request.token_ids),
         mm_inputs: mm_features.map(MmInputs::Features),

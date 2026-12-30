@@ -65,6 +65,7 @@ fn build_request(request_id: String, max_tokens: u32) -> GenerateRequest {
         reasoning_ended: None,
         lora_request: None,
         stop_strings: None,
+        prompt_embeds: None,
     }
 }
 

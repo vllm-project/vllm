@@ -140,6 +140,7 @@ pub fn to_text_request(
     };
 
     Ok(TextRequest {
+        prompt_embeds: None,
         request_id,
         prompt,
         mm_inputs: None,

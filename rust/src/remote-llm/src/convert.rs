@@ -38,6 +38,11 @@ pub(crate) fn to_grpc_request(
             )
         });
     let logprob_token_ids = sampling_params.logprob_token_ids.filter(|ids| !ids.is_empty());
+    if request.prompt_embeds.is_some() {
+        return Err(LlmError::Unsupported {
+            field: "prompt embeddings",
+        });
+    }
     let media = match request.mm_inputs {
         None => Vec::new(),
         Some(MmInputs::Images(images)) => images.into_iter().map(image_to_proto).collect(),
@@ -268,6 +273,7 @@ mod tests {
             reasoning_ended: None,
             lora_request: None,
             stop_strings: None,
+            prompt_embeds: None,
         }
     }
 

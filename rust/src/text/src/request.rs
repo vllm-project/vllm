@@ -12,7 +12,7 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
-use vllm_llm::MmInputs;
+use vllm_llm::{MmInputs, PromptEmbeds};
 
 use crate::error::{Error, Result};
 use crate::output::TextDecodeOptions;
@@ -302,6 +302,9 @@ pub struct TextRequest {
     pub reasoning_ended: Option<bool>,
     /// LoRA adapter selected for this request.
     pub lora_request: Option<LoraRequest>,
+    /// Prompt embeddings whose rows replace prompt positions, with `prompt`
+    /// holding one token ID per position.
+    pub prompt_embeds: Option<PromptEmbeds>,
     /// Wall-clock unix timestamp (seconds) when this request arrived at the
     /// frontend, stamped before render/tokenize to match Python's
     /// renderer-entry arrival_time. When unset, it is stamped before
@@ -316,6 +319,7 @@ impl TextRequest {
             request_id: "test-request".to_string(),
             prompt: Prompt::Text("test".to_string()),
             mm_inputs: None,
+            prompt_embeds: None,
             sampling_params: SamplingParams::default(),
             decode_options: TextDecodeOptions::default(),
             intermediate: true,
@@ -347,6 +351,12 @@ impl TextRequest {
         self.decode_options.validate(&self.request_id)?;
         if let Some(salt) = self.cache_salt.as_deref() {
             validate_cache_salt(salt)?;
+        }
+        if self.prompt_embeds.is_some() && self.prompt_truncation.is_some() {
+            return Err(vllm_engine_core_client::Error::InvalidPromptEmbeds {
+                message: "truncate_prompt_tokens is not supported".to_string(),
+            }
+            .into());
         }
         if self.mm_inputs.is_some() && self.prompt_truncation.is_some() {
             return Err(Error::TruncateUnsupportedWithMultimodal);
