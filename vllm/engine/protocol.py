@@ -12,6 +12,7 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.inputs import EngineInput, PromptType
 from vllm.lora.request import LoRARequest
 from vllm.outputs import PoolingRequestOutput, RequestOutput
@@ -19,16 +20,21 @@ from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
-from vllm.v1.engine import CheckpointState, EngineCoreRequest
+from vllm.v1.engine import (
+    CheckpointState,
+    EngineCoreRequest,
+    KVCacheGroupMetadata,
+)
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
     from vllm.v1.engine import PauseMode
 
 
-@dataclass
+@dataclass(slots=True)
 class StreamingInput:
     """Input data for a streaming generation request.
 
@@ -200,12 +206,14 @@ class EngineClient(ABC):
         ...
 
     @abstractmethod
-    async def sleep(self, level: int = 1, mode: "PauseMode" = "abort") -> None:
+    async def sleep(
+        self, level: int = 1, mode: "PauseMode" = "abort", reset_connector: bool = True
+    ) -> None:
         """Sleep the engine."""
         ...
 
     @abstractmethod
-    async def release_kv_cache_memory(self) -> None:
+    async def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         """Discard KV cache physical GPU memory. Requires a completed pause."""
         ...
 
@@ -220,9 +228,13 @@ class EngineClient(ABC):
         ...
 
     @abstractmethod
-    async def checkpoint_prepare(self, mode: "PauseMode" = "wait") -> str | None:
+    async def checkpoint_prepare(
+        self, mode: "PauseMode" = "wait", release_weights: bool = False
+    ) -> str | None:
         """Drain with `mode`, then release what a checkpoint must not contain.
-        Returns why the engine cannot prepare, with nothing changed, or None."""
+        With `release_weights`, also release model weights (reloaded on
+        restore). Returns why the engine cannot prepare, with nothing changed,
+        or None."""
         ...
 
     @abstractmethod
@@ -251,11 +263,11 @@ class EngineClient(ABC):
 
         Args:
             mode: How to handle in-flight requests:
-                - ``"abort"``: Abort all in-flight requests immediately
+                - `"abort"`: Abort all in-flight requests immediately
                   and return partial results with "abort" reason (default).
-                - ``"wait"``: Wait for in-flight requests to complete.
-                - ``"keep"``: Freeze requests in queue; they resume on
-                  :meth:`resume_generation`.
+                - `"wait"`: Wait for in-flight requests to complete.
+                - `"keep"`: Freeze requests in queue; they resume on
+                  `resume_generation`.
             clear_cache: DEPRECATED. Whether to clear KV and prefix caches
                 after draining.
 
@@ -289,6 +301,10 @@ class EngineClient(ABC):
         """Return shared external Elastic EP operation status, if enabled."""
         return None
 
+    async def check_health_generate(self, timeout_s: float) -> None:
+        """Raise if the engine is not ready to execute model work."""
+        raise NotImplementedError
+
     async def collective_rpc(
         self,
         method: str,
@@ -299,7 +315,9 @@ class EngineClient(ABC):
         """Perform a collective RPC call to the given path."""
         raise NotImplementedError
 
-    async def compute_weight_checksums(self) -> list[dict[str, str]]:
+    async def compute_weight_checksums(
+        self, model: "WeightCheckerModel" = "target"
+    ) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
         raise NotImplementedError
 
@@ -317,6 +335,10 @@ class EngineClient(ABC):
         """Get supported tasks."""
         raise NotImplementedError
 
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        """Get the engine's KV cache group layout."""
+        raise NotImplementedError
+
     async def init_weight_transfer_engine(
         self, init_request: WeightTransferInitRequest
     ) -> None:
@@ -325,6 +347,10 @@ class EngineClient(ABC):
 
     async def shutdown_weight_transfer_engine(self) -> None:
         """Release the trainer connection without shutting down inference."""
+        raise NotImplementedError
+
+    async def stage_weights(self, request: WeightTransferUpdateRequest) -> None:
+        """Stage the next version while serving; returns when staging is done."""
         raise NotImplementedError
 
     async def start_weight_update(self) -> None:
@@ -340,7 +366,7 @@ class EngineClient(ABC):
         raise NotImplementedError
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
+        """Finish the weight update and optionally commit its version (idempotent)."""
         raise NotImplementedError
 
     async def update_weight_version(self, new_version: str) -> None:
@@ -349,4 +375,8 @@ class EngineClient(ABC):
 
     async def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
+        raise NotImplementedError
+
+    async def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        """Return the committed weight version and weight update state."""
         raise NotImplementedError

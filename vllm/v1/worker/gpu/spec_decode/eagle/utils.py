@@ -4,15 +4,16 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.config.quantization import QuantSpec
 from vllm.lora.layers.base import BaseLayerWithLoRA
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
 )
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
-from vllm.model_executor.models.utils import PPMissingLayer
-from vllm.v1.worker.gpu.spec_decode.utils import get_pp_safe_draft_load_config
+from vllm.model_executor.models.utils import PPMissingLayer, resolve_lm_head
+from vllm.utils.mem_utils import device_memory_info
 
 
 def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
@@ -26,26 +27,66 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
     if draft is None or target is None:
         return False
     # A quantized layer registers packed weights (`weight_packed`, `qweight`,
-    # ...) instead of `weight`, so the two copies cannot be compared. Keep the
-    # draft's own copy rather than assuming it matches the target.
+    # ...) instead of `weight`, or stores it in 8 bits or fewer, so the two
+    # copies cannot be compared. Keep the draft's own copy rather than assuming
+    # it matches the target.
     w = getattr(draft, "weight", None)
     target_w = getattr(target, "weight", None)
     if not isinstance(w, torch.Tensor) or not isinstance(target_w, torch.Tensor):
         return False
+    if w.element_size() < 2 or target_w.element_size() < 2:
+        return False
     # torch.equal on GPU allocates a bool mask the size of the input.
     # Use the faster GPU path when there is plenty of headroom;
     # otherwise compare on CPU.
-    if w.is_cuda and torch.accelerator.get_memory_info(w.device)[0] < w.numel() * 2:
+    if w.is_cuda and device_memory_info(w.device)[0] < w.numel() * 2:
         return torch.equal(w.cpu(), target_w.cpu())
     return torch.equal(w, target_w)
+
+
+def share_target_lm_head(
+    draft_model: nn.Module,
+    target_lm_head: nn.Module | None,
+    quantization: QuantSpec | None,
+    can_share: bool = True,
+) -> nn.Module | None:
+    """Install the target lm_head, or its quantized copy, on a drafter that
+    shares it. Returns the installed head, or None if the drafter keeps its own.
+    """
+    if quantization is not None:
+        for module in draft_model.modules():
+            if isinstance(module, LogitsProcessor):
+                module.allow_quantized_head = True
+    if quantization is not None and getattr(
+        draft_model, "quantizes_own_lm_head", False
+    ):
+        # The drafter built its own lm_head with this quantization.
+        return None
+    draft_lm_head = getattr(draft_model, "lm_head", None)
+    if not (
+        can_share
+        and target_lm_head is not None
+        and _should_share(draft_model, "has_own_lm_head", draft_lm_head, target_lm_head)
+    ):
+        if quantization is not None:
+            raise ValueError(
+                "draft_lm_head_quantization needs a drafter that shares the "
+                "target lm_head."
+            )
+        return None
+    head = target_lm_head
+    if quantization is not None:
+        head = quantized_lm_head_copy(target_lm_head, quantization)
+    if draft_lm_head is not None:
+        del draft_model.lm_head
+    draft_model.lm_head = head
+    return head
 
 
 def get_target_lm_head(target_model: nn.Module, target_language_model: nn.Module):
     """The target's lm_head — from get_language_model() for
     *ForConditionalGeneration targets, else the top-level module."""
-    return getattr(target_language_model, "lm_head", None) or getattr(
-        target_model, "lm_head", None
-    )
+    return resolve_lm_head(target_model, target_language_model)
 
 
 def maybe_share_target_embed(
@@ -61,11 +102,6 @@ def maybe_share_target_embed(
     if isinstance(target_embed, BaseLayerWithLoRA):
         target_embed = target_embed.base_layer
     draft_embed = getattr(draft_inner, "embed_tokens", None)
-
-    if get_pp_group().world_size > 1 and not hasattr(
-        draft_model, "has_own_embed_tokens"
-    ):
-        return
 
     if target_embed is None:
         if hasattr(draft_inner, "embed_tokens") and not getattr(
@@ -90,9 +126,7 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
     vllm_config = speculative_config.apply_draft_overrides(vllm_config)
-    draft_load_config = get_pp_safe_draft_load_config(
-        get_draft_load_config(vllm_config)
-    )
+    draft_load_config = get_draft_load_config(vllm_config)
     if draft_load_config is not vllm_config.load_config:
         vllm_config = replace(vllm_config, load_config=draft_load_config)
     with set_model_tag("eagle_head"):
@@ -110,20 +144,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
 
     maybe_share_target_embed(eagle_model, draft_inner, target_inner)
 
-    target_lm_head = get_target_lm_head(target_model, target_language_model)
-    draft_lm_head = getattr(eagle_model, "lm_head", None)
-    if target_lm_head is not None and _should_share(
-        eagle_model, "has_own_lm_head", draft_lm_head, target_lm_head
-    ):
-        draft_head = target_lm_head
-        if speculative_config.draft_lm_head_quantization is not None:
-            draft_head = quantized_lm_head_copy(
-                target_lm_head, speculative_config.draft_lm_head_quantization
-            )
-        if draft_lm_head is not None:
-            del eagle_model.lm_head
-        eagle_model.lm_head = draft_head
-
+    draft_head = share_target_lm_head(
+        eagle_model,
+        get_target_lm_head(target_model, target_language_model),
+        speculative_config.draft_lm_head_quantization,
+    )
+    if draft_head is not None:
         # MTP layers route logits through layer.shared_head.head, not
         # eagle_model.lm_head, so the per-layer copies need fixing up too.
         layers = getattr(draft_inner, "layers", None)
@@ -134,10 +160,6 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
                 if sh is not None and hasattr(sh, "head"):
                     del sh.head
                     sh.head = draft_head
-    elif speculative_config.draft_lm_head_quantization is not None:
-        raise ValueError(
-            "draft_lm_head_quantization needs a drafter that shares the target lm_head."
-        )
 
     # MTP shares topk_indices_buffer with the target model. We update
     # every module in the draft that holds a buffer reference so that
@@ -149,5 +171,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
             for _, module in draft_inner.named_modules():
                 if hasattr(module, "topk_indices_buffer"):
                     module.topk_indices_buffer = target_buffer
+
+    if speculative_config.method == "mtp":
+        configure_mtp_draft = getattr(
+            target_language_model, "configure_mtp_draft", None
+        )
+        if configure_mtp_draft is not None:
+            configure_mtp_draft(eagle_model)
 
     return eagle_model

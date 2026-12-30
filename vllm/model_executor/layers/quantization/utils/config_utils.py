@@ -11,7 +11,10 @@ import regex as re
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+    from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 logger = init_logger(__name__)
 
@@ -56,6 +59,117 @@ def get_quark_ocp_mx_group_size(
     return int(group_size) if group_size is not None else None
 
 
+def get_effective_quant_keys(
+    quant_config: "QuantizationConfig",
+    prefix: str,
+    layer_type: "type[torch.nn.Module]",
+) -> tuple["QuantKey | None", "QuantKey | None"]:
+    """Return the (weight, activation) keys a layer runs with: its online
+    quantization target if any, else its checkpoint format, with the
+    `quantization_config.moe` activation override of ModelOpt NVFP4 routed
+    experts. `None` denotes an unquantized weight, or an unknown/unquantized
+    activation. `quant_config` is a checkpoint's config, with its online
+    quantization config if any.
+
+    Raises:
+        NotImplementedError: If the checkpoint format can not be determined.
+        ValueError: If the checkpoint method rejects the layer's config.
+
+    """
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    online_quant_config = quant_config.online_quantization_config
+    target = None
+    if online_quant_config is not None:
+        # As `resolve_quant_method` does, for the shards of packed layers.
+        online_quant_config.packed_modules_mapping = quant_config.packed_modules_mapping
+        target = online_quant_config.resolve_quant_method_cls(layer_type, prefix)
+    if target is not None:
+        _, _, _, quant_spec, method_cls = target
+        if method_cls in (None, UnquantizedLinearMethod):
+            return None, None
+        # `resolve_quant_method_cls` returns the spec with its resolved
+        # activation key: the user override when explicit, else the method's
+        # default.
+        return quant_spec.weight, quant_spec.activation
+    return _get_checkpoint_quant_keys(
+        quant_config, prefix, layer_type, apply_moe_override=True
+    )
+
+
+def get_checkpoint_quant_keys(
+    quant_config: "QuantizationConfig",
+    prefix: str,
+    layer_type: "type[torch.nn.Module]",
+) -> tuple["QuantKey | None", "QuantKey | None"]:
+    """Return the (weight, activation) keys a layer is stored with in the
+    checkpoint. `None` denotes an unquantized weight, or an unknown/unquantized
+    activation.
+
+    Raises:
+        NotImplementedError: If the checkpoint format can not be determined.
+        ValueError: If the checkpoint method rejects the layer's config.
+
+    """
+    return _get_checkpoint_quant_keys(quant_config, prefix, layer_type)
+
+
+def _get_checkpoint_quant_keys(
+    quant_config: "QuantizationConfig",
+    prefix: str,
+    layer_type: "type[torch.nn.Module]",
+    apply_moe_override: bool = False,
+) -> tuple["QuantKey | None", "QuantKey | None"]:
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.quantization.modelopt import (
+        LINEAR_ALGOS,
+        ModelOptMixedPrecisionConfig,
+        ModelOptMxFp8Config,
+        ModelOptNvFp4Config,
+        resolve,
+    )
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
+
+    if isinstance(quant_config, QuarkConfig):
+        weight_key, activation_key, _ = quant_config.get_quant_method_target(
+            prefix, layer_type
+        )
+        return weight_key, activation_key
+    algo = None
+    if isinstance(quant_config, ModelOptMixedPrecisionConfig):
+        if quant_config.is_layer_excluded(prefix):
+            return None, None
+        algo = quant_config._resolve_quant_algo(prefix)
+        if algo is None:
+            return None, None
+        if issubclass(layer_type, RoutedExperts):
+            # Raises, as in `get_quant_method`, for INT8_PB_WO experts beside
+            # another algo or group size.
+            quant_config._routed_experts_group_size(prefix, algo, ("INT8_PB_WO",))
+        if algo in LINEAR_ALGOS:
+            # The sub-config of the layer's format answers below.
+            quant_config = getattr(quant_config, LINEAR_ALGOS[algo][1])
+    if isinstance(quant_config, ModelOptMxFp8Config):
+        # Non-excluded linears are MXFP8. TODO: activation keys are left unknown.
+        if quant_config.is_layer_excluded(prefix):
+            return None, None
+        if issubclass(layer_type, RoutedExperts):
+            return quant_config.routed_expert_weight_key(), None
+        return kMxfp8Static, None
+    if isinstance(quant_config, ModelOptNvFp4Config):
+        if quant_config.is_layer_excluded(prefix):
+            return None, None
+        spec, _, _ = resolve(algo or quant_config.quant_method, quant_config, prefix)
+        if apply_moe_override and issubclass(layer_type, RoutedExperts):
+            return spec.weight, quant_config.moe_activation_key()
+        return spec.weight, spec.activation
+    raise NotImplementedError(
+        "Cannot determine the checkpoint format of "
+        f"{algo or type(quant_config).__name__}."
+    )
+
+
 def is_shared_expert_quant_fse_compatible(
     quant_config: "QuantizationConfig | None",
     expert_prefix: str,
@@ -77,12 +191,16 @@ def is_shared_expert_quant_fse_compatible(
 
     """
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-    from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
-    from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+        ModelOptMxFp8Config,
+        ModelOptNvFp4Config,
+    )
     from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         is_layer_skipped,
         kMxfp4Static,
+        kMxfp8Static,
     )
     from vllm.models.deepseek_v4.quant_config import DeepseekV4FP8Config
     from vllm.models.deepseek_v41.quant_config import (
@@ -95,100 +213,82 @@ def is_shared_expert_quant_fse_compatible(
     if quant_config is None:
         return True, None
 
+    # FSE is not implemented for ModelOpt NVFP4 and mixed-precision checkpoints,
+    # re-quantized or not.
+    if isinstance(quant_config, (ModelOptMixedPrecisionConfig, ModelOptNvFp4Config)):
+        return False, (
+            "shared-expert FSE quantization compatibility is not implemented for "
+            f"{type(quant_config).__name__}"
+        )
+
+    # Re-quantization of a pre-quantized checkpoint.
     online_quant_config = quant_config.online_quantization_config
-    shared_expert_targets = None
     if online_quant_config is not None:
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
         from vllm.model_executor.layers.linear import LinearBase
 
         online_quant_config.packed_modules_mapping = quant_config.packed_modules_mapping
-        shared_expert_targets = [
-            online_quant_config.resolve_quant_method_cls(
-                LinearBase, f"{shared_expert_prefix}.{projection_name}"
-            )
+        shared_prefixes = [
+            f"{shared_expert_prefix}.{projection_name}"
             for projection_name in projection_names
         ]
-        if all(target is None for target in shared_expert_targets):
-            shared_expert_targets = None
-
-    if shared_expert_targets is not None:
-        from vllm.model_executor.layers.fused_moe import RoutedExperts
-        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-        from vllm.model_executor.layers.quantization.online.base import (
-            ONLINE_SHARED_EXPERT_QUANTIZERS,
+        is_online_quantized = any(
+            online_quant_config.resolve_quant_method_cls(layer_type, prefix) is not None
+            for layer_type, prefix in [
+                (RoutedExperts, expert_prefix),
+                *((LinearBase, prefix) for prefix in shared_prefixes),
+            ]
         )
-
-        # NOTE: online shared experts quantization check is only implemented for quark
-        # quant method at the moment. This can be extended here for other quant methods.
-        # Requirement is:
-        # - Retrieve routed weight quant key
-        # - Retrieve routed activation quant key
-        # and ensure the online quantization set on shared expert match them.
-        if isinstance(quant_config, QuarkConfig):
-            routed_weight_key, routed_activation_key, _ = (
-                quant_config.get_quant_method_target(expert_prefix, RoutedExperts)
-            )
-        elif (
-            isinstance(quant_config, (DeepseekV4FP8Config, DeepseekV41FP8Config))
-            and quant_config.expert_dtype == "fp4"
-            and moe_backend == "aiter_mega_moe"
-        ):
-            # AITER MegaMoE quantizes the activations of every slot itself.
-            routed_weight_key, routed_activation_key = kMxfp4Static, None
-        else:
-            reason = (
-                "online quantization FSE compatibility check is not implemented for "
-                f"{type(quant_config).__name__}"
-            )
-            logger.warning_once(reason)
-            return False, reason
-
-        if routed_weight_key not in ONLINE_SHARED_EXPERT_QUANTIZERS:
-            return (
-                False,
-                "online shared-expert quantization is not supported for routed "
-                f"expert weight key {routed_weight_key}",
-            )
-
-        for shared_expert_target in shared_expert_targets:
-            if shared_expert_target is None:
+        if is_online_quantized:
+            # Only check that the routed and shared experts run with the same
+            # keys. Unsupported loading paths (e.g. the format the shared expert
+            # is stored in) raise NotImplementedError at weight loading.
+            try:
+                if (
+                    isinstance(
+                        quant_config, (DeepseekV4FP8Config, DeepseekV41FP8Config)
+                    )
+                    and quant_config.expert_dtype == "fp4"
+                    and moe_backend == "aiter_mega_moe"
+                ):
+                    routed_keys: tuple[QuantKey | None, QuantKey | None] = (
+                        kMxfp4Static,
+                        None,
+                    )
+                else:
+                    routed_keys = get_effective_quant_keys(
+                        quant_config, expert_prefix, RoutedExperts
+                    )
+                shared_keys = {
+                    get_effective_quant_keys(quant_config, prefix, LinearBase)
+                    for prefix in shared_prefixes
+                }
+            except NotImplementedError as e:
+                logger.warning_once(str(e))
+                return False, str(e)
+            if moe_backend == "aiter_mega_moe":
+                # AITER MegaMoE quantizes the activations of every slot itself.
+                routed_keys = (routed_keys[0], None)
+                shared_keys = {(weight_key, None) for weight_key, _ in shared_keys}
+            if shared_keys != {routed_keys}:
                 return (
                     False,
-                    "online quantization targets only part of the shared expert at "
-                    f"{shared_expert_prefix}",
+                    (
+                        f"shared expert (weight, activation) keys {shared_keys} at "
+                        f"{shared_expert_prefix} do not match the routed expert keys "
+                        f"{routed_keys}"
+                    ),
                 )
-
-            _, _, _, shared_quant_spec, shared_method_cls = shared_expert_target
-            if shared_method_cls in (None, UnquantizedLinearMethod):
-                return (
-                    False,
-                    "online quantization excludes FSE weights at "
-                    f"{shared_expert_prefix}",
-                )
-            assert issubclass(shared_method_cls, OnlineLinearBase)
-
-            # NOTE: We can not rely on shared_quant_spec.activation_quant_key
-            # as _ONLINE_SHORTHANDS: dict[str, QuantSpec] in quantization.py
-            # does not define the default activation quant key.
-            # `online_quant_config.resolve_quant_method_cls` should return the
-            # activation quant key as well. Only some online methods define it
-            # on the class, so compare the weight key first.
-            if shared_quant_spec.weight != routed_weight_key or (
-                moe_backend != "aiter_mega_moe"
-                and shared_method_cls.activation_quant_key != routed_activation_key
-            ):
-                return (
-                    False,
-                    "online shared-expert quantization keys do not match the "
-                    "routed expert keys",
-                )
-        return True, None
+            return True, None
 
     if moe_backend == "aiter_mega_moe":
         return (
             False,
-            "AITER MegaMoE fuses the shared experts only when they are "
-            "requantized to MXFP4, e.g. with --quantization-config.targets "
-            '\'{"*shared_experts*": "mxfp4"}\'',
+            (
+                "AITER MegaMoE fuses the shared experts only when they are "
+                "requantized to MXFP4, e.g. with --quantization-config.targets "
+                '\'{"*shared_experts*": "mxfp4"}\''
+            ),
         )
 
     if (
@@ -311,17 +411,21 @@ def is_shared_expert_quant_fse_compatible(
             return True, None
         return (
             False,
-            "Quark uses different quantization configurations for routed and "
-            f"shared experts at {shared_expert_prefix}",
+            (
+                "Quark uses different quantization configurations for routed and "
+                f"shared experts at {shared_expert_prefix}"
+            ),
         )
 
     if isinstance(quant_config, Fp8Config):
         if quant_config.store_dtype is not None:
             return (
                 False,
-                f"FP8 stores routed experts as {quant_config.store_dtype}, which "
-                f"is not supported for fused shared experts at "
-                f"{shared_expert_prefix}",
+                (
+                    f"FP8 stores routed experts as {quant_config.store_dtype}, which "
+                    f"is not supported for fused shared experts at "
+                    f"{shared_expert_prefix}"
+                ),
             )
 
         # Serialized per-tensor checkpoints store 0-D or size-1 scales, which
@@ -330,8 +434,10 @@ def is_shared_expert_quant_fse_compatible(
         if quant_config.weight_block_size is None:
             return (
                 False,
-                "FP8 shared-expert FSE is only implemented for block-quantized "
-                "checkpoints",
+                (
+                    "FP8 shared-expert FSE is only implemented for block-quantized "
+                    "checkpoints"
+                ),
             )
 
         def is_ignored(layer_name: str) -> bool:
@@ -349,8 +455,10 @@ def is_shared_expert_quant_fse_compatible(
         ):
             return (
                 False,
-                "FP8 ignores routed and shared experts inconsistently at "
-                f"{shared_expert_prefix}",
+                (
+                    "FP8 ignores routed and shared experts inconsistently at "
+                    f"{shared_expert_prefix}"
+                ),
             )
 
         return True, None
@@ -364,8 +472,23 @@ def is_shared_expert_quant_fse_compatible(
         ):
             return (
                 False,
-                "MXFP8 excludes routed and shared experts inconsistently at "
-                f"{shared_expert_prefix}",
+                (
+                    "MXFP8 excludes routed and shared experts inconsistently at "
+                    f"{shared_expert_prefix}"
+                ),
+            )
+        # The shared expert is stored as MXFP8, so it can take an expert slot
+        # only when the routed experts are MXFP8 too (not NVFP4-routed hybrids).
+        if (
+            not expert_excluded
+            and quant_config.routed_expert_weight_key() != kMxfp8Static
+        ):
+            return (
+                False,
+                (
+                    "routed experts do not run as MXFP8 like the shared expert at "
+                    f"{shared_expert_prefix}"
+                ),
             )
 
         return True, None
@@ -376,8 +499,10 @@ def is_shared_expert_quant_fse_compatible(
 
     return (
         False,
-        "shared-expert FSE quantization compatibility is not implemented for "
-        f"{type(quant_config).__name__}",
+        (
+            "shared-expert FSE quantization compatibility is not implemented for "
+            f"{type(quant_config).__name__}"
+        ),
     )
 
 

@@ -9,7 +9,7 @@ if TYPE_CHECKING:
 
 import torch
 
-from vllm import _custom_ops as ops
+from vllm import _cpu_ops as ops
 from vllm import envs
 from vllm.config import (
     VllmConfig,
@@ -29,6 +29,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import (
+    get_attn_type_from_layers,
     get_num_attention_heads_from_layers,
 )
 from vllm.v1.attention.backends.zentorch_sdpa import (
@@ -37,12 +38,15 @@ from vllm.v1.attention.backends.zentorch_sdpa import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    CrossAttentionSpec,
     KVCacheLayout,
     is_quantized_kv_cache,
 )
 
 logger = init_logger(__name__)
+
+# (head_size, head_size_v) pairs compiled for x86; keep in sync with
+# HEAD_DIM_PAIRS in csrc/cpu/generate_cpu_attn_dispatch.py.
+_HEAD_SIZE_PAIRS = {(192, 128)}
 
 
 class CPUAttentionBackend(AttentionBackend):
@@ -76,6 +80,13 @@ class CPUAttentionBackend(AttentionBackend):
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
         return [32, 64, 80, 96, 112, 128, 160, 192, 224, 256, 512]
+
+    @classmethod
+    def supports_head_size_v(cls, head_size: int, head_size_v: int) -> bool:
+        return head_size_v == head_size or (
+            (head_size, head_size_v) in _HEAD_SIZE_PAIRS
+            and current_platform.get_cpu_architecture() == CpuArchEnum.X86
+        )
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -158,6 +169,7 @@ class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]
             vllm_config, layer_names
         ) or vllm_config.model_config.get_num_attention_heads(parallel_config)
         self.head_dim = kv_cache_spec.head_size
+        self.head_dim_v = kv_cache_spec.head_size_v
         self.dtype = vllm_config.model_config.dtype
         self.window_size = self._group_sliding_window()
         self.block_size = kv_cache_spec.block_size
@@ -169,12 +181,9 @@ class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]
             self.kv_cache_dtype,
         )
         self._set_isa_to_layers(layer_names)
-        self.is_cross_attention = isinstance(kv_cache_spec, CrossAttentionSpec)
-        attn_layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
-        self.is_encoder_only_attention = any(
-            layer.attn_type == AttentionType.ENCODER_ONLY
-            for layer in attn_layers.values()
-        )
+        attn_type = get_attn_type_from_layers(vllm_config, layer_names)
+        self.is_cross_attention = attn_type == AttentionType.ENCODER_DECODER
+        self.is_encoder_only_attention = attn_type == AttentionType.ENCODER_ONLY
 
     def _set_isa_to_layers(self, layer_names: list[str]) -> None:
         attn_layers = get_layers_from_vllm_config(
@@ -183,7 +192,7 @@ class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]
             layer_names,
         )
         for layer in attn_layers.values():
-            layer.isa = self.isa  # type: ignore
+            layer.isa = self.isa
 
     def _group_sliding_window(self) -> int:
         """The window shared by every layer in this group, else -1 (no window).
@@ -256,7 +265,7 @@ class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]
                     total_block_num,
                     self.num_kv_heads,
                     self.block_size,
-                    2 * self.head_dim,
+                    self.head_dim + self.head_dim_v,
                 ),
                 dtype=self.dtype,
             )
@@ -276,6 +285,7 @@ class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]
             enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
             dynamic_causal=dynamic_casual,
             kv_cache_dtype=self.kv_cache_dtype,
+            head_dim_v=self.head_dim_v,
         )
 
         attn_metadata = CPUAttentionMetadata(
@@ -335,9 +345,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
         else:
             self.sliding_window = sliding_window
         self.kv_cache_dtype = kv_cache_dtype
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
-        self.is_fp8_kv_cache = is_quantized_kv_cache(kv_cache_dtype)
         self.attn_type = attn_type
 
         self.sinks = sinks
@@ -371,9 +379,9 @@ class CPUAttentionBackendImpl(AttentionImpl):
             layer: The attention layer, providing the q/k/v quantization scales.
             query: shape = [num_tokens, num_heads, head_size]
             key: shape = [num_tokens, num_kv_heads, head_size]
-            value: shape = [num_tokens, num_kv_heads, head_size]
+            value: shape = [num_tokens, num_kv_heads, head_size_v]
             kv_cache: shape =
-                [num_blocks, num_kv_heads, block_size, 2 * head_size]
+                [num_blocks, num_kv_heads, block_size, head_size + head_size_v]
             attn_metadata: Metadata for attention.
             output: Tensor that the attention result is written into.
             output_scale: Scale for fused output quantization; not supported
@@ -382,7 +390,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
                 not supported by this backend.
 
         Returns:
-            shape = [num_tokens, num_heads * head_size]
+            shape = [num_tokens, num_heads * head_size_v]
 
         """
         if output_scale is not None or output_block_scale is not None:
@@ -420,12 +428,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
             # For encoder attention,
             kv_cache = attn_metadata.encoder_cache
 
-        # KV cache size are [num_blocks, num_kv_heads, block_size,
-        # 2 * head_size]. Make a view [num_blocks, num_kv_heads,
-        # block_size * 2, head_size]. Then slice KV at dim 2
-        num_blocks, num_kv_heads, block_size, _ = kv_cache.size()
-        kv_cache = kv_cache.view((num_blocks, num_kv_heads, block_size * 2, -1))
-        key_cache, value_cache = kv_cache.chunk(2, dim=2)
+        key_cache, value_cache = _split_kv_cache(kv_cache, self.head_size)
 
         if is_encoder_attention:
             ops.cpu_attn_reshape_and_cache(
@@ -434,7 +437,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
                 key_cache,
                 value_cache,
                 attn_metadata.slot_mapping,
-                layer.isa,  # type: ignore
+                layer.isa,
                 k_scale=layer._k_scale_float,
                 v_scale=layer._v_scale_float,
                 kv_cache_dtype=self.kv_cache_dtype,
@@ -453,12 +456,12 @@ class CPUAttentionBackendImpl(AttentionImpl):
             query=query[:num_actual_tokens],
             key_cache=key_cache,
             value_cache=value_cache,
-            output=output[:num_actual_tokens],  # type: ignore
+            output=output[:num_actual_tokens],
             query_start_loc=attn_metadata.query_start_loc,
             seq_lens=attn_metadata.seq_lens,
             scale=self.scale,
             causal=attn_metadata.causal,
-            alibi_slopes=self.alibi_slopes,  # type: ignore
+            alibi_slopes=self.alibi_slopes,
             sliding_window=self.sliding_window,
             block_table=attn_metadata.block_table,
             softcap=self.logits_soft_cap,
@@ -483,20 +486,42 @@ class CPUAttentionBackendImpl(AttentionImpl):
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
             return
 
-        num_blocks, num_kv_heads, block_size, _ = kv_cache.size()
-        kv_cache = kv_cache.view((num_blocks, num_kv_heads, block_size * 2, -1))
-        key_cache, value_cache = kv_cache.chunk(2, dim=2)
+        key_cache, value_cache = _split_kv_cache(kv_cache, self.head_size)
         ops.cpu_attn_reshape_and_cache(
             key,
             value,
             key_cache,
             value_cache,
             slot_mapping,
-            layer.isa,  # type: ignore
+            layer.isa,
             k_scale=layer._k_scale_float,
             v_scale=layer._v_scale_float,
             kv_cache_dtype=self.kv_cache_dtype,
         )
+
+
+def _split_kv_cache(
+    kv_cache: torch.Tensor, head_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split [num_blocks, num_kv_heads, block_size, head_size + head_size_v]
+    into K and V views; each (block, head) region holds K's block_size *
+    head_size elements followed by V's block_size * head_size_v."""
+    num_blocks, num_kv_heads, block_size, packed_size = kv_cache.size()
+    head_size_v = packed_size - head_size
+    stride_0, stride_1, stride_2, stride_3 = kv_cache.stride()
+    assert stride_2 == packed_size and stride_3 == 1, (
+        "CPU_ATTN needs contiguous (block, head) KV cache regions"
+    )
+    key_cache = kv_cache.as_strided(
+        (num_blocks, num_kv_heads, block_size, head_size),
+        (stride_0, stride_1, head_size, 1),
+    )
+    value_cache = kv_cache.as_strided(
+        (num_blocks, num_kv_heads, block_size, head_size_v),
+        (stride_0, stride_1, head_size_v, 1),
+        kv_cache.storage_offset() + block_size * head_size,
+    )
+    return key_cache, value_cache
 
 
 @functools.lru_cache(maxsize=1)

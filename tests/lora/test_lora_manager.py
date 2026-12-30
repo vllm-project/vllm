@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from unittest.mock import MagicMock
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import load_file
 from torch import nn
 
+from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.lora.layers import (
@@ -27,11 +29,13 @@ from vllm.lora.model_manager import (
     LoRAMapping,
     LoRAModelManager,
     LRUCacheLoRAModelManager,
+    from_layer,
 )
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 from vllm.model_executor.layers.fused_moe import GateLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.platforms import current_platform
 
@@ -289,36 +293,129 @@ def test_wrap_gate_linear(default_vllm_config, dist_init, dummy_model):
     )
 
 
-def test_dedup_shared_module_across_paths(default_vllm_config, dist_init, dummy_model):
+@pytest.mark.parametrize(
+    "alias_name,target_modules",
+    [("gate", None), ("routed_input_transform", ["gate"])],
+    ids=["same_alias_name", "divergent_alias_name"],
+)
+@pytest.mark.parametrize("runner_first", [False, True])
+def test_dedup_shared_module_across_paths(
+    default_vllm_config,
+    dist_init,
+    dummy_model,
+    monkeypatch,
+    runner_first,
+    alias_name,
+    target_modules,
+):
     """A module reachable from two attribute paths (e.g. a MoE gate held
     both directly on the block and inside its inner runner) must produce a
     single LoRA wrapper. Both paths must end up pointing to that same
     wrapper instance, and only the canonical path should live in
     `manager.modules` — otherwise activate_adapter would call `reset_lora`
     on the alias and clobber weights set under the canonical name.
+
+    The alias attribute name can differ from the canonical one: NemotronH's
+    latent MoE holds `fc1_latent_proj` on the block and
+    `routed_input_transform` inside its runner, which does not match the
+    target filter. The rewire therefore has to run before that filter, or
+    the forward path through the alias silently bypasses LoRA
+    (vllm-project/vllm#70628).
     """
+    from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    # Holds the SAME gate instance under another path, mirroring how
+    # MoERunner references the block's gate in qwen3_moe (same name) and the
+    # latent projection in NemotronH (different name).
+    class _Runner(nn.Module):
+        def __init__(self, g):
+            super().__init__()
+            self.moe_config = make_dummy_moe_config()
+            setattr(self, alias_name, g)
 
     class AliasContainer(nn.Module):
         def __init__(self, gate: nn.Module):
             super().__init__()
             self.gate = gate  # canonical path: "moe.gate"
-
-            # Inner submodule holding the SAME gate instance under another
-            # path. This mirrors how MoERunner.runner.gate references the
-            # block's gate in qwen3_moe.
-            class _Runner(nn.Module):
-                def __init__(self, g):
-                    super().__init__()
-                    self.gate = g  # alias path: "moe.runner.gate"
-
             self.runner = _Runner(gate)
+            if runner_first:
+                self._modules["gate"] = self._modules.pop("gate")
 
+    monkeypatch.setattr("vllm.lora.model_manager.MoERunner", _Runner)
     gate = ReplicatedLinear(10, 4, bias=False)
     model = dummy_model
     model.add_module("moe", AliasContainer(gate))
 
-    assert model.moe.gate is model.moe.runner.gate
+    assert model.moe.gate is getattr(model.moe.runner, alias_name)
+
+    manager = LoRAModelManager(
+        model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=8,
+            max_cpu_loras=8,
+            max_loras=8,
+            lora_dtype=DEFAULT_DTYPE,
+            target_modules=target_modules,
+        ),
+        torch.device(DEVICES[0]),
+        default_vllm_config,
+    )
+
+    canonical = manager.model.get_submodule("moe.gate")
+    alias = getattr(manager.model.get_submodule("moe.runner"), alias_name)
+
+    # Same wrapper instance on both paths so forward through either side
+    # sees the LoRA-augmented module.
+    assert isinstance(canonical, ReplicatedLinearWithLoRA)
+    assert alias is canonical
+
+    # Only the canonical path is tracked as a LoRA target. Tracking the
+    # alias would cause activate_adapter to reset_lora on it after the
+    # canonical entry already populated the weights.
+    assert "moe.gate" in manager.modules
+    assert f"moe.runner.{alias_name}" not in manager.modules
+
+
+def test_alias_held_by_a_wrapped_runner(
+    default_vllm_config, dist_init, dummy_model, monkeypatch
+):
+    """When LoRA wraps the MoE runner that holds an alias, the alias must be
+    rewired on the runner the wrapper forwards to, not on the wrapper: the
+    runner's forward reads its own attribute, so it would bypass LoRA."""
+
+    class _Runner(nn.Module):
+        def __init__(self, gate: nn.Module):
+            super().__init__()
+            self.moe_config = replace(make_dummy_moe_config(), is_lora_enabled=True)
+            self.gate = gate
+
+    class _RunnerWithLoRA(BaseLayerWithLoRA):
+        def __init__(self, base_layer: nn.Module):
+            super().__init__()
+            self.base_layer = base_layer
+
+        def set_mapping(self, punica_wrapper) -> None:
+            pass
+
+    class _Block(nn.Module):
+        def __init__(self, gate: nn.Module):
+            super().__init__()
+            self.gate = gate
+            self.runner = _Runner(gate)
+
+    def wrap_runner(layer, *args, **kwargs):
+        if isinstance(layer, _Runner):
+            return _RunnerWithLoRA(layer)
+        return from_layer(layer, *args, **kwargs)
+
+    monkeypatch.setattr("vllm.lora.model_manager.MoERunner", _Runner)
+    monkeypatch.setattr("vllm.lora.model_manager.from_layer", wrap_runner)
+    model = dummy_model
+    model.add_module("moe", _Block(ReplicatedLinear(10, 4, bias=False)))
 
     manager = LoRAModelManager(
         model,
@@ -333,18 +430,10 @@ def test_dedup_shared_module_across_paths(default_vllm_config, dist_init, dummy_
     )
 
     canonical = manager.model.get_submodule("moe.gate")
-    alias = manager.model.get_submodule("moe.runner.gate")
-
-    # Same wrapper instance on both paths so forward through either side
-    # sees the LoRA-augmented module.
+    runner = manager.model.get_submodule("moe.runner")
     assert isinstance(canonical, ReplicatedLinearWithLoRA)
-    assert alias is canonical
-
-    # Only the canonical path is tracked as a LoRA target. Tracking the
-    # alias would cause activate_adapter to reset_lora on it after the
-    # canonical entry already populated the weights.
-    assert "moe.gate" in manager.modules
-    assert "moe.runner.gate" not in manager.modules
+    assert isinstance(runner, _RunnerWithLoRA)
+    assert runner.base_layer.gate is canonical
 
 
 def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):
@@ -371,7 +460,11 @@ def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):
         1,
         1,
         LoRAConfig(
-            max_lora_rank=8, max_cpu_loras=8, max_loras=8, lora_dtype=DEFAULT_DTYPE
+            max_lora_rank=8,
+            max_cpu_loras=8,
+            max_loras=8,
+            lora_dtype=DEFAULT_DTYPE,
+            enable_embedding_modules=True,
         ),
         torch.device(DEVICES[0]),
         default_vllm_config,
@@ -383,6 +476,48 @@ def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):
         manager.model.get_submodule("logits_processor"), LogitsProcessorWithLoRA
     )
     assert "lm_head" in manager.modules
+
+
+@pytest.mark.parametrize("target_modules", [["lm_head"], ["dense1", "lm_head"], None])
+def test_dummy_lora_covers_lm_head(
+    default_vllm_config, dist_init, dummy_model, target_modules
+):
+    """The warmup dummy LoRA must include lm_head. Its LoRA wrapper is
+    registered as `lm_head` but mounted at `logits_processor`, so it is not
+    found by walking the module tree. With an lm_head-only target the dummy
+    LoRA was empty and adding it raised StopIteration.
+    """
+    from vllm.lora.layers import LogitsProcessorWithLoRA
+
+    rank = 8
+    manager = LoRAModelManager(
+        dummy_model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=rank,
+            max_cpu_loras=8,
+            max_loras=8,
+            lora_dtype=DEFAULT_DTYPE,
+            target_modules=target_modules,
+            enable_embedding_modules=target_modules is None,
+        ),
+        torch.device(DEVICES[0]),
+        default_vllm_config,
+    )
+    lm_head = manager.modules["lm_head"]
+    assert isinstance(lm_head, LogitsProcessorWithLoRA)
+
+    dummy = manager.create_dummy_lora(1, rank, EMBEDDING_MODULES)
+
+    assert set(dummy.loras) == set(manager.modules)
+    lm_head_lora = dummy.loras["lm_head"]
+    assert lm_head_lora.lora_a.shape == (rank, lm_head.lora_a_stacked[0].shape[-1])
+    assert lm_head_lora.lora_b.shape == (lm_head.lora_b_stacked[0].shape[-2], rank)
+
+    assert manager.add_adapter(dummy)
+    assert manager.activate_adapter(1)
 
 
 def test_skip_unsupported_matched_modules(default_vllm_config, dist_init, dummy_model):
@@ -474,6 +609,7 @@ def test_get_dummy_lora_warmup_rank_for_fully_sharded_moe():
 
 def _bare_manager(modules=None, packed_modules=None):
     manager = LoRAModelManager.__new__(LoRAModelManager)
+    manager.lora_config = LoRAConfig()
     manager.modules = modules or {}
     manager.packed_modules = packed_modules or {}
     manager.is_pooling_model = False
@@ -508,12 +644,21 @@ def test_pin_memory_for_packed_lora(count_pins, v_only):
     assert len(count_pins) == 2 * sum(t is not None for t in subloras)
 
 
-def test_3d_moe_lora_pinned_once(count_pins):
-    num_experts, rank = 2, 4
-    module = MagicMock(spec=FusedMoE3DWithLoRA)
-    module.w13_lora_a_stacked = (torch.zeros(1, num_experts, rank, 8),)
-    module.global_num_experts = num_experts
-    module.ep_rank = 0
+@pytest.mark.parametrize(
+    ("num_experts", "ep_size", "ep_rank", "local_experts"),
+    [(2, 1, 0, slice(0, 2)), (5, 2, 1, slice(3, 5))],
+)
+def test_3d_moe_lora_pinned_once(
+    count_pins, num_experts, ep_size, ep_rank, local_experts
+):
+    rank = 4
+    module = FusedMoE3DWithLoRA.__new__(FusedMoE3DWithLoRA)
+    nn.Module.__init__(module)
+    module.moe_config = SimpleNamespace(
+        num_experts=num_experts,
+        moe_parallel_config=SimpleNamespace(ep_rank=ep_rank, ep_size=ep_size),
+    )
+    module.w13_lora_a_stacked = (torch.zeros(1, 2, rank, 8),)
 
     gate_up = LoRALayerWeights(
         "experts.base_layer",
@@ -530,11 +675,17 @@ def test_3d_moe_lora_pinned_once(count_pins):
         torch.randn(8, rank * num_experts),
     )
     lora_model = LoRAModel(1, rank, {"experts.base_layer": gate_up, "experts": down})
+    expected_gate_a = gate_up.lora_a.reshape(num_experts, rank, 8)[local_experts]
+    expected_down_b = down.lora_b.reshape(8, rank, num_experts)[
+        ..., local_experts
+    ].permute(2, 0, 1)
 
     _bare_manager(modules={"experts": module})._create_merged_loras_inplace(lora_model)
 
     assert list(lora_model.loras) == ["experts"]
     assert len(count_pins) == 4
+    torch.testing.assert_close(lora_model.loras["experts"].lora_a[0], expected_gate_a)
+    torch.testing.assert_close(lora_model.loras["experts"].lora_b[1], expected_down_b)
 
 
 @pytest.mark.parametrize("ep_size", [1, 2, 3])
@@ -552,8 +703,7 @@ def test_dummy_3d_moe_lora_is_sized_by_global_experts(ep_size):
             self.w13_lora_a_stacked = (torch.zeros(1, local, rank, 8),)
             self.global_num_experts = global_experts
 
-    manager = _bare_manager()
-    manager.model = nn.ModuleDict({"experts": FusedMoE3DWithLoRA()})
+    manager = _bare_manager(modules={"experts": FusedMoE3DWithLoRA()})
     manager.supported_lora_modules = ["experts"]
     manager._match_target_modules = lambda name: True
     manager._get_punica_wrapper = lambda name: object()
@@ -577,7 +727,11 @@ def test_lora_model_manager(default_vllm_config, dist_init, dummy_model, device)
         2,
         2,
         LoRAConfig(
-            max_lora_rank=8, max_cpu_loras=3, max_loras=2, lora_dtype=DEFAULT_DTYPE
+            max_lora_rank=8,
+            max_cpu_loras=3,
+            max_loras=2,
+            lora_dtype=DEFAULT_DTYPE,
+            enable_embedding_modules=True,
         ),
         device=device,
         vllm_config=default_vllm_config,
@@ -757,8 +911,10 @@ def test_lru_lora_model_manager(default_vllm_config, dist_init, dummy_model, dev
     assert manager.lora_index_to_id[0] == 1
     assert manager.lora_index_to_id[1] == 2
 
-    # Add over capacity
+    # Checking membership must leave adapter 1 first in line for eviction.
+    assert manager.has_adapter(1)
     assert manager.add_adapter(model_lora3)
+    assert not manager.has_adapter(1)
     assert manager.add_adapter(model_lora4)
     assert manager.activate_adapter(3)
     assert manager.activate_adapter(4)
@@ -848,6 +1004,47 @@ def test_lru_lora_model_manager(default_vllm_config, dist_init, dummy_model, dev
         == device
     )
     assert manager.device == device
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_pin_adapter_failure_does_not_leak_cpu_pin(
+    default_vllm_config, dist_init, dummy_model, device
+):
+    model = dummy_model
+    model_lora1 = create_lora(1, model, ["dense1", "dense2", "lm_head"], device=device)
+    model_lora2 = create_lora(2, model, ["dense1", "dense2", "lm_head"], device=device)
+    model_lora3 = create_lora(3, model, ["dense1", "dense2", "lm_head"], device=device)
+    manager = LRUCacheLoRAModelManager(
+        model,
+        2,
+        2,
+        2,
+        LoRAConfig(
+            max_lora_rank=8, max_cpu_loras=3, max_loras=2, lora_dtype=DEFAULT_DTYPE
+        ),
+        device=device,
+        vllm_config=default_vllm_config,
+    )
+
+    assert manager.add_adapter(model_lora1)
+    assert manager.add_adapter(model_lora2)
+    assert manager.add_adapter(model_lora3)
+
+    # Fill and pin all GPU slots (max_loras=2), leaving adapter 3 only in CPU cache.
+    assert manager.pin_adapter(1)
+    assert manager.pin_adapter(2)
+
+    # Pinning adapter 3 fails because no GPU slot can be evicted.
+    with pytest.raises(RuntimeError, match="All items are pinned"):
+        manager.pin_adapter(3)
+
+    # Adapter 3 must remain evictable from the CPU cache after the failed pin.
+    assert manager.remove_oldest_adapter()
+    assert set(manager.list_adapters()) == {1, 2}
+
+    # Unregistered adapters still fail with ValueError.
+    with pytest.raises(ValueError, match="not registered"):
+        manager.pin_adapter(999)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -1192,6 +1389,43 @@ def test_packed_loras(default_vllm_config, dist_init, dummy_model_gate_up, devic
     torch.testing.assert_close(packed_lora1.lora_b[1], up_lora1.lora_b)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_packed_loras_layer_override(
+    default_vllm_config, dist_init, dummy_model_gate_up, device
+):
+    model = dummy_model_gate_up
+    model.gate_up_proj.lora_packed_modules = ["gate_proj", "gate_proj"]
+    model_lora = create_packed_lora(
+        1,
+        model,
+        module_name="gate_up_proj",
+        replaced_module_names=["gate_proj", "up_proj"],
+        device=device,
+        empty_replaced_module_name="up_proj",
+    )
+    gate_lora = model_lora.get_lora("gate_proj")
+    assert gate_lora is not None
+
+    manager = LoRAModelManager(
+        model,
+        2,
+        2,
+        2,
+        LoRAConfig(
+            max_lora_rank=8, max_cpu_loras=2, max_loras=2, lora_dtype=DEFAULT_DTYPE
+        ),
+        device=device,
+        vllm_config=default_vllm_config,
+    )
+    assert manager.add_adapter(model_lora)
+
+    packed_lora = model_lora.get_lora("gate_up_proj")
+    assert isinstance(packed_lora, PackedLoRALayerWeights)
+    for i in range(2):
+        torch.testing.assert_close(packed_lora.lora_a[i], gate_lora.lora_a)
+        torch.testing.assert_close(packed_lora.lora_b[i], gate_lora.lora_b)
+
+
 def _test_target_modules(
     model,
     target_modules: list[str] | None,
@@ -1260,10 +1494,12 @@ def test_target_modules_multiple(default_vllm_config, dist_init, dummy_model, de
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_target_modules_none_uses_all(
+def test_target_modules_none_uses_defaults(
     default_vllm_config, dist_init, dummy_model, device
 ):
-    """Test that target_modules=None uses all supported modules."""
+    """The default wraps supported linear layers and leaves lm_head unwrapped."""
+    from vllm.lora.layers import LogitsProcessorWithLoRA
+
     _test_target_modules(
         dummy_model,
         None,
@@ -1274,7 +1510,7 @@ def test_target_modules_none_uses_all(
             ("dense2", RowParallelLinearWithLoRA),
             ("layer1.dense2", RowParallelLinearWithLoRA),
         ],
-        expected_no_lora=[],
+        expected_no_lora=[("logits_processor", LogitsProcessorWithLoRA)],
         vllm_config=default_vllm_config,
     )
 

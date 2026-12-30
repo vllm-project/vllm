@@ -12,6 +12,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 
 import vllm.ir.op
 from vllm.ir.op import RESERVED_PROVIDERS, IrOp, IrOpImpl
+from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -22,7 +23,7 @@ class CustomError(Exception):
 
 @pytest.fixture
 def custom_add_op(fake_vllm_ir):
-    """Register ``_custom_add`` plus impl_a, impl_b, impl_even for this test."""
+    """Register `_custom_add` plus impl_a, impl_b, impl_even for this test."""
 
     @vllm.ir.register_op(allow_inplace=True)
     def _custom_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -380,6 +381,31 @@ class TestIrOpImplDispatch:
         assert torch.all(out1 == 1 + 2 + 50)
         assert torch.all(out2 == 1 + 2)
 
+    @pytest.mark.skipif(
+        not current_platform.is_cuda_alike(), reason="requires CUDA graphs"
+    )
+    def test_supports_args_debug_log_during_cuda_graph_capture(
+        self, custom_add_op, caplog_vllm: pytest.LogCaptureFixture
+    ):
+        _custom_add = custom_add_op
+        x = torch.ones((2, 3), device=current_platform.device_type)
+        y = torch.full((2, 3), 2.0, device=current_platform.device_type)
+        graph = torch.cuda.CUDAGraph()
+
+        with _custom_add.set_priority(["impl_even"]):
+            _custom_add(x, y)
+            with (
+                caplog_vllm.at_level(logging.DEBUG, logger="vllm"),
+                torch.cuda.graph(graph),
+            ):
+                out = _custom_add(x, y)  # size(1) == 3 → native fallback
+
+        graph.replay()
+        assert torch.all(out == 1 + 2)
+        assert any(
+            "Skipping provider impl_even" in r.getMessage() for r in caplog_vllm.records
+        )
+
     def test_default_priority(
         self,
         custom_add_op,
@@ -430,7 +456,7 @@ def test_set_default_torch_wrap(default: bool):
 
 @pytest.fixture
 def custom_mm_op(fake_vllm_ir):
-    """Fixture that registers ``_custom_mm`` (isolated by ``fake_vllm_ir``)."""
+    """Fixture that registers `_custom_mm` (isolated by `fake_vllm_ir`)."""
 
     @vllm.ir.register_op
     def _custom_mm(
@@ -666,7 +692,7 @@ class TestTolerance:
 
 
 def test_naming_validation(fake_vllm_ir):
-    """Test that op and provider names are validated ([a-z_][a-z_0-9]*)."""
+    """Test that op and provider names are validated (`[a-z_][a-z_0-9]*`)."""
 
     # Valid op and provider names
     @vllm.ir.register_op

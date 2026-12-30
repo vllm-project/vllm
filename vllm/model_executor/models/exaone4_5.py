@@ -27,17 +27,12 @@ from transformers.models.exaone4_5 import (
 )
 from transformers.models.exaone4_5.configuration_exaone4_5 import Exaone4_5_VisionConfig
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.config import VllmConfig
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
-from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.common import (
@@ -59,9 +54,6 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
-
 
 # === Vision Encoder === #
 
@@ -195,17 +187,6 @@ class EXAONE4_5_VisionAttention(nn.Module):
         return output
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-        "rotary_pos_emb_cos": 0,
-        "rotary_pos_emb_sin": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Exaone4_5_VisionBlock(nn.Module):
     def __init__(
         self,
@@ -221,7 +202,7 @@ class Exaone4_5_VisionBlock(nn.Module):
     ) -> None:
         super().__init__()
         if norm_layer is None:
-            norm_layer = partial(nn.LayerNorm, eps=1e-6)
+            norm_layer = partial(LayerNorm, eps=1e-6, enforce_enable=True)
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
         self.attn = EXAONE4_5_VisionAttention(
@@ -250,7 +231,6 @@ class Exaone4_5_VisionBlock(nn.Module):
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
         max_seqlen: int | None = None,  # Only used for Flash Attention
-        seqlens: list[int] | None = None,  # Only used for xFormers
         # Only used for FlashInfer CuDNN backend
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -287,7 +267,7 @@ class EXAONE4_5_VisionTransformer(Qwen2_5_VisionTransformer):
         depth = vision_config.depth
         self.num_kv_heads = vision_config.num_key_value_heads
 
-        norm_layer = partial(RMSNorm, eps=norm_eps)
+        norm_layer = partial(RMSNorm, eps=norm_eps, enforce_enable=True)
 
         self.blocks = nn.ModuleList(
             [

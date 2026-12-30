@@ -56,7 +56,6 @@ class AttentionConfig:
     NUM_KV_SPLITS: gl.constexpr
     MAX_SEQLEN_Q: gl.constexpr
     NUM_Q_HEADS: gl.constexpr
-    NUM_KV_HEADS: gl.constexpr
     HEAD_DIM: gl.constexpr
     BLOCK_M: gl.constexpr
     BLOCK_N: gl.constexpr
@@ -64,7 +63,6 @@ class AttentionConfig:
     WINDOW_LEFT: gl.constexpr
     REL_EXTENT: gl.constexpr
     REL_BIAS_QK_SCALE: gl.constexpr
-    IS_FP8: gl.constexpr
     GROUP_SIZE: gl.constexpr
     NUM_GROUPS: gl.constexpr
     q_strides: InputStrides
@@ -163,7 +161,6 @@ class AttentionConfig:
         self.NUM_KV_SPLITS = gl.constexpr(NUM_KV_SPLITS)
         self.MAX_SEQLEN_Q = gl.constexpr(MAX_SEQLEN_Q)
         self.NUM_Q_HEADS = gl.constexpr(NUM_Q_HEADS)
-        self.NUM_KV_HEADS = gl.constexpr(NUM_KV_HEADS)
         self.HEAD_DIM = gl.constexpr(HEAD_DIM)
         self.BLOCK_M = gl.constexpr(BLOCK_M)
         self.BLOCK_N = gl.constexpr(BLOCK_N)
@@ -171,7 +168,6 @@ class AttentionConfig:
         self.WINDOW_LEFT = gl.constexpr(WINDOW_LEFT)
         self.REL_EXTENT = gl.constexpr(REL_EXTENT)
         self.REL_BIAS_QK_SCALE = gl.constexpr(REL_BIAS_QK_SCALE)
-        self.IS_FP8 = gl.constexpr(IS_FP8)
         self.GROUP_SIZE = gl.constexpr(NUM_Q_HEADS // NUM_KV_HEADS)
         self.NUM_GROUPS = gl.constexpr((self.GROUP_SIZE + BLOCK_M - 1) // BLOCK_M)
         self.q_strides = q_strides
@@ -204,7 +200,6 @@ class AttentionProgram:
     k_cache_ptr: gl.tensor
     v_cache_ptr: gl.tensor
     page_table_ptr: gl.tensor
-    cache_seqlens_ptr: gl.tensor
     mid_o_ptr: gl.tensor
     mid_lse_ptr: gl.tensor
     q_index: gl.tensor
@@ -226,7 +221,6 @@ class AttentionProgram:
         k_cache_ptr,
         v_cache_ptr,
         page_table_ptr,
-        cache_seqlens_ptr,
         mid_o_ptr,
         mid_lse_ptr,
         q_index,
@@ -245,7 +239,6 @@ class AttentionProgram:
         self.k_cache_ptr = k_cache_ptr
         self.v_cache_ptr = v_cache_ptr
         self.page_table_ptr = page_table_ptr
-        self.cache_seqlens_ptr = cache_seqlens_ptr
         self.mid_o_ptr = mid_o_ptr
         self.mid_lse_ptr = mid_lse_ptr
         self.q_index = q_index
@@ -321,7 +314,6 @@ class AttentionProgram:
             k_cache_ptr,
             v_cache_ptr,
             page_table_ptr,
-            cache_seqlens_ptr,
             mid_o_ptr,
             mid_lse_ptr,
             q_index,

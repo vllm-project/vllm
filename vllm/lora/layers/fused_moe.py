@@ -22,7 +22,10 @@ from vllm.model_executor.layers.fused_moe.fused_moe_modular_method import (
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEKernelModularImpl,
 )
+from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
+from vllm.model_executor.model_loader.ep_weight_filter import get_linear_expert_range
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 
 from .utils import _get_lora_aux_cuda_stream, _get_lora_device
 
@@ -36,7 +39,6 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self._ep_check()
 
         routed_experts = self.base_layer.routed_experts
-        routed_experts.lora_base_layer_prefix = "base_layer."
         assert not routed_experts.quant_method.is_monolithic, (
             "Monolithic kernels are not supported for Fused MoE LoRA."
         )
@@ -49,7 +51,6 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self.tp_rank = moe_parallel_config.tp_rank
         self.device = _get_lora_device(base_layer)
 
-        self._enable_aux_cuda_stream = envs.VLLM_LORA_ENABLE_DUAL_STREAM
         self._init_lora_stream_context()
         # For non-gated MoE (is_act_and_mul=False), only 1 slice is needed
         # since there's only up_proj (w1), not gate_proj + up_proj (w1 + w3)
@@ -100,6 +101,14 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         return self.moe_config.num_experts
 
     @property
+    def local_expert_range(self) -> range:
+        return get_linear_expert_range(
+            self.global_num_experts,
+            self.moe_config.moe_parallel_config.ep_size,
+            self.ep_rank,
+        )
+
+    @property
     def ep_rank(self) -> int:
         return self.moe_config.moe_parallel_config.ep_rank
 
@@ -113,18 +122,18 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
     @property
     def _tp_shard_size(self) -> int:
-        """Per-rank stride of an adapter along the expert intermediate dim: the
-        base weights are sharded by the unpadded size even when a backend pads."""
+        """Match the base loader's shard stride before backend padding."""
         unpadded = self.moe_config.intermediate_size_per_partition_unpadded
         if unpadded is None:
             return self.intermediate_size_per_partition
+        quant_config = self.base_layer.routed_experts.quant_config
+        if quant_config is not None and quant_config.get_name() == "gpt_oss_mxfp4":
+            return round_up(unpadded, OCP_MX_BLOCK_SIZE)
         return unpadded
 
     def _init_lora_stream_context(self) -> None:
         self._lora_stream: torch.cuda.Stream | None = None
         self._events: tuple[torch.cuda.Event, ...] | None = None
-        if not self._enable_aux_cuda_stream:
-            return
         if not current_platform.is_cuda_alike():
             return
         self._lora_stream = _get_lora_aux_cuda_stream()
@@ -134,11 +143,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self._events = tuple(torch.cuda.Event() for _ in range(4))
 
     def _build_lora_context(self):
-        use_dual_stream = (
-            self._enable_aux_cuda_stream
-            and not self.fully_sharded
-            and self._lora_stream is not None
-        )
+        use_dual_stream = not self.fully_sharded and self._lora_stream is not None
         return MoELoRAContext(
             w13_lora_a_stacked=self.w13_lora_a_stacked,
             w13_lora_b_stacked=self.w13_lora_b_stacked,
@@ -179,9 +184,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 (
                     max_loras,
                     self._w13_a_num_experts,
-                    lora_config.max_lora_rank
+                    self.expert_lora_slot_rank
                     if not self.fully_sharded
-                    else divide(lora_config.max_lora_rank, self.tp_size),
+                    else divide(self.expert_lora_slot_rank, self.tp_size),
                     self.hidden_size,
                 ),
                 dtype=lora_config.lora_dtype,
@@ -194,7 +199,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 (
                     max_loras,
                     self.local_num_experts,
-                    lora_config.max_lora_rank,
+                    self.expert_lora_slot_rank,
                     self.intermediate_size_per_partition,
                 ),
                 dtype=lora_config.lora_dtype,
@@ -209,7 +214,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                     max_loras,
                     self.local_num_experts,
                     self.intermediate_size_per_partition,
-                    lora_config.max_lora_rank,
+                    self.expert_lora_slot_rank,
                 ),
                 dtype=lora_config.lora_dtype,
                 device=self.device,
@@ -224,7 +229,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                     self.hidden_size
                     if not self.fully_sharded
                     else divide(self.hidden_size, self.tp_size),
-                    lora_config.max_lora_rank,
+                    self.expert_lora_slot_rank,
                 ),
                 dtype=lora_config.lora_dtype,
                 device=self.device,
@@ -250,7 +255,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             )
             assert not moe_config.moe_parallel_config.is_sequence_parallel
 
-    def _verify_ep_fs(self, lora_config: LoRAConfig):
+    def _verify_lora_config(self, lora_config: LoRAConfig) -> None:
         # EP and fully_sharded LoRA both partition along the same TP group —
         # EP on the expert dim, fully_sharded on the LoRA rank dim — with
         # mutually contradictory assumptions about which rank holds which
@@ -259,6 +264,15 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             "Fused MoE LoRA does not support enable_expert_parallel=True "
             "together with fully_sharded_loras=True. Disable one of them."
         )
+        self.max_loras = lora_config.max_loras
+        self.fully_sharded = lora_config.fully_sharded_loras
+        rank = lora_config.max_expert_lora_rank
+        if rank is not None and self.fully_sharded and rank % self.tp_size != 0:
+            raise ValueError(
+                f"max_expert_lora_rank ({rank}) must be divisible by the MoE "
+                f"tensor parallel size ({self.tp_size}) with fully_sharded_loras."
+            )
+        self.expert_lora_slot_rank = rank or lora_config.max_lora_rank
 
     def create_lora_weights(
         self,
@@ -267,9 +281,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         model_config: PreTrainedConfig | None = None,
     ) -> None:
         """Initializes lora matrices."""
-        self._verify_ep_fs(lora_config)
-        self.max_loras = lora_config.max_loras
-        self.fully_sharded = lora_config.fully_sharded_loras
+        self._verify_lora_config(lora_config)
         self.enable_moe_shared_loras = lora_config.enable_moe_shared_loras
 
         self.adapter_enabled = torch.tensor(
@@ -504,7 +516,7 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
                     max_loras,
                     self.local_num_experts,
                     self.intermediate_size_per_partition * 2,
-                    lora_config.max_lora_rank,
+                    self.expert_lora_slot_rank,
                 ),
                 dtype=lora_config.lora_dtype,
                 device=self.device,
@@ -519,7 +531,7 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
                     self.hidden_size
                     if not self.fully_sharded
                     else divide(self.hidden_size, self.tp_size),
-                    lora_config.max_lora_rank,
+                    self.expert_lora_slot_rank,
                 ),
                 dtype=lora_config.lora_dtype,
                 device=self.device,
@@ -538,10 +550,8 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
         architectures = model_config.architectures
         if not architectures:
             raise ValueError("model_config.architectures must be defined for MoE LoRA.")
-        self._verify_ep_fs(lora_config)
+        self._verify_lora_config(lora_config)
         self._base_model = architectures[0]
-        self.max_loras = lora_config.max_loras
-        self.fully_sharded = lora_config.fully_sharded_loras
 
         self.adapter_enabled = torch.tensor(
             [0] * (max_loras + 1), dtype=torch.int, device=self.device

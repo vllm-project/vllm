@@ -818,7 +818,7 @@ class Zamba2Model(nn.Module):
 
         # Process through layers
         original_hidden_states = torch.clone(hidden_states)
-        for layer_idx, layer in enumerate(self.layers):
+        for layer in self.layers:
             layer_outputs = layer(
                 hidden_states,
                 original_hidden_states=original_hidden_states,
@@ -869,7 +869,7 @@ class Zamba2ForCausalLM(nn.Module, HasInnerState, IsHybrid):
     def get_mamba_state_shape_from_config(
         cls,
         vllm_config: "VllmConfig",
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    ) -> tuple[tuple[int, ...], ...]:
         """Calculate shapes for Mamba's convolutional and state caches.
 
         Args:
@@ -894,6 +894,7 @@ class Zamba2ForCausalLM(nn.Module, HasInnerState, IsHybrid):
             state_size=hf_config.mamba_d_state,
             conv_kernel=hf_config.mamba_d_conv,
             num_spec=vllm_config.num_speculative_tokens,
+            mamba_ssm_cache_dtype=vllm_config.cache_config.mamba_ssm_cache_dtype,
         )
 
     @classmethod

@@ -14,13 +14,13 @@ from timm.layers.pos_embed import resample_abs_pos_embed
 from timm.models.regnet import RegStage
 from torch import nn
 from transformers import BatchFeature
+from transformers.image_transforms import to_pil_image
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.models.qwen2_vl.configuration_qwen2_vl import Qwen2VLVisionConfig
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
-from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -43,8 +43,6 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
 from .qwen2_vl import Qwen2VisionTransformer
 from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
-
-logger = init_logger(__name__)
 
 
 class KananaVImagePixelInputs(TensorSchema):
@@ -138,7 +136,6 @@ class DynamicCAbstractor(nn.Module):
         self.pos_emb_size = config.pos_emb_size
         if num_input_tokens == -1:
             num_input_tokens = config.pos_emb_size
-        self.num_input_tokens = num_input_tokens
         self.pos_emb = build_pos_embeds(
             config, num_input_tokens, config.encoder_hidden_size
         )
@@ -453,6 +450,15 @@ class KananaVDummyInputsBuilder(BaseDummyInputsBuilder[KananaVProcessingInfo]):
         }
 
 
+def _to_pil_image(image: Any) -> Image.Image:
+    # PIL reads grayscale, LA and RGBA arrays, which to_pil_image rejects.
+    if isinstance(image, np.ndarray) and (
+        image.ndim == 2 or (image.dtype == np.uint8 and image.shape[-1] in (2, 3, 4))
+    ):
+        return Image.fromarray(image)
+    return to_pil_image(image)
+
+
 class KananaVMultiModalProcessor(BaseMultiModalProcessor[KananaVProcessingInfo]):
     """vLLM multimodal processor for Kanana-V (text + image)."""
 
@@ -482,8 +488,7 @@ class KananaVMultiModalProcessor(BaseMultiModalProcessor[KananaVProcessingInfo])
         # Images
         image_inputs = cast(list[Any], hf_data.get("images", []))
         pixel_sizes = []
-        if not isinstance(image_inputs[0], Image.Image):
-            image_inputs = [Image.fromarray(image) for image in image_inputs]
+        image_inputs = [_to_pil_image(image) for image in image_inputs]
 
         image_processor = self.info.get_hf_processor().image_processor
         processor_output = [image_processor(image) for image in image_inputs]

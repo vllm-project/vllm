@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Platform-neutral MuseSpark1x MoE pieces: routing, config, expert loading."""
+"""Platform-neutral Muse Spark MoE pieces: routing, config, expert loading."""
 
 from collections.abc import Iterable
 
 import torch
 
+from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     RoutingMethodType,
@@ -14,12 +15,12 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 from vllm.models.muse_spark.common.ops.fused_routing import (
-    fused_musespark1x_routing,
+    fused_muse_spark_routing,
 )
 
 
-class MuseSpark1xRouter(BaseRouter):
-    """MuseSpark1x top-k router.
+class MuseSparkRouter(BaseRouter):
+    """Muse Spark top-k router.
 
     Optional metap output multiplier -> sigmoid/softmax -> add expert bias for
     SELECTION only -> top-k -> gather UNBIASED scores -> divide by
@@ -47,6 +48,22 @@ class MuseSpark1xRouter(BaseRouter):
         self.router_score_normalization = router_score_normalization
         self.router_score_division_eps = router_score_division_eps
 
+    def set_precomputed_routes(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    ) -> None:
+        """Routes for the next call, which then returns them instead of routing its
+        router logits (a caller that routed the rows earlier, e.g. before gathering
+        them)."""
+        self._precomputed_routes = (  # unref: ignore[unused-attribute]
+            topk_weights,
+            topk_ids,
+        )
+
+    def take_precomputed_routes(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Detach the routes set by `set_precomputed_routes` (None when there are
+        none)."""
+        return self.__dict__.pop("_precomputed_routes", None)
+
     @property
     def routing_method_type(self) -> RoutingMethodType:
         """Classify this router in vLLM's routing vocabulary."""
@@ -65,11 +82,30 @@ class MuseSpark1xRouter(BaseRouter):
         indices_type: torch.dtype | None,
         *,
         input_ids: torch.Tensor | None = None,
+        is_padding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        routes = self.take_precomputed_routes()
+        if routes is not None:
+            weights, ids = routes
+            if ids.shape[0] != hidden_states.shape[0]:
+                raise RuntimeError(
+                    f"{ids.shape[0]} precomputed routes for "
+                    f"{hidden_states.shape[0]} tokens."
+                )
+            if is_padding is not None:
+                weights = weights.masked_fill(is_padding[:, None], 0)
+                ids = ids.masked_fill(is_padding[:, None], -1)
+            if indices_type is not None and indices_type != ids.dtype:
+                ids = ids.to(indices_type)
+            return weights, ids
         if not router_logits.is_cuda:
-            return self._compute_routing_native(router_logits, indices_type)
+            weights, ids = self._compute_routing_native(router_logits, indices_type)
+            if is_padding is not None:
+                weights = weights.masked_fill(is_padding[:, None], 0)
+                ids = ids.masked_fill(is_padding[:, None], -1)
+            return weights, ids
 
-        topk_weights, topk_ids = fused_musespark1x_routing(
+        topk_weights, topk_ids = fused_muse_spark_routing(
             router_logits,
             self.expert_bias,
             self.top_k,
@@ -77,6 +113,7 @@ class MuseSpark1xRouter(BaseRouter):
             router_output_multiplier=self.router_output_multiplier,
             router_score_normalization=self.router_score_normalization,
             router_score_division_eps=self.router_score_division_eps,
+            is_padding=is_padding,
         )
         if indices_type is not None and indices_type != torch.int32:
             topk_ids = topk_ids.to(indices_type)
@@ -122,7 +159,7 @@ def needs_pre_norm_all_reduce(moe_config: FusedMoEConfig) -> bool:
 class MuseSparkMoEConfig(FusedMoEConfig):
     """MoE config whose top-k finalize is always deferred (except empty batches).
 
-    MuseSpark1x normalizes every expert's output before the weighted top-k
+    Muse Spark normalizes every expert's output before the weighted top-k
     reduction, so the kernel must always stop after GEMM2.
     """
 
@@ -133,12 +170,42 @@ class MuseSparkMoEConfig(FusedMoEConfig):
 class MuseSparkConsolidatedRoutedExperts(RoutedExperts):
     """RoutedExperts that load the consolidated (all-experts-stacked) tensors.
 
-    Vendor subclasses supply ``_get_quant_method``.
+    Vendor subclasses supply `_get_quant_method`.
     """
+
+    def _physical_slots(self) -> list[list[int]]:
+        """Each logical expert's initial physical slots; [[0], [1], ...] without
+        redundant experts."""
+        num_logical = self.moe_config.num_logical_experts
+        placement = EplbState.build_initial_global_physical_to_logical_map(
+            num_logical, self.moe_config.num_experts - num_logical
+        )
+        slots: list[list[int]] = [[] for _ in range(num_logical)]
+        for physical_id, logical_id in enumerate(placement):
+            slots[logical_id].append(physical_id)
+        return slots
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
+        slots = self._physical_slots()
+
+        def _load_expert(
+            param: torch.nn.Parameter,
+            loaded_weight: torch.Tensor,
+            weight_name: str,
+            shard_id: str,
+            expert_id: int,
+        ) -> None:
+            for physical_id in slots[expert_id]:
+                param.weight_loader(
+                    param=param,
+                    loaded_weight=loaded_weight,
+                    weight_name=weight_name,
+                    shard_id=shard_id,
+                    expert_id=physical_id,
+                )
+
         for name, tensor in weights:
             param = getattr(self, name, None)
             if param is None:
@@ -150,42 +217,20 @@ class MuseSparkConsolidatedRoutedExperts(RoutedExperts):
                 for shard_id, col in (("w1", 0), ("w3", 1)):
                     shard = tensor.chunk(2, dim=1)[col]
                     for expert_id, loaded in enumerate(shard.unbind(0)):
-                        param.weight_loader(
-                            param=param,
-                            loaded_weight=loaded,
-                            weight_name=name,
-                            shard_id=shard_id,
-                            expert_id=expert_id,
-                        )
+                        _load_expert(param, loaded, name, shard_id, expert_id)
             elif name in ("w2_weight", "w2_weight_scale"):
                 for expert_id, loaded in enumerate(tensor.unbind(0)):
-                    param.weight_loader(
-                        param=param,
-                        loaded_weight=loaded,
-                        weight_name=name,
-                        shard_id="w2",
-                        expert_id=expert_id,
-                    )
+                    _load_expert(param, loaded, name, "w2", expert_id)
             elif name in ("w13_weight_scale_2", "w13_input_scale"):
                 # [E, 2] -> per-expert, per-shard scalars
                 for expert_id in range(tensor.shape[0]):
                     for shard_id, col in (("w1", 0), ("w3", 1)):
-                        param.weight_loader(
-                            param=param,
-                            loaded_weight=tensor[expert_id, col],
-                            weight_name=name,
-                            shard_id=shard_id,
-                            expert_id=expert_id,
+                        _load_expert(
+                            param, tensor[expert_id, col], name, shard_id, expert_id
                         )
             elif name in ("w2_weight_scale_2", "w2_input_scale"):
                 for expert_id in range(tensor.shape[0]):
-                    param.weight_loader(
-                        param=param,
-                        loaded_weight=tensor[expert_id],
-                        weight_name=name,
-                        shard_id="w2",
-                        expert_id=expert_id,
-                    )
+                    _load_expert(param, tensor[expert_id], name, "w2", expert_id)
             else:
                 raise ValueError(
                     f"{self.layer_name}: unsupported expert weight {name!r}"
@@ -194,7 +239,7 @@ class MuseSparkConsolidatedRoutedExperts(RoutedExperts):
 
 
 __all__ = [
-    "MuseSpark1xRouter",
+    "MuseSparkRouter",
     "MuseSparkConsolidatedRoutedExperts",
     "MuseSparkMoEConfig",
     "needs_pre_norm_all_reduce",

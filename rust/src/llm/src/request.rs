@@ -2,9 +2,12 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use bytes::Bytes;
 use serde::Deserialize;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
@@ -14,7 +17,7 @@ use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use crate::error::{Error, Result};
 use crate::request_metrics::current_unix_timestamp_secs;
 
-/// Tokenized decoder-only generate request accepted by [`crate::Llm`].
+/// Tokenized decoder-only generate request accepted by [`crate::EngineCoreLlm`].
 ///
 /// This is the first-stage Rust subset of the inputs that eventually flow into
 /// Python `AsyncLLM.generate()`. The boundary is intentionally above
@@ -31,8 +34,8 @@ pub struct GenerateRequest {
     pub prompt_token_ids: Vec<u32>,
     /// Sampling parameters forwarded to engine-core.
     pub sampling_params: EngineCoreSamplingParams,
-    /// Optional multimodal features already prepared by `vllm-chat`.
-    pub mm_features: Option<MmFeatures>,
+    /// Optional multimodal inputs already prepared by `vllm-chat`.
+    pub mm_inputs: Option<MmInputs>,
     /// Unix timestamp, in seconds, when this request arrived at the frontend.
     ///
     /// Stamped at the frontend entry, before render and tokenization, to match
@@ -62,11 +65,85 @@ pub struct GenerateRequest {
     pub reasoning_ended: Option<bool>,
     /// Optional LoRA adapter request applied to this generation.
     pub lora_request: Option<LoraRequest>,
+    /// Stop strings that the text layer above matches on the decoded output.
+    ///
+    /// [`crate::EngineCoreLlm`] ignores them: the text layer aborts the request
+    /// on a match. A remote [`crate::Llm`] forwards them, so that the remote
+    /// server, which decodes with the same tokenizer, ends the request itself
+    /// on the same token instead of having the request cancelled.
+    pub stop_strings: Option<StopStrings>,
+}
+
+/// The form of [`MmInputs`] an [`crate::Llm`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmInputFormat {
+    /// [`MmInputs::Features`], whose tensors are encoded in the engine's
+    /// effective model dtype.
+    Features { dtype: ModelDtype },
+    /// [`MmInputs::Images`].
+    Images,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl MmInputFormat {
+    /// The format of a local engine, for tests that do not depend on its dtype.
+    pub fn for_test() -> Self {
+        Self::Features {
+            dtype: ModelDtype::Float32,
+        }
+    }
+}
+
+/// The multimodal inputs of a request, whose placeholders are already expanded
+/// in the prompt, in the form its [`crate::Llm`] takes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MmInputs {
+    /// Preprocessed features, for an engine this process talks to.
+    Features(MmFeatures),
+    /// Encoded images, for a remote worker that preprocesses them itself.
+    Images(Vec<EncodedImage>),
+}
+
+/// An encoded image whose placeholder takes up `[offset, offset + length)` of
+/// the prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedImage {
+    pub bytes: Bytes,
+    /// The caller's own key for the image, which replaces `mm_hash`.
+    pub uuid: Option<String>,
+    /// The `content:` key the worker is to derive from `bytes`.
+    pub mm_hash: String,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// Nonempty stop strings, with the decode option their matching depends on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StopStrings {
+    /// The strings to stop at.
+    pub strings: Vec<String>,
+    /// Whether special tokens are left out of the decoded text that is matched.
+    /// `None` leaves it to the default: the model's generation config, else
+    /// `true`.
+    pub skip_special_tokens: Option<bool>,
+}
+
+/// The internal engine-core request ID for an external request ID, with a
+/// random suffix when randomized.
+pub(crate) fn engine_request_id(external_request_id: &str, randomize: bool) -> String {
+    if randomize {
+        let random_suffix = Uuid::new_v4().simple().to_string();
+        format!("{external_request_id}-{}", &random_suffix[..8])
+    } else {
+        external_request_id.to_string()
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct PreparedGenerateRequest {
     pub engine_request: EngineCoreRequest,
+    /// The original prompt token IDs, also moved into the raw engine request.
+    pub prompt_token_ids: Arc<[u32]>,
 }
 
 impl GenerateRequest {
@@ -81,7 +158,7 @@ impl GenerateRequest {
             request_id,
             prompt_token_ids,
             sampling_params,
-            mm_features,
+            mm_inputs,
             arrival_time,
             cache_salt,
             trace_headers,
@@ -92,19 +169,27 @@ impl GenerateRequest {
             reasoning_parser_kwargs,
             reasoning_ended,
             lora_request,
+            // Matched by the text layer above, which aborts the request on a match.
+            stop_strings: _,
         } = self;
 
-        let external_request_id = request_id;
-        let engine_request_id = if randomize_request_id {
-            let random_suffix = Uuid::new_v4().simple().to_string();
-            format!("{external_request_id}-{}", &random_suffix[..8])
-        } else {
-            external_request_id.clone()
+        let mm_features = match mm_inputs {
+            None => None,
+            Some(MmInputs::Features(features)) => Some(features),
+            Some(MmInputs::Images(_)) => {
+                return Err(Error::Unsupported {
+                    field: "encoded images",
+                });
+            }
         };
+
+        let external_request_id = request_id;
+        let engine_request_id = engine_request_id(&external_request_id, randomize_request_id);
         Ok(PreparedGenerateRequest {
+            prompt_token_ids: prompt_token_ids.as_slice().into(),
             engine_request: EngineCoreRequest {
                 request_id: engine_request_id,
-                prompt_token_ids: Some(prompt_token_ids),
+                prompt_token_ids: Some(prompt_token_ids.into()),
                 mm_features,
                 sampling_params: Some(sampling_params),
                 pooling_params: None,
@@ -125,6 +210,9 @@ impl GenerateRequest {
                 reasoning_ended,
                 reasoning_parser_kwargs,
                 abort_immediately: false,
+                // Computed by the engine-core client, which knows the engine's
+                // prefix hash config.
+                block_hashes: None,
             },
         })
     }
@@ -156,26 +244,20 @@ impl PreparedGenerateRequest {
             None
         }
     }
-
-    /// Return the original prompt token IDs copied into the raw engine request.
-    pub fn prompt_token_ids(&self) -> &[u32] {
-        self.engine_request
-            .prompt_token_ids
-            .as_ref()
-            .expect("prepared request must have prompt token ids")
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::BTreeMap;
 
     use serde_json::json;
     use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
     use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
     use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
+    use vllm_engine_core_client::test_utils::decode_prompt_token_ids;
 
-    use super::GenerateRequest;
+    use super::{GenerateRequest, MmInputs};
     use crate::error::Error;
 
     fn sample_request() -> GenerateRequest {
@@ -183,7 +265,7 @@ mod tests {
             request_id: "req-1".to_string(),
             prompt_token_ids: vec![11, 22, 33],
             sampling_params: EngineCoreSamplingParams::for_test(),
-            mm_features: None,
+            mm_inputs: None,
             arrival_time: Some(42.5),
             cache_salt: Some("salt".to_string()),
             trace_headers: Some(BTreeMap::from([(
@@ -214,6 +296,7 @@ mod tests {
             }),
             reasoning_ended: None,
             lora_request: None,
+            stop_strings: None,
         }
     }
 
@@ -221,13 +304,16 @@ mod tests {
     fn prepare_builds_engine_core_request() {
         let prepared = sample_request().prepare(true).unwrap();
 
-        assert_eq!(prepared.prompt_token_ids(), &[11, 22, 33]);
+        assert_eq!(&*prepared.prompt_token_ids, &[11, 22, 33]);
 
         let request = prepared.engine_request;
         assert_eq!(request.external_req_id.as_deref(), Some("req-1"));
         assert!(request.request_id.starts_with("req-1-"));
         assert_ne!(request.request_id, "req-1");
-        assert_eq!(request.prompt_token_ids.as_deref(), Some(&[11, 22, 33][..]));
+        assert_eq!(
+            decode_prompt_token_ids(&request).as_deref(),
+            Some(&[11, 22, 33][..])
+        );
         assert_eq!(request.arrival_time, 42.5);
         assert_eq!(request.cache_salt.as_deref(), Some("salt"));
         assert_eq!(request.data_parallel_rank, Some(2));
@@ -261,10 +347,10 @@ mod tests {
         request.prompt_token_ids.clear();
 
         let error = request.prepare(true).unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::EmptyPromptTokenIds { request_id } if request_id == "req-1"
-        ));
+        );
     }
 
     #[test]
@@ -279,7 +365,7 @@ mod tests {
     #[test]
     fn prepare_forwards_multimodal_features() {
         let mut request = sample_request();
-        request.mm_features = Some(Vec::new());
+        request.mm_inputs = Some(MmInputs::Features(Vec::new()));
 
         let prepared = request.prepare(false).unwrap();
 
