@@ -30,9 +30,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExperts
 
 
-_SymmBufferKey = tuple[int, int, torch.dtype, torch.dtype, int | None]
-
-
 class DeepSymmSPMoEManager:
     """TP-level allgather+permute / unpermute+reduce-scatter manager backed by
     DeepSymm `SymmBuffer`.
@@ -45,7 +42,9 @@ class DeepSymmSPMoEManager:
     def __init__(self, tp_group: Any, max_tokens_per_rank: int = 4096) -> None:
         self._tp_group = tp_group
         self._max_tokens_per_rank = max_tokens_per_rank
-        self._sbufs: dict[_SymmBufferKey, Any] = {}
+        self._sbufs: dict[
+            tuple[int, int, torch.dtype, torch.dtype, int | None], Any
+        ] = {}
 
     def get_sbuf(
         self,
@@ -55,7 +54,7 @@ class DeepSymmSPMoEManager:
         dispatch_scale_dtype: torch.dtype = torch.float32,
         dispatch_group_size: int | None = None,
     ) -> Any:
-        key: _SymmBufferKey = (
+        key = (
             hidden_size,
             num_topk,
             combine_reduce_type,
