@@ -26,6 +26,7 @@ pub struct ServerTokenizer {
     detokenize_url: String,
     model: String,
     cached_vocab_size: u32,
+    num_special_tokens: usize,
 }
 
 impl ServerTokenizer {
@@ -46,30 +47,34 @@ impl ServerTokenizer {
             detokenize_url,
             model: model.to_string(),
             cached_vocab_size: 0,
+            num_special_tokens: 0,
         };
 
         // Probe the endpoint to verify it works and discover vocab size
         let test_tokens = crate::ready_checker::retry_with_timeout(timeout_seconds, 5, || {
-            st.encode_async("test")
+            st.encode_async("test", false)
         })
         .await?;
         let max_id = test_tokens.iter().copied().max().unwrap_or(0);
         let estimated_vocab = (max_id * 2).max(131072);
+        let with_special = st.encode_async("test", true).await?;
 
         Ok(Self {
             cached_vocab_size: estimated_vocab,
+            num_special_tokens: with_special.len().saturating_sub(test_tokens.len()),
             ..st
         })
     }
 
-    fn encode_inner(&self, text: &str) -> Result<Vec<u32>> {
-        self.block_on(self.encode_async(text))
+    fn encode_inner(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        self.block_on(self.encode_async(text, add_special_tokens))
     }
 
-    async fn encode_async(&self, text: &str) -> Result<Vec<u32>> {
+    async fn encode_async(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
         let payload = serde_json::json!({
             "model": self.model,
             "prompt": text,
+            "add_special_tokens": add_special_tokens,
         });
 
         let resp = self
@@ -172,7 +177,7 @@ impl TokenizerKind {
                 .map(|enc| enc.get_ids().to_vec())
                 .map_err(|e| BenchError::Tokenizer(format!("Encode failed: {e}"))),
             TokenizerKind::Tiktoken(tok) => Ok(tok.encode(text)),
-            TokenizerKind::Server(srv) => srv.encode_inner(text),
+            TokenizerKind::Server(srv) => srv.encode_inner(text, add_special_tokens),
         }
     }
 
@@ -200,7 +205,8 @@ impl TokenizerKind {
                 Ok(enc) => enc.get_ids().len(),
                 Err(_) => 0,
             },
-            TokenizerKind::Tiktoken(_) | TokenizerKind::Server(_) => 0,
+            TokenizerKind::Tiktoken(_) => 0,
+            TokenizerKind::Server(srv) => srv.num_special_tokens,
         }
     }
 
@@ -377,6 +383,7 @@ mod tests {
             detokenize_url: String::new(),
             model: String::new(),
             cached_vocab_size: 0,
+            num_special_tokens: 0,
         });
 
         assert_eq!(tokenizer.block_on(async { Ok(1) }).unwrap(), 1);
@@ -386,6 +393,58 @@ mod tests {
             let _ = tx.send(tokenizer.block_on(async { Ok(2) }));
         });
         assert_eq!(rx.await.unwrap().unwrap(), 2);
+    }
+
+    /// Serve `/tokenize` with one token per prompt byte, after a BOS token unless
+    /// the request turns special tokens off. Returns the base URL.
+    fn spawn_tokenize_server(bos: u32) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut content_length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > "\r\n".len() {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = v.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).unwrap();
+
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let mut tokens = Vec::new();
+                if request["add_special_tokens"].as_bool().unwrap_or(true) {
+                    tokens.push(bos);
+                }
+                tokens.extend(request["prompt"].as_str().unwrap().bytes().map(u32::from));
+                let response = serde_json::json!({ "tokens": tokens }).to_string();
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+        base_url
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_server_tokenizer_adds_special_tokens_only_when_asked() {
+        let bos = 151_646;
+        let server = ServerTokenizer::new(&spawn_tokenize_server(bos), "model", 0).await.unwrap();
+        let tokenizer = TokenizerKind::Server(server);
+
+        assert_eq!(tokenizer.encode("ab", false).unwrap(), [97, 98]);
+        assert_eq!(tokenizer.encode("ab", true).unwrap(), [bos, 97, 98]);
+        assert_eq!(tokenizer.num_special_tokens_to_add(), 1);
+        // The BOS ID must not raise the estimate past the real vocabulary.
+        assert_eq!(tokenizer.vocab_size(), 131_072);
     }
 
     #[tokio::test]
