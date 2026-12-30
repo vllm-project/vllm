@@ -119,16 +119,11 @@ from vllm.models.deepseek_v41.amd.mono.common.sync import (
     SHARED_FLUSH,
     dense_poll,
     dense_put,
-    flag_error,
     peer_flush,
     peer_flush_shared,
     preg,
     publish,
     sreg,
-)
-from vllm.models.deepseek_v41.amd.mono.common.waits import (
-    WAIT_ERR_MOE_UG_FLAGS,
-    WAIT_SPIN_LIMIT,
 )
 from vllm.models.deepseek_v41.amd.mono.stages import moe_plan as mplan
 from vllm.models.deepseek_v41.amd.mono.stages.dims import UG_PART
@@ -3485,9 +3480,7 @@ def ug_flags_settle(c, ucs, v):
     """`c["poll"]` of the round's ug flags from their early load `v`: the
     same loads re-issued while a tag is stale."""
     flags = down_ug_flags(c, ucs)
-    mb = c["poll"].__self__
-    tag = mb.tag
-    err = mb.err
+    tag = c["poll"].__self__.tag
 
     def pending(x):
         bad = x[1] != tag
@@ -3495,13 +3488,9 @@ def ug_flags_settle(c, ucs, v):
             bad = bad | (x[e] != tag)
         return bad
 
-    n = fx.Int32(0)
-    while pending(v) & (n < WAIT_SPIN_LIMIT):
+    while pending(v):
         rocdl.s_sleep(1)
         v = ug_flags_peek(c, ucs, flags)
-        n = n + fx.Int32(1)
-    if const_expr(err is not None) and pending(v):
-        flag_error(err, WAIT_ERR_MOE_UG_FLAGS)
 
 
 @traced

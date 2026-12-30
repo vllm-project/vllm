@@ -75,17 +75,6 @@ from .common.sync import (
     publish,
     sreg,
 )
-from .common.waits import (
-    WAIT_ERR_FFN_MAILBOX,
-    WAIT_ERR_K1_FRONT_MAILBOX,
-    WAIT_ERR_K1_MAILBOX,
-    WAIT_ERR_K2_AHEAD_MAILBOX,
-    WAIT_ERR_K2_BACK_MAILBOX,
-    WAIT_ERR_K2_DUAL_MAILBOX,
-    WAIT_ERR_K2_EPOCH_END,
-    WAIT_ERR_K2_MAILBOX,
-    WAIT_ERR_K2K1_MAILBOX,
-)
 from .sources import SOURCES
 from .stages import gemv as stages_gemv
 from .stages import moe, seam
@@ -765,7 +754,6 @@ def _k1_body(
     fkey = _front_key(key)
     NORM0, GATE0 = _k1_tasks(key)
     scratch = A["scratch"]
-    wait_err = A["epoch"] + fx.Int64(4 * EPOCH_WORDS)
     bid = fx.block_idx.x
     sl = seam_view()
     split = _k1_split(key) if fused is None else None
@@ -813,16 +801,7 @@ def _k1_body(
     flayout = {n: layout[n] for n in front_scratch(s, Dims(tp), key.tuned_front)}
     if not GFX942:
         flayout["qx8b"] = layout["qx8b"]
-    c = mb_front.front_context(
-        fkey,
-        front_view(),
-        fargs,
-        scratch,
-        tag,
-        flayout,
-        err=wait_err,
-        err_code=WAIT_ERR_K1_FRONT_MAILBOX,
-    )
+    c = mb_front.front_context(fkey, front_view(), fargs, scratch, tag, flayout)
     if const_expr(split is not None):
         # the split plan's q half puts QX8 as mailbox pairs (`front.stage_q_k1`)
         c["qx8p"] = scratch + fx.Int64(layout["qx8p"][0])
@@ -831,7 +810,7 @@ def _k1_body(
         c["tid"], c["lane"], c["wave"] = tid, tid % 64, tid // 64
     c["index"] = key.index
     c["qx"] = key.index and not GFX942  # K1 emits the MXFP8 qr bytes (gfx950)
-    amb = Mailbox(tag, err=wait_err, err_code=WAIT_ERR_K1_MAILBOX)
+    amb = Mailbox(tag)
     if const_expr(DUAL and key.tuned_seam and tp in DUAL_TPS):
         # K1's seam chain (slice -> gate -> norm) on the same dual zone
         _enable_dual(amb, layout, scratch, bid, only=("lin", "pmix"))
@@ -1098,7 +1077,6 @@ def build_mono_k1(key: MonoBuild):
             q_scale_inv=q_scale_inv,
             ixp=ixp,
             scratch=scratch,
-            epoch=epoch,
             tl=tl,
         )
         _k1_body(
@@ -1695,15 +1673,7 @@ def run_ffn(
             gstore(cb[region].value + fx.Int64(slot * 4), fx.Int32(0), words=1)
 
     end = {"bid": bid - (BLOCKS - 1) if fuse else bid, "tid": tid, "ctas": key.ctas}
-    wait_err = a["epoch"] + fx.Int64(4 * EPOCH_WORDS)
-    mb_back.epoch_end(
-        end,
-        a["epoch"],
-        ep,
-        reset,
-        err=wait_err,
-        err_code=WAIT_ERR_K2_EPOCH_END,
-    )
+    mb_back.epoch_end(end, a["epoch"], ep, reset)
 
 
 @_reread_cached
@@ -1714,7 +1684,6 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
     bkey = _back_key(key)
     half = peer_half_bytes(tp)
     scratch, peers, rank, tl = A["scratch"], A["peers"], A["rank"], A["tl"]
-    wait_err = A["epoch"] + fx.Int64(4 * EPOCH_WORDS)
     bid = fx.block_idx.x
     # gfx942 at TP8: every argument line into the scalar cache at once, then the
     # split loads that need no earlier result, in flight with the epoch's and
@@ -1767,14 +1736,7 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
         own = A["sym"] + par
     views = {"split": lds.split.peek(), "gemv": lds.gemv.peek()}
     c = mb_back.back_context(
-        bkey,
-        views,
-        bargs,
-        scratch,
-        None if ahead else tag,
-        blayout,
-        err=wait_err,
-        err_code=WAIT_ERR_K2_BACK_MAILBOX,
+        bkey, views, bargs, scratch, None if ahead else tag, blayout
     )
     if const_expr(ahead):
         n_split = mb_back.back_plan(bkey)[1]
@@ -1788,17 +1750,17 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
         par = fx.Int64(ep & 1) * fx.Int64(half)
         bases = [b + par for b in table]
         own = A["sym"] + par
-        c["mb"] = mb_back.Mailbox(tag, err=wait_err, err_code=WAIT_ERR_K2_AHEAD_MAILBOX)
+        c["mb"] = mb_back.Mailbox(tag)
     if const_expr(spre is not None):
         # ... and its key records once the key table word lands
         c["split_pre"] = spre
         mb_back.split_records(c, bkey, bid)
-    amb = Mailbox(tag, err=wait_err, err_code=WAIT_ERR_K2_MAILBOX)
+    amb = Mailbox(tag)
     if const_expr(
         DUAL and key.tuned_seam and tp in DUAL_TPS and _dual_offs(layout) is not None
     ):
         # the attention back's ready flags on the dual zone too
-        dmb = Mailbox(tag, err=wait_err, err_code=WAIT_ERR_K2_DUAL_MAILBOX)
+        dmb = Mailbox(tag)
         _enable_dual(dmb, layout, scratch, fx.block_idx.x, only=())
         for r in ("srdy", "crdy", "ardy"):
             if const_expr(r in c):
@@ -2310,11 +2272,7 @@ def build_mono_ffn(key: MonoBuild):
             scratch=scratch,
             epoch=epoch,
         )
-        amb = Mailbox(
-            (ep << 1) + 2,
-            err=epoch + fx.Int64(4 * EPOCH_WORDS),
-            err_code=WAIT_ERR_FFN_MAILBOX,
-        )
+        amb = Mailbox((ep << 1) + 2)
         run_ffn(
             key, lds, a, amb, bases, sym + par, rank, ep, part=part,
             tl=tl if key.timeline else None,
@@ -2632,14 +2590,9 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
         _k2_body(key, lds, A, ep_of, fuse=True)
         ep = ep_of()
         B = _k1_args_from_block(k1_args)
-        B["epoch"] = epoch
         gpu.barrier()
         par = fx.Int64(ep & 1) * fx.Int64(peer_half_bytes(tp))
-        k2mb = Mailbox(
-            (ep << 1) + 2,
-            err=epoch + fx.Int64(4 * EPOCH_WORDS),
-            err_code=WAIT_ERR_K2K1_MAILBOX,
-        )
+        k2mb = Mailbox((ep << 1) + 2)
         fused = {
             "mix": sreg(B["scratch"], layout["fmix"][0], "fmix"),
             "red": preg(B["sym"] + par, ffn_off, "ffn"),

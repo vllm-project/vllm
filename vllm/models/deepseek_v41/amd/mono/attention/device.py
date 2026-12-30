@@ -22,11 +22,6 @@ from flydsl.expr.typing import T, as_ir_value
 from ..common.arch import GFX942
 from ..common.gfx942 import bf16_hi_pair, fp8x2_f32, mfma_bf16_k32
 from ..common.plan import BLOCKS, THREADS, WAVES  # noqa: F401 (re-exported)
-from ..common.waits import (
-    WAIT_ERR_K2_BACK_MAILBOX,
-    WAIT_ERR_UNCLASSIFIED,
-    WAIT_SPIN_LIMIT,
-)
 
 # gfx95x cache policy bits (LLVM CPol): SC0 = 1, SC1 = 16, NT = 2. SC1 alone is
 # device scope (past the per-XCD L2s); NT streams data read once.
@@ -373,34 +368,17 @@ def mfma_bf16(a, b, c):
 
 
 @traced
-def _flag_error(err, code=WAIT_ERR_UNCLASSIFIED):
-    """Set the sticky wait error word at raw device address `err` to the
-    wait's code (`common/waits.py`), so the word names the timed-out wait."""
-    bo.buffer_store(fx.Int32(code), rsrc(err), 0, cache_modifier=CM_DEV)
-
-
-@traced
-def _spin(
-    load_all, pending, limit=WAIT_SPIN_LIMIT, err=None, err_code=WAIT_ERR_UNCLASSIFIED
-):
+def _spin(load_all, pending):
     v = load_all()
-    n = fx.Int32(0)
-    while pending(v) & (n < limit):
+    while pending(v):
         rocdl.s_sleep(1)
         v = load_all()
-        n = n + fx.Int32(1)
-    if const_expr(err is not None) and pending(v):
-        _flag_error(err, err_code)
     return v
 
 
-def spin_until(
-    load, pending, limit=WAIT_SPIN_LIMIT, err=None, err_code=WAIT_ERR_UNCLASSIFIED
-):
-    """`load()` again (s_sleep between) while `pending(value)`, up to `limit`
-    polls; a wait that times out sets the sticky error word `err` to `err_code`
-    and returns."""
-    return _spin(load, pending, limit, err, err_code)
+def spin_until(load, pending):
+    """`load()` again (s_sleep between) while `pending(value)`; the value."""
+    return _spin(load, pending)
 
 
 class DualBase:
@@ -440,10 +418,8 @@ class Mailbox:
     counter bumped once a step): a pair from an earlier layer or step never
     carries a live tag, and nothing is cleared between launches."""
 
-    def __init__(self, tag, err=None, err_code=WAIT_ERR_K2_BACK_MAILBOX):
+    def __init__(self, tag):
         self.tag = tag
-        self.err = err
-        self.err_code = err_code
 
     def put(self, base, i, v):
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
@@ -499,7 +475,7 @@ class Mailbox:
                 bad = bad | (v[e] != tag)
             return bad
 
-        v = _spin(load_all, pending, WAIT_SPIN_LIMIT, self.err, self.err_code)
+        v = _spin(load_all, pending)
         outs, e = [], 0
         for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
