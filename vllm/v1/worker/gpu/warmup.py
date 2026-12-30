@@ -33,7 +33,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
     num_committable_kv_blocks,
 )
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner, fixed_draft_counts
 
 logger = init_logger(__name__)
 
@@ -445,9 +445,7 @@ def run_mixed_prefill_decode_warmup(
     cleanup_output.finished_req_ids = {*decode_req_ids, *prefill_req_ids}
 
     context = mixed_step_context or nullcontext()
-    fixed_drafts = (
-        model_runner.fixed_draft_counts() if num_spec_steps else nullcontext()
-    )
+    fixed_drafts = fixed_draft_counts(model_runner) if num_spec_steps else nullcontext()
     model_runner.kv_connector.set_disabled(True)
     try:
         with fixed_drafts:
@@ -646,7 +644,7 @@ def warmup_kernels(
     We must call the provided worker's execute_model for pipeline parallel
     coordination.
     """
-    with model_runner.fixed_draft_counts():
+    with fixed_draft_counts(model_runner):
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
         # All PP ranks must run the same forwards to match sends and receives.
         if model_runner.speculative_config is not None:

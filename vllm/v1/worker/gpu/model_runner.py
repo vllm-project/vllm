@@ -225,6 +225,28 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
+@contextmanager
+def fixed_draft_counts(model_runner: "GPUModelRunner") -> Generator[None]:
+    """Verify fixed draft counts: adaptive costs are calibrated during
+    capture, after the warmups."""
+    adaptive_verification = model_runner.adaptive_verification
+    model_runner.adaptive_verification = None
+    rejection_sampler = model_runner.rejection_sampler
+    adaptive_sampling = (
+        rejection_sampler is not None and rejection_sampler.enable_adaptive_verification
+    )
+    if adaptive_sampling:
+        assert rejection_sampler is not None
+        rejection_sampler.enable_adaptive_verification = False
+    try:
+        yield
+    finally:
+        model_runner.adaptive_verification = adaptive_verification
+        if adaptive_sampling:
+            assert rejection_sampler is not None
+            rejection_sampler.enable_adaptive_verification = True
+
+
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -667,28 +689,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         only pipeline stage: it runs whole on the last PP rank."""
         with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
             yield
-
-    @contextmanager
-    def fixed_draft_counts(self) -> Generator[None]:
-        """Verify fixed draft counts: adaptive costs are calibrated during
-        capture, after the warmups."""
-        adaptive_verification = self.adaptive_verification
-        self.adaptive_verification = None
-        rejection_sampler = self.rejection_sampler
-        adaptive_sampling = (
-            rejection_sampler is not None
-            and rejection_sampler.enable_adaptive_verification
-        )
-        if adaptive_sampling:
-            assert rejection_sampler is not None
-            rejection_sampler.enable_adaptive_verification = False
-        try:
-            yield
-        finally:
-            self.adaptive_verification = adaptive_verification
-            if adaptive_sampling:
-                assert rejection_sampler is not None
-                rejection_sampler.enable_adaptive_verification = True
 
     def on_target_weights_replaced(self) -> None:
         # Called whenever the target's weights are replaced (reload, weight
@@ -1204,7 +1204,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Sample like the warmup step does: with fixed draft counts and through
         # the same (possibly batch-sharded) path.
-        with self.fixed_draft_counts():
+        with fixed_draft_counts(self):
             # Default pass: compiles the kernels the first real step uses
             # (logits in the model dtype, no per-request processing).
             self.sample(hidden_states, dummy_input_batch, None)
