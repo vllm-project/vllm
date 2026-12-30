@@ -28,7 +28,7 @@ logger = init_logger(__name__)
 DEVICE_TYPE = current_platform.device_type
 
 
-@dataclass
+@dataclass(slots=True)
 class InductorCompilationConfig:
     splitting_ops: list[str] | None = None
     use_inductor_graph_partition: bool = False
@@ -230,10 +230,6 @@ class VllmPatternReplacement(ABC, Generic[P, R]):
     @staticmethod
     def empty_bf16(*args, **kwargs) -> torch.Tensor:
         return torch.empty(*args, dtype=torch.bfloat16, device=DEVICE_TYPE, **kwargs)
-
-    @staticmethod
-    def empty_fp16(*args, **kwargs) -> torch.Tensor:
-        return torch.empty(*args, dtype=torch.float16, device=DEVICE_TYPE, **kwargs)
 
     @staticmethod
     def empty_fp32(*args, **kwargs) -> torch.Tensor:

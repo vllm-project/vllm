@@ -21,6 +21,7 @@ from compressed_tensors.quantization import (
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
+    TritonW4A16LinearKernel,
     choose_mp_linear_kernel,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
@@ -40,6 +41,7 @@ from vllm.model_executor.parameter import (
     PackedColumnParameter,
     PackedvLLMParameter,
 )
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -161,8 +163,13 @@ class CompressedTensorsWNA4Int(CompressedTensorsScheme):
         )
 
         kernel_type = choose_mp_linear_kernel(mp_config)
+        if current_platform.is_xpu() and kernel_type is TritonW4A16LinearKernel:
+            raise ValueError(
+                f"WNA4Int with {self.quant_type} weights is not supported on XPU: "
+                "TritonW4A16LinearKernel does not quantize activations."
+            )
         if kernel_type.__name__ not in self._kernel_backends_being_used:
-            logger.info("Using %s for CompressedTensorsWNA4Int", kernel_type.__name__)
+            logger.debug("Using %s for CompressedTensorsWNA4Int", kernel_type.__name__)
             self._kernel_backends_being_used.add(kernel_type.__name__)
 
         input_quant_config = self._build_input_quant_config()

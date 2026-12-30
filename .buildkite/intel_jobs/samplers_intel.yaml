@@ -24,9 +24,8 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      VLLM_XPU_USE_SAMPLER_KERNEL=1 pytest -v -s samplers
-      --ignore=samplers/test_beam_search.py'
+      'VLLM_XPU_USE_SAMPLER_KERNEL=1 pytest -v -s tests/samplers
+      --ignore=tests/samplers/test_beam_search.py'
 
 - label: ":intel: (BMG) Samplers Beam Search Test (XPU Kernel)"
   key: samplers-beam-search-test-xpu-kernel-intel
@@ -34,7 +33,7 @@ steps:
   device: intel_gpu_k8s
   num_devices: 1
   resource_claim_template: b70-1
-  working_dir: "/workspace/vllm/"
+  working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
@@ -43,8 +42,7 @@ steps:
   - tests/conftest.py
   - vllm/entrypoints/generate/beam_search
   commands:
-    - cd tests
-    - VLLM_XPU_USE_SAMPLER_KERNEL=1 pytest -v -s samplers/test_beam_search.py
+    - VLLM_XPU_USE_SAMPLER_KERNEL=1 pytest -v -s tests/samplers/test_beam_search.py
   retry:
     automatic:
       - exit_status: 1  # Test command failed

@@ -182,7 +182,7 @@ def run_case(
     }
     attn_groups = [group for groups in runner.attn_groups for group in groups]
     kv_config = runner.kv_cache_config
-    dcp_size = runner.parallel_config.decode_context_parallel_size
+    dcp_size = runner.parallel_config.max_dcp_size
     rng = np.random.default_rng([args.seed, runner.dp_rank])
     include_drafter = not args.exclude_drafter
     lookahead = (

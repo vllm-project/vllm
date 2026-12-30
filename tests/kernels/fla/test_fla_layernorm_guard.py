@@ -106,9 +106,12 @@ IS_RMS_NORM = [True, False]
 SEEDS = [0, 42]
 
 
-@pytest.mark.parametrize("rows_per_token", [1, 2, 4, 8, 16])
+@pytest.mark.parametrize(
+    "rows_per_token,groups_per_row", [(1, 1), (2, 1), (4, 1), (8, 1), (16, 1), (1, 48)]
+)
 def test_layer_norm_fwd_warmup_keys_cover_qwen_gdn(
     rows_per_token: int,
+    groups_per_row: int,
 ) -> None:
     device = torch.device(DEVICE)
     group_size = 128
@@ -118,6 +121,7 @@ def test_layer_norm_fwd_warmup_keys_cover_qwen_gdn(
         kernel.get_warmup_keys(
             max_num_tokens=max_num_tokens,
             rows_per_token=rows_per_token,
+            groups_per_row=groups_per_row,
             group_size=group_size,
             x_dtype=torch.bfloat16,
             weight_dtype=torch.bfloat16,
@@ -145,13 +149,14 @@ def test_layer_norm_fwd_warmup_keys_cover_qwen_gdn(
             z_aligned=True,
             mean_aligned=True,
             rstd_aligned=True,
-            stride_x_row=group_size,
-            stride_y_row=group_size,
-            stride_z_row=group_size,
+            stride_x_row=group_size * groups_per_row,
+            stride_y_row=group_size * groups_per_row,
+            stride_z_row=group_size * groups_per_row,
+            stride_w_group=0 if groups_per_row > 1 else group_size,
             M=num_rows,
             N=group_size,
             BLOCK_N=triton.next_power_of_2(group_size),
-            ROWS_PER_BLOCK=calc_rows_per_block(num_rows, device),
+            ROWS_PER_BLOCK=calc_rows_per_block(num_rows * groups_per_row, device),
             norm_before_gate=True,
             is_rms_norm=True,
             activation="silu",
@@ -258,6 +263,7 @@ def test_layer_norm_fwd_with_gate(
 @pytest.mark.parametrize("group_size", [64, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("is_rms_norm", IS_RMS_NORM)
+@pytest.mark.parametrize("shared_weight", [False, True])
 @torch.inference_mode()
 def test_layer_norm_fwd_with_groups(
     num_tokens: int,
@@ -265,6 +271,7 @@ def test_layer_norm_fwd_with_groups(
     group_size: int,
     dtype: torch.dtype,
     is_rms_norm: bool,
+    shared_weight: bool,
 ) -> None:
     """Test layer norm forward pass with group normalization."""
     if hidden_size % group_size != 0:
@@ -282,6 +289,10 @@ def test_layer_norm_fwd_with_groups(
     eps = 1e-6
 
     ngroups = hidden_size // group_size
+    if shared_weight:
+        weight = weight[:group_size].expand(ngroups, group_size)
+        if bias is not None:
+            bias = bias[:group_size].expand(ngroups, group_size)
 
     # Run the triton kernel
     out, mean, rstd = layer_norm_fwd(
@@ -290,7 +301,13 @@ def test_layer_norm_fwd_with_groups(
 
     # Run reference implementation
     ref_out = layer_norm_ref(
-        x, weight, bias, z=None, eps=eps, group_size=group_size, is_rms_norm=is_rms_norm
+        x,
+        weight.reshape(-1),
+        None if bias is None else bias.reshape(-1),
+        z=None,
+        eps=eps,
+        group_size=group_size,
+        is_rms_norm=is_rms_norm,
     )
 
     # Check outputs
@@ -543,6 +560,101 @@ def test_rmsnorm_gated_3d_matches_flattened_2d(
     torch.testing.assert_close(cuda_3d, cuda_2d, atol=1e-3, rtol=1e-2)
     torch.testing.assert_close(cuda_3d, native_3d, atol=1e-2, rtol=1e-2)
     assert cuda_3d.shape == (num_tokens, num_heads, head_dim)
+
+
+@pytest.mark.parametrize(
+    "num_tokens,norm_before_gate,activation",
+    [
+        (37, True, "silu"),
+        (37, False, "silu"),
+        (1, True, "sigmoid"),
+        (17, True, "sigmoid"),
+    ],
+)
+@torch.inference_mode()
+def test_fla_rms_norm_gated_strided_3d_matches_per_head_rows(
+    monkeypatch, num_tokens: int, norm_before_gate: bool, activation: str
+) -> None:
+    """`torch.ops.vllm.fla_rms_norm_gated` reads a strided 3D gate in place on
+    CUDA (including non-multiple-of-ROWS_PER_BLOCK token counts) and matches
+    flattened `[T * H, V]` rows bitwise on every backend."""
+    import vllm.model_executor.layers.layernorm  # noqa: F401
+    from vllm.third_party.flash_linear_attention.ops import layernorm_guard
+
+    set_random_seed(0)
+    device = torch.device(DEVICE)
+    # 24 heads (Flash-Next TP=2) makes T=17 and T=37 hit ROWS_PER_BLOCK=2 and 4
+    # on H100/H200/B200/GB300 so tail row masking is exercised.
+    num_heads, head_dim, extra_cols = 24, 128, 256
+    qkvz = torch.randn(
+        num_tokens,
+        extra_cols + num_heads * head_dim,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    gate = qkvz[:, extra_cols:].view(num_tokens, num_heads, head_dim)
+    x = torch.randn(
+        num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=device
+    )
+    weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device) + 1.0
+    eps = 1e-6
+
+    ref = layernorm_guard.rmsnorm_fn(
+        x.view(-1, head_dim),
+        weight,
+        None,
+        z=gate.reshape(-1, head_dim).contiguous(),
+        eps=eps,
+        norm_before_gate=norm_before_gate,
+        activation=activation,
+    ).view_as(x)
+
+    seen_z = []
+    orig_fwd = layernorm_guard.layer_norm_fwd
+
+    def record_norm(*args, z=None, **kwargs):
+        seen_z.append(z)
+        return orig_fwd(*args, z=z, **kwargs)
+
+    monkeypatch.setattr(layernorm_guard, "layer_norm_fwd", record_norm)
+    out = torch.ops.vllm.fla_rms_norm_gated(
+        x, gate, weight, eps, None, norm_before_gate, activation
+    )
+    assert len(seen_z) == 1
+    if current_platform.is_cuda():
+        assert seen_z[0].shape == (num_tokens, num_heads * head_dim)
+        assert seen_z[0].data_ptr() == gate.data_ptr()
+        if num_tokens > 1:
+            assert seen_z[0].stride(0) > num_heads * head_dim
+    else:
+        assert seen_z[0].shape == (num_tokens * num_heads, head_dim)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grid[1] limit")
+@torch.inference_mode()
+def test_fla_rms_norm_gated_falls_back_above_cuda_grid_y_limit() -> None:
+    """Heads exceeding CUDA's grid[1] cap (65535) must fall back cleanly."""
+    import vllm.model_executor.layers.layernorm  # noqa: F401
+    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import rmsnorm_fn
+
+    set_random_seed(0)
+    device = torch.device(DEVICE)
+    heads, dim, eps = 65536, 16, 1e-6
+    x = torch.randn(1, heads, dim, dtype=torch.bfloat16, device=device)
+    z = torch.randn(1, heads, dim, dtype=torch.bfloat16, device=device)
+    weight = torch.randn(dim, dtype=torch.bfloat16, device=device) + 1.0
+    out = torch.ops.vllm.fla_rms_norm_gated(x, z, weight, eps, None, True, "silu")
+    ref = rmsnorm_fn(
+        x.view(-1, dim),
+        weight,
+        None,
+        z=z.view(-1, dim),
+        eps=eps,
+        norm_before_gate=True,
+        activation="silu",
+    ).view_as(x)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
 
 @torch.inference_mode()

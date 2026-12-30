@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from transformers import BatchFeature, TensorType
+from transformers.image_transforms import to_pil_image
 from transformers.processing_utils import ProcessorMixin
 
 try:
@@ -48,7 +49,7 @@ _mean_std_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)
 class ImageInput:
     # PIL.Image | torch.Tensor (C,H,W)
     image: Any
@@ -56,7 +57,7 @@ class ImageInput:
     min_pixels: int | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class VideoInput:
     # tuple[frames_TCHW: torch.Tensor, timestamps_T: torch.Tensor]
     video: Any
@@ -73,14 +74,14 @@ class VideoInput:
     segment_type: Literal["individual", "partial"] = "individual"
 
 
-@dataclass
+@dataclass(slots=True)
 class AudioInput:
     # tuple[waveform_1D, sr]
     # | np.ndarray | torch.Tensor (T,n_vq)
     audio: Any
 
 
-@dataclass
+@dataclass(slots=True)
 class VideoAudioInput:
     video: Any  # same as VideoInput.video
     audio: Any  # same as AudioInput.audio
@@ -97,14 +98,14 @@ class VideoAudioInput:
     segment_type: Literal["individual", "partial"] = "individual"
 
 
-@dataclass
+@dataclass(slots=True)
 class Content:
     type: Literal["text", "image", "video", "audio", "video_audio"]
     content: Any
     is_target: bool | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class MiMoVLInputSample:
     input_ids: torch.Tensor
     labels: torch.Tensor | None
@@ -190,6 +191,8 @@ def _transform_single(
     max_px: int,
     device: torch.device | None = None,
 ) -> tuple[torch.Tensor, int, int]:
+    if isinstance(img, np.ndarray):
+        img = to_pil_image(img)
     if isinstance(img, torch.Tensor):
         t = img.float()
         _, h, w = t.shape
@@ -981,8 +984,8 @@ class MiMoOmniProcessor(ProcessorMixin):
                 )
 
         rope_type = "rope"
-        rs = getattr(hf_config, "rope_scaling", None)
-        if rs and rs.get("type") == "default" and rs.get("mrope_section") is not None:
+        rp = getattr(hf_config, "rope_parameters", None)
+        if rp and rp.get("type") == "default" and rp.get("mrope_section") is not None:
             rope_type = "mrope"
 
         unit = patch_size * merge_size

@@ -179,7 +179,6 @@ fn build_1_2_5_buckets(max_value: u32) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
-    use itertools::Itertools as _;
 
     use super::*;
     use crate::{EngineLabels, Metrics};
@@ -212,7 +211,11 @@ mod tests {
             .get_or_create_owned(&labels);
         metrics.request.request_prompt_tokens.get_or_create_owned(&labels);
         metrics.request.request_params_n.get_or_create_owned(&labels);
-        metrics.scheduler.kv_block_lifetime_seconds.get_or_create_owned(&labels);
+        metrics
+            .scheduler
+            .kv_cache_residency
+            .kv_block_lifetime_seconds
+            .get_or_create_owned(&labels);
 
         let output = metrics.render().unwrap();
         let bounds = [

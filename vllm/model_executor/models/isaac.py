@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from typing import Annotated, Any
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import torch
@@ -18,6 +18,7 @@ from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -27,6 +28,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMRoPE,
     SupportsMultiModal,
@@ -36,6 +38,7 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.siglip import SiglipMLP
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -69,9 +72,22 @@ from vllm.transformers_utils.processors.isaac import (
     get_image_size_for_max_num_patches,
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
-from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .vision import is_vit_use_data_parallel
+from .vision import (
+    get_fp8_padded_hidden_size,
+    get_vit_attn_backend,
+    is_vit_use_data_parallel,
+)
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.encoder_cudagraph_defs import (
+        EncoderCudaGraphCaptureInputs,
+        EncoderCudaGraphConfig,
+        EncoderCudaGraphReplayBuffers,
+        EncoderItemSpec,
+    )
 
 
 def create_cumulative_seq_lengths(
@@ -105,62 +121,103 @@ class Siglip2VariableSequenceEmbeddings(nn.Module):
         self.position_embedding_size = int(self.num_patches**0.5)
         self.position_embedding = nn.Embedding(self.num_patches, self.embed_dim)
 
-    def positional_embeddings(
-        self, packed_seq_patches: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    def get_packed_pos_embeds(
+        self,
+        spatial_shapes: Sequence[tuple[int, int]],
+        *,
+        device: torch.device | None = None,
     ) -> torch.Tensor:
-        # Prepare positional embeddings grid: (1, embed_dim, h, w)
-        positional_embeddings = (
-            self.position_embedding.weight.reshape(
+        """Compute packed bilinearly interpolated positional embeddings."""
+        pos_weight = self.position_embedding.weight
+        if device is not None and pos_weight.device != device:
+            pos_weight = pos_weight.to(device=device, non_blocking=True)
+        source_dtype = pos_weight.dtype
+
+        total_tokens = sum(h * w for h, w in spatial_shapes)
+        if total_tokens == 0:
+            return torch.empty(
+                (0, self.embed_dim),
+                device=pos_weight.device,
+                dtype=source_dtype,
+            )
+
+        pos_4d = (
+            pos_weight.reshape(
                 self.position_embedding_size, self.position_embedding_size, -1
             )
             .permute(2, 0, 1)
             .unsqueeze(0)
         )
+        # Upcast on CPU because antialias is unsupported for bf16/fp16 on CPU.
+        if pos_4d.device.type == "cpu":
+            pos_4d = pos_4d.to(torch.float32)
 
-        _seq_patches, _seq_sizes, spatial_shapes = packed_seq_patches
-        pos_embeds_list = []
-        mode = "bilinear"
-        align_corners = False
-        antialias = True
-        for spatial_shape in spatial_shapes:
-            height, width = int(spatial_shape[0]), int(spatial_shape[1])
-            # Guard to ensure height and width are positive for torch.compile
+        packed_pos_embeds = torch.empty(
+            (total_tokens, self.embed_dim),
+            device=pos_weight.device,
+            dtype=source_dtype,
+        )
+        offset = 0
+        for height, width in spatial_shapes:
+            length = height * width
+            if length <= 0:
+                continue
             if height > 0 and width > 0:
-                resized_pos_embed = F.interpolate(
-                    positional_embeddings,
+                resized = F.interpolate(
+                    pos_4d,
                     size=(height, width),
-                    mode=mode,
-                    align_corners=align_corners,
-                    antialias=antialias,
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
                 )
-                # Reshape from (1, embed_dim, height, width) to
-                # (height*width, embed_dim)
-                resized_pos_embed = resized_pos_embed.reshape(
-                    self.embed_dim, height * width
-                ).transpose(0, 1)
+                resized = resized.reshape(self.embed_dim, length).transpose(0, 1)
             else:
-                # Fallback - should never happen in practice
-                resized_pos_embed = positional_embeddings.reshape(
+                resized = pos_4d.reshape(
                     self.embed_dim,
                     self.position_embedding_size * self.position_embedding_size,
-                ).transpose(0, 1)[: height * width]
-            pos_embeds_list.append(resized_pos_embed)
+                ).transpose(0, 1)[:length]
+            packed_pos_embeds[offset : offset + length] = resized.to(source_dtype)
+            offset += length
+        return packed_pos_embeds
 
-        # Concatenate all positional embeddings along the sequence dimension
-        pos_embeds = torch.cat(pos_embeds_list, dim=0)
-        return pos_embeds
+    def positional_embeddings(
+        self, packed_seq_patches: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        _seq_patches, _seq_sizes, spatial_shapes = packed_seq_patches
+        spatial_shapes_cpu = (
+            spatial_shapes
+            if spatial_shapes.device.type == "cpu"
+            else spatial_shapes.cpu()
+        )
+        shapes_list = [(int(h), int(w)) for h, w in spatial_shapes_cpu.tolist()]
+        return self.get_packed_pos_embeds(shapes_list)
 
     def forward(
-        self, packed_seq_patches: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        self,
+        packed_seq_patches: tuple[
+            torch.Tensor, torch.Tensor | None, torch.Tensor | None
+        ],
+        *,
+        pos_embeds: torch.Tensor | None = None,
     ):
         seq_patches, _seq_sizes, _spatial_shapes = packed_seq_patches
 
         target_weight = self.patch_embedding.weight
-        seq_patches = seq_patches.to(
-            device=target_weight.device, dtype=target_weight.dtype
-        )
+        if (
+            seq_patches.device != target_weight.device
+            or seq_patches.dtype != target_weight.dtype
+        ):
+            seq_patches = seq_patches.to(
+                device=target_weight.device,
+                dtype=target_weight.dtype,
+                non_blocking=True,
+            )
         patch_embeds = self.patch_embedding(seq_patches)
-        pos_embeds = self.positional_embeddings(packed_seq_patches)
+        if pos_embeds is None:
+            assert _seq_sizes is not None and _spatial_shapes is not None
+            pos_embeds = self.positional_embeddings(
+                (seq_patches, _seq_sizes, _spatial_shapes)
+            )
 
         # Flatten patch embeddings to match positional embeddings format
         if patch_embeds.dim() == 3:
@@ -169,6 +226,44 @@ class Siglip2VariableSequenceEmbeddings(nn.Module):
         # Add positional embeddings to patch embeddings
         embeddings = patch_embeds + pos_embeds
         return embeddings
+
+
+def build_pixel_shuffle_gather_idx(
+    spatial_shapes: Sequence[tuple[int, int]],
+    scale_factor: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build 1D pixel-shuffle gather indices on CPU and transfer async to GPU."""
+    r = int(scale_factor)
+    if r < 2:
+        raise ValueError("`scale_factor` must be >= 2")
+    if not spatial_shapes:
+        return torch.empty(0, dtype=torch.int64, device=device)
+
+    chunks: list[np.ndarray] = []
+    tok_offset = 0
+    for h, w in spatial_shapes:
+        if h % r != 0 or w % r != 0:
+            raise AssertionError(
+                "Every (H,W) in `token_grids` must be divisible by "
+                f"scale_factor={r}, got ({h}, {w})"
+            )
+        seq_len = h * w
+        if seq_len <= 0:
+            continue
+        grid = (
+            np.arange(tok_offset, tok_offset + seq_len, dtype=np.int64)
+            .reshape(h // r, r, w // r, r)
+            .transpose(0, 2, 1, 3)
+            .reshape(-1)
+        )
+        chunks.append(grid)
+        tok_offset += seq_len
+
+    if not chunks:
+        return torch.empty(0, dtype=torch.int64, device=device)
+    gather_idx_np = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    return async_tensor_h2d(gather_idx_np, device=device, dtype=torch.int64)
 
 
 def create_pixel_shuffle_index_map(
@@ -203,10 +298,7 @@ def create_pixel_shuffle_index_map(
         raise ValueError("`scale_factor` must be ≥ 2")
 
     # Safety: all spatial dims must be divisible by r
-    # Cannot run under torch compile fullgraph mode hence
-    if not torch.compiler.is_compiling() and not (
-        (token_grids[:, 0] % r == 0).all() and (token_grids[:, 1] % r == 0).all()
-    ):
+    if not ((token_grids[:, 0] % r == 0).all() and (token_grids[:, 1] % r == 0).all()):
         raise AssertionError(
             "Every (H,W) in `token_grids` must be divisible by "
             f"scale_factor={r}, got {token_grids.tolist()}"
@@ -334,6 +426,11 @@ class IsaacProcessingInfo(BaseProcessingInfo):
         return IsaacConfig()
 
     def get_image_processor(self, **kwargs) -> IsaacImageProcessor:
+        # IsaacProcessor forwards scoped image kwargs at call time. Rescaling
+        # and normalization must stay together on the configured device.
+        kwargs.pop("images_kwargs", None)
+        kwargs.pop("do_rescale", None)
+        kwargs["do_normalize"] = not self.ctx.get_mm_config().mm_device_do_normalize
         return IsaacImageProcessor(**kwargs)
 
     def get_hf_processor(self, **kwargs) -> IsaacProcessor:
@@ -542,6 +639,7 @@ class Siglip2VisionAttention(nn.Module):
         *,
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor | None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size, _, _ = hidden_states.shape
         if batch_size != 1:
@@ -557,6 +655,7 @@ class Siglip2VisionAttention(nn.Module):
             value=v,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
         )
         context_layer = rearrange(context_layer, "b s h d -> s b (h d)").contiguous()
 
@@ -594,6 +693,7 @@ class Siglip2EncoderLayer(nn.Module):
         *,
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor | None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
 
@@ -602,6 +702,7 @@ class Siglip2EncoderLayer(nn.Module):
             hidden_states=hidden_states,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
         )
         hidden_states = residual + hidden_states
 
@@ -640,6 +741,7 @@ class Siglip2Encoder(nn.Module):
         *,
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden_states = inputs_embeds
         for encoder_layer in self.layers:
@@ -647,6 +749,7 @@ class Siglip2Encoder(nn.Module):
                 hidden_states,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
+                sequence_lengths=sequence_lengths,
             )
         return hidden_states
 
@@ -682,40 +785,63 @@ class Siglip2VisionTransformer(nn.Module):
 
     def forward(
         self,
-        packed_seq_patches: tuple[torch.Tensor, torch.Tensor],
+        packed_seq_patches: tuple[torch.Tensor, torch.Tensor | None],
+        *,
+        pos_embeds: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
+        gather_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         r"""spatial_shapes (`torch.LongTensor` of shape `(batch_size, 2)`):
         Tensor containing the spatial dimensions (height, width)
         of the input images.
         """
         seq_patches, token_grids = packed_seq_patches
-        seq_sizes = torch.prod(token_grids, dim=-1)
+        seq_sizes: torch.Tensor | None = None
+        if pos_embeds is None or cu_seqlens is None:
+            assert token_grids is not None
+            seq_sizes = torch.prod(token_grids, dim=-1)
 
         # Get embeddings from packed sequence
-        hidden_states = self.embeddings((seq_patches, seq_sizes, token_grids))
+        hidden_states = self.embeddings(
+            (seq_patches, seq_sizes, token_grids),
+            pos_embeds=pos_embeds,
+        )
 
         # Add a pseudo batch dimension for the encoder
         hidden_states = hidden_states.unsqueeze(0)
 
-        cu_seqlens, max_seqlen = create_cumulative_seq_lengths(
-            seq_sizes, hidden_states.device
-        )
+        if cu_seqlens is None:
+            assert seq_sizes is not None
+            cu_seqlens, max_seqlen = create_cumulative_seq_lengths(
+                seq_sizes, hidden_states.device
+            )
 
         hidden_states = self.encoder(
             inputs_embeds=hidden_states,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
         )
         hidden_states = self.post_layernorm(hidden_states)
 
-        if self.pixel_shuffle_scale_factor > 1:
-            hidden_states = pixel_shuffle_varlen(
-                x=hidden_states,
-                token_grids=token_grids,
-                scale_factor=self.pixel_shuffle_scale_factor,
-            )
         # Remove the pseudo batch dimension we added earlier
         hidden_states = hidden_states.squeeze(0)
+
+        if self.pixel_shuffle_scale_factor > 1:
+            if gather_idx is not None:
+                r = self.pixel_shuffle_scale_factor
+                hidden_states = hidden_states.index_select(0, gather_idx).reshape(
+                    -1, hidden_states.size(-1) * r * r
+                )
+            else:
+                assert token_grids is not None
+                hidden_states = pixel_shuffle_varlen(
+                    x=hidden_states,
+                    token_grids=token_grids,
+                    scale_factor=self.pixel_shuffle_scale_factor,
+                )
 
         # return last_hidden_state
         return hidden_states
@@ -737,10 +863,12 @@ class IsaacVisionEmbedding(nn.Module):
         vision_cfg: PixelShuffleSiglip2VisionConfig,
         hidden_dim: int,
         output_dim: int,
+        input_norm: nn.Module,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
         super().__init__()
+        self.input_norm = input_norm
         self.transformer = Siglip2VisionTransformer(
             vision_cfg,
             quant_config=quant_config,
@@ -765,9 +893,27 @@ class IsaacVisionEmbedding(nn.Module):
         )
 
     def forward(
-        self, packed_seq_patches: tuple[torch.Tensor, torch.Tensor]
+        self,
+        packed_seq_patches: tuple[torch.Tensor, torch.Tensor | None],
+        *,
+        pos_embeds: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
+        gather_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        hidden_states = self.transformer(packed_seq_patches)
+        patches, grids = packed_seq_patches
+        # Isaac flattens each patch with RGB channels last.
+        dtype = self.transformer.embeddings.patch_embedding.params_dtype
+        pixels = self.input_norm(patches.reshape(-1, 3), dtype)
+        hidden_states = self.transformer(
+            (pixels.view_as(patches), grids),
+            pos_embeds=pos_embeds,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
+            gather_idx=gather_idx,
+        )
         hidden_states = self.linear_fc1(hidden_states)
         hidden_states = self.act(hidden_states)
         hidden_states = self.linear_fc2(hidden_states)
@@ -780,7 +926,12 @@ class IsaacVisionEmbedding(nn.Module):
     dummy_inputs=IsaacDummyInputsBuilder,
 )
 class IsaacForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsLoRA, SupportsPP, SupportsMRoPE
+    nn.Module,
+    SupportsMultiModal,
+    SupportsEncoderCudaGraph,
+    SupportsLoRA,
+    SupportsPP,
+    SupportsMRoPE,
 ):
     packed_modules_mapping = {
         "qkv_proj": [
@@ -795,6 +946,7 @@ class IsaacForConditionalGeneration(
     }
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
@@ -844,17 +996,12 @@ class IsaacForConditionalGeneration(
             else config
         )
 
-        rope_scaling = getattr(target_cfg, "rope_scaling", None)
-        if rope_scaling is None and target_cfg is config:
-            rope_scaling = getattr(config, "_rope_scaling", None)
-
         patch_rope_parameters(target_cfg)
         rope_parameters = target_cfg.rope_parameters
         rope_parameters["mrope_section"] = calculated_mrope_section
-        if rope_scaling is not None and "mrope_interleaved" in rope_scaling:
-            rope_parameters.setdefault(
-                "mrope_interleaved", rope_scaling["mrope_interleaved"]
-            )
+        # IsaacRotaryEmbedding._combine_axes uses contiguous T/H/W sections
+        # even when the checkpoint advertises interleaved M-RoPE.
+        rope_parameters.pop("mrope_interleaved", None)
         target_cfg.rope_parameters = rope_parameters
 
         with self._mark_language_model(vllm_config):
@@ -886,8 +1033,33 @@ class IsaacForConditionalGeneration(
                 vision_cfg=vision_cfg,
                 hidden_dim=hidden_dim,
                 output_dim=config.hidden_size,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "vision_embedding"),
+            )
+
+        vision_head_dim = vision_cfg.hidden_size // vision_cfg.num_attention_heads
+        self._vision_tp_size = (
+            1
+            if is_vit_use_data_parallel()
+            else parallel_state.get_tensor_model_parallel_world_size()
+        )
+        self._vision_fp8_padded_hidden_size = get_fp8_padded_hidden_size(
+            vision_cfg.num_attention_heads, vision_head_dim
+        )
+        if (
+            not isinstance(self.vision_embedding, StageMissingLayer)
+            and len(self.vision_embedding.transformer.encoder.layers) > 0
+        ):
+            self._vision_attn_backend = (
+                self.vision_embedding.transformer.encoder.layers[
+                    0
+                ].self_attn.attn.attn_backend
+            )
+        else:
+            self._vision_attn_backend = get_vit_attn_backend(
+                head_size=vision_head_dim,
+                dtype=torch.get_default_dtype(),
             )
 
     def iter_mm_grid_hw(
@@ -954,6 +1126,134 @@ class IsaacForConditionalGeneration(
             image_grid_thw=image_grid_thw,
         )
 
+    @staticmethod
+    def _grid_thw_to_cpu(image_grid_thw: torch.Tensor) -> torch.Tensor:
+        return (
+            image_grid_thw
+            if image_grid_thw.device.type == "cpu"
+            else image_grid_thw.cpu()
+        )
+
+    def _extract_grid_metadata(
+        self,
+        image_grid_thw: torch.Tensor,
+    ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
+        """Extract CPU spatial shapes and per-image input/output token counts."""
+        grid_thw_cpu = self._grid_thw_to_cpu(image_grid_thw)
+        r = self.config.vision_config.pixel_shuffle_scale_factor
+        merge_area = r * r
+        spatial_shapes: list[tuple[int, int]] = []
+        input_lengths: list[int] = []
+        output_lengths: list[int] = []
+        for _t, h, w in grid_thw_cpu.tolist():
+            h_int, w_int = int(h), int(w)
+            if r > 1 and (h_int % r != 0 or w_int % r != 0):
+                raise AssertionError(
+                    "Every (H,W) in `image_grid_thw` must be divisible by "
+                    f"scale_factor={r}, got ({h_int}, {w_int})"
+                )
+            in_len = h_int * w_int
+            spatial_shapes.append((h_int, w_int))
+            input_lengths.append(in_len)
+            output_lengths.append(in_len // merge_area)
+        return spatial_shapes, input_lengths, output_lengths
+
+    def _get_execution_device(self, pixel_values: torch.Tensor) -> torch.device:
+        if pixel_values.device.type != "cpu":
+            return pixel_values.device
+        for p in self.vision_embedding.parameters():
+            if p.device.type != "cpu":
+                return p.device
+        return pixel_values.device
+
+    def _prepare_vision_attn_metadata(
+        self,
+        seq_lens: Sequence[int],
+        *,
+        device: torch.device,
+        pad_to_num_seqs: int | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Prepare backend-specific attention metadata for packed sequences."""
+        cu_seqlens_np = np.cumsum([0, *seq_lens], dtype=np.int32)
+        if pad_to_num_seqs is not None and len(seq_lens) < pad_to_num_seqs:
+            cu_seqlens_np = np.concatenate(
+                [
+                    cu_seqlens_np,
+                    np.full(
+                        pad_to_num_seqs - len(seq_lens),
+                        cu_seqlens_np[-1],
+                        dtype=np.int32,
+                    ),
+                ]
+            )
+
+        attn_backend = self._vision_attn_backend
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+            attn_backend, cu_seqlens_np, device
+        )
+        max_seqlen = torch.tensor(
+            MMEncoderAttention.compute_max_seqlen(attn_backend, cu_seqlens_np),
+            dtype=torch.int32,
+        )
+
+        if attn_backend == AttentionBackendEnum.TORCH_SDPA:
+            # `torch_sdpa_wrapper` calls `.tolist()` on `cu_seqlens`; keeping it
+            # on CPU avoids both H2D and D2H syncs on the eager SDPA path.
+            cu_seqlens = torch.from_numpy(cu_seqlens_np)
+        else:
+            cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+                attn_backend,
+                cu_seqlens_np,
+                hidden_size=self.config.vision_config.hidden_size,
+                tp_size=self._vision_tp_size,
+                device=device,
+                fp8_padded_hidden_size=self._vision_fp8_padded_hidden_size,
+            )
+
+        return {
+            "cu_seqlens": cu_seqlens,
+            "max_seqlen": max_seqlen,
+            "sequence_lengths": sequence_lengths,
+        }
+
+    def _encode_images(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[int]]:
+        spatial_shapes, input_lengths, output_lengths = self._extract_grid_metadata(
+            image_grid_thw
+        )
+        device = self._get_execution_device(pixel_values)
+        embeddings = self.vision_embedding.transformer.embeddings
+        if pixel_values.numel() == 0:
+            empty_out = torch.empty(
+                (0, int(self.config.hidden_size)),
+                device=device,
+                dtype=self.vision_embedding.linear_fc2.params_dtype,
+            )
+            return empty_out, output_lengths
+
+        pixel_values = pixel_values.to(device=device, non_blocking=True)
+        pos_embeds = embeddings.get_packed_pos_embeds(spatial_shapes, device=device)
+        attn_metadata = self._prepare_vision_attn_metadata(input_lengths, device=device)
+        r = self.config.vision_config.pixel_shuffle_scale_factor
+        gather_idx = (
+            build_pixel_shuffle_gather_idx(spatial_shapes, r, device=device)
+            if r > 1
+            else None
+        )
+
+        vision_embeddings = self.vision_embedding(
+            (pixel_values, None),
+            pos_embeds=pos_embeds,
+            cu_seqlens=attn_metadata["cu_seqlens"],
+            max_seqlen=attn_metadata["max_seqlen"],
+            sequence_lengths=attn_metadata["sequence_lengths"],
+            gather_idx=gather_idx,
+        )
+        return vision_embeddings, output_lengths
+
     def _process_image_input(
         self,
         image_input: IsaacImagePixelInputs,
@@ -963,28 +1263,266 @@ class IsaacForConditionalGeneration(
         if pixel_values.numel() == 0:
             return ()
 
-        device = next(self.language_model.parameters()).device
-        dtype = self.vision_embedding.linear_fc1.weight.dtype
-        pixel_values = pixel_values.to(device=device, dtype=dtype)
-        # The [:, 1:3] column slice isn't densely laid out, so stage it with a
-        # single copy straight into pinned memory to keep the H2D non-blocking.
-        spatial_grids_cpu = torch.empty(
-            (image_grid_thw.shape[0], 2),
-            dtype=image_grid_thw.dtype,
-            pin_memory=PIN_MEMORY,
-        ).copy_(image_grid_thw[:, 1:3])
-        spatial_grids = async_tensor_h2d(spatial_grids_cpu, device, dtype=torch.int32)
-
-        vision_embeddings = self.vision_embedding((pixel_values, spatial_grids))
-        merge_size = self.config.vision_config.pixel_shuffle_scale_factor
-        sizes = spatial_grids.prod(-1) // (merge_size * merge_size)
-        return tuple(vision_embeddings.split(sizes.tolist()))
+        vision_embeddings, output_lengths = self._encode_images(
+            pixel_values, image_grid_thw
+        )
+        return tuple(vision_embeddings.split(output_lengths))
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
         image_input = self._parse_and_validate_image_input(**kwargs)
         if image_input is None:
             return ()
         return self._process_image_input(image_input)
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        out_hidden_size = int(self.config.hidden_size)
+        if isinstance(self.vision_embedding, StageMissingLayer):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        attn_backend = self._vision_attn_backend
+        has_dynamic_fp8 = any(
+            bool(getattr(layer.self_attn.attn, "_fp8_dynamic_scale", False))
+            for layer in self.vision_embedding.transformer.encoder.layers
+        )
+        # Non-UVA CPU offloading leaves offloaded parameters on CPU outside
+        # forward and stages temporary H2D copies per call.
+        weights_on_accelerator = all(
+            p.device.type != "cpu" for p in self.vision_embedding.parameters()
+        )
+        # TORCH_SDPA splits sequences using host .tolist(); dynamic FP8 scales
+        # mutate host state and reduce amax across padded tail tokens.
+        graph_safe = (
+            weights_on_accelerator
+            and attn_backend != AttentionBackendEnum.TORCH_SDPA
+            and not has_dynamic_fp8
+        )
+        buffer_keys = [
+            "pixel_values_packed",
+            "pos_embeds",
+            "cu_seqlens",
+            "max_seqlen",
+        ]
+        if self.config.vision_config.pixel_shuffle_scale_factor > 1:
+            buffer_keys.append("gather_idx")
+        if attn_backend == AttentionBackendEnum.FLASHINFER:
+            buffer_keys.append("sequence_lengths")
+        padding_logics = MMEncoderAttention.get_cu_seqlens_padding_logics(
+            attn_backend, "cu_seqlens"
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if graph_safe else [],
+            buffer_keys=buffer_keys,
+            padding_logics=padding_logics,
+            out_hidden_size=out_hidden_size,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 0
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        model_config = vllm_config.model_config
+        multimodal_config = model_config.multimodal_config
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            model_config.max_model_len,
+        )
+        mm_processor_kwargs = (
+            multimodal_config.mm_processor_kwargs
+            if multimodal_config is not None
+            else None
+        ) or {}
+        min_patches = mm_processor_kwargs.get(
+            "min_num_patches",
+            getattr(self.config, "vision_min_num_patches", None),
+        )
+        if min_patches is None:
+            min_patches = 256
+        max_patches = mm_processor_kwargs.get(
+            "max_num_patches",
+            getattr(self.config, "vision_max_num_patches", None),
+        )
+        assert isinstance(min_patches, (int, str))
+        min_patches_int = int(min_patches)
+        if isinstance(max_patches, (int, str)):
+            min_patches_int = min(min_patches_int, int(max_patches))
+
+        r = self.config.vision_config.pixel_shuffle_scale_factor
+        merge_area = r * r
+        min_tokens = max(1, min_patches_int // merge_area)
+        min_budget = min(min_tokens, max_budget)
+        return min_budget, max_budget
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        _, input_lengths, output_lengths = self._extract_grid_metadata(
+            mm_kwargs["image_grid_thw"]
+        )
+        return [
+            EncoderItemSpec(input_size=in_len, output_tokens=out_len)
+            for in_len, out_len in zip(input_lengths, output_lengths)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        image_grid_thw_cpu = self._grid_thw_to_cpu(mm_kwargs["image_grid_thw"])
+        num_items = image_grid_thw_cpu.shape[0]
+
+        if not indices:
+            return {
+                "pixel_values": pixel_values[:0],
+                "image_grid_thw": image_grid_thw_cpu[:0],
+            }
+
+        if indices == list(range(num_items)):
+            return {
+                "pixel_values": pixel_values,
+                "image_grid_thw": image_grid_thw_cpu,
+            }
+
+        _, input_lengths, _ = self._extract_grid_metadata(image_grid_thw_cpu)
+        cum_patches = [0]
+        for length in input_lengths:
+            cum_patches.append(cum_patches[-1] + length)
+
+        parts = [pixel_values[cum_patches[i] : cum_patches[i + 1]] for i in indices]
+        selected_pv = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        return {
+            "pixel_values": selected_pv,
+            "image_grid_thw": image_grid_thw_cpu[indices],
+        }
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        del max_frames_per_batch, dtype, path, axis_keys
+        r = self.config.vision_config.pixel_shuffle_scale_factor
+        total_input_tokens = token_budget * (r * r)
+
+        embeddings = self.vision_embedding.transformer.embeddings
+        patch_dim = embeddings.patch_embedding.input_size
+        patch_dtype = (
+            self.vision_embedding.input_norm.input_dtype
+            or embeddings.patch_embedding.params_dtype
+        )
+        embed_dim = embeddings.embed_dim
+        pos_dtype = embeddings.position_embedding.weight.dtype
+
+        attn_metadata = self._prepare_vision_attn_metadata(
+            [total_input_tokens],
+            device=device,
+            pad_to_num_seqs=max_batch_size,
+        )
+        values: dict[str, torch.Tensor] = {
+            "pixel_values_packed": torch.zeros(
+                (total_input_tokens, patch_dim), device=device, dtype=patch_dtype
+            ),
+            "pos_embeds": torch.zeros(
+                (total_input_tokens, embed_dim), device=device, dtype=pos_dtype
+            ),
+        }
+        if r > 1:
+            values["gather_idx"] = torch.arange(
+                total_input_tokens, device=device, dtype=torch.int64
+            )
+        for key, val in attn_metadata.items():
+            if val is not None:
+                values[key] = val
+        return EncoderCudaGraphCaptureInputs(values=values)
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        del max_batch_size, max_frames_per_batch, path
+        spatial_shapes, input_lengths, _ = self._extract_grid_metadata(
+            mm_kwargs["image_grid_thw"]
+        )
+        pixel_values = mm_kwargs["pixel_values"]
+        device = self._get_execution_device(pixel_values)
+        embeddings = self.vision_embedding.transformer.embeddings
+
+        pos_embeds = embeddings.get_packed_pos_embeds(spatial_shapes, device=device)
+        attn_metadata = self._prepare_vision_attn_metadata(input_lengths, device=device)
+        # Keep the captured max_seqlen upper bound intact across replays.
+        attn_metadata.pop("max_seqlen", None)
+
+        values: dict[str, torch.Tensor | None] = {
+            "pixel_values_packed": pixel_values.to(device=device, non_blocking=True),
+            "pos_embeds": pos_embeds,
+        }
+        r = self.config.vision_config.pixel_shuffle_scale_factor
+        if r > 1:
+            values["gather_idx"] = build_pixel_shuffle_gather_idx(
+                spatial_shapes, r, device=device
+            )
+        for key, val in attn_metadata.items():
+            if val is not None:
+                values[key] = val
+        return EncoderCudaGraphReplayBuffers(values=values)
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        return self.vision_embedding(
+            (values["pixel_values_packed"], None),
+            pos_embeds=values["pos_embeds"],
+            cu_seqlens=values["cu_seqlens"],
+            max_seqlen=values["max_seqlen"],
+            sequence_lengths=values.get("sequence_lengths"),
+            gather_idx=values.get("gather_idx"),
+        )
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        vision_embeddings, _ = self._encode_images(
+            mm_kwargs["pixel_values"],
+            mm_kwargs["image_grid_thw"],
+        )
+        return vision_embeddings
 
     def forward(
         self,

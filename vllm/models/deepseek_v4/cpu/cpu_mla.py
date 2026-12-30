@@ -25,6 +25,8 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadataBuilder,
 )
 from vllm.v1.attention.backends.mla.sparse_swa import (
+    _LAYER_TYPE_C1A,
+    _LAYER_TYPE_C2A,
     _LAYER_TYPE_C4A,
     _LAYER_TYPE_C128A,
     _LAYER_TYPE_SWAONLY,
@@ -70,7 +72,7 @@ class DeepseekV4CPUIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
     need: the flat-gather workspace size and the dense M*N logits tensor
     those kernels allocate for a chunk. The CPU indexer
     (`sparse_attn_indexer_cpu`) allocates neither -- it reads the paged
-    K-cache directly via `fp8_paged_mqa_logits_cpu`/
+    K-cache directly via `paged_mqa_logits_cpu`/
     `topk_transform_512_cpu`, with no chunk-splitting of its own.
     With chunked prefill now enabled for this model on CPU (see
     `CpuPlatform.check_and_update_config`'s `amx_mla_or_dsv4_enabled`),
@@ -124,4 +126,6 @@ class DeepseekV4CPUSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             _LAYER_TYPE_SWAONLY: None,
             _LAYER_TYPE_C4A: None,
             _LAYER_TYPE_C128A: None,
+            _LAYER_TYPE_C1A: None,
+            _LAYER_TYPE_C2A: None,
         }

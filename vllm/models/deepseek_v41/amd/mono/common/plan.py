@@ -22,6 +22,48 @@ from pathlib import Path
 BLOCKS = 256
 THREADS = 512
 WAVES = THREADS // 64
+# An MI300X's compute units: K2's CTAs of a gfx942 TP8 build on that GPU
+# (`one_cta_a_cu`), BLOCKS elsewhere
+FAST_CTAS = 304
+# The GPU that build is for, the one it is measured on, as
+# `current_platform.get_device_name` names it. An MI325X, gfx942 with the
+# same compute units, keeps the BLOCKS kernels.
+FAST_DEVICE = "AMD_Instinct_MI300X"
+
+
+@functools.cache
+def one_cta_a_cu(tp: int) -> bool:
+    """TP8 with every GPU of this process an MI300X (gfx942, FAST_CTAS
+    compute units): the parts whose TP8 paths launch one CTA a CU. False
+    with another GPU among them (an MI325X: a TP group that mixes the two
+    keeps the 256-CTA kernels on every rank) or one the platform cannot
+    name, without a GPU (a compile-only build), and under
+    VLLM_BATCH_INVARIANT, which keeps the 256-CTA kernels (as
+    `largestep.gate` keeps the large-step MoE off)."""
+    import torch
+
+    import vllm.envs as envs
+    from vllm.platforms import current_platform
+    from vllm.platforms.interface import get_assigned_physical_gpu_ids
+    from vllm.platforms.rocm import get_cdna_version
+
+    if tp != 8 or envs.VLLM_BATCH_INVARIANT or get_cdna_version() != 3:
+        return False
+    if not torch.accelerator.is_available():
+        return False
+    index = torch.accelerator.current_device_index()
+    if current_platform.num_compute_units(index) != FAST_CTAS:
+        return False
+    # The model of every GPU the process is given (the platform's logical
+    # ids), not of its own alone: the ranks of a TP group are given the same
+    # GPUs, so with another model among them every rank answers False.
+    assigned = get_assigned_physical_gpu_ids()
+    count = current_platform.device_count() if assigned is None else len(assigned)
+    try:
+        names = {current_platform.get_device_name(i) for i in range(count)}
+    except Exception:
+        return False
+    return names == {FAST_DEVICE}
 
 
 def first_task(bid, base):
@@ -78,7 +120,7 @@ class ShardError(ValueError):
     """A width the TP size does not divide, or a TP size the model refuses."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Shard:
     tp: int
 

@@ -37,15 +37,13 @@ GROUPS = SimpleNamespace(
     kv_cache_groups=[
         SimpleNamespace(
             layer_names=["swa"],
-            kv_cache_spec=SimpleNamespace(
-                prefix_cacheable=False, prefix_replay_tokens=WINDOW
-            ),
+            prefix_cacheable=False,
+            prefix_replay_tokens=WINDOW,
         ),
         SimpleNamespace(
             layer_names=["mla"],
-            kv_cache_spec=SimpleNamespace(
-                prefix_cacheable=True, prefix_replay_tokens=0
-            ),
+            prefix_cacheable=True,
+            prefix_replay_tokens=0,
         ),
     ]
 )
@@ -158,7 +156,7 @@ def test_replay_builders_built_before_first_trimmed_step(state, monkeypatch):
     build the replay builders before any step trims."""
     copies: list = []
 
-    def copy_attn_groups(groups, prefixes):
+    def copy_attn_groups(groups, kv_cache_config, prefixes):
         copies.append(prefixes)
         return []
 
@@ -365,6 +363,23 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
     state._keeps_rows_np[1] = True
     state.prepare_attn(batch, CUDAGraphMode.NONE, BLOCK_TABLES, slots, [], GROUPS)
     assert state.decoder_replay_layers.replay_batch is None
+    # Replay CUDA-graph capture passes an unexpanded 1-token dummy batch; on
+    # PCP>1 its gathered replay sub-batch must still be marked PCP-partitioned.
+    dummy = InputBatch.make_dummy(1, 1, InputBuffers(16, 1024, DEVICE))
+    state._prepare_replay_batch(
+        dummy,
+        CUDAGraphMode.NONE,
+        BLOCK_TABLES,
+        torch.full((2, 1), -1, dtype=torch.int64, device=DEVICE),
+        [],
+        GROUPS,
+        state._replay_start[:1].zero_(),
+        capture_desc=BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 1, None),
+    )
+    capture_build = state.builds[-1]
+    assert capture_build.batch.pcp is not None
+    assert capture_build.batch.pcp.global_num_tokens is None
+    assert capture_build.slot_mappings.shape == (2, 2)
 
 
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
@@ -449,7 +464,7 @@ def dp_state(state, monkeypatch):
     state.vllm_config.parallel_config.data_parallel_size = 2
     state.vllm_config.parallel_config.data_parallel_rank = 0
     state.vllm_config.parallel_config.is_moe_model = True
-    state.other = (False, 0)  # type: ignore[attr-defined]
+    state.other = (False, 0)
 
     def all_reduce(tensor, group):
         tensor[:, 1] = torch.tensor(state.other, dtype=torch.int32)
@@ -532,15 +547,13 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
         kv_cache_groups=[
             SimpleNamespace(
                 layer_names=["swa"],
-                kv_cache_spec=SimpleNamespace(
-                    prefix_cacheable=False, prefix_replay_tokens=0
-                ),
+                prefix_cacheable=False,
+                prefix_replay_tokens=0,
             ),
             SimpleNamespace(
                 layer_names=["mla"],
-                kv_cache_spec=SimpleNamespace(
-                    prefix_cacheable=True, prefix_replay_tokens=0
-                ),
+                prefix_cacheable=True,
+                prefix_replay_tokens=0,
             ),
         ]
     )
@@ -560,6 +573,7 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
         [],
         groups,
     )
+    assert state._replay is not None
     assert state._replay[0] == 0
     assert calls == {"pad_warmup": 0, "gather_warmup": 1, "pad_launch": 0}
     assert state._replay_start[:1].tolist() == [16]

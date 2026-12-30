@@ -9,7 +9,10 @@ import torch
 from torch.nn import Module
 
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kMxfp8Dynamic,
+)
 
 if TYPE_CHECKING:
     import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -22,6 +25,9 @@ if TYPE_CHECKING:
 from vllm.model_executor.kernels.linear import init_mxfp8_linear_kernel
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     select_mxfp8_moe_backend,
+)
+from vllm.model_executor.layers.fusion.quant_activation import (
+    expose_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.online.fp8 import (
     OnlineLinearBase,
@@ -89,6 +95,7 @@ class Mxfp8OnlineLinearMethod(OnlineLinearBase):
                     "Online MXFP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            expose_input_quant_key(layer, self.kernel)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -103,6 +110,7 @@ class Mxfp8OnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight_scale", weight_scale.data)
 
         self.kernel.process_weights_after_loading(layer)
+        expose_input_quant_key(layer, self.kernel)
         self.release_requantization_source_weights(layer)
 
         layer._already_called_process_weights_after_loading = True
@@ -121,9 +129,30 @@ class Mxfp8OnlineMoEMethod(OnlineMoEMethodBase):
 
     fp8_backend: "Fp8MoeBackend"
     experts_cls: "type[mk.FusedMoEExperts] | None"
+    accepts_activation_override = True
 
-    def __init__(self, *, moe: FusedMoEConfig):
+    @classmethod
+    def resolve_activation_quant_key(
+        cls, activation_quant_key: QuantKey | None, explicit: bool
+    ) -> QuantKey | None:
+        key = super().resolve_activation_quant_key(activation_quant_key, explicit)
+        if explicit and key != kMxfp8Dynamic:
+            raise NotImplementedError(
+                f"activation override for online {cls.__name__} supports only "
+                f"{kMxfp8Dynamic}, got {key}"
+            )
+        return key
+
+    def __init__(
+        self,
+        *,
+        moe: FusedMoEConfig,
+        activation_quant_key: QuantKey | None = None,
+    ):
         super().__init__(moe)
+        self.activation_quant_key = self.resolve_activation_quant_key(
+            activation_quant_key, explicit=activation_quant_key is not None
+        )
         self.weight_block_size: list[int] = [1, MXFP8_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
 
@@ -198,7 +227,7 @@ class Mxfp8OnlineMoEMethod(OnlineMoEMethodBase):
 
         # Shuffle weights to runtime format.
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=w13,
             w2=w2,
@@ -223,6 +252,7 @@ class Mxfp8OnlineMoEMethod(OnlineMoEMethodBase):
                 experts_cls=self.experts_cls,
                 routing_tables=layer._expert_routing_tables(),
             )
+            self.moe_kernel.fused_experts.process_weights_after_loading(layer)
             self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(

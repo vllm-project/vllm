@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -12,8 +13,8 @@ from vllm.model_executor.kernels.linear import (
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -32,6 +33,7 @@ from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     resolve_fp8_moe_weight_block_shape,
     select_fp8_moe_backend,
 )
+from vllm.model_executor.layers.fusion.quant_activation import expose_input_quant_key
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -47,6 +49,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     create_fp8_input_scale,
     create_fp8_scale_parameter,
     create_fp8_weight_parameter,
+    dequantize_fp8_moe_weights,
     process_fp8_input_tensor_strategy_moe,
     process_fp8_weight_tensor_strategy,
     process_fp8_weight_tensor_strategy_moe,
@@ -61,6 +64,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kMxfp8Dynamic,
+    kMxfp8Static,
+    kNvfp4Dynamic,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     cutlass_fp8_supported,
@@ -96,8 +102,18 @@ class Fp8Config(QuantizationConfig):
         ignored_layers: list[str] | None = None,
         weight_block_size: list[int] | None = None,
         store_dtype: str | None = None,
+        scale_fmt: str | None = None,
+        moe_quant_algo: str | None = None,
     ) -> None:
         super().__init__()
+
+        # Checkpoints that keep FP8 linears but store the routed experts as
+        # compressed-tensors NVFP4 set `moe_quant_algo: NVFP4`.
+        self._moe_quant_algo = (moe_quant_algo or "").upper() or None
+        if self._moe_quant_algo not in (None, "NVFP4"):
+            raise ValueError(
+                f"Unsupported moe_quant_algo {moe_quant_algo!r} for fp8 checkpoints"
+            )
 
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
         if not is_checkpoint_fp8_serialized:
@@ -129,7 +145,13 @@ class Fp8Config(QuantizationConfig):
                     f"{activation_scheme} activation scheme."
                 )
         self.weight_block_size = weight_block_size
+        # "ue8m0": the checkpoint expects power-of-two dynamic activation scales.
+        self.scale_fmt = scale_fmt
         self.use_deep_gemm: bool | None = None
+
+    @property
+    def moe_quant_algo(self) -> str | None:
+        return self._moe_quant_algo
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -158,7 +180,10 @@ class Fp8Config(QuantizationConfig):
         activation_scheme = cls.get_from_keys(config, ["activation_scheme"])
         ignored_layers = cls.get_from_keys_or(config, ["ignored_layers"], None)
         weight_block_size = cls.get_from_keys_or(config, ["weight_block_size"], None)
-        store_dtype = cls.get_from_keys_or(config, ["store_dtype"], None)
+        store_dtype = cls.get_from_keys_or(
+            config, ["store_dtype", "expert_dtype"], None
+        )
+        moe_quant_algo = cls.get_from_keys_or(config, ["moe_quant_algo"], None)
         if not ignored_layers:
             ignored_layers = cls.get_from_keys_or(
                 config, ["modules_to_not_convert"], None
@@ -169,6 +194,8 @@ class Fp8Config(QuantizationConfig):
             ignored_layers=ignored_layers,
             weight_block_size=weight_block_size,
             store_dtype=store_dtype,
+            scale_fmt=cls.get_from_keys_or(config, ["scale_fmt"], None),
+            moe_quant_algo=moe_quant_algo,
         )
 
     def get_quant_method(
@@ -191,12 +218,46 @@ class Fp8Config(QuantizationConfig):
                 match_mode=self.ignored_layers_match_mode,
             ):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
+            if self.moe_quant_algo == "NVFP4":
+                from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
+                    CompressedTensorsW4A4Nvfp4MoEMethod,
+                )
+
+                # Nothing in the checkpoint says how its FC1 input was
+                # quantized during QAT, so the model declares it.
+                return CompressedTensorsW4A4Nvfp4MoEMethod(
+                    layer.moe_config,
+                    layer_name=prefix,
+                    activation_key=(
+                        layer.moe_config.qat_activation_key or kNvfp4Dynamic
+                    ),
+                )
             if self.store_dtype == "mxfp4":
                 from vllm.model_executor.layers.quantization.mxfp4 import (
                     Mxfp4MoEMethod,
                 )
 
                 return Mxfp4MoEMethod(layer.moe_config)
+            if (
+                envs.VLLM_FP8_MOE_REQUANT == "mxfp4"
+                and self.weight_block_size is not None
+                and current_platform.is_rocm()
+            ):
+                from vllm.model_executor.layers.quantization.online.requantization import (  # noqa: E501
+                    is_requantization_source,
+                )
+
+                if is_requantization_source():
+                    raise ValueError(
+                        f"{prefix}: VLLM_FP8_MOE_REQUANT=mxfp4 conflicts with the "
+                        "online MoE quantization in --quantization-config; set "
+                        "only one."
+                    )
+                from vllm.model_executor.layers.quantization.online.fp8_requant import (  # noqa: E501
+                    Fp8BlockExpertsAsMxfp4FusedMoE,
+                )
+
+                return Fp8BlockExpertsAsMxfp4FusedMoE(self, layer)
             return Fp8MoEMethod(self, layer)
         elif isinstance(layer, Attention):
             return Fp8KVCacheMethod(self)
@@ -256,9 +317,15 @@ class Fp8LinearMethod(LinearMethodBase):
             assert not self.act_q_static
             assert self.weight_block_size is not None
 
+            # A model can pick the activation group, e.g. per-128 groups
+            # against 1x32 (MXFP8) weight blocks on DeepGEMM.
+            act_group = (
+                getattr(quant_config, "activation_group_size", None)
+                or self.weight_block_size[0]
+            )
             self.activation_quant_key = create_fp8_quant_key(
                 static=self.act_q_static,
-                group_shape=GroupShape(1, self.weight_block_size[0]),
+                group_shape=GroupShape(1, act_group),
             )
             self.weight_quant_key = create_fp8_quant_key(
                 static=True, group_shape=GroupShape(*self.weight_block_size)
@@ -345,9 +412,15 @@ class Fp8LinearMethod(LinearMethodBase):
             input_dtype=self.input_dtype,
             out_dtype=self.out_dtype,
             module_name=self.__class__.__name__,
+            # XPU only; on CUDA, DeepGEMM follows its own E8M0 setting.
+            activation_scale_ue8m0=current_platform.is_xpu()
+            and self.quant_config.scale_fmt == "ue8m0",
         )
 
-        self.use_marlin = isinstance(self.fp8_linear, MarlinFP8ScaledMMLinearKernel)
+        self.use_marlin = isinstance(self.fp8_linear, MarlinFp8LinearKernel)
+        if self.block_quant:
+            # Here, not after loading, so pre-processed weights also fuse.
+            expose_input_quant_key(layer, self.fp8_linear)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if is_weights_pre_processed():
@@ -464,6 +537,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
     """
 
     supports_pre_processed_weights = True
+    accepts_quantized_input = True
 
     def __init__(self, quant_config: Fp8Config, layer: RoutedExperts):
         super().__init__(layer.moe_config)
@@ -476,6 +550,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         self.weight_scale_refine: tuple[int, int] | None = None
         self.moe_block_shape = self.weight_block_size
+        self.mxfp8 = False
 
         # Set weight key and activation key for kernel compatibility
         if self.block_quant:
@@ -494,6 +569,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 static=True, group_shape=GroupShape(*self.moe_block_shape)
             )
             activation_key = kFp8Dynamic128Sym
+            # MXFP8 checkpoints (UE8M0 scales per 1x32) run native MXFP8 GEMMs.
+            self.mxfp8 = list(self.moe_block_shape) == [1, 32]
+            if self.mxfp8:
+                weight_key, activation_key = kMxfp8Static, kMxfp8Dynamic
         else:
             weight_key = kFp8StaticTensorSym
             if self.quant_config.activation_scheme == "static":
@@ -505,6 +584,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 activation_key = kFp8DynamicTokenSym
             else:
                 activation_key = kFp8DynamicTensorSym
+        self.weight_quant_key = weight_key
         self.per_act_token_quant = activation_key == kFp8DynamicTokenSym
 
         # Select Fp8 MoE backend
@@ -619,6 +699,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 (intermediate_size_per_partition + block_k - 1) // block_k,
                 dtype=torch.float32,
             )
+        # The block grid the scales were allocated on, which is the refined one when
+        # the TP shard is not block aligned.
+        self.scale_block_size = [block_n, block_k] if self.block_quant else None
         w13_weight_scale = torch.nn.Parameter(w13_scale_data, requires_grad=False)
         w2_weight_scale = torch.nn.Parameter(w2_scale_data, requires_grad=False)
         # Note: name is weight_scale for tensor, weight_scale_inv for block.
@@ -666,7 +749,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
     ) -> None:
         # Shuffle weights to runtime format.
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=w13,
             w2=w2,
@@ -697,7 +780,25 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             experts_cls=self.experts_cls,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
         self.moe_kernel.fused_experts.keep_constants(layer)
+
+    def dequantize_weight(
+        self, layer: torch.nn.Module
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        """Yield `(experts, w13, w2)` dequantized FP8 experts, for online
+        requantization."""
+        return dequantize_fp8_moe_weights(
+            layer.w13_weight,
+            getattr(layer, f"w13_{self.weight_scale_name}"),
+            layer.w2_weight,
+            getattr(layer, f"w2_{self.weight_scale_name}"),
+            weight_key=self.weight_quant_key,
+            num_w13_shards=self.moe.w13_num_shards,
+            weight_block_size=self.scale_block_size,
+            static_input_scales=self.quant_config.activation_scheme == "static",
+            out_dtype=layer.orig_dtype,
+        )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         if is_weights_pre_processed():
@@ -750,6 +851,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 is_act_and_mul=self.moe.is_act_and_mul,
             )
 
+        if self.mxfp8:
+            # The power-of-two FP32 scales as E8M0 exponents.
+            w13_scale = (w13_scale.contiguous().view(torch.int32) >> 23).to(torch.uint8)
+            w2_scale = (w2_scale.contiguous().view(torch.int32) >> 23).to(torch.uint8)
+
         # Shuffle weights to runtime format and setup kernel.
         self._setup_kernel(
             layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
@@ -800,6 +906,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert self.is_monolithic
         assert self.moe_kernel is not None
@@ -817,6 +924,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             e_score_correction_bias=layer.e_score_correction_bias,
             routed_scaling_factor=layer.routed_scaling_factor,
             routing_sink=layer.routing_sink,
+            a1q_scale=x_scale,
         )
 
     def apply(

@@ -11,7 +11,7 @@ from vllm.v1.worker.workspace import (
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class MoEPermuteScratch:
     """Reused metadata buffers for repeated grouped-MoE permutes.
 
@@ -22,7 +22,7 @@ class MoEPermuteScratch:
     num_experts: int
     num_local_experts: int
     device: torch.device
-    max_expanded_rows: int = field(init=False, default=0)
+    max_expanded_rows: int = field(init=False, default=-1)
     token_expert_indices: torch.Tensor = field(init=False)
     expert_first_token_offset: torch.Tensor = field(init=False)
     permuted_idx: torch.Tensor = field(init=False)
