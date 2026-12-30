@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # adapted from: https://github.com/deepseek-ai/FlashMLA/blob/main/flash_mla/flash_mla_interface.py
 
+import inspect
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,31 +20,17 @@ if current_platform.is_cuda():
 else:
     _flashmla_C_AVAILABLE = False
 
-if current_platform.is_cuda():
-    try:
-        import vllm._flashmla_extension_C  # noqa: F401
-
-        _flashmla_extension_C_AVAILABLE = True
-    except ImportError:
-        _flashmla_extension_C_AVAILABLE = False
-else:
-    _flashmla_extension_C_AVAILABLE = False
-
 
 def _is_flashmla_available() -> tuple[bool, str | None]:
-    if not _flashmla_C_AVAILABLE:
-        missing = "vllm._flashmla_C"
-    elif not _flashmla_extension_C_AVAILABLE:
-        missing = "vllm._flashmla_extension_C"
-    else:
+    if _flashmla_C_AVAILABLE:
         return True, None
 
     return (
         False,
         (
-            f"{missing} could not be loaded. Building FlashMLA from source requires "
-            "CUDA Toolkit 12.9 or newer and a supported GPU architecture in "
-            "TORCH_CUDA_ARCH_LIST."
+            "vllm._flashmla_C could not be loaded. Building FlashMLA from source "
+            "requires CUDA Toolkit 12.9 or newer and a supported GPU architecture "
+            "in TORCH_CUDA_ARCH_LIST."
         ),
     )
 
@@ -100,7 +87,13 @@ if TYPE_CHECKING or _is_flashmla_available()[0]:
         flash_mla_with_kvcache,
         get_mla_metadata,
     )
+
+    # FP8 sparse decode with FP32 (not power-of-two) KV scales, in newer builds.
+    flashmla_supports_fp32_kv_scales = (
+        "fp32_kv_scales" in inspect.signature(flash_mla_with_kvcache).parameters
+    )
 else:
+    flashmla_supports_fp32_kv_scales = False
 
     class FlashMLASchedMeta:  # type: ignore[no-redef]
         pass

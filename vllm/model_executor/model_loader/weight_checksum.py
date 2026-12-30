@@ -6,6 +6,7 @@ import hashlib
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from typing import Literal
 
 import torch
 import torch.nn as nn
@@ -140,3 +141,6 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
 def zero_weights(model: nn.Module) -> None:
     for _, weight in _weights(model):
         weight.data.zero_()
+
+
+WeightCheckerModel = Literal["target", "draft", "both"]

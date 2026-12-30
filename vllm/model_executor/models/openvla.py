@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import get_act_fn
+from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -48,6 +49,10 @@ from vllm.multimodal.processing import (
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs import OpenVLAConfig
 from vllm.transformers_utils.processors.openvla import (
+    IMAGENET_MEAN,
+    IMAGENET_STD,
+    SIGLIP_MEAN,
+    SIGLIP_STD,
     OpenVLAImageProcessor,
     OpenVLAProcessor,
 )
@@ -75,13 +80,13 @@ def _get_num_image_tokens(image_size: int) -> int:
 class OpenVLAImagePixelInputs(TensorSchema):
     """Dimensions:
     - bn: Batch size * number of images
-    - c: Number of channels (6)
+    - c: Number of channels (3 raw or 6 normalized)
     - h: Height
     - w: Width
     """
 
     type: Literal["pixel_values"] = "pixel_values"
-    data: Annotated[torch.Tensor, TensorShape("bn", 6, "h", "w")]
+    data: Annotated[torch.Tensor, TensorShape("bn", "c", "h", "w")]
 
 
 class PrismaticVisionBackbone(nn.Module):
@@ -94,6 +99,7 @@ class PrismaticVisionBackbone(nn.Module):
         timm_model_ids: Sequence[str],
         timm_override_act_layers: Sequence[str | None],
         use_fused_vision_backbone: bool,
+        device_normalize: bool,
     ) -> None:
         super().__init__()
         if not use_fused_vision_backbone:
@@ -120,9 +126,9 @@ class PrismaticVisionBackbone(nn.Module):
             )
 
         self.image_size = image_sizes[0]
-        self.use_fused_vision_backbone = use_fused_vision_backbone
+        self.device_normalize = device_normalize
 
-        self.embed_dim = 2176 if use_fused_vision_backbone else 1024
+        self.embed_dim = 2176
 
         try:
             import timm
@@ -139,46 +145,63 @@ class PrismaticVisionBackbone(nn.Module):
             img_size=self.image_size,
             act_layer=timm_override_act_layers[0],
         )
-        self.siglip_featurizer = (
-            timm.create_model(
-                timm_model_ids[1],
-                pretrained=False,
-                num_classes=0,
-                img_size=self.image_size,
-                act_layer=timm_override_act_layers[1],
+        self.siglip_featurizer = timm.create_model(
+            timm_model_ids[1],
+            pretrained=False,
+            num_classes=0,
+            img_size=self.image_size,
+            act_layer=timm_override_act_layers[1],
+        )
+        self.dinov2_input_norm = (
+            FusedMMInputNorm(
+                image_mean=IMAGENET_MEAN.tolist(),
+                image_std=IMAGENET_STD.tolist(),
+                rescale_factor=1 / 255,
+                layout="bchw",
             )
-            if use_fused_vision_backbone
+            if device_normalize
+            else None
+        )
+        self.siglip_input_norm = (
+            FusedMMInputNorm(
+                image_mean=SIGLIP_MEAN.tolist(),
+                image_std=SIGLIP_STD.tolist(),
+                rescale_factor=1 / 255,
+                layout="bchw",
+            )
+            if device_normalize
             else None
         )
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        if self.dinov2_featurizer is None:
-            raise RuntimeError("OpenVLA vision backbone is not initialized.")
-
-        if self.use_fused_vision_backbone and pixel_values.shape[1] != 6:
-            raise ValueError(
-                "OpenVLA fused DINOv2 + SigLIP backbone expects 6-channel "
-                "image inputs: 3 DINOv2-normalized channels followed by 3 "
-                "SigLIP-normalized channels, "
-                f"got {pixel_values.shape[1]} channels."
+        if self.device_normalize:
+            assert self.dinov2_input_norm is not None
+            assert self.siglip_input_norm is not None
+            dinov2_pixels = self.dinov2_input_norm(
+                pixel_values,
+                self.dinov2_featurizer.patch_embed.proj.weight.dtype,
             )
-
-        dinov2_pixels = pixel_values[:, :3]
+            siglip_pixels = self.siglip_input_norm(
+                pixel_values,
+                self.siglip_featurizer.patch_embed.proj.weight.dtype,
+            )
+        else:
+            pixel_values = pixel_values.to(
+                dtype=self.dinov2_featurizer.patch_embed.proj.weight.dtype
+            )
+            dinov2_pixels = pixel_values[:, :3]
+            siglip_pixels = pixel_values[:, 3:]
 
         num_dinov2_blocks = len(self.dinov2_featurizer.blocks)
         dinov2_features = self.dinov2_featurizer.get_intermediate_layers(
             dinov2_pixels, n={num_dinov2_blocks - 2}
         )[0]
 
-        if self.siglip_featurizer is not None:
-            siglip_pixels = pixel_values[:, 3:]
-            num_siglip_blocks = len(self.siglip_featurizer.blocks)
-            siglip_features = self.siglip_featurizer.get_intermediate_layers(
-                siglip_pixels, n={num_siglip_blocks - 2}
-            )[0]
-            return torch.cat([dinov2_features, siglip_features], dim=-1)
-
-        return dinov2_features
+        num_siglip_blocks = len(self.siglip_featurizer.blocks)
+        siglip_features = self.siglip_featurizer.get_intermediate_layers(
+            siglip_pixels, n={num_siglip_blocks - 2}
+        )[0]
+        return torch.cat([dinov2_features, siglip_features], dim=-1)
 
 
 class PrismaticProjector(nn.Module):
@@ -379,6 +402,8 @@ class OpenVLAMultiModalProcessor(BaseMultiModalProcessor[OpenVLAProcessingInfo])
 class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
     """OpenVLA wrapper with vLLM language-model execution wired in."""
 
+    supports_mm_device_do_normalize = True
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
@@ -390,7 +415,8 @@ class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
-        self.multimodal_config = vllm_config.model_config.multimodal_config
+        self.multimodal_config = vllm_config.model_config.get_multimodal_config()
+        self.device_normalize = bool(self.multimodal_config.mm_device_do_normalize)
         self.image_token_id = config.image_token_index
         self.n_action_bins = config.n_action_bins
         self.num_patches = _get_num_image_tokens(config.image_sizes[0])
@@ -401,6 +427,7 @@ class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
                 timm_model_ids=config.timm_model_ids,
                 timm_override_act_layers=config.timm_override_act_layers,
                 use_fused_vision_backbone=config.use_fused_vision_backbone,
+                device_normalize=self.device_normalize,
             )
             self.projector = PrismaticProjector(
                 vision_dim=self.vision_backbone.embed_dim,
@@ -431,11 +458,31 @@ class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
         pixel_values = kwargs.pop("pixel_values", None)
         if pixel_values is None:
             return None
+        if not isinstance(pixel_values, torch.Tensor):
+            raise TypeError(
+                "OpenVLA pixel_values must be a torch.Tensor, "
+                f"got {type(pixel_values)}."
+            )
+
+        device_normalize = self.device_normalize
+        if device_normalize and pixel_values.dtype != torch.uint8:
+            raise ValueError(
+                "OpenVLA pixel_values must have dtype torch.uint8 when "
+                "mm_device_do_normalize=True, "
+                f"got {pixel_values.dtype}."
+            )
+        if not device_normalize and not pixel_values.is_floating_point():
+            raise ValueError(
+                "OpenVLA pixel_values must be floating point when "
+                "mm_device_do_normalize=False, "
+                f"got {pixel_values.dtype}."
+            )
 
         return OpenVLAImagePixelInputs(
             type="pixel_values",
             data=pixel_values,
             resolve_bindings={
+                "c": 3 if device_normalize else 6,
                 "h": self.config.image_sizes[0],
                 "w": self.config.image_sizes[0],
             },
@@ -445,13 +492,7 @@ class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
         self,
         image_input: OpenVLAImagePixelInputs,
     ) -> torch.Tensor:
-        if self.vision_backbone.dinov2_featurizer is None:
-            raise RuntimeError("OpenVLA vision backbone is not initialized.")
-
-        pixel_values = image_input["data"].to(
-            dtype=self.vision_backbone.dinov2_featurizer.patch_embed.proj.weight.dtype
-        )
-        vision_features = self.vision_backbone(pixel_values)
+        vision_features = self.vision_backbone(image_input["data"])
         return self.projector(vision_features)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
