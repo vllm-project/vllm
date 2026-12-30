@@ -172,23 +172,6 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     )
 
 
-def records_decode_metadata(vllm_config: VllmConfig) -> bool:
-    """Whether SM80 records the attention metadata builds of FULL
-    decode steps (`runtime/metadata_graphs.py`): with FULL decode CUDA
-    graphs, without micro-batching or context parallelism."""
-    from .ampere import is_ampere
-
-    parallel = vllm_config.parallel_config
-    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
-    return (
-        is_ampere()
-        and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-        and not parallel.use_ubatching
-        and parallel.decode_context_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
-    )
-
-
 # The DSpark draft models built with decode_backend=latency_specialized and not yet
 # given an executor. The target's model state builds theirs once both models
 # are loaded, in registration order, which every TP rank shares.

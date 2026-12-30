@@ -10,6 +10,7 @@ import pytest
 
 from vllm.config import KernelConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.exceptions import RetryableRequestError
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import async_llm as async_llm_module
@@ -79,12 +80,13 @@ async def test_requested_stop_is_not_reported_as_a_failure(caplog_vllm, monkeypa
 
     assert FAILURE_LOG not in caplog_vllm.text
     assert STOP_LOG in caplog_vllm.text
-    # The request must end, not hang: finished by the core's abort, or failed.
+    # The request must end, not hang: finished, or failed by the core's shutdown
+    # error or its exit.
     [outcome] = await asyncio.wait_for(
         asyncio.gather(request, return_exceptions=True), TIMEOUT_SEC
     )
     if isinstance(outcome, BaseException):
-        assert isinstance(outcome, EngineDeadError)
+        assert isinstance(outcome, (EngineDeadError, RetryableRequestError))
     else:
         assert outcome.finished
 
