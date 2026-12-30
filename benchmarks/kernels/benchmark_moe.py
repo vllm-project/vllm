@@ -258,7 +258,7 @@ def benchmark_config(
         from vllm.model_executor.layers.fused_moe import override_config
 
         if use_fp8_w8a8:
-            quant_dtype = torch.float8_e4m3fn
+            quant_dtype = FP8_DTYPE
         elif use_int8_w8a16:
             quant_dtype = torch.int8
         else:
@@ -883,6 +883,7 @@ def get_model_params(config):
         "Qwen2MoeForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3NextForCausalLM",
+        "ZayaForCausalLM",
     ):
         E = config.num_experts
         topk = config.num_experts_per_tok
@@ -892,6 +893,7 @@ def get_model_params(config):
         "Qwen3VLMoeForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeTextConfig",
+        "Qwen4MoeForConditionalGeneration",
     ):
         text_config = config.get_text_config()
         E = text_config.num_experts

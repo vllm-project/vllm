@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 import torch
 
+from vllm.platforms import current_platform
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes
 
 # GLM-5.3's latent; the other widths check nothing is pinned to it.
@@ -88,7 +89,6 @@ def test_hybrid_block_size_matches_the_layer_page(monkeypatch):
         cache_dtype="mxfp4_mla",
         block_size=64,
         mamba_block_size=None,
-        user_specified_mamba_block_size=False,
         enable_prefix_caching=False,
         mamba_page_size_padded=None,
         kv_cache_dtype_skip_layers=None,
@@ -104,7 +104,10 @@ def test_hybrid_block_size_matches_the_layer_page(monkeypatch):
             get_head_size=lambda: LATENT,
         ),
     )
-    backend = types.SimpleNamespace(get_supported_kernel_block_sizes=lambda: [64])
+    backend = types.SimpleNamespace(
+        get_supported_kernel_block_sizes=lambda: [64],
+        customize_spec=lambda spec: spec,
+    )
     monkeypatch.setattr(
         Platform, "_find_non_ssm_backends", classmethod(lambda cls, _: [backend])
     )
@@ -116,6 +119,89 @@ def test_hybrid_block_size_matches_the_layer_page(monkeypatch):
     assert cache.mamba_page_size_padded == layer_page
 
 
+@pytest.mark.parametrize("cache_dtype", ["int4_per_token_head", "fp8_per_token_head"])
+def test_hybrid_mla_block_size_honors_backend_customize_spec(
+    monkeypatch, cache_dtype: str
+):
+    """Hybrid MLA alignment applies backend customize_spec so per-token-head
+    and backend-packed MLA rows match the layer's customized page."""
+    import vllm.config.vllm as vllm_config_mod
+    from vllm.model_executor.layers.attention.mla_attention import (
+        MLAAttention,
+        MLACommonBackend,
+    )
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.platforms.interface import Platform
+
+    class _TestMLABackend(MLACommonBackend):
+        @staticmethod
+        def get_impl_cls():
+            raise NotImplementedError
+
+        @classmethod
+        def get_supported_kernel_block_sizes(cls, kv_cache_spec=None):
+            return [64]
+
+    head_size = 576
+    mamba_page = 1085440
+    model_cls = types.SimpleNamespace(
+        get_mamba_specs_from_config=lambda _: [
+            types.SimpleNamespace(page_size_bytes=mamba_page)
+        ]
+    )
+    monkeypatch.setattr(
+        ModelRegistry, "resolve_model_cls", lambda *a, **k: (model_cls, None)
+    )
+    monkeypatch.setattr(
+        vllm_config_mod, "set_current_vllm_config", lambda _: contextlib.nullcontext()
+    )
+    cache = types.SimpleNamespace(
+        cache_dtype=cache_dtype,
+        block_size=64,
+        mamba_block_size=None,
+        enable_prefix_caching=False,
+        mamba_page_size_padded=None,
+        kv_cache_dtype_skip_layers=None,
+    )
+    config = types.SimpleNamespace(
+        cache_config=cache,
+        parallel_config=None,
+        model_config=types.SimpleNamespace(
+            dtype=torch.bfloat16,
+            use_mla=True,
+            architecture="GlmMoeDsaForCausalLM",
+            get_num_kv_heads=lambda _: 1,
+            get_head_size=lambda: head_size,
+        ),
+    )
+    monkeypatch.setattr(
+        Platform,
+        "_find_non_ssm_backends",
+        classmethod(lambda cls, _: [_TestMLABackend]),
+    )
+
+    Platform._align_hybrid_block_size(config, _TestMLABackend)
+
+    layer = types.SimpleNamespace(
+        kv_cache_dtype=cache_dtype,
+        head_size=head_size,
+        sliding_window=None,
+        indexer=None,
+        topk_buffer_width=None,
+        non_causal_multi_token_decode=False,
+        attn_backend=_TestMLABackend,
+        _uses_flat_kv_cache=lambda: False,
+    )
+    raw_spec = MLAAttention.get_kv_cache_config(layer, config).spec
+    layer_page = _TestMLABackend.customize_spec(raw_spec).page_size_bytes
+    assert layer_page >= mamba_page
+    assert cache.mamba_page_size_padded == layer_page
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="_use_rocm_sparse_triton imports vllm.platforms.rocm (queries the GPU)",
+)
 @pytest.mark.parametrize("latent", LATENT_WIDTHS)
 def test_decode_and_prefill_take_the_triton_route(latent: int):
     """Only the Triton kernels read a packed cache; AITER's would misread it."""

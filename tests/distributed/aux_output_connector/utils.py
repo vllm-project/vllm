@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import time
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import quote
 
 import regex as re
 
@@ -35,6 +39,9 @@ class FakeMooncake:
             del self.objects[key]
         return len(removed)
 
+    def remove(self, key, force):
+        return 0 if self.objects.pop(key, None) is not None else -704
+
     def get(self, key):
         return self.objects.get(key, b"")
 
@@ -66,6 +73,54 @@ class DictObjectStore:
     def remove_prefix(self, prefix):
         for key in [key for key in self.objects if key.startswith(prefix)]:
             del self.objects[key]
+
+    def remove(self, keys):
+        for key in keys:
+            self.objects.pop(key, None)
+
+    def close(self):
+        pass
+
+
+class FileObjectStore:
+    """Share test objects between engine workers and the client process."""
+
+    def __init__(self, directory: str):
+        self.directory = Path(directory)
+
+    @classmethod
+    def create(cls, directory: str):
+        return cls(directory)
+
+    def _path(self, key: str) -> Path:
+        return self.directory / ("object-" + quote(key, safe=""))
+
+    def put_batch(self, keys, values):
+        for key, value in zip(keys, values, strict=True):
+            with NamedTemporaryFile(dir=self.directory, delete=False) as pending:
+                path = Path(pending.name)
+                try:
+                    pending.write(value)
+                    pending.flush()
+                    os.link(path, self._path(key))
+                except FileExistsError:
+                    pass
+                finally:
+                    path.unlink()
+
+    def get(self, key):
+        try:
+            return self._path(key).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def remove_prefix(self, prefix):
+        for path in self.directory.glob(self._path(prefix).name + "*"):
+            path.unlink(missing_ok=True)
+
+    def remove(self, keys):
+        for key in keys:
+            self._path(key).unlink(missing_ok=True)
 
     def close(self):
         pass

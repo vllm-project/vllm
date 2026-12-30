@@ -44,8 +44,7 @@ def _embed(fill: float | None = None) -> nn.Embedding:
 
 
 @pytest.mark.parametrize("draft_embed", ["loaded", "unset"])
-def test_drafter_without_own_embedding_gets_the_targets(monkeypatch, draft_embed):
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
+def test_drafter_without_own_embedding_gets_the_targets(draft_embed):
     target_embed = _embed()
     draft_inner = _inner(_embed() if draft_embed == "loaded" else None)
     if draft_embed == "unset":
@@ -57,8 +56,7 @@ def test_drafter_without_own_embedding_gets_the_targets(monkeypatch, draft_embed
     assert draft_inner.embed_tokens is target_embed
 
 
-def test_missing_target_embedding_raises_instead_of_running_on_garbage(monkeypatch):
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
+def test_missing_target_embedding_raises_instead_of_running_on_garbage():
     draft_inner = _inner(_embed())
     draft = SimpleNamespace(has_own_embed_tokens=False)
 
@@ -68,8 +66,7 @@ def test_missing_target_embedding_raises_instead_of_running_on_garbage(monkeypat
         )
 
 
-def test_drafter_with_distinct_weights_keeps_them(monkeypatch):
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
+def test_drafter_with_distinct_weights_keeps_them():
     draft_embed = _embed(fill=1.0)
     draft_inner = _inner(draft_embed)
     draft = SimpleNamespace(has_own_embed_tokens=True)
@@ -79,50 +76,48 @@ def test_drafter_with_distinct_weights_keeps_them(monkeypatch):
     assert draft_inner.embed_tokens is draft_embed
 
 
-def test_mtp_style_drafter_is_left_alone_under_pp(monkeypatch):
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
-    draft_embed = _embed()
-    draft_inner = _inner(draft_embed)
+class _Drafter(nn.Module):
+    pass
 
-    eagle_utils.maybe_share_target_embed(nn.Module(), draft_inner, _inner(_embed()))
 
-    assert draft_inner.embed_tokens is draft_embed
+class _DrafterWithOwnEmbedding(nn.Module):
+    has_own_embed_tokens = True
 
 
 @pytest.mark.parametrize(
-    "method,may_use_target_embed,pp_size,is_last_rank,expected",
+    "method,draft_cls,pp_size,is_last_rank,expected",
     [
-        ("eagle", True, 2, True, True),
-        ("eagle3", True, 2, True, True),
-        ("dflash", True, 2, True, True),
-        ("dspark", True, 2, True, True),
-        ("eagle3", True, 1, True, False),
-        ("eagle3", True, 2, False, False),
-        # Depends on the MTP draft model (e.g. MiniMax-M3's may use it).
-        ("mtp", True, 2, True, True),
-        ("mtp", False, 2, True, False),
+        ("eagle", _Drafter, 2, True, True),
+        ("eagle3", _Drafter, 2, True, True),
+        ("dflash", _Drafter, 2, True, True),
+        ("dspark", _Drafter, 2, True, True),
+        ("eagle3", _Drafter, 1, True, False),
+        ("eagle3", _Drafter, 2, False, False),
+        ("mtp", _Drafter, 2, True, True),
+        # Never reuses the target's embedding, as it always owns one.
+        ("mtp", _DrafterWithOwnEmbedding, 2, True, False),
         # Not a hidden-state drafter, so never reuses the target's embedding.
-        ("draft_model", True, 2, True, False),
-        (None, True, 2, True, False),
+        ("draft_model", _Drafter, 2, True, False),
+        (None, _Drafter, 2, True, False),
     ],
 )
 def test_target_embedding_provisioning(
-    monkeypatch, method, may_use_target_embed, pp_size, is_last_rank, expected
+    monkeypatch, method, draft_cls, pp_size, is_last_rank, expected
 ):
     monkeypatch.setattr(
         "vllm.distributed.parallel_state.get_pp_group",
         _fake_pp(pp_size, is_last_rank),
         raising=True,
     )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.get_model_cls",
+        lambda _: draft_cls,
+        raising=True,
+    )
     speculative_config = (
         None
         if method is None
-        else fake_speculative_config(
-            method=method,
-            draft_model_config=SimpleNamespace(
-                may_use_target_embed=may_use_target_embed
-            ),
-        )
+        else fake_speculative_config(method=method, draft_model_config=None)
     )
     config = SimpleNamespace(speculative_config=speculative_config)
     assert spec_decode_needs_target_embed(config) is expected
@@ -154,9 +149,7 @@ def m3_config():
         model_config=SimpleNamespace(hf_text_config=hf_config),
         speculative_config=fake_speculative_config(
             method="mtp",
-            draft_model_config=SimpleNamespace(
-                hf_config=hf_config, may_use_target_embed=True
-            ),
+            draft_model_config=SimpleNamespace(hf_config=hf_config),
         ),
         parallel_config=ParallelConfig(),
         quant_config=None,
@@ -178,7 +171,6 @@ def make_m3_draft(monkeypatch, m3_modules, m3_config):
         mtp, "fused_moe_make_expert_params_mapping", lambda *_, **kw: []
     )
     monkeypatch.setattr(mtp, "in_single_pp_stage", lambda: True)
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
     return lambda: mtp.MiniMaxM3MTP(vllm_config=m3_config)
 
 
@@ -248,37 +240,6 @@ def test_m3_preserves_legacy_embedding_sharing(monkeypatch, m3_modules, make_m3_
     assert draft.has_own_embed_tokens is False
 
 
-@pytest.mark.parametrize(
-    "rank,method,expected",
-    [
-        (0, "mtp", True),
-        (1, "mtp", False),
-        (2, "mtp", True),
-        (2, None, False),
-    ],
-)
-def test_m3_target_allocates_embedding_on_required_stage(
-    monkeypatch, m3_modules, m3_config, rank, method, expected
-):
-    _, model = m3_modules
-    pp = lambda: SimpleNamespace(
-        world_size=3, is_first_rank=rank == 0, is_last_rank=rank == 2
-    )
-    monkeypatch.setattr(model, "get_pp_group", pp)
-    monkeypatch.setattr("vllm.distributed.parallel_state.get_pp_group", pp)
-    monkeypatch.setattr(
-        "vllm.distributed.parallel_state.get_tp_group",
-        lambda: SimpleNamespace(world_size=1),
-    )
-    monkeypatch.setattr(model, "VocabParallelEmbedding", lambda *_, **kw: _embed())
-    monkeypatch.setattr(model, "make_layers", lambda *_, **kw: (0, 0, nn.ModuleList()))
-    monkeypatch.setattr(model, "MiniMAXGemmaRMSNorm", lambda *_, **kw: nn.Identity())
-    if method is None:
-        m3_config.speculative_config = None
-    target = model.MiniMaxM3Model(vllm_config=m3_config)
-    assert isinstance(target.embed_tokens, nn.Embedding) is expected
-
-
 @pytest.mark.parametrize("initial_embed", [False, True])
 def test_m3_weight_transfer_updates_embedding_ownership(
     monkeypatch, make_m3_draft, initial_embed
@@ -305,7 +266,7 @@ def test_m3_weight_transfer_updates_embedding_ownership(
 
 @pytest.fixture
 def nemotron_draft(monkeypatch, default_vllm_config):
-    from vllm.model_executor.models import nemotron_h_mtp as mtp
+    from vllm.models.nemotron_h.common import mtp
 
     hf_config = SimpleNamespace(
         vocab_size=VOCAB,
@@ -350,12 +311,8 @@ def test_nemotron_only_reports_loaded_mtp_weights(nemotron_draft, prefix):
     assert nemotron_draft.lm_head is None
 
 
-@pytest.mark.parametrize("pp_size", [1, 2])
-def test_nemotron_shares_target_embedding_and_refit(
-    monkeypatch, nemotron_draft, pp_size
-):
-    """PP must preserve the target's embedding identity through a refit."""
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: pp_size > 1)
+def test_nemotron_shares_target_embedding_and_refit(nemotron_draft):
+    """Sharing must preserve the target's embedding identity through a refit."""
     target = _inner(_embed(fill=2.0))
     eagle_utils.maybe_share_target_embed(nemotron_draft, nemotron_draft.model, target)
     assert nemotron_draft.model.embed_tokens is target.embed_tokens

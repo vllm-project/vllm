@@ -40,20 +40,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class PassThroughAll2AllManager(All2AllManagerBase):
-    """Placeholder for `all2all_backend="passthrough"`.
-
-    The MoE backend dispatches and combines itself, so there is no all2all to
-    manage.
-    """
-
-    def get_handle(self, kwargs):
-        raise RuntimeError(
-            "passthrough has no all2all handle: dispatch and combine run "
-            "inside the MoE backend."
-        )
-
-
 class AgRsAll2AllManager(All2AllManagerBase):
     """An implementation of all2all communication based on
     all-gather (dispatch) and reduce-scatter (combine).
@@ -200,6 +186,21 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def destroy(self):
         pass
+
+
+class PassThroughAll2AllManager(AgRsAll2AllManager):
+    """Manager for `all2all_backend="passthrough"`.
+
+    The MoE backend dispatches and combines itself, so it takes no handle.
+    MoE layers on a regular backend in the same deployment, such as a
+    speculative draft, communicate by all-gather and reduce-scatter.
+    """
+
+    def get_handle(self, kwargs):
+        raise RuntimeError(
+            "passthrough has no all2all handle: dispatch and combine run "
+            "inside the MoE backend."
+        )
 
 
 class DeepEPAll2AllManagerBase(All2AllManagerBase):
@@ -489,9 +490,11 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         assert NixlEPAll2AllManager._buffer is None, (
             "NIXL EP buffer already initialized"
         )
+        timeout_s = parallel_config.all2all_timeout_seconds
         buffer = Buffer(
             rank=self.rank,
             tcp_store_group=self.tcp_store_group.store,
+            **({} if timeout_s is None else {"timeout_ms": timeout_s * 1000}),
         )
         buffer.update_memory_buffers(
             num_ranks=max_num_ep_ranks,
@@ -519,6 +522,17 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         state.connected_ep_size = ep_size
         if make_active:
             state.active_ep_size = ep_size
+
+    def disconnect_failed_ranks(self, ranks: list[int]) -> None:
+        """Disconnect already-masked failed peers, preserving original EP slots.
+
+        EP sizes describe the original slot range, not the live rank count.
+        The caller must mask failed ranks before disconnecting them.
+        """
+        with NixlEPAll2AllManager._lock:
+            state = NixlEPAll2AllManager._buffer
+            assert state is not None
+            state.buffer.disconnect_ranks(ranks)
 
     def _disconnect_to_ep_size(self, ep_size: int) -> None:
         assert NixlEPAll2AllManager._buffer is not None
@@ -896,10 +910,12 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
             device=torch.accelerator.current_device_index(),
             process_group=self.cpu_group,
         )
+        timeout_s = get_current_vllm_config().parallel_config.all2all_timeout_seconds
         config = NVLinkOneSidedConfig(
             extra_payload_bytes_per_token=extra_payload_bytes_per_token,
             use_low_precision_combine=envs.VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE,
             comm_backend=CustomCommunicator(self.cpu_group),
+            **({} if timeout_s is None else {"timeout_sec": timeout_s}),
         )
         if communication is not None:
             # Growth happens during model initialization, before graph capture.
@@ -1240,6 +1256,7 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         use_fp8_dispatch: bool,
     ) -> dict:
         allow_hybrid_mode = envs.VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE
+        timeout_s = get_current_vllm_config().parallel_config.all2all_timeout_seconds
         return dict(
             group=self._device_group
             if self._device_group is not None
@@ -1254,6 +1271,7 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
             prefer_overlap_with_compute=envs.VLLM_DEEPEP_V2_PREFER_OVERLAP,
             allow_multiple_reduction=(envs.VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION),
             explicitly_destroy=True,
+            **({} if timeout_s is None else {"num_gpu_timeout_secs": timeout_s}),
         )
 
     def _check_gin_support(self, group) -> None:

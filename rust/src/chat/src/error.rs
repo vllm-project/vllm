@@ -5,8 +5,6 @@ use thiserror::Error;
 use thiserror_ext::{Construct, Macro};
 pub use vllm_text::ErrorKind;
 
-use crate::RendererSelection;
-
 pub(crate) type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, Error, Construct, Macro)]
@@ -58,11 +56,25 @@ pub enum Error {
     #[error(
         "--chat-template is not supported by the `{renderer}` renderer; use --tokenizer-mode hf to render a Jinja chat template"
     )]
-    UnsupportedChatTemplateOption { renderer: RendererSelection },
+    UnsupportedChatTemplateOption { renderer: String },
+    #[error(
+        "unknown renderer `{name}` (expected one of: {})",
+        .available_names.join(", ")
+    )]
+    RendererUnavailableByName {
+        name: String,
+        available_names: Vec<String>,
+    },
     #[error("multimodal input is not supported by this chat renderer")]
     UnsupportedMultimodalRenderer,
     #[error("unsupported multimodal content: {0}")]
     UnsupportedMultimodalContent(&'static str),
+    #[error("video.num_frames ({requested}) exceeds the effective frame limit ({max})")]
+    VideoFrameBudgetExceeded { requested: usize, max: usize },
+    #[error("GPU video decoder is at capacity; retry later")]
+    GpuVideoBusy,
+    #[error("invalid video: {message}")]
+    InvalidVideo { message: String },
     #[error("`{0}` content parts are not supported by this chat renderer")]
     UnsupportedContentPart(&'static str),
     #[error("`{modality}` input is not supported by this model")]
@@ -75,10 +87,8 @@ pub enum Error {
     RustFrontendUnsupportedModality { modality: &'static str },
     #[error("At most {limit} {modality}(s) may be provided in one prompt.")]
     MmLimitExceeded { modality: String, limit: usize },
-    #[error("GPU video decoder is at capacity; retry later")]
-    GpuVideoBusy,
-    #[error("invalid video: {message}")]
-    InvalidVideo { message: String },
+    #[error("{message}")]
+    MmUuidReference { message: String },
     #[error("invalid inline multimodal features: {message}")]
     InvalidPreprocessedMultimodal { message: String },
     /// The prompt has no placeholder left for some media items: the request's
@@ -92,6 +102,10 @@ pub enum Error {
         remaining: usize,
         modality: llm_multimodal::Modality,
     },
+    #[error(
+        "`{modality}` features without encoder inputs require an engine that consumes encoder outputs from an EC or KV transfer"
+    )]
+    MissingEncoderInput { modality: String },
     #[error(
         "failed to prepare media after the last preprocessed feature range, ending at offset {offset}"
     )]
@@ -184,6 +198,12 @@ pub enum Error {
         #[source]
         error: BoxedError,
     },
+    #[error(
+        "Tool calling that constrains output is not supported with beam search: \
+         `tool_choice` `required` or a named function, strict tools or \
+         `--tool-strict-level`, or a tool parser that always constrains output."
+    )]
+    OutputGrammarWithBeamSearch { param: Option<&'static str> },
     #[error(transparent)]
     Text(#[from] vllm_text::Error),
     #[error(transparent)]
@@ -201,6 +221,9 @@ impl Error {
         match self {
             Self::Text(error) => error.kind(),
             Self::MediaAfterPreprocessed { source, .. } => source.kind(),
+            Self::VideoFrameBudgetExceeded { .. } => {
+                ErrorKind::invalid_param("media_io_kwargs.video.num_frames")
+            }
             Self::EmptyMessages
             | Self::UnsupportedChatRole { .. }
             | Self::ToolReferenceNotFound { .. }
@@ -210,6 +233,9 @@ impl Error {
                 ErrorKind::invalid_param("continue_final_message")
             }
             Self::InvalidReasoningEffort(_) => ErrorKind::invalid_param("reasoning_effort"),
+            Self::OutputGrammarWithBeamSearch { param } => {
+                ErrorKind::InvalidRequest { param: *param }
+            }
             Self::DuplicateToolName { .. } | Self::AllToolsDeferred => {
                 ErrorKind::invalid_param("tools")
             }
@@ -232,8 +258,10 @@ impl Error {
             | Self::UnsupportedModality { .. }
             | Self::RustFrontendUnsupportedModality { .. }
             | Self::MmLimitExceeded { .. }
+            | Self::MmUuidReference { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
+            | Self::MissingEncoderInput { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {
                 ErrorKind::invalid_request()
             }
@@ -251,6 +279,7 @@ impl Error {
             Self::MissingChatTemplate
             | Self::ChatTemplate(_)
             | Self::UnsupportedChatTemplateOption { .. }
+            | Self::RendererUnavailableByName { .. }
             | Self::MultimodalModelUnsupported { .. }
             | Self::Multimodal(_)
             | Self::IncompatibleParserSelections { .. }
@@ -311,9 +340,9 @@ fn transform_error_kind(error: &llm_multimodal::TransformError) -> ErrorKind {
         TransformError::InvalidShape { .. }
         | TransformError::EmptyBatch
         | TransformError::InconsistentShapes
+        | TransformError::ShapeError(_)
         | TransformError::ReserveRefused(_)
-        | TransformError::CpuBudgetExhausted(_)
-        | TransformError::ShapeError(_) => ErrorKind::Internal,
+        | TransformError::CpuBudgetExhausted(_) => ErrorKind::Internal,
     }
 }
 
@@ -377,6 +406,7 @@ mod tests {
                 "image slot refers to a slot that was never fetched".to_string(),
             )),
             Error::from(TransformError::DecodedTooLarge {
+                stage: "decoded",
                 bytes: 2048,
                 limit: 1024,
                 knob: "SMG_AUDIO_MAX_DECODED_BYTES",

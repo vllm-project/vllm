@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use llm_multimodal::VideoFetchConfig;
-use llm_multimodal::hasher::hash_video_with_config;
 use llm_multimodal::types::{DecodedRgbFrame, DecodedRgbVideo};
-use llm_multimodal::{FrameSampling, MediaContentPart, MediaSource, VideoClip, VideoSamplingInfo};
+use llm_multimodal::{
+    FrameSampling, RawMedia, VideoClip, VideoFetchConfig, VideoSamplingInfo, VideoSource,
+};
 use serde::{Deserialize, Serialize};
 use thiserror_ext::AsReport as _;
 use tokio::sync::{Mutex, Semaphore};
@@ -23,22 +23,26 @@ use super::{GpuMemoryGb, MultimodalModelInfo, VideoBackend, VideoIoKwargs};
 use crate::error::{Error, Result, bail_multimodal, multimodal};
 
 const HEADER_LIMIT: u64 = 16384;
-const MAX_DECODED_BYTES: usize = 715_827_880;
+const DEFAULT_DECODED_BYTES: usize = 715_827_880;
+// Bound whole requests, including all their clips, through preprocessing.
+// Admission is independent of the Python GPU pool (which covers device memory).
+const MAX_ACTIVE: usize = 4;
+const MAX_PENDING: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(180);
 const WORKER: &str = include_str!("gpu_video_worker.py");
 
 fn decoded_byte_limit(value: Option<&std::ffi::OsStr>) -> Result<usize> {
     let Some(value) = value else {
-        return Ok(MAX_DECODED_BYTES);
+        return Ok(DEFAULT_DECODED_BYTES);
     };
     let limit = value
         .to_str()
         .and_then(|v| v.parse::<i64>().ok())
         .ok_or_else(|| multimodal!("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES must be an integer"))?;
     Ok(if limit > 0 {
-        limit.min(MAX_DECODED_BYTES as i64) as usize
+        limit as usize
     } else {
-        MAX_DECODED_BYTES
+        DEFAULT_DECODED_BYTES
     })
 }
 
@@ -61,6 +65,7 @@ pub(super) struct GpuVideoDecoder {
     config: GpuVideoDecoderConfig,
     worker: Arc<Mutex<Option<Worker>>>,
     admission: Arc<Semaphore>,
+    pending: Arc<Semaphore>,
     max_decoded_bytes: usize,
 }
 
@@ -193,12 +198,6 @@ impl Decoded {
     }
 }
 
-#[derive(Default)]
-pub(super) struct FetchedGpuVideos {
-    pub clips: Vec<Arc<VideoClip>>,
-    pub uuids: Vec<Option<String>>,
-}
-
 impl MultimodalModelInfo {
     pub(crate) fn configure_gpu_video(
         &mut self,
@@ -222,7 +221,8 @@ impl MultimodalModelInfo {
         self.gpu_video_decoder = Some(Arc::new(GpuVideoDecoder {
             config: config.clone(),
             worker: Arc::new(Mutex::new(None)),
-            admission: Arc::new(Semaphore::new(4)),
+            admission: Arc::new(Semaphore::new(MAX_ACTIVE)),
+            pending: Arc::new(Semaphore::new(MAX_PENDING)),
             max_decoded_bytes: decoded_byte_limit(
                 std::env::var_os("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES").as_deref(),
             )?,
@@ -247,105 +247,73 @@ impl MultimodalModelInfo {
         }
         Ok(())
     }
+}
 
-    pub(super) async fn fetch_gpu_videos(
-        &self,
-        parts: &mut Vec<MediaContentPart>,
-        options: VideoIoKwargs,
-    ) -> Result<FetchedGpuVideos> {
-        let enabled = self.gpu_video_decoder.is_some();
-        if options
-            .backend
-            .is_some_and(|backend| (backend == VideoBackend::Pynvvideocodec) != enabled)
-        {
+/// A single request's cache misses share one decoded RGB budget. Keep the
+/// permit alive even if the caller cancels an in-flight blocking I/O task.
+pub(super) struct DecodeBatch {
+    decoder: Arc<GpuVideoDecoder>,
+    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    remaining: usize,
+}
+
+impl GpuVideoDecoder {
+    pub(super) async fn admit(self: &Arc<Self>) -> Result<DecodeBatch> {
+        let _pending = self.pending.clone().try_acquire_owned().map_err(|_| Error::GpuVideoBusy)?;
+        let permit = tokio::time::timeout(IO_TIMEOUT, self.admission.clone().acquire_owned())
+            .await
+            .map_err(|_| Error::GpuVideoBusy)?
+            .map_err(|_| Error::GpuVideoBusy)?;
+        Ok(DecodeBatch {
+            decoder: self.clone(),
+            permit: Arc::new(permit),
+            remaining: self.max_decoded_bytes,
+        })
+    }
+}
+
+// Blocking preprocessing may outlive a cancelled request. Tie admission
+// to the RGB allocation so the next request cannot reuse its slot early.
+struct AdmittedRgb {
+    pixels: Bytes,
+    _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for AdmittedRgb {
+    fn as_ref(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
+impl DecodeBatch {
+    pub(super) async fn decode(
+        &mut self,
+        raw: RawMedia<VideoSource>,
+        cfg: VideoFetchConfig,
+        key: String,
+    ) -> Result<Arc<VideoClip>> {
+        if cfg.max_long_side_pixel.is_some() {
             return Err(Error::UnsupportedMultimodalContent(
-                "per-request video backend changes",
+                "video resizing with NVDEC",
             ));
         }
-        let mut fetched = FetchedGpuVideos::default();
-        if !enabled {
-            return Ok(fetched);
-        }
-        let mut remaining = self.gpu_video_decoder.as_ref().unwrap().max_decoded_bytes;
-        for part in std::mem::take(parts) {
-            let (source, uuid) = match part {
-                MediaContentPart::VideoUrl {
-                    url,
-                    uuid,
-                    fps,
-                    max_long_side_pixel,
-                } => {
-                    if fps.is_some() || max_long_side_pixel.is_some() {
-                        return Err(Error::UnsupportedMultimodalContent(
-                            "video URL resize/fps extensions with NVDEC",
-                        ));
-                    }
-                    let source = if url.starts_with("data:video/")
-                        || reqwest_0_13::Url::parse(&url)
-                            .is_ok_and(|parsed| parsed.scheme() == "data")
-                    {
-                        MediaSource::DataUrl(url)
-                    } else {
-                        MediaSource::Url(url)
-                    };
-                    (source, uuid)
-                }
-                MediaContentPart::VideoData { data, uuid, .. } => {
-                    (MediaSource::InlineBytes(data), uuid)
-                }
-                other => {
-                    parts.push(other);
-                    continue;
-                }
-            };
-            let clip = self.fetch_gpu_video(source, options, remaining).await?;
-            remaining -= clip.rgb_video().expect("NVDEC RGB frames").data.len();
-            fetched.uuids.push(uuid.map(|uuid| format!("nvdec:{uuid}")));
-            fetched.clips.push(clip);
-        }
-        Ok(fetched)
-    }
-
-    pub(super) async fn fetch_gpu_video(
-        &self,
-        source: MediaSource,
-        options: VideoIoKwargs,
-        remaining: usize,
-    ) -> Result<Arc<VideoClip>> {
-        let decoder =
-            Arc::clone(self.gpu_video_decoder.as_ref().expect("configured NVDEC backend"));
-        // Bound fetches and queued encoded buffers independently of the decoder lock.
-        let permit =
-            decoder.admission.clone().try_acquire_owned().map_err(|_| Error::GpuVideoBusy)?;
-        let (sampling, _) = self.video_sampling_policy().expect("configured video model");
-        let sampling = options.sampling(sampling)?;
+        let sampling = cfg.sampling;
         let FrameSampling::UpTo { max_frames } = sampling else {
             bail_multimodal!("NVDEC bridge requires a uniform video sampler");
         };
-        let raw = self.media_connector.fetch_video_bytes(source).await?;
+        let decoder = self.decoder.clone();
+        let permit = self.permit.clone();
         let decode_options = DecodeOptions {
             encoded_bytes: raw.bytes.len(),
             num_frames: max_frames,
-            fps: options.fps.map_or(-1.0, |fps| fps.get()),
-            max_decoded_bytes: remaining.min(decoder.max_decoded_bytes),
+            fps: cfg.loader_fps.unwrap_or(-1.0),
+            max_decoded_bytes: self.remaining,
         };
         let mut guard = decoder.worker.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+        let (clip, size) = tokio::task::spawn_blocking(move || {
             if guard.is_none() {
                 *guard = Some(Worker::start(&decoder.config)?);
             }
-            let hash = format!(
-                "nvdec:{}",
-                hash_video_with_config(
-                    &raw.bytes,
-                    &VideoFetchConfig {
-                        sampling,
-                        loader_fps: options.fps.map(|fps| fps.get()),
-                        ..VideoFetchConfig::default()
-                    }
-                )
-            );
             let result = guard.as_mut().unwrap().decode(&raw.bytes, decode_options);
             if result.as_ref().is_err_and(|e| !matches!(e, Error::InvalidVideo { .. })) {
                 *guard = None;
@@ -353,8 +321,12 @@ impl MultimodalModelInfo {
             let (bytes, decoded) = result?;
             let [frames, height, width, _] = decoded.shape;
             let frame_len = width * height * 3;
+            let size = bytes.len();
             let rgb = DecodedRgbVideo::new(
-                bytes,
+                Bytes::from_owner(AdmittedRgb {
+                    pixels: bytes,
+                    _permit: permit,
+                }),
                 (0..frames)
                     .map(|i| DecodedRgbFrame {
                         width: width as u32,
@@ -364,18 +336,20 @@ impl MultimodalModelInfo {
                     })
                     .collect(),
             );
-            // Native preprocessing only needs RGB; release encoded bytes after hashing.
-            let mut clip = VideoClip::new_rgb(rgb, Bytes::new(), raw.source, hash).with_sampling(
+            // The tracker already supplied the cache key. Keep only the decoded pixels.
+            let mut clip = VideoClip::new_rgb(rgb, Bytes::new(), raw.source, key).with_sampling(
                 Some(VideoSamplingInfo {
                     source_fps: decoded.source_fps,
                     frame_indices: decoded.frame_indices,
                 }),
             );
             clip.sample_fps = frames as f64 / decoded.duration;
-            Ok(Arc::new(clip))
+            Ok::<_, Error>((Arc::new(clip), size))
         })
         .await
-        .map_err(|error| multimodal!("NVDEC decode task failed: {}", error.as_report()))?
+        .map_err(|error| multimodal!("NVDEC decode task failed: {}", error.as_report()))??;
+        self.remaining -= size;
+        Ok(clip)
     }
 }
 
@@ -427,20 +401,20 @@ worker['serve'](sys.stdin.buffer, sys.stdout.buffer, decode)
     }
 
     #[test]
-    fn operator_video_budget_is_an_additional_request_limit() {
+    fn operator_budget_can_raise_or_lower_the_default() {
         for (value, expected) in [
-            (None, MAX_DECODED_BYTES),
+            (None, DEFAULT_DECODED_BYTES),
             (Some("12"), 12),
-            (Some("0"), MAX_DECODED_BYTES),
-            (Some("-1"), MAX_DECODED_BYTES),
-            (Some("999999999"), MAX_DECODED_BYTES),
+            (Some("0"), DEFAULT_DECODED_BYTES),
+            (Some("-1"), DEFAULT_DECODED_BYTES),
+            (Some("2147483648"), 2_147_483_648),
         ] {
             assert_eq!(
                 decoded_byte_limit(value.map(std::ffi::OsStr::new)).unwrap(),
                 expected
             );
         }
-        assert!(decoded_byte_limit(Some(std::ffi::OsStr::new("invalid"))).is_err());
+        decoded_byte_limit(Some(std::ffi::OsStr::new("invalid"))).unwrap_err();
     }
 
     #[test]
@@ -471,7 +445,7 @@ def decode_frames(data, request):
     }
 
     #[tokio::test]
-    async fn mixed_media_keeps_video_order_and_recovers_after_decoder_crash() {
+    async fn video_batch_enforces_shared_limit_and_recovers_after_decoder_crash() {
         let (_dir, config) = fake_decoder(
             r#"
 seen_invalid = False
@@ -484,78 +458,113 @@ def decode_frames(data, request):
     return [1,2,2,3], bytes([seen_invalid])*12 if data == b'probe' else data[:1]*12
 "#,
         );
-        let (mut info, options) = gpu_info(&config);
-        let video = |data: &[u8], uuid: &str| MediaContentPart::VideoData {
-            data: data.to_vec(),
-            mime_type: None,
-            uuid: Some(uuid.into()),
-        };
-        let mut image = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(2, 2)
-            .write_to(&mut image, image::ImageFormat::Png)
-            .unwrap();
-        let parts = vec![
-            video(b"a", "one"),
-            MediaContentPart::ImageData {
-                data: image.into_inner(),
-                mime_type: None,
-                detail: None,
-                uuid: Some("image".into()),
-            },
-            MediaContentPart::VideoUrl {
-                url: Arc::new("data:video/mp4;base64,Yg==".into()),
-                uuid: Some("two".into()),
-                fps: None,
-                max_long_side_pixel: None,
-            },
-        ];
-        let fetched = info.fetch_media(parts, options).await.unwrap();
-        assert_eq!(fetched.images.len(), 1);
-        assert_eq!(fetched.image_uuids, [Some("image".into())]);
-        assert_eq!(fetched.videos.len(), 2);
-        assert!(fetched.videos.iter().all(|clip| clip.raw_bytes.is_empty()));
-        assert_eq!(
-            fetched.videos[0].rgb_video().unwrap().data.as_ref(),
-            b"aaaaaaaaaaaa"
-        );
-        assert_eq!(
-            fetched.videos[1].rgb_video().unwrap().data.as_ref(),
-            b"bbbbbbbbbbbb"
-        );
-        assert_ne!(fetched.video_uuids[0], fetched.video_uuids[1]);
-        assert!(fetched.video_uuids.iter().all(|id| id.as_ref().unwrap().starts_with("nvdec:")));
-        let case_url = MediaContentPart::VideoUrl {
-            url: Arc::new("DaTa:video/mp4;base64,Yw==".into()),
-            uuid: None,
-            fps: None,
-            max_long_side_pixel: None,
-        };
-        let case = info.fetch_media(vec![case_url], options).await.unwrap();
-        assert_eq!(
-            case.videos[0].rgb_video().unwrap().data.as_ref(),
-            b"cccccccccccc"
-        );
-        assert!(info.fetch_media(vec![video(b"crash", "crash")], options).await.is_err());
-        let recovered = info.fetch_media(vec![video(b"c", "three")], options).await.unwrap();
-        assert_eq!(
-            recovered.videos[0].rgb_video().unwrap().data.as_ref(),
-            b"cccccccccccc"
-        );
+        let (info, _) = gpu_info(&config);
+        let decoder = info.gpu_video_decoder.as_ref().unwrap();
+        let mut batch = decoder.admit().await.unwrap();
+        for (data, pixel) in [(&b"a"[..], b'a'), (b"b", b'b')] {
+            let clip = decode(&mut batch, data).await.unwrap();
+            assert!(clip.raw_bytes.is_empty());
+            assert_eq!(clip.rgb_video().unwrap().data.as_ref(), &[pixel; 12]);
+        }
+        decode(&mut batch, b"crash").await.unwrap_err();
+        decode(&mut batch, b"c").await.unwrap();
         assert!(matches!(
-            info.fetch_media(vec![video(b"bad", "bad")], options).await,
+            decode(&mut batch, b"bad").await,
             Err(Error::InvalidVideo { .. })
         ));
-        let probe = info.fetch_media(vec![video(b"probe", "probe")], options).await.unwrap();
-        assert_eq!(probe.videos[0].rgb_video().unwrap().data.as_ref(), &[1; 12]);
-        Arc::get_mut(info.gpu_video_decoder.as_mut().unwrap())
-            .unwrap()
-            .max_decoded_bytes = 20;
-        let error = info
-            .fetch_media(vec![video(b"a", "a"), video(b"b", "b")], options)
-            .await
-            .err()
-            .unwrap();
+        let probe = decode(&mut batch, b"probe").await.unwrap();
+        assert_eq!(probe.rgb_video().unwrap().data.as_ref(), &[1; 12]);
+        batch.remaining = 20;
+        decode(&mut batch, b"a").await.unwrap();
+        let error = decode(&mut batch, b"b").await.unwrap_err();
         assert!(error.as_report().to_string().contains("oversized NVDEC"));
+    }
+
+    async fn decode(batch: &mut DecodeBatch, data: &[u8]) -> Result<Arc<VideoClip>> {
+        batch
+            .decode(
+                RawMedia {
+                    bytes: data.to_vec().into(),
+                    source: VideoSource::InlineBytes,
+                },
+                VideoFetchConfig {
+                    sampling: FrameSampling::UpTo { max_frames: 256 },
+                    loader_fps: Some(2.),
+                    ..Default::default()
+                },
+                "test".into(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn warm_video_does_not_need_decoder_admission() {
+        use llm_multimodal::MediaContentPart;
+        use vllm_engine_core_client::protocol::dtype::ModelDtype;
+        let (_dir, config) = fake_decoder(
+            r#"
+def decode_frames(data, request):
+    assert request['fps'] == 1
+    return [1,40,80,3], b'x'*(40*80*3)
+"#,
+        );
+        let (info, options) = gpu_info(&config);
+        let cache = super::super::cache::test_shm_cache();
+        let prepare = async || {
+            let pins = cache.pins();
+            let part = MediaContentPart::VideoData {
+                data: vec![42],
+                mime_type: None,
+                uuid: Some("clip".into()),
+            };
+            let fetched = info.fetch_raw_media(vec![part], Some(&pins), options).await?;
+            info.prepare_videos(fetched.videos, ModelDtype::Float32, Some(&pins)).await
+        };
+        prepare().await.unwrap();
+        // Saturate the queue. An eager decode would fail even on a cache hit.
+        let decoder = info.gpu_video_decoder.as_ref().unwrap();
+        let _busy = decoder.pending.acquire_many(MAX_PENDING as u32).await.unwrap();
+        prepare().await.unwrap();
+    }
+
+    #[test]
+    fn full_hd_uses_configured_host_budget() {
+        let options = DecodeOptions {
+            encoded_bytes: 1,
+            num_frames: 256,
+            fps: 2.,
+            max_decoded_bytes: decoded_byte_limit(Some("2147483648".as_ref())).unwrap(),
+        };
+        let frames = Decoded {
+            shape: [256, 1080, 1920, 3],
+            frame_indices: (0..256).collect(),
+            source_fps: 2.,
+            duration: 128.,
+            total_frames: 256,
+        };
+        assert_eq!(frames.validate(options).unwrap(), 1_592_524_800);
+        frames
+            .validate(DecodeOptions {
+                max_decoded_bytes: DEFAULT_DECODED_BYTES,
+                ..options
+            })
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn admission_follows_rgb_until_preprocessing_releases_it() {
+        let (_dir, config) =
+            fake_decoder("def decode_frames(data, request): return [1,2,2,3], b'x'*12");
+        let (info, _) = gpu_info(&config);
+        let decoder = info.gpu_video_decoder.as_ref().unwrap();
+        let mut batch = decoder.admit().await.unwrap();
+        let clip = decode(&mut batch, b"x").await.unwrap();
+        let pixels = clip.rgb_video().unwrap().data.clone();
+        drop(clip);
+        drop(batch);
+        assert_eq!(decoder.admission.available_permits(), MAX_ACTIVE - 1);
+        drop(pixels);
+        assert_eq!(decoder.admission.available_permits(), MAX_ACTIVE);
     }
 
     #[tokio::test]
@@ -572,12 +581,12 @@ def decode_frames(data, request):
     return [1,2,2,3], b'x'*12
 "#;
         let (_dir, config) = fake_decoder(&script);
-        let (info, options) = gpu_info(&config);
+        let (info, _) = gpu_info(&config);
         let info = Arc::new(info);
         let admission = info.gpu_video_decoder.as_ref().unwrap().admission.clone();
         let task = tokio::spawn(async move {
-            info.fetch_gpu_video(MediaSource::InlineBytes(b"x".to_vec()), options, 100)
-                .await
+            let mut batch = info.gpu_video_decoder.as_ref().unwrap().admit().await.unwrap();
+            decode(&mut batch, b"x").await
         });
         let mut connection = tokio::task::spawn_blocking(move || {
             let (mut connection, _) = listener.accept().unwrap();
@@ -605,17 +614,14 @@ def decode_frames(data, request):
     }
 
     #[tokio::test]
-    async fn saturated_decoder_rejects_before_fetching_or_starting_python() {
-        let (info, options) = gpu_info(&GpuVideoDecoderConfig {
+    async fn saturated_decoder_rejects_before_starting_python() {
+        let (info, _) = gpu_info(&GpuVideoDecoderConfig {
             python: "/does/not/exist".into(),
             memory_gb: serde_json::from_str("1").unwrap(),
         });
         let decoder = info.gpu_video_decoder.as_ref().unwrap();
-        let _permit = decoder.admission.acquire_many(4).await.unwrap();
-        let error = info
-            .fetch_gpu_video(MediaSource::InlineBytes(Vec::new()), options, 100)
-            .await
-            .unwrap_err();
+        let _permit = decoder.pending.acquire_many(MAX_PENDING as u32).await.unwrap();
+        let error = decoder.admit().await.err().unwrap();
         assert!(matches!(error, Error::GpuVideoBusy));
         assert!(matches!(error.kind(), crate::error::ErrorKind::Unavailable));
         assert!(decoder.worker.lock().await.is_none());

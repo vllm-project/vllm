@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import get_current_attn_backends
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache import worker_receiver_cache_from_config
@@ -208,6 +209,7 @@ class WorkerBase:
         connector = getattr(self.model_runner, "aux_output_connector", None)
         if connector is not None:
             connector.begin_step(metadata)
+            connector.flush()
 
     def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
         release_fn = getattr(
@@ -227,6 +229,10 @@ class WorkerBase:
         """Whether a weight update started and has not finished successfully,
         so the model weights may be incomplete."""
         return False
+
+    def get_weight_update_state(self) -> str:
+        """Return the current weight update state."""
+        return WeightUpdateState.COMMITTED.value
 
     def apply_model(self, fn: Callable[[nn.Module], _R]) -> _R:
         """Apply a function on the model inside this worker."""
@@ -416,19 +422,19 @@ class WorkerWrapperBase:
         kv_cache_config = kv_cache_configs[self.global_rank]
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            self.worker.initialize_from_config(kv_cache_config)  # type: ignore
+            self.worker.initialize_from_config(kv_cache_config)
 
     def extend_kv_cache(self, num_blocks: int) -> None:
         # The KV connector created here reads the current config.
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            self.worker.extend_kv_cache(num_blocks)  # type: ignore
+            self.worker.extend_kv_cache(num_blocks)
 
     def init_device(self):
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
             # To make vLLM config available during device initialization
-            self.worker.init_device()  # type: ignore
+            self.worker.init_device()
             hook = getattr(self._worker_extension_cls, "init_worker_extension", None)
             if callable(hook):
                 hook(self.worker)

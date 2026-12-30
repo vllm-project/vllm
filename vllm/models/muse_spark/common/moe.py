@@ -54,7 +54,10 @@ class MuseSparkRouter(BaseRouter):
         """Routes for the next call, which then returns them instead of routing its
         router logits (a caller that routed the rows earlier, e.g. before gathering
         them)."""
-        self._precomputed_routes = (topk_weights, topk_ids)
+        self._precomputed_routes = (  # unref: ignore[unused-attribute]
+            topk_weights,
+            topk_ids,
+        )
 
     def take_precomputed_routes(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Detach the routes set by `set_precomputed_routes` (None when there are

@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
     _backend_activation_key,
+    _user_moe_activation_override,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
@@ -170,6 +171,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.activation_quant_key = self.resolve_activation_quant_key(
             activation_quant_key, explicit=True
         )
+        self.moe_activation_override = _user_moe_activation_override()
         self.weight_block_size: list[int] = [1, MXFP4_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
         # Set in `_setup_kernel` for Triton backends.
@@ -179,8 +181,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )
-        # The oracle may fall back to a backend computing another activation
-        # format (EMULATION computes MXFP4): reject an override it cannot honour.
+        # Validate against the oracle's selection tier; EMULATION computes MXFP4.
         backend_key = (
             kMxfp4Dynamic
             if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
@@ -255,6 +256,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         w13, w2, w13_scale, w2_scale, w13_bias, w2_bias = (
             convert_weight_to_mxfp4_moe_kernel_format(
                 mxfp4_backend=self.mxfp4_backend,
+                experts_cls=self.experts_cls,
                 layer=layer,
                 w13_weight=w13,
                 w2_weight=w2,
@@ -262,7 +264,8 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 w2_weight_scale=w2_scale,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
-                use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
+                activation_quant_key=self.moe_activation_override,
+                requested_activation_key=self.activation_quant_key,
             )
         )
 
@@ -326,6 +329,8 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),
             layer=layer,
+            moe_config=self.moe,
+            activation_key=self.activation_quant_key,
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:

@@ -160,6 +160,9 @@ def test_get_open_port_ephemeral_without_dp_master_port(
         ("ipc://some_path", ("ipc", "some_path", "")),
         ("tcp://127.0.0.1:5555", ("tcp", "127.0.0.1", "5555")),
         ("tcp://[::1]:5555", ("tcp", "::1", "5555")),  # IPv6 address
+        # Port 0 = ephemeral port; urllib3 < 2 parses it as no port.
+        ("tcp://10.0.0.1:0", ("tcp", "10.0.0.1", "0")),
+        ("tcp://[::1]:0", ("tcp", "::1", "0")),
         ("inproc://some_identifier", ("inproc", "some_identifier", "")),
     ],
 )
@@ -174,6 +177,7 @@ def test_split_zmq_path(path, expected):
         "tcp://127.0.0.1",  # Missing port
         "tcp://[::1]",  # Missing port for IPv6
         "tcp://:5555",  # Missing host
+        "tcp://127.0.0.1/path:0",  # The ":0" is part of the path, not a port
     ],
 )
 def test_split_zmq_path_invalid(invalid_path):
@@ -268,29 +272,29 @@ def test_split_host_port():
     # invalid ipv4
     with pytest.raises(ValueError):
         # multi colon
-        assert split_host_port("127.0.0.1::5555")
+        split_host_port("127.0.0.1::5555")
     with pytest.raises(ValueError):
         # tailing colon
-        assert split_host_port("127.0.0.1:5555:")
+        split_host_port("127.0.0.1:5555:")
     with pytest.raises(ValueError):
         # no colon
-        assert split_host_port("127.0.0.15555")
+        split_host_port("127.0.0.15555")
     with pytest.raises(ValueError):
         # none int port
-        assert split_host_port("127.0.0.1:5555a")
+        split_host_port("127.0.0.1:5555a")
 
     # valid ipv6
     assert split_host_port("[::1]:5555") == ("::1", 5555)
     # invalid ipv6
     with pytest.raises(ValueError):
         # multi colon
-        assert split_host_port("[::1]::5555")
+        split_host_port("[::1]::5555")
     with pytest.raises(IndexError):
         # no colon
-        assert split_host_port("[::1]5555")
+        split_host_port("[::1]5555")
     with pytest.raises(ValueError):
         # none int port
-        assert split_host_port("[::1]:5555a")
+        split_host_port("[::1]:5555a")
 
 
 def test_join_host_port():

@@ -45,7 +45,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.device,
             cudagraph_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
-                self.num_speculative_steps + 1
+                self.vllm_config.uniform_decode_query_len
             ),
             # Draft prefill shares the target's padded attention metadata.
             varlen_decode=self.enable_adaptive_verification,
@@ -145,8 +145,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # request's query length to include any rejected positions. By doing so,
         # we can also reuse the attention metadata (e.g., query_start_loc,
         # seq_lens) of the target model.
-        if aux_hidden_states:
-            assert self.method == "eagle3"
+        if getattr(self, "method", None) == "eagle3":
+            assert aux_hidden_states
             hidden_states = self.model.combine_hidden_states(
                 torch.cat(aux_hidden_states, dim=-1)
             )

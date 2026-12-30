@@ -3,8 +3,7 @@
 
 //! Supported media-loader settings, shared by startup and request parsing.
 
-use llm_multimodal::hasher::hash_video_with_config;
-use llm_multimodal::{FrameSampling, MediaContentPart, VideoFetchConfig, sample_fps_in_range};
+use llm_multimodal::{FrameSampling, sample_fps_in_range};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -44,7 +43,7 @@ pub struct VideoIoKwargs {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "frame_budget"
     )]
-    pub(super) num_frames: Option<u32>,
+    num_frames: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) backend: Option<VideoBackend>,
 }
@@ -81,15 +80,13 @@ impl<'de> Deserialize<'de> for GpuMemoryGb {
     }
 }
 
-const MAX_VIDEO_FRAMES: u32 = 256;
-
 fn frame_budget<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<u32>, D::Error> {
     let value = Option::<u32>::deserialize(deserializer)?;
-    if value.is_some_and(|count| !(1..=MAX_VIDEO_FRAMES).contains(&count)) {
+    if value == Some(0) {
         return Err(serde::de::Error::custom(
-            "video.num_frames must be in [1, 256]",
+            "video.num_frames must be positive",
         ));
     }
     Ok(value)
@@ -124,81 +121,41 @@ impl VideoIoKwargs {
     }
 
     /// These two fields are cross-dependent: Python clears the other startup
-    /// field when a request supplies only one. Decoder selection is independent.
+    /// field when a request supplies only one. The decoder is fixed at startup.
     pub fn merge(self, request: Self) -> Self {
-        Self {
-            backend: request.backend.or(self.backend),
-            ..if request.fps.is_some() || request.num_frames.is_some() {
-                request
-            } else {
-                self
+        if request.is_empty() {
+            self
+        } else {
+            Self {
+                backend: self.backend,
+                ..request
             }
         }
     }
 
-    pub(super) fn prepare_part(
+    pub(super) fn sampling(
         self,
-        part: &mut MediaContentPart,
         sampling: FrameSampling,
-        model_policy: (FrameSampling, Option<f64>),
-    ) -> Result<()> {
-        let (uuid, requested_fps, cap) = match part {
-            MediaContentPart::VideoUrl {
-                uuid,
-                fps,
-                max_long_side_pixel,
-                ..
-            } => {
-                if fps.is_some() && matches!(sampling, FrameSampling::UpTo { .. }) {
-                    return Err(Error::UnsupportedMultimodalContent(
-                        "video fps for a model that samples a fixed number of frames",
-                    ));
-                }
-                (uuid, *fps, *max_long_side_pixel)
+        effective: Self,
+    ) -> Result<FrameSampling> {
+        let max = match sampling {
+            FrameSampling::UpTo { max_frames } | FrameSampling::UpToThenRate { max_frames, .. } => {
+                self.num_frames.map_or(max_frames, |n| n as usize)
             }
-            MediaContentPart::VideoData { uuid, .. } => (uuid, None, None),
-            _ => return Ok(()),
+            _ if effective.num_frames.is_none() => return Ok(sampling),
+            _ => {
+                return Err(Error::UnsupportedMultimodalContent(
+                    "video.num_frames for this model's sampler",
+                ));
+            }
         };
-        let default_fps = VideoFetchConfig::default().sample_fps;
-        let rate = requested_fps
-            .or(self.fps.map(SampleFps::get))
-            .or(model_policy.1)
-            .unwrap_or(default_fps);
-        let original_rate = model_policy.1.unwrap_or(default_fps);
-        let loader_rate = self.fps.is_some() && matches!(sampling, FrameSampling::UpTo { .. });
-        if (loader_rate || (sampling, rate, cap) != (model_policy.0, original_rate, None))
-            && let Some(uuid) = uuid
-        {
-            *uuid = hash_video_with_config(
-                uuid.as_bytes(),
-                &VideoFetchConfig {
-                    sample_fps: rate,
-                    max_long_side_pixel: cap,
-                    sampling,
-                    loader_fps: if loader_rate {
-                        self.fps.map(SampleFps::get)
-                    } else {
-                        None
-                    },
-                    ..VideoFetchConfig::default()
-                },
-            );
+        // Omitting num_frames (including an FPS-only override) must not
+        // restore a larger budget than the engine profiled for.
+        let requested = effective.num_frames.map_or(max, |n| n as usize);
+        if requested > max {
+            return Err(Error::VideoFrameBudgetExceeded { requested, max });
         }
-        Ok(())
-    }
-
-    pub(super) fn sampling(self, sampling: FrameSampling) -> Result<FrameSampling> {
-        if self.num_frames.is_some()
-            && !matches!(
-                sampling,
-                FrameSampling::UpTo { .. } | FrameSampling::UpToThenRate { .. }
-            )
-        {
-            return Err(Error::UnsupportedMultimodalContent(
-                "video.num_frames for this model's sampler",
-            ));
-        }
-        Ok(sampling.with_frame_budget(self.num_frames.map(|n| n as usize)))
+        Ok(sampling.with_frame_budget(Some(requested)))
     }
 }
 
@@ -218,21 +175,6 @@ mod tests {
             let request = options(value);
             assert_eq!(server.merge(request), request);
         }
-        let gpu = options(r#"{"video":{"backend":"pynvvideocodec","fps":2}}"#);
-        assert_eq!(
-            gpu.merge(options(r#"{"video":{"num_frames":8}}"#)).backend,
-            gpu.backend
-        );
-        assert_eq!(
-            gpu.merge(options(r#"{"video":{"backend":"opencv"}}"#)).backend,
-            Some(VideoBackend::Opencv)
-        );
-        let policy = FrameSampling::UpTo { max_frames: 32 };
-        assert_eq!(VideoIoKwargs::default().sampling(policy).unwrap(), policy);
-        assert_eq!(
-            server.sampling(policy).unwrap(),
-            FrameSampling::UpTo { max_frames: 256 }
-        );
     }
 
     #[test]
@@ -240,9 +182,8 @@ mod tests {
         for value in [
             r#"[]"#,
             r#"{"video":[]}"#,
-            r#"{"video":{"backend":"torchcodec"}}"#,
+            r#"{"video":{"backend":"unknown"}}"#,
             r#"{"video":{"num_frames":0}}"#,
-            r#"{"video":{"num_frames":257}}"#,
             r#"{"video":{"num_frames":2.5}}"#,
             r#"{"video":{"fps":30}}"#,
         ] {
@@ -252,49 +193,61 @@ mod tests {
             );
         }
         let error = options(r#"{"video":{"num_frames":8}}"#)
-            .sampling(FrameSampling::EvenRounded)
+            .sampling(
+                FrameSampling::EvenRounded,
+                options(r#"{"video":{"num_frames":8}}"#),
+            )
             .unwrap_err();
         assert!(matches!(
             error.kind(),
             vllm_text::ErrorKind::InvalidRequest { .. }
         ));
     }
+
     #[test]
-    fn video_uuid_identity_tracks_effective_sampling_and_keeps_model_defaults() {
-        let make_part = || MediaContentPart::VideoData {
-            data: vec![1],
-            mime_type: None,
-            uuid: Some("clip".into()),
-        };
-        let policy = (FrameSampling::UpTo { max_frames: 32 }, None);
-        let mut original = make_part();
-        VideoIoKwargs::default().prepare_part(&mut original, policy.0, policy).unwrap();
-        let uuid = |part: MediaContentPart| match part {
-            MediaContentPart::VideoData { uuid, .. } => uuid.unwrap(),
-            _ => unreachable!(),
-        };
-        assert_eq!(uuid(original), "clip");
-        let mut identities = std::collections::HashSet::new();
-        for value in [
-            r#"{"video":{"num_frames":8}}"#,
-            r#"{"video":{"num_frames":16}}"#,
-            r#"{"video":{"fps":1,"num_frames":8}}"#,
-            r#"{"video":{"fps":2}}"#,
-            r#"{"video":{"fps":2,"num_frames":8}}"#,
+    fn startup_budget_replaces_loader_default_and_bounds_requests() {
+        for model in [
+            FrameSampling::UpTo { max_frames: 32 },
+            FrameSampling::UpToThenRate {
+                max_frames: 32,
+                rate_max_frames: 16,
+            },
         ] {
-            let opts = options(value);
-            let mut part = make_part();
-            opts.prepare_part(&mut part, opts.sampling(policy.0).unwrap(), policy).unwrap();
-            assert!(identities.insert(uuid(part)));
+            let empty = VideoIoKwargs::default();
+            let fps = options(r#"{"video":{"fps":5}}"#);
+            assert_eq!(empty.sampling(model, fps).unwrap(), model);
+            for count in [4, 128, 256, 512] {
+                let startup = VideoIoKwargs {
+                    num_frames: Some(count),
+                    ..empty
+                };
+                let budget = model.with_frame_budget(Some(count as usize));
+                assert_eq!(startup.sampling(model, startup).unwrap(), budget);
+                assert_eq!(startup.sampling(model, fps).unwrap(), budget);
+                let smaller = VideoIoKwargs {
+                    num_frames: Some(2),
+                    ..empty
+                };
+                assert_eq!(
+                    startup.sampling(model, smaller).unwrap(),
+                    model.with_frame_budget(Some(2))
+                );
+                let larger = VideoIoKwargs {
+                    num_frames: Some(count + 1),
+                    ..empty
+                };
+                assert_eq!(
+                    startup.sampling(model, larger).unwrap_err().kind(),
+                    vllm_text::ErrorKind::invalid_param("media_io_kwargs.video.num_frames")
+                );
+            }
+            assert!(matches!(
+                empty.sampling(model, options(r#"{"video":{"num_frames":33}}"#)),
+                Err(Error::VideoFrameBudgetExceeded {
+                    requested: 33,
+                    max: 32
+                })
+            ));
         }
-        let opts = options(r#"{"video":{"num_frames":32}}"#);
-        let mut explicit_default = make_part();
-        opts.prepare_part(
-            &mut explicit_default,
-            opts.sampling(policy.0).unwrap(),
-            policy,
-        )
-        .unwrap();
-        assert_eq!(uuid(explicit_default), "clip");
     }
 }

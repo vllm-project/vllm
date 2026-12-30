@@ -44,11 +44,13 @@ def test_block_hadamard_rotate_preserves_products(size: int):
 
     x = torch.randn(8, 256, dtype=torch.float64)
     w = torch.randn(16, 256, dtype=torch.float64)
+    # The rotation runs in fp32, which leaves about 1e-5 absolute error on these
+    # 256-term products.
     torch.testing.assert_close(
         block_hadamard_rotate(x, h).double() @ block_hadamard_rotate(w, h).double().T,
         x @ w.T,
         rtol=1e-5,
-        atol=1e-5,
+        atol=1e-4,
     )
 
 

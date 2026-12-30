@@ -298,7 +298,9 @@ print("caption:", caption_out)
 You can pass a list of NumPy arrays directly to the `'video'` field of the multi-modal dictionary
 instead of using multi-image input.
 
-Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL:
+Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL.
+When `mm_device_do_normalize` is enabled (the default for models that support it), the arrays and tensors must be `uint8`.
+`qwen_vl_utils` returns `float32` frames, so the example turns it off:
 
 ??? code
 
@@ -314,6 +316,7 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         model=model_path,
         enforce_eager=True,
         limit_mm_per_prompt={"video": 1},
+        mm_device_do_normalize=False,
     )
 
     sampling_params = SamplingParams(max_tokens=1024)
@@ -345,7 +348,9 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         add_generation_prompt=True,
     )
 
-    image_inputs, video_inputs = process_vision_info(messages)
+    image_inputs, video_inputs = process_vision_info(
+        messages, return_video_metadata=True
+    )
     mm_data = {}
     if video_inputs is not None:
         mm_data["video"] = video_inputs
@@ -390,6 +395,9 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
     `vidcom2` is currently supported by Qwen3-VL only. Unsupported combinations
     are rejected at startup. Enabling video pruning also disables encoder CUDA
     graphs, since the retained token count becomes data-dependent.
+
+On Qwen3-VL, chunked prefill can split a pruned video within a frame.
+The retained tokens use the same M-RoPE positions as in a single prefill step.
 
 ### Audio Inputs
 
@@ -813,7 +821,7 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     export VLLM_IMAGE_FETCH_TIMEOUT=<timeout>
     ```
 
-    For synchronous media fetching, vLLM limits response-body streaming and
+    For synchronous media fetching, the Python frontend limits response-body streaming and
     retries to twice the configured per-read timeout. This prevents a server
     that continuously sends a few response-body bytes from occupying a
     renderer worker indefinitely. The same limit applies to audio and video
@@ -823,9 +831,16 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 
 !!! note
     If an image, video or audio URL cannot be fetched, the request fails with HTTP 422 (`UnprocessableEntityError`).
-    This covers 4xx responses from the media host, malformed URLs, and DNS failures, connection errors, timeouts
-    and 5xx responses that persist after `VLLM_MEDIA_FETCH_MAX_RETRIES` attempts (default `3`).
-    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) returns the same status after a single fetch attempt.
+    `VLLM_MEDIA_FETCH_MAX_RETRIES` counts the initial attempt. Python defaults to three attempts
+    and retries connection errors (including DNS failures), timeouts, response-body transfer failures and HTTP 5xx responses.
+
+    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) defaults to one attempt. When retries are enabled,
+    it retries fetch timeouts, transport errors after a connection is established (such as an interrupted response body),
+    and HTTP 408, 429, 500, 502, 503 and 504.
+    DNS failures, refused connections and TLS handshake failures fail on the first attempt.
+
+    Each Rust attempt has its own timeout. A request holds a media processing slot across all attempts and backoff delays.
+    If all slots are busy (four by default), other requests that need media processing wait, including those with inline images.
 
 ### Video Inputs
 
@@ -890,67 +905,6 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     export VLLM_VIDEO_FETCH_TIMEOUT=<timeout>
     ```
 
-#### Rust Frontend Video Sampling
-
-The Rust frontend accepts CPU video sampling defaults through
-`--media-io-kwargs`, for example:
-
-```bash
-vllm-rs serve nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 \
-  --media-io-kwargs '{"video":{"fps":2,"num_frames":256}}'
-```
-
-Supported FPS values are 0.2 through 5; supported frame budgets are integers
-from 1 through 256. Models using the uniform video loader support both fields.
-Other model-specific samplers can reject `num_frames`. Omitting the settings
-preserves the model's existing sampling policy and defaults.
-
-The native gRPC `GenerateRequest.media_io_kwargs` accepts the same supported
-video fields. A request setting only `fps` clears the startup frame budget; a
-request setting only `num_frames` clears the startup FPS target. An absent or
-empty override keeps the startup settings. Settings apply before decoding to
-URL, data-URI, and raw-byte videos, and changed sampling scopes caller UUIDs
-so incompatible video features do not share cache entries.
-
-This support does not add per-request settings to the Rust HTTP API.
-
-For Nemotron VL video models, the Rust frontend also supports the Python
-PyNvVideoCodec decoder and its GPU admission budget:
-
-```bash
-vllm-rs serve MODEL \
-  --media-io-kwargs '{"video":{"backend":"pynvvideocodec","fps":2,"num_frames":256}}' \
-  --mm-ipc-gpu-memory-gb 10
-```
-
-Install PyNvVideoCodec in the engine's Python environment and expose the
-NVIDIA video-driver libraries to the container (for example,
-`NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`). `serve --python`
-selects that environment; a standalone frontend or render server uses
-`VLLM_RS_PYTHON` (default `python3`). Startup fails if the decoder, GPU, or
-positive memory budget is unavailable. Decoder selection is fixed at startup;
-requests may override sampling but cannot switch between GPU and CPU decoding.
-Other GPU backends and video URL resize/FPS extensions are unsupported.
-
-One resident decoder process inherits `CUDA_VISIBLE_DEVICES` and uses local
-GPU 0. Decode admission is serialized, including when a caller cancels while
-decoding. Up to four downloads/decodes may be admitted; additional GPU video
-work receives 503 while capacity is full. Downloads finish before taking the
-decoder lock, so a slow download does not hold the decode slot. Encoded clips
-use the connector's `SMG_VIDEO_MAX_INPUT_BYTES` limit (256 MiB by default).
-Decoded RGB videos together are limited to 715,827,880 bytes per request;
-a positive `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` applies a tighter limit.
-Invalid video data returns an error; decoder transport failures restart
-the process on the next request.
-
-The Python decoder returns host RGB frames for Rust preprocessing. Despite
-the historical `mm-ipc` flag name, this path does not transfer CUDA tensor
-handles: the flag controls the existing GPU decoding admission pool. Managed
-engines receive the same settings and reserve the corresponding GPU budget
-and decoder overhead. For an externally managed engine, colocate the frontend
-and engine and configure matching reservation flags on the engine. This does
-not implement video pruning or promise preprocessing/performance parity.
-
 #### Video Decoding Backend
 
 vLLM decodes video bytes into frames using a selectable decoding backend. Four
@@ -994,22 +948,36 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
 
 **PyNvVideoCodec-specific parameters:**
 
-- `hw_decoders`: Maximum number of concurrent hardware decoder slots retained
-  by each API server process. It must be a positive integer and defaults to `2`,
-  which is the recommended starting point for concurrent video workloads.
-  Because vLLM reserves GPU memory for these slots at startup, this value cannot
-  be overridden per request. Benchmark before increasing it because each
-  additional slot increases the GPU memory reservation.
+- `hw_decoders`: Maximum number of concurrent hardware decoders retained by
+  each API server process. By default, vLLM queries the GPU's NVDEC engine
+  count at startup and divides it among the API servers, rounded up and at
+  least 1 per server; for example, 4 per server on an H100 (7 engines) with 2
+  API servers. Set a positive integer to override it. Because vLLM reserves GPU
+  memory for these decoders at startup, this value cannot be overridden per
+  request.
 - `keyframe_sampling`: Unset by default, which keeps uniform sampling. Set it
   to `"nearest"` to replace each uniform frame position with the closest
   keyframe, keeping distinct frames in chronological order; if a video has too
   few keyframes, it falls back to uniform positions for that video.
+- `max_width`, `max_height`: Largest video dimensions accepted, in either
+  orientation. They default to 1920×1080, which also accepts portrait
+  1080×1920 videos. **Larger videos are rejected unless you set both**, for
+  example to 3840 and 2160 for 4K. At startup, vLLM reserves GPU memory for
+  these dimensions out of the KV cache: 1.8 GiB per API server, plus 128 MiB
+  and 129 bytes per pixel of `max_width × max_height` for each hardware decoder
+  (`hw_decoders`). That is 383 MiB per hardware decoder at 1920×1080 and
+  1.1 GiB at 3840×2160.
 
 ```bash
-# Example: explicitly use the recommended 2 hardware decoders
+# Example: use 4 hardware decoders in each API server
 vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
-  --media-io-kwargs '{"video": {"backend": "pynvvideocodec", "hw_decoders": 2}}'
+  --media-io-kwargs '{"video": {"backend": "pynvvideocodec", "hw_decoders": 4}}'
 ```
+
+Each API server also preprocesses its decoded videos (for example, resizing
+frames), one request at a time with `OMP_NUM_THREADS` PyTorch threads (1 if
+unset). If preprocessing rather than decoding limits throughput, increase
+`--api-server-count` or `OMP_NUM_THREADS`.
 
 To sample the keyframes nearest to the uniform frame positions:
 
@@ -1052,11 +1020,13 @@ preprocessing. For workloads with large videos and relatively light inference,
 such as video tagging, this can alleviate bottlenecks in CPU-based video
 decoders.
 
-!!! warning
+!!! tip
     [CUDA Multi-Process Service (MPS)](https://docs.nvidia.com/deploy/mps/quick-start.html)
-    is required when using this backend. Video decoding runs in the API server
-    process while model serving runs in the engine process, so multiple CUDA
-    processes share the same GPU. Configure and start MPS before starting vLLM.
+    is recommended for the best performance with this backend, but not
+    required. Video decoding runs in the API server processes while model
+    serving runs in the engine process, so multiple CUDA processes share the
+    same GPU; MPS lets them run on it concurrently instead of time-slicing.
+    To use it, start MPS before starting vLLM.
 
 You must also set a positive `--mm-ipc-gpu-memory-gb` value to reserve VRAM for
 video decoding. vLLM carves this budget out of the memory available to the KV
@@ -1229,7 +1199,10 @@ vLLM decodes image bytes with one of these backends:
 | Backend | Description |
 | --- | --- |
 | `pil` (default) | Pillow, returns PIL images |
-| `torchcodec` | TorchCodec for JPEG, PNG, WebP and AVIF, returning CHW `uint8` tensors; Pillow for everything else |
+| `torchcodec` | TorchCodec for eligible JPEG, PNG, and WebP images, returning CHW `uint8` tensors. Other supported images use Pillow. |
+
+Both backends use the same image format allowlist. AVIF, BLP, and ICO images
+are rejected before decoding.
 
 ```bash
 vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
@@ -1245,8 +1218,7 @@ Images with transparency, CMYK or 16-bit images, animated images and
 !!! note
     The `torchcodec` backend requires torchcodec >= 0.16 and falls back to
     Pillow when it is unavailable. Some processors only accept PIL images
-    (e.g. InternVL, DeepSeek-VL2, DeepSeek-OCR, Step3-VL and Kimi-VL) and do
-    not support this backend yet.
+    (e.g. Kimi-K2.5 and Kimi-K3) and do not support this backend yet.
 
 ### Audio Inputs
 

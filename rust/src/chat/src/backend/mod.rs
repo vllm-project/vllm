@@ -9,8 +9,9 @@ use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use vllm_text::{DynTextBackend, GenerationConfigMode, TextBackend};
 
 use crate::error::Result;
-use crate::multimodal::{MmLimitPerPrompt, MultimodalModelInfo};
+use crate::multimodal::{MediaAccess, MmLimitPerPrompt, MultimodalModelInfo};
 use crate::output::DynChatOutputProcessor;
+use crate::registry::ModelRegistry;
 use crate::renderer::DynChatRenderer;
 use crate::request::ChatRequest;
 use crate::{ChatTemplateContentFormatOption, ParserSelection, RendererSelection, ToolStrictLevel};
@@ -120,6 +121,8 @@ pub struct LoadModelBackendsOptions {
     pub mm_processor_kwargs: HashMap<String, Value>,
     pub media_io_kwargs: crate::multimodal::MediaIoKwargs,
     pub gpu_video_decoder: crate::multimodal::GpuVideoDecoderConfig,
+    /// Which media sources a request may name besides inline data.
+    pub media_access: MediaAccess,
 }
 
 /// Shared backends loaded from a model id.
@@ -132,9 +135,10 @@ pub struct LoadedModelBackends {
 pub async fn load_model_backends(
     model_id: &str,
     options: LoadModelBackendsOptions,
+    registry: &ModelRegistry,
 ) -> Result<LoadedModelBackends> {
     // Currently, we only have HuggingFace backends.
-    let loaded = hf::load_model_backends(model_id, options).await?;
+    let loaded = hf::load_model_backends(model_id, options, registry).await?;
     if let Some(info) = loaded.chat_backend.multimodal_model_info() {
         info.initialize_gpu_decoder().await?;
     }
