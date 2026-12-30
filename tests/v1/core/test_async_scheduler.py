@@ -304,8 +304,6 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
 
     scheduler.perf_metrics = None
     scheduler.prefill_hold = None
-    scheduler._pending_prefill_progress = {}
-    scheduler.scheduler_config = Mock(enable_prefill_progress=False)
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.structured_output_manager = Mock()
