@@ -17,6 +17,8 @@ from vllm.platforms.rocm import get_cdna_version
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
+from .qsa_prefill import qsa_prefill_attention, use_qsa_prefill_kernel
+
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 # CDNA version -> (max rows, BLOCK_N, warps) for scoring single-row decode
@@ -1290,8 +1292,14 @@ def qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    compress_ratio: int | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
+    """Run sparse GQA directly over paged bf16 or fp8 K/V caches.
+
+    Pass `compress_ratio` when `logical_indices` comes from
+    `expand_qsa_block_indices_cuda` with that ratio: large FP8 steps on gfx950
+    then look up the cache once per block instead of once per token.
+    """
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA sparse attention requires a GPU and Triton")
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
@@ -1330,6 +1338,19 @@ def qsa_sparse_paged_attention(
     assert out.stride(2) == 1
     if not q.shape[0]:
         return out
+    if compress_ratio is not None and use_qsa_prefill_kernel(
+        q, k_cache, v_cache, compress_ratio
+    ):
+        return qsa_prefill_attention(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            out,
+            compress_ratio,
+        )
 
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)

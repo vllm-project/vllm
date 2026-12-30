@@ -5,6 +5,7 @@ import inspect
 import math
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,6 +17,7 @@ from vllm.models.qwen4_exp.amd import (
 )
 from vllm.models.qwen4_exp.amd import qsa_indexer
 from vllm.models.qwen4_exp.amd.ops import qsa as qsa_ops
+from vllm.models.qwen4_exp.amd.ops import qsa_prefill as qsa_prefill_ops
 from vllm.models.qwen4_exp.amd.ops.qsa_prepare import (
     qsa_prepare,
     supports_fused_pre_indexer,
@@ -825,7 +827,10 @@ def test_qsa_sparse_paged_attention_matches_reference(
 ) -> None:
     # Every CDNA version's launch profile runs on any ROCm GPU.
     monkeypatch.setattr(qsa_ops, "get_cdna_version", lambda: cdna_version)
+    monkeypatch.setattr(qsa_prefill_ops, "get_cdna_version", lambda: cdna_version)
     monkeypatch.setattr(qsa_ops, "num_compute_units", lambda: num_cus)
+    prefill_attention = Mock(wraps=qsa_prefill_ops.qsa_prefill_attention)
+    monkeypatch.setattr(qsa_ops, "qsa_prefill_attention", prefill_attention)
     torch.manual_seed(2)
     head_dim = 256
     num_requests = 2
@@ -865,6 +870,12 @@ def test_qsa_sparse_paged_attention_matches_reference(
         .reshape(num_requests, num_pages_per_request)
         .to(torch.int32)
     )
+    if kv_dtype == "fp8":
+        # The last token of each request is not written yet. Fails if a kernel
+        # reads the unselected rest of a row's open block.
+        for page in block_table[:, -1].tolist():
+            k_cache[page, -1].fill_(float("nan"))
+            v_cache[page, -1].fill_(float("nan"))
     rows_per_request = math.ceil(num_rows / num_requests)
     row_indices = torch.arange(num_rows, device="cuda", dtype=torch.int32)
     token_to_req = row_indices // rows_per_request
@@ -918,6 +929,12 @@ def test_qsa_sparse_paged_attention_matches_reference(
         logical_indices,
         block_table,
         token_to_req,
+        compress_ratio=indexer_compress_ratio,
+    )
+    assert prefill_attention.called == (
+        cdna_version == 4
+        and k_cache.dtype == torch.float8_e4m3fn
+        and num_rows >= qsa_prefill_ops.QSA_PREFILL_MIN_ROWS
     )
     expected = _qsa_sparse_paged_attention_reference(
         q,
