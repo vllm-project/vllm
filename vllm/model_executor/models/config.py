@@ -838,8 +838,22 @@ class Gemma4Config(VerifyAndUpdateConfig):
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         max_head_dim = max(head_dims.values())
+        cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "")
 
         if (
+            vllm_config.attention_config.backend is None
+            and isinstance(cache_dtype, str)
+            and cache_dtype.startswith("manifold_")
+            and max_head_dim <= 512
+        ):
+            vllm_config.attention_config.backend = AttentionBackendEnum.MANIFOLD_KV
+            logger.info(
+                "Gemma4 model has heterogeneous head dimensions %s with "
+                "kv_cache_dtype=%s; selecting MANIFOLD_KV backend.",
+                head_dims,
+                cache_dtype,
+            )
+        elif (
             not envs.VLLM_BATCH_INVARIANT
             and is_fa_version_supported(4)
             and max_head_dim <= 512

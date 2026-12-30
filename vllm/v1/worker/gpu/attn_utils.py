@@ -519,6 +519,7 @@ def build_attn_metadata(
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
     pcp_partitioned: bool = False,
+    tail_block_table: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -582,6 +583,7 @@ def build_attn_metadata(
             max_query_len=max_query_len,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
+            tail_block_table=tail_block_table,
             causal=group_causal,
             pcp_partitioned=pcp_partitioned,
             dcp_local_seq_lens=dcp_local_seq_lens,
