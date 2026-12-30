@@ -17,10 +17,12 @@ from torch import nn
 import vllm.envs as envs
 from vllm import ir
 from vllm.config.parallel import ParallelConfig
-from vllm.distributed import get_dp_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -39,32 +41,12 @@ from vllm.models.nemotron_shortcut.nvidia.moe.runner import (
     NemotronShortcutMoERunner,
     StagedDispatch,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import SdsaPagesMetadata
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
 logger = init_logger(__name__)
-
-
-def dp_padding_rows(num_rows: int) -> torch.Tensor | None:
-    """The padding rows of the batch the router sees (DP padding to the busiest
-    engine's token count, CUDA graph padding) as a bool `[num_rows]` mask, under
-    data parallelism; None without DP, without a mask in the forward context
-    (the drafter's), with VLLM_MOE_SKIP_PADDING off, or for another row count
-    (rows gathered from other ranks)."""
-    if not envs.VLLM_MOE_SKIP_PADDING or not is_forward_context_available():
-        return None
-    if get_dp_group().world_size == 1:
-        return None
-    pad = get_forward_context().is_padding
-    if (
-        pad is None
-        or pad.dtype != torch.bool
-        or pad.shape != (num_rows,)
-        or not pad.is_contiguous()
-    ):
-        return None
-    return pad
 
 
 class NemotronShortcutMoEOutput(nn.Module):
@@ -132,6 +114,7 @@ class NemotronShortcutMoE(nn.Module):
     ) -> None:
         super().__init__()
         self.routed_scaling_factor = config.routed_scaling_factor
+        self.draft_prefill: tuple[str, torch.Tensor] | None = None
         self.top_k = config.num_experts_per_tok
         # route_logit_space as one kernel (bitwise equal); the batch-invariant
         # mode's sorted ids keep the torch ops.
@@ -224,12 +207,31 @@ class NemotronShortcutMoE(nn.Module):
         renormalize: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores.
-        Padding rows (`dp_padding_rows`) get expert id -1 and weight 0, so no
-        rank's experts compute them."""
-        pad = dp_padding_rows(gating_output.shape[0])
+        CUDA graph and DP padding rows get expert id -1 and weight 0, as the
+        other routers give them (`VLLM_MOE_SKIP_PADDING`)."""
+        num_tokens = gating_output.shape[0]
+        pad = get_moe_padding_mask(num_tokens)
+        if (
+            self.draft_prefill is not None
+            and envs.VLLM_MOE_SKIP_PADDING
+            and self.runner.overlaps_transport
+            and not self.runner.do_naive_dispatch_combine
+        ):
+            name, rows = self.draft_prefill
+            metadata = get_forward_context().attn_metadata
+            layer = metadata.get(name) if isinstance(metadata, dict) else None
+            # Draft decode has one query token per request, even with graph padding.
+            if (
+                isinstance(layer, SdsaPagesMetadata)
+                and layer.max_query_len > 1
+                and num_tokens > rows.numel()
+            ):
+                unread = rows.new_ones((num_tokens,), dtype=torch.bool)
+                unread.index_fill_(0, rows, False)
+                pad = unread if pad is None else pad | unread
         if pad is not None:
             logger.info_once(
-                "Nemotron Shortcut MoE: DP and CUDA graph padding rows are routed "
+                "Nemotron Shortcut MoE: CUDA graph and DP padding rows are routed "
                 "to no expert"
             )
         if self.fused_topk:

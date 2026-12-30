@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
-
 use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_chat::{
@@ -23,8 +21,8 @@ use crate::error::{ApiError, chat_request_error, invalid_request};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::types::VllmXargs;
 use crate::utils::{
-    ResolvedRequestContext, merge_ec_transfer_params, merge_kv_transfer_params, resolve_session_id,
-    strip_billing_header_line,
+    ResolvedRequestContext, ToolDeclarations, merge_ec_transfer_params, merge_kv_transfer_params,
+    resolve_session_id, strip_billing_header_line,
 };
 
 pub(in crate::routes) fn prepare_messages_request(
@@ -120,7 +118,7 @@ pub(super) fn prepare_chat_request(
     // A final turn that calls tools is closed history: continuing it cuts the
     // prompt after its text and drops the calls.
     let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
-        if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty()))
+        if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text, .. } if !text.is_empty()))
             && !content.has_tool_calls());
     Ok(ChatRequest {
         request_id: request_context.request_id,
@@ -153,6 +151,8 @@ pub(super) fn prepare_chat_request(
         session_id: request_context.session_id,
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
+        attach_logprobs_to_blocks: false,
+        label_commentary: false,
     })
 }
 
@@ -171,54 +171,33 @@ fn apply_tool_additions(
         return Ok(tools);
     }
 
-    // Each tool with the index of its message, in declaration order, and the
-    // position of each name's definition in that list.
-    let mut latest: HashMap<_, _> =
-        tools.iter().enumerate().map(|(slot, tool)| (tool.name.clone(), slot)).collect();
-    let mut declared: Vec<_> = tools.into_iter().map(|tool| Some((None, tool))).collect();
+    let mut tools = ToolDeclarations::new(tools);
     for (message_index, added) in additions {
         let mut tool = match added {
             AddedTool::ToolReference { name } => {
-                let Some(&slot) = latest.get(&name) else {
+                let Some(tool) = tools.get(&name) else {
                     return Err(invalid_request!(
                         param = "messages",
                         "tool_addition references tool '{name}', which is not declared in tools"
                     ));
                 };
-                match declared[slot].take_if(|(_, tool)| tool.defer_loading == Some(true)) {
-                    Some((_, tool)) => tool,
-                    None => continue,
+                if tool.defer_loading != Some(true) {
+                    continue;
                 }
+                tool.clone()
             }
-            AddedTool::ToolDefinition { definition } => {
-                let tool = ChatTool::try_from(definition)?;
-                if let Some(&slot) = latest.get(&tool.name) {
-                    declared[slot] = None;
-                }
-                tool
-            }
+            AddedTool::ToolDefinition { definition } => ChatTool::try_from(definition)?,
         };
         tool.defer_loading = None;
-        latest.insert(tool.name.clone(), declared.len());
-        declared.push(Some((Some(message_index), tool)));
+        tools.declare(message_index, tool);
     }
+    let request_tools = tools.place(messages);
 
-    let mut request_tools = Vec::new();
-    for (message_index, tool) in declared.into_iter().flatten() {
-        let Some(message_index) = message_index else {
-            request_tools.push(tool);
-            continue;
-        };
-        let ChatMessage::Developer { tools, .. } = &mut messages[message_index] else {
-            unreachable!("only system messages add tools");
-        };
-        tools.get_or_insert_default().push(tool);
-    }
     // A message without text is empty once its additions changed nothing or
     // moved to a later message.
-    messages.retain(|message| {
-        !matches!(message, ChatMessage::Developer { content, tools: None } if content.is_empty())
-    });
+    messages.retain(
+        |message| !matches!(message, ChatMessage::Developer { content } if content.is_empty()),
+    );
     Ok(request_tools)
 }
 
@@ -280,7 +259,7 @@ fn append_message(
                     parts_to_content(parts)
                 }
             };
-            messages.push(ChatMessage::developer(content, None));
+            messages.push(ChatMessage::developer(content));
         }
         InputMessage::Assistant { content } => messages.push(match content {
             AssistantContent::Text(text) => ChatMessage::assistant_text(text),
@@ -289,7 +268,7 @@ fn append_message(
                     .into_iter()
                     .filter_map(|block| match block {
                         AssistantInputBlock::Text { text } => {
-                            Some(AssistantContentBlock::Text { text })
+                            Some(AssistantContentBlock::Text { text, phase: None })
                         }
                         AssistantInputBlock::Thinking { thinking, .. } => {
                             Some(AssistantContentBlock::Reasoning { text: thinking })
