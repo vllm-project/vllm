@@ -30,7 +30,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.engine import PrefixHashConfig
 from vllm.v1.engine.core import EngineCore
-from vllm.v1.engine.kv_cache_lookup import get_kv_cache_lookup
+from vllm.v1.engine.kv_cache_layout import get_kv_cache_layout
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -170,6 +170,7 @@ def test_kv_cache_group_metadata_uses_effective_dcp_block_sizes() -> None:
     "mode,lookahead,scheduled",
     [
         ("full", 0, 0),
+        ("no_events", 0, 3),
         ("custom", 0, 0),
         ("window", 0, 0),
         ("draft", 0, 0),
@@ -179,7 +180,7 @@ def test_kv_cache_group_metadata_uses_effective_dcp_block_sizes() -> None:
         ("skip_ngram", 0, 0),
     ],
 )
-def test_kv_cache_lookup(mode, lookahead, scheduled, monkeypatch, request):
+def test_kv_cache_layout(mode, lookahead, scheduled, monkeypatch, request):
     monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "0")
     skip = mode.startswith("skip")
     window = mode in ("window", "draft")
@@ -193,9 +194,13 @@ def test_kv_cache_lookup(mode, lookahead, scheduled, monkeypatch, request):
     config = create_test_vllm_config(
         kv_transfer_config=transfer,
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=True),
-        kv_events_config=KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        kv_events_config=(
+            None
+            if mode == "no_events"
+            else KVEventsConfig(enable_kv_cache_events=True, publisher="null")
+        ),
     )
-    if mode.endswith("ngram"):
+    if mode.endswith("ngram") or mode == "no_events":
         config.speculative_config = SpeculativeConfig(
             model="ngram",
             num_speculative_tokens=3,
@@ -226,24 +231,28 @@ def test_kv_cache_lookup(mode, lookahead, scheduled, monkeypatch, request):
     request.addfinalizer(scheduler.shutdown)
 
     prefix = PrefixHashConfig("sha256", 16, bytes(32), lookahead)
-    lookup = get_kv_cache_lookup(scheduler, prefix)
-    if mode == "custom":
-        assert lookup is None
-        return
-    assert lookup is not None
-    assert lookup["scheduled_spec_tokens"] == scheduled
+    layout = get_kv_cache_layout(scheduler, prefix)
+    assert layout is not None
+    assert layout["hash_block_size"] == 16
+    assert layout["hash_lookahead_tokens"] == lookahead
+    assert layout["scheduled_spec_tokens"] == scheduled
     if window:
-        assert lookup["windows"] == [None, (31, mode == "draft")]
+        assert layout["windows"] == [None, (31, mode == "draft")]
     else:
-        assert lookup["windows"] == [None] * len(kv.kv_cache_groups)
+        assert layout["windows"] == [None] * len(kv.kv_cache_groups)
     if skip:
-        assert lookup["connector_metadata"]["prefill_backoff"] == {
+        assert layout["event_metadata"]["prefill_backoff"] == {
             "min_tokens": lookahead,
             "checkpoint_alignment_tokens": 16 if lookahead else None,
         }
+    elif mode in ("custom", "no_events"):
+        assert layout["event_metadata"] is None
     else:
-        assert lookup["connector_metadata"] is None
+        assert layout["event_metadata"] == {}
+
+    without_events = dict(layout, event_metadata=None)
+    assert get_kv_cache_layout(scheduler, None) == without_events
     mismatch = replace(prefix, num_lookahead_tokens=7)
-    assert get_kv_cache_lookup(scheduler, mismatch) is None
+    assert get_kv_cache_layout(scheduler, mismatch) == without_events
     monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
-    assert get_kv_cache_lookup(scheduler, prefix) is None
+    assert get_kv_cache_layout(scheduler, prefix) == without_events

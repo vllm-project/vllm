@@ -16,13 +16,33 @@ from vllm.v1.engine import PrefixHashConfig
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 
-def get_kv_cache_lookup(
+def get_kv_cache_layout(
     scheduler: SchedulerInterface, prefix: PrefixHashConfig | None
 ) -> dict[str, Any] | None:
-    """Snapshot the lookup semantics of this rank's incremental KV events."""
-    if prefix is None or envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES:
-        return None
+    """Collect the effective cache layout even when KV events are disabled."""
+    from vllm.v1.core.sched.scheduler import Scheduler
 
+    if not isinstance(scheduler, Scheduler):
+        return None
+    manager = scheduler.kv_cache_manager
+    return {
+        "hash_block_size": manager.hash_block_size,
+        "hash_lookahead_tokens": scheduler.num_hash_lookahead_tokens,
+        "scheduled_spec_tokens": scheduler.num_spec_tokens,
+        "partial_hash_hits": manager.enable_partial_hash_hits,
+        "windows": [
+            (g.sliding_window_reach, g.manager_cls is DFlashSlidingWindowManager)
+            if issubclass(g.manager_cls, SlidingWindowManager)
+            else None
+            for g in manager.kv_cache_config.kv_cache_groups
+        ],
+        "event_metadata": _event_metadata(scheduler, prefix),
+    }
+
+
+def _event_metadata(
+    scheduler: SchedulerInterface, prefix: PrefixHashConfig | None
+) -> dict[str, Any] | None:
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
     from vllm.v1.core.sched.scheduler import Scheduler
 
@@ -31,7 +51,9 @@ def get_kv_cache_lookup(
     config = scheduler.vllm_config
     manager = scheduler.kv_cache_manager
     if (
-        not manager.enable_kv_cache_events
+        prefix is None
+        or not manager.enable_kv_cache_events
+        or envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
         or not manager.enable_caching
         or config.weight_transfer_config is not None
         or config.diffusion_config is not None
@@ -44,7 +66,6 @@ def get_kv_cache_lookup(
     ):
         return None
 
-    windows: list[tuple[int, bool] | None] = []
     for group in manager.kv_cache_config.kv_cache_groups:
         if not group.prefix_cacheable:
             return None
@@ -63,29 +84,14 @@ def get_kv_cache_lookup(
             for spec in group.kv_cache_specs.values()
         ):
             return None
-        windows.append(
-            (group.sliding_window_reach, cls is DFlashSlidingWindowManager)
-            if issubclass(cls, SlidingWindowManager)
-            else None
-        )
 
-    metadata = None
     connector = scheduler.get_kv_connector()
     transfer = config.kv_transfer_config
-    if connector is not None:
-        if transfer is None or transfer.kv_connector != type(connector).__name__:
-            return None
-        metadata = connector.get_kv_cache_lookup_metadata(
-            hash_block_size=prefix.hash_block_size,
-            partial_hash_hits=manager.enable_partial_hash_hits,
-        )
-        if metadata is None:
-            return None
-    elif transfer is not None:
+    if connector is None:
+        return {} if transfer is None else None
+    if transfer is None or transfer.kv_connector != type(connector).__name__:
         return None
-    return {
-        "scheduled_spec_tokens": scheduler.num_spec_tokens,
-        "partial_hash_hits": manager.enable_partial_hash_hits,
-        "windows": windows,
-        "connector_metadata": metadata or None,
-    }
+    return connector.get_kv_cache_lookup_metadata(
+        hash_block_size=prefix.hash_block_size,
+        partial_hash_hits=manager.enable_partial_hash_hits,
+    )

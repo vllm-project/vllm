@@ -72,14 +72,17 @@ pub struct KvCacheGroupMetadata {
     pub sliding_window: Option<u32>,
 }
 
-/// Lookup parameters not included in the scheduler's group metadata.
+/// Effective layout parameters that supplement the scheduler's cache groups.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KvCacheLookup {
+pub struct KvCacheLayout {
+    pub hash_block_size: u32,
+    pub hash_lookahead_tokens: u32,
     pub scheduled_spec_tokens: u32,
     pub partial_hash_hits: bool,
     /// (Reach in tokens, draft-only window) per cache group.
     pub windows: Vec<Option<(u32, bool)>>,
-    pub connector_metadata: Option<serde_json::Value>,
+    /// None disables event lookup. An empty object needs no connector parameters.
+    pub event_metadata: Option<serde_json::Value>,
 }
 
 /// Post-initialization configuration sent from each engine on the input socket
@@ -143,7 +146,7 @@ pub struct EngineCoreReadyResponse {
     #[serde(default)]
     pub kv_cache_groups: Vec<KvCacheGroupMetadata>,
     #[serde(default)]
-    pub kv_cache_lookup: Option<KvCacheLookup>,
+    pub kv_cache_layout: Option<KvCacheLayout>,
     /// Configured RL weight-transfer backend, if weight transfer is enabled.
     #[serde(default)]
     pub weight_transfer_backend: Option<String>,

@@ -106,7 +106,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
-from vllm.v1.engine.kv_cache_lookup import get_kv_cache_lookup
+from vllm.v1.engine.kv_cache_layout import get_kv_cache_layout
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -2341,7 +2341,7 @@ class EngineCoreProc(EngineCore):
             ),
             kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
             kv_cache_groups=self._kv_cache_group_metadata(),
-            kv_cache_lookup=get_kv_cache_lookup(
+            kv_cache_layout=get_kv_cache_layout(
                 self.scheduler, self.prefix_hash_config
             ),
         )

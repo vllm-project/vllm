@@ -213,7 +213,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         _request: Request<pb::GetServerInfoRequest>,
     ) -> Result<Response<pb::ServerInfo>, Status> {
         let ready = self.ready();
-        Ok(Response::new(pb::ServerInfo {
+        let mut info = pb::ServerInfo {
             engine_version: ready.vllm_version.clone(),
             api_version: GRPC_API_VERSION.to_string(),
             instance_id: ready.instance_id.clone(),
@@ -228,7 +228,25 @@ impl pb::control_server::Control for ControlServiceImpl {
             proto_version: pb::VERSION.to_string(),
             effective_attention_block_size: self.client().effective_attention_block_size(),
             num_hash_lookahead_tokens: self.client().num_hash_lookahead_tokens(),
-        }))
+            kv_cache_layouts: self
+                .client()
+                .ready_responses()
+                .into_iter()
+                .filter_map(kv_cache_layout)
+                .collect(),
+        };
+        // Keep the original server info readable within tonic's default receive limit.
+        use prost::Message as _;
+        const MAX_SIZE: usize = 4 * 1024 * 1024;
+        if info.encoded_len() > MAX_SIZE {
+            for lookup in info.kv_cache_layouts.iter_mut().filter_map(|l| l.event_lookup.as_mut()) {
+                lookup.connector_metadata_json = None;
+            }
+            if info.encoded_len() > MAX_SIZE {
+                info.kv_cache_layouts.clear();
+            }
+        }
+        Ok(Response::new(info))
     }
 
     async fn get_model_info(
@@ -336,8 +354,9 @@ impl pb::control_server::Control for ControlServiceImpl {
         &self,
         _request: Request<pb::GetKvEventSourcesRequest>,
     ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
-        let ready = self.client().ready_responses();
-        Ok(Response::new(kv_event_discovery(&ready)))
+        let client = self.state.engine_core_client();
+        let sources = client.ready_responses().into_iter().flat_map(kv_event_sources).collect();
+        Ok(Response::new(pb::GetKvEventSourcesResponse { sources }))
     }
 
     async fn pause_generation(
@@ -582,50 +601,15 @@ impl pb::control_server::Control for ControlServiceImpl {
     }
 }
 
-pub(super) fn kv_event_discovery(
-    ready: &[&EngineCoreReadyResponse],
-) -> pb::GetKvEventSourcesResponse {
-    use prost::Message as _;
-
-    const MAX_SIZE: usize = 4 * 1024 * 1024;
-    let sources = ready.iter().copied().flat_map(kv_event_sources).collect();
-    let mut response = pb::GetKvEventSourcesResponse { sources };
-    // Preserve the original sources even when the metadata exceeds the client limit.
-    if response.encoded_len() <= MAX_SIZE {
-        return response;
-    }
-    for metadata in response.sources.iter_mut().filter_map(|s| s.cache_metadata.as_mut()) {
-        metadata.connector_metadata_json = None;
-    }
-    if response.encoded_len() <= MAX_SIZE {
-        return response;
-    }
-    for source in &mut response.sources {
-        source.cache_metadata = source.cache_metadata.take().map(|_| Default::default());
-    }
-    if response.encoded_len() > MAX_SIZE {
-        for source in &mut response.sources {
-            source.cache_metadata = None;
-        }
-    }
-    response
-}
-
-fn kv_cache_metadata(engine: &EngineCoreReadyResponse) -> Option<pb::KvCacheMetadata> {
-    let prefix = engine.prefix_hash_config.as_ref()?;
-    let lookup = engine.kv_cache_lookup.as_ref()?;
-    // Do not disclose the private root used by non-cryptographic hashes.
-    if !matches!(prefix.hash_algo.as_str(), "sha256" | "sha256_cbor")
-        || prefix.none_hash.0.len() != 32
-        || engine.kv_cache_groups.is_empty()
-        || engine.kv_cache_groups.len() != lookup.windows.len()
-    {
+fn kv_cache_layout(engine: &EngineCoreReadyResponse) -> Option<pb::KvCacheLayout> {
+    let layout = engine.kv_cache_layout.as_ref()?;
+    if engine.kv_cache_groups.is_empty() || engine.kv_cache_groups.len() != layout.windows.len() {
         return None;
     }
     let groups = engine
         .kv_cache_groups
         .iter()
-        .zip(&lookup.windows)
+        .zip(&layout.windows)
         .map(|(group, window)| pb::KvCacheGroup {
             group_idx: group.group_idx,
             kind: group.kind.clone(),
@@ -635,20 +619,37 @@ fn kv_cache_metadata(engine: &EngineCoreReadyResponse) -> Option<pb::KvCacheMeta
             draft_window: window.is_some_and(|(_, draft)| draft),
         })
         .collect();
-    Some(pb::KvCacheMetadata {
+    Some(pb::KvCacheLayout {
+        data_parallel_rank: engine.data_parallel_rank,
+        groups,
+        hash_block_size: layout.hash_block_size,
+        hash_lookahead_tokens: layout.hash_lookahead_tokens,
+        scheduled_spec_tokens: layout.scheduled_spec_tokens,
+        partial_hash_hits: layout.partial_hash_hits,
+        event_lookup: layout.event_metadata.as_ref().and_then(|meta| event_lookup(engine, meta)),
+    })
+}
+
+fn event_lookup(engine: &EngineCoreReadyResponse, meta: &JsonValue) -> Option<pb::KvEventLookup> {
+    let events = engine.kv_events_config.as_ref()?;
+    let prefix = engine.prefix_hash_config.as_ref()?;
+    // Do not disclose the private root used by non-cryptographic hashes.
+    if !events.enable_kv_cache_events
+        || events.publisher != "zmq"
+        || !matches!(prefix.hash_algo.as_str(), "sha256" | "sha256_cbor")
+        || prefix.none_hash.0.len() != 32
+    {
+        return None;
+    }
+    Some(pb::KvEventLookup {
         hash_algorithm: prefix.hash_algo.clone(),
         root_hash: prefix.none_hash.0.clone(),
-        hash_block_size: prefix.hash_block_size.try_into().ok()?,
-        hash_lookahead_tokens: prefix.num_lookahead_tokens.try_into().ok()?,
-        scheduled_spec_tokens: lookup.scheduled_spec_tokens,
-        partial_hash_hits: lookup.partial_hash_hits,
-        groups,
         kv_connector: match engine.kv_connectors.as_slice() {
             [] => String::new(),
             [name] => name.clone(),
             _ => return None,
         },
-        connector_metadata_json: lookup.connector_metadata.as_ref().map(ToString::to_string),
+        connector_metadata_json: (!meta.as_object()?.is_empty()).then(|| meta.to_string()),
     })
 }
 
@@ -674,7 +675,6 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
         snapshot_endpoint: config.snapshot_endpoint.clone().unwrap_or_default(),
-        cache_metadata: Some(kv_cache_metadata(response).unwrap_or_default()),
     }];
     if config.frontend_endpoint.is_some() {
         sources.push(pb::KvEventSource {

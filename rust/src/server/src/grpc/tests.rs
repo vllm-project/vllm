@@ -40,7 +40,7 @@ use vllm_engine_core_client::mock_engine::{
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::handshake::{
-    EngineCoreReadyResponse, KvCacheGroupMetadata, KvCacheLookup, KvEventsConfig, PrefixHashConfig,
+    EngineCoreReadyResponse, KvCacheGroupMetadata, KvCacheLayout, KvEventsConfig, PrefixHashConfig,
 };
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
@@ -69,7 +69,7 @@ use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
 use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
-use super::control::{kv_event_discovery, kv_event_sources};
+use super::control::kv_event_sources;
 use super::health::{EngineHealth, HealthMonitor};
 use super::pb::control_client::ControlClient;
 use super::pb::inference_client::InferenceClient;
@@ -3949,6 +3949,23 @@ async fn control_aggregates_multi_engine_capacity() {
             ..ready_0.prefix_hash_config.clone().expect("prefix hash config")
         });
 
+        for (ready, lookahead) in [(&mut ready_0, 1), (&mut ready_1, 2)] {
+            ready.kv_cache_groups.push(KvCacheGroupMetadata {
+                group_idx: 0,
+                kind: "sliding_window".into(),
+                block_size: 16,
+                sliding_window: Some(32),
+            });
+            ready.kv_cache_layout = Some(KvCacheLayout {
+                hash_block_size: 16,
+                hash_lookahead_tokens: lookahead,
+                scheduled_spec_tokens: 3,
+                partial_hash_hits: false,
+                windows: vec![Some((33, true))],
+                event_metadata: None,
+            });
+        }
+
         let listener_fd = |address: &str| {
             let path = address.strip_prefix("ipc://").expect("IPC test endpoint");
             UnixListener::bind(path).expect("bind inherited test listener").into_raw_fd()
@@ -4007,6 +4024,18 @@ async fn control_aggregates_multi_engine_capacity() {
         assert_eq!(server.total_kv_blocks, 30);
         assert!(server.effective_attention_block_size.is_none());
         assert!(server.num_hash_lookahead_tokens.is_none());
+        // Cache layouts are available even without an event publisher.
+        assert_eq!(server.kv_cache_layouts.len(), 2);
+        for layout in &server.kv_cache_layouts {
+            assert_eq!(
+                layout.hash_lookahead_tokens,
+                layout.data_parallel_rank - start_rank + 1
+            );
+            assert_eq!(layout.scheduled_spec_tokens, 3);
+            assert_eq!(layout.groups[0].window_reach, Some(33));
+            assert!(layout.groups[0].draft_window);
+            assert!(layout.event_lookup.is_none());
+        }
         let rl = server.rl_capabilities.expect("RL capabilities");
         assert!(!rl.weight_transfer_enabled);
         assert!(rl.weight_transfer_backend.is_empty());
@@ -4023,96 +4052,14 @@ async fn control_aggregates_multi_engine_capacity() {
 }
 
 #[test]
-fn kv_event_sources_bind_cache_metadata_to_the_publisher() {
-    use prost::Message as _;
-    let ready_for_rank = |rank| {
-        let mut ready = kv_event_ready(rank);
-        let config = ready.kv_events_config.as_mut().unwrap();
-        config.enable_kv_cache_events = true;
-        config.publisher = "zmq".to_string();
-        config.topic = format!("worker-{rank}");
-        config.frontend_endpoint = Some(format!("ipc:///tmp/kv-{rank}"));
-        ready.prefix_hash_config = Some(PrefixHashConfig {
-            hash_algo: "sha256_cbor".into(),
-            hash_block_size: 16,
-            none_hash: BlockHash(vec![7; 32]),
-            num_lookahead_tokens: 1,
-        });
-        ready.kv_cache_groups.push(KvCacheGroupMetadata {
-            group_idx: 0,
-            kind: "sliding_window".into(),
-            block_size: 16,
-            sliding_window: Some(32),
-        });
-        ready.kv_cache_lookup = Some(KvCacheLookup {
-            scheduled_spec_tokens: 2,
-            partial_hash_hits: false,
-            windows: vec![Some((33, true))],
-            connector_metadata: None,
-        });
-        ready
-    };
-    let mut first = ready_for_rank(4);
-    let mut second = ready_for_rank(5);
-    first.kv_cache_lookup = None;
-    second.kv_connectors = vec!["TestConnector".into()];
-    second.kv_cache_lookup.as_mut().unwrap().connector_metadata = Some(serde_json::json!({"x":1}));
-    let response = kv_event_discovery(&[&second, &first]);
-    assert_eq!(response.sources.len(), 4);
-    let publisher = &response.sources[0];
-    assert_eq!(publisher.data_parallel_rank, Some(5));
-    assert_eq!(publisher.topic, "worker-5");
-    let layout = publisher.cache_metadata.as_ref().unwrap();
-    assert_eq!(layout.hash_lookahead_tokens, 1);
-    assert_eq!(layout.scheduled_spec_tokens, 2);
-    assert_eq!(layout.groups[0].window_reach, Some(33));
-    assert!(layout.groups[0].draft_window);
-    assert_eq!(
-        layout.connector_metadata_json.as_deref(),
-        Some(r#"{"x":1}"#)
-    );
-    assert!(response.sources[1].cache_metadata.is_none());
-    assert!(response.sources[2].cache_metadata.as_ref().unwrap().groups.is_empty());
-
-    let limit = 4 * 1024 * 1024;
-    second.kv_cache_lookup.as_mut().unwrap().connector_metadata =
-        Some(serde_json::json!({"x": "a".repeat(limit)}));
-    let response = kv_event_discovery(&[&second]);
-    let layout = response.sources[0].cache_metadata.as_ref().unwrap();
-    assert_eq!(layout.kv_connector, "TestConnector");
-    assert!(layout.connector_metadata_json.is_none());
-    assert_eq!(layout.groups.len(), 1);
-
-    second.prefix_hash_config.as_mut().unwrap().hash_algo = "sha256".into();
-    assert_eq!(
-        kv_event_sources(&second)[0].cache_metadata.as_ref().unwrap().hash_algorithm,
-        "sha256"
-    );
-    second.prefix_hash_config.as_mut().unwrap().hash_algo = "xxhash_cbor".into();
-    assert!(
-        kv_event_sources(&second)[0]
-            .cache_metadata
-            .as_ref()
-            .unwrap()
-            .root_hash
-            .is_empty()
-    );
-
-    // Preserve even a publisher that exactly fills the original response.
-    first.kv_events_config.as_mut().unwrap().topic = "a".repeat(limit);
-    let excess = kv_event_discovery(&[&first]).encoded_len() - limit;
-    first.kv_events_config.as_mut().unwrap().topic.truncate(limit - excess);
-    assert_eq!(kv_event_discovery(&[&first]).encoded_len(), limit);
-}
-
-fn kv_event_ready(rank: u32) -> EngineCoreReadyResponse {
+fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
     let mut ready = default_ready_response();
-    ready.data_parallel_rank = rank;
+    ready.data_parallel_rank = 2;
     ready.kv_events_config = Some(KvEventsConfig {
         enable_kv_cache_events: false,
         publisher: "null".to_string(),
-        endpoint: format!("tcp://*:{}", 5555 + 2 * rank),
-        replay_endpoint: Some(format!("tcp://*:{}", 5556 + 2 * rank)),
+        endpoint: "tcp://*:5559".to_string(),
+        replay_endpoint: Some("tcp://*:5560".to_string()),
         snapshot_endpoint: None,
         buffer_steps: 10_000,
         hwm: 100_000,
@@ -4120,12 +4067,7 @@ fn kv_event_ready(rank: u32) -> EngineCoreReadyResponse {
         topic: "kv".to_string(),
         frontend_endpoint: None,
     });
-    ready
-}
 
-#[test]
-fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
-    let mut ready = kv_event_ready(2);
     assert!(kv_event_sources(&ready).is_empty());
 
     let config = ready.kv_events_config.as_mut().unwrap();
