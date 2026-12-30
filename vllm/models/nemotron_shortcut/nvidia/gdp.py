@@ -509,6 +509,7 @@ def _gdp_checkpoint_split(
 
 
 DEFAULT_GDP_PROMPT_REFRESH_INTERVAL = 16
+DEFAULT_GDP_TAIL_LOOKBACK_TOKENS = 128
 
 
 def use_prompt_cache(config: VllmConfig) -> bool:
@@ -521,11 +522,11 @@ def use_prompt_cache(config: VllmConfig) -> bool:
     )
 
 
-def prompt_lookback(config: VllmConfig) -> int | None:
+def prompt_lookback(config: VllmConfig) -> int:
     extra = config.additional_config
     key = "gdp_tail_lookback_tokens"
     if not isinstance(extra, dict) or key not in extra:
-        return None
+        return DEFAULT_GDP_TAIL_LOOKBACK_TOKENS if use_prompt_cache(config) else 0
     tokens = extra[key]
     if type(tokens) is not int or tokens < 0:
         raise ValueError(f"{key} must be a non-negative integer")
@@ -534,14 +535,14 @@ def prompt_lookback(config: VllmConfig) -> int | None:
             "Ignoring gdp_tail_lookback_tokens. It requires local prefix caching "
             "with retention interval 0 and shared-prefix checkpoints disabled."
         )
-        return None
+        return 0
     return tokens
 
 
-def tail_checkpoint(exact: int, page_size: int, unit: int, lookback: int | None) -> int:
+def tail_checkpoint(exact: int, page_size: int, unit: int, lookback: int) -> int:
     """Leave room for edits without replaying past the last full page."""
     full = round_down(exact, page_size)
-    return full if lookback is None else max(full, round_down(exact - lookback, unit))
+    return max(full, round_down(exact - lookback, unit))
 
 
 class GDPStateManager(MambaManager):
@@ -550,7 +551,7 @@ class GDPStateManager(MambaManager):
     @dataclass(frozen=True, slots=True)
     class Params(MambaManager.Params):
         prompt_refresh_interval: int = DEFAULT_GDP_PROMPT_REFRESH_INTERVAL
-        tail_lookback_tokens: int | None = None
+        tail_lookback_tokens: int = DEFAULT_GDP_TAIL_LOOKBACK_TOKENS
 
         def __post_init__(self) -> None:
             interval = self.prompt_refresh_interval
@@ -574,19 +575,16 @@ class GDPStateManager(MambaManager):
         if (
             not exact
             or query_start <= 0
+            or num_prompt_tokens is None
+            or query_end < num_prompt_tokens
             or self.block_size != self.scheduler_block_size
         ):
             return exact
         params = cast(GDPStateManager.Params, self.manager_config.params)
         unit = self.block_pool.hash_block_size
-        lookback = params.tail_lookback_tokens
-        if lookback is not None and (
-            num_prompt_tokens is None or query_end < num_prompt_tokens
-        ):
-            return exact
-        position = tail_checkpoint(exact, self.block_size, unit, lookback)
-        if lookback is None and position != query_start + self.block_size:
-            return exact
+        position = tail_checkpoint(
+            exact, self.block_size, unit, params.tail_lookback_tokens
+        )
         if is_mamba_prefill_checkpoint_valid(
             query_start, query_end, position, unit, self.prefill_checkpoint_alignment
         ):

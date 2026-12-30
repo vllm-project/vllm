@@ -39,15 +39,15 @@ def test_invalid_gdp_tail_lookback(tokens):
 @pytest.mark.parametrize(
     ("status", "steps", "length", "interval", "expected"),
     [
-        (RequestStatus.FINISHED_STOPPED, 4, 751, None, (704, 512)),
+        (RequestStatus.FINISHED_STOPPED, 4, 751, None, (576, 576)),
         (RequestStatus.FINISHED_ABORTED, 4, 751, None, None),
         (RequestStatus.RUNNING, 15, 751, None, None),
-        (RequestStatus.RUNNING, 16, 751, None, (704, 512)),
-        (RequestStatus.RUNNING, 8, 751, 8, (704, 512)),
+        (RequestStatus.RUNNING, 16, 751, None, (576, 576)),
+        (RequestStatus.RUNNING, 8, 751, 8, (576, 576)),
         (RequestStatus.RUNNING, 16, 751, 32, None),
-        (RequestStatus.RUNNING, 32, 751, 32, (704, 512)),
-        (RequestStatus.FINISHED_STOPPED, 4, 1265, None, (1024, 1024)),
-        (RequestStatus.RUNNING, 16, 1265, None, (1024, 1024)),
+        (RequestStatus.RUNNING, 32, 751, 32, (576, 576)),
+        (RequestStatus.FINISHED_STOPPED, 4, 1265, None, (1088, 1088)),
+        (RequestStatus.RUNNING, 16, 1265, None, (1088, 1088)),
     ],
 )
 def test_gdp_prompt_reuse_under_pressure(status, steps, length, interval, expected):
@@ -57,7 +57,9 @@ def test_gdp_prompt_reuse_under_pressure(status, steps, length, interval, expect
     assert prompt_hits(GDPStateManager, status, steps, length, interval) == expected
 
 
-@pytest.mark.parametrize("lookback,expected", [(0, (1472, 0)), (128, (1344, 1344))])
+@pytest.mark.parametrize(
+    "lookback,expected", [(0, (1472, 0)), (None, (1344, 1344)), (64, (1408, 1408))]
+)
 def test_gdp_tail_edit_after_page_fills(lookback, expected):
     # Decode crosses 1536. A 96-token edit invalidates the state at 1472.
     hits = prompt_hits(
@@ -68,7 +70,7 @@ def test_gdp_tail_edit_after_page_fills(lookback, expected):
 
 @pytest.mark.parametrize("prompt_len,output_len", [(1500, 0), (257, 260)])
 def test_gdp_resume_after_copy(prompt_len, output_len):
-    cache = prompt_cache(GDPStateManager, lookback=128)
+    cache = prompt_cache(GDPStateManager)
     first = make_request("first", [0] * 321, 64, sha256)
     assert cache.allocate_slots(first, first.num_tokens)
     first.num_computed_tokens = first.num_tokens
@@ -112,9 +114,9 @@ def prompt_cache(manager, interval=None, lookback=None):
         policy = policy.replace_params(prompt_refresh_interval=interval)
     if lookback is not None:
         policy = policy.replace_params(tail_lookback_tokens=lookback)
-    if lookback:
+    if manager is GDPStateManager and policy.params.tail_lookback_tokens:
         config.kv_cache_groups[0].manager_config = ShortcutAttentionManager.config(
-            tail_lookback_tokens=lookback
+            tail_lookback_tokens=policy.params.tail_lookback_tokens
         )
     config.kv_cache_groups[1].manager_config = policy
     return make_kv_cache_manager(
