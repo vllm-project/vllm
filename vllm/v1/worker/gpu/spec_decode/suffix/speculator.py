@@ -106,7 +106,6 @@ def _suffix_local_scan_kernel(
     active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
     match_len = tl.zeros([BLOCK], dtype=tl.int64)
     t = 0
-    # Check active lanes every 4 tokens to avoid per-step reduction overhead.
     while (t < MAX_DEPTH) and (tl.max(active.to(tl.int32), axis=0) != 0):
         for u in tl.static_range(4):
             # Request token t + u back from its end (newest first).
@@ -733,11 +732,10 @@ class SuffixSpeculator(BaseSpeculator):
             if self.num_steps % _STATS_HALF_LIFE == 0:
                 self.accept_stats.bitwise_right_shift_(1)
 
-        # Bound scan grid to longest drafting history (total_len <= seq_len + 1).
         num_blocks = self.n_blocks
         ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
         if ub is not None and num_reqs > 0:
-            max_len = int(ub[:num_reqs].max()) + 1
+            max_len = max(ub.tolist()[:num_reqs]) + 1  # total_len <= seq_len + 1
             num_blocks = min(num_blocks, triton.cdiv(max_len, self.block_l))
         _suffix_local_scan_kernel[(num_reqs, num_blocks)](
             token_ids,
