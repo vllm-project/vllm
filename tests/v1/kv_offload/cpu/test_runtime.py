@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for the CPU offload runtime factory."""
 
+from unittest.mock import MagicMock
+
 import pytest
 
 import vllm.v1.kv_offload.cpu.platforms.factory as platform_module
@@ -15,6 +17,7 @@ from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
 from vllm.v1.kv_offload.cpu.platforms.xpu import XPURuntime
 
 PAGE = 0x100
+_SOCKET_0 = frozenset({0, 1, 2, 3, 8, 9})
 
 
 @pytest.mark.parametrize(
@@ -83,3 +86,74 @@ def test_descriptor_buffers_use_platform_pointer_dtype() -> None:
     assert src.dtype == engine.ptr_dtype
     assert dst.dtype == engine.ptr_dtype
     assert sizes.dtype == engine.ptr_dtype
+
+
+@pytest.mark.parametrize(
+    ("mem_total", "no_system_mem_limit", "expected"),
+    [
+        # mem - mem/64 - 1.5 GiB.
+        pytest.param(
+            1536 << 30, "N\n", (1536 << 30) - (24 << 30) - (3 << 29), id="large-node"
+        ),
+        pytest.param(1536 << 30, "Y\n", None, id="limit-disabled"),
+        pytest.param(
+            1536 << 30, None, (1536 << 30) - (24 << 30) - (3 << 29), id="no-amdgpu"
+        ),
+    ],
+)
+def test_rocm_host_registration_budget(
+    monkeypatch, tmp_path, mem_total, no_system_mem_limit, expected
+):
+    import vllm.v1.kv_offload.cpu.platforms.rocm as rocm_platform
+
+    param = tmp_path / "no_system_mem_limit"
+    if no_system_mem_limit is not None:
+        param.write_text(no_system_mem_limit)
+    monkeypatch.setattr(rocm_platform, "_KFD_NO_SYSTEM_MEM_LIMIT", str(param))
+    monkeypatch.setattr(
+        rocm_platform.psutil, "virtual_memory", lambda: MagicMock(total=mem_total)
+    )
+
+    # 10 GiB of the limit is left for each worker's other host allocations.
+    budget = RocmRuntime().host_registration_budget(8)
+    assert budget == (None if expected is None else expected - 8 * (10 << 30))
+    assert CudaRuntime().host_registration_budget(8) is None
+
+
+@pytest.mark.parametrize(
+    ("nodes", "single_socket", "expected"),
+    [
+        ([0, 1, 2], False, [_SOCKET_0, _SOCKET_0, frozenset({4, 5, 6, 7, 10})]),
+        ([-1, -1], True, [_SOCKET_0, _SOCKET_0]),
+        ([-1, -1], False, None),
+        (None, False, None),
+    ],
+)
+def test_rocm_device_socket_cpus(monkeypatch, nodes, single_socket, expected):
+    # Nodes 0 and 1 are on one socket, whose CPUs are not contiguous.
+    import vllm.v1.kv_offload.cpu.platforms.rocm as rocm_platform
+
+    first, second = "0-3,8-9\n", "4-7,10\n"
+    lists = {
+        "node/node0": [first, first],
+        "node/node1": [first],
+        "node/node2": [second],
+        "cpu": [first] if single_socket else [first, second],
+    }
+
+    class FakePath:
+        def __init__(self, path):
+            self.root = path.removeprefix("/sys/devices/system/")
+
+        def glob(self, pattern):
+            assert pattern.endswith("/topology/package_cpus_list")
+            return (MagicMock(read_text=lambda t=t: t) for t in lists[self.root])
+
+    monkeypatch.setattr(rocm_platform, "Path", FakePath)
+    monkeypatch.setattr(
+        rocm_platform,
+        "current_platform",
+        MagicMock(get_all_device_numa_nodes=lambda: nodes),
+    )
+    assert RocmRuntime().device_socket_cpus() == expected
+    assert CudaRuntime().device_socket_cpus() is None

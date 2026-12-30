@@ -1003,6 +1003,12 @@ class KVCacheConfig:
     """The KV cache of every pipeline stage, by PP rank, set by planning so that
     both halves of a KV connector see every stage."""
 
+    shared_host_kv_groups: tuple[int, ...] | None = None
+    """The host copy of replicated KV that each worker uses, by rank, on a
+    platform that defaults to a copy per worker (None: the default); resolved by
+    the engine core, so the scheduler and every worker size the host cache
+    alike."""
+
     needs_kv_cache_zeroing: bool = False
     """Whether newly allocated attention blocks must be zeroed before use,
     resolved by planning across every pipeline stage."""

@@ -38,6 +38,7 @@ from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     measure_mrope_position_limit,
+    plan_shared_host_kv_groups,
     validate_transferred_mrope_position_delta,
 )
 from vllm.distributed.weight_transfer.state import WeightVersionState
@@ -403,9 +404,13 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
+        shared_host_kv_groups = plan_shared_host_kv_groups(
+            vllm_config, scheduler_kv_cache_config
+        )
         for config in (scheduler_kv_cache_config, *worker_configs):
             config.hash_block_size = hash_block_size
             config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+            config.shared_host_kv_groups = shared_host_kv_groups
 
         self.model_executor.initialize_from_config(worker_configs)
         compilation_times = []

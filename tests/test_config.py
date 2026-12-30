@@ -3425,6 +3425,34 @@ def test_nnodes_within_dp_when_replicas_outnumber_nodes(data_parallel_size):
     assert parallel_config.local_world_size == parallel_config.world_size
 
 
+def test_reconfigure_for_independent_dp_rank_keeps_node_data_parallel_size():
+    # Two dense-model DP engines on one node each run with DP 1, but the node
+    # still hosts both.
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        distributed_executor_backend="mp",
+    )
+
+    parallel_config.reconfigure_for_independent_dp_rank()
+
+    assert parallel_config.data_parallel_size_local == 1
+    assert parallel_config.node_data_parallel_size == 2
+
+
+def test_node_data_parallel_size_counts_every_engine_with_external_lb():
+    parallel_config = ParallelConfig(
+        data_parallel_size=4,
+        data_parallel_size_local=1,
+        data_parallel_rank=0,
+        data_parallel_external_lb=True,
+        distributed_executor_backend="mp",
+    )
+
+    assert parallel_config.node_data_parallel_size == 4
+
+
 @pytest.mark.parametrize("nnodes", [4, 9])
 def test_nnodes_within_dp_rejects_uneven_internal_lb(nnodes):
     parallel_config = ParallelConfig(

@@ -1,14 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+import contextlib
+import os
+import shutil
+from collections.abc import Generator, Mapping
 from typing import Any
 
 from typing_extensions import override
 
 from vllm import envs
-from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
+from vllm.distributed.device_communicators.shm_broadcast import (
+    SHM_PATH,
+    check_shm_free_space,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.mem_constants import GiB_bytes
+from vllm.utils.numa_utils import bind_memory_to_cpus
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingCounterMetadata,
@@ -67,6 +75,37 @@ def _all_workers_barrier() -> None:
     except AssertionError:
         group = get_world_group()
     group.barrier()
+
+
+def _engine_barrier() -> None:
+    """Wait for this engine's workers. Replicated KV means they form one TP group."""
+    from vllm.distributed.parallel_state import get_tp_group
+
+    get_tp_group().barrier()
+
+
+@contextlib.contextmanager
+def _run_on(cpus: frozenset[int], num_bytes: int) -> Generator[None]:
+    """Run this thread on some of `cpus`, so the `num_bytes` it and its peers
+    touch first are local to them. Keeps the thread's affinity where none of
+    them is allowed or a container forbids the change."""
+    old_affinity = None
+    try:
+        allowed = os.sched_getaffinity(0)
+        if cpus & allowed:
+            os.sched_setaffinity(0, cpus & allowed)
+            old_affinity = allowed
+    except OSError as e:
+        logger.info("CPU KV offload memory may land on a remote socket: %s", e)
+    try:
+        with bind_memory_to_cpus(cpus, num_bytes):
+            yield
+    finally:
+        if old_affinity is not None:
+            try:
+                os.sched_setaffinity(0, old_affinity)
+            except OSError as e:
+                logger.warning("Could not restore the CPU affinity: %s", e)
 
 
 class CPUOffloadingSpec(OffloadingSpec):
@@ -208,6 +247,65 @@ class CPUOffloadingSpec(OffloadingSpec):
             )
         return definitions
 
+    @classmethod
+    @override
+    def plan_shared_host_kv_groups(
+        cls, config: OffloadingConfig
+    ) -> tuple[int, ...] | None:
+        runtime = get_device_runtime()
+        parallel = config.parallel
+        cpu_bytes = int(config.extra_config.get("cpu_bytes_to_use") or 0)
+        if (
+            runtime.capabilities.shared_region
+            or not config.replicated_layout
+            # The topology and the limits below are this node's.
+            or parallel.local_world_size < parallel.world_size
+            or cpu_bytes <= 0
+        ):
+            return None
+
+        # One copy per CPU socket: devices that read one copy together across
+        # sockets load it at about half the speed.
+        first = parallel.first_device_index
+        sockets = (runtime.device_socket_cpus() or [])[
+            first : first + parallel.world_size
+        ]
+        if len(sockets) < parallel.world_size:
+            return None
+        order = list(dict.fromkeys(sockets))
+        num_copies = len(order)
+
+        num_engines = parallel.node_data_parallel_size
+        num_workers = num_engines * parallel.local_world_size
+        shm_free = shutil.disk_usage(SHM_PATH).free
+        # Leave each engine room for its message queues, which fill /dev/shm later.
+        fit_bytes = max(shm_free // num_engines - GiB_bytes, 0)
+        # Every worker registers the whole copy it uses.
+        budget = runtime.host_registration_budget(num_workers)
+        if budget is not None:
+            fit_bytes = min(fit_bytes, max(budget, 0) // num_workers * num_copies)
+        if cpu_bytes <= fit_bytes:
+            return tuple(order.index(socket) for socket in sockets)
+        logger.warning(
+            "CPU KV offload keeps a private copy of the replicated KV per worker: "
+            "cpu_bytes_to_use=%d is too large to share a copy per CPU socket (%d) "
+            "between the %d workers of each engine. At most %d (%.1f GiB) fits, "
+            "with %.1f GiB free in %s and a host registration budget of %s for %d "
+            "workers. See "
+            "https://docs.vllm.ai/en/latest/features/kv_offloading_usage/"
+            "#rocm-host-memory-limit",
+            cpu_bytes,
+            num_copies,
+            parallel.local_world_size,
+            fit_bytes,
+            fit_bytes * 10 // GiB_bytes / 10,
+            shm_free / GiB_bytes,
+            SHM_PATH,
+            "unlimited" if budget is None else f"{budget / GiB_bytes:.1f} GiB",
+            num_workers,
+        )
+        return None
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self._runtime = get_device_runtime()
@@ -256,12 +354,17 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.replicated_layout = (
             config.replicated_layout or mixed_layout
         ) and self._uses_shared_region()
+        if self.replicated_layout and config.shared_host_kv_groups is not None:
+            # The world group can span DP engines that kept private buffers.
+            self._shared_region_barrier = _engine_barrier
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
-            # Replicated workers share one row per host. The configured budget
-            # covers every host in the engine, including each row's padding.
+            # Replicated workers share one row per copy. The configured budget
+            # covers every copy in the engine, including each row's padding.
             if self.replicated_layout:
                 region_copies = world_size // config.parallel.local_world_size
+                if config.shared_host_kv_groups is not None:
+                    region_copies = max(config.shared_host_kv_groups) + 1
             region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
@@ -382,7 +485,10 @@ class CPUOffloadingSpec(OffloadingSpec):
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private
         per-rank tensor); replicated-layout dedup is gated on this being True."""
-        return self._runtime.capabilities.shared_region
+        return self._runtime.capabilities.shared_region or (
+            self.config.replicated_layout
+            and self.config.shared_host_kv_groups is not None
+        )
 
     @property
     def _workers_per_engine(self) -> int:
@@ -406,6 +512,11 @@ class CPUOffloadingSpec(OffloadingSpec):
             self._num_kv_copies() != 1
         ):
             return None
+        groups = self.config.shared_host_kv_groups
+        if groups is not None:
+            rank = self.worker_rank
+            sharing = [r for r, copy in enumerate(groups) if copy == groups[rank]]
+            return sharing.index(rank), len(sharing)
         local_size = min(
             self.config.parallel.local_world_size, self._workers_per_engine
         )
@@ -423,6 +534,9 @@ class CPUOffloadingSpec(OffloadingSpec):
             engine_id = self.config.engine_id
             row_bytes = self.kv_bytes_per_chunk
             prefault_shard = self._replicated_prefault_shard
+            placement: contextlib.AbstractContextManager[None] = (
+                contextlib.nullcontext()
+            )
             if not self.replicated_layout:
                 engine_id += f"_{self.worker_rank}"
                 row_bytes = round_up(
@@ -438,21 +552,34 @@ class CPUOffloadingSpec(OffloadingSpec):
                     )
                 finally:
                     self._shared_region_barrier()
+            elif self.config.shared_host_kv_groups is not None:
+                copy = self.config.shared_host_kv_groups[self.worker_rank]
+                engine_id += f"_copy{copy}"
+                if socket_cpus := runtime.device_socket_cpus():
+                    device = self.config.parallel.first_device_index + self.worker_rank
+                    # Other DP engines may fill copies on this socket as well.
+                    num_engines = self.config.parallel.node_data_parallel_size
+                    placement = _run_on(
+                        socket_cpus[device], num_engines * self.num_chunks * row_bytes
+                    )
 
-            mmap_region = SharedOffloadRegion(
-                engine_id=engine_id,
-                num_chunks=self.num_chunks,
-                rank=0,
-                kv_bytes_per_chunk=row_bytes,
-                cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=self._shared_region_barrier if self.replicated_layout else None,
-                num_segments=REGION_SEGMENTS,
-                private=not self.replicated_layout,
-                unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
-                populate_shard=None if self.async_init else prefault_shard,
-                populate=not self.async_init,
-                registrar=runtime,
-            )
+            with placement:
+                mmap_region = SharedOffloadRegion(
+                    engine_id=engine_id,
+                    num_chunks=self.num_chunks,
+                    rank=0,
+                    kv_bytes_per_chunk=row_bytes,
+                    cpu_page_size=self.cpu_page_size_per_worker,
+                    barrier=(
+                        self._shared_region_barrier if self.replicated_layout else None
+                    ),
+                    num_segments=REGION_SEGMENTS,
+                    private=not self.replicated_layout,
+                    unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
+                    populate_shard=None if self.async_init else prefault_shard,
+                    populate=not self.async_init,
+                    registrar=runtime,
+                )
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,

@@ -145,6 +145,11 @@ class OffloadingParallelConfig:
     # True when each rank runs its own engine (torchrun-style launch) rather
     # than one engine driving the workers over RPC.
     per_rank_engine: bool = False
+    # Number of data parallel engines on this node, including dense-model
+    # engines that run as if DP were 1.
+    node_data_parallel_size: int = 1
+    # Visible device index of this engine's first worker on this node.
+    first_device_index: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +171,9 @@ class OffloadingConfig:
     # True when every group uses a single-copy host layout. Mixed layouts
     # use the per-group values and are not parallelism-agnostic.
     replicated_layout: bool = False
+    # The host copy of replicated KV each worker uses, by rank, or None for the
+    # platform's default (see `OffloadingSpec.plan_shared_host_kv_groups`).
+    shared_host_kv_groups: tuple[int, ...] | None = None
     # True when the canonical per-layer host byte layout was requested via
     # kv_connector_extra_config; certified per-layer at worker registration.
     canonical_layout: bool = False

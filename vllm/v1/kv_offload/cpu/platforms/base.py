@@ -57,3 +57,14 @@ class DeviceRuntime(ABC):
 
     def unregister_host(self, ptr: int) -> None:  # noqa: B027
         """Release a range previously registered by `register_host`."""
+
+    def host_registration_budget(self, num_workers: int) -> int | None:
+        """Bytes `num_workers` workers on one host may register in total, or
+        None when the platform sets no limit."""
+        return None
+
+    def device_socket_cpus(self) -> list[frozenset[int]] | None:
+        """The CPUs of the socket each visible device is attached to, to share
+        replicated KV per socket on a platform without `shared_region`. None when
+        unknown."""
+        return None
