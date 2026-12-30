@@ -333,6 +333,15 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         """
         return self._prepare_store(keys, positions, req_context)
 
+    def record_request_access(
+        self,
+        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+    ) -> None:
+        """Record a request access to the keys without reading them."""
+        self._record_request_cache_access(keys, positions, req_context)
+
     def complete_write(
         self,
         keys: Collection[OffloadKey],
@@ -1403,7 +1412,7 @@ class TieringOffloadingManager(OffloadingManager):
         committed = self.commit_hits(job.keys, job.positions, ctx)
         if committed is not None:
             # Resident chunks age from the hint too, like the promoted ones.
-            self.primary_tier._record_request_cache_access(
+            self.primary_tier.record_request_access(
                 job.keys, key_positions(job.keys, job.positions), ctx
             )
         if committed is None or committed.readable:
