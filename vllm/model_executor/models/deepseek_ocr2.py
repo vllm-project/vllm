@@ -59,6 +59,7 @@ from vllm.transformers_utils.processors.deepseek_ocr import (
     BASE_SIZE,
     CROP_MODE,
     DeepseekOCRProcessor,
+    validate_ocr_processor_sizes,
 )
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
@@ -90,10 +91,16 @@ class DeepseekOCR2ProcessingInfo(BaseProcessingInfo):
             crop_mode=CROP_MODE,
             strategy="v2",
         )
+        merged_config = {**v2_processor_config, **kwargs}
+        validate_ocr_processor_sizes(
+            base_size=merged_config["base_size"],
+            image_size=merged_config["image_size"],
+            enforce_supported_tiers=True,
+        )
 
         return self.ctx.get_hf_processor(
             DeepseekOCRProcessor,
-            **{**v2_processor_config, **kwargs},
+            **merged_config,
         )
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:

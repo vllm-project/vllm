@@ -283,6 +283,12 @@ def pack_conv2d_windows_kernel(
     pad_h, pad_w = padding
     height = (input_h + 2 * pad_h - kernel_h) // stride_h + 1
     width = (input_w + 2 * pad_w - kernel_w) // stride_w + 1
+    if height <= 0 or width <= 0:
+        raise ValueError(
+            "DeepEncoder convolution output dimensions must be positive, "
+            f"got ({height}, {width}) for input ({input_h}, {input_w}) "
+            f"and kernel {kernel_size}"
+        )
     row_size = channels * kernel_h * kernel_w
     rows = x.new_empty((batch * height * width, row_size))
 
@@ -337,6 +343,15 @@ class DeepEncoderConv2d(Conv2dLayer):
             pad_h, pad_w = self.padding
             kernel_h, kernel_w = self.kernel_size
             stride_h, stride_w = self.stride
+            _, _, input_h, input_w = x.shape
+            height = (input_h + 2 * pad_h - kernel_h) // stride_h + 1
+            width = (input_w + 2 * pad_w - kernel_w) // stride_w + 1
+            if height <= 0 or width <= 0:
+                raise ValueError(
+                    "DeepEncoder convolution output dimensions must be positive, "
+                    f"got ({height}, {width}) for input ({input_h}, {input_w}) "
+                    f"and kernel {self.kernel_size}"
+                )
             padded = F.pad(x, (pad_w, pad_w, pad_h, pad_h))
             patches = padded.unfold(2, kernel_h, stride_h).unfold(3, kernel_w, stride_w)
             rows = patches.permute(0, 2, 3, 1, 4, 5).reshape(-1, self.input_size)
@@ -468,6 +483,10 @@ class ImageEncoderViT(nn.Module):
 
     @staticmethod
     def _interpolate_abs_pos(abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
+        if tgt_size <= 0:
+            raise ValueError(
+                f"_interpolate_abs_pos requires positive tgt_size, got {tgt_size}"
+            )
         dtype = abs_pos.dtype
         old_pos_embed = abs_pos.permute(0, 3, 1, 2).to(torch.float32)
         new_pos_embed = F.interpolate(
@@ -480,6 +499,8 @@ class ImageEncoderViT(nn.Module):
         return new_pos_embed.permute(0, 2, 3, 1)
 
     def get_abs_pos(self, abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
+        if tgt_size <= 0:
+            raise ValueError(f"get_abs_pos requires positive tgt_size, got {tgt_size}")
         if abs_pos is self.pos_embed and self._abs_pos_embed is not None:
             return self._abs_pos_embed(abs_pos, tgt_size)
         if abs_pos.size(1) == tgt_size:
@@ -727,7 +748,13 @@ def window_unpartition(
     """  # noqa: E501
     Hp, Wp = pad_hw
     H, W = hw
-    B = windows.shape[0] // (Hp * Wp // window_size // window_size)
+    if window_size <= 0 or H <= 0 or W <= 0 or Hp < window_size or Wp < window_size:
+        raise ValueError(
+            "window_unpartition requires positive spatial dimensions >= window_size, "
+            f"got hw={hw}, pad_hw={pad_hw}, window_size={window_size}"
+        )
+    windows_per_item = (Hp // window_size) * (Wp // window_size)
+    B = windows.shape[0] // windows_per_item
     x = windows.view(
         B, Hp // window_size, Wp // window_size, window_size, window_size, -1
     )

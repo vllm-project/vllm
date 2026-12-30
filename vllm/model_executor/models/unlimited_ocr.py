@@ -95,6 +95,7 @@ from vllm.transformers_utils.processors.deepseek_ocr import (
     CROP_MODE,
     IMAGE_SIZE,
     count_tiles,
+    validate_ocr_processor_sizes,
 )
 
 from .deepseek_ocr import (
@@ -153,9 +154,15 @@ class UnlimitedOCRProcessingInfo(DeepseekOCRProcessingInfo):
             if getattr(self.get_hf_config().text_config, "unlimited_ocr2", False)
             else UnlimitedOCRProcessor
         )
+        merged_config = {**v1_processor_config, **kwargs}
+        validate_ocr_processor_sizes(
+            base_size=merged_config["base_size"],
+            image_size=merged_config["image_size"],
+            enforce_supported_tiers=True,
+        )
         return self.ctx.get_hf_processor(
             processor_cls,
-            **{**v1_processor_config, **kwargs},
+            **merged_config,
         )
 
     def get_num_image_tokens(

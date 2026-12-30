@@ -28,6 +28,46 @@ from vllm.transformers_utils.processors.image_budget import (
 BASE_SIZE = 1024
 IMAGE_SIZE = 640
 CROP_MODE = True
+MIN_OCR_VIEW_SIZE = 16
+ALLOWED_OCR_BASE_SIZES = frozenset({512, 640, 1024, 1280})
+ALLOWED_OCR_IMAGE_SIZES = frozenset({512, 640, 768, 1024, 1280})
+
+
+def validate_ocr_processor_sizes(
+    *,
+    base_size: object,
+    image_size: object,
+    patch_size: int = 16,
+    enforce_supported_tiers: bool = False,
+) -> tuple[int, int]:
+    min_view = max(MIN_OCR_VIEW_SIZE, patch_size)
+    if isinstance(base_size, bool) or not isinstance(base_size, int):
+        raise ValueError(f"base_size must be an integer, got {base_size!r}")
+    if isinstance(image_size, bool) or not isinstance(image_size, int):
+        raise ValueError(f"image_size must be an integer, got {image_size!r}")
+    if base_size < min_view or base_size % patch_size != 0:
+        raise ValueError(
+            f"base_size must be >= {min_view} and divisible by {patch_size}, "
+            f"got {base_size}"
+        )
+    if image_size < min_view or image_size % patch_size != 0:
+        raise ValueError(
+            f"image_size must be >= {min_view} and divisible by {patch_size}, "
+            f"got {image_size}"
+        )
+    if enforce_supported_tiers:
+        if base_size not in ALLOWED_OCR_BASE_SIZES:
+            raise ValueError(
+                f"Unsupported OCR base_size={base_size}; "
+                f"allowed tiers: {sorted(ALLOWED_OCR_BASE_SIZES)}"
+            )
+        if image_size not in ALLOWED_OCR_IMAGE_SIZES:
+            raise ValueError(
+                f"Unsupported OCR image_size={image_size}; "
+                f"allowed tiers: {sorted(ALLOWED_OCR_IMAGE_SIZES)}"
+            )
+    return base_size, image_size
+
 
 # TODO(Isotr0py): Expose as mm_kwargs
 MIN_CROPS = 2
@@ -144,6 +184,11 @@ class DeepseekOCRProcessor(ProcessorMixin):
         max_crops: int = MAX_CROPS,
         **kwargs,
     ):
+        base_size, image_size = validate_ocr_processor_sizes(
+            base_size=base_size,
+            image_size=image_size,
+            patch_size=16,
+        )
         self.image_size = image_size
         self.base_size = base_size
         self.max_crops = max_crops

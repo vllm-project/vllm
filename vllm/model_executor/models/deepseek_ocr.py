@@ -60,6 +60,7 @@ from vllm.transformers_utils.processors.deepseek_ocr import (
     IMAGE_SIZE,
     DeepseekOCRProcessor,
     count_tiles,
+    validate_ocr_processor_sizes,
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -109,10 +110,16 @@ class DeepseekOCRProcessingInfo(BaseProcessingInfo):
             crop_mode=CROP_MODE,
             strategy="v1",
         )
+        merged_config = {**v1_processor_config, **kwargs}
+        validate_ocr_processor_sizes(
+            base_size=merged_config["base_size"],
+            image_size=merged_config["image_size"],
+            enforce_supported_tiers=True,
+        )
 
         return self.ctx.get_hf_processor(
             DeepseekOCRProcessor,
-            **{**v1_processor_config, **kwargs},
+            **merged_config,
         )
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
