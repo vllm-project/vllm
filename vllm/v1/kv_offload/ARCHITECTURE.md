@@ -12,8 +12,8 @@ vLLM core
   Scheduler ─ KVCacheManager ─ BlockPool
         │  KVConnectorBase_V1 (scheduler hooks / worker hooks)
 Connector adapter
-  OffloadingConnector ─ scheduler, worker, state, config, events,
-                        metrics, store triggers
+  OffloadingConnector ─ scheduler/ (scheduler, state, events, store triggers),
+                        worker, config, metrics
         │  OffloadingSpec → OffloadingManager / OffloadingWorker
 Native offload core
   OffloadingSpec / OffloadingManager / OffloadingWorker,
@@ -39,7 +39,8 @@ Native offload core
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
-| CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
+| CPU endpoint | Host rows, per-direction group refs, registration and host setup. | Scheduling, eviction, request state. |
+| CPU primary tier manager | Physical slot pool, key refcounts, prepare/complete; a key owns one or more slots, with eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
@@ -131,7 +132,7 @@ search for `from vllm` under the package and fix the one you touch.
 ## Where does my change go?
 
 - Key derivation or layout → adapter config / `canonical_mapping`.
-- When to store → `store_triggers`.
+- When to store → `scheduler/store_triggers`.
 - Hit, admission, or eviction policy → manager / `CachePolicy`.
 - Moving bytes → `OffloadingWorker`.
 - Transport for one tier → `SecondaryTierManager`.
