@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from vllm.config import ECTransferConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateRequest,
@@ -272,6 +273,16 @@ class TestBuildEngineInputSkipMmCache:
     @pytest.mark.asyncio
     async def test_metadata_only_does_not_set_skip_mm_cache(self):
         serving, _, _, _ = _make_serving_for_build_input()
+        cast(Any, serving).engine_client = MagicMock(
+            vllm_config=VllmConfig(
+                ec_transfer_config=ECTransferConfig(
+                    ec_connector="ECExampleConnector", ec_role="ec_consumer"
+                )
+            )
+        )
+        serving.model_config.multimodal_config = MultiModalConfig(
+            allow_missing_mm_embeddings=True
+        )
         features = _make_features(
             mm_hashes={"image": ["hash-meta-1"]},
             placeholders={"image": [(2, 8)]},
@@ -312,6 +323,7 @@ class TestBuildEngineInputSkipMmCache:
         assert meta_item is not None
         assert meta_item["meta"] is meta_elem
         assert meta_elem.skip_mm_cache is False
+        assert engine_input["mm_metadata_only"] == {"image": {0}}
 
     @pytest.mark.asyncio
     async def test_mixed_rendered_features_and_content_parts_keep_skip_per_feature(

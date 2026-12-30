@@ -8,10 +8,10 @@ https://arxiv.org/abs/2310.18547
 
 import torch
 
-from vllm import envs
 from vllm.lora.ops.triton_ops.kernel_utils import do_shrink_kernel
 from vllm.lora.ops.triton_ops.utils import (
     FIXED_SHRINK_SPLIT_K,
+    LORA_DUAL_STREAM_MAX_TOKENS,
     _get_lora_a_ptr,
     get_lora_op_configs,
     supports_pdl,
@@ -324,7 +324,7 @@ def _lora_shrink(
     if partials is not None:
         BLOCK_K = 256
         SPLIT_K = FIXED_SHRINK_SPLIT_K
-    EVEN_K = K % (BLOCK_K * SPLIT_K) == 0  # type: ignore
+    EVEN_K = K % (BLOCK_K * SPLIT_K) == 0
 
     # TODO (varun): This grid formulation maximizes parallelization at the
     # cost of wasteful thread block launch when only few of the input tokens
@@ -335,10 +335,10 @@ def _lora_shrink(
         num_active_loras.item(),
     )
 
-    # PDL only works when dual-stream is being used.
+    # PDL pays off only when shrink and expand run back-to-back on the aux stream.
     use_gdc = (
         supports_pdl(inputs.device)
-        and envs.VLLM_LORA_ENABLE_DUAL_STREAM
+        and M <= LORA_DUAL_STREAM_MAX_TOKENS
         and partials is None
     )
     first_out = output_tensor if partials is None else partials

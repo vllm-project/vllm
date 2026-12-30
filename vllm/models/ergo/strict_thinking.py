@@ -27,82 +27,129 @@ if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
 
 
-@triton.jit
-def _scan_block_end_kernel(
+@triton.jit(
+    do_not_specialize=("num_rows", "num_excluded", "end_id"),
+    do_not_specialize_on_alignment=(
+        "expanded_idx_mapping_ptr",
+        "expanded_local_pos_ptr",
+        "input_ids_ptr",
+        "pos_ptr",
+    ),
+)
+def _strict_thinking_kernel(
+    logits_ptr,
+    logits_stride,
     all_token_ids_ptr,
     all_token_ids_stride,
-    slots_ptr,
     total_len_ptr,
+    prompt_len_ptr,
     scanned_ptr,
     closed_ptr,
+    expanded_idx_mapping_ptr,
+    expanded_local_pos_ptr,
+    input_ids_ptr,
+    pos_ptr,
+    excluded_ids_ptr,
+    num_excluded,
+    num_rows,
     end_id,
-    BLOCK_SIZE: tl.constexpr,
+    BLOCK_SCAN: tl.constexpr,
+    BLOCK_EXCL: tl.constexpr,
 ):
-    slot = tl.load(slots_ptr + tl.program_id(0)).to(tl.int64)
+    row = tl.program_id(0)
+    # One program per request, anchored at its first logits row (local_pos == 0).
+    if tl.load(expanded_local_pos_ptr + row) != 0:
+        return
+
+    slot = tl.load(expanded_idx_mapping_ptr + row).to(tl.int64)
     end = tl.load(total_len_ptr + slot)
     found = tl.load(closed_ptr + slot).to(tl.int32)
-    row = all_token_ids_ptr + slot * all_token_ids_stride
-    for start in range(tl.load(scanned_ptr + slot), end, BLOCK_SIZE):
-        cols = start + tl.arange(0, BLOCK_SIZE)
-        tokens = tl.load(row + cols, mask=cols < end, other=-1)
-        found = tl.maximum(found, tl.max((tokens == end_id).to(tl.int32), axis=0))
-    tl.store(closed_ptr + slot, found != 0)
+    if found == 0:
+        token_row = all_token_ids_ptr + slot * all_token_ids_stride
+        scanned = tl.load(scanned_ptr + slot)
+        for start in range(scanned, end, BLOCK_SCAN):
+            cols = start + tl.arange(0, BLOCK_SCAN)
+            tokens = tl.load(token_row + cols, mask=cols < end, other=-1)
+            found = tl.maximum(found, tl.max((tokens == end_id).to(tl.int32), axis=0))
+        tl.store(closed_ptr + slot, found != 0)
     tl.store(scanned_ptr + slot, end)
 
+    if found != 0:
+        return
 
-def scan_block_end(
+    p_len = tl.load(prompt_len_ptr + slot)
+    neg_inf = tl.full([BLOCK_EXCL], float("-inf"), dtype=logits_ptr.dtype.element_ty)
+
+    r = row
+    active = True
+    while (r < num_rows) & active:
+        if r > row:
+            lp = tl.load(expanded_local_pos_ptr + r)
+            tok = tl.load(input_ids_ptr + r)
+            if (lp == 0) | (tok == end_id):
+                active = False
+        if active:
+            logits_row = logits_ptr + r.to(tl.int64) * logits_stride
+            for off in range(0, num_excluded, BLOCK_EXCL):
+                offs = off + tl.arange(0, BLOCK_EXCL)
+                mask = offs < num_excluded
+                excl = tl.load(excluded_ids_ptr + offs, mask=mask, other=0).to(tl.int64)
+                tl.store(logits_row + excl, neg_inf, mask=mask)
+
+            if tl.load(pos_ptr + r) + 1 == p_len:
+                tl.store(logits_row + end_id, float("-inf"))
+            r += 1
+
+
+def apply_strict_thinking(
+    logits: torch.Tensor,
     all_token_ids: torch.Tensor,
-    slots: torch.Tensor,
     total_len: torch.Tensor,
+    prompt_len: torch.Tensor,
     scanned: torch.Tensor,
     closed: torch.Tensor,
-    end_id: int,
-) -> None:
-    """Set `closed` for each slot in `slots` whose tokens in
-    `[scanned, total_len)` hold `end_id`, and advance `scanned` to `total_len`.
-    """
-    _scan_block_end_kernel[(slots.shape[0],)](
-        all_token_ids,
-        all_token_ids.stride(0),
-        slots,
-        total_len,
-        scanned,
-        closed,
-        end_id,
-        BLOCK_SIZE=128,
-    )
-
-
-def mask_strict_thinking(
-    logits: torch.Tensor,
-    closed: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
     input_ids: torch.Tensor,
-    local_pos: torch.Tensor,
     pos: torch.Tensor,
-    prompt_len: torch.Tensor,
     end_id: int,
     excluded_ids: torch.Tensor,
 ) -> None:
-    """Mask `excluded_ids` on rows that still reason, and `end_id` on rows
-    whose block is empty.
+    """Scan newly committed tokens for `end_id` and mask `logits` in place.
 
-    Per logits row: `closed` (the block was closed by committed tokens),
-    `input_ids`, `local_pos`, `pos` and the request's `prompt_len`. Rows past
-    local position 0 follow this step's draft tokens, which may close it.
+    Assumes each request's rows are contiguous and start at `expanded_local_pos == 0`.
+    Masks `excluded_ids` on rows that still reason, and `end_id` on rows whose
+    block is empty (`pos + 1 == prompt_len`). Rows past local position 0 follow
+    this step's draft tokens, which may close the block.
     """
-    draft_end = ((input_ids == end_id) & (local_pos > 0)).to(torch.int32)
-    seen = draft_end.cumsum(0)
-    rows = torch.arange(logits.shape[0], device=logits.device)
-    thinking = ~closed & (seen == seen[rows - local_pos])
-    empty = thinking & (pos + 1 == prompt_len)
-    logits[:, excluded_ids] = logits[:, excluded_ids].masked_fill(
-        thinking[:, None], float("-inf")
+    num_rows = logits.shape[0]
+    if num_rows == 0:
+        return
+    assert logits.stride(1) == 1
+    _strict_thinking_kernel[(num_rows,)](
+        logits,
+        logits.stride(0),
+        all_token_ids,
+        all_token_ids.stride(0),
+        total_len,
+        prompt_len,
+        scanned,
+        closed,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        input_ids,
+        pos,
+        excluded_ids,
+        excluded_ids.numel(),
+        num_rows,
+        end_id,
+        BLOCK_SCAN=128,
+        BLOCK_EXCL=256,
     )
-    logits[:, end_id] = logits[:, end_id].masked_fill(empty, float("-inf"))
 
 
 # Loaded by its import path from ErgoForCausalLMConfig.
-class ErgoStrictThinkingLogitsProcessor(LogitsProcessor):  # unref: ignore[unused-class]
+class ErgoStrictThinkingLogitsProcessor(LogitsProcessor):
     """Reasoning is open when the prompt ends with `<ctrl1>` and closes at the
     first `<ctrl2>`."""
 
@@ -114,10 +161,12 @@ class ErgoStrictThinkingLogitsProcessor(LogitsProcessor):  # unref: ignore[unuse
             raise ValueError("Ergo strict thinking needs the Ergo chat tokenizer")
         self.start_id = tokenizer.control_ids[REASONING_START]
         self.end_id = tokenizer.control_ids[REASONING_END]
+        excluded = [i for i in tokenizer.all_special_ids if i != self.end_id]
+        vocab_size = req_states.vocab_size
+        if not all(0 <= i < vocab_size for i in (self.end_id, *excluded)):
+            raise ValueError(f"Ergo special token IDs must be within [0, {vocab_size})")
         device = req_states.device
-        self.excluded_ids = torch.tensor(
-            [i for i in tokenizer.all_special_ids if i != self.end_id], device=device
-        )
+        self.excluded_ids = torch.tensor(excluded, device=device)
         self.req_states = req_states
         self.closed = torch.ones(
             req_states.max_num_reqs, dtype=torch.bool, device=device
@@ -162,24 +211,17 @@ class ErgoStrictThinkingLogitsProcessor(LogitsProcessor):  # unref: ignore[unuse
                 ).any()
 
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
-        all_token_ids = self.req_states.all_token_ids.gpu
-        prompt_len = self.req_states.prompt_len.gpu
-        scan_block_end(
-            all_token_ids,
-            ctx.idx_mapping,
+        apply_strict_thinking(
+            logits,
+            self.req_states.all_token_ids.gpu,
             self.req_states.total_len.gpu,
+            self.req_states.prompt_len.gpu,
             self.scanned,
             self.closed,
-            self.end_id,
-        )
-        slots = ctx.expanded_idx_mapping
-        mask_strict_thinking(
-            logits,
-            self.closed[slots],
-            ctx.input_ids,
+            ctx.expanded_idx_mapping,
             ctx.expanded_local_pos,
+            ctx.input_ids,
             ctx.pos,
-            prompt_len[slots],
             self.end_id,
             self.excluded_ids,
         )
