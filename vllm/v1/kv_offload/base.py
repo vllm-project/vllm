@@ -3,7 +3,7 @@
 """Core abstractions for KV cache offloading in vLLM v1."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
@@ -874,11 +874,19 @@ class IOCompletion(Protocol):
     def result(self, timeout: float | None = None) -> object: ...
 
 
+class StoreJob(NamedTuple):
+    job_id: int
+    device_ptrs: DevicePointers
+    dst_spec: LoadStoreSpec
+
+
 @dataclass(slots=True)
 class TransferResult:
     job_id: int
     success: bool
     transfer_size: int | None = None
+    # Additive seconds. A timed batch reports its duration once and zero for
+    # the other jobs. None means timing was unavailable.
     transfer_time: float | None = None
     # The mechanism gave up on this job; its memory may still be touched.
     fatal: bool = False
@@ -894,6 +902,13 @@ class OffloadingWorker(ABC):
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
     ) -> bool:
         """Async device -> offloaded medium."""
+
+    def submit_stores(self, jobs: Iterable[StoreJob]) -> list[int]:
+        """Submit independent stores in order and return rejected job IDs.
+
+        Each accepted job remains individually waitable and reports one result.
+        """
+        return [job.job_id for job in jobs if not self.submit_store(*job)]
 
     @abstractmethod
     def submit_load(
