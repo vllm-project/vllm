@@ -514,8 +514,8 @@ Requests that do not finish in time end early: the client gets an error or a clo
 spec:
   template:
     spec:
-      # 15 s preStop + 40 s drain + 15 s margin
-      terminationGracePeriodSeconds: 70
+      # 5 s preStop + 40 s drain + 15 s margin
+      terminationGracePeriodSeconds: 60
       containers:
       - name: vllm
         image: vllm/vllm-openai:latest
@@ -526,14 +526,14 @@ spec:
         lifecycle:
           preStop:
             exec:
-              command: ["/bin/sleep", "15"]
+              command: ["/bin/sleep", "5"]
 ```
 
 ### Key Considerations
 
 - **`terminationGracePeriodSeconds`**: When it runs out (30 seconds by default), Kubernetes kills the pod regardless of the drain. Set it to at least the `preStop` sleep plus `--shutdown-timeout` plus a margin for engine teardown; leave at least 10 seconds.
 
-- **Pre-stop hook**: Delays `SIGTERM` while the pod's removal from the Service endpoints reaches every node. 15 seconds is typically enough.
+- **Pre-stop hook**: Delays `SIGTERM` while the pod's removal from the Service endpoints reaches every node. 5 seconds is typically enough; allow more if an ingress controller or a cloud load balancer routes to the pod.
 
 - **Proxies**: A proxy can still send requests over keep-alive connections it opened earlier, and these fail during the drain. Configure it to retry them on another replica; nginx, for example, does not retry a POST by default.
 
