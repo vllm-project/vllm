@@ -293,6 +293,13 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @classmethod
+    def supports_replayssm(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Whether this connector copies only whole, hashed Mamba pages after
+        postprocess/KV finalize, without splitting state components or
+        transferring a running request's state."""
+        return False
+
+    @classmethod
     def requests_sliding_window_replay(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:
@@ -876,6 +883,10 @@ class KVConnectorBase_V1(ABC):
     def has_pending_block_frees(self) -> bool:
         """Whether pending transfers can release blocks instead of preemption."""
         return False
+
+    def can_preempt(self, request_id: str) -> bool:
+        """Whether KV pressure or a prefix-cache reset may preempt this request."""
+        return True
 
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires

@@ -170,6 +170,29 @@ def test_replay_builders_built_before_first_trimmed_step(state, monkeypatch):
     assert replay is not None and len(copies) == 2
 
 
+def test_decoder_replay_rebuilds_groups_after_kv_cache_reinit(state):
+    # A profiling pass can have more local groups than the final KV cache.
+    extra = SimpleNamespace(
+        layer_names=["extra"], prefix_cacheable=False, prefix_replay_tokens=WINDOW
+    )
+    profiling = SimpleNamespace(kv_cache_groups=[*GROUPS.kv_cache_groups, extra])
+    batch = _input_batch([1], [1], [False])
+    for config in (profiling, GROUPS):
+        num_groups = len(config.kv_cache_groups)
+        state.initialize_kv_cache(config, MagicMock())
+        state.prepare_attn(
+            batch,
+            CUDAGraphMode.NONE,
+            BLOCK_TABLES[:1] * num_groups,
+            torch.zeros(num_groups, 1, dtype=torch.int64, device=DEVICE),
+            [[] for _ in range(num_groups)],
+            config,
+        )
+        assert state._kept_slot_mappings.shape[0] == num_groups
+        replay_groups, first_swa_groups = state._replay_attn_groups
+        assert len(replay_groups) == len(first_swa_groups) == num_groups
+
+
 def test_replay_batch_keeps_each_request_window(state):
     state._replay_start_np[2] = 50  # the encoder-side replay start of request 2
     batch = _input_batch(QUERY_LENS, SEQ_LENS, PREFILLING)
