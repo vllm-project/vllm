@@ -58,11 +58,11 @@ class SnapshotLRU(OrderedDict[Snapshot, int]):
         if node in self or not node.pins:
             self.add(node)
 
-    def finish_turn(self, tip: Snapshot) -> None:
-        """Evict the turn before the last two first. The one before this turn serves
-        rollbacks."""
+    def finish_turn(self, tip: Snapshot, num_kept: int) -> None:
+        """Evict the turn before the last `num_kept` first. The one before this turn
+        serves rollbacks, unless a prefill node does."""
         turns = (node for node in tip.chain() if node.prompt_end is not None)
-        old = next(itertools.islice(turns, 2, None), None)
+        old = next(itertools.islice(turns, num_kept, None), None)
         if old is not None and old in self and len(old.children) == 1:
             self.add_first(old)
 
@@ -335,7 +335,9 @@ class SnapshotCache(SnapshotTree):
         name = layout.key(request.block_hashes, position)
         return Snapshot(name, parent, position, blocks, starts, need)
 
-    def finish_request(self, request: Request, completed_turn: bool = False) -> None:
+    def finish_request(
+        self, request: Request, completed_turn: bool = False, is_remote: bool = False
+    ) -> None:
         """Drop the request pin. Only completed turns affect retention."""
         tip = self.tips.get(request)
         self._move_pin(request, None)
@@ -357,7 +359,9 @@ class SnapshotCache(SnapshotTree):
         if completed_turn:
             step = self.layout.alignment
             tip.prompt_end = round_down(request.num_prompt_tokens, step)
-            self.eviction.finish_turn(tip)
+            # A drafter can lack its window here. Then the turn before serves the hit.
+            keep_one = is_remote and not self.layout.tail_groups
+            self.eviction.finish_turn(tip, num_kept=1 if keep_one else 2)
 
     def keep(self, gid: int, blocks: list[KVCacheBlock]) -> None:
         """Hold each cached block for itself. `note_idle` queues it for eviction."""

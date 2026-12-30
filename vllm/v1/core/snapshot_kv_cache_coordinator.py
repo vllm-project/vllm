@@ -185,6 +185,19 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             manager.cache_blocks_on_free(request)
         self._commit_snapshots(request)
         completed_turn = self._completed_turn(request)
-        self.snapshot_cache.finish_request(request, completed_turn)
+        # Set by the router. Connectors reset the values, but leave the keys in place.
+        params = request.kv_transfer_params or {}
+        is_remote = not params.get("do_remote_decode") and (
+            "do_remote_prefill" in params or "remote_prefiller" in params
+        )
+        if completed_turn and is_remote and self.layout.saves_newer_states:
+            # A prefill node supplies the state of the next turn, so attention KV past
+            # the last one here saves a part of that transfer.
+            start = self.snapshot_cache.committed_length(request)
+            for gid in self.layout.kv_group_ids:
+                table = self.single_type_managers[gid].req_to_blocks[rid]
+                first = start // self.group_block_sizes[gid]
+                self.snapshot_cache.keep(gid, table[first:])
+        self.snapshot_cache.finish_request(request, completed_turn, is_remote)
         tables = [m.pop_blocks_for_free(rid) for m in self.single_type_managers]
         return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))

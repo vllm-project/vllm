@@ -428,6 +428,15 @@ def test_turn_eviction_order(layout: str, expected: str):
     assert _eviction_order(scheduler, labels) == expected.split()
 
 
+@pytest.mark.parametrize(("layout", "first"), [("mamba", 1), ("mamba+dflash", 0)])
+def test_decode_node_keeps_one_turn(layout: str, first: int):
+    """The prefill node serves rollbacks, so the turn before the last goes first. With
+    a drafter it stays: the last turn can lack the drafter's window."""
+    scheduler = _scheduler(layout, num_blocks=48)
+    turns = [_turn(scheduler, range(end), **REMOTE) for end in (37, 53, 69)]
+    assert next(iter(_cache(scheduler).eviction)) is turns[first]
+
+
 @pytest.mark.parametrize(
     ("length", "keep_answers", "num_questions", "expected"),
     [
@@ -534,6 +543,46 @@ def test_attention_pool_takes_the_partial_block_of_an_older_turn():
     _take(kv_pool, 2)
     left = {node.position for node in _cache(scheduler).nodes.values()}
     assert left == {4 * BS, 7 * BS}
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_decode_node(fails: bool, monkeypatch):
+    """A decode node takes over what a prefill node computed once it has arrived. It
+    keeps the attention KV of a turn too short to save a state, so that the next one
+    loads only the state and the new part, also if others used every free block."""
+    scheduler = _scheduler("mamba", kv_connector="NixlConnector")
+    cache, connector = _cache(scheduler), scheduler.connector
+    offers: list[tuple[int, int]] = []
+
+    def load(request, num_local):
+        offers.append((num_local, request.num_prompt_tokens - 1 - num_local))
+        return offers[-1][1], True
+
+    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    monkeypatch.setattr(connector, "update_state_after_alloc", lambda *_: None)
+    monkeypatch.setattr(connector, "build_connector_meta", lambda *_: None)
+    request = _request(range(4 * BS + 5), max_tokens=3, **REMOTE)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert not cache.nodes
+    result = ModelRunnerOutput([], [])
+    ids = {request.request_id}
+    result.kv_connector_output = KVConnectorOutput(
+        **{"failed_recving" if fails else "finished_recving": ids}
+    )
+    scheduler.update_from_output(output, result)
+    if fails:
+        assert not cache.nodes and _hit(scheduler, range(4 * BS + 5)) == 0
+        return
+    _run(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    pool.free_blocks(pool.get_new_blocks(pool.free_block_queue.num_free_blocks))
+    turn = [*request.all_token_ids]
+    scheduler.add_request(_request([*turn, *range(BS)], **REMOTE))
+    scheduler.schedule()
+    assert offers[-1][0] == 4 * BS
+    check_cache(cache)
 
 
 @pytest.mark.parametrize("layout", ["mamba", "swa", "kimi"])
