@@ -858,7 +858,7 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
     def moe_activation_override(self) -> QuantKey | None:
         """The FC1 input scheme named by quantization_config.moe, if any.
 
-        `ModelOptNvFp4FusedMoE` resolves the scheme from `moe_spec`; this
+        `moe_activation_key` resolves the scheme from `moe_spec`; this
         accessor is for callers that only check for an override or set one.
         """
         if self.moe_spec is None or self.moe_spec.weight is not None:
@@ -868,6 +868,15 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
     @moe_activation_override.setter
     def moe_activation_override(self, key: QuantKey | None) -> None:
         self.moe_spec = None if key is None else QuantSpec(activation=key)
+
+    def moe_activation_key(self) -> QuantKey | None:
+        """The activation key routed experts run with: the checkpoint's, or the
+        `quantization_config.moe` override of a W4A4 checkpoint (including
+        explicit `activation: null` for W4A16)."""
+        return resolve_nvfp4_moe_activation_key(
+            None if self.quant_method == "W4A16_NVFP4" else kNvfp4Dynamic,
+            self.moe_spec,
+        )
 
     def get_name(self) -> QuantizationMethods:
         return "modelopt_fp4"
@@ -982,10 +991,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             scale_encoding = quant_config.weight_scale_encoding
         # Whether the selected backend reads the activation input scales.
         self.uses_input_scales = True
-        activation_key = resolve_nvfp4_moe_activation_key(
-            None if quant_config.quant_method == "W4A16_NVFP4" else kNvfp4Dynamic,
-            quant_config.moe_spec,
-        )
+        activation_key = quant_config.moe_activation_key()
         self.use_a16 = activation_key is None
         self.per_token_activation = activation_key == kNvfp4DynamicToken
 
@@ -1396,12 +1402,16 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
                     f"moe_quant_format={config.get('moe_quant_format')!r}, "
                     f"group_size={config.get('group_size')!r}."
                 )
+            excluded = config.get("ignored_layers") or []
+            if not excluded and config.get("modules_to_not_convert"):
+                # FP8-style MXFP8 checkpoints also keep the output heads in BF16.
+                excluded = [*config["modules_to_not_convert"], "lm_head", "*.head"]
             config = {
                 "quant_method": "modelopt",
                 "quantization": {
                     "quant_algo": "MXFP8",
                     "kv_cache_quant_algo": config.get("kv_cache_quant_algo"),
-                    "exclude_modules": config.get("ignored_layers", []) or [],
+                    "exclude_modules": excluded,
                     "moe_quant_algo": moe_quant_algo,
                 },
             }
