@@ -129,9 +129,9 @@ class EPWaitExchange:
     of a layer type before the subtraction, so waits in different layers can
     cancel.
 
-    With `records_max_wait`, set on one rank, the rank also records the
-    longest wait of any rank in the iteration (the slowest rank's time minus
-    the fastest's), so a wait that several ranks shared counts once.
+    The first rank that shares also records the longest wait of any rank in
+    the iteration (the slowest rank's time minus the fastest's), so a wait
+    that several ranks shared counts once.
     """
 
     # Iterations shared per sync. More than the one a step finishes, so a
@@ -150,11 +150,9 @@ class EPWaitExchange:
         its combine time in us, each -1 for none."""
         return 1 + cls.SLOTS * (1 + 2 * num_layer_types)
 
-    def __init__(
-        self, layer_types: tuple[str, ...], records_max_wait: bool = False
-    ) -> None:
+    def __init__(self, layer_types: tuple[str, ...]) -> None:
         self.layer_types = layer_types
-        self.records_max_wait = records_max_wait
+        self.records_max_wait = False
         self.num_syncs = 0
         self._unshared: deque[tuple[int, SchedulerIterationDetails]] = deque()
         self._finished: list[SchedulerIterationDetails] = []
@@ -198,12 +196,18 @@ class EPWaitExchange:
                     if layer_type in times:
                         column[self._row(t, c, slot)] = round(times[layer_type] * 1000)
 
-    def receive(self, rows: torch.Tensor) -> None:
+    def receive(self, rows: torch.Tensor, column: int) -> None:
         """Set the waits of the iterations every rank shared.
 
-        `rows` holds the reduced rows, one column per live DP rank.
+        `rows` holds the reduced rows, one column per live DP rank, this
+        rank's at `column`.
         """
-        values = rows.tolist()
+        # A rank that shares nothing is left out, so it holds no iteration
+        # back. The first of the others records the longest wait, whichever
+        # ranks were removed.
+        sharing = [i for i, n in enumerate(rows[0].tolist()) if n >= 0]
+        self.records_max_wait = sharing[0] == column
+        values = rows[:, sharing].tolist()
         # Ranks that disagree on the sync number (a rank that restarted) adopt
         # the highest, so their next iterations match again.
         self.num_syncs = max(values[0])

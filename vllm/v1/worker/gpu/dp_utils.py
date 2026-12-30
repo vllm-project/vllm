@@ -100,6 +100,7 @@ def sync_cudagraph_and_dp_padding(
     # Full width, dead slots included: returned in DPSyncState, whose
     # consumers index it by original dp_rank.
     num_tokens_across_dp_full = tensor[0]
+    column = dp_rank
 
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
@@ -111,10 +112,12 @@ def sync_cudagraph_and_dp_padding(
         if dead_dp_ranks := get_dp_group().dead_dp_ranks:
             # Drop the failed ranks' columns so the min / all(==1) agreements
             # below only see ranks that are still running.
-            tensor = tensor[:, [r for r in range(dp_size) if r not in dead_dp_ranks]]
+            live_ranks = [r for r in range(dp_size) if r not in dead_dp_ranks]
+            tensor = tensor[:, live_ranks]
+            column = live_ranks.index(dp_rank)
 
     if ep_wait_rows and ep_waits is not None:
-        ep_waits.receive(tensor[_NUM_SYNC_ROWS:])
+        ep_waits.receive(tensor[_NUM_SYNC_ROWS:], column)
 
     # With dead DP ranks (FT), the dead ranks' columns were dropped above:
     # dim 1 (per-rank) of these rows covers live ranks only.

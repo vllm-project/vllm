@@ -567,10 +567,7 @@ class Worker(WorkerBase):
             ep_group.collective_timer = timer
             self.iteration_timer.ep_collective_timer = timer
             if self.parallel_config.data_parallel_size > 1:
-                self.iteration_timer.ep_waits = EPWaitExchange(
-                    layer_types,
-                    records_max_wait=self.parallel_config.data_parallel_rank == 0,
-                )
+                self.iteration_timer.ep_waits = EPWaitExchange(layer_types)
 
     @instrument(span_name="Init device")
     def init_device(self):

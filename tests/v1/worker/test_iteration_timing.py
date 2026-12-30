@@ -413,15 +413,23 @@ def ep_record(dispatch_ms, combine_ms):
 
 
 def dp_sync(ranks):
-    """One DP all-reduce over the exchange rows of every rank."""
-    num_rows = EPWaitExchange.num_rows(len(ranks[0].layer_types))
+    """One DP all-reduce over the exchange rows of every rank.
+
+    A rank given as None does not share EP times.
+    """
+    sharing = [exchange for exchange in ranks if exchange is not None]
+    num_rows = EPWaitExchange.num_rows(len(sharing[0].layer_types))
     rows = torch.zeros(num_rows, len(ranks), dtype=torch.int32)
     for rank, exchange in enumerate(ranks):
         own = torch.zeros_like(rows)
-        exchange.share(own[:, rank])
+        if exchange is None:
+            EPWaitExchange.share_nothing(own[:, rank])
+        else:
+            exchange.share(own[:, rank])
         rows += own
-    for exchange in ranks:
-        exchange.receive(rows.clone())
+    for rank, exchange in enumerate(ranks):
+        if exchange is not None:
+            exchange.receive(rows.clone(), rank)
 
 
 def waits(exchange):
@@ -431,8 +439,8 @@ def waits(exchange):
     return [tuple(w and w[ALL_LAYERS] for w in pair) for pair in pairs]
 
 
-def make_exchange(records_max_wait=False, layer_types=(ALL_LAYERS,)):
-    return EPWaitExchange(layer_types, records_max_wait)
+def make_exchange(layer_types=(ALL_LAYERS,)):
+    return EPWaitExchange(layer_types)
 
 
 def test_ep_wait_is_the_time_above_the_fastest_rank():
@@ -444,7 +452,7 @@ def test_ep_wait_is_the_time_above_the_fastest_rank():
 
 
 def test_ep_max_wait_counts_a_shared_wait_once():
-    ranks = [make_exchange(records_max_wait=rank == 0) for rank in range(3)]
+    ranks = [make_exchange() for _ in range(3)]
     for exchange, times in zip(ranks, [(4.0, 2.0), (4.0, 5.0), (1.0, 1.5)]):
         exchange.add(1, ep_record(*times))
     dp_sync(ranks)
@@ -453,6 +461,20 @@ def test_ep_max_wait_counts_a_shared_wait_once():
     assert record.ep_dispatch_max_wait_ms == {ALL_LAYERS: 3.0}
     assert record.ep_combine_max_wait_ms == {ALL_LAYERS: 3.5}
     assert ranks[1].take_finished()[0].ep_dispatch_max_wait_ms is None
+
+
+def test_ep_wait_leaves_out_a_rank_that_shares_nothing():
+    """A rank without an exchange holds no record back, and the first rank
+    that shares records the longest wait."""
+    ranks = [None, make_exchange(), make_exchange()]
+    for exchange, times in zip(ranks[1:], [(4.0, 2.0), (1.0, 5.0)]):
+        exchange.add(1, ep_record(*times))
+    dp_sync(ranks)
+    first, second = (r.take_finished()[0] for r in ranks[1:])
+    assert first.ep_dispatch_wait_ms == {ALL_LAYERS: 3.0}
+    assert first.ep_dispatch_max_wait_ms == {ALL_LAYERS: 3.0}
+    assert second.ep_combine_wait_ms == {ALL_LAYERS: 3.0}
+    assert second.ep_dispatch_max_wait_ms is None
 
 
 def test_ep_wait_waits_for_every_rank_to_finish_the_iteration():
