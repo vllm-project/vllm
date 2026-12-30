@@ -12,7 +12,7 @@ from dataclasses import MISSING, Field, asdict, dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import pydantic
@@ -60,6 +60,7 @@ from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.sampling_params import BeamSearchParams
@@ -522,6 +523,113 @@ def test_sampling_replay_config(config, message):
     else:
         with pytest.raises(ValueError, match=message):
             VllmConfig._verify_sampling_replay_config(config)
+
+
+class SimpleCPUOffloadConnector(KVConnectorBase_V1):
+    """External connector without ReplaySSM support, named as the built-in one."""
+
+
+class ExternalReplaySSMConnector(KVConnectorBase_V1):
+    @classmethod
+    def supports_replayssm(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return True
+
+
+def _connector(name: str, **kwargs) -> dict[str, Any]:
+    return {"kv_connector": name, "kv_role": "kv_both", **kwargs}
+
+
+def _external(name: str) -> dict[str, Any]:
+    return _connector(name, kv_connector_module_path=__name__)
+
+
+def _multi(*children: dict[str, Any]) -> dict[str, Any]:
+    return _connector(
+        "MultiConnector", kv_connector_extra_config={"connectors": list(children)}
+    )
+
+
+_MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
+
+
+@pytest.mark.parametrize(
+    ("connector", "error"),
+    [
+        pytest.param(
+            _connector("SimpleCPUOffloadConnector"), None, id="simple-cpu-offload"
+        ),
+        pytest.param(
+            _connector(
+                "SimpleCPUOffloadConnector",
+                kv_connector_extra_config={"kv_offload_backend": "disk"},
+            ),
+            r"not supported by KV connector SimpleCPUOffloadConnector\.$",
+            id="simple-cpu-offload-disk-backend",
+        ),
+        pytest.param(
+            _connector("NixlConnector"),
+            r"not supported by KV connector NixlConnector\.$",
+            id="nixl-pd",
+        ),
+        pytest.param(
+            _connector("OffloadingConnector"),
+            r"KV connector OffloadingConnector\. .*VLLM_USE_SIMPLE_KV_OFFLOAD=1\.$",
+            id="offloading-connector",
+        ),
+        pytest.param(
+            _multi(_connector("SimpleCPUOffloadConnector")),
+            None,
+            id="multi-simple-cpu-offload",
+        ),
+        pytest.param(_multi(), _MULTI_ERROR, id="multi-empty"),
+        pytest.param(
+            _multi(
+                _connector("NixlConnector"), _connector("SimpleCPUOffloadConnector")
+            ),
+            _MULTI_ERROR,
+            id="multi-nixl-and-simple-cpu-offload",
+        ),
+        pytest.param(
+            _multi(_multi(_connector("SimpleCPUOffloadConnector"))),
+            None,
+            id="nested-multi-simple-cpu-offload",
+        ),
+        pytest.param(
+            _external("SimpleCPUOffloadConnector"),
+            r"not supported by KV connector SimpleCPUOffloadConnector\.$",
+            id="external-unsupported",
+        ),
+        pytest.param(
+            _external("ExternalReplaySSMConnector"), None, id="external-supported"
+        ),
+    ],
+)
+def test_replayssm_validates_kv_connectors(connector, error):
+    """ReplaySSM accepts only KV connectors whose class declares
+    `supports_replayssm`."""
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            use_replayssm=True,
+            enable_prefix_caching=True,
+            replayssm_buffer_len=16,
+        ),
+        num_speculative_tokens=0,
+        model_config=SimpleNamespace(
+            supports_replayssm=True,
+            architecture="NemotronHForCausalLM",
+            dtype=torch.bfloat16,
+        ),
+        mamba_config=SimpleNamespace(
+            backend=MambaBackendEnum.TRITON, enable_stochastic_rounding=False
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1, use_ubatching=False),
+        kv_transfer_config=KVTransferConfig(**connector),
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            validate_mamba_cached_kernel(config)
+    else:
+        validate_mamba_cached_kernel(config)
 
 
 def test_kda_recoverssm_derivation_is_revalidated():
