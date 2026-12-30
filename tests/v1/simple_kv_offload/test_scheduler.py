@@ -34,7 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_request_block_hasher,
@@ -515,6 +515,24 @@ def test_connector_rejects_invalid_explicit_cpu_blocks(count, capacity_bytes):
         SimpleCPUOffloadConnector(vllm_config, KVConnectorRole.SCHEDULER, config)
 
 
+def _make_gpu_kv_cache_manager(
+    kv_cache_config: KVCacheConfig,
+    *,
+    vllm_config: VllmConfig,
+    scheduler_block_size: int,
+    hash_block_size: int,
+) -> KVCacheManager:
+    return KVCacheManager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=vllm_config.model_config.max_model_len,
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+        enable_caching=True,
+        dcp_world_size=vllm_config.parallel_config.decode_context_parallel_size,
+        num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
+    )
+
+
 def make_scheduler(
     num_cpu_blocks: int = 8,
     num_gpu_blocks: int = 16,
@@ -540,14 +558,15 @@ def make_scheduler(
         lazy_offload=lazy,
     )
 
-    # Build a real GPU block pool and bind it
-    gpu_block_pool = BlockPool(
-        num_gpu_blocks=num_gpu_blocks,
-        enable_caching=True,
+    # Build a real GPU KVCacheManager and bind it
+    gpu_kv_cache_manager = _make_gpu_kv_cache_manager(
+        kv_cache_config,
+        vllm_config=vllm_config,
+        scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
-        num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    gpu_block_pool = gpu_kv_cache_manager.block_pool
+    sched.bind_kv_cache_manager(gpu_kv_cache_manager)
 
     return SchedulerFixture(
         scheduler=sched,
@@ -2696,12 +2715,14 @@ def _make_cp_scheduler(
         lazy_offload=lazy,
     )
 
-    gpu_block_pool = BlockPool(
-        num_gpu_blocks=num_gpu_blocks,
-        enable_caching=True,
+    gpu_kv_cache_manager = _make_gpu_kv_cache_manager(
+        kv_cache_config,
+        vllm_config=vllm_config,
+        scheduler_block_size=virtual_block_size,
         hash_block_size=virtual_block_size,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    gpu_block_pool = gpu_kv_cache_manager.block_pool
+    sched.bind_kv_cache_manager(gpu_kv_cache_manager)
 
     return SchedulerFixture(
         scheduler=sched,
@@ -3081,12 +3102,14 @@ def _make_two_group_scheduler(
         hash_block_size=hash_block_size,
         lazy_offload=lazy,
     )
-    gpu_block_pool = BlockPool(
-        num_gpu_blocks=num_gpu_blocks,
-        enable_caching=True,
+    gpu_kv_cache_manager = _make_gpu_kv_cache_manager(
+        kv_cache_config,
+        vllm_config=vllm_config,
+        scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    gpu_block_pool = gpu_kv_cache_manager.block_pool
+    sched.bind_kv_cache_manager(gpu_kv_cache_manager)
     return SchedulerFixture(
         scheduler=sched,
         gpu_block_pool=gpu_block_pool,
@@ -3968,18 +3991,23 @@ def _make_qsa_scheduler(
     lazy: bool = False,
 ) -> tuple[SimpleCPUOffloadScheduler, BlockPool]:
     kv_cache_config = _make_qsa_hybrid_kv_cache_config(num_blocks=16)
+    vllm_config = _make_vllm_config()
     sched = SimpleCPUOffloadScheduler(
-        vllm_config=_make_vllm_config(),
+        vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         cpu_capacity_bytes=_BYTES_PER_BLOCK * 8 * 2,
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
         lazy_offload=lazy,
     )
-    gpu_pool = BlockPool(
-        num_gpu_blocks=16, enable_caching=True, hash_block_size=BLOCK_SIZE
+    gpu_kv_cache_manager = _make_gpu_kv_cache_manager(
+        kv_cache_config,
+        vllm_config=vllm_config,
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
     )
-    sched.bind_gpu_block_pool(gpu_pool)
+    gpu_pool = gpu_kv_cache_manager.block_pool
+    sched.bind_kv_cache_manager(gpu_kv_cache_manager)
     return sched, gpu_pool
 
 

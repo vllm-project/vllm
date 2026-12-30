@@ -331,11 +331,12 @@ class AsyncLLM(EngineClient):
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
 
-        if renderer := getattr(self, "renderer", None):
-            renderer.shutdown()
-
         if engine_core := getattr(self, "engine_core", None):
             engine_core.shutdown(timeout=timeout)
+
+        # Requests use the renderer until the drain in engine_core.shutdown() ends.
+        if renderer := getattr(self, "renderer", None):
+            renderer.shutdown()
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:

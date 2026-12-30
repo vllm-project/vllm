@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-17
+  date_updated: 2026-12-22
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -118,6 +118,24 @@ variants:
       - "online"
       - "--quantization-config"
       - '{"moe":"mxfp8"}'
+  nvfp4:
+    model_id: "RedHatAI/Ergo-NVFP4"
+    precision: nvfp4
+    supported_hardware:
+      - gb300
+      - gb200
+      - b200
+      - b300
+    # 75.9 GiB per GPU measured after load on 8 x B200 (TP8, EP8), ~652 GB,
+    # x 1.2.
+    vram_minimum_gb: 782
+    min_vllm_version: "0.36.0"
+    tp: 8
+    description: "Compressed-tensors quantization by Red Hat: NVFP4 W4A4 routed experts, FP8-block W8A8 attention and shared expert, BF16 remainder, FP32 embedding and LM head."
+    extra_args:
+      - "--moe-backend"
+      - "flashinfer_trtllm"
+      - "--disable-flashinfer-autotune"
   mxfp4_rocm:
     label: "MXFP4 (ROCm)"
     precision: mxfp4
@@ -1012,6 +1030,16 @@ notes:
     body: |
       The ROCm configuration uses eight draft tokens and AITER FlashAttention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
       The MI355X AgentX preset (`mi355x_agentx`) instead runs the draft on Triton attention with six draft tokens up to concurrency 8 and eight from 16, on its own image with the full context and the Rust frontend.
+  - title: "FlashInfer autotuning on the NVFP4 checkpoint"
+    when:
+      variants: [nvfp4]
+    body: |
+      The command disables FlashInfer's autotuner. With this checkpoint the autotuner re-profiles its shape buckets once per MoE layer (~7 min x 63 layers on B200), and the cache lives inside the container, so a fresh container pays it again. Drop `--disable-flashinfer-autotune` for autotuned kernels at the cost of a long warmup.
+  - title: "NVFP4 build requirement"
+    when:
+      variants: [nvfp4]
+    body: |
+      The NVFP4 checkpoint needs vLLM with its compressed-tensors Ergo support: main since 2026-12-21, so vLLM 0.36.0+. An `amazon-fmr-ergo` image tag built before that date cannot load it; pull a newer tag.
 
 guide: |
   ## Runtime
@@ -1029,8 +1057,11 @@ guide: |
   | `Amazon-FMR/Ergo` (default) | MXFP4 | as released, no quantization flag |
   | `Amazon-FMR/Ergo-mxfp8` | MXFP8 | as released, no quantization flag |
   | `Amazon-FMR/Ergo-bf16` | BF16 | `--quantization online --quantization-config '{"moe":"mxfp8"}'`: experts quantized to MXFP8 at load |
+  | `RedHatAI/Ergo-NVFP4` | NVFP4 | as released, no quantization flag |
 
-  Everything but the routed experts is BF16 in all three, with an FP32 embedding and LM head.
+  Everything but the routed experts is BF16 in the three Amazon-FMR checkpoints, with an FP32 embedding and LM head.
+
+  `RedHatAI/Ergo-NVFP4` is a compressed-tensors quantization of Ergo by Red Hat: NVFP4 W4A4 routed experts, FP8-block W8A8 attention and shared expert, BF16 remainder, and the same FP32 embedding and LM head. Its experts serve on FlashInfer's TRT-LLM NVFP4 kernels, so the DeepGEMM MegaMoE presets cover the Amazon-FMR checkpoints only; the NVFP4 variant carries its own MoE backend and disables the FlashInfer autotuner, whose per-layer warmup is costly with this checkpoint. Validated end to end on one 8 x B200 node (TP8, EP8, DSpark drafts) at parity with the MXFP4/MXFP8 siblings of the same model: GPQA-Diamond 0.901 (0.909 / 0.907), MMLU-Pro 0.870 (0.874 / 0.874), SWE-bench Verified 0.770 (0.764 / 0.774).
 
   ## Tokenizer
 
@@ -1038,4 +1069,4 @@ guide: |
 
   ## References
 
-  - Model cards: [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo), [Amazon-FMR/Ergo-mxfp8](https://huggingface.co/Amazon-FMR/Ergo-mxfp8), [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16), [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark)
+  - Model cards: [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo), [Amazon-FMR/Ergo-mxfp8](https://huggingface.co/Amazon-FMR/Ergo-mxfp8), [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16), [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark), [RedHatAI/Ergo-NVFP4](https://huggingface.co/RedHatAI/Ergo-NVFP4)

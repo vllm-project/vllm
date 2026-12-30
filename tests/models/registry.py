@@ -232,9 +232,6 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "vllm": "Needs https://github.com/huggingface/transformers/pull/50644"
         },
     ),
-    "BailingMoeForCausalLM": _HfExamplesInfo(
-        "inclusionAI/Ling-lite-1.5", trust_remote_code=True
-    ),
     "BailingMoeV2ForCausalLM": _HfExamplesInfo(
         "inclusionAI/Ling-mini-2.0", trust_remote_code=True
     ),
@@ -295,6 +292,12 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "n_recurrent_loops": 2,
             "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
         },
+    ),
+    "EkaV1ForCausalLM": _HfExamplesInfo(
+        "soketlabs/EKA-1",
+        use_original_num_layers=True,
+        # One Mamba2, one MoE and one MLA attention layer.
+        hf_overrides={"num_hidden_layers": 3, "hybrid_override_pattern": "ME*"},
     ),
     "ErgoForCausalLM": _HfExamplesInfo(
         "Amazon-FMR/Ergo",
@@ -415,6 +418,9 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         "Aleph-Alpha/Kolibri-1", min_transformers_version="5.20.0"
     ),
     "LagunaForCausalLM": _HfExamplesInfo("poolside/Laguna-XS.2"),
+    "LaraMiniForCausalLM": _HfExamplesInfo(
+        "translated/Lara-4-Mini-Base", min_transformers_version="5.24.0"
+    ),
     "Lfm2ForCausalLM": _HfExamplesInfo("LiquidAI/LFM2-1.2B"),
     "Lfm2MoeForCausalLM": _HfExamplesInfo(
         "LiquidAI/LFM2-8B-A1B",
@@ -809,6 +815,11 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewForSequenceClassification"]},
     ),
+    "JevForAudioDecision": _HfExamplesInfo(
+        "FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny",
+        extras={"base": "FunAudioLLM/Qwen-Audio-3.1-Jev"},
+        max_model_len=4096,
+    ),
     "LlamaBidirectionalForSequenceClassification": _HfExamplesInfo(
         "nvidia/llama-nemotron-rerank-1b-v2", trust_remote_code=True
     ),
@@ -1183,11 +1194,15 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "MiniCPMO": _HfExamplesInfo(
         "openbmb/MiniCPM-o-2_6",
+        extras={"4.5": "openbmb/MiniCPM-o-4_5"},
         trust_remote_code=True,
         max_transformers_version="4.57",
         transformers_version_reason={
             "hf": "Custom processor code is not compatible with Transformers v5."
         },
+    ),
+    "MiniCPMO5_5": _HfExamplesInfo(
+        "openbmb/MiniCPM-o-5_5", trust_remote_code=True, is_available_online=False
     ),
     "MiniCPMOcrForConditionalGeneration": _HfExamplesInfo(
         "openbmb/MiniCPM-OCR-1.0",
@@ -1708,6 +1723,13 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         # FIXME: Investigate the NVML failure in CI.
         is_available_online=False,
+    ),
+    "LingV3ForCausalLMDSparkMLA": _HfExamplesInfo(
+        "inclusionAI/Ling-3.3-flash",
+        # Set speculative_model when the separate MLA draft is published.
+        speculative_method="dspark",
+        is_available_online=False,
+        use_original_num_layers=True,
     ),
     "MuseSparkDSparkModel": _HfExamplesInfo(
         "meta-models/Muse-Spark-Open-816B-A42B-NVFP4",

@@ -140,7 +140,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             ):
                 continue
             keys = [
-                req_status.register_boundary_key(group.group_idx, boundary)
+                req_status.register_boundary_key(group, boundary)
                 for group in self._config.kv_group_configs
             ]
             block_ids = [

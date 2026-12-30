@@ -85,6 +85,12 @@ const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// responses are left to send.
 const UNHEALTHY_MIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Hidden entry point for `benches/validate_media_uri.rs`.
+#[doc(hidden)]
+pub fn bench_validate_media_uri(value: &str) -> Result<(), tonic::Status> {
+    grpc::validate_media_uri(0, "data_uri", value, &["data"])
+}
+
 async fn monitor_llm_health(
     mut health: watch::Receiver<bool>,
     shutdown: CancellationToken,

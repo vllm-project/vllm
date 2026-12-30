@@ -136,6 +136,8 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        *,
+        pcp_max_num_segments: int | None = None,
     ) -> CompressorMetadata:
         pcp_size = self.pcp_size if common_attn_metadata.pcp_partitioned else 1
         num_tokens = common_attn_metadata.slot_mapping.numel() // pcp_size
@@ -163,11 +165,21 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             token_to_req_indices=token_to_req_indices,
         )
         if common_attn_metadata.pcp_partitioned:
-            self._link_pcp_chunks(metadata, common_attn_metadata.num_reqs, positions)
+            self._link_pcp_chunks(
+                metadata,
+                common_attn_metadata.num_reqs,
+                positions,
+                pcp_max_num_segments=pcp_max_num_segments,
+            )
         return metadata
 
     def _link_pcp_chunks(
-        self, metadata: CompressorMetadata, num_reqs: int, positions: torch.Tensor
+        self,
+        metadata: CompressorMetadata,
+        num_reqs: int,
+        positions: torch.Tensor,
+        *,
+        pcp_max_num_segments: int | None = None,
     ) -> None:
         """Link ratio-2 groups split across PCP chunks and pick the ring writes.
 
@@ -175,8 +187,10 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         speculative decoding, retain a full ring so rejected tokens can roll back.
         """
         num_tokens = metadata.slot_mapping.numel()
-        # Equal on every rank, so the gathers line up.
         num_rows = min(num_tokens, 2 * self.vllm_config.scheduler_config.max_num_seqs)
+        if pcp_max_num_segments is not None:
+            assert num_reqs <= pcp_max_num_segments <= num_rows
+            num_rows = pcp_max_num_segments
         num_reqs = min(num_reqs, num_rows)
         query_start_loc = metadata.query_start_loc.long()
         starts = query_start_loc[:num_reqs].clamp(max=num_tokens - 1)

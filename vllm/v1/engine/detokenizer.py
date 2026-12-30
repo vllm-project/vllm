@@ -163,11 +163,21 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         first_new_token_index = len(self.token_ids)
         # Output text offsets at the boundaries of the new tokens.
         token_offsets = [len(self.output_text)] if self.stop else None
-        for new_token_id in new_token_ids:
+        if len(new_token_ids) == 1:
+            new_token_id = new_token_ids[0]
             self.token_ids.append(new_token_id)
             self.output_text += self.decode_next(new_token_id)
             if token_offsets is not None:
                 token_offsets.append(len(self.output_text))
+        else:
+            new_texts = []
+            for new_token_id in new_token_ids:
+                self.token_ids.append(new_token_id)
+                new_text = self.decode_next(new_token_id)
+                new_texts.append(new_text)
+                if token_offsets is not None:
+                    token_offsets.append(token_offsets[-1] + len(new_text))
+            self.output_text += "".join(new_texts)
 
         if skipped_stop_token_id is not None:
             # Cleanup after skipping detokenization.

@@ -118,6 +118,22 @@ async def test_streaming_input_bunched(engine: AsyncLLM):
 
     # Verify we generated some text
     assert len(full_text) > 0, "Should have generated text"
+
+    # Each turn's prompt extends the prior turn's prompt and kept output tokens
+    turns: list[tuple[list[int], list[int]]] = []
+    token_ids: list[int] = []
+    for output in outputs:
+        for completion in output.outputs:
+            token_ids.extend(completion.token_ids)
+            if completion.finish_reason is not None:
+                turns.append((output.prompt_token_ids, token_ids))
+                token_ids = []
+    assert len(turns) == 3
+    for (prompt, generated), (next_prompt, _) in zip(turns, turns[1:]):
+        context = prompt + generated[:-1]
+        assert next_prompt[: len(context)] == context
+        assert len(next_prompt) > len(context)
+
     print(f"Bunched test generated: {full_text}")
 
 
@@ -681,6 +697,8 @@ async def test_streaming_input_overflow_chunk_dropped_session_continues(
         and not out.outputs[0].text
     ]
     assert len(empty_turns) == 1, "the dropped chunk must end one empty reply"
+    assert empty_turns[0].prompt_token_ids == outputs[0].prompt_token_ids
+    assert outputs[-1].prompt == first_chunk + fitting_chunk
     assert not engine.output_processor.has_unfinished_requests()
 
 

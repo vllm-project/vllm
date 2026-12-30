@@ -228,6 +228,7 @@ fn resolve_multimodal_render_info(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -400,7 +401,7 @@ mod tests {
 
         let rendered = backend.chat_renderer().render(&request).unwrap();
 
-        assert!(matches!(rendered.prompt, Prompt::TokenIds(_)));
+        assert_matches!(rendered.prompt, Prompt::TokenIds(_));
         assert_eq!(
             rendered.effective_template_kwargs["thinking_effort"],
             "medium"
@@ -549,6 +550,66 @@ mod tests {
         );
     }
 
+    /// A request's `none` becomes the renderer's fallback when the model cannot
+    /// turn reasoning off with it, unless `--reasoning-effort-map` maps `none`
+    /// to an effort; `auto` means the same as no entry.
+    #[tokio::test]
+    async fn none_effort_falls_back_when_the_model_cannot_turn_reasoning_off() {
+        const HONORS_NONE: &str = "Reasoning: {{ 'on' if enable_thinking else 'off' }}";
+        const REJECTS_NONE: &str = "{% if reasoning_effort == 'none' %}\
+            {{ raise_exception('reasoning_effort=none is not supported') }}{% endif %}\
+            Reasoning: {{ reasoning_effort }}";
+        // Like GLM-5.3, any effort but low and high renders as max.
+        const NONE_AS_MAX: &str =
+            "Reasoning: {{ reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' }}";
+        let hf = |template| (r#"{"model_type":"llama"}"#, Some(template));
+        let harmony = (r#"{"model_type":"gpt_oss"}"#, None);
+
+        let mut actual = String::new();
+        // The last column is the `none` entry of `--reasoning-effort-map`.
+        for (name, (config, chat_template), mapped_none) in [
+            ("honors none", hf(HONORS_NONE), None),
+            ("rejects none", hf(REJECTS_NONE), None),
+            ("none as max", hf(NONE_AS_MAX), None),
+            ("harmony", harmony, None),
+            ("harmony", harmony, Some("auto")),
+            ("harmony", harmony, Some("none")),
+            ("none as max", hf(NONE_AS_MAX), Some("high")),
+        ] {
+            let backend =
+                load_backend(RendererSelection::Auto, config, "{}", chat_template).unwrap();
+            let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+                .with_reasoning_effort_map(
+                    (mapped_none.into_iter())
+                        .map(|effort| ("none".to_string(), effort.to_string()))
+                        .collect(),
+                );
+            let mut request = request_with_user_text("hello");
+            request.chat_options.reasoning_effort = Some(EffortValue::from("none"));
+            let rendered = match processor.prepare_for_tokenization(request).await {
+                Ok(prepared) => {
+                    let prompt = match prepared.prompt {
+                        Prompt::Text(text) => text,
+                        Prompt::TokenIds(ids) => test_tokenizer().decode(&ids, false).unwrap(),
+                    };
+                    prompt.lines().find(|line| line.starts_with("Reasoning:")).unwrap().to_string()
+                }
+                Err(error) => format!("error: {}", error.as_report()),
+            };
+            let mapped_none = mapped_none.unwrap_or("-");
+            actual.push_str(&format!("{name}, none -> {mapped_none}: {rendered}\n"));
+        }
+        expect_test::expect![[r#"
+            honors none, none -> -: Reasoning: off
+            rejects none, none -> -: Reasoning: low
+            none as max, none -> -: Reasoning: low
+            harmony, none -> -: Reasoning: low
+            harmony, none -> auto: Reasoning: low
+            harmony, none -> none: error: reasoning_effort="none" is not supported by Harmony. Supported values are: low, medium, high.
+            none as max, none -> high: Reasoning: high
+        "#]].assert_eq(&actual);
+    }
+
     #[tokio::test]
     async fn unset_template_kwargs_leave_defaults_in_place() {
         // `null` leaves a key unset, like Python's `merge_kwargs`; `"auto"` is
@@ -629,10 +690,10 @@ mod tests {
         };
         let kwarg = || serde_json::json!("from kwargs");
 
-        assert!(matches!(
+        assert_matches!(
             prepare(false, None, kwarg()).await,
             Err(crate::Error::UntrustedRequestChatTemplate)
-        ));
+        );
         assert_eq!(prepare(true, None, kwarg()).await.unwrap(), "from kwargs");
         // The top-level field wins over the kwarg, which is then not read.
         assert_eq!(
@@ -683,10 +744,10 @@ mod tests {
                 .unwrap_err()
         };
         // The HF renderer goes on to its trust check.
-        assert!(matches!(
+        assert_matches!(
             prepare(HF_CONFIG).await,
             crate::Error::UntrustedRequestChatTemplate
-        ));
+        );
         let error = prepare(NATIVE_CONFIG).await;
         assert_eq!(
             error.kind(),
@@ -908,7 +969,7 @@ mod tests {
 
         let prompt =
             backend.chat_renderer().render(&request_with_user_text("hello")).unwrap().prompt;
-        assert!(matches!(prompt, Prompt::TokenIds(_)));
+        assert_matches!(prompt, Prompt::TokenIds(_));
 
         let mut request = request_with_user_text("hello");
         backend

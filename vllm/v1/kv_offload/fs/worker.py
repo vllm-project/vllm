@@ -174,14 +174,28 @@ class FSOffloadingWorker(OffloadingWorker):
         return results
 
     def wait(self, job_ids: set[int]) -> None:
+        first_error: Exception | None = None
         for completion in self._completions(job_ids):
-            completion.result()
+            try:
+                completion.result()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def shutdown(self) -> None:
         try:
             for t in self._transfers.values():
                 for c in t.completions:
-                    c.result()
+                    try:
+                        c.result()
+                    except Exception:
+                        logger.warning(
+                            "In-flight I/O failed during shutdown for job %d",
+                            t.job_id,
+                            exc_info=True,
+                        )
         finally:
             self._transfers.clear()
             try:
@@ -211,14 +225,13 @@ class FSOffloadingWorker(OffloadingWorker):
                 n_blks = min(capacity, g.group_size - dev_blk)
 
                 ops: list[FileOp] = []
+                ref_offset = 0
                 for d in range(g.n_data_refs):
                     base = g.dev_ptr_offset + d * g.group_size + dev_blk
                     blk_size = int(device_ptrs.sizes[base])
                     for b in range(n_blks):
                         idx = base + b
-                        file_offset = (
-                            d * self._blocks_per_file + file_blk_start + b
-                        ) * blk_size
+                        file_offset = ref_offset + (file_blk_start + b) * blk_size
                         ops.append(
                             FileOp(
                                 device_ptr=int(device_ptrs.ptrs[idx]),
@@ -227,6 +240,7 @@ class FSOffloadingWorker(OffloadingWorker):
                             )
                         )
                         total_bytes += int(device_ptrs.sizes[idx])
+                    ref_offset += self._blocks_per_file * blk_size
 
                 file_path = self._file_mapper.get_file_name(key)
                 file_ops.append((file_path, ops))
