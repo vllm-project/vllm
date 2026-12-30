@@ -3810,7 +3810,13 @@ class Scheduler(SchedulerInterface):
 
     def get_num_unfinished_requests(self) -> int:
         if self._pause_state == PauseState.PAUSED_ALL:
-            return len(self._kv_transfer_req_ids) if self._drain_kv_loads else 0
+            if not self._drain_kv_loads:
+                return 0
+            return sum(
+                request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                and request.request_id not in self.finished_recving_kv_req_ids
+                for request in self.kv_holding_waiting
+            )
         num_running, num_waiting = self.get_request_counts()
         if self._pause_state == PauseState.PAUSED_NEW:
             # Requests holding KV blocks still drain; queued ones stay queued.
