@@ -224,20 +224,40 @@ def flashinfer_autotune_filename(dp_rank: int, rank: int) -> str:
     return f"autotune_configs_dp{dp_rank}_rank{rank}.json"
 
 
-def resolve_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
-    output_dir = flashinfer_autotune_root() / flashinfer_autotune_cache_hash(runner)
+def resolve_flashinfer_autotune_config_file(
+    vllm_config: VllmConfig, model: "torch.nn.Module"
+) -> Path:
+    """The cache file for `vllm_config` serving `model`."""
+    output_dir = flashinfer_autotune_root() / flashinfer_autotune_config_hash(
+        vllm_config, model
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     return output_dir / "autotune_configs.json"
 
 
-def resolve_rank_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
-    """The per-rank variant of `resolve_flashinfer_autotune_file`."""
+def resolve_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
+    return resolve_flashinfer_autotune_config_file(
+        runner.vllm_config, runner.get_model()
+    )
+
+
+def resolve_rank_flashinfer_autotune_config_file(
+    vllm_config: VllmConfig, model: "torch.nn.Module"
+) -> Path:
+    """The per-rank variant of `resolve_flashinfer_autotune_config_file`."""
     from vllm.distributed.parallel_state import get_world_group
 
-    path = resolve_flashinfer_autotune_file(runner)
-    dp_rank = runner.vllm_config.parallel_config.data_parallel_rank
+    path = resolve_flashinfer_autotune_config_file(vllm_config, model)
+    dp_rank = vllm_config.parallel_config.data_parallel_rank
     return path.with_name(
         flashinfer_autotune_filename(dp_rank, get_world_group().rank_in_group)
+    )
+
+
+def resolve_rank_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
+    """The per-rank variant of `resolve_flashinfer_autotune_file`."""
+    return resolve_rank_flashinfer_autotune_config_file(
+        runner.vllm_config, runner.get_model()
     )
 
 

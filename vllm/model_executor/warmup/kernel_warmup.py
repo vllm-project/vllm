@@ -5,6 +5,7 @@ This is useful specifically for JIT'ed kernels as we don't want JIT'ing to
 happen during model execution.
 """
 
+import copy
 import gc
 import json
 import sys
@@ -27,8 +28,11 @@ from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     flashinfer_autotune_skip_ops,
     get_flashinfer_mm_encoder_autotune_config,
+    is_flashinfer_autotune_enabled,
+    is_flashinfer_autotune_v2_enabled,
     linear_kernels,
     resolve_flashinfer_autotune_v2_root,
+    resolve_rank_flashinfer_autotune_config_file,
     resolve_rank_flashinfer_autotune_file,
     use_flashinfer_autotune_v2,
 )
@@ -68,7 +72,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 if TYPE_CHECKING:
-    from vllm.config import MultiModalConfig
+    from vllm.config import MultiModalConfig, VllmConfig
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu_worker import Worker
 
@@ -628,6 +632,55 @@ def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
     return loaded
 
 
+# The cache file `preload_flashinfer_autotune_cache` resolved and whether every
+# rank loaded it; `flashinfer_autotune` reads and saves that same file.
+_preloaded_autotune_cache: tuple[Path, bool] | None = None
+
+
+def preload_flashinfer_autotune_cache(
+    vllm_config: "VllmConfig", model: torch.nn.Module
+) -> bool:
+    """Load the saved per-rank autotune cache for model code that tunes
+    FlashInfer ops before the kernel warmup runs `flashinfer_autotune`.
+
+    The tuner prefers in-process results over loaded ones, so such tuning
+    must find the saved entries already loaded to reuse them; it then
+    profiles only what the file lacks. `flashinfer_autotune` keeps using the
+    file resolved here, whose key is computed before the KV cache is sized.
+    Collective over the tuning group; returns whether every rank loaded it.
+    """
+    global _preloaded_autotune_cache
+    from flashinfer.autotuner import AutoTuner
+
+    from vllm.distributed.parallel_state import (
+        get_pp_group,
+        get_tp_group,
+        get_world_group,
+    )
+
+    if not is_flashinfer_autotune_enabled(vllm_config) or (
+        is_flashinfer_autotune_v2_enabled(vllm_config)
+    ):
+        return False
+    pp_size = get_pp_group().world_size
+    tune_group = get_tp_group() if pp_size > 1 else get_world_group()
+    # The cache key includes the KV block size, which the executor sets from
+    # the attention backends only after the model build; key a copy with it.
+    keyed = copy.copy(vllm_config)
+    keyed.cache_config = copy.copy(vllm_config.cache_config)
+    current_platform.update_block_size_for_backend(keyed)
+    cache_path = resolve_rank_flashinfer_autotune_config_file(keyed, model)
+    loaded = _load_shared_autotune_cache(cache_path, AutoTuner.get(), tune_group)
+    _preloaded_autotune_cache = (cache_path, loaded)
+    if tune_group.rank_in_group == 0:
+        logger.info(
+            "FlashInfer autotune cache %s ahead of the model's own tuning: %s",
+            "loaded" if loaded else "not found",
+            cache_path,
+        )
+    return loaded
+
+
 @instrument(span_name="FlashInfer autotune")
 def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) -> None:
     """Autotune FlashInfer operations.
@@ -654,6 +707,8 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     has a matching file and successfully loads it.
 
     """
+    global _preloaded_autotune_cache
+
     from flashinfer.autotuner import AutoTuner, set_autotune_process_group
 
     import vllm.utils.flashinfer as fi_utils
@@ -695,7 +750,13 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
             mode="tune", cache_root=cache_root, **autotune_kwargs
         )
     else:
-        cache_path = resolve_rank_flashinfer_autotune_file(runner)
+        # Keep the file a preload resolved (its key predates the KV cache
+        # sizing) and skip reloading it once every rank has it loaded.
+        preloaded, _preloaded_autotune_cache = _preloaded_autotune_cache, None
+        if preloaded is not None:
+            cache_path, cache_hit = preloaded
+        else:
+            cache_path = resolve_rank_flashinfer_autotune_file(runner)
         if is_leader:
             logger.info_once(
                 "Using FlashInfer autotune cache file: %s. Pass "
@@ -703,7 +764,8 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 cache_path,
             )
 
-        cache_hit = _load_shared_autotune_cache(cache_path, tuner, tune_group)
+        if not cache_hit:
+            cache_hit = _load_shared_autotune_cache(cache_path, tuner, tune_group)
         autotune_context = fi_utils.autotune(tune_mode=True, **autotune_kwargs)
 
     group = tune_group.cpu_group if tune_group.world_size > 1 else None

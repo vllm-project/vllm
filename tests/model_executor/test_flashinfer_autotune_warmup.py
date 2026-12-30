@@ -587,9 +587,11 @@ class _AutotuneTuner:
         self.run = run
         self.cache = {}
         self.loaded = None
+        self.load_calls = 0
         self._dirty = False
 
     def load_configs(self, path):
+        self.load_calls += 1
         if self.run.rank in self.run.rejected_load_ranks:
             return False
         self.loaded = json.loads(Path(path).read_text())
@@ -780,6 +782,62 @@ def test_rejected_cache_retunes_every_rank_in_its_tuning_group(autotune_run, pp,
     rerun.assert_collectives_match()
     assert set(rerun.profile_groups) == set(range(tp))
     assert {rank for rank, _, _ in rerun.saves} == set(range(tp))
+
+
+def test_preloaded_cache_covers_tuning_during_model_build(
+    autotune_run, monkeypatch, tmp_path
+):
+    """A model that tunes before the kernel warmup reuses the saved file only if
+    it is preloaded; the kernel warmup then keeps that file even when its own
+    key would resolve elsewhere, and does not load it a second time."""
+    monkeypatch.setattr(warmup, "is_flashinfer_autotune_enabled", lambda cfg: True)
+    monkeypatch.setattr(warmup, "is_flashinfer_autotune_v2_enabled", lambda cfg: False)
+    monkeypatch.setattr(warmup, "_preloaded_autotune_cache", None)
+
+    def execute(run):
+        # The preload's key (resolved at model build) names another directory
+        # than the one the kernel warmup's own key would resolve to.
+        build_dir = tmp_path / "build_key"
+        build_dir.mkdir(exist_ok=True)
+        late_path = run.cache_path
+        run.cache_path = lambda rank: build_dir / late_path(rank).name
+        monkeypatch.setattr(
+            warmup,
+            "resolve_rank_flashinfer_autotune_config_file",
+            lambda vllm_config, model: run.cache_path(run.rank),
+        )
+        monkeypatch.setattr(
+            warmup,
+            "resolve_rank_flashinfer_autotune_file",
+            lambda runner: late_path(run.rank),
+        )
+        preloaded = []
+        for rank in range(run.tp):
+            run.rank = rank
+            run.tuners[rank] = _AutotuneTuner(run)
+            runner = _make_runner([])
+            runner.vllm_config.kernel_config = SimpleNamespace(
+                enable_flashinfer_autotune=True
+            )
+            runner.vllm_config.cache_config = None
+            preloaded.append(
+                warmup.preload_flashinfer_autotune_cache(
+                    runner.vllm_config, runner.get_model()
+                )
+            )
+            run.tuners[rank].profile("model_build_gemm")
+            flashinfer_autotune(runner)
+        run.assert_collectives_match()
+        return preloaded
+
+    cold = autotune_run(pp=1, tp=2)
+    assert execute(cold) == [False, False]
+    assert all("model_build_gemm" in cache for _, _, cache in cold.saves)
+    assert all(path.parent.name == "build_key" for _, path, _ in cold.saves)
+    warm = autotune_run(pp=1, tp=2)
+    assert execute(warm) == [True, True]
+    assert not warm.profile_groups and not warm.saves
+    assert all(tuner.load_calls == 1 for tuner in warm.tuners.values())
 
 
 @pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])

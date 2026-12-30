@@ -249,4 +249,12 @@ class DeepseekV41SpecializedDecodeModelState(DeepseekV41MetadataGraphModelState)
         ]
         if drafts:
             check_low_batch_graph(vllm_config)
+        if self.decode.config.autotune:
+            from vllm.model_executor.warmup.kernel_warmup import (
+                preload_flashinfer_autotune_cache,
+            )
+
+            # warm_up tunes before the kernel warmup, and in-process results
+            # take precedence over loaded ones.
+            preload_flashinfer_autotune_cache(vllm_config, model)
         warm_up(self.decode, vllm_config, drafts)
