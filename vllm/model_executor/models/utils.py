@@ -1495,8 +1495,8 @@ def load_draft_vocab_map(
 ) -> Iterable[tuple[str, torch.Tensor]]:
     """Rename a draft's `d2t` to `draft_id_to_target_id` and drop its `t2d`.
 
-    `t2d` marks the target ids that `d2t` lists in ascending order, so it still
-    holds the exact map when `d2t` was rounded by a cast to bfloat16.
+    A `d2t` that a cast to bfloat16 rounded is replaced by the exact map, which is
+    the target ids that `t2d` marks, in ascending order. Any other `d2t` is kept.
     """
     tensors = dict(weights)
     d2t, t2d = tensors.pop("d2t", None), tensors.pop("t2d", None)
