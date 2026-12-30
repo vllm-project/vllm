@@ -41,6 +41,7 @@ import binascii
 import contextlib
 import errno
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -62,6 +63,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+    _INT4_BYTE_LUT_F32,
     BASE_FINGERPRINT_FILENAME,
     BOLT_GLOBAL_HEAD_DIM,
     BOLT_GLOBAL_ROPE_BASE,
@@ -94,6 +96,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     HybridKvType,
     HybridRecurrentQuant,
     KvQuantKind,
+    MkkvLayerBlob,
     MkkvPage,
     MongrelKVCodecError,
     MongrelKVError,
@@ -107,18 +110,22 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     Qwen4LayerRow,
     Qwen4LayerState,
     Qwen4StatePage,
+    _f16_scale_bytes_to_f32,
+    _validate_canonical_mkkv_int8_g32,
     compute_combined_page_checksum,
     compute_crc32,
     compute_prefix_cache_isolation_salt,
     compute_sha256_hex,
     decode_any_page,
-    dequantize_hybrid_kv_to_f32,
+    dequantize_mkkv_tensor,
     encode_hybrid_kv_tensor,
     encode_mkkv_v1,
     encode_mkkv_v2,
     escape_standard_cache_salt,
+    expected_mkkv_layer_lengths,
     normalize_fingerprint_32,
     read_base_fingerprint_file,
+    read_confined_page_blob,
     read_confined_page_bundle,
     read_hmac_key_file,
     rebase_rope_keys_f32,
@@ -197,6 +204,412 @@ _INDEXER_COMPRESSED_DTYPES: frozenset[torch.dtype] = frozenset(
 _QSA_RAW_BF16_PER_INT64: int = 4
 _QSA_RAW_MROPE_AXES: int = 3
 _QSA_RAW_MROPE_TAIL_SLOTS: int = _QSA_RAW_BF16_PER_INT64 * _QSA_RAW_MROPE_AXES  # 12
+_CPU_DEQUANT_CHUNK_TOKENS: int = 256
+# Conservative FP16 scale thresholds below which |q * scale| < 65504 (max FP16):
+# INT8/Q8_0 (|q| <= 128): 128 * 511 < 65504; INT4 (|q| <= 8): 8 * 8187 < 65504.
+_FP16_SAFE_SCALE_INT8: float = 511.0
+_FP16_SAFE_SCALE_INT4: float = 8187.0
+
+
+def _compute_policy_digest(
+    policy: PageSecurityPolicy,
+    *,
+    require_manifest: bool,
+    strict_bolt_geometry: bool,
+    allowed_page_dirs: tuple[str, ...],
+) -> str:
+    """Compute a deterministic digest of the active connector security policy so
+    workers can recognize scheduler-authenticated specs without exposing secrets."""
+    h = hashlib.sha256()
+    h.update(b"mongrelkv:policy_v1:")
+    for item in (
+        policy.expected_model_fingerprint,
+        policy.expected_tokenizer_fingerprint,
+        policy.expected_adapter_fingerprint,
+        policy.expected_base_fingerprint,
+        policy.expected_is_oscar_rv_folded,
+        policy.expected_system_prompt_sha256,
+        policy.expected_prefix_token_sha256,
+        policy.expected_crc32,
+        policy.expected_sha256,
+        hashlib.sha256(policy.manifest_hmac_key).hexdigest()
+        if policy.manifest_hmac_key is not None
+        else None,
+        policy.require_system_prompt_sha256,
+        policy.require_base_fingerprint,
+        policy.require_checksum,
+        policy.require_complete_hybrid_contract,
+        policy.expected_principal_scope,
+        policy.min_policy_generation,
+        policy.min_transaction_generation,
+        policy.current_unix_ts,
+        require_manifest,
+        strict_bolt_geometry,
+        allowed_page_dirs,
+    ):
+        h.update(repr(item).encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _write_f32_chunk_to_cpu_slice(
+    chunk_f32: np.ndarray,
+    out_slice: torch.Tensor,
+    target_dtype: torch.dtype,
+    *,
+    check_overflow: bool,
+    what: str,
+) -> None:
+    """Write a contiguous FP32 NumPy chunk directly into a CPU tensor slice in
+    ``bfloat16``, ``float16``, or ``float32`` (bit-exact IEEE-754 RNE, avoiding
+    PyTorch CPU OpenMP overhead on strided slices)."""
+    if target_dtype == torch.bfloat16:
+        u32 = np.ascontiguousarray(chunk_f32, dtype=np.float32).view(np.uint32)
+        bf16_u16 = (
+            (u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1)))
+            >> np.uint32(16)
+        ).astype("<u2")
+        if check_overflow and np.any(
+            (bf16_u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)
+        ):
+            raise MongrelKVCodecError(
+                f"{what} cast to {target_dtype} produced non-finite value"
+            )
+        out_slice.view(torch.int16).numpy()[...] = bf16_u16.view("<i2")
+        return
+    if target_dtype == torch.float16:
+        with np.errstate(over="ignore", under="ignore"):
+            f16 = chunk_f32.astype("<f2")
+        if check_overflow and np.any(
+            (f16.view("<u2") & np.uint16(0x7C00)) == np.uint16(0x7C00)
+        ):
+            raise MongrelKVCodecError(
+                f"{what} cast to {target_dtype} produced non-finite value"
+            )
+        out_slice.view(torch.int16).numpy()[...] = f16.view("<i2")
+        return
+    if target_dtype == torch.float32:
+        if check_overflow and not np.all(np.isfinite(chunk_f32)):
+            raise MongrelKVCodecError(
+                f"{what} cast to {target_dtype} produced non-finite value"
+            )
+        out_slice.numpy()[...] = chunk_f32
+        return
+    chunk_t = torch.from_numpy(np.ascontiguousarray(chunk_f32)).to(dtype=target_dtype)
+    if check_overflow and not bool(torch.all(torch.isfinite(chunk_t))):
+        raise MongrelKVCodecError(
+            f"{what} cast to {target_dtype} produced non-finite value"
+        )
+    out_slice.copy_(chunk_t)
+
+
+def _dequant_mkkv_tensor_into(
+    data: bytes | bytearray | memoryview,
+    scales_f16: bytes | bytearray | memoryview,
+    quant: KvQuantKind,
+    shape: tuple[int, int, int],
+    *,
+    h0: int,
+    h1: int,
+    target_dtype: torch.dtype,
+    target_device: torch.device,
+    out_slice: torch.Tensor,
+    what: str,
+) -> None:
+    """Dequantize MKKV K or V directly into ``out_slice`` of shape
+    ``(n_tokens, h1 - h0, head_dim)`` in ``target_dtype`` on ``target_device``
+    without materializing full-layer FP32 buffers or ``np.concatenate`` copies."""
+    n_tokens, page_heads, head_dim = shape
+    exp_data, exp_scales = expected_mkkv_layer_lengths(
+        quant, n_tokens, page_heads, head_dim
+    )
+    if len(data) != exp_data or len(scales_f16) != exp_scales:
+        raise MongrelKVCodecError(
+            f"{what} ({quant.value}) buffer length mismatch: "
+            f"data={len(data)} (exp {exp_data}), "
+            f"scales={len(scales_f16)} (exp {exp_scales})"
+        )
+    local_heads = h1 - h0
+    local_shape = (n_tokens, local_heads, head_dim)
+    use_cuda = target_device.type == "cuda"
+
+    if quant is KvQuantKind.BF16:
+        u16_full = np.frombuffer(data, dtype="<u2")
+        if np.any((u16_full & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+            raise MongrelKVCodecError(f"{what} contains non-finite BF16 value")
+        u16_local = u16_full.reshape(shape)[:, h0:h1, :]
+        if target_dtype == torch.float16 and np.any(
+            (u16_local & np.uint16(0x7FFF)) >= np.uint16(0x4780)
+        ):
+            raise MongrelKVCodecError(
+                f"{what} BF16 cast to {target_dtype} produced non-finite value"
+            )
+        i16_local = u16_local.view("<i2")
+        if target_dtype == torch.bfloat16 and not out_slice.is_cuda:
+            out_slice.view(torch.int16).numpy()[...] = i16_local
+            return
+        if use_cuda:
+            pinned = torch.empty(local_shape, dtype=torch.bfloat16, pin_memory=True)
+            pinned.view(torch.int16).numpy()[...] = i16_local
+            dev_t = pinned.to(device=target_device, non_blocking=True)
+            if target_dtype != torch.bfloat16:
+                dev_t = dev_t.to(dtype=target_dtype)
+            out_slice.copy_(dev_t)
+            return
+        # For CPU bfloat16/float16/float32 targets on BF16/F16 wire data, avoid
+        # PyTorch CPU strided copy overhead as well.
+        if target_dtype == torch.float32:
+            out_slice.numpy()[...] = (
+                u16_local.astype(np.uint32) << np.uint32(16)
+            ).view(np.float32)
+            return
+        tmp_bf16 = torch.empty(local_shape, dtype=torch.bfloat16)
+        tmp_bf16.view(torch.int16).numpy()[...] = i16_local
+        out_slice.copy_(tmp_bf16.to(dtype=target_dtype))
+        return
+
+    n_groups_hd = head_dim // 32
+    if quant is KvQuantKind.INT8_G32:
+        q_full, scales_f32_full = _validate_canonical_mkkv_int8_g32(
+            data, scales_f16, what
+        )
+        q_local = q_full.reshape(n_tokens, page_heads, n_groups_hd, 32)[:, h0:h1, :, :]
+        s_u16_local = np.frombuffer(scales_f16, dtype="<u2").reshape(
+            n_tokens, page_heads, n_groups_hd
+        )[:, h0:h1, :]
+        s_f32_local = scales_f32_full.reshape(n_tokens, page_heads, n_groups_hd)[
+            :, h0:h1, :
+        ]
+        need_fp16_check = (
+            target_dtype == torch.float16
+            and s_f32_local.size > 0
+            and float(np.max(np.abs(s_f32_local))) > _FP16_SAFE_SCALE_INT8
+        )
+        if use_cuda:
+            q_pin = torch.empty(
+                (n_tokens, local_heads, n_groups_hd, 32),
+                dtype=torch.int8,
+                pin_memory=True,
+            )
+            q_pin.numpy()[...] = q_local
+            s_pin = torch.empty(
+                (n_tokens, local_heads, n_groups_hd),
+                dtype=torch.float16,
+                pin_memory=True,
+            )
+            s_pin.view(torch.int16).numpy()[...] = s_u16_local.view("<i2")
+            q_dev = q_pin.to(device=target_device, non_blocking=True)
+            s_dev = s_pin.to(device=target_device, non_blocking=True)
+            res = (
+                (q_dev.to(torch.float32) * s_dev.to(torch.float32).unsqueeze(-1))
+                .reshape(local_shape)
+                .to(dtype=target_dtype)
+            )
+            if need_fp16_check and not bool(torch.all(torch.isfinite(res))):
+                raise MongrelKVCodecError(
+                    f"{what} cast to {target_dtype} produced non-finite value"
+                )
+            out_slice.copy_(res)
+            return
+        for t0 in range(0, n_tokens, _CPU_DEQUANT_CHUNK_TOKENS):
+            t1 = min(t0 + _CPU_DEQUANT_CHUNK_TOKENS, n_tokens)
+            chunk = (
+                q_local[t0:t1].astype(np.float32) * s_f32_local[t0:t1, :, :, None]
+            ).reshape(t1 - t0, local_heads, head_dim)
+            _write_f32_chunk_to_cpu_slice(
+                chunk,
+                out_slice[t0:t1],
+                target_dtype,
+                check_overflow=need_fp16_check,
+                what=what,
+            )
+        return
+
+    if quant is KvQuantKind.INT4_G32:
+        s_u16_full, scales_f32_full = _f16_scale_bytes_to_f32(scales_f16, what=what)
+        packed_local = np.frombuffer(data, dtype=np.uint8).reshape(
+            n_tokens, page_heads, head_dim // 2
+        )[:, h0:h1, :]
+        s_u16_local = s_u16_full.reshape(n_tokens, page_heads, n_groups_hd)[:, h0:h1, :]
+        s_f32_local = scales_f32_full.reshape(n_tokens, page_heads, n_groups_hd)[
+            :, h0:h1, :
+        ]
+        need_fp16_check = (
+            target_dtype == torch.float16
+            and s_f32_local.size > 0
+            and float(np.max(np.abs(s_f32_local))) > _FP16_SAFE_SCALE_INT4
+        )
+        if use_cuda:
+            p_pin = torch.empty(
+                (n_tokens, local_heads, head_dim // 2),
+                dtype=torch.int8,
+                pin_memory=True,
+            )
+            p_pin.numpy()[...] = packed_local.view(np.int8)
+            s_pin = torch.empty(
+                (n_tokens, local_heads, n_groups_hd),
+                dtype=torch.float16,
+                pin_memory=True,
+            )
+            s_pin.view(torch.int16).numpy()[...] = s_u16_local.view("<i2")
+            p_dev = p_pin.to(device=target_device, non_blocking=True)
+            s_dev = s_pin.to(device=target_device, non_blocking=True)
+            lo = (p_dev << 4) >> 4
+            hi = p_dev >> 4
+            q_f32 = (
+                torch.stack((lo, hi), dim=-1)
+                .reshape(n_tokens, local_heads, n_groups_hd, 32)
+                .to(torch.float32)
+            )
+            res = (
+                (q_f32 * s_dev.to(torch.float32).unsqueeze(-1))
+                .reshape(local_shape)
+                .to(dtype=target_dtype)
+            )
+            if need_fp16_check and not bool(torch.all(torch.isfinite(res))):
+                raise MongrelKVCodecError(
+                    f"{what} cast to {target_dtype} produced non-finite value"
+                )
+            out_slice.copy_(res)
+            return
+        for t0 in range(0, n_tokens, _CPU_DEQUANT_CHUNK_TOKENS):
+            t1 = min(t0 + _CPU_DEQUANT_CHUNK_TOKENS, n_tokens)
+            q_chunk = _INT4_BYTE_LUT_F32[packed_local[t0:t1]].reshape(
+                t1 - t0, local_heads, n_groups_hd, 32
+            )
+            chunk = (q_chunk * s_f32_local[t0:t1, :, :, None]).reshape(
+                t1 - t0, local_heads, head_dim
+            )
+            _write_f32_chunk_to_cpu_slice(
+                chunk,
+                out_slice[t0:t1],
+                target_dtype,
+                check_overflow=need_fp16_check,
+                what=what,
+            )
+        return
+
+    raise MongrelKVCodecError(f"Unsupported MKKV quant: {quant}")
+
+
+def _dequant_hybrid_kv_into(
+    raw: bytes | bytearray | memoryview,
+    kv_type: HybridKvType,
+    shape: tuple[int, int, int],
+    *,
+    h0: int,
+    h1: int,
+    target_dtype: torch.dtype,
+    target_device: torch.device,
+    out_slice: torch.Tensor,
+    what: str,
+) -> None:
+    """Dequantize MHSP/CHSP F16 or Q8_0 K or V directly into ``out_slice`` of
+    shape ``(n_pos, h1 - h0, head_dim)`` without full-layer FP32 expansion."""
+    n_pos, page_heads, head_dim = shape
+    head_bytes = kv_type.head_bytes(head_dim, family=what)
+    exp_bytes = n_pos * page_heads * head_bytes
+    if len(raw) != exp_bytes:
+        raise MongrelKVCodecError(
+            f"{what} byte length {len(raw)} != expected {exp_bytes}"
+        )
+    local_heads = h1 - h0
+    local_shape = (n_pos, local_heads, head_dim)
+    use_cuda = target_device.type == "cuda"
+
+    if kv_type is HybridKvType.F16:
+        u16_full = np.frombuffer(raw, dtype="<u2")
+        if np.any((u16_full & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+            raise MongrelKVCodecError(f"{what} contains non-finite FP16 value")
+        i16_local = u16_full.reshape(shape)[:, h0:h1, :].view("<i2")
+        if target_dtype == torch.float16 and not out_slice.is_cuda:
+            out_slice.view(torch.int16).numpy()[...] = i16_local
+            return
+        if use_cuda:
+            pinned = torch.empty(local_shape, dtype=torch.float16, pin_memory=True)
+            pinned.view(torch.int16).numpy()[...] = i16_local
+            dev_t = pinned.to(device=target_device, non_blocking=True)
+            if target_dtype != torch.float16:
+                dev_t = dev_t.to(dtype=target_dtype)
+            out_slice.copy_(dev_t)
+            return
+        if target_dtype == torch.float32:
+            out_slice.numpy()[...] = u16_full.reshape(shape)[:, h0:h1, :].view(
+                "<f2"
+            ).astype(np.float32)
+            return
+        if target_dtype == torch.bfloat16:
+            f32_local = u16_full.reshape(shape)[:, h0:h1, :].view("<f2").astype(
+                np.float32
+            )
+            _write_f32_chunk_to_cpu_slice(
+                f32_local,
+                out_slice,
+                torch.bfloat16,
+                check_overflow=False,
+                what=what,
+            )
+            return
+        tmp_f16 = torch.empty(local_shape, dtype=torch.float16)
+        tmp_f16.view(torch.int16).numpy()[...] = i16_local
+        out_slice.copy_(tmp_f16.to(dtype=target_dtype))
+        return
+
+    if kv_type is not HybridKvType.Q8_0:
+        raise MongrelKVCodecError(f"Unsupported hybrid kv_type {kv_type!r}")
+
+    n_groups_hd = head_dim // 32
+    blocks_full = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
+    if np.any((blocks_full[:, 1] & np.uint8(0x7C)) == np.uint8(0x7C)):
+        raise MongrelKVCodecError(f"{what} Q8_0 contains non-finite FP16 scale")
+    blocks_local = blocks_full.reshape(n_pos, page_heads, n_groups_hd, 34)[
+        :, h0:h1, :, :
+    ]
+    s_f16_local = np.ascontiguousarray(blocks_local[..., :2]).view("<f2").reshape(
+        n_pos, local_heads, n_groups_hd
+    )
+    need_fp16_check = (
+        target_dtype == torch.float16
+        and s_f16_local.size > 0
+        and float(np.max(np.abs(s_f16_local.astype(np.float32))))
+        > _FP16_SAFE_SCALE_INT8
+    )
+    if use_cuda:
+        q_pin = torch.empty(
+            (n_pos, local_heads, n_groups_hd, 32), dtype=torch.int8, pin_memory=True
+        )
+        q_pin.numpy()[...] = blocks_local[..., 2:].view(np.int8)
+        s_pin = torch.empty(
+            (n_pos, local_heads, n_groups_hd), dtype=torch.float16, pin_memory=True
+        )
+        s_pin.view(torch.int16).numpy()[...] = s_f16_local.view("<i2")
+        q_dev = q_pin.to(device=target_device, non_blocking=True)
+        s_dev = s_pin.to(device=target_device, non_blocking=True)
+        res = (
+            (q_dev.to(torch.float32) * s_dev.to(torch.float32).unsqueeze(-1))
+            .reshape(local_shape)
+            .to(dtype=target_dtype)
+        )
+        if need_fp16_check and not bool(torch.all(torch.isfinite(res))):
+            raise MongrelKVCodecError(
+                f"{what} Q8_0 cast to {target_dtype} produced non-finite value"
+            )
+        out_slice.copy_(res)
+        return
+    q_local = blocks_local[..., 2:].view(np.int8)
+    for t0 in range(0, n_pos, _CPU_DEQUANT_CHUNK_TOKENS):
+        t1 = min(t0 + _CPU_DEQUANT_CHUNK_TOKENS, n_pos)
+        s_chunk = s_f16_local[t0:t1].astype(np.float32)
+        chunk = (q_local[t0:t1].astype(np.float32) * s_chunk[..., None]).reshape(
+            t1 - t0, local_heads, head_dim
+        )
+        _write_f32_chunk_to_cpu_slice(
+            chunk,
+            out_slice[t0:t1],
+            target_dtype,
+            check_overflow=need_fp16_check,
+            what=f"{what} Q8_0",
+        )
 
 
 def _round_up(x: int, align: int) -> int:
@@ -402,6 +815,7 @@ class MongrelKVPageLoadSpec:
     has_k_norm_after_rope: bool = False
     ext_factor: float = 0.0
     gdn_state_transpose: bool | None = None
+    scheduler_policy_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -699,6 +1113,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             min_transaction_generation=int(extra["min_transaction_generation"])
             if extra.get("min_transaction_generation") is not None
             else None,
+        )
+        self._policy_digest: str = _compute_policy_digest(
+            self._security_policy,
+            require_manifest=self._require_manifest,
+            strict_bolt_geometry=self._strict_bolt_geometry,
+            allowed_page_dirs=self._allowed_page_dirs,
         )
 
         cache_bytes = int(extra.get("page_store_max_bytes", DEFAULT_CACHE_BYTES))
@@ -1674,6 +2094,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 strict_bolt_geometry=self._strict_bolt_geometry,
                 validate_numeric=True,
             )
+            blob_sha = compute_sha256_hex(blob)
+            blob_crc = compute_crc32(blob)
             verify_page_security(
                 blob,
                 page,
@@ -1685,6 +2107,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 request_crc32=entry_crc,
                 request_sha256=entry_sha,
                 effective_system_prompt=eff_sys_prompt,
+                precomputed_sha256=blob_sha,
+                precomputed_crc32=blob_crc,
             )
 
             if (
@@ -1761,8 +2185,6 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     f"captured_token_origin=0 (got {captured_origin})"
                 )
 
-            blob_sha = compute_sha256_hex(blob)
-            blob_crc = compute_crc32(blob)
             page_sha256s.append(blob_sha)
 
             eff_sys = entry_sys or (
@@ -1822,6 +2244,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     gdn_state_transpose=bool(entry["gdn_state_transpose"])
                     if entry.get("gdn_state_transpose") is not None
                     else gdn_transpose,
+                    scheduler_policy_digest=self._policy_digest,
                 )
             )
             cursor += n_tokens
@@ -2480,7 +2903,42 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self, spec: MongrelKVPageLoadSpec
     ) -> ParsedMongrelPage:
         """Load raw bytes on the worker via pinned ``dirfd`` and re-verify
-        SHA-256 + CRC32 + security policy (closing TOCTOU windows)."""
+        cryptographic SHA-256 (closing TOCTOU windows) without redundant
+        sidecar re-reads or multi-pass validation when scheduler policy matches."""
+        policy_matched = (
+            spec.scheduler_policy_digest is not None
+            and self._security_policy.current_unix_ts is None
+            and hmac.compare_digest(spec.scheduler_policy_digest, self._policy_digest)
+        )
+        if policy_matched:
+            if spec.source_kind == "file":
+                if not spec.path:
+                    raise MongrelKVSecurityError("Missing file path in load spec")
+                blob, _resolved = read_confined_page_blob(
+                    spec.path,
+                    self._allowed_page_dirs,
+                )
+            elif spec.source_kind == "bytes":
+                if spec.inline_blob is None:
+                    raise MongrelKVCodecError("Missing inline_blob in bytes load spec")
+                blob = spec.inline_blob
+            else:
+                raise MongrelKVCodecError(
+                    f"Unknown load source_kind {spec.source_kind!r}"
+                )
+            got_sha = compute_sha256_hex(blob)
+            want_sha = spec.expected_sha256.strip().lower()
+            if not hmac.compare_digest(got_sha, want_sha):
+                raise MongrelKVSecurityError("MongrelKV request SHA-256 mismatch")
+            # Exact 256-bit SHA-256 match guarantees byte-identity with the
+            # scheduler-verified page (including manifest/HMAC/numeric checks);
+            # hydration still verifies finiteness on every layer it stages.
+            return decode_any_page(
+                blob,
+                strict_bolt_geometry=self._strict_bolt_geometry,
+                validate_numeric=False,
+            )
+
         manifest = spec.manifest
         raw_sidecar = spec.raw_sidecar_bytes
         if spec.source_kind == "file":
@@ -2506,6 +2964,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             raise MongrelKVCodecError(f"Unknown load source_kind {spec.source_kind!r}")
 
+        got_sha = compute_sha256_hex(blob)
+        got_crc = compute_crc32(blob)
         page = decode_any_page(
             blob,
             strict_bolt_geometry=self._strict_bolt_geometry,
@@ -2521,6 +2981,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             request_base_fingerprint=spec.base_fingerprint,
             request_crc32=spec.expected_crc32,
             request_sha256=spec.expected_sha256,
+            precomputed_sha256=got_sha,
+            precomputed_crc32=got_crc,
         )
         return page
 
@@ -2552,9 +3014,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 f"logical block {max_logical}, but only {len(group_block_ids)} "
                 "blocks were allocated"
             )
-        phys_ids = np.array(
-            [group_block_ids[int(i)] for i in logical_blk_indices], dtype=np.int64
-        )
+        phys_ids = np.asarray(group_block_ids, dtype=np.int64)[logical_blk_indices]
         if np.any(phys_ids == NULL_BLOCK_ID) or np.any(phys_ids < 0):
             raise MongrelKVCodecError(
                 "Allocated attention block table contains null/negative block ID "
@@ -2563,7 +3023,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         kernel_sub = in_logical_offsets // kernel_block_size
         slot_offsets = in_logical_offsets % kernel_block_size
         kernel_blk_ids = phys_ids * blocks_per_page + kernel_sub
-        if np.any(kernel_blk_ids >= num_kernel_blocks):
+        if kernel_blk_ids.size > 0 and int(kernel_blk_ids.max()) >= num_kernel_blocks:
             raise MongrelKVCodecError(
                 f"Kernel block ID {int(kernel_blk_ids.max())} out of bounds "
                 f"for cache with {num_kernel_blocks} blocks"
@@ -2604,18 +3064,23 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     # Worker-side Phase 1 staging helpers (Attention, QSA Indexer, Mamba/GDN/PLE)
     # -----------------------------------------------------------------------
 
-    def _stage_attention_write(
+    def _resolve_and_validate_attn_target(
         self,
         binding: _LayerBinding,
-        k_f32: np.ndarray,
-        v_f32: np.ndarray,
         *,
+        page_heads: int,
+        k_head_dim: int,
+        v_head_dim: int,
         task: MongrelKVLoadTask,
         start_token: int,
         n_tokens: int,
         tp_rank: int,
         tp_size: int,
-    ) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        slot_idx_cache: dict[
+            tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ]
+        | None = None,
+    ) -> tuple[torch.Tensor, AttentionSpec, int, int, torch.Tensor, torch.Tensor]:
         assert self._kv_caches is not None
         kv_cache = self._kv_caches.get(binding.layer_name)
         if kv_cache is None:
@@ -2640,45 +3105,274 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 f"head_size_v={spec.head_size_v})"
             )
 
-        page_heads = k_f32.shape[1]
         if page_heads == local_heads:
-            k_local = k_f32
-            v_local = v_f32
+            h0, h1 = 0, local_heads
         elif tp_size > 1 and page_heads == local_heads * tp_size:
             h0 = tp_rank * local_heads
             h1 = h0 + local_heads
-            k_local = k_f32[:, h0:h1, :]
-            v_local = v_f32[:, h0:h1, :]
         else:
             raise MongrelKVCodecError(
                 f"Layer {binding.layer_name} page n_kv_heads={page_heads} "
                 f"mismatches local_heads={local_heads} (tp_size={tp_size})"
             )
 
-        if k_local.shape[2] != spec.head_size or v_local.shape[2] != spec.head_size_v:
+        if k_head_dim != spec.head_size or v_head_dim != spec.head_size_v:
             raise MongrelKVCodecError(
                 f"Layer {binding.layer_name} head_dim mismatch: "
-                f"K={k_local.shape[2]}/{spec.head_size}, "
-                f"V={v_local.shape[2]}/{spec.head_size_v}"
+                f"K={k_head_dim}/{spec.head_size}, "
+                f"V={v_head_dim}/{spec.head_size_v}"
             )
 
-        kblk_ids, slot_offs = self._compute_attn_slot_indices(
-            task.block_ids_by_group[binding.group_id],
+        cache_key = (
+            binding.group_id,
             binding.group_block_size,
             kernel_bs,
             start_token,
             n_tokens,
             num_kblocks,
         )
-        kv_np = np.concatenate([k_local, v_local], axis=-1)
-        kv_tensor = torch.from_numpy(np.ascontiguousarray(kv_np)).to(
-            dtype=kv_cache.dtype
+        cached = slot_idx_cache.get(cache_key) if slot_idx_cache is not None else None
+        if cached is None:
+            kblk_ids, slot_offs = self._compute_attn_slot_indices(
+                task.block_ids_by_group[binding.group_id],
+                binding.group_block_size,
+                kernel_bs,
+                start_token,
+                n_tokens,
+                num_kblocks,
+            )
+            if slot_idx_cache is not None:
+                slot_idx_cache[cache_key] = (kblk_ids, slot_offs)
+        else:
+            kblk_ids, slot_offs = cached
+        return kv_cache, spec, h0, h1, kblk_ids, slot_offs
+
+    def _stage_attention_write(
+        self,
+        binding: _LayerBinding,
+        k_f32: np.ndarray,
+        v_f32: np.ndarray,
+        *,
+        task: MongrelKVLoadTask,
+        start_token: int,
+        n_tokens: int,
+        tp_rank: int,
+        tp_size: int,
+        slot_idx_cache: dict[
+            tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ]
+        | None = None,
+    ) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        kv_cache, spec, h0, h1, kblk_ids, slot_offs = (
+            self._resolve_and_validate_attn_target(
+                binding,
+                page_heads=int(k_f32.shape[1]),
+                k_head_dim=int(k_f32.shape[2]),
+                v_head_dim=int(v_f32.shape[2]),
+                task=task,
+                start_token=start_token,
+                n_tokens=n_tokens,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                slot_idx_cache=slot_idx_cache,
+            )
+        )
+        k_local = k_f32[:, h0:h1, :]
+        v_local = v_f32[:, h0:h1, :]
+        kv_tensor = torch.empty(
+            (n_tokens, h1 - h0, spec.head_size + spec.head_size_v),
+            dtype=kv_cache.dtype,
+            pin_memory=kv_cache.is_cuda,
+        )
+        kv_tensor[:, :, : spec.head_size].copy_(
+            torch.from_numpy(np.ascontiguousarray(k_local)).to(dtype=kv_cache.dtype)
+        )
+        kv_tensor[:, :, spec.head_size :].copy_(
+            torch.from_numpy(np.ascontiguousarray(v_local)).to(dtype=kv_cache.dtype)
         )
         if not torch.all(torch.isfinite(kv_tensor)):
             raise MongrelKVCodecError(
                 f"Layer {binding.layer_name} KV cast to {kv_cache.dtype} "
                 "produced non-finite value"
             )
+        return (binding.layer_name, kv_cache, kblk_ids, slot_offs, kv_tensor)
+
+    def _stage_mkkv_layer_write(
+        self,
+        binding: _LayerBinding,
+        page: MkkvPage,
+        layer: MkkvLayerBlob,
+        *,
+        page_spec: MongrelKVPageLoadSpec,
+        delta_pos: int,
+        task: MongrelKVLoadTask,
+        tp_rank: int,
+        tp_size: int,
+        slot_idx_cache: dict[
+            tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ],
+    ) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Stage one MKKV layer directly into target dtype (pinned CPU or GPU)
+        avoiding full-layer FP32 expansion and ``np.concatenate`` copies."""
+        kv_cache, spec, h0, h1, kblk_ids, slot_offs = (
+            self._resolve_and_validate_attn_target(
+                binding,
+                page_heads=page.n_kv_heads,
+                k_head_dim=layer.head_dim,
+                v_head_dim=layer.head_dim,
+                task=task,
+                start_token=page_spec.token_offset,
+                n_tokens=page.n_tokens,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                slot_idx_cache=slot_idx_cache,
+            )
+        )
+        shape = (page.n_tokens, page.n_kv_heads, layer.head_dim)
+        # On CUDA, direct GPU dequantization stages directly on kv_cache.device
+        # for quantized formats (INT8/INT4) and BF16 with delta_pos==0; when
+        # BF16 matches kv_cache.dtype on CPU, copy directly into CPU buffer.
+        stage_on_dev = kv_cache.is_cuda and (
+            layer.quant is not KvQuantKind.BF16
+            or kv_cache.dtype != torch.bfloat16
+            or delta_pos != 0
+        )
+        stage_dev = kv_cache.device if stage_on_dev else torch.device("cpu")
+        kv_tensor = torch.empty(
+            (page.n_tokens, h1 - h0, spec.head_size + spec.head_size_v),
+            dtype=kv_cache.dtype,
+            device=stage_dev,
+            pin_memory=(kv_cache.is_cuda and not stage_on_dev),
+        )
+        if delta_pos != 0:
+            k_f32 = dequantize_mkkv_tensor(
+                layer.k_data,
+                layer.k_scales_f16,
+                layer.quant,
+                shape,
+                layer_id=layer.layer_id,
+            )
+            k_f32 = rebase_rope_keys_f32(
+                k_f32,
+                delta_pos=delta_pos,
+                rope_dim=page_spec.rope_dim,
+                rope_base=page_spec.rope_base,
+                rope_style=page_spec.rope_style,
+                freq_scale=page_spec.freq_scale,
+                freq_factors=page_spec.freq_factors,
+                has_k_norm_after_rope=page_spec.has_k_norm_after_rope,
+                ext_factor=page_spec.ext_factor,
+            )
+            k_local_t = torch.from_numpy(
+                np.ascontiguousarray(k_f32[:, h0:h1, :])
+            ).to(dtype=kv_cache.dtype)
+            if not torch.all(torch.isfinite(k_local_t)):
+                raise MongrelKVCodecError(
+                    f"Layer {binding.layer_name} K cast to {kv_cache.dtype} "
+                    "produced non-finite value"
+                )
+            if stage_on_dev:
+                k_pin = torch.empty_like(k_local_t, pin_memory=True)
+                k_pin.copy_(k_local_t)
+                kv_tensor[:, :, : spec.head_size].copy_(
+                    k_pin.to(device=stage_dev, non_blocking=True)
+                )
+            else:
+                kv_tensor[:, :, : spec.head_size].copy_(k_local_t)
+        else:
+            _dequant_mkkv_tensor_into(
+                layer.k_data,
+                layer.k_scales_f16,
+                layer.quant,
+                shape,
+                h0=h0,
+                h1=h1,
+                target_dtype=kv_cache.dtype,
+                target_device=stage_dev,
+                out_slice=kv_tensor[:, :, : spec.head_size],
+                what=f"MKKV layer {layer.layer_id} K",
+            )
+        _dequant_mkkv_tensor_into(
+            layer.v_data,
+            layer.v_scales_f16,
+            layer.quant,
+            shape,
+            h0=h0,
+            h1=h1,
+            target_dtype=kv_cache.dtype,
+            target_device=stage_dev,
+            out_slice=kv_tensor[:, :, spec.head_size :],
+            what=f"MKKV layer {layer.layer_id} V",
+        )
+        return (binding.layer_name, kv_cache, kblk_ids, slot_offs, kv_tensor)
+
+    def _stage_hybrid_kv_write(
+        self,
+        binding: _LayerBinding,
+        k_raw: bytes | bytearray | memoryview,
+        v_raw: bytes | bytearray | memoryview,
+        *,
+        kv_type: HybridKvType,
+        n_pos: int,
+        n_kv_heads: int,
+        head_dim: int,
+        task: MongrelKVLoadTask,
+        tp_rank: int,
+        tp_size: int,
+        what_prefix: str,
+        slot_idx_cache: dict[
+            tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ],
+    ) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Stage MHSP/CHSP F16 or Q8_0 attention KV directly into target dtype
+        without full-layer FP32 expansion or ``np.concatenate`` copies."""
+        kv_cache, spec, h0, h1, kblk_ids, slot_offs = (
+            self._resolve_and_validate_attn_target(
+                binding,
+                page_heads=n_kv_heads,
+                k_head_dim=head_dim,
+                v_head_dim=head_dim,
+                task=task,
+                start_token=0,
+                n_tokens=n_pos,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                slot_idx_cache=slot_idx_cache,
+            )
+        )
+        shape = (n_pos, n_kv_heads, head_dim)
+        stage_on_dev = kv_cache.is_cuda and (
+            kv_type is not HybridKvType.F16 or kv_cache.dtype != torch.float16
+        )
+        stage_dev = kv_cache.device if stage_on_dev else torch.device("cpu")
+        kv_tensor = torch.empty(
+            (n_pos, h1 - h0, spec.head_size + spec.head_size_v),
+            dtype=kv_cache.dtype,
+            device=stage_dev,
+            pin_memory=(kv_cache.is_cuda and not stage_on_dev),
+        )
+        _dequant_hybrid_kv_into(
+            k_raw,
+            kv_type,
+            shape,
+            h0=h0,
+            h1=h1,
+            target_dtype=kv_cache.dtype,
+            target_device=stage_dev,
+            out_slice=kv_tensor[:, :, : spec.head_size],
+            what=f"{what_prefix} K",
+        )
+        _dequant_hybrid_kv_into(
+            v_raw,
+            kv_type,
+            shape,
+            h0=h0,
+            h1=h1,
+            target_dtype=kv_cache.dtype,
+            target_device=stage_dev,
+            out_slice=kv_tensor[:, :, spec.head_size :],
+            what=f"{what_prefix} V",
+        )
         return (binding.layer_name, kv_cache, kblk_ids, slot_offs, kv_tensor)
 
     def _stage_qsa_raw_indexer_write(
@@ -3078,50 +3772,115 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         return (binding.layer_name, writes)
 
+    @staticmethod
+    def _collect_unpopulated_zero_plan(
+        group_blocks: tuple[int, ...],
+        group_block_size: int,
+        start_token: int,
+        num_kblocks: int,
+        kernel_bs: int,
+    ) -> tuple[torch.Tensor | None, tuple[tuple[int, int], ...]]:
+        """Vectorized computation of whole kernel block IDs plus any partial
+        boundary ``(kb, slot_start)`` slice to zero for ``[start_token, ...)``."""
+        prefix_blocks = start_token // group_block_size
+        if prefix_blocks >= len(group_blocks):
+            return None, ()
+        boundary_off = start_token % group_block_size
+        blocks_per_page = group_block_size // kernel_bs
+        whole_parts: list[np.ndarray] = []
+        boundary_spans: list[tuple[int, int]] = []
+
+        full_start_idx = prefix_blocks
+        if boundary_off > 0:
+            full_start_idx = prefix_blocks + 1
+            b0 = group_blocks[prefix_blocks]
+            if b0 != NULL_BLOCK_ID and b0 >= 0:
+                first_sub = boundary_off // kernel_bs
+                first_slot = boundary_off % kernel_bs
+                if first_slot > 0:
+                    kb0 = b0 * blocks_per_page + first_sub
+                    if 0 <= kb0 < num_kblocks:
+                        boundary_spans.append((kb0, first_slot))
+                    rem_start = first_sub + 1
+                else:
+                    rem_start = first_sub
+                if rem_start < blocks_per_page:
+                    tail_kbs = (
+                        b0 * blocks_per_page
+                        + np.arange(rem_start, blocks_per_page, dtype=np.int64)
+                    )
+                    tail_kbs = tail_kbs[(tail_kbs >= 0) & (tail_kbs < num_kblocks)]
+                    if tail_kbs.size > 0:
+                        whole_parts.append(tail_kbs)
+
+        if full_start_idx < len(group_blocks):
+            blks = np.asarray(group_blocks[full_start_idx:], dtype=np.int64)
+            valid = blks[(blks != NULL_BLOCK_ID) & (blks >= 0)]
+            if valid.size > 0:
+                if blocks_per_page == 1:
+                    kbs = valid
+                else:
+                    kbs = (
+                        valid[:, None] * blocks_per_page
+                        + np.arange(blocks_per_page, dtype=np.int64)[None, :]
+                    ).reshape(-1)
+                kbs = kbs[(kbs >= 0) & (kbs < num_kblocks)]
+                if kbs.size > 0:
+                    whole_parts.append(kbs)
+
+        if not whole_parts:
+            return None, tuple(boundary_spans)
+        whole_arr = (
+            whole_parts[0]
+            if len(whole_parts) == 1
+            else np.concatenate(whole_parts, axis=0)
+        )
+        return torch.from_numpy(np.ascontiguousarray(whole_arr)), tuple(boundary_spans)
+
     def _stage_unpopulated_swa_zero_blocks(
         self, task: MongrelKVLoadTask
-    ) -> list[tuple[torch.Tensor, list[tuple[int, int]]]]:
-        """Collect allocated continuation SWA block spans ``(kernel_block, start_slot)``
-        for unpopulated SWA groups so Phase 2 zeroes them (preventing recycled
-        tenant KV/NaN in straddling attention tiles while preserving warmed
-        ``[0, start_token)`` prefix tokens)."""
+    ) -> list[
+        tuple[torch.Tensor, torch.Tensor | None, tuple[tuple[int, int], ...]]
+        | tuple[Any, list[tuple[int, int]]]
+    ]:
+        """Collect vectorized continuation SWA block zero plans
+        ``(kv_cache, whole_blk_ids, boundary_spans)`` for unpopulated SWA groups
+        so Phase 2 zeroes them in one vectorized op per layer while preserving
+        warmed ``[0, start_token)`` prefix tokens."""
         assert self._kv_caches is not None
-        zero_targets: list[tuple[torch.Tensor, list[tuple[int, int]]]] = []
+        zero_targets: list[
+            tuple[torch.Tensor, torch.Tensor | None, tuple[tuple[int, int], ...]]
+            | tuple[Any, list[tuple[int, int]]]
+        ] = []
         if not task.unpopulated_swa_group_ids:
             return zero_targets
         unpop_set = set(task.unpopulated_swa_group_ids)
+        plan_cache: dict[
+            tuple[int, int, int],
+            tuple[torch.Tensor | None, tuple[tuple[int, int], ...]],
+        ] = {}
         for binding in self._layer_bindings.values():
             if binding.group_id not in unpop_set or not binding.is_sliding_window:
                 continue
             kv_cache = self._kv_caches.get(binding.layer_name)
             if kv_cache is None:
                 continue
-            group_blocks = task.block_ids_by_group[binding.group_id]
-            prefix_blocks = task.start_token // binding.group_block_size
-            boundary_off = task.start_token % binding.group_block_size
             num_kblocks = kv_cache.shape[0]
             kernel_bs = kv_cache.shape[2]
-            blocks_per_page = binding.group_block_size // kernel_bs
-            kblk_spans: list[tuple[int, int]] = []
-            for idx in range(prefix_blocks, len(group_blocks)):
-                blk_id = group_blocks[idx]
-                if blk_id == NULL_BLOCK_ID or blk_id < 0:
-                    continue
-                if idx == prefix_blocks and boundary_off > 0:
-                    first_sub = boundary_off // kernel_bs
-                    first_slot = boundary_off % kernel_bs
-                    for sub in range(first_sub, blocks_per_page):
-                        kb = blk_id * blocks_per_page + sub
-                        if 0 <= kb < num_kblocks:
-                            slot_start = first_slot if sub == first_sub else 0
-                            kblk_spans.append((kb, slot_start))
-                else:
-                    for sub in range(blocks_per_page):
-                        kb = blk_id * blocks_per_page + sub
-                        if 0 <= kb < num_kblocks:
-                            kblk_spans.append((kb, 0))
-            if kblk_spans:
-                zero_targets.append((kv_cache, kblk_spans))
+            key = (binding.group_id, num_kblocks, kernel_bs)
+            cached = plan_cache.get(key)
+            if cached is None:
+                cached = self._collect_unpopulated_zero_plan(
+                    task.block_ids_by_group[binding.group_id],
+                    binding.group_block_size,
+                    task.start_token,
+                    num_kblocks,
+                    kernel_bs,
+                )
+                plan_cache[key] = cached
+            whole_ids, boundary_spans = cached
+            if whole_ids is not None or boundary_spans:
+                zero_targets.append((kv_cache, whole_ids, boundary_spans))
         return zero_targets
 
     def _stage_unpopulated_partial_mkkv_zero_blocks(
@@ -3129,13 +3888,23 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         task: MongrelKVLoadTask,
         populated_cache_ids: set[int],
         already_zeroed_cache_ids: set[int],
-    ) -> list[tuple[torch.Tensor, list[tuple[int, int]]]]:
+    ) -> list[
+        tuple[torch.Tensor, torch.Tensor | None, tuple[tuple[int, int], ...]]
+        | tuple[Any, list[tuple[int, int]]]
+    ]:
         """Zero allocated continuation blocks for attention layers not covered
         by a partial MKKV scope (e.g., ``fa_plus_22``, ``donor_23_only``) while
         never clobbering populated or shared-KV donor tensors."""
         assert self._kv_caches is not None
-        zero_targets: list[tuple[torch.Tensor, list[tuple[int, int]]]] = []
+        zero_targets: list[
+            tuple[torch.Tensor, torch.Tensor | None, tuple[tuple[int, int], ...]]
+            | tuple[Any, list[tuple[int, int]]]
+        ] = []
         seen_ids = set(populated_cache_ids) | set(already_zeroed_cache_ids)
+        plan_cache: dict[
+            tuple[int, int, int],
+            tuple[torch.Tensor | None, tuple[tuple[int, int], ...]],
+        ] = {}
         for binding in self._layer_bindings.values():
             if (
                 not isinstance(binding.spec, AttentionSpec)
@@ -3147,32 +3916,22 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             if kv_cache is None or id(kv_cache) in seen_ids:
                 continue
             seen_ids.add(id(kv_cache))
-            group_blocks = task.block_ids_by_group[binding.group_id]
-            prefix_blocks = task.start_token // binding.group_block_size
-            boundary_off = task.start_token % binding.group_block_size
             num_kblocks = kv_cache.shape[0]
             kernel_bs = kv_cache.shape[2]
-            blocks_per_page = binding.group_block_size // kernel_bs
-            kblk_spans: list[tuple[int, int]] = []
-            for idx in range(prefix_blocks, len(group_blocks)):
-                blk_id = group_blocks[idx]
-                if blk_id == NULL_BLOCK_ID or blk_id < 0:
-                    continue
-                if idx == prefix_blocks and boundary_off > 0:
-                    first_sub = boundary_off // kernel_bs
-                    first_slot = boundary_off % kernel_bs
-                    for sub in range(first_sub, blocks_per_page):
-                        kb = blk_id * blocks_per_page + sub
-                        if 0 <= kb < num_kblocks:
-                            slot_start = first_slot if sub == first_sub else 0
-                            kblk_spans.append((kb, slot_start))
-                else:
-                    for sub in range(blocks_per_page):
-                        kb = blk_id * blocks_per_page + sub
-                        if 0 <= kb < num_kblocks:
-                            kblk_spans.append((kb, 0))
-            if kblk_spans:
-                zero_targets.append((kv_cache, kblk_spans))
+            key = (binding.group_id, num_kblocks, kernel_bs)
+            cached = plan_cache.get(key)
+            if cached is None:
+                cached = self._collect_unpopulated_zero_plan(
+                    task.block_ids_by_group[binding.group_id],
+                    binding.group_block_size,
+                    task.start_token,
+                    num_kblocks,
+                    kernel_bs,
+                )
+                plan_cache[key] = cached
+            whole_ids, boundary_spans = cached
+            if whole_ids is not None or boundary_spans:
+                zero_targets.append((kv_cache, whole_ids, boundary_spans))
         return zero_targets
 
     def _execute_load_task(self, task: MongrelKVLoadTask) -> None:
@@ -3194,6 +3953,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         ] = []
         staged_swa_zeros = self._stage_unpopulated_swa_zero_blocks(task)
         has_mkkv_page = False
+        slot_idx_cache: dict[
+            tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
 
         for page_spec in task.pages:
             page = self._read_and_verify_page_on_worker(page_spec)
@@ -3221,29 +3983,17 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         raise MongrelKVCodecError(
                             f"MKKV layer {layer.layer_id} global/SWA mismatch"
                         )
-                    k_f32, v_f32 = page.dequantize_layer(layer)
-                    if delta_pos != 0:
-                        k_f32 = rebase_rope_keys_f32(
-                            k_f32,
-                            delta_pos=delta_pos,
-                            rope_dim=page_spec.rope_dim,
-                            rope_base=page_spec.rope_base,
-                            rope_style=page_spec.rope_style,
-                            freq_scale=page_spec.freq_scale,
-                            freq_factors=page_spec.freq_factors,
-                            has_k_norm_after_rope=page_spec.has_k_norm_after_rope,
-                            ext_factor=page_spec.ext_factor,
-                        )
                     staged_attn.append(
-                        self._stage_attention_write(
+                        self._stage_mkkv_layer_write(
                             binding,
-                            k_f32,
-                            v_f32,
+                            page,
+                            layer,
+                            page_spec=page_spec,
+                            delta_pos=delta_pos,
                             task=task,
-                            start_token=page_spec.token_offset,
-                            n_tokens=page.n_tokens,
                             tp_rank=tp_rank,
                             tp_size=tp_size,
+                            slot_idx_cache=slot_idx_cache,
                         )
                     )
 
@@ -3273,32 +4023,20 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             raise MongrelKVCodecError(
                                 f"MHSP QSA layer {row.layer_id} not in KV caches"
                             )
-                        k_f32 = dequantize_hybrid_kv_to_f32(
-                            layer_state.k_bytes,
-                            hdr.kv_type,
-                            n_pos,
-                            hdr.n_kv_heads,
-                            hdr.head_dim,
-                            what=f"MHSP layer {row.layer_id} K",
-                        )
-                        v_f32 = dequantize_hybrid_kv_to_f32(
-                            layer_state.v_bytes,
-                            hdr.kv_type,
-                            n_pos,
-                            hdr.n_kv_heads,
-                            hdr.head_dim,
-                            what=f"MHSP layer {row.layer_id} V",
-                        )
                         staged_attn.append(
-                            self._stage_attention_write(
+                            self._stage_hybrid_kv_write(
                                 binding,
-                                k_f32,
-                                v_f32,
+                                layer_state.k_bytes,
+                                layer_state.v_bytes,
+                                kv_type=hdr.kv_type,
+                                n_pos=n_pos,
+                                n_kv_heads=hdr.n_kv_heads,
+                                head_dim=hdr.head_dim,
                                 task=task,
-                                start_token=0,
-                                n_tokens=n_pos,
                                 tp_rank=tp_rank,
                                 tp_size=tp_size,
+                                what_prefix=f"MHSP layer {row.layer_id}",
+                                slot_idx_cache=slot_idx_cache,
                             )
                         )
                         # Hydrate Qwen4Exp QSA raw ring & compressed pooled caches.
@@ -3377,32 +4115,20 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             layer_state.k_bytes is not None
                             and layer_state.v_bytes is not None
                         ):
-                            k_f32 = dequantize_hybrid_kv_to_f32(
-                                layer_state.k_bytes,
-                                hdr.kv_type,
-                                n_pos,
-                                hdr.n_kv_heads,
-                                hdr.head_dim,
-                                what=f"MHSP MTP layer {row.layer_id} K",
-                            )
-                            v_f32 = dequantize_hybrid_kv_to_f32(
-                                layer_state.v_bytes,
-                                hdr.kv_type,
-                                n_pos,
-                                hdr.n_kv_heads,
-                                hdr.head_dim,
-                                what=f"MHSP MTP layer {row.layer_id} V",
-                            )
                             staged_attn.append(
-                                self._stage_attention_write(
+                                self._stage_hybrid_kv_write(
                                     mtp_b,
-                                    k_f32,
-                                    v_f32,
+                                    layer_state.k_bytes,
+                                    layer_state.v_bytes,
+                                    kv_type=hdr.kv_type,
+                                    n_pos=n_pos,
+                                    n_kv_heads=hdr.n_kv_heads,
+                                    head_dim=hdr.head_dim,
                                     task=task,
-                                    start_token=0,
-                                    n_tokens=n_pos,
                                     tp_rank=tp_rank,
                                     tp_size=tp_size,
+                                    what_prefix=f"MHSP MTP layer {row.layer_id}",
+                                    slot_idx_cache=slot_idx_cache,
                                 )
                             )
 
@@ -3467,32 +4193,20 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 for binding, alayer in zip(
                     attn_bindings, page.attn_layers, strict=True
                 ):
-                    k_f32 = dequantize_hybrid_kv_to_f32(
-                        alayer.k_bytes,
-                        hdr.kv_type,
-                        n_pos,
-                        hdr.n_kv_heads,
-                        hdr.head_dim,
-                        what=f"CHSP {binding.layer_name} K",
-                    )
-                    v_f32 = dequantize_hybrid_kv_to_f32(
-                        alayer.v_bytes,
-                        hdr.kv_type,
-                        n_pos,
-                        hdr.n_kv_heads,
-                        hdr.head_dim,
-                        what=f"CHSP {binding.layer_name} V",
-                    )
                     staged_attn.append(
-                        self._stage_attention_write(
+                        self._stage_hybrid_kv_write(
                             binding,
-                            k_f32,
-                            v_f32,
+                            alayer.k_bytes,
+                            alayer.v_bytes,
+                            kv_type=hdr.kv_type,
+                            n_pos=n_pos,
+                            n_kv_heads=hdr.n_kv_heads,
+                            head_dim=hdr.head_dim,
                             task=task,
-                            start_token=0,
-                            n_tokens=n_pos,
                             tp_rank=tp_rank,
                             tp_size=tp_size,
+                            what_prefix=f"CHSP {binding.layer_name}",
+                            slot_idx_cache=slot_idx_cache,
                         )
                     )
             else:
@@ -3500,60 +4214,124 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         if has_mkkv_page:
             populated_cache_ids = {id(kv_cache) for _, kv_cache, _, _, _ in staged_attn}
-            already_zeroed_cache_ids = {id(kv_cache) for kv_cache, _ in staged_swa_zeros}
+            already_zeroed_cache_ids = {id(entry[0]) for entry in staged_swa_zeros}
             staged_swa_zeros.extend(
                 self._stage_unpopulated_partial_mkkv_zero_blocks(
                     task, populated_cache_ids, already_zeroed_cache_ids
                 )
             )
 
-        # Phase 2: Atomic commit into live KV caches with rollback on error.
-        attn_undo: list[
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-        ] = []
-        block_undo: list[tuple[torch.Tensor, int, torch.Tensor]] = []
-        swa_undo: list[tuple[torch.Tensor, int, int, torch.Tensor]] = []
+        # Phase 2.0: Zero-clone pre-commit validation of ALL staged writes so
+        # any shape/bounds mismatch fails closed before touching live KV caches.
+        for layer_name, kv_cache, kblk_ids, slot_offs, kv_tensor in staged_attn:
+            if kv_cache.ndim != 4:
+                raise MongrelKVCodecError(
+                    f"Phase-2 attention cache {layer_name!r} expected 4D tensor"
+                )
+            if kblk_ids.shape != slot_offs.shape or tuple(kv_tensor.shape) != (
+                kblk_ids.numel(),
+                kv_cache.shape[1],
+                kv_cache.shape[3],
+            ):
+                raise MongrelKVCodecError(
+                    f"Phase-2 attention write shape mismatch on {layer_name!r}: "
+                    f"kv={tuple(kv_tensor.shape)}, slots={kblk_ids.numel()}"
+                )
+        for layer_name, writes in staged_block_copies:
+            for state_view, block_id, src_tensor in writes:
+                if block_id < 0 or block_id >= state_view.shape[0]:
+                    raise MongrelKVCodecError(
+                        f"Phase-2 block_id {block_id} out of range for {layer_name!r}"
+                    )
+                if tuple(state_view.shape[1:]) != tuple(src_tensor.shape):
+                    raise MongrelKVCodecError(
+                        f"Phase-2 state copy shape mismatch on {layer_name!r}: "
+                        f"dst={tuple(state_view.shape[1:])}, "
+                        f"src={tuple(src_tensor.shape)}"
+                    )
+
+        # Phase 2.1: Commit into newly allocated request blocks with zero GPU
+        # undo-backup clones; on unexpected runtime failure, scrub any newly
+        # written blocks back to zero (never touching warmed [0, start_token)).
+        written_attn: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        written_blocks: list[tuple[torch.Tensor, int]] = []
         loaded_layers: list[str] = []
+        dev_slot_cache: dict[
+            tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        dev_zero_idx_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
         try:
             for layer_name, kv_cache, kblk_ids, slot_offs, kv_tensor in staged_attn:
                 dev = kv_cache.device
                 dst_bn_hc = kv_cache.transpose(1, 2)
-                kb_dev = kblk_ids.to(dev, non_blocking=True)
-                so_dev = slot_offs.to(dev, non_blocking=True)
-                prev = dst_bn_hc[kb_dev, so_dev].detach().clone()
-                attn_undo.append((dst_bn_hc, kb_dev, so_dev, prev))
-                dst_bn_hc[kb_dev, so_dev] = kv_tensor.to(dev, non_blocking=True)
+                skey = (id(kblk_ids), id(slot_offs), dev)
+                dev_pair = dev_slot_cache.get(skey)
+                if dev_pair is None:
+                    kb_dev = kblk_ids.to(dev, non_blocking=True)
+                    so_dev = slot_offs.to(dev, non_blocking=True)
+                    dev_pair = (kb_dev, so_dev)
+                    dev_slot_cache[skey] = dev_pair
+                else:
+                    kb_dev, so_dev = dev_pair
+                src_dev = (
+                    kv_tensor
+                    if kv_tensor.device == dev
+                    else kv_tensor.to(dev, non_blocking=True)
+                )
+                dst_bn_hc[kb_dev, so_dev] = src_dev
+                written_attn.append((dst_bn_hc, kb_dev, so_dev))
                 loaded_layers.append(layer_name)
 
             for layer_name, writes in staged_block_copies:
                 for state_view, block_id, src_tensor in writes:
-                    prev = state_view[block_id].detach().clone()
-                    block_undo.append((state_view, block_id, prev))
-                    state_view[block_id].copy_(
-                        src_tensor.to(state_view.device, non_blocking=True)
+                    src_dev = (
+                        src_tensor
+                        if src_tensor.device == state_view.device
+                        else src_tensor.to(state_view.device, non_blocking=True)
                     )
+                    state_view[block_id].copy_(src_dev)
+                    written_blocks.append((state_view, block_id))
                 loaded_layers.append(layer_name)
 
-            for kv_cache, kblk_spans in staged_swa_zeros:
-                for kb, slot_start in kblk_spans:
-                    if slot_start == 0:
-                        prev = kv_cache[kb].detach().clone()
-                        swa_undo.append((kv_cache, kb, 0, prev))
-                        kv_cache[kb].zero_()
-                    else:
-                        prev = kv_cache[kb, :, slot_start:, :].detach().clone()
-                        swa_undo.append((kv_cache, kb, slot_start, prev))
+            for entry in staged_swa_zeros:
+                if len(entry) == 3:
+                    kv_cache, whole_blk_ids, boundary_spans = entry
+                    if whole_blk_ids is not None and whole_blk_ids.numel() > 0:
+                        dev = kv_cache.device
+                        zkey = (id(whole_blk_ids), dev)
+                        blk_dev = dev_zero_idx_cache.get(zkey)
+                        if blk_dev is None:
+                            blk_dev = whole_blk_ids.to(dev, non_blocking=True)
+                            dev_zero_idx_cache[zkey] = blk_dev
+                        kv_cache[blk_dev] = 0
+                    for kb, slot_start in boundary_spans:
                         kv_cache[kb, :, slot_start:, :].zero_()
-        except Exception:
-            for kv_cache, kb, slot_start, prev in reversed(swa_undo):
-                if slot_start == 0:
-                    kv_cache[kb].copy_(prev)
                 else:
-                    kv_cache[kb, :, slot_start:, :].copy_(prev)
-            for state_view, block_id, prev in reversed(block_undo):
-                state_view[block_id].copy_(prev)
-            for dst_bn_hc, kb_dev, so_dev, prev in reversed(attn_undo):
-                dst_bn_hc[kb_dev, so_dev] = prev
+                    # Legacy 2-tuple (kv_cache, [(kb, slot_start), ...]) fallback
+                    kv_cache, kblk_spans = entry
+                    if isinstance(kv_cache, torch.Tensor):
+                        whole = [kb for kb, ss in kblk_spans if ss == 0]
+                        if whole:
+                            blk_dev = torch.tensor(
+                                whole, dtype=torch.int64, device=kv_cache.device
+                            )
+                            kv_cache[blk_dev] = 0
+                        for kb, slot_start in kblk_spans:
+                            if slot_start > 0:
+                                kv_cache[kb, :, slot_start:, :].zero_()
+                    else:
+                        for kb, slot_start in kblk_spans:
+                            if slot_start == 0:
+                                kv_cache[kb].zero_()
+                            else:
+                                kv_cache[kb, :, slot_start:, :].zero_()
+        except Exception:
+            # Fail-safe zero-scrub of newly written request blocks without
+            # allocating GPU undo clones (warmed prefix slots are untouched).
+            for state_view, block_id in reversed(written_blocks):
+                state_view[block_id].zero_()
+            for dst_bn_hc, kb_dev, so_dev in reversed(written_attn):
+                dst_bn_hc[kb_dev, so_dev] = 0
             raise
 
         self._loaded_layers_this_step.update(loaded_layers)

@@ -856,6 +856,48 @@ def resolve_confined_page_path(
     )
 
 
+def read_confined_page_blob(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[str | Path],
+    *,
+    max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+) -> tuple[bytes, Path]:
+    """Read ONLY the page blob via descriptor-pinned ``O_NOFOLLOW`` inside
+    ``allowed_dirs`` (used on worker TOCTOU re-verification when the scheduler
+    has already authenticated sidecars under an identical policy)."""
+    candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
+    last_sec_err: MongrelKVSecurityError | None = None
+    for root, parts in candidates:
+        parent_fd = -1
+        try:
+            parent_fd, leaf, display_path = _open_confined_parent_dirfd(
+                root, parts, str(raw_path)
+            )
+            try:
+                page_bytes = _read_confined_leaf(
+                    parent_fd, leaf, max_page_bytes, str(raw_path), optional=False
+                )
+            except FileNotFoundError:
+                continue
+            assert page_bytes is not None
+            return page_bytes, display_path
+        except FileNotFoundError:
+            continue
+        except MongrelKVSecurityError as exc:
+            last_sec_err = exc
+            if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+                raise
+            continue
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+    if last_sec_err is not None:
+        raise last_sec_err
+    raise MongrelKVSecurityError(
+        f"MongrelKV page path {str(raw_path)!r} is outside allowed dirs or missing"
+    )
+
+
 def read_confined_page_bundle(
     raw_path: str | Path,
     allowed_dirs: Sequence[str | Path],
@@ -1421,16 +1463,32 @@ def _f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     return bf16
 
 
-def _bf16_bytes_to_f32(data: bytes, shape: tuple[int, ...], what: str) -> np.ndarray:
+def _build_int4_byte_lut_f32() -> np.ndarray:
+    """256x2 FP32 lookup table mapping packed int4 byte -> (lo_s4, hi_s4)."""
+    b = np.arange(256, dtype=np.int16)
+    lo = b & 0x0F
+    lo = np.where(lo >= 8, lo - 16, lo)
+    hi = (b >> 4) & 0x0F
+    hi = np.where(hi >= 8, hi - 16, hi)
+    return np.stack((lo, hi), axis=1).astype(np.float32)
+
+
+_INT4_BYTE_LUT_F32: np.ndarray = _build_int4_byte_lut_f32()
+_INT4_BYTE_LUT_F32.setflags(write=False)
+
+
+def _bf16_bytes_to_f32(
+    data: bytes | bytearray | memoryview, shape: tuple[int, ...], what: str
+) -> np.ndarray:
     u16 = np.frombuffer(data, dtype="<u2")
     if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
         raise MongrelKVCodecError(f"{what} contains non-finite BF16 value")
     u32 = u16.astype(np.uint32) << np.uint32(16)
-    return u32.view(np.float32).reshape(shape).copy()
+    return u32.view(np.float32).reshape(shape)
 
 
 def _f16_scale_bytes_to_f32(
-    scales_f16: bytes,
+    scales_f16: bytes | bytearray | memoryview,
     *,
     what: str,
     reject_negative: bool = False,
@@ -1519,7 +1577,9 @@ def quantize_mkkv_tensor(arr: np.ndarray, quant: KvQuantKind) -> tuple[bytes, by
 
 
 def _validate_canonical_mkkv_int8_g32(
-    data: bytes, scales_f16: bytes, what: str
+    data: bytes | bytearray | memoryview,
+    scales_f16: bytes | bytearray | memoryview,
+    what: str,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Validate canonical ``int8_g32`` invariants (``spec/MKKV-v2.md §5.2``)."""
     s_u16, scales = _f16_scale_bytes_to_f32(
@@ -1538,8 +1598,8 @@ def _validate_canonical_mkkv_int8_g32(
 
 
 def dequantize_mkkv_tensor(
-    data: bytes,
-    scales_f16: bytes,
+    data: bytes | bytearray | memoryview,
+    scales_f16: bytes | bytearray | memoryview,
     quant: KvQuantKind,
     shape: tuple[int, int, int],
     *,
@@ -1566,14 +1626,8 @@ def dequantize_mkkv_tensor(
     elif quant is KvQuantKind.INT4_G32:
         _, scales = _f16_scale_bytes_to_f32(scales_f16, what=what)
         packed = np.frombuffer(data, dtype=np.uint8)
-        lo = (packed & np.uint8(0x0F)).astype(np.int8)
-        hi = ((packed >> np.uint8(4)) & np.uint8(0x0F)).astype(np.int8)
-        lo = np.where(lo >= 8, lo - 16, lo)
-        hi = np.where(hi >= 8, hi - 16, hi)
-        q = np.empty(n_tokens * n_kv_heads * head_dim, dtype=np.float32)
-        q[0::2] = lo.astype(np.float32)
-        q[1::2] = hi.astype(np.float32)
-        out = (q.reshape(-1, 32) * scales[:, None]).reshape(shape)
+        q = _INT4_BYTE_LUT_F32[packed].reshape(-1, 32)
+        out = (q * scales[:, None]).reshape(shape)
     else:
         raise MongrelKVCodecError(f"Unsupported MKKV quant: {quant}")
 
@@ -1593,10 +1647,10 @@ class MkkvLayerBlob:
     head_dim: int
     is_global: bool
     quant: KvQuantKind
-    k_data: bytes
-    v_data: bytes
-    k_scales_f16: bytes
-    v_scales_f16: bytes
+    k_data: bytes | memoryview
+    v_data: bytes | memoryview
+    k_scales_f16: bytes | memoryview
+    v_scales_f16: bytes | memoryview
 
 
 @dataclass(frozen=True, slots=True)
@@ -1884,17 +1938,18 @@ def decode_mkkv(
             f"MKKV trailing bytes after payload: {total_len - pos} unexpected byte(s)"
         )
 
-    # Pass 2: slice verified layer buffers.
+    # Pass 2: zero-copy memoryview slices over verified layer buffers.
+    raw_mv = memoryview(raw)
     layers = tuple(
         MkkvLayerBlob(
             layer_id=lid,
             head_dim=hd,
             is_global=is_glob,
             quant=lq,
-            k_data=raw[k_off : k_off + k_len],
-            v_data=raw[v_off : v_off + v_len],
-            k_scales_f16=raw[ks_off : ks_off + ks_len],
-            v_scales_f16=raw[vs_off : vs_off + vs_len],
+            k_data=raw_mv[k_off : k_off + k_len],
+            v_data=raw_mv[v_off : v_off + v_len],
+            k_scales_f16=raw_mv[ks_off : ks_off + ks_len],
+            v_scales_f16=raw_mv[vs_off : vs_off + vs_len],
         )
         for (
             lid,
@@ -2478,15 +2533,15 @@ class _HybridReader:
 
     __slots__ = ("_buf", "_pos")
 
-    def __init__(self, buf: bytes) -> None:
-        self._buf = buf
+    def __init__(self, buf: bytes | bytearray | memoryview) -> None:
+        self._buf = memoryview(buf)
         self._pos = 0
 
     @property
     def remaining(self) -> int:
         return len(self._buf) - self._pos
 
-    def take(self, n: int, what: str) -> bytes:
+    def take(self, n: int, what: str) -> memoryview:
         if n < 0 or self._pos + n > len(self._buf):
             raise MongrelKVCodecError(
                 f"{what} truncated: need {n} bytes, {self.remaining} remain"
@@ -2603,7 +2658,10 @@ def encode_recurrent_state(
 
 
 def decode_hybrid_int8_g32(
-    raw: bytes, n_elements: int, *, what: str = "recurrent state"
+    raw: bytes | bytearray | memoryview,
+    n_elements: int,
+    *,
+    what: str = "recurrent state",
 ) -> np.ndarray:
     """Decode v2 hybrid Int8Group32 bytes to finite FP32 matching Rust checks."""
     if n_elements == 0:
@@ -2733,7 +2791,7 @@ def encode_hybrid_kv_tensor(arr: np.ndarray, kv_type: HybridKvType) -> bytes:
 
 
 def dequantize_hybrid_kv_to_f32(
-    raw: bytes,
+    raw: bytes | bytearray | memoryview,
     kv_type: HybridKvType,
     n_pos: int,
     n_kv_heads: int,
@@ -2754,14 +2812,15 @@ def dequantize_hybrid_kv_to_f32(
         u16 = np.frombuffer(raw, dtype="<u2")
         if np.any((u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
             raise MongrelKVCodecError(f"{what} contains non-finite FP16 value")
-        return u16.view("<f2").astype(np.float32).reshape(shape).copy()
+        return u16.view("<f2").astype(np.float32).reshape(shape)
 
     n_blocks = n_pos * n_kv_heads * (head_dim // 32)
     blocks = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 34)
-    s_u16 = blocks[:, :2].copy().view("<u2").reshape(n_blocks)
-    if np.any((s_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+    if np.any((blocks[:, 1] & np.uint8(0x7C)) == np.uint8(0x7C)):
         raise MongrelKVCodecError(f"{what} Q8_0 contains non-finite FP16 scale")
-    scales = s_u16.view("<f2").astype(np.float32)
+    scales = np.ascontiguousarray(blocks[:, :2]).view("<f2").reshape(n_blocks).astype(
+        np.float32
+    )
     qs = blocks[:, 2:].view(np.int8).astype(np.float32)
     out = (qs * scales[:, None]).reshape(shape)
     if not np.all(np.isfinite(out)):
@@ -3052,8 +3111,8 @@ class Qwen4GdnState:
 @dataclass(frozen=True, slots=True)
 class Qwen4LayerState:
     row: Qwen4LayerRow
-    k_bytes: bytes | None = None
-    v_bytes: bytes | None = None
+    k_bytes: bytes | memoryview | None = None
+    v_bytes: bytes | memoryview | None = None
     indexer: Qwen4IndexerState | None = None
     gdn: Qwen4GdnState | None = None
 
@@ -3071,7 +3130,12 @@ class Qwen4StatePage:
     def recurrent_quant(self) -> HybridRecurrentQuant:
         return self.envelope.recurrent_quant
 
-    def validate(self, *, validate_kv_numeric: bool = True) -> None:
+    def validate(
+        self,
+        *,
+        validate_kv_numeric: bool = True,
+        _validate_arrays_finite: bool = True,
+    ) -> None:
         self.envelope.validate()
         if self.envelope.magic != MHSP_MAGIC:
             raise MongrelKVCodecError("MHSP page envelope magic is not MHSP")
@@ -3144,8 +3208,9 @@ class Qwen4StatePage:
                     raise MongrelKVCodecError(
                         f"MHSP layer {row.layer_id} indexer shape mismatch"
                     )
-                if not np.all(np.isfinite(layer.indexer.ring)) or not np.all(
-                    np.isfinite(layer.indexer.pooled_keys)
+                if _validate_arrays_finite and (
+                    not np.all(np.isfinite(layer.indexer.ring))
+                    or not np.all(np.isfinite(layer.indexer.pooled_keys))
                 ):
                     raise MongrelKVCodecError(
                         f"MHSP layer {row.layer_id} indexer contains non-finite value"
@@ -3167,7 +3232,9 @@ class Qwen4StatePage:
                         raise MongrelKVCodecError(
                             f"MHSP layer {row.layer_id} conv length mismatch"
                         )
-                    if not np.all(np.isfinite(layer.gdn.conv_state)):
+                    if _validate_arrays_finite and not np.all(
+                        np.isfinite(layer.gdn.conv_state)
+                    ):
                         raise MongrelKVCodecError(
                             f"MHSP layer {row.layer_id} non-finite conv state"
                         )
@@ -3176,7 +3243,9 @@ class Qwen4StatePage:
                         raise MongrelKVCodecError(
                             f"MHSP layer {row.layer_id} state length mismatch"
                         )
-                    if not np.all(np.isfinite(layer.gdn.state)):
+                    if _validate_arrays_finite and not np.all(
+                        np.isfinite(layer.gdn.state)
+                    ):
                         raise MongrelKVCodecError(
                             f"MHSP layer {row.layer_id} non-finite GDN state"
                         )
@@ -3214,7 +3283,7 @@ class Qwen4StatePage:
             )
         if self.ple_conv.size != self.header.ple_conv_elements():
             raise MongrelKVCodecError("MHSP PLE conv length mismatch")
-        if not np.all(np.isfinite(self.ple_conv)):
+        if _validate_arrays_finite and not np.all(np.isfinite(self.ple_conv)):
             raise MongrelKVCodecError("MHSP PLE conv contains non-finite values")
         if not isinstance(self.tok_hist, np.ndarray):
             raise MongrelKVCodecError("MHSP tok_hist must be an integer numpy array")
@@ -3244,7 +3313,7 @@ class Qwen4StatePage:
             )
         if self.last_h_nextn.size != self.header.nextn_elements():
             raise MongrelKVCodecError("MHSP last_h_nextn length mismatch")
-        if not np.all(np.isfinite(self.last_h_nextn)):
+        if _validate_arrays_finite and not np.all(np.isfinite(self.last_h_nextn)):
             raise MongrelKVCodecError("MHSP last_h_nextn contains non-finite values")
 
     def encode(self, quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32) -> bytes:
@@ -3364,16 +3433,16 @@ class Qwen4StatePage:
 
 
 def _validate_hybrid_kv_bytes_finite(
-    raw: bytes, kv_type: HybridKvType, what: str
+    raw: bytes | bytearray | memoryview, kv_type: HybridKvType, what: str
 ) -> None:
-    """Reject NaN/Inf in hybrid F16 or Q8_0 K/V byte buffers."""
+    """Reject NaN/Inf in hybrid F16 or Q8_0 K/V byte buffers (zero-copy)."""
     if not raw:
         return
     if kv_type is HybridKvType.F16:
         if len(raw) % 2 != 0:
             raise MongrelKVCodecError(f"{what}: odd F16 byte length {len(raw)}")
         bits = np.frombuffer(raw, dtype="<u2")
-        if np.any((bits & 0x7C00) == 0x7C00):
+        if np.any((bits & np.uint16(0x7C00)) == np.uint16(0x7C00)):
             raise MongrelKVCodecError(f"{what}: contains non-finite FP16 value")
     elif kv_type is HybridKvType.Q8_0:
         q8_block_bytes = 34
@@ -3383,8 +3452,8 @@ def _validate_hybrid_kv_bytes_finite(
                 f"{q8_block_bytes}"
             )
         blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, q8_block_bytes)
-        scale_bits = np.ascontiguousarray(blocks[:, :2]).view("<u2").reshape(-1)
-        if np.any((scale_bits & 0x7C00) == 0x7C00):
+        # In LE IEEE-754 binary16, exponent bits 0x7C00 live exclusively in byte 1.
+        if np.any((blocks[:, 1] & np.uint8(0x7C)) == np.uint8(0x7C)):
             raise MongrelKVCodecError(
                 f"{what}: contains non-finite FP16 scale in Q8_0 block"
             )
@@ -3405,8 +3474,9 @@ def decode_mhsp(
         )
     env = HybridEnvelope.decode(raw)
     quant = env.recurrent_quant
-    family_header = raw[HYBRID_ENVELOPE_BYTES : env.header_bytes]
-    payload = raw[env.header_bytes :]
+    raw_mv = memoryview(raw)
+    family_header = raw_mv[HYBRID_ENVELOPE_BYTES : env.header_bytes]
+    payload = raw_mv[env.header_bytes :]
     header = Qwen4Header.decode(family_header)
 
     n_pos = env.n_pos
@@ -3494,8 +3564,8 @@ def decode_mhsp(
             f"{MAX_HYBRID_PAGE_BYTES} ceiling"
         )
 
-    k_list: list[bytes | None] = [None] * expected_rows
-    v_list: list[bytes | None] = [None] * expected_rows
+    k_list: list[bytes | memoryview | None] = [None] * expected_rows
+    v_list: list[bytes | memoryview | None] = [None] * expected_rows
     idx_list: list[Qwen4IndexerState | None] = [None] * expected_rows
     gdn_list: list[Qwen4GdnState | None] = [None] * expected_rows
 
@@ -3561,7 +3631,9 @@ def decode_mhsp(
         tok_hist=tok_hist,
         last_h_nextn=last_h_nextn,
     )
-    page.validate(validate_kv_numeric=validate_numeric)
+    # KV bytes and FP32/recurrent arrays were already validated in-line above;
+    # run structural, row-count, presence, and tok_hist SHA-256 checks once.
+    page.validate(validate_kv_numeric=False, _validate_arrays_finite=False)
     return page
 
 
@@ -3722,12 +3794,12 @@ class CascadeHeader:
         return fixed + self.position_contract + self.layer_pattern
 
     @classmethod
-    def decode(cls, data: bytes) -> CascadeHeader:
+    def decode(cls, data: bytes | bytearray | memoryview) -> CascadeHeader:
         r = _HybridReader(data)
         unpacked = r.unpack(CHSP_FIXED_HEADER_FMT, "CHSP family header")
         kv_type = HybridKvType.from_u8(unpacked[13], family="CHSP")
-        contract = r.take(unpacked[15], "CHSP position_contract")
-        pattern = r.take(unpacked[16], "CHSP layer_pattern")
+        contract = bytes(r.take(unpacked[15], "CHSP position_contract"))
+        pattern = bytes(r.take(unpacked[16], "CHSP layer_pattern"))
         r.expect_end("CHSP family header")
         hdr = cls(
             hidden=unpacked[0],
@@ -3760,8 +3832,8 @@ class CascadeMambaLayer:
 
 @dataclass(frozen=True, slots=True)
 class CascadeAttnLayer:
-    k_bytes: bytes
-    v_bytes: bytes
+    k_bytes: bytes | memoryview
+    v_bytes: bytes | memoryview
 
 
 @dataclass(frozen=True, slots=True)
@@ -3776,7 +3848,12 @@ class CascadeStatePage:
     def recurrent_quant(self) -> HybridRecurrentQuant:
         return self.envelope.recurrent_quant
 
-    def validate(self, *, validate_kv_numeric: bool = True) -> None:
+    def validate(
+        self,
+        *,
+        validate_kv_numeric: bool = True,
+        _validate_arrays_finite: bool = True,
+    ) -> None:
         self.envelope.validate()
         if self.envelope.magic != CHSP_MAGIC:
             raise MongrelKVCodecError("CHSP page envelope magic is not CHSP")
@@ -3800,8 +3877,9 @@ class CascadeStatePage:
                 )
             if layer.ssm_state.size != ssm_el:
                 raise MongrelKVCodecError(f"CHSP mamba layer {idx} ssm length mismatch")
-            if not np.all(np.isfinite(layer.conv_state)) or not np.all(
-                np.isfinite(layer.ssm_state)
+            if _validate_arrays_finite and (
+                not np.all(np.isfinite(layer.conv_state))
+                or not np.all(np.isfinite(layer.ssm_state))
             ):
                 raise MongrelKVCodecError(
                     f"CHSP mamba layer {idx} contains non-finite values"
@@ -3825,7 +3903,7 @@ class CascadeStatePage:
                 )
         if self.last_hidden.size != self.header.hidden:
             raise MongrelKVCodecError("CHSP last_hidden length mismatch")
-        if not np.all(np.isfinite(self.last_hidden)):
+        if _validate_arrays_finite and not np.all(np.isfinite(self.last_hidden)):
             raise MongrelKVCodecError("CHSP last_hidden contains non-finite values")
 
     def encode(self, quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32) -> bytes:
@@ -3923,8 +4001,9 @@ def decode_chsp(
         )
     env = HybridEnvelope.decode(raw)
     quant = env.recurrent_quant
-    family_header = raw[HYBRID_ENVELOPE_BYTES : env.header_bytes]
-    payload = raw[env.header_bytes :]
+    raw_mv = memoryview(raw)
+    family_header = raw_mv[HYBRID_ENVELOPE_BYTES : env.header_bytes]
+    payload = raw_mv[env.header_bytes :]
     header = CascadeHeader.decode(family_header)
 
     conv_el = header.conv_elements()
@@ -4001,7 +4080,9 @@ def decode_chsp(
         attn_layers=tuple(attn_layers),
         last_hidden=last_hidden,
     )
-    page.validate(validate_kv_numeric=validate_numeric)
+    # KV bytes and FP32/recurrent arrays were already validated in-line above;
+    # run structural checks once without repeating numeric scans.
+    page.validate(validate_kv_numeric=False, _validate_arrays_finite=False)
     return page
 
 
@@ -4080,25 +4161,47 @@ def verify_page_security(
     request_crc32: int | str | None = None,
     request_sha256: str | None = None,
     effective_system_prompt: str | None = None,
+    precomputed_sha256: str | None = None,
+    precomputed_crc32: int | None = None,
 ) -> None:
     """Enforce checksums (CRC32/SHA-256), closed-schema manifest HMAC,
     ``system_prompt_sha256``, nested ``base_fingerprint``, authorization scope,
     and model/tokenizer/adapter/prefix fingerprints (``spec/SECURITY.md``)."""
     checked_any_integrity = False
 
-    # 1. Explicit CRC32 checks (policy or request)
+    # 1. Explicit CRC32 checks (policy or request) — compute CRC32 at most once.
+    actual_crc: int | None = precomputed_crc32
     for crc_val in (policy.expected_crc32, request_crc32):
         if crc_val is not None:
-            verify_crc32(blob, crc_val)
+            expected_c = parse_crc32(crc_val)
+            if actual_crc is None:
+                actual_crc = compute_crc32(blob)
+            if not hmac.compare_digest(
+                format_crc32_hex(actual_crc), format_crc32_hex(expected_c)
+            ):
+                raise MongrelKVSecurityError(
+                    f"MongrelKV CRC32 mismatch: got 0x{actual_crc:08x}, "
+                    f"expected 0x{expected_c:08x}"
+                )
             checked_any_integrity = True
 
-    # 2. Explicit SHA-256 checks (policy or request)
+    # 2. Explicit SHA-256 checks (policy or request) — compute SHA-256 at most once.
+    actual_sha: str | None = precomputed_sha256
     for label, sha_val in (
         ("policy", policy.expected_sha256),
         ("request", request_sha256),
     ):
         if sha_val is not None:
-            verify_sha256_hex(blob, sha_val, label=label)
+            if not isinstance(sha_val, str) or not _SHA256_HEX_RE.match(
+                sha_val.strip()
+            ):
+                raise MongrelKVSecurityError(
+                    f"Invalid {label} SHA-256 hex digest: {sha_val!r}"
+                )
+            if actual_sha is None:
+                actual_sha = compute_sha256_hex(blob)
+            if not hmac.compare_digest(actual_sha, sha_val.strip().lower()):
+                raise MongrelKVSecurityError(f"MongrelKV {label} SHA-256 mismatch")
             checked_any_integrity = True
 
     # 3. Manifest presence, closed-schema validation, HMAC, & combined checksum
@@ -4152,12 +4255,21 @@ def verify_page_security(
                     "Manifest declares content_hash/checksum but .raw sidecar "
                     "is missing (fail closed)"
                 )
+            # Hash raw_sidecar_bytes once and clone the digest state for the
+            # combined checksum SHA-256(raw || 0x01 || blob).
+            h_raw = hashlib.sha256(raw_sidecar_bytes)
             if has_ch:
-                verify_sha256_hex(raw_sidecar_bytes, content_hash, label="raw content")
+                want_raw = _normalize_hex_digest(content_hash, "manifest.content_hash")
+                if not hmac.compare_digest(h_raw.hexdigest(), want_raw):
+                    raise MongrelKVSecurityError(
+                        "MongrelKV raw content SHA-256 mismatch"
+                    )
             if has_chk:
                 want_chk = _normalize_hex_digest(combined_exp, "manifest.checksum")
-                actual_comb = compute_combined_page_checksum(raw_sidecar_bytes, blob)
-                if not hmac.compare_digest(actual_comb, want_chk):
+                h_comb = h_raw.copy()
+                h_comb.update(b"\x01")
+                h_comb.update(blob)
+                if not hmac.compare_digest(h_comb.hexdigest(), want_chk):
                     raise MongrelKVSecurityError(
                         "Manifest combined_page_checksum mismatch"
                     )
@@ -4548,6 +4660,8 @@ class MongrelKVPageStore:
             strict_bolt_geometry=self._strict_bolt_geometry,
             validate_numeric=True,
         )
+        sha = compute_sha256_hex(blob)
+        crc = compute_crc32(blob)
         if policy is not None:
             verify_page_security(
                 blob,
@@ -4555,10 +4669,9 @@ class MongrelKVPageStore:
                 policy,
                 manifest=manifest,
                 raw_sidecar_bytes=raw_sidecar_copy,
+                precomputed_sha256=sha,
+                precomputed_crc32=crc,
             )
-
-        sha = compute_sha256_hex(blob)
-        crc = compute_crc32(blob)
         resolved_handle = handle if handle else f"mkkv_{sha[:32]}"
         key = (tenant_id, resolved_handle)
         entry_bytes = len(blob) + (
