@@ -11,8 +11,13 @@ from safetensors.torch import save_file
 from transformers import Gemma3Config, PreTrainedConfig, Qwen2Config
 
 from vllm.config import LoadConfig, VllmConfig
+from vllm.config.quantization import QuantizationConfigArgs
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.models.adapters import (
     _create_pooling_model_cls,
+    _get_score_quant_config,
     _load_dense_weights,
     _load_st_projector,
     _resolve_num_labels,
@@ -373,3 +378,64 @@ def test_resolve_num_labels_declared_on_text_config():
 def test_resolve_num_labels_outer_wins_when_both_declared():
     config = _composite_config(outer_labels=20, inner_labels=5)
     assert _resolve_num_labels(config, config.get_text_config()) == 20
+
+
+@pytest.mark.parametrize(
+    "scheme", ["fp8_per_tensor", "fp8_per_block", "fp8_per_channel"]
+)
+@pytest.mark.parametrize("head_dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_score_online_fp8_respects_head_dtype(scheme, head_dtype):
+    config = OnlineQuantizationConfig(QuantizationConfigArgs(linear=scheme))
+    selected = _get_score_quant_config(config, head_dtype, "score")
+    assert selected is (None if head_dtype == torch.float32 else config)
+
+
+def test_score_fp32_weights_remain_unquantized(dist_init):
+    config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"model.score": "fp8_per_tensor"})
+    )
+    assert _get_score_quant_config(config, torch.float32, "score") is config
+    selected = _get_score_quant_config(config, torch.float32, "model.score")
+    assert selected is None
+    assert config.unmatched_selections == []
+    assert config.quantized_layers == {}
+
+    score = ReplicatedLinear(
+        4,
+        1,
+        params_dtype=torch.float32,
+        quant_config=selected,
+        bias=False,
+        prefix="model.score",
+    )
+    weights = torch.arange(4, dtype=torch.float16).reshape(1, 4)
+    score.weight.weight_loader(score.weight, weights)
+    assert isinstance(score.quant_method, UnquantizedLinearMethod)
+    assert score.weight.dtype == torch.float32
+    torch.testing.assert_close(score.weight, weights.float())
+
+
+@pytest.mark.parametrize("scheme", ["mxfp8", "mxfp4", "nvfp4_weight_only"])
+def test_score_fp32_other_online_quantization_unchanged(scheme):
+    config = OnlineQuantizationConfig(QuantizationConfigArgs(linear=scheme))
+    assert _get_score_quant_config(config, torch.float32, "score") is config
+
+
+def test_score_fp32_checkpoint_and_ignored_quantization_unchanged():
+    assert _get_score_quant_config(None, torch.float32, "score") is None
+    config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(linear="fp8_per_tensor", ignore=["score"])
+    )
+    assert _get_score_quant_config(config, torch.float32, "score") is config
+    checkpoint_config = Fp8Config()
+    assert (
+        _get_score_quant_config(checkpoint_config, torch.float32, "score")
+        is checkpoint_config
+    )
+    checkpoint_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(linear="fp8_per_tensor")
+    )
+    assert (
+        _get_score_quant_config(checkpoint_config, torch.float32, "score")
+        is checkpoint_config
+    )

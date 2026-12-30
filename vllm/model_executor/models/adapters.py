@@ -26,6 +26,7 @@ from .interfaces_base import VllmModelForPooling, is_pooling_model
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
     from vllm.model_executor.layers.pooler import Pooler
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 _T = TypeVar("_T", bound=nn.Module)
 
@@ -333,6 +334,38 @@ def _resolve_num_labels(hf_config: Any, text_config: Any) -> int:
     return text_config.num_labels
 
 
+def _get_score_quant_config(
+    quant_config: "QuantizationConfig | None",
+    head_dtype: torch.dtype,
+    prefix: str,
+) -> "QuantizationConfig | None":
+    if quant_config is None or head_dtype != torch.float32:
+        return quant_config
+
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.model_executor.layers.quantization.online.fp8 import (
+        Fp8PerBlockOnlineLinearMethod,
+        Fp8PerTensorOnlineLinearMethod,
+        Fp8PtpcOnlineLinearMethod,
+    )
+
+    # Online FP8 kernels assume a model-dtype linear layer. Keep the FP32
+    # classification head in its configured dtype, without changing the backbone
+    # or checkpoint-quantized weights.
+    if isinstance(quant_config, OnlineQuantizationConfig):
+        resolved = quant_config.resolve_quant_method_cls(ReplicatedLinear, prefix)
+        if resolved is not None and resolved[-1] in (
+            Fp8PerTensorOnlineLinearMethod,
+            Fp8PerBlockOnlineLinearMethod,
+            Fp8PtpcOnlineLinearMethod,
+        ):
+            return None
+    return quant_config
+
+
 def as_seq_cls_model(cls: type[_T]) -> type[_T]:
     """Subclass an existing vLLM model to support classify and score tasks.
 
@@ -391,6 +424,10 @@ def as_seq_cls_model(cls: type[_T]) -> type[_T]:
                 else vllm_config.quant_config
             )
 
+            score_prefix = maybe_prefix(prefix, "score")
+            quant_config = _get_score_quant_config(
+                quant_config, model_config.head_dtype, score_prefix
+            )
             self.score = ReplicatedLinear(
                 model_config.get_hidden_size(),
                 _resolve_num_labels(hf_config, text_config),
@@ -398,7 +435,7 @@ def as_seq_cls_model(cls: type[_T]) -> type[_T]:
                 params_dtype=model_config.head_dtype,
                 quant_config=quant_config,
                 return_bias=False,
-                prefix=maybe_prefix(prefix, "score"),
+                prefix=score_prefix,
             )
 
             pooler_config = vllm_config.model_config.pooler_config

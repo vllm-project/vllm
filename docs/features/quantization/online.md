@@ -6,6 +6,11 @@ at load time, without needing a pre-quantized checkpoint or calibration data.
 Weights are converted during model loading and activations are dynamically
 scaled during each forward pass.
 
+For models adapted to sequence classification, `score` heads configured in FP32
+remain unquantized with online FP8 (per-tensor, per-block, and per-channel).
+Other layers continue to follow the selected scheme. Pre-quantized checkpoint
+weights are unaffected.
+
 ## Quick Start
 
 Pass a scheme name to the `quantization` parameter:
