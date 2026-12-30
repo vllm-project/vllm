@@ -2555,7 +2555,7 @@ class TestTieringOffloadingManager:
         ctx = ReqContext(req_id=f"writer-{self.manager._next_job_id()}")
         self._start_request(ctx)
         stored = [make_offload_key(f"{ctx.req_id}-{i}".encode(), 0) for i in range(5)]
-        positions, trigger = positions_for(stored), StoreTrigger.ON_COMPUTE
+        positions, trigger = positions_for(stored), StoreTrigger.ON_PREEMPTION
         output = self.manager.prepare_store(stored, positions, ctx, trigger=trigger)
         assert output is not None and output.keys_to_store == stored
         self.manager._flush_pending_promotions([_CTX.req_id], tiers=polled_tiers)
@@ -2667,9 +2667,9 @@ class TestTieringOffloadingManager:
         assert self.primary_tier.prepare_write(keys, {}, writer)
         return partial(self.primary_tier.complete_write, keys, {}, writer, False)
 
-    @pytest.mark.parametrize("claims_late", [False, True])
+    @pytest.mark.parametrize("second_job", ["on_time", "submitted_late", "claims_late"])
     def test_retry_that_loses_one_of_two_tiers_goes_on(
-        self, manager_setup, monkeypatch, claims_late
+        self, manager_setup, monkeypatch, second_job
     ):
         """The retry has a job per tier, and the one that ends first loses its
         room. The other one gets its room, so the request promotes the rest."""
@@ -2683,10 +2683,15 @@ class TestTieringOffloadingManager:
         loads: list[TransferJob] = []
         submit_load = self.secondary_tier2.submit_load
         with monkeypatch.context() as m:
-            if claims_late:
+            if second_job == "claims_late":
                 m.setattr(self.secondary_tier2, "submit_load", loads.append)
             self._commit_promotion(keys)
             release = self._fill_primary(3)
+            if second_job == "submitted_late":
+                self.manager._flush_pending_promotions(
+                    [_CTX.req_id], tiers=[self.secondary_tier1]
+                )
+                self.manager._process_finished_jobs()
             self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
         for job in loads:
@@ -2694,9 +2699,12 @@ class TestTieringOffloadingManager:
         release()
         assert self._promotes(keys)
 
-    def test_late_loss_leaves_the_queued_retry(self, manager_setup, monkeypatch):
+    @pytest.mark.parametrize("is_dropped", [False, True])
+    def test_late_loss_leaves_the_queued_retry(
+        self, manager_setup, monkeypatch, is_dropped
+    ):
         """The second job of an attempt loses its room when the retry is already
-        queued. That is still the first loss."""
+        queued, or was queued and dropped. That is still the first loss."""
         keys = to_keys(range(2))
         for tier, key in zip([self.secondary_tier1, self.secondary_tier2], keys):
             tier.chunks[key] = True
@@ -2708,11 +2716,40 @@ class TestTieringOffloadingManager:
             self._lose_promotion_room(keys)
 
         self._commit_promotion(keys)
+        if is_dropped:
+            self.manager.commit_hits((), (), _CTX)
         release = self._fill_primary(5)
         submit_load(loads[0])
         self.manager._process_finished_jobs()
         release()
         assert self._promotes(keys)
+
+    def test_losses_that_alternate_between_tiers_end_the_retries(
+        self, manager_setup, monkeypatch
+    ):
+        """Each job loses its room while a job of the other tier is in flight, so
+        two attempts always overlap. The request still promotes no more once two
+        of them are lost."""
+        keys = to_keys(range(2))
+        claims: list[Callable[[], None]] = []
+        self._start_request()
+        with monkeypatch.context() as m:
+            for tier, key in zip([self.secondary_tier1, self.secondary_tier2], keys):
+                tier.chunks[key] = True
+                submit_load = tier.submit_load
+                m.setattr(
+                    tier,
+                    "submit_load",
+                    lambda job, submit=submit_load: claims.append(partial(submit, job)),
+                )
+            for _ in range(3):
+                self._commit_promotion(keys)
+                self._simulate_on_schedule_end()
+                release = self._fill_primary(5)
+                claims.pop(0)()
+                self._simulate_on_schedule_end()
+                release()
+        assert self.manager.commit_hits(keys, positions_for(keys), _CTX) is None
 
     def test_refused_commit_leaves_the_extra_promotion(self, manager_setup):
         """A commit that is refused for room promotes nothing, so the request may

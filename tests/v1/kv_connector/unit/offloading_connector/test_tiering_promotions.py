@@ -228,7 +228,7 @@ def test_promotion_that_loses_its_room_is_planned_again():
     writer = ReqContext("writer")
     keys = [make_offload_key(bytes([i]), 0) for i in range(8)]
     positions = [BS * (i + 1) for i in range(8)]
-    trigger = StoreTrigger.ON_COMPUTE
+    trigger = StoreTrigger.ON_PREEMPTION
 
     def store_in_the_first_step(self, context):
         if writer.req_id in self._req_state:
