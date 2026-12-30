@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.benchmarks.forward import capture
 from vllm.benchmarks.forward.batch import build_batch
 from vllm.benchmarks.forward.capture import write_input_ids
 from vllm.benchmarks.forward.kv_init import touched_kv_views, zero_kv_blocks
@@ -755,6 +757,69 @@ def test_bench_forward_rejects_oversized_verify(capacity):
         match=rf"Case 'verify' needs 3 draft tokens.*supports {capacity}",
     ):
         run_case(runner, case, SimpleNamespace(), SamplingParams(), ("real", None))
+
+
+@pytest.mark.parametrize("mode", ["NONE", "PIECEWISE", "FULL"])
+def test_ranks_meet_after_the_restore(monkeypatch, mode):
+    """Ranks restore different amounts of state. If they met before the restore,
+    the timed step of some would include waiting for the others."""
+    log: list[str] = []
+    captured: list[str] = []
+    stream = SimpleNamespace(synchronize=lambda: None)
+    event = SimpleNamespace(record=lambda: log.append("event"))
+    world = SimpleNamespace(world_size=2, device_group=None, cpu_group=None)
+    view = SimpleNamespace(
+        clone=lambda: None,
+        copy_=lambda saved: log.append("restore"),
+        numel=lambda: 1,
+        element_size=lambda: 1,
+    )
+
+    @contextmanager
+    def capturing(*args):
+        start = len(log)
+        yield
+        captured[:] = log[start:]
+
+    def meet(*args, **kwargs):
+        log.append("meet")
+
+    graph = SimpleNamespace(replay=lambda: log.extend(captured), num_eager_breaks=1)
+    monkeypatch.setattr(capture, "get_world_group", lambda: world)
+    monkeypatch.setattr(
+        capture,
+        "graph_capture",
+        lambda *args: nullcontext(SimpleNamespace(stream=stream)),
+    )
+    monkeypatch.setattr(capture, "_capture_stream", lambda: None)
+    monkeypatch.setattr(capture, "_new_capture", lambda *args: graph)
+    monkeypatch.setattr(capture, "_capturing", capturing)
+    monkeypatch.setattr("vllm.benchmarks.forward.profile.profile_graph", meet)
+    monkeypatch.setattr(torch.cuda, "Event", lambda **kwargs: event)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.distributed, "all_reduce", meet)
+    monkeypatch.setattr(torch.distributed, "barrier", meet)
+
+    output = torch.ones(1, 4)
+    bench = SimpleNamespace(
+        device=torch.device("cpu"),
+        state_views=[view],
+        result={"cudagraph_mode": mode},
+        runner=SimpleNamespace(vllm_config=None),
+        drafter=None,
+        sampled=None,
+        name="step",
+        profile_prefix=None,
+        _run_model=lambda: output,
+        _real_rows=lambda tensor: tensor,
+        _time=lambda graph: graph.replay(),
+    )
+    capture.ForwardBench._capture_and_time(bench)
+
+    starts = [i for i, entry in enumerate(log) if entry == "event"][::2]
+    assert len(starts) == 4  # the first run and three replays
+    for i in starts[1:]:
+        assert log[i - 2 : i + 2] == ["restore", "meet", "event", "event"]
 
 
 def test_profile_summary():
