@@ -535,13 +535,16 @@ def _run_hf_requests(
             return_tensors="pt",
         )
         input_ids = inputs.input_ids.to(current_platform.device_type)
+        # Generation expands each prompt into n consecutive rows.
+        max_lengths_per_sequence = [
+            length for length in output_lengths for _ in range(n)
+        ]
         stopping_criteria = None
         if min(output_lengths) != max_output_len:
-            # Generation expands each prompt into n consecutive rows.
             max_lengths = torch.tensor(
-                [input_ids.shape[-1] + length for length in output_lengths],
+                [input_ids.shape[-1] + length for length in max_lengths_per_sequence],
                 device=input_ids.device,
-            ).repeat_interleave(n)
+            )
             stopping_criteria = StoppingCriteriaList(
                 [_RequestLengthCriteria(max_lengths)]
             )
@@ -571,9 +574,6 @@ def _run_hf_requests(
             output_tokens += sequences.shape[0] * (sequences.shape[1] - prompt_width)
         else:
             # Length-stopped rows can have padding before the first EOS.
-            max_lengths_per_sequence = [
-                length for length in output_lengths for _ in range(n)
-            ]
             if decoded_ids is None:
                 output_tokens += _count_hf_output_tokens(
                     sequences[:, prompt_width:].tolist(),
