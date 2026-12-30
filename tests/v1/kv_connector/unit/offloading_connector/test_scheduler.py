@@ -13136,3 +13136,27 @@ def test_scheduler_misses_cpu_fast_paths():
 
     scheduler._update_req_states(output)
     assert req_status.group_states[0].block_ids == [1, 2]
+
+
+def test_same_step_finished_requests_preserve_insertion_order():
+    """Same-step finalization calls on_request_finished in _req_status order."""
+    finished_order: list[str] = []
+
+    class _RecordingManager(CPUOffloadingManager):
+        def on_request_finished(self, req_context):
+            finished_order.append(req_context.req_id)
+            super().on_request_finished(req_context)
+
+    scheduler = _make_partial_tail_scheduler(manager=_RecordingManager(num_chunks=8))
+    req_ids = [f"req-{i}" for i in (3, 1, 4, 0, 2)]
+    reqs = [_make_real_partial_tail_request(scheduler, rid) for rid in req_ids]
+    for req in reqs:
+        req.status = RequestStatus.FINISHED_STOPPED
+
+    # Split candidates across finished_req_ids and _finished_unfinalized_req_ids.
+    scheduler._finished_unfinalized_req_ids.update({"req-4", "req-0"})
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids = {"req-2", "req-1", "req-3"}
+    scheduler.build_connector_meta(output)
+
+    assert finished_order == req_ids

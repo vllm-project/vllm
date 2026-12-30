@@ -465,6 +465,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Requests reported finished via request_finished() awaiting final
         # manager.on_request_finished() once any drain completes.
         self._finished_unfinalized_req_ids: set[ReqId] = set()
+        self._next_req_order: int = 0
 
         # block_id -> pending store job_ids. Used to track jobs that need
         # flushing in case a block is re-allocated by the KV cache manager.
@@ -1554,10 +1555,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
+        self._next_req_order += 1
         req_status = RequestOffloadState(
             config=self.config,
             req=request,
             offloading_context=RequestOffloadingContext(),
+            order=self._next_req_order,
         )
         self._req_status[request.request_id] = req_status
         try:
@@ -2701,6 +2704,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 candidates.update(previous_drains)
             if self._finished_unfinalized_req_ids:
                 candidates.update(self._finished_unfinalized_req_ids)
+            ready: list[tuple[ReqId, RequestOffloadState]] = []
             for req_id in candidates:
                 req_status = self._req_status.get(req_id)
                 if (
@@ -2712,6 +2716,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     continue
                 if req_id in self._draining_req_ids:
                     continue
+                ready.append((req_id, req_status))
+            if len(ready) > 1:
+                ready.sort(key=lambda item: item[1].order)
+            for req_id, req_status in ready:
                 req_status.finished_signaled = True
                 self._finished_unfinalized_req_ids.discard(req_id)
                 self._report_request_keys(req_status)

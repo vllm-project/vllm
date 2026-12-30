@@ -556,6 +556,9 @@ class RequestOffloadState:
     num_reported_hashes: int = 0
     last_reported_hash: BlockHash | None = None
     num_reported_boundary_keys: int = 0
+    # Monotonic insertion order in scheduler._req_status so same-step
+    # finalization preserves dict order without scanning all active requests.
+    order: int = 0
 
     def __post_init__(self) -> None:
         hashes = self.req.block_hashes
