@@ -44,6 +44,7 @@
 
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -51,10 +52,12 @@ import torch
 from torch import nn
 from transformers import BatchFeature
 from transformers.activations import GELUActivation
+from transformers.image_transforms import to_pil_image
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
@@ -82,6 +85,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_vl import KimiVLConfig, MoonViTConfig
+from vllm.transformers_utils.processors.kimi_vl import KimiVLImageProcessor
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphReplayBuffers
 
@@ -158,6 +162,13 @@ KimiVLImageInputs = KimiVLImagePixelInputs
 
 
 class KimiVLProcessingInfo(BaseProcessingInfo):
+    def get_hf_processor(self, **kwargs: object):
+        processor = super().get_hf_processor(**kwargs)
+        if self.ctx.get_mm_config().mm_device_do_normalize:
+            processor = copy(processor)
+            processor.image_processor = KimiVLImageProcessor(processor.image_processor)
+        return processor
+
     def get_hf_config(self):
         return self.ctx.get_hf_config(KimiVLConfig)
 
@@ -235,6 +246,17 @@ class KimiVLMultiModalProcessor(BaseMultiModalProcessor[KimiVLProcessingInfo]):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        # The checkpoint's remote-code image processor only accepts PIL images.
+        images: Any = hf_data.get("images")
+        if images:
+            hf_data = {**hf_data, "images": [to_pil_image(image) for image in images]}
+        return super()._call_hf_processor(hf_data, hf_kwargs)
+
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
@@ -295,6 +317,7 @@ class KimiVLForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsEncoderCudaGraph, SupportsPP
 ):
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -326,6 +349,7 @@ class KimiVLForConditionalGeneration(
             self.vision_tower = MoonVitPretrainedModel(
                 config.vision_config,
                 prefix=maybe_prefix(prefix, "vision_tower"),
+                input_norm=build_mm_input_norm(model_config, layout="bchw"),
             )
             self.multi_modal_projector = KimiVLMultiModalProjector(
                 config=config,
@@ -459,14 +483,12 @@ class KimiVLForConditionalGeneration(
             patch_size = (patch_size, patch_size)
 
         total_patches = sum(h * w for h, w in grid_hws_list)
-        in_channels = 3
-        dummy_pixel_values = torch.randn(
+        dummy_pixel_values = torch.zeros(
             total_patches,
-            in_channels,
-            patch_size[0],
-            patch_size[1],
+            3,
+            *patch_size,
             device=device,
-            dtype=dtype,
+            dtype=self.vision_tower.patch_embed.input_norm.input_dtype or dtype,
         )
 
         buffers = self.vision_tower.prepare_encoder_metadata(

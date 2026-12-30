@@ -48,7 +48,7 @@ class QuarkNVFP4(QuarkScheme):
         activation_quant_key: QuantKey | None,
     ):
         super().__init__(kNvfp4Static, activation_quant_key)
-        self.kernel = init_nvfp4_linear_kernel()
+        self.kernel = init_nvfp4_linear_kernel(activation_quant_key)
         self.group_size = 16
 
         if not isinstance(self.kernel, EmulationNvFp4LinearKernel):

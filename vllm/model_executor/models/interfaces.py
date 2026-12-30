@@ -59,7 +59,11 @@ if TYPE_CHECKING:
     )
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
     from vllm.model_executor.models.utils import WeightsMapper
-    from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
+    from vllm.multimodal.inputs import (
+        MultiModalFeatureSpec,
+        MultiModalKwargsItem,
+        PlaceholderRange,
+    )
     from vllm.multimodal.registry import _ProcessorFactories
     from vllm.sequence import IntermediateTensors
     from vllm.tasks import ScoreType
@@ -104,6 +108,8 @@ MambaStateShapes: TypeAlias = (
         tuple[int, int],
         tuple[int],
     ]
+    # Mamba2 with an 8-bit SSM state scale page and/or ReplaySSM rings.
+    | tuple[tuple[int, ...], ...]
 )
 
 
@@ -590,6 +596,8 @@ class SupportsMultiModalPruning(Protocol):
         multimodal_embeddings: Sequence[torch.Tensor],
         mrope_positions: torch.LongTensor,
         num_computed_tokens: int,
+        *,
+        multimodal_ranges: Sequence["PlaceholderRange"] | None = None,
     ) -> tuple[Sequence[torch.Tensor], Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -606,6 +614,8 @@ class SupportsMultiModalPruning(Protocol):
             mrope_positions: Existing mrope positions (3, N) for entire
                 sequence
             num_computed_tokens: A number of computed tokens so far.
+            multimodal_ranges: Full request-local placeholder ranges, one
+                per gathered embedding, including passthrough text.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,
@@ -867,11 +877,13 @@ class SupportsPP(Protocol):
         *,
         intermediate_tensors: "IntermediateTensors | None",
     ) -> "Tensor | IntermediateTensors | tuple[Tensor, list[Tensor]]":
-        """Accept [`IntermediateTensors`][vllm.sequence.IntermediateTensors] when
-        PP rank > 0.
+        """On every stage except the first, accept the previous stage's
+        [`IntermediateTensors`][vllm.sequence.IntermediateTensors].
 
-        Return [`IntermediateTensors`][vllm.sequence.IntermediateTensors] only
-        for the last PP rank.
+        On every stage except the last, return
+        [`IntermediateTensors`][vllm.sequence.IntermediateTensors] for the next stage.
+        The last stage returns the final hidden states and, when requested,
+        auxiliary hidden states.
         """
         ...
 
@@ -1195,11 +1207,14 @@ def get_mixture_of_experts_model(model: object) -> MixtureOfExperts | None:
         return model
 
     if isinstance(model, SupportsMultiModal):
+        from .utils import StageMissingLayer
+
         try:
             mm_language_model = model.get_language_model()
-            return (
-                mm_language_model if is_mixture_of_experts(mm_language_model) else None
-            )
+            if not isinstance(mm_language_model, StageMissingLayer) and (
+                is_mixture_of_experts(mm_language_model)
+            ):
+                return mm_language_model
         except NotImplementedError:
             logger.info_once("Cannot fetch language_model from MultiModal model")
             return None
@@ -1477,6 +1492,23 @@ class SupportsTranscription(Protocol):
                 f"Unsupported language: {language!r}.  Must be one of "
                 f"{list(cls.supported_languages.keys())}."
             )
+
+    @classmethod
+    def validate_transcript_mode(
+        cls, transcript_mode: str | None, model_config: "ModelConfig"
+    ) -> str | None:
+        """Validate the transcript style of a transcription request (e.g.
+        `"verbatim"` keeps fillers and repetitions, `"clean"` removes them)
+        and return the mode to use, filling in the model's default when the
+        request leaves it out. Models that support modes override this; the
+        others reject an explicit mode.
+        """
+        if transcript_mode is not None:
+            raise ValueError(
+                f"{cls.__name__} does not support transcript_mode "
+                f"(got {transcript_mode!r})."
+            )
+        return None
 
     @classmethod
     def get_speech_to_text_config(
