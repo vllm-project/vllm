@@ -9,6 +9,7 @@ import torch
 
 import vllm.v1.core.kv_cache_planning as kv_cache_planning
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from tests.config_utils import create_test_model_config
 from tests.v1.core.utils import (
     chunked_local_layer,
     full_layer,
@@ -29,6 +30,7 @@ from tests.v1.kv_connector.unit.utils import as_single_stage
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import (
     CacheConfig,
+    DeviceConfig,
     KVTransferConfig,
     ModelConfig,
     SchedulerConfig,
@@ -805,7 +807,11 @@ def test_plan_kv_cache_propagates_model_offload_geometry(monkeypatch):
         "draft.layer0": replace(layer, is_draft=True),
     }
     layer_configs = [stage0, stage0, stage1, stage1]
-    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config = VllmConfig(
+        model_config=create_test_model_config(max_model_len=512),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
     monkeypatch.setattr(
         kv_cache_planning,
@@ -836,7 +842,10 @@ def test_pipeline_stages_describe_every_stage():
     }
     # Two TP ranks per stage.
     layer_configs = [stage0, stage0, stage1, stage1]
-    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config = VllmConfig(
+        model_config=create_test_model_config(max_model_len=512),
+        device_config=DeviceConfig(device="cpu"),
+    )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
 
