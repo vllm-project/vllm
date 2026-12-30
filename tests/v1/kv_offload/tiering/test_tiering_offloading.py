@@ -5281,10 +5281,10 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager
     secondary.shutdown()
 
 
-@pytest.mark.parametrize("in_storage, target_t1_size", [(True, 0), (False, 1)])
-def test_arc_grows_t1_only_for_a_recompute(manager_lock, in_storage, target_t1_size):
-    """An evicted chunk that comes back is a second use and goes to T2. Only one
-    that was computed again asks for a larger T1."""
+@pytest.mark.parametrize("in_storage, target_t1_size", [(True, 0.25), (False, 1)])
+def test_arc_grows_t1_less_for_a_read(manager_lock, in_storage, target_t1_size):
+    """An evicted chunk that comes back is a second use and goes to T2. One that
+    storage returned asks for a smaller change of T1 than one computed again."""
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=2, mmap_region=_mock_mmap_region(2), cache_policy="arc"
     )
