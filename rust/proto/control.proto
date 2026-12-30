@@ -82,16 +82,6 @@ message KvCacheLayout {
   // Maximum drafts scheduled per request after applying the engine's draft policy.
   uint32 scheduled_spec_tokens = 5;
   bool partial_hash_hits = 6;
-  // Present only when full-width event hashes support prefix lookup.
-  KvEventLookup event_lookup = 7;
-}
-
-message KvEventLookup {
-  string hash_algorithm = 1;
-  bytes root_hash = 2;
-  string kv_connector = 3;
-  // Optional public parameters supplied by the connector.
-  optional string connector_metadata_json = 4;
 }
 
 message KvCacheGroup {

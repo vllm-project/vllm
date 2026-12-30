@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import deepcopy
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -14,21 +13,18 @@ from tests.v1.kv_connector.unit.utils import make_kv_cache_config, set_mtp_confi
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
-    KVEventsConfig,
     KVTransferConfig,
     ParallelConfig,
     SpeculativeConfig,
     VllmConfig,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.sched.prefix_lm_scheduler import PrefixLMScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
 )
-from vllm.v1.engine import PrefixHashConfig
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.kv_cache_layout import get_kv_cache_layout
 from vllm.v1.executor.abstract import Executor
@@ -170,41 +166,30 @@ def test_kv_cache_group_metadata_uses_effective_dcp_block_sizes() -> None:
     "mode,lookahead,scheduled",
     [
         ("full", 0, 0),
-        ("no_events", 0, 3),
-        ("custom", 0, 0),
         ("window", 0, 0),
         ("draft", 0, 0),
         ("ngram", 0, 3),
         ("mtp", 3, 3),
         ("skip", 1, 0),
-        ("skip_ngram", 0, 0),
     ],
 )
-def test_kv_cache_layout(mode, lookahead, scheduled, monkeypatch, request):
-    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "0")
-    skip = mode.startswith("skip")
+def test_kv_cache_layout_without_events(mode, lookahead, scheduled, request):
+    skip = mode == "skip"
     window = mode in ("window", "draft")
     transfer = None
     if skip:
         transfer = KVTransferConfig(
             kv_connector="MooncakeConnector",
             kv_role="kv_producer",
-            kv_connector_extra_config={"mamba_checkpoint_backoff": True},
         )
     config = create_test_vllm_config(
         kv_transfer_config=transfer,
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=True),
-        kv_events_config=(
-            None
-            if mode == "no_events"
-            else KVEventsConfig(enable_kv_cache_events=True, publisher="null")
-        ),
     )
-    if mode.endswith("ngram") or mode == "no_events":
+    if mode == "ngram":
         config.speculative_config = SpeculativeConfig(
             model="ngram",
             num_speculative_tokens=3,
-            prefill_skip_draft_verification=skip,
         )
     elif mode in ("mtp", "skip"):
         set_mtp_config(config, num_lookahead=lookahead)
@@ -226,12 +211,10 @@ def test_kv_cache_layout(mode, lookahead, scheduled, monkeypatch, request):
         )
     kv.hash_block_size = 16
     config.cache_config.num_gpu_blocks = kv.num_blocks
-    cls = PrefixLMScheduler if mode == "custom" else Scheduler
-    scheduler = cls(config, kv, StructuredOutputManager(config), block_size=16)
+    scheduler = Scheduler(config, kv, StructuredOutputManager(config), block_size=16)
     request.addfinalizer(scheduler.shutdown)
 
-    prefix = PrefixHashConfig("sha256", 16, bytes(32), lookahead)
-    layout = get_kv_cache_layout(scheduler, prefix)
+    layout = get_kv_cache_layout(scheduler)
     assert layout is not None
     assert layout["hash_block_size"] == 16
     assert layout["hash_lookahead_tokens"] == lookahead
@@ -240,19 +223,3 @@ def test_kv_cache_layout(mode, lookahead, scheduled, monkeypatch, request):
         assert layout["windows"] == [None, (31, mode == "draft")]
     else:
         assert layout["windows"] == [None] * len(kv.kv_cache_groups)
-    if skip:
-        assert layout["event_metadata"]["prefill_backoff"] == {
-            "min_tokens": lookahead,
-            "checkpoint_alignment_tokens": 16 if lookahead else None,
-        }
-    elif mode in ("custom", "no_events"):
-        assert layout["event_metadata"] is None
-    else:
-        assert layout["event_metadata"] == {}
-
-    without_events = dict(layout, event_metadata=None)
-    assert get_kv_cache_layout(scheduler, None) == without_events
-    mismatch = replace(prefix, num_lookahead_tokens=7)
-    assert get_kv_cache_layout(scheduler, mismatch) == without_events
-    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
-    assert get_kv_cache_layout(scheduler, prefix) == without_events

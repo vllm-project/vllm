@@ -3962,7 +3962,6 @@ async fn control_aggregates_multi_engine_capacity() {
                 scheduled_spec_tokens: 3,
                 partial_hash_hits: false,
                 windows: vec![Some((33, true))],
-                event_metadata: None,
             });
         }
 
@@ -4034,7 +4033,6 @@ async fn control_aggregates_multi_engine_capacity() {
             assert_eq!(layout.scheduled_spec_tokens, 3);
             assert_eq!(layout.groups[0].window_reach, Some(33));
             assert!(layout.groups[0].draft_window);
-            assert!(layout.event_lookup.is_none());
         }
         let rl = server.rl_capabilities.expect("RL capabilities");
         assert!(!rl.weight_transfer_enabled);

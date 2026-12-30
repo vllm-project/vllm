@@ -664,7 +664,6 @@ ready_response = EngineCoreReadyResponse(
         "scheduled_spec_tokens": 0,
         "partial_hash_hits": True,
         "windows": [(31, True)],
-        "event_metadata": None,
     },
     vllm_config={
         "model_config": {"model": "test-model", "max_model_len": 32768},

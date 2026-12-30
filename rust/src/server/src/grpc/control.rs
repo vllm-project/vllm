@@ -239,12 +239,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         use prost::Message as _;
         const MAX_SIZE: usize = 4 * 1024 * 1024;
         if info.encoded_len() > MAX_SIZE {
-            for lookup in info.kv_cache_layouts.iter_mut().filter_map(|l| l.event_lookup.as_mut()) {
-                lookup.connector_metadata_json = None;
-            }
-            if info.encoded_len() > MAX_SIZE {
-                info.kv_cache_layouts.clear();
-            }
+            info.kv_cache_layouts.clear();
         }
         Ok(Response::new(info))
     }
@@ -626,30 +621,6 @@ fn kv_cache_layout(engine: &EngineCoreReadyResponse) -> Option<pb::KvCacheLayout
         hash_lookahead_tokens: layout.hash_lookahead_tokens,
         scheduled_spec_tokens: layout.scheduled_spec_tokens,
         partial_hash_hits: layout.partial_hash_hits,
-        event_lookup: layout.event_metadata.as_ref().and_then(|meta| event_lookup(engine, meta)),
-    })
-}
-
-fn event_lookup(engine: &EngineCoreReadyResponse, meta: &JsonValue) -> Option<pb::KvEventLookup> {
-    let events = engine.kv_events_config.as_ref()?;
-    let prefix = engine.prefix_hash_config.as_ref()?;
-    // Do not disclose the private root used by non-cryptographic hashes.
-    if !events.enable_kv_cache_events
-        || events.publisher != "zmq"
-        || !matches!(prefix.hash_algo.as_str(), "sha256" | "sha256_cbor")
-        || prefix.none_hash.0.len() != 32
-    {
-        return None;
-    }
-    Some(pb::KvEventLookup {
-        hash_algorithm: prefix.hash_algo.clone(),
-        root_hash: prefix.none_hash.0.clone(),
-        kv_connector: match engine.kv_connectors.as_slice() {
-            [] => String::new(),
-            [name] => name.clone(),
-            _ => return None,
-        },
-        connector_metadata_json: (!meta.as_object()?.is_empty()).then(|| meta.to_string()),
     })
 }
 

@@ -81,8 +81,6 @@ pub struct KvCacheLayout {
     pub partial_hash_hits: bool,
     /// (Reach in tokens, draft-only window) per cache group.
     pub windows: Vec<Option<(u32, bool)>>,
-    /// None disables event lookup. An empty object needs no connector parameters.
-    pub event_metadata: Option<serde_json::Value>,
 }
 
 /// Post-initialization configuration sent from each engine on the input socket
