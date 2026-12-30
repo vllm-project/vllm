@@ -419,6 +419,11 @@ class CPUOffloadingManager(OffloadingManager):
         """Chunks allocatable now: free plus idle (evictable) cached chunks."""
         return self._get_num_free_chunks() + self._num_evictable_cache_chunks
 
+    def get_num_usable_chunks(self) -> int:
+        """Total chunk capacity excluding quarantined and reset-held chunks."""
+        num_reset_held = sum(len(chunks) for chunks in self._reset_held_chunks.values())
+        return self._num_chunks - len(self._quarantined_chunk_ids) - num_reset_held
+
     def is_evictable(self, key: OffloadKey) -> bool | None:
         chunk = self._policy.get(key)
         if chunk is None:

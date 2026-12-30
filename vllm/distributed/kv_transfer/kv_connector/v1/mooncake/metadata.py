@@ -7,6 +7,9 @@ from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    TransferJob,
+)
 
 ReqId = str  # Internal scheduler request ID
 TransferId = str  # KV transfer coordination ID (shared by P/D)
@@ -38,6 +41,13 @@ class PullReqMeta:
     # A failure is sticky; still settle later peer results before releasing
     # destination blocks to prevent write-after-free from delayed peer writes.
     failed: bool = False
+    # RD2H only: stage-1 pull job id and exact producer block indices. Pulls
+    # with a job id settle via RD2H worker metadata, never finished_recving.
+    rd2h_job_id: int | None = None
+    src_block_indices: list[list[int]] | None = None
+    # True when a stage-1 pull fails with unknown remote write state (e.g.
+    # disconnect/timeout after send); triggers host chunk quarantine.
+    fatal: bool = False
     num_external_tokens: int = 0
 
 
@@ -71,6 +81,18 @@ class LeaseHeartbeat:
     transfer_ids: list[TransferId]
 
 
+@dataclass(slots=True)
+class MooncakeRD2HMetadata:
+    """Scheduler -> worker RD2H work for one engine step."""
+
+    pulls: dict[EngineId, dict[ReqId, PullReqMeta]] = field(default_factory=dict)
+    h2d_jobs: dict[int, TransferJob] = field(default_factory=dict)
+    failed_loads: set[ReqId] = field(default_factory=set)
+
+    def is_empty(self) -> bool:
+        return not (self.pulls or self.h2d_jobs or self.failed_loads)
+
+
 class MooncakeConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         # Use (engine_id, dp_rank) to group reqs with same dp.
@@ -86,6 +108,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.kv_checksums: dict[ReqId, bytes] = {}
         # D side: lease renewals to send this step, by remote P engine.
         self.lease_heartbeats: dict[EngineId, LeaseHeartbeat] = {}
+        # RD2H pulls into host DRAM and stage-2 host-to-device loads.
+        self.rd2h = MooncakeRD2HMetadata()
         self.requests: tuple[PushReqMeta, ...] = ()
         self.aborted_reqs: dict[ReqId, TransferId] = {}
         self.finished_req_ids: set[str] = set()
