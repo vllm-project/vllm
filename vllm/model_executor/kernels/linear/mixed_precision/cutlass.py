@@ -20,6 +20,8 @@ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
 
 class CutlassW4A8LinearKernel(MPLinearKernel):
+    backend = "cutlass"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # dynamic per-tok fp8 activation quantization

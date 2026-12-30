@@ -4,22 +4,28 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES, Apache-2.0.
 """DeepSeek-V4.1 shifted mHC boundary for decode-size batches (CuTe DSL).
 
-The hidden dimension is split into 16 slices. For every token, a slice's CTA updates its
-part of the residual stream, collapses it with the lagged pre-mix, and multiplies the
-updated residual with its slice of the mixer weight on BF16 tensor cores. The weight is
-rounded to TF32 and split into BF16 high and low parts that sum to it exactly
-(`prepare_boundary_weight`), so every product equals the TF32 product of DeepGEMM's
-Mega mHC. A 16-CTA cluster owns a tile of tokens and its CTAs push their partial mixes
-and sums of squares to the CTA that owns the token through distributed shared memory.
+The hidden dimension is split into one slice per CTA of a cluster (`BoundaryLayout`:
+16 on SM100 and on SM90 GPUs that launch 16-CTA clusters, else 8). For every token, a
+slice's CTA updates its part of the residual stream, collapses it with the lagged
+pre-mix, and multiplies the updated residual with its slice of the mixer weight on
+BF16 tensor cores. The weight is rounded to TF32 and split into BF16 high and low parts
+that sum to it exactly (`prepare_boundary_weight`), so every product equals the TF32
+product of DeepGEMM's Mega mHC. A cluster owns a tile of tokens and its CTAs push their
+partial mixes and sums of squares to the CTA that owns the token through distributed
+shared memory. SM90 runs the same kernel with each packed FP32 pair of the elementwise
+passes as two scalar operations of the same rounding (packed FP32 arithmetic is
+SM100's).
 
 The weight fragments stream from global memory (L2) straight into the mma operands
 instead of being staged in shared memory, so a CTA needs at most ~110 KB of shared
 memory and two CTAs share an SM: 14 clusters are co-resident on GB300 and up to
-`MAX_TOKENS` tokens run in one wave of one kernel. Every reduction runs in a fixed
-order, so results are deterministic.
+`BoundaryLayout.max_tokens` tokens run in one wave of one kernel. Every reduction runs
+in a fixed order, so results are deterministic.
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cache
 
 import cutlass
 import cutlass.cute as cute
@@ -30,31 +36,101 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
 from vllm.cute_utils.cvt import fp32x2_to_bf16x2
+from vllm.platforms import current_platform
 
-CLUSTER = 16
 # Two CTAs of 320 threads (96 registers each) and at most ~110 KB of shared memory share
-# an SM; 14 such 16-CTA clusters are co-resident on GB300.
+# an SM.
 THREADS = 320
 CTAS_PER_SM = 2
 MMA_WARPS = 10
-CLUSTERS = 14
 MULT = 4
 MIXES = 24
 # floats per pushed token partial: 24 mixes, sum of squares of residual_cur, padding
 RECV = 28
-TILE = 24
-MAX_TOKENS = CLUSTERS * TILE
-# Tokens per cluster: a batch takes ceil(tokens / CLUSTERS).
-TILES = tuple(range(1, TILE + 1))
 # k16 steps of weight fragments each MMA warp keeps in flight.
 PREFETCH = 4
-# Per tile, measured on GB300: (one 8-wide chunk per thread in every elementwise pass,
-# the first cluster prefetches the weight into L2 at the start).
+# Per tile of a 16-CTA cluster, measured on GB300: (one 8-wide chunk per thread in every
+# elementwise pass, the first cluster prefetches the weight into L2 at the start).
 _TILE_CONFIG = {
     **{tile: (True, False) for tile in (9, 10, 11, 12, 13, 14, 17, 18, 19, 21, 23)},
     16: (False, True),
     22: (False, True),
 }
+
+
+@dataclass(frozen=True)
+class BoundaryLayout:
+    """`cluster` CTAs split the hidden size, a cluster takes up to `tile` tokens, and
+    `clusters` clusters are co-resident, so up to `max_tokens` run in one wave."""
+
+    cluster: int
+    tile: int
+    clusters: int
+
+    @property
+    def max_tokens(self) -> int:
+        return self.clusters * self.tile
+
+
+# 14 such clusters are co-resident on GB300.
+_SM100_LAYOUT = BoundaryLayout(cluster=16, tile=24, clusters=14)
+# (cluster, tile) in order of preference on SM90. H100 launches the 16-CTA clusters; an
+# H20 launches clusters of this CTA of at most 12 CTAs and takes 8-CTA ones. A CTA owns
+# at most 2 tokens of a tile (warp 0 runs 16 lanes per owned token), and with 8 CTAs a
+# tile of 16 tokens no longer fits two CTAs' shared memory on an SM.
+_SM90_LAYOUTS = ((16, 24), (8, 12))
+
+
+def _co_resident_clusters(cluster: int, smem_bytes: int) -> int:
+    """Clusters of `cluster` CTAs of this kernel's block size and `smem_bytes` of shared
+    memory that the current SM90 device keeps co-resident; 0 where it cannot launch
+    such a cluster."""
+    from cuda.bindings import driver
+
+    torch.accelerator.synchronize()  # a current context for the driver calls
+    err, module = driver.cuModuleLoadData(
+        b".version 8.0\n.target sm_90a\n.address_size 64\n"
+        b".visible .entry k() { ret; }\n"
+    )
+    assert err == driver.CUresult.CUDA_SUCCESS, err
+    try:
+        err, func = driver.cuModuleGetFunction(module, b"k")
+        assert err == driver.CUresult.CUDA_SUCCESS, err
+        attr = driver.CUfunction_attribute
+        for a, v in (
+            (attr.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_bytes),
+            (attr.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1),
+        ):
+            (err,) = driver.cuFuncSetAttribute(func, a, v)
+            assert err == driver.CUresult.CUDA_SUCCESS, err
+        config = driver.CUlaunchConfig()
+        config.gridDimX, config.gridDimY, config.gridDimZ = cluster, 1, 1
+        config.blockDimX, config.blockDimY, config.blockDimZ = THREADS, 1, 1
+        config.sharedMemBytes = smem_bytes
+        dim = driver.CUlaunchAttribute()
+        dim.id = driver.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+        dim.value.clusterDim.x = cluster
+        dim.value.clusterDim.y = dim.value.clusterDim.z = 1
+        config.attrs, config.numAttrs = [dim], 1
+        err, clusters = driver.cuOccupancyMaxActiveClusters(func, config)
+        return clusters if err == driver.CUresult.CUDA_SUCCESS else 0
+    finally:
+        driver.cuModuleUnload(module)
+
+
+@cache
+def boundary_layout(hidden: int) -> BoundaryLayout | None:
+    """The cluster shape of the boundary for `hidden` on the current device, or None
+    where SM90 launches none of `_SM90_LAYOUTS`."""
+    if not current_platform.is_device_capability(90):
+        return _SM100_LAYOUT
+    for cluster, tile in _SM90_LAYOUTS:
+        smem = MhcBoundaryKernel(hidden, 1, tile, cluster).smem_bytes
+        clusters = _co_resident_clusters(cluster, smem)
+        if clusters > 0:
+            return BoundaryLayout(cluster, tile, clusters)
+    return None
+
 
 _ATT = llvm.AsmDialect.AD_ATT
 
@@ -351,6 +427,52 @@ def rcp(x, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def mul_f32(a, b, ftz, *, loc=None, ip=None):
+    op = "mul.rn.ftz.f32" if ftz else "mul.rn.f32"
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(a), Float32(b)],
+            f"{op} $0, $1, $2;",
+            "=f,f,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def fma_f32(a, b, c, ftz, *, loc=None, ip=None):
+    op = "fma.rn.ftz.f32" if ftz else "fma.rn.f32"
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(a), Float32(b), Float32(c)],
+            f"{op} $0, $1, $2, $3;",
+            "=f,f,f,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def mul2(a, b, packed, ftz=None):
+    """`a * b` elementwise over FP32 pairs: one packed op on SM100, two on SM90."""
+    if packed:
+        return cute.arch.mul_packed_f32x2(a, b, ftz=ftz)
+    return mul_f32(a[0], b[0], ftz), mul_f32(a[1], b[1], ftz)
+
+
+def fma2(a, b, c, packed, ftz=None):
+    """`a * b + c` elementwise over FP32 pairs: one packed op on SM100, two on SM90."""
+    if packed:
+        return cute.arch.fma_packed_f32x2(a, b, c, ftz=ftz)
+    return fma_f32(a[0], b[0], c[0], ftz), fma_f32(a[1], b[1], c[1], ftz)
+
+
+@dsl_user_op
 def bf16x2_lo(word, *, loc=None, ip=None):
     return Float32(
         llvm.bitcast(
@@ -378,7 +500,7 @@ def sigmoid(v):
     return rcp(cute.arch.fmin(Float32(1.0) + cute.math.exp(-v), Float32(2.0**126)))
 
 
-def residual_update(pw, cm, xw, rw):
+def residual_update(pw, cm, xw, rw, packed):
     """BF16 pairs of `bf16(post[s] * x + sum_j comb[j][s] * residual[j])` for 8 hidden
     elements per stream `s`, `mhc_fused_hc`'s flush-to-zero FMA chain."""
     xf = [(bf16x2_lo(xw[p]), bf16x2_hi(xw[p])) for p in range(4)]
@@ -390,17 +512,15 @@ def residual_update(pw, cm, xw, rw):
     for s in range(MULT):
         words = []
         for p in range(4):
-            nu = cute.arch.mul_packed_f32x2((pw[s], pw[s]), xf[p], ftz=True)
+            nu = mul2((pw[s], pw[s]), xf[p], packed, ftz=True)
             for j in range(MULT):
-                nu = cute.arch.fma_packed_f32x2(
-                    (cm[j][s], cm[j][s]), rf[j][p], nu, ftz=True
-                )
+                nu = fma2((cm[j][s], cm[j][s]), rf[j][p], nu, packed, ftz=True)
             words.append(fp32x2_to_bf16x2(nu[0], nu[1]))
         cur.append(words)
     return cur
 
 
-def lagged_collapse(cur, pre, ssq_rc, ssq_li):
+def lagged_collapse(cur, pre, ssq_rc, ssq_li, packed):
     """BF16 pairs of `li = bf16(sum_j pre[j] * residual_cur[j])` for 8 hidden
     elements, with the running sums of squares of residual_cur and li."""
     li = []
@@ -408,18 +528,18 @@ def lagged_collapse(cur, pre, ssq_rc, ssq_li):
         acc = (Float32(0.0), Float32(0.0))
         for j in range(MULT):
             v = (bf16x2_lo(cur[j][p]), bf16x2_hi(cur[j][p]))
-            ssq_rc = cute.arch.fma_packed_f32x2(v, v, ssq_rc)
-            acc = cute.arch.fma_packed_f32x2((pre[j], pre[j]), v, acc)
+            ssq_rc = fma2(v, v, ssq_rc, packed)
+            acc = fma2((pre[j], pre[j]), v, acc, packed)
         word = fp32x2_to_bf16x2(acc[0], acc[1])
         li.append(word)
         v = (bf16x2_lo(word), bf16x2_hi(word))
-        ssq_li = cute.arch.fma_packed_f32x2(v, v, ssq_li)
+        ssq_li = fma2(v, v, ssq_li, packed)
     return li, ssq_rc, ssq_li
 
 
 class MhcBoundaryKernel:
-    """`tile` (at most `TILE`) tokens per 16-CTA cluster; CTA `r` owns hidden `[r
-    * slice, (r + 1) * slice)`.
+    """`tile` tokens per `cluster`-CTA cluster; CTA `r` owns hidden `[r * slice, (r + 1)
+    * slice)`.
 
     Mixer GEMM per CTA: `[48, K slice] x [K slice, tokens]` with rows 0-23 the high
     and rows 24-47 the low BF16 part of the weight. Warp `w < MMA_WARPS` takes the k16
@@ -427,12 +547,17 @@ class MhcBoundaryKernel:
     global memory `PREFETCH` steps ahead.
     """
 
-    def __init__(self, hidden: int, sinkhorn_iters: int, tile: int):
+    def __init__(self, hidden: int, sinkhorn_iters: int, tile: int, cluster: int):
+        assert tile <= 2 * cluster
         self.tile = tile
+        self.cluster = cluster
         self.hidden = hidden
+        self.packed_f32x2 = not current_platform.is_device_capability(90)
         self.sinkhorn_iters = sinkhorn_iters
-        one_chunk, self.l2_prefetch = _TILE_CONFIG.get(tile, (False, False))
-        self.slice = hidden // CLUSTER
+        one_chunk, self.l2_prefetch = (
+            _TILE_CONFIG.get(tile, (False, False)) if cluster == 16 else (False, False)
+        )
+        self.slice = hidden // self.cluster
         self.chunks = self.slice // 8
         self.parts = self.chunks // 2  # threads per token at two 8-wide chunks each
         self.k_steps = MULT * self.slice // 16
@@ -441,8 +566,8 @@ class MhcBoundaryKernel:
         # padded token columns of the per-warp partials
         self.cols = 40 if tile > 16 else 24
         self.owned = (
-            self.tile + CLUSTER - 1
-        ) // CLUSTER  # at most 2: warp 0 runs 16 lanes per owned token
+            self.tile + self.cluster - 1
+        ) // self.cluster  # at most 2: warp 0 runs 16 lanes per owned token
         self.li_words = (self.tile + 3) // 4 * 4
         # Elementwise passes (first token, tokens, 8-wide chunks per thread). A pass
         # gives each thread one chunk when its tokens fit (2 * parts threads each),
@@ -484,8 +609,8 @@ class MhcBoundaryKernel:
         self.o_pli = take(self.tile * 2 * self.parts * 4)
         self.o_cta = take(self.tile * RECV * 4)
         self.o_cli = take(self.li_words * 4)
-        self.o_rmix = take(self.owned * CLUSTER * RECV * 4)
-        self.o_rli = take(CLUSTER * self.li_words * 4)
+        self.o_rmix = take(self.owned * self.cluster * RECV * 4)
+        self.o_rli = take(self.cluster * self.li_words * 4)
         self.o_tot = take(2 * RECV * 4)
         self.o_rows = take(2 * MULT * MULT * 4)
         self.o_rstd = take(self.li_words * 4)
@@ -496,8 +621,8 @@ class MhcBoundaryKernel:
         self.smem_bytes = off
 
     @staticmethod
-    def supports(hidden: int, hc_mult: int) -> bool:
-        slice_ = hidden // CLUSTER
+    def supports(hidden: int, hc_mult: int, cluster: int) -> bool:
+        slice_ = hidden // cluster
         return (
             hc_mult == MULT
             and hidden % 512 == 0
@@ -550,9 +675,9 @@ class MhcBoundaryKernel:
             post_mult,
             norm_eps,
         ).launch(
-            grid=[tiles * CLUSTER, 1, 1],
+            grid=[tiles * self.cluster, 1, 1],
             block=[THREADS, 1, 1],
-            cluster=[CLUSTER, 1, 1],
+            cluster=[self.cluster, 1, 1],
             stream=stream,
             use_pdl=True,
             min_blocks_per_mp=CTAS_PER_SM,
@@ -589,8 +714,8 @@ class MhcBoundaryKernel:
         PARTS = self.parts
         tid = cute.arch.thread_idx()[0]
         bid = cute.arch.block_idx()[0]
-        rank = bid % CLUSTER
-        t0 = (bid // CLUSTER) * self.tile
+        rank = bid % self.cluster
+        t0 = (bid // self.cluster) * self.tile
         valid = cutlass.min(self.tile, residual.shape[0] - t0)
         p0 = self.passes[0][1]
         staged = self.staged
@@ -604,7 +729,7 @@ class MhcBoundaryKernel:
         bar_in = sbase + self.o_bar
         bar_x = bar_in + 8
         hslice = Int64(rank * S)
-        owned_here = (self.tile - rank + CLUSTER - 1) // CLUSTER
+        owned_here = (self.tile - rank + self.cluster - 1) // self.cluster
         # this CTA's fragments of the stacked mixer: [k16 step][3 m tiles][32 lanes][4]
         g_frag = weight.iterator.toint() + Int64(rank) * self.k_steps * 1536
 
@@ -616,7 +741,8 @@ class MhcBoundaryKernel:
                 bar_in, cutlass.max(valid - p0, 0) * ((MULT + 1) * S * 2 + 24 * 4)
             )
             mbar_expect_tx(
-                bar_x, owned_here * CLUSTER * RECV * 4 + CLUSTER * self.li_words * 4
+                bar_x,
+                owned_here * self.cluster * RECV * 4 + self.cluster * self.li_words * 4,
             )
         cute.arch.sync_threads()
         # Peers push into bar_x: every CTA's barriers must be initialized before the
@@ -631,7 +757,7 @@ class MhcBoundaryKernel:
             else:
                 sts_f32(s_hcw + i * 4, ldg_f32(base.iterator.toint() + (i - 3) * 4))
         # At some tiles the first cluster warms L2 with every slice's fragments.
-        prefetchers = CLUSTER if self.l2_prefetch else 0
+        prefetchers = self.cluster if self.l2_prefetch else 0
         if (tid < MMA_WARPS) & (bid < prefetchers):
             bulk_prefetch_l2(
                 g_frag + tid * self.steps_per_warp * 1536,
@@ -728,7 +854,7 @@ class MhcBoundaryKernel:
                     r_addr = (
                         s_r + t * self.r_row + (c // 4) * self.r_chunk + (c % 4) * 4
                     )
-                    cur = residual_update(pw, cm, xws[ci_], rws[ci_])
+                    cur = residual_update(pw, cm, xws[ci_], rws[ci_], self.packed_f32x2)
                     for s in cutlass.range_constexpr(MULT):
                         stg_v4_u32(
                             residual_out.iterator.toint()
@@ -742,7 +868,9 @@ class MhcBoundaryKernel:
                             sts_u32(
                                 r_addr + (2 * s + w // 2) * 32 + (w % 2) * 16, cur[s][w]
                             )
-                    li, ssq_rc, ssq_li = lagged_collapse(cur, pre, ssq_rc, ssq_li)
+                    li, ssq_rc, ssq_li = lagged_collapse(
+                        cur, pre, ssq_rc, ssq_li, self.packed_f32x2
+                    )
                     sts_v4_u32(s_x + t * self.x_row + c * 16, li)
                 slot = (part * self.tile + t) * 4
                 sts_f32(sbase + self.o_prc + slot, ssq_rc[0] + ssq_rc[1])
@@ -844,8 +972,8 @@ class MhcBoundaryKernel:
                     sts_f32(s_cli + tt * 4, v)
         cute.arch.sync_threads()
 
-        # ---- push token t's partial to its owner (rank t % 16, slot t // 16) and the
-        # li sums to all
+        # ---- push token t's partial to its owner (rank t % cluster, slot t // cluster)
+        # and the li sums to all
         cute.arch.cluster_wait()
         quads = RECV // 4
         li_quads = self.li_words // 4
@@ -855,12 +983,15 @@ class MhcBoundaryKernel:
             dst = (
                 sbase
                 + self.o_rmix
-                + (((tt // CLUSTER) * CLUSTER + rank) * RECV + j * 4) * 4
+                + (((tt // self.cluster) * self.cluster + rank) * RECV + j * 4) * 4
             )
             st_async_v4(
-                dst, lds_v4_u32(s_cta + (tt * RECV + j * 4) * 4), bar_x, tt % CLUSTER
+                dst,
+                lds_v4_u32(s_cta + (tt * RECV + j * 4) * 4),
+                bar_x,
+                tt % self.cluster,
             )
-        elif tid < self.tile * quads + CLUSTER * li_quads:
+        elif tid < self.tile * quads + self.cluster * li_quads:
             i = tid - self.tile * quads
             j = i % li_quads
             dst = sbase + self.o_rli + (rank * self.li_words + j * 4) * 4
@@ -876,10 +1007,10 @@ class MhcBoundaryKernel:
         if tid < self.tile:
             parts = [
                 lds_f32(sbase + self.o_rli + (p * self.li_words + tid) * 4)
-                for p in range(CLUSTER)
+                for p in range(self.cluster)
             ]
             v = Float32(0.0)
-            for p in cutlass.range_constexpr(CLUSTER):
+            for p in cutlass.range_constexpr(self.cluster):
                 v = v + parts[p]
             sts_f32(s_rstd + tid * 4, cute.math.rsqrt(v / Float32(H) + norm_eps))
         item = tid - 32
@@ -887,11 +1018,11 @@ class MhcBoundaryKernel:
             o = item // 25
             vi = item % 25
             parts = [
-                lds_f32(sbase + self.o_rmix + ((o * CLUSTER + p) * RECV + vi) * 4)
-                for p in range(CLUSTER)
+                lds_f32(sbase + self.o_rmix + ((o * self.cluster + p) * RECV + vi) * 4)
+                for p in range(self.cluster)
             ]
             v = Float32(0.0)
-            for p in cutlass.range_constexpr(CLUSTER):
+            for p in cutlass.range_constexpr(self.cluster):
                 v = v + parts[p]
             sts_f32(s_tot + (o * RECV + vi) * 4, v)
         cute.arch.sync_threads()
@@ -902,7 +1033,7 @@ class MhcBoundaryKernel:
                 s_tot + (lane // 16) * RECV * 4,
                 s_hcw,
                 sbase + self.o_rows + (lane // 16) * 64,
-                rank + (lane // 16) * CLUSTER,
+                rank + (lane // 16) * self.cluster,
                 lane % 16,
                 t0,
                 valid,
@@ -1053,14 +1184,27 @@ class MhcBoundaryKernel:
         return out
 
 
+def supports_boundary(hidden: int, hc_mult: int) -> bool:
+    """Whether the boundary runs at `hidden` and `hc_mult` on the current device."""
+    if hc_mult != MULT or hidden % 512:
+        return False
+    layout = boundary_layout(hidden)
+    return layout is not None and MhcBoundaryKernel.supports(
+        hidden, hc_mult, layout.cluster
+    )
+
+
 def boundary_weight_shape(hidden: int) -> tuple[int, int, int, int, int]:
     """Shape of `prepare_boundary_weight`'s int32 fragments for `hidden`."""
-    return (CLUSTER, MULT * (hidden // CLUSTER) // 16, 3, 32, 4)
+    layout = boundary_layout(hidden)
+    assert layout is not None
+    cluster = layout.cluster
+    return (cluster, MULT * (hidden // cluster) // 16, 3, 32, 4)
 
 
 def prepare_boundary_weight(fn: torch.Tensor) -> torch.Tensor:
-    """`fn [24, 4 * hidden]` -> int32 mma A fragments `[16 slices, k16 steps, 3 m16
-    tiles, 32 lanes, 4]`.
+    """`fn [24, 4 * hidden]` -> int32 mma A fragments `[cluster slices, k16 steps, 3
+    m16 tiles, 32 lanes, 4]`.
 
     The weight is rounded to TF32 (nearest, ties away, as the TF32 tensor-core path) and
     split into BF16 high and low parts whose sum is exact; the 4 words of (m tile, lane)
@@ -1071,14 +1215,17 @@ def prepare_boundary_weight(fn: torch.Tensor) -> torch.Tensor:
     (kb % 2) + {0, 1}` and `+ {2, 3}` of the chunk.
     """
     hidden = fn.shape[1] // MULT
-    S = hidden // CLUSTER
+    layout = boundary_layout(hidden)
+    assert layout is not None
+    cluster = layout.cluster
+    S = hidden // cluster
     bits = fn.contiguous().view(torch.int32)
     rounded = ((bits + 0x1000) & -0x2000).view(torch.float32)
     hi = rounded.to(torch.bfloat16)
     lo = (rounded - hi.float()).to(torch.bfloat16)
     pairs = torch.cat([hi, lo]).view(torch.int32)
     dev = fn.device
-    rank = torch.arange(CLUSTER, device=dev).view(-1, 1, 1, 1)
+    rank = torch.arange(cluster, device=dev).view(-1, 1, 1, 1)
     kk = torch.arange(MULT * S // 16, device=dev).view(1, -1, 1, 1)
     lane = torch.arange(32, device=dev).view(1, 1, -1, 1)
     g, q = lane // 4, lane % 4
@@ -1091,13 +1238,13 @@ def prepare_boundary_weight(fn: torch.Tensor) -> torch.Tensor:
         1, 1, 1, -1
     )
     frags = pairs[rows + g, (base + upper) // 2]
-    return frags.view(CLUSTER, MULT * S // 16, 32, 3, 4).transpose(2, 3).contiguous()
+    return frags.view(cluster, MULT * S // 16, 32, 3, 4).transpose(2, 3).contiguous()
 
 
-def boundary_tile(tokens: int) -> int:
-    """Tokens per cluster: the smallest of `TILES` that runs `tokens` in one wave of
-    `CLUSTERS` clusters, so small batches spread over every co-resident cluster."""
-    return next(tile for tile in TILES if tile * CLUSTERS >= tokens)
+def boundary_tile(tokens: int, layout: BoundaryLayout) -> int:
+    """Tokens per cluster: the smallest tile that runs `tokens` in one wave of the
+    co-resident clusters, so small batches spread over every one of them."""
+    return next(t for t in range(1, layout.tile + 1) if t * layout.clusters >= tokens)
 
 
 def _mat(dtype, *shape):
@@ -1106,11 +1253,11 @@ def _mat(dtype, *shape):
     )
 
 
-def _compile(hidden: int, sinkhorn_iters: int, tile: int) -> Callable:
+def _compile(hidden: int, sinkhorn_iters: int, tile: int, cluster: int) -> Callable:
     tokens = cute.sym_int()
     bf16 = cutlass.BFloat16
     return cute.compile(
-        MhcBoundaryKernel(hidden, sinkhorn_iters, tile),
+        MhcBoundaryKernel(hidden, sinkhorn_iters, tile, cluster),
         _mat(bf16, tokens, hidden),
         _mat(bf16, tokens, MULT, hidden),
         _mat(Float32, tokens, MULT),
@@ -1135,7 +1282,25 @@ def _compile(hidden: int, sinkhorn_iters: int, tile: int) -> Callable:
     )
 
 
-_KERNELS: dict[tuple[int, int, int], Callable] = {}
+_KERNELS: dict[tuple[int, int, int, int], Callable] = {}
+
+
+def warmup_mhc_boundary(
+    hidden: int, sinkhorn_iters: int, capture_sizes: list[int]
+) -> None:
+    layout = boundary_layout(hidden)
+    if layout is None:
+        return
+    for tokens in capture_sizes:
+        if 0 < tokens <= layout.max_tokens:
+            key = (
+                hidden,
+                sinkhorn_iters,
+                boundary_tile(tokens, layout),
+                layout.cluster,
+            )
+            if key not in _KERNELS:
+                _KERNELS[key] = _compile(*key)
 
 
 def mhc_shifted_post_pre_boundary(
@@ -1156,13 +1321,14 @@ def mhc_shifted_post_pre_boundary(
     norm_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """`mhc_shifted_post_pre_deep_gemm` with `weight = prepare_boundary_weight(fn)` in
-    place of `fn`, or None for more than `MAX_TOKENS` tokens. Each token tile compiles
-    on its first call, which vLLM's eager run before each graph capture makes; a
-    capture that would have to compile returns None too."""
+    place of `fn`, or None for more than `BoundaryLayout.max_tokens` tokens.
+    Capture-size token tiles are precompiled by `warmup_mhc_boundary` before graph
+    capture; a capture for an uncompiled tile returns None too."""
     tokens, mult, hidden = residual.shape
-    if not 0 < tokens <= MAX_TOKENS:
+    layout = boundary_layout(hidden)
+    if layout is None or not 0 < tokens <= layout.max_tokens:
         return None
-    key = (hidden, num_sinkhorn_iters, boundary_tile(tokens))
+    key = (hidden, num_sinkhorn_iters, boundary_tile(tokens, layout), layout.cluster)
     kernel = _KERNELS.get(key)
     if kernel is None:
         if torch.cuda.is_current_stream_capturing():

@@ -12,7 +12,7 @@ use futures::{Stream, StreamExt as _, pin_mut};
 use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::logprobs::Logprobs;
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
+    AuxObject, EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
 };
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
@@ -83,6 +83,9 @@ pub struct CollectedGenerateOutput {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request.
     pub routed_experts: Option<WireNdArray>,
+    /// Listing of the request's auxiliary outputs in the object store, from
+    /// the terminal output.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 /// Prompt-scoped metadata emitted only once on the first [`GenerateOutput`] for
@@ -113,7 +116,7 @@ pub enum FinishReason {
     Length,
     /// The request was aborted by the client.
     Abort,
-    /// A request-level internal error occurred, with the engine's details
+    /// A request-level error occurred, with the engine's details
     /// when it sent any (e.g. a retryable rejection by a paused engine).
     Error(Option<Box<RequestError>>),
     /// A repetitive token pattern was detected.
@@ -160,7 +163,7 @@ impl FinishReason {
     }
 }
 
-fn finish_reason_from_engine(
+pub(crate) fn finish_reason_from_engine(
     finish_reason: Option<EngineCoreFinishReason>,
     stop_reason: Option<StopReason>,
     error: Option<Box<RequestError>>,
@@ -211,6 +214,12 @@ pub struct GenerateOutput {
     /// request finishes, so text decoding can drop the rows of tokens cut off
     /// by a stop string.
     pub routed_experts: AuxOutputRows,
+    /// Listing of the request's auxiliary outputs in the object store, when
+    /// the engine writes them there. Set on the terminal output only.
+    pub aux_objects: Option<Vec<AuxObject>>,
+    /// Prefill tokens the request still has to compute, as reported by the
+    /// engine. See [`Self::is_progress_only`].
+    pub remaining_prefill_tokens: Option<u64>,
     /// Snapshot of engine lifecycle timestamps after this output.
     ///
     /// Every output carries a snapshot because text decoding may finish the
@@ -243,6 +252,19 @@ impl GenerateOutput {
         self.finish_reason.is_some()
     }
 
+    /// Returns whether this output only reports prefill progress, i.e. it was
+    /// converted from an engine-core output for which
+    /// [`EngineCoreOutput::is_progress_only`] holds. Such an output never
+    /// carries [`GeneratePromptInfo`], which stays for the first output after
+    /// it.
+    ///
+    /// [`EngineCoreOutput::is_progress_only`]: vllm_engine_core_client::protocol::output::EngineCoreOutput::is_progress_only
+    pub fn is_progress_only(&self) -> bool {
+        self.remaining_prefill_tokens.is_some()
+            && self.token_ids.is_empty()
+            && self.finish_reason.is_none()
+    }
+
     /// Append a later output of the same request, as if both were produced in
     /// one step. Per-token data is concatenated; per-output fields take the
     /// later output's value, like Python's `RequestState.make_request_output()`
@@ -272,6 +294,10 @@ impl GenerateOutput {
         self.spec_decode_metrics = next.spec_decode_metrics;
         self.weight_versions.append(next.weight_versions);
         self.routed_experts.append(next.routed_experts);
+        self.aux_objects = next.aux_objects;
+        if next.remaining_prefill_tokens.is_some() {
+            self.remaining_prefill_tokens = next.remaining_prefill_tokens;
+        }
         self.timestamps = next.timestamps;
     }
 }
@@ -304,6 +330,8 @@ impl GenerateOutput {
             spec_decode_metrics: None,
             weight_versions,
             routed_experts: AuxOutputRows::default(),
+            aux_objects: None,
+            remaining_prefill_tokens: None,
             timestamps: RequestTimestamps::default(),
         }
     }
@@ -378,6 +406,7 @@ impl GenerateOutputStream {
         let weight_versions =
             WeightVersions::new(raw.weight_version, raw.output.new_token_ids.len());
         let raw = raw.output;
+        let progress_only = raw.is_progress_only();
 
         // Populate the one-time prompt info on the first output.
         if let Some(info) = &mut self.pending_prompt_info
@@ -427,7 +456,11 @@ impl GenerateOutputStream {
         }
         let output = GenerateOutput {
             request_id: raw.request_id,
-            prompt_info: self.pending_prompt_info.take(),
+            prompt_info: if progress_only {
+                None
+            } else {
+                self.pending_prompt_info.take()
+            },
             token_ids: raw.new_token_ids,
             logprobs,
             finish_reason,
@@ -438,6 +471,8 @@ impl GenerateOutputStream {
             spec_decode_metrics: raw.spec_decode_metrics,
             weight_versions,
             routed_experts: AuxOutputRows::from_engine(raw.routed_experts),
+            aux_objects: raw.aux_objects,
+            remaining_prefill_tokens: raw.remaining_prefill_tokens,
             timestamps: self.request_metrics.timestamps(),
         };
 
@@ -552,6 +587,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                         spec_decode_metrics: None,
                         weight_versions: None,
                         routed_experts: None,
+                        aux_objects: None,
                     });
                 }
 
@@ -568,6 +604,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                     collected.spec_decode_metrics = output.spec_decode_metrics.map(|value| *value);
                     collected.weight_versions = weight_versions.spans();
                     collected.routed_experts = routed_experts.concat()?;
+                    collected.aux_objects = output.aux_objects;
                     if let Some(mask) = collected.sampling_mask.as_ref()
                         && mask.rows.len() != collected.token_ids.len()
                     {

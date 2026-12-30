@@ -15,7 +15,7 @@ from vllm.utils.torch_utils import set_random_seed
 
 # Mixed causal/non-causal attention is only validated on a subset of GPUs:
 # the Triton path on Hopper (SM90) and B200 (SM100); the FA4 path on Hopper
-# (SM90) only.
+# (SM90) only; and FA2 on XPU.
 _device_capability = current_platform.get_device_capability()
 _major = _device_capability.major if _device_capability is not None else None
 
@@ -239,8 +239,30 @@ def test_flash_attn4_mixed_causal(
         reason = fa_version_unsupported_reason(4)
         pytest.skip(f"FA4 not supported: {reason}")
 
+    _run_flash_attn_mixed_causal(
+        flash_attn_varlen_func,
+        4,
+        seq_lens,
+        per_seq_causal,
+        num_heads,
+        head_size,
+        dtype,
+        block_size,
+    )
+
+
+def _run_flash_attn_mixed_causal(
+    flash_attn_varlen_func,
+    fa_version: int,
+    seq_lens: list[tuple[int, int]],
+    per_seq_causal: list[bool],
+    num_heads: tuple[int, int],
+    head_size: int,
+    dtype: torch.dtype,
+    block_size: int,
+):
     set_random_seed(42)
-    device = "cuda"
+    device = current_platform.device_type
 
     num_query_heads, num_kv_heads = num_heads
     assert len(seq_lens) == len(per_seq_causal)
@@ -309,7 +331,91 @@ def test_flash_attn4_mixed_causal(
         block_table=block_tables,
         softcap=0.0,
         dynamic_causal=per_seq_causal_tensor,
-        fa_version=4,
+        fa_version=fa_version,
     )
 
     torch.testing.assert_close(output, ref_output, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_xpu(), reason="XPU FA2 mixed causal requires XPU."
+)
+# Each case has a bidirectional sequence with more than one query token,
+# where causal and bidirectional outputs differ.
+@pytest.mark.parametrize(
+    "seq_lens",
+    [[(4, 128), (5, 64), (1, 256)]],
+)
+@pytest.mark.parametrize(
+    "per_seq_causal",
+    [[True, False, True], [False, True, False]],
+)
+@pytest.mark.parametrize("num_heads", NUM_HEADS)
+@pytest.mark.parametrize("head_size", HEAD_SIZES)
+@pytest.mark.parametrize("block_size", BLOCK_SIZES)
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_xpu_flash_attn2_mixed_causal(
+    seq_lens: list[tuple[int, int]],
+    per_seq_causal: list[bool],
+    num_heads: tuple[int, int],
+    head_size: int,
+    dtype: torch.dtype,
+    block_size: int,
+):
+    from vllm.v1.attention.backends.fa_utils import flash_attn_varlen_func
+
+    _run_flash_attn_mixed_causal(
+        flash_attn_varlen_func,
+        2,
+        seq_lens,
+        per_seq_causal,
+        num_heads,
+        head_size,
+        dtype,
+        block_size,
+    )
+
+
+# ---- FlashInfer mixed-causal metadata test ----
+
+
+@pytest.mark.parametrize("causal_dtype", [torch.bool, torch.int32])
+def test_flashinfer_mixed_causal_metadata(causal_dtype: torch.dtype):
+    pytest.importorskip("flashinfer")
+
+    from vllm.v1.attention.backends.flashinfer import _fill_mixed_causal_metadata
+
+    device = "cuda"
+    window_left = 3
+    # (query_len, seq_len, causal); the empty last request is CUDA graph padding.
+    reqs = [(4, 10, True), (6, 6, False), (1, 9, False), (2, 12, True), (0, 0, False)]
+    num_tokens = 16  # 13 query tokens + 3 padding tokens
+    query_lens, seq_lens, causal = zip(*reqs)
+    query_start_loc = torch.tensor([0, *query_lens], device=device).cumsum(0)
+    bounds = torch.full((2, num_tokens), -1, dtype=torch.int32, device=device)
+    token_causal = torch.ones(num_tokens, dtype=torch.bool, device=device)
+    _fill_mixed_causal_metadata(
+        query_start_loc.to(torch.int32),
+        torch.tensor(seq_lens, dtype=torch.int32, device=device),
+        torch.tensor(causal, dtype=causal_dtype, device=device),
+        num_tokens,
+        {window_left: bounds},
+        token_causal,
+    )
+
+    expected_bounds, expected_causal = [], []
+    for query_len, seq_len, is_causal in reqs:
+        for pos in range(seq_len - query_len, seq_len):
+            visible = [
+                k
+                for k in range(seq_len)
+                if abs(k - pos) <= window_left and (k <= pos or not is_causal)
+            ]
+            expected_bounds.append([visible[0], visible[-1]])
+            expected_causal.append(is_causal)
+    num_padding = num_tokens - len(expected_causal)
+    expected_bounds += [[0, 0]] * num_padding
+    expected_causal += [False] * num_padding
+    assert bounds.T.tolist() == expected_bounds
+    assert token_causal.tolist() == expected_causal

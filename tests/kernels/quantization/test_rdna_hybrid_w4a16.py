@@ -19,7 +19,7 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx1x, on_gfx115x  # noqa: E402
+from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1151  # noqa: E402
 
 device = "cuda"
 
@@ -29,12 +29,14 @@ hybrid_module = importlib.import_module(
 RDNAHybridW4A16LinearKernel = hybrid_module.RDNAHybridW4A16LinearKernel
 pack_int4_exllama_shuffle = hybrid_module.pack_int4_exllama_shuffle
 dequantize_w4a16 = hybrid_module.dequantize_w4a16
+pack_scale_zp_carrier = hybrid_module.pack_scale_zp_carrier
 SUPPORTED_GROUP_SIZES = hybrid_module.SUPPORTED_GROUP_SIZES
 MAX_SKINNY_BATCH_SIZE = hybrid_module.MAX_SKINNY_BATCH_SIZE
 LDS_CAPACITY_ELEMENTS = hybrid_module.LDS_CAPACITY_ELEMENTS
 MEDIUM_SKINNY_LIMIT_ELEMENTS = hybrid_module.MEDIUM_SKINNY_LIMIT_ELEMENTS
 MIN_DENSE_M = hybrid_module.MIN_DENSE_M
 triton_w4a16_skinny_fmt_gemm = hybrid_module.triton_w4a16_skinny_fmt_gemm
+_select_skinny_gfx1151_config = hybrid_module._select_skinny_gfx1151_config
 
 
 # ---------------------------------------------------------------------------
@@ -103,8 +105,16 @@ def _rdna_hybrid_w4a16_reference(
 @pytest.mark.parametrize("has_zp", [False, True])
 @pytest.mark.parametrize(
     "M",
-    [1, MAX_SKINNY_BATCH_SIZE, MAX_SKINNY_BATCH_SIZE + 1, 64, MIN_DENSE_M],
-    ids=["M=1_decode", "M=5_decode", "M=6_prefill", "M=64_prefill", "M=256_dense"],
+    [1, MAX_SKINNY_BATCH_SIZE, MAX_SKINNY_BATCH_SIZE + 1, 8, 9, 64, 256],
+    ids=[
+        "M=1_decode",
+        "M=5_decode",
+        "M=6",
+        "M=8",
+        "M=9_prefill",
+        "M=64_prefill",
+        "M=256_dense",
+    ],
 )
 @pytest.mark.parametrize("use_dequant", [False, True])
 def test_rdna_hybrid_w4a16_apply_matches_reference(
@@ -178,7 +188,7 @@ def test_rdna_hybrid_w4a16_apply_matches_reference(
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("M", [1, MAX_SKINNY_BATCH_SIZE + 1])
+@pytest.mark.parametrize("M", [1, MAX_SKINNY_BATCH_SIZE + 1, 9])
 def test_rdna_hybrid_w4a16_apply_with_bias(dtype, M):
     """Bias is added correctly on both decode and prefill paths."""
     if not torch.cuda.is_available():
@@ -213,29 +223,39 @@ def test_rdna_hybrid_w4a16_apply_with_bias(dtype, M):
 
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "M,has_dense,expected_path",
+    "dense_offset,has_dense,expected_path",
     [
-        (MAX_SKINNY_BATCH_SIZE, True, "triton"),
-        (MIN_DENSE_M - 1, True, "triton"),
-        (MIN_DENSE_M, True, "dense"),
-        (MIN_DENSE_M, False, "triton"),
+        (None, True, "triton"),
+        (-1, True, "triton"),
+        (0, True, "dense"),
+        (0, False, "triton"),
     ],
     ids=["skinny_past_lds", "below_dense_threshold", "at_dense_threshold", "off"],
 )
-def test_rdna_hybrid_w4a16_dense_dispatch(M, has_dense, expected_path, monkeypatch):
+def test_rdna_hybrid_w4a16_dense_dispatch(
+    dtype, dense_offset, has_dense, expected_path, monkeypatch
+):
     """Memory-bound batches must stay on int4, including decode batches that
     miss the skinny path on the LDS limit (e.g. spec-decode verify).
+
+    `dense_offset` is M relative to the dtype's dense threshold; None is a
+    decode batch.
     """
     import vllm._custom_ops as ops
 
     N, K, G = 16, 16384, 128
+    if dense_offset is None:
+        M = MAX_SKINNY_BATCH_SIZE
+    else:
+        M = MIN_DENSE_M[dtype] + dense_offset
     assert M > MAX_SKINNY_BATCH_SIZE or K * M > MEDIUM_SKINNY_LIMIT_ELEMENTS
 
-    x_mk = torch.empty((M, K), dtype=torch.float16)
+    x_mk = torch.empty((M, K), dtype=dtype)
     w_q = torch.empty((N, K // 2), dtype=torch.int8)
-    scales = torch.empty((N, K // G), dtype=torch.float16)
-    w_dequant = torch.empty((N, K), dtype=torch.float16) if has_dense else None
+    scales = torch.empty((N, K // G), dtype=dtype)
+    w_dequant = torch.empty((N, K), dtype=dtype) if has_dense else None
     called = []
 
     def fake(path):
@@ -287,37 +307,78 @@ def _make_prefill_case(M, K, N, G, dtype, has_zp):
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("has_zp", [False, True])
+@pytest.mark.parametrize("zp_mode", ["sym", "zp", "scale_zp_carrier"])
 @pytest.mark.parametrize(
     "M,K,N,G",
     [
+        (16, 512, 1024, 128),
         (17, 256, 512, 32),
         (32, 512, 256, 64),
         (33, 512, 512, 128),
+        (48, 256, 1024, 32),
         (64, 1024, 256, 128),
+        (80, 256, 512, 32),
+        (96, 1024, 256, 32),
+        (96, 1024, 256, 128),
         (129, 256, 512, 32),
+        (160, 256, 1024, 64),
         (256, 512, 512, 128),
         (257, 512, 512, 128),
     ],
 )
-def test_triton_prefill_gemm_matches_reference(dtype, has_zp, M, K, N, G):
-    """The Triton prefill GEMM matches a float32 dequantize-then-matmul reference.
-
-    Covers fp16 and bf16, with and without zero points, at M values on both
-    sides of where gfx1151 switches fp16 to the packed dequant.
-    """
+def test_triton_prefill_gemm_matches_reference(dtype, zp_mode, M, K, N, G):
+    """Prefill GEMM against a float32 oracle, over the symmetric, scalar
+    zero-point and scale/zero-point carrier dequants, at M values on both sides
+    of where gfx1151 switches fp16 to the packed dequant."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA/HIP device not available")
+    if zp_mode == "scale_zp_carrier" and dtype != torch.float16:
+        pytest.skip("The scale/zero-point carrier is fp16 only")
     set_random_seed(0)
 
     x, w_int4, b_q, scales, zp_raw, zp_packed = _make_prefill_case(
-        M, K, N, G, dtype, has_zp
+        M, K, N, G, dtype, has_zp=zp_mode != "sym"
+    )
+    scale_zp_carrier = (
+        pack_scale_zp_carrier(scales, zp_packed)
+        if zp_mode == "scale_zp_carrier"
+        else None
     )
     out = triton_w4a16_skinny_fmt_gemm(
-        a=x, b_q=b_q, scales=scales, group_size=G, zp=zp_packed
+        a=x,
+        b_q=b_q,
+        scales=scales,
+        group_size=G,
+        zp=zp_packed,
+        scale_zp_carrier=scale_zp_carrier,
     )
     ref = _rdna_hybrid_w4a16_reference(x, w_int4, scales, zp_raw, G, bias=None)
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize(
+    "M,K,N,G,expected",
+    [
+        # Wide N at 33..64: the ladder's (64, 64, 32, 4) ran at ~30 GB/s.
+        (48, 5120, 34816, 128, (64, 32, 64, 2)),
+        (48, 5120, 34816, 32, (64, 32, 32, 4)),
+        # A g32 tall-K or non-wide shape keeps the ladder tile.
+        (48, 1024, 256, 32, (64, 64, 32, 4)),
+        # The decode selector starts at M=9; M=8 still keeps the override.
+        (8, 4096, 6144, 128, (128, 64, 128, 8)),
+        # M=32 keeps the ladder rather than taking a 33..64 decode tile.
+        (32, 5120, 34816, 128, (32, 32, 128, 4)),
+        # An overridden (prefill-tuned) shape keeps its override only above 64.
+        (16, 4096, 6144, 128, (16, 32, 128, 2)),
+        (96, 4096, 6144, 128, (128, 64, 128, 8)),
+        # Tall K at 65..128: the ladder's (64, 16, 64, 1) ran at ~10 GB/s on g32.
+        (96, 17408, 5120, 32, (128, 128, 32, 8)),
+    ],
+)
+def test_gfx1151_bf16_decode_tile_selection(M, K, N, G, expected):
+    """bf16 decode-sized M on gfx1151 picks the swept tiles."""
+    tile = _select_skinny_gfx1151_config(M, N, K, G, torch.bfloat16)[:4]
+    assert tile == expected
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +436,7 @@ def _build_dummy_layer(
     w_ckpt_nk8: torch.Tensor,
     scales_ckpt_nkg: torch.Tensor,
     zeros_ckpt: torch.Tensor | None,
+    layout: str = "ct",
 ):
     from vllm.model_executor.parameter import (
         GroupQuantScaleParameter,
@@ -387,47 +449,59 @@ def _build_dummy_layer(
     class DummyLayer(torch.nn.Module):
         pass
 
+    def parameter_data(checkpoint: torch.Tensor) -> torch.Tensor:
+        storage = checkpoint.new_empty(
+            checkpoint.untyped_storage().nbytes() // checkpoint.element_size()
+        )
+        return storage.as_strided(
+            checkpoint.shape, checkpoint.stride(), checkpoint.storage_offset()
+        ).copy_(checkpoint)
+
     layer = DummyLayer()
+    output_dim = 0 if layout == "ct" else 1
+    input_dim = 1 - output_dim
     layer.register_parameter(
         "weight_packed",
         PackedvLLMParameter(
-            data=w_ckpt_nk8,
+            data=parameter_data(w_ckpt_nk8),
             weight_loader=weight_loader,
-            input_dim=1,
-            output_dim=0,
+            input_dim=input_dim,
+            output_dim=output_dim,
             packed_factor=8,
-            packed_dim=1,
+            packed_dim=input_dim,
         ),
     )
     layer.register_parameter(
         "weight_scale",
         GroupQuantScaleParameter(
-            data=scales_ckpt_nkg,
+            data=parameter_data(scales_ckpt_nkg),
             weight_loader=weight_loader,
-            input_dim=1,
-            output_dim=0,
+            input_dim=input_dim,
+            output_dim=output_dim,
         ),
     )
     if zeros_ckpt is not None:
         layer.register_parameter(
             "weight_zero_point",
             PackedColumnParameter(
-                data=zeros_ckpt,
+                data=parameter_data(zeros_ckpt),
                 weight_loader=weight_loader,
-                output_dim=0,
+                output_dim=output_dim,
                 packed_factor=8,
-                packed_dim=0,
+                packed_dim=output_dim,
             ),
         )
     return layer
 
 
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("group_size", SUPPORTED_GROUP_SIZES)
-def test_rdna_hybrid_w4a16_process_weights_symmetric_repack(group_size, dist_init):
-    """uint4b8 (symmetric): w_q -> [N, K//8] int8 ExLlama shuffle, no zp param."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
-
+@pytest.mark.parametrize("layout", ["ct", "gptq"])
+@pytest.mark.parametrize("strided", [False, True])
+def test_rdna_hybrid_w4a16_process_weights_symmetric_repack(
+    group_size, layout, strided, dist_init
+):
+    """Repack both layouts and strided views without mutating checkpoint data."""
     from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
         MPLinearLayerConfig,
     )
@@ -435,7 +509,7 @@ def test_rdna_hybrid_w4a16_process_weights_symmetric_repack(group_size, dist_ini
 
     set_random_seed(0)
 
-    K, N = 256, 128
+    K, N = 256, 136  # N exercises the shuffle kernel's partial block.
     G = group_size
     assert K % G == 0
 
@@ -444,7 +518,16 @@ def test_rdna_hybrid_w4a16_process_weights_symmetric_repack(group_size, dist_ini
     w_ckpt_nk8 = _pack_int4_along_k_to_ckpt(w_int4_kn)
     scales_ckpt_nkg = 0.05 * torch.rand((N, K // G), device=device, dtype=torch.float16)
 
-    layer = _build_dummy_layer(w_ckpt_nk8, scales_ckpt_nkg, zeros_ckpt=None)
+    if layout == "gptq":
+        w_ckpt_nk8 = w_ckpt_nk8.t().contiguous()
+        scales_ckpt_nkg = scales_ckpt_nkg.t().contiguous()
+    if strided:
+        rows, cols = w_ckpt_nk8.shape
+        storage = torch.empty((rows, cols + 3), device=device, dtype=torch.int32)
+        storage[:, 1 : cols + 1].copy_(w_ckpt_nk8)
+        w_ckpt_nk8 = storage[:, 1 : cols + 1]
+    checkpoint_copy = w_ckpt_nk8.clone()
+    layer = _build_dummy_layer(w_ckpt_nk8, scales_ckpt_nkg, None, layout)
 
     config = MPLinearLayerConfig(
         full_weight_shape=(K, N),
@@ -461,6 +544,7 @@ def test_rdna_hybrid_w4a16_process_weights_symmetric_repack(group_size, dist_ini
         w_zp_param_name=None,
     )
     kernel.process_weights_after_loading(layer)
+    torch.testing.assert_close(w_ckpt_nk8, checkpoint_copy, rtol=0, atol=0)
 
     # Skinny weight is stored once as int8 [N, K//2]; the Triton path
     # reinterprets it as int32 [N, K//8] via a view (no separate parameter).
@@ -472,17 +556,19 @@ def test_rdna_hybrid_w4a16_process_weights_symmetric_repack(group_size, dist_ini
     expected_packed = pack_int4_exllama_shuffle(w_int4_kn.t().contiguous())
     torch.testing.assert_close(w_q_i32, expected_packed)
 
-    # Scales: [N, K//G] (skinny layout, no transpose since CT already had it).
+    # Scales use [N, K//G] for both checkpoint layouts.
     assert tuple(layer.weight_scale.shape) == (N, K // G)
-    torch.testing.assert_close(layer.weight_scale, scales_ckpt_nkg)
+    expected_scales = scales_ckpt_nkg if layout == "ct" else scales_ckpt_nkg.t()
+    torch.testing.assert_close(layer.weight_scale, expected_scales)
 
 
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("group_size", SUPPORTED_GROUP_SIZES)
-def test_rdna_hybrid_w4a16_process_weights_asymmetric_repack(group_size, dist_init):
-    """uint4 (asymmetric): zero points are packed [N//8, K//G] int32."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
-
+@pytest.mark.parametrize("layout", ["ct", "gptq"])
+def test_rdna_hybrid_w4a16_process_weights_asymmetric_repack(
+    group_size, layout, dist_init
+):
+    """Repacking preserves explicit zero points and scales in both layouts."""
     from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
         MPLinearLayerConfig,
     )
@@ -503,7 +589,11 @@ def test_rdna_hybrid_w4a16_process_weights_asymmetric_repack(group_size, dist_in
     zeros_packed_gn8 = _pack_int4_along_n_for_zp(zeros_int4_gn)  # [K//G, N//8]
     zeros_ckpt_n8kg = zeros_packed_gn8.t().contiguous()  # [N//8, K//G]
 
-    layer = _build_dummy_layer(w_ckpt_nk8, scales_ckpt_nkg, zeros_ckpt=zeros_ckpt_n8kg)
+    if layout == "gptq":
+        w_ckpt_nk8 = w_ckpt_nk8.t().contiguous()
+        scales_ckpt_nkg = scales_ckpt_nkg.t().contiguous()
+        zeros_ckpt_n8kg = zeros_ckpt_n8kg.t().contiguous()
+    layer = _build_dummy_layer(w_ckpt_nk8, scales_ckpt_nkg, zeros_ckpt_n8kg, layout)
 
     config = MPLinearLayerConfig(
         full_weight_shape=(K, N),
@@ -533,6 +623,79 @@ def test_rdna_hybrid_w4a16_process_weights_asymmetric_repack(group_size, dist_in
     assert tuple(w_q_i32.shape) == (N, K // 8)
     expected_packed = pack_int4_exllama_shuffle(w_int4_kn.t().contiguous())
     torch.testing.assert_close(w_q_i32, expected_packed)
+    expected_scales = scales_ckpt_nkg if layout == "ct" else scales_ckpt_nkg.t()
+    torch.testing.assert_close(layer.weight_scale, expected_scales)
+
+
+@pytest.mark.skipif(not on_gfx1151(), reason="The carrier is gfx1151 only")
+@pytest.mark.parametrize("reload_mode", ["layerwise", "direct"])
+def test_rdna_hybrid_w4a16_reload_rebuilds_scale_zp_carrier(
+    reload_mode, default_vllm_config, dist_init, monkeypatch
+):
+    """A weight reload rebuilds the carrier from the new scales and zero-points
+    in its original storage, which captured graphs point at."""
+    from vllm.config.model import ModelConfig
+    from vllm.model_executor.layers.quantization.base_config import (
+        QuantizeMethodBase,
+    )
+    from vllm.model_executor.model_loader.reload import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        finish_direct_reload,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    class KernelMethod(QuantizeMethodBase):
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def create_weights(self, layer, *weight_args, **extra_weight_attrs):
+            pass
+
+        def apply(self, layer, *args, **kwargs):
+            raise NotImplementedError
+
+        def process_weights_after_loading(self, layer):
+            self.kernel.process_weights_after_loading(layer)
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
+    model_config = ModelConfig()
+    set_random_seed(0)
+    K, N, G = 256, 128, 128
+    layer, kernel, *_ = _build_prefill_dequant_case(K, N, G, has_zp=True)
+    new_layer, *_ = _build_prefill_dequant_case(K, N, G, has_zp=True)
+    new_ckpt = {name: p.data for name, p in new_layer.named_parameters()}
+    for param in layer.parameters():
+        param.weight_loader = default_weight_loader
+    layer.quant_method = KernelMethod(kernel)
+
+    with torch.device(device):
+        record_metadata_for_reloading(layer)
+    process_weights_after_loading(layer, model_config, torch.device(device))
+    carrier = layer._hybrid_w_scale_zp_carrier
+    old_carrier = carrier.clone()
+
+    if reload_mode == "direct":
+        begin_direct_reload(layer)
+    else:
+        initialize_layerwise_reload(layer)
+    for name, value in new_ckpt.items():
+        param = getattr(layer, name)
+        param.weight_loader(param, value)
+    if reload_mode == "direct":
+        finish_direct_reload(layer, model_config, torch.device(device))
+    else:
+        finalize_layerwise_reload(layer, model_config)
+
+    assert layer._hybrid_w_scale_zp_carrier.data_ptr() == carrier.data_ptr()
+    expected = pack_scale_zp_carrier(layer.weight_scale, layer.weight_zero_point)
+    assert torch.equal(layer._hybrid_w_scale_zp_carrier, expected)
+    assert not torch.equal(expected, old_carrier)
 
 
 # ---------------------------------------------------------------------------
@@ -580,12 +743,11 @@ def _build_prefill_dequant_case(K: int, N: int, G: int, has_zp: bool):
     return layer, kernel, w_int4_kn.t().contiguous(), scales_nkg, zp_nkg
 
 
-def _prefill_dequant_vllm_config(mode: str, gpu_memory_utilization: float):
-    from vllm.config import CacheConfig, KernelConfig, VllmConfig
+def _prefill_dequant_vllm_config(mode: str):
+    from vllm.config import KernelConfig, VllmConfig
 
     return VllmConfig(
-        kernel_config=KernelConfig(rdna_hybrid_w4a16_prefill_dequant=mode),
-        cache_config=CacheConfig(gpu_memory_utilization=gpu_memory_utilization),
+        kernel_config=KernelConfig(rdna_hybrid_w4a16_prefill_dequant=mode)
     )
 
 
@@ -607,13 +769,11 @@ def test_rdna_hybrid_w4a16_prefill_dequant_mode_normalized(value, expected):
         assert config.rdna_hybrid_w4a16_prefill_dequant == expected
 
 
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("has_zp", [False, True])
 @pytest.mark.parametrize("mode", ["disable", "enable"])
 def test_rdna_hybrid_w4a16_prefill_dequant_cached(mode, has_zp, dist_init):
-    """Within budget, enabling caches the dense copy; disabled caches nothing."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
-
+    """Enabling caches the dense copy; disabled caches nothing."""
     from vllm.config import set_current_vllm_config
 
     set_random_seed(0)
@@ -622,8 +782,7 @@ def test_rdna_hybrid_w4a16_prefill_dequant_cached(mode, has_zp, dist_init):
         K, N, G, has_zp
     )
 
-    # Utilization 1.0 leaves all free memory in budget, so the tiny layer fits.
-    with set_current_vllm_config(_prefill_dequant_vllm_config(mode, 1.0)):
+    with set_current_vllm_config(_prefill_dequant_vllm_config(mode)):
         kernel.process_weights_after_loading(layer)
 
     if mode == "disable":
@@ -635,71 +794,6 @@ def test_rdna_hybrid_w4a16_prefill_dequant_cached(mode, has_zp, dist_init):
         getattr(layer, _W_DEQUANT_ATTR), expected, rtol=0, atol=0
     )
     assert _W_DEQUANT_ATTR not in layer.state_dict()
-
-
-def test_rdna_hybrid_w4a16_prefill_dequant_budget_exhausted(dist_init, monkeypatch):
-    """Over budget, enabling the cache raises instead of caching a subset."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
-
-    from types import SimpleNamespace
-
-    from vllm.config import set_current_vllm_config
-
-    # The real free memory is machine dependent; 40 GiB free with 50 GiB
-    # outside a 0.5 budget leaves nothing to spend.
-    monkeypatch.setattr(
-        hybrid_module,
-        "MemorySnapshot",
-        lambda device: SimpleNamespace(
-            free_memory=40 * 2**30, total_memory=100 * 2**30
-        ),
-    )
-    set_random_seed(0)
-    layer, kernel, *_ = _build_prefill_dequant_case(256, 128, 128, has_zp=False)
-
-    with (
-        set_current_vllm_config(_prefill_dequant_vllm_config("enable", 0.5)),
-        pytest.raises(ValueError, match="gpu_memory_utilization"),
-    ):
-        kernel.process_weights_after_loading(layer)
-
-
-@pytest.mark.parametrize("min_kv_gib, fits", [(0, True), (8, False)])
-def test_rdna_hybrid_w4a16_prefill_dequant_reserves_min_kv(
-    min_kv_gib, fits, dist_init, monkeypatch
-):
-    """The budget keeps room for one max_model_len request of KV cache."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
-
-    from types import SimpleNamespace
-
-    from vllm.config import set_current_vllm_config
-
-    # 60 GiB free with 50 GiB outside a 0.5 budget leaves 10 GiB, 6 GiB after
-    # the activation headroom: enough for the layer unless KV claims 8 GiB.
-    monkeypatch.setattr(
-        hybrid_module,
-        "MemorySnapshot",
-        lambda device: SimpleNamespace(
-            free_memory=60 * 2**30, total_memory=100 * 2**30
-        ),
-    )
-    monkeypatch.setattr(
-        "vllm.v1.core.kv_cache_planning.max_memory_usage_bytes",
-        lambda vllm_config, specs: min_kv_gib * 2**30,
-    )
-    set_random_seed(0)
-    layer, kernel, *_ = _build_prefill_dequant_case(256, 128, 128, has_zp=False)
-
-    with set_current_vllm_config(_prefill_dequant_vllm_config("enable", 0.5)):
-        if fits:
-            kernel.process_weights_after_loading(layer)
-            assert hasattr(layer, _W_DEQUANT_ATTR)
-        else:
-            with pytest.raises(ValueError, match="gpu_memory_utilization"):
-                kernel.process_weights_after_loading(layer)
 
 
 # ---------------------------------------------------------------------------
@@ -813,6 +907,21 @@ def _hip_skinny_reference(
         (4, 16384, 512, 128),
         (5, 21504, 512, 32),
         (5, 20992, 512, 128),
+        # 6..8 rows (gfx1151 only): LDS-resident (4096 * 8 fills it), then
+        # K-chunked; 2560 and 20992 hit the ragged K tail. N = 502 is not a
+        # multiple of the tile's 4 output rows, so it takes wvSplitK_int4_hf_,
+        # once LDS-resident and once K-chunked (symmetric only).
+        (6, 1024, 2048, 32),
+        (7, 2048, 1024, 64),
+        (8, 2048, 512, 128),
+        (7, 2560, 256, 32),
+        (8, 4096, 256, 128),
+        (6, 8192, 512, 64),
+        (7, 16384, 512, 32),
+        (8, 20480, 512, 128),
+        (8, 20992, 512, 32),
+        (8, 2048, 502, 64),
+        (7, 8192, 502, 64),
     ],
 )
 def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
@@ -820,8 +929,12 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
     import vllm._custom_ops as ops
     from vllm.utils.platform_utils import num_compute_units
 
+    if M > MAX_SKINNY_BATCH_SIZE and not on_gfx1151():
+        pytest.skip("6..8 rows are gfx1151 only")
     if K * M > LDS_CAPACITY_ELEMENTS and not on_gfx115x():
         pytest.skip("deep-K HIP path is gfx115x only")
+    if has_zp and N % 8:
+        pytest.skip("zero points pack 8 output rows per word")
 
     set_random_seed(0)
 
@@ -1057,7 +1170,7 @@ def _row_padded_copy(t: torch.Tensor, pad_cols: int) -> torch.Tensor:
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("has_zp", [False, True])
-@pytest.mark.parametrize("M", [1, MAX_SKINNY_BATCH_SIZE + 1])
+@pytest.mark.parametrize("M", [1, MAX_SKINNY_BATCH_SIZE + 1, 9])
 def test_weight_row_padding_does_not_change_results(dtype, has_zp, M):
     """Padding the weight rows is a pure layout change.
 
@@ -1109,8 +1222,9 @@ def test_weight_row_padding_does_not_change_results(dtype, has_zp, M):
         (8192, 4096 + 128),  # 4096 B row: on the cliff, padded
     ],
 )
-def test_process_weights_pads_cliff_rows(K, expected_weight_stride, dist_init):
-    """The stored weight row stride follows the padding rule."""
+@pytest.mark.parametrize("layout", ["ct", "gptq"])
+def test_process_weights_pads_cliff_rows(K, expected_weight_stride, layout, dist_init):
+    """Both checkpoint layouts preserve packed values and apply row padding."""
     from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
         MPLinearLayerConfig,
     )
@@ -1120,10 +1234,16 @@ def test_process_weights_pads_cliff_rows(K, expected_weight_stride, dist_init):
     N, G = 128, 128
 
     w_int4_kn = torch.randint(0, 16, (K, N), device=device, dtype=torch.int32)
+    packed = _pack_int4_along_k_to_ckpt(w_int4_kn)
+    scales = 0.05 * torch.rand((N, K // G), device=device, dtype=torch.float16)
+    if layout == "gptq":
+        packed = packed.t().contiguous()
+        scales = scales.t().contiguous()
     layer = _build_dummy_layer(
-        _pack_int4_along_k_to_ckpt(w_int4_kn),
-        0.05 * torch.rand((N, K // G), device=device, dtype=torch.float16),
+        packed,
+        scales,
         zeros_ckpt=None,
+        layout=layout,
     )
     config = MPLinearLayerConfig(
         full_weight_shape=(K, N),
@@ -1144,35 +1264,48 @@ def test_process_weights_pads_cliff_rows(K, expected_weight_stride, dist_init):
     assert layer.weight_packed.stride(0) == expected_weight_stride
     # The int32 view the Triton path uses survives the padded stride.
     assert tuple(layer.weight_packed.view(torch.int32).shape) == (N, K // 8)
+    torch.testing.assert_close(
+        layer.weight_packed.view(torch.int32),
+        pack_int4_exllama_shuffle(w_int4_kn.t().contiguous()),
+        rtol=0,
+        atol=0,
+    )
     # Metadata is untouched by this change.
     assert layer.weight_scale.is_contiguous()
 
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize(
-    "M,K,gfx115x,expected_path",
+    "M,K,gfx115x,gfx1151,expected_path",
     [
-        (4, 8192, False, "hip"),
-        (4, 9728, False, "hip"),
-        (4, 9856, False, "triton"),
-        (4, 9856, True, "hip"),
-        (MAX_SKINNY_BATCH_SIZE + 1, 1024, True, "triton"),
+        (4, 8192, False, False, "hip"),
+        (4, 9728, False, False, "hip"),
+        (4, 9856, False, False, "triton"),
+        (4, 9856, True, False, "hip"),
+        (MAX_SKINNY_BATCH_SIZE + 1, 1024, True, False, "triton"),
+        (MAX_SKINNY_BATCH_SIZE + 1, 1024, True, True, "hip"),
+        (8, 1024, True, True, "hip"),
+        (9, 1024, True, True, "triton"),
     ],
     ids=[
         "regular_limit",
         "medium_range",
         "above_medium",
         "above_medium_gfx115x",
+        "six_rows_off_gfx1151",
+        "six_rows_gfx1151",
+        "eight_rows_gfx1151",
         "batch_too_large",
     ],
 )
 def test_rdna_hybrid_w4a16_dispatch_boundaries(
-    M, K, gfx115x, expected_path, monkeypatch
+    M, K, gfx115x, gfx1151, expected_path, monkeypatch
 ):
     """Route only supported regular and medium skinny shapes to HIP.
 
     gfx115x drops the K*M bound, so a shape past the medium limit still goes to
-    HIP there; the batch bound holds on every target.
+    HIP there; the batch bound is 5 rows on every target but gfx1151, which
+    takes up to 8.
     """
     import vllm._custom_ops as ops
 
@@ -1193,6 +1326,7 @@ def test_rdna_hybrid_w4a16_dispatch_boundaries(
     monkeypatch.setattr(ops, "wvSplitK_int4_g", fake_hip)
     monkeypatch.setattr(hybrid_module, "triton_w4a16_skinny_fmt_gemm", fake_triton)
     monkeypatch.setattr(hybrid_module, "_on_gfx115x", lambda: gfx115x)
+    monkeypatch.setattr(hybrid_module, "_on_gfx1151", lambda: gfx1151)
 
     output = hybrid_module._rdna_hybrid_w4a16_apply_impl(
         x_mk, w_q, scales, None, None, 40, G
