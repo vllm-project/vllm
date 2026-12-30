@@ -31,7 +31,9 @@ import pytest
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.reasoning.muse_glimmer_reasoning_parser import MuseGlimmerReasoningParser
+from vllm.reasoning.muse_reasoning_parser import MuseReasoningParser
 from vllm.tool_parsers.muse_glimmer_tool_parser import MuseGlimmerToolParser
+from vllm.v1.token_buffer import TokenBuffer, TokenIdsView
 
 R: MuseGlimmerReasoningParser
 T: MuseGlimmerToolParser
@@ -439,3 +441,104 @@ def test_recipient_less_content_keeps_glimmer_behavior(chunk):
             reasoning.append(delta.reasoning or "")
     assert "".join(content) == "Hello."
     assert "".join(reasoning) == ""
+
+
+class _CountingTokenizer:
+    """Minimal token-per-piece tokenizer that records the largest slice decoded."""
+
+    _PIECES = (
+        "<|start|>",
+        "<|message|>",
+        "<|eom|>",
+        "<|eot|>",
+        "assistant",
+        "user",
+        " to=self",
+        " to=user",
+        " to=read.read",
+        "<atem:function_calls>",
+        "<atem:",
+        "function_calls>",
+        '<atem:invoke name="read.read">',
+        "pad",
+        "think",
+    )
+
+    def __init__(self) -> None:
+        self._vocab = {p: i + 1 for i, p in enumerate(self._PIECES)}
+        self._inv = {i: p for p, i in self._vocab.items()}
+        self.max_decoded_len = 0
+
+    def get_vocab(self) -> dict[str, int]:
+        return self._vocab
+
+    def encode_pieces(self, *pieces: str) -> list[int]:
+        return [self._vocab[p] for p in pieces]
+
+    def decode(self, ids: list[int]) -> str:
+        self.max_decoded_len = max(self.max_decoded_len, len(ids))
+        return "".join(self._inv[i] for i in ids)
+
+
+@pytest.mark.parametrize(
+    "parser_cls",
+    [MuseGlimmerReasoningParser, MuseReasoningParser],
+)
+def test_is_reasoning_end_streaming_avoids_full_prompt_decode(parser_cls):
+    """Streaming reasoning-end checks must stay O(1) over long prompts."""
+    tok = _CountingTokenizer()
+    parser = parser_cls(tok)
+    prompt_buf = TokenBuffer(
+        tok.encode_pieces("<|start|>", "user", "<|message|>")
+        + [tok._vocab["pad"]] * 20_000
+        + tok.encode_pieces(
+            "<|eot|>", "<|start|>", "assistant", " to=self", "<|message|>"
+        )
+    )
+    assert parser.is_reasoning_end(prompt_buf) is False
+    assert tok.max_decoded_len <= 32
+
+    # Normal reasoning tokens must not decode the 20k-token prompt.
+    view = TokenIdsView(prompt_buf, tok.encode_pieces("think"))
+    assert parser.is_reasoning_end_streaming(view, [tok._vocab["think"]]) is False
+    assert tok.max_decoded_len <= 32
+
+    # ATEM tag echoed inside reasoning stays False without decoding the prompt.
+    echo_view = TokenIdsView(
+        prompt_buf, tok.encode_pieces("think", "<atem:", "function_calls>")
+    )
+    assert (
+        parser.is_reasoning_end_streaming(echo_view, [tok._vocab["function_calls>"]])
+        is False
+    )
+    assert tok.max_decoded_len <= 32
+
+    # Real tool channel with `<atem:function_calls>` split across tokens flips
+    # True and still only decodes the active assistant turn.
+    tool_prefix = tok.encode_pieces(
+        "think",
+        "<|eom|>",
+        "<|start|>",
+        "assistant",
+        " to=read.read",
+        "<|message|>",
+        "<atem:",
+    )
+    partial_view = TokenIdsView(prompt_buf, tool_prefix)
+    assert (
+        parser.is_reasoning_end_streaming(partial_view, [tok._vocab["<atem:"]]) is False
+    )
+    full_view = TokenIdsView(prompt_buf, tool_prefix + [tok._vocab["function_calls>"]])
+    assert (
+        parser.is_reasoning_end_streaming(full_view, [tok._vocab["function_calls>"]])
+        is True
+    )
+    assert tok.max_decoded_len <= 32
+
+    # Trailing incomplete `<|start|>` must not hide an already-opened tool call.
+    trailing_start = TokenIdsView(
+        prompt_buf,
+        tool_prefix + tok.encode_pieces("function_calls>", "<|start|>"),
+    )
+    assert parser.is_reasoning_end(trailing_start) is True
+    assert tok.max_decoded_len <= 32

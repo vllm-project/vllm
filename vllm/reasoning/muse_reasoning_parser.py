@@ -24,6 +24,7 @@ from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
+from vllm.v1.token_buffer import rfind_tokens
 
 _EOM = "<|eom|>"
 _EOT = "<|eot|>"
@@ -174,6 +175,34 @@ class MuseReasoningParser(ReasoningParser):
         request.skip_special_tokens = False
         return request
 
+    def _current_turn_slice(self, input_ids: Sequence[int]) -> Sequence[int]:
+        """Slice `input_ids` to the active assistant turn in O(tail_len)."""
+        get_vocab = getattr(self.model_tokenizer, "get_vocab", None)
+        start_id = self.vocab.get("<|start|>") if callable(get_vocab) else None
+        if start_id is None or not input_ids:
+            return input_ids
+        pos = len(input_ids)
+        last_assistant_start = -1
+        while (pos := rfind_tokens(input_ids, (start_id,), stop=pos)) >= 0:
+            role_prefix = self.model_tokenizer.decode(
+                list(input_ids[pos + 1 : min(pos + 6, len(input_ids))])
+            )
+            if role_prefix.startswith("assistant") and (
+                len(role_prefix) == len("assistant")
+                or role_prefix[len("assistant")].isspace()
+                or role_prefix[len("assistant")] == "<"
+            ):
+                last_assistant_start = pos
+                if self._glimmer_compat:
+                    return input_ids[pos:]
+            elif not role_prefix or "assistant".startswith(role_prefix):
+                continue
+            else:
+                if last_assistant_start >= 0:
+                    return input_ids[last_assistant_start:]
+                return ()
+        return input_ids
+
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         """Whether the model has left reasoning and opened a TOOL channel.
         A `to=user` answer is NOT a reason to leave the reasoning phase -- this
@@ -184,7 +213,10 @@ class MuseReasoningParser(ReasoningParser):
         never flips the phase.
         """
         try:
-            text = self.model_tokenizer.decode(input_ids)
+            turn_ids = self._current_turn_slice(input_ids)
+            if not turn_ids:
+                return False
+            text = self.model_tokenizer.decode(list(turn_ids))
         except Exception:
             return False
         remainder = self._tool_channel_remainder(text)
@@ -193,7 +225,23 @@ class MuseReasoningParser(ReasoningParser):
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
-        return self.is_reasoning_end(list(input_ids))
+        delta_len = (
+            len(delta_ids)
+            if isinstance(delta_ids, Sequence)
+            else sum(1 for _ in delta_ids)
+        )
+        if delta_len <= 0 or not input_ids:
+            return False
+        # Only decode the bounded tail that could complete an ATEM opening tag.
+        n = len(input_ids)
+        tail_start = max(0, n - delta_len - (len(_FUNCTION_CALLS_OPEN) - 1))
+        try:
+            tail = self.model_tokenizer.decode(list(input_ids[tail_start:n]))
+        except Exception:
+            return False
+        if _FUNCTION_CALLS_OPEN not in tail and "<atem:invoke" not in tail:
+            return False
+        return self.is_reasoning_end(input_ids)
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         # Content-id slicing is unreliable for multi-token markers; the serving
