@@ -456,6 +456,42 @@ def test_num_init_messages_offset():
     assert items[0].type == "message"
 
 
+class _MultiToolCallingParser(_ToolCallingParser):
+    """Parser that extracts two tool calls (first complete, second truncated)."""
+
+    def __init__(self, tokenizer, *args, **kwargs):
+        super().__init__(tokenizer, *args, **kwargs)
+
+        class _TwoCallsStub:
+            supports_required_and_named = False
+
+            def extract_tool_calls(self, model_output, request):
+                return ExtractedToolCallInformation(
+                    tools_called=True,
+                    tool_calls=[
+                        ToolCall(
+                            id="call_1",
+                            type="function",
+                            function=FunctionCall(
+                                name="get_weather",
+                                arguments='{"location": "Paris"}',
+                            ),
+                        ),
+                        ToolCall(
+                            id="call_2",
+                            type="function",
+                            function=FunctionCall(
+                                name="get_weather",
+                                arguments='{"location": "Ber',
+                            ),
+                        ),
+                    ],
+                    content=None,
+                )
+
+        self._tool_parser = _TwoCallsStub()
+
+
 def test_length_truncation_marks_last_item_incomplete():
     """A turn cut by max_output_tokens ends in an `incomplete` item, both
     with a parser (tool call) and without one (plain message)."""
@@ -478,3 +514,40 @@ def test_length_truncation_marks_last_item_incomplete():
     ctx.append_output(_make_request_output(text="cut mid sen", finish_reason="length"))
     assert ctx.response_messages[-1].type == "message"
     assert ctx.response_messages[-1].status == "incomplete"
+
+
+def test_length_truncation_with_parallel_tool_calls_false():
+    """With `parallel_tool_calls=False`, truncation during a suppressed second
+    tool call keeps the first call `completed`, while truncation of the first
+    call itself marks it `incomplete`."""
+    request = _make_request(
+        tool_choice="auto",
+        parallel_tool_calls=False,
+        tools=[
+            {
+                "type": "function",
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+    )
+
+    ctx = _make_context(
+        _MultiToolCallingParser, request=request, enable_auto_tools=True
+    )
+    ctx.append_output(_make_request_output(text="two calls", finish_reason="length"))
+    items = ctx.make_response_output_items()
+    assert len(items) == 1
+    assert items[0].type == "function_call"
+    assert items[0].arguments == '{"location": "Paris"}'
+    assert items[0].status == "completed"
+
+    ctx_single = _make_context(
+        _ToolCallingParser, request=request, enable_auto_tools=True
+    )
+    ctx_single.append_output(
+        _make_request_output(text="one call", finish_reason="length")
+    )
+    single_items = ctx_single.make_response_output_items()
+    assert len(single_items) == 1
+    assert single_items[0].status == "incomplete"

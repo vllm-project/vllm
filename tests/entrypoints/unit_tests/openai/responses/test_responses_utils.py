@@ -1170,6 +1170,27 @@ class TestBuildResponseOutputItemsStatus:
         assert first.status == "completed"
         assert last.status == "incomplete"
 
+    def test_length_with_parallel_tool_calls_false(self):
+        message, first = build_response_output_items(
+            reasoning=None,
+            content="hi",
+            tool_calls=self._CALLS,
+            finish_reason="length",
+            parallel_tool_calls=False,
+        )
+        assert message.status == "completed"
+        assert first.arguments == '{"city": "Paris"}'
+        assert first.status == "completed"
+
+        (truncated_first,) = build_response_output_items(
+            reasoning=None,
+            content=None,
+            tool_calls=self._CALLS[1:],
+            finish_reason="length",
+            parallel_tool_calls=False,
+        )
+        assert truncated_first.status == "incomplete"
+
 
 class TestToolSearch:
     JIRA = {

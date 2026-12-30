@@ -38,9 +38,6 @@ from vllm.entrypoints.openai.responses.utils import (
     construct_tool_dicts,
     response_item_status,
 )
-from vllm.entrypoints.serve.utils.tool_calls_utils import (
-    maybe_filter_parallel_tool_calls,
-)
 from vllm.logprobs import LogprobsOnePosition, SampleLogprobs
 from vllm.outputs import RequestOutput
 from vllm.parser.abstract_parser import Parser
@@ -390,11 +387,10 @@ class ParsableContext(ConversationContext):
                 build_response_output_items(
                     reasoning=reasoning,
                     content=content,
-                    tool_calls=maybe_filter_parallel_tool_calls(
-                        tool_calls or [], self.request
-                    ),
+                    tool_calls=tool_calls,
                     tools=self.request.tools,
                     finish_reason=completion.finish_reason,
+                    parallel_tool_calls=self.request.parallel_tool_calls,
                 )
             )
         elif completion.text:

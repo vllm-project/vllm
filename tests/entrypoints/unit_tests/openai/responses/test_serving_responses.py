@@ -2726,3 +2726,187 @@ async def test_streaming_parallel_tool_calls(
         if event.type == "response.output_item.done"
     ] == args[:num_calls]
     assert [item.arguments for item in events[-1].response.output] == args[:num_calls]
+
+
+@pytest.mark.asyncio
+async def test_streaming_parallel_tool_calls_false_boundary_and_length(monkeypatch):
+    """With `parallel_tool_calls=False`, the first tool call must close as soon
+    as `index >= 1` starts (before EOS) and stay `completed` if `length` cuts a
+    suppressed subsequent tool call, while still becoming `incomplete` if `length`
+    cuts the first tool call itself."""
+    monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
+    serving = _make_serving_instance(tool_parser="hermes")
+    tools = [{"type": "function", "name": "get_weather", "parameters": {}}]
+
+    # Case 1: f1 completes, f2 starts on chunk 2, f3 truncated by length on chunk 3.
+    request = ResponsesRequest(
+        input="hi",
+        tools=tools,
+        parallel_tool_calls=False,
+        stream=True,
+        store=False,
+    )
+    context = SimpleContext(
+        response_parser=serving.online_renderer.make_parser(request, {})
+    )
+    chunks = [
+        (
+            (
+                '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n'
+                "</tool_call>\n"
+            ),
+            None,
+        ),
+        ('<tool_call>\n{"name": "get_weather", "arguments": {"city": "Ber', None),
+        (
+            (
+                'lin"}}\n</tool_call>\n<tool_call>\n{"name": "get_weather", '
+                '"arguments": {"city": "Tok'
+            ),
+            "length",
+        ),
+    ]
+    chunk_step = 0
+
+    async def result_generator():
+        nonlocal chunk_step
+        for i, (text, finish) in enumerate(chunks):
+            chunk_step = i + 1
+            context.append_output(_make_request_output(text, [i], finish_reason=finish))
+            yield context
+
+    events_with_step = [
+        (chunk_step, event)
+        async for event in serving.responses_stream_generator(
+            request=request,
+            sampling_params=SamplingParams(max_tokens=64),
+            result_generator=result_generator(),
+            context=context,
+            model_name="test-model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id="req"),
+        )
+    ]
+
+    done_with_step = [
+        (step, event)
+        for step, event in events_with_step
+        if event.type
+        in ("response.function_call_arguments.done", "response.output_item.done")
+    ]
+    assert [step for step, _ in done_with_step] == [2, 2]
+    item_done = done_with_step[1][1]
+    assert item_done.item.arguments == '{"city": "Paris"}'
+    assert item_done.item.status == "completed"
+
+    final_event = events_with_step[-1][1]
+    assert isinstance(final_event, ResponseIncompleteEvent)
+    assert [(item.arguments, item.status) for item in final_event.response.output] == [
+        ('{"city": "Paris"}', "completed")
+    ]
+
+    # Case 2: f1 itself is truncated by length with no subsequent tool call.
+    request_trunc = ResponsesRequest(
+        input="hi",
+        tools=tools,
+        parallel_tool_calls=False,
+        stream=True,
+        store=False,
+    )
+    context_trunc = SimpleContext(
+        response_parser=serving.online_renderer.make_parser(request_trunc, {})
+    )
+
+    async def truncated_first_generator():
+        context_trunc.append_output(
+            _make_request_output(
+                '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Par',
+                [0],
+                finish_reason="length",
+            )
+        )
+        yield context_trunc
+
+    trunc_events = [
+        event
+        async for event in serving.responses_stream_generator(
+            request=request_trunc,
+            sampling_params=SamplingParams(max_tokens=16),
+            result_generator=truncated_first_generator(),
+            context=context_trunc,
+            model_name="test-model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id="req"),
+        )
+    ]
+    assert [
+        e.item.status for e in trunc_events if e.type == "response.output_item.done"
+    ] == ["incomplete"]
+    assert [item.status for item in trunc_events[-1].response.output] == ["incomplete"]
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_parallel_tool_calls_false_length_status(monkeypatch):
+    """Non-streaming Responses with `parallel_tool_calls=False` and
+    `finish_reason='length'` must keep the first call `completed` when later
+    tool calls were discarded, and mark it `incomplete` when it was the only
+    call."""
+    monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
+    serving = _make_serving_instance(tool_parser="hermes")
+    request = ResponsesRequest(
+        input="hi",
+        tools=[{"type": "function", "name": "get_weather", "parameters": {}}],
+        parallel_tool_calls=False,
+        stream=False,
+        store=False,
+    )
+    two_calls_text = (
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n'
+        "</tool_call>\n"
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Berlin"}}\n'
+        "</tool_call>"
+    )
+    ctx_two = _make_simple_context_with_output(
+        two_calls_text,
+        [1, 2],
+        response_parser=serving.online_renderer.make_parser(request, {}),
+        finish_reason="length",
+    )
+    resp_two = await serving.responses_full_generator(
+        request=request,
+        sampling_params=SamplingParams(max_tokens=32),
+        result_generator=_empty_context_generator(),
+        context=ctx_two,
+        model_name="test-model",
+        tokenizer=MagicMock(),
+        request_metadata=RequestResponseMetadata(request_id="req"),
+    )
+    assert isinstance(resp_two, ResponsesResponse)
+    assert resp_two.status == "incomplete"
+    assert [(item.arguments, item.status) for item in resp_two.output] == [
+        ('{"city": "Paris"}', "completed")
+    ]
+
+    one_call_text = (
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n'
+        "</tool_call>"
+    )
+    ctx_one = _make_simple_context_with_output(
+        one_call_text,
+        [1],
+        response_parser=serving.online_renderer.make_parser(request, {}),
+        finish_reason="length",
+    )
+    resp_one = await serving.responses_full_generator(
+        request=request,
+        sampling_params=SamplingParams(max_tokens=16),
+        result_generator=_empty_context_generator(),
+        context=ctx_one,
+        model_name="test-model",
+        tokenizer=MagicMock(),
+        request_metadata=RequestResponseMetadata(request_id="req"),
+    )
+    assert isinstance(resp_one, ResponsesResponse)
+    assert [(item.arguments, item.status) for item in resp_one.output] == [
+        ('{"city": "Paris"}', "incomplete")
+    ]
