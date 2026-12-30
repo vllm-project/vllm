@@ -299,6 +299,14 @@ struct FakeMultimodalBackend {
     model_info: vllm_chat::multimodal::MultimodalModelInfo,
 }
 
+impl Default for FakeMultimodalBackend {
+    fn default() -> Self {
+        Self {
+            model_info: qwen_multimodal_model_info(Default::default()),
+        }
+    }
+}
+
 impl TextBackend for FakeMultimodalBackend {
     fn tokenizer(&self) -> DynTokenizer {
         Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID))
@@ -3797,7 +3805,9 @@ async fn control_profile_session_forwards_options() {
             default_ready_response(),
             Arc::new(FakeTextBackend::default()),
             None,
-            |state| state.with_profiler(Some("torch".to_string())),
+            |state| {
+                state.with_test_engine_core(|config| config.profiler = Some("torch".to_string()))
+            },
             |dealer, push| {
                 boxed_test_future(async move {
                     let start = reply_utility(dealer, push, "profile", Value::Nil).await;
@@ -4013,7 +4023,8 @@ async fn control_aggregates_multi_engine_capacity() {
 }
 
 #[test]
-fn kv_event_sources_only_include_complete_publisher_bound_layouts() {
+fn kv_event_sources_bind_cache_metadata_to_the_publisher() {
+    use prost::Message as _;
     let ready_for_rank = |rank| {
         let mut ready = kv_event_ready(rank);
         let config = ready.kv_events_config.as_mut().unwrap();
@@ -4043,55 +4054,53 @@ fn kv_event_sources_only_include_complete_publisher_bound_layouts() {
     };
     let mut first = ready_for_rank(4);
     let mut second = ready_for_rank(5);
+    first.kv_cache_lookup = None;
+    second.kv_connectors = vec!["TestConnector".into()];
+    second.kv_cache_lookup.as_mut().unwrap().connector_metadata = Some(serde_json::json!({"x":1}));
     let response = kv_event_discovery(&[&second, &first]);
     assert_eq!(response.sources.len(), 4);
-    let ranks = response.cache_metadata.unwrap().ranks;
-    assert_eq!(ranks.len(), 2);
-    assert_eq!(ranks[0].rank, 5);
-    assert_eq!(ranks[0].publisher_topic, "worker-5");
-    assert_eq!(ranks[0].hash_lookahead_tokens, 1);
-    assert_eq!(ranks[0].scheduled_spec_tokens, 2);
-    assert_eq!(ranks[0].groups[0].window_reach, Some(33));
-    assert!(ranks[0].groups[0].draft_window);
+    let publisher = &response.sources[0];
+    assert_eq!(publisher.data_parallel_rank, Some(5));
+    assert_eq!(publisher.topic, "worker-5");
+    let layout = publisher.cache_metadata.as_ref().unwrap();
+    assert_eq!(layout.hash_lookahead_tokens, 1);
+    assert_eq!(layout.scheduled_spec_tokens, 2);
+    assert_eq!(layout.groups[0].window_reach, Some(33));
+    assert!(layout.groups[0].draft_window);
+    assert_eq!(
+        layout.connector_metadata_json.as_deref(),
+        Some(r#"{"x":1}"#)
+    );
+    assert!(response.sources[1].cache_metadata.is_none());
+    assert!(response.sources[2].cache_metadata.as_ref().unwrap().groups.is_empty());
 
-    let oversized = "a".repeat(4 * 1024 * 1024);
-    first.kv_cache_lookup.as_mut().unwrap().connector_metadata =
-        Some(serde_json::json!({"optional": oversized}));
+    let limit = 4 * 1024 * 1024;
     second.kv_cache_lookup.as_mut().unwrap().connector_metadata =
-        Some(serde_json::json!({"prefill_backoff": {"tokens": 1}}));
-    let reduced = kv_event_discovery(&[&second, &first]).cache_metadata.unwrap().ranks;
-    assert!(reduced[0].connector_metadata_json.is_some());
-    assert!(reduced[1].connector_metadata_json.is_none());
+        Some(serde_json::json!({"x": "a".repeat(limit)}));
+    let response = kv_event_discovery(&[&second]);
+    let layout = response.sources[0].cache_metadata.as_ref().unwrap();
+    assert_eq!(layout.kv_connector, "TestConnector");
+    assert!(layout.connector_metadata_json.is_none());
+    assert_eq!(layout.groups.len(), 1);
 
-    let unavailable = |engine: &EngineCoreReadyResponse| {
-        let result = kv_event_discovery(&[engine, &second]);
-        assert_eq!(result.sources.len(), 4);
-        assert!(result.cache_metadata.unwrap().ranks.is_empty());
-    };
-    unavailable(&second);
-    first.kv_cache_lookup.as_mut().unwrap().connector_metadata =
-        Some(serde_json::json!({"prefill_backoff": oversized}));
-    unavailable(&first);
-    first = ready_for_rank(4);
-    first.prefix_hash_config.as_mut().unwrap().hash_algo = "sha256".into();
-    let ranks = kv_event_discovery(&[&first]).cache_metadata.unwrap().ranks;
-    assert_eq!(ranks[0].hash_algorithm, "sha256");
-    first.prefix_hash_config.as_mut().unwrap().hash_algo = "xxhash_cbor".into();
-    unavailable(&first);
-    first = ready_for_rank(4);
-    first.kv_cache_groups.clear();
-    unavailable(&first);
-    first = ready_for_rank(4);
-    first.kv_cache_lookup = None;
-    unavailable(&first);
+    second.prefix_hash_config.as_mut().unwrap().hash_algo = "sha256".into();
+    assert_eq!(
+        kv_event_sources(&second)[0].cache_metadata.as_ref().unwrap().hash_algorithm,
+        "sha256"
+    );
+    second.prefix_hash_config.as_mut().unwrap().hash_algo = "xxhash_cbor".into();
+    assert!(
+        kv_event_sources(&second)[0]
+            .cache_metadata
+            .as_ref()
+            .unwrap()
+            .root_hash
+            .is_empty()
+    );
 
-    // Even the empty metadata marker may not fit alongside the original sources.
-    use prost::Message as _;
-    let limit = oversized.len();
-    first.kv_events_config.as_mut().unwrap().topic = oversized;
-    let mut original = kv_event_discovery(&[&first]);
-    original.cache_metadata = None;
-    let excess = original.encoded_len() - limit;
+    // Preserve even a publisher that exactly fills the original response.
+    first.kv_events_config.as_mut().unwrap().topic = "a".repeat(limit);
+    let excess = kv_event_discovery(&[&first]).encoded_len() - limit;
     first.kv_events_config.as_mut().unwrap().topic.truncate(limit - excess);
     assert_eq!(kv_event_discovery(&[&first]).encoded_len(), limit);
 }
@@ -4104,6 +4113,7 @@ fn kv_event_ready(rank: u32) -> EngineCoreReadyResponse {
         publisher: "null".to_string(),
         endpoint: format!("tcp://*:{}", 5555 + 2 * rank),
         replay_endpoint: Some(format!("tcp://*:{}", 5556 + 2 * rank)),
+        snapshot_endpoint: None,
         buffer_steps: 10_000,
         hwm: 100_000,
         max_queue_size: 100_000,
@@ -4132,6 +4142,7 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
     assert_eq!(source.buffer_steps, 10_000);
     assert_eq!(source.hwm, 100_000);
     assert_eq!(source.max_queue_size, 100_000);
+    assert_eq!(source.snapshot_endpoint, "");
 
     let config = ready.kv_events_config.as_mut().unwrap();
     config.frontend_endpoint = Some("ipc:///tmp/vllm-rs-i-kv0".to_string());
@@ -4146,6 +4157,13 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
             schema_version: 1,
             ..Default::default()
         }
+    );
+
+    let config = ready.kv_events_config.as_mut().unwrap();
+    config.snapshot_endpoint = Some("tcp://10.0.0.2:5561".to_string());
+    assert_eq!(
+        kv_event_sources(&ready)[0].snapshot_endpoint,
+        "tcp://10.0.0.2:5561"
     );
 }
 

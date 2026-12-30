@@ -232,40 +232,7 @@ message StopProfileResponse {}
 // ======================================================================================
 
 message GetKvEventSourcesRequest {}
-message GetKvEventSourcesResponse {
-  repeated KvEventSource sources = 1;
-  reserved 2;
-  // Absent on older servers. An empty list of ranks means metadata is unavailable.
-  KvCacheMetadata cache_metadata = 3;
-}
-
-message KvCacheMetadata {
-  repeated KvCacheRank ranks = 1;
-}
-
-message KvCacheRank {
-  uint32 rank = 1;
-  string publisher_topic = 2;
-  string hash_algorithm = 3;
-  bytes root_hash = 4;
-  uint32 hash_block_size = 5;
-  uint32 hash_lookahead_tokens = 6;
-  uint32 scheduled_spec_tokens = 7;
-  bool partial_hash_hits = 8;
-  repeated KvCacheGroup groups = 9;
-  optional string connector_metadata_json = 10;
-}
-
-message KvCacheGroup {
-  uint32 group_idx = 1;
-  string kind = 2;
-  uint32 block_size = 3;
-  optional uint32 sliding_window = 4;
-  // Past tokens retained by the engine, including additional speculative reach.
-  optional uint32 window_reach = 5;
-  // A draft window is anchored at the end of the request.
-  bool draft_window = 6;
-}
+message GetKvEventSourcesResponse { repeated KvEventSource sources = 1; }
 
 message KvEventSource {
   string transport = 1;
@@ -278,4 +245,32 @@ message KvEventSource {
   uint32 buffer_steps = 8;
   uint32 hwm = 9;
   uint32 max_queue_size = 10;
+  // Snapshot ROUTER address; empty when snapshots are off.
+  string snapshot_endpoint = 11;
+  // On the ZMQ publisher only. Missing or empty groups imply no verified layout.
+  KvCacheMetadata cache_metadata = 12;
+}
+
+message KvCacheMetadata {
+  string hash_algorithm = 1;
+  bytes root_hash = 2;
+  uint32 hash_block_size = 3;
+  uint32 hash_lookahead_tokens = 4;
+  uint32 scheduled_spec_tokens = 5;
+  bool partial_hash_hits = 6;
+  repeated KvCacheGroup groups = 7;
+  string kv_connector = 8;
+  // Optional public parameters supplied by the connector, omitted if too large.
+  optional string connector_metadata_json = 9;
+}
+
+message KvCacheGroup {
+  uint32 group_idx = 1;
+  string kind = 2;
+  uint32 block_size = 3;
+  optional uint32 sliding_window = 4;
+  // Past tokens retained, including any additional speculative reach.
+  optional uint32 window_reach = 5;
+  // Draft windows are anchored at the end of the request.
+  bool draft_window = 6;
 }

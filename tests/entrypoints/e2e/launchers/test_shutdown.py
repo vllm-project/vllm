@@ -501,12 +501,13 @@ async def test_wait_timeout_with_short_duration():
 
 
 @pytest.mark.skip_rust_frontend(
-    "closes in-flight connections at the drain deadline instead of returning aborts"
+    "closes in-flight connections at the drain deadline instead of returning errors"
 )
 @pytest.mark.asyncio
-async def test_wait_timeout_aborts_requests_past_deadline():
-    """Verify a request still running at the drain deadline ends with
-    finish_reason='abort' and the server exits within the budget."""
+async def test_wait_timeout_fails_requests_past_deadline():
+    """Verify requests still running at the drain deadline get a 503, sent as an
+    error event after the text of a stream, and the server exits within the
+    budget."""
     wait_timeout = 2
     server_args = [
         "--dtype",
@@ -540,18 +541,27 @@ async def test_wait_timeout_aborts_requests_past_deadline():
                 extra_body={"ignore_eos": True},
             )
         )
+        stream = await client.completions.create(
+            model=MODEL_NAME,
+            prompt="Write a story: ",
+            max_tokens=8000,
+            stream=True,
+            extra_body={"ignore_eos": True},
+        )
+        chunk = await anext(stream)
+        assert chunk.choices[0].finish_reason is None
         await _wait_for_running_request(remote_server.url_for("metrics"))
 
         start_time = time.time()
         proc.send_signal(signal.SIGTERM)
 
-        response = await asyncio.wait_for(
-            request, timeout=wait_timeout + _SHUTDOWN_DETECTION_TIMEOUT
-        )
-        assert response.choices[0].finish_reason == "abort", (
-            f"Expected the request to be aborted at the drain deadline, got "
-            f"finish_reason={response.choices[0].finish_reason!r}"
-        )
+        async with asyncio.timeout(wait_timeout + _SHUTDOWN_DETECTION_TIMEOUT):
+            with pytest.raises(openai.APIError, match="shutting down"):
+                async for chunk in stream:
+                    assert chunk.choices[0].finish_reason is None
+            with pytest.raises(openai.InternalServerError) as exc_info:
+                await request
+        assert exc_info.value.status_code == 503
 
         # The drain timeout plus EngineCore teardown, with room for slow CI.
         max_wait = wait_timeout + 15
@@ -614,8 +624,7 @@ async def test_abort_timeout_fails_inflight_requests():
                 request_task.cancel()
             await asyncio.gather(request_task, return_exceptions=True)
 
-        # With abort timeout (0), requests should be aborted (finish_reason='abort')
-        # or rejected (connection errors or API errors)
+        # With abort timeout (0), requests should fail (API or connection errors)
         assert (
             state.aborted_requests > 0
             or state.connection_errors > 0
@@ -739,6 +748,43 @@ async def test_request_reaching_draining_engine_is_retryable():
             # Disconnect, so that the server does not drain this request on exit.
             inflight_request.cancel()
             await asyncio.gather(inflight_request, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_renderer_stays_open_during_drain():
+    """Building an echo response with logprobs uses the renderer after generation
+    ends, so a request in flight at SIGTERM needs it until the drain is over."""
+    server_args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "8192",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.05",
+        "--max-num-seqs",
+        "4",
+        "--shutdown-timeout",
+        "60",
+    ]
+
+    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+        client = remote_server.get_async_client(timeout=60)
+        inflight_request = asyncio.create_task(
+            client.completions.create(
+                model=MODEL_NAME,
+                prompt="Write a story: ",
+                max_tokens=4000,
+                echo=True,
+                logprobs=1,
+                extra_body={"ignore_eos": True},
+            )
+        )
+        await _wait_for_running_request(remote_server.url_for("metrics"))
+        remote_server.proc.send_signal(signal.SIGTERM)
+
+        response = await inflight_request
+        assert response.choices[0].finish_reason == "length"
 
 
 @pytest.mark.asyncio

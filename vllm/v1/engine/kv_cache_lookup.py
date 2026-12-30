@@ -33,7 +33,6 @@ def get_kv_cache_lookup(
     if (
         not manager.enable_kv_cache_events
         or not manager.enable_caching
-        or config.lora_config is not None
         or config.weight_transfer_config is not None
         or config.diffusion_config is not None
         or manager.mamba_shared_prefix_checkpoint
@@ -42,13 +41,12 @@ def get_kv_cache_lookup(
         or scheduler.aux_output_connector is not None
         or manager.hash_block_size != prefix.hash_block_size
         or manager.block_pool.num_hash_lookahead_tokens != prefix.num_lookahead_tokens
-        or scheduler.num_hash_lookahead_tokens != prefix.num_lookahead_tokens
     ):
         return None
 
     windows: list[tuple[int, bool] | None] = []
     for group in manager.kv_cache_config.kv_cache_groups:
-        if not group.prefix_cacheable or group.prefix_replay_tokens:
+        if not group.prefix_cacheable:
             return None
         cls = group.manager_cls
         if cls is MambaManager:

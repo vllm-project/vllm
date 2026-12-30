@@ -21,7 +21,12 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import dp_max_tokens
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.models.deepseek_v41.amd.akr_routes import MAX_ROWS, ROUTES, decode_rows
+from vllm.model_executor.utils import refill_derived
+from vllm.models.deepseek_v41.amd.akr_routes import (
+    MAX_ROWS,
+    ROUTES,
+    decode_rows,
+)
 
 logger = init_logger(__name__)
 
@@ -81,6 +86,8 @@ def post_load(model, draft: bool) -> None:
             why = "the shared expert is fused into the routed experts"
         elif experts.swiglu_limit not in (0.0, 10.0):
             why = f"SwiGLU limit {experts.swiglu_limit}"
+        elif experts.quant != "a8w4":
+            why = f"{experts.quant} activations (fused_ep8 runs a8w4)"
         else:
             why = None
             layers.append(experts)
@@ -135,6 +142,6 @@ def post_load(model, draft: bool) -> None:
             inter=experts.intermediate_size,
             shuffled=True,
         )
-        experts.akr = FusedEp8(ctx, weights)
+        refill_derived(experts, "akr", FusedEp8(ctx, weights))
     ctx.warm_up(first.akr.weights)
     logger.info("amd_kernels fused_ep8 on %d layers", len(layers))
