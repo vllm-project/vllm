@@ -2196,7 +2196,6 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 is_video, is_audio, num_video, num_audio
             )
 
-        deepstack_input_embeds = None
         # split the feat dim to obtain multi-scale visual feature
         has_vision_embeddings = [
             embeddings.shape[-1] != self.config.text_config.hidden_size
@@ -2249,22 +2248,26 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 if not is_interleaved:
                     mm_position_idx += num_tokens
 
-            deepstack_input_embeds = inputs_embeds.new_zeros(
-                inputs_embeds.size(0), multiscale_len * inputs_embeds.size(1)
-            )
-            deepstack_input_embeds = _merge_multimodal_embeddings(
-                inputs_embeds=deepstack_input_embeds,
-                multimodal_embeddings=multimodal_embeddings_multiscale,
-                is_multimodal=is_vision,
-            )
-            deepstack_input_embeds = (
-                deepstack_input_embeds.view(
-                    inputs_embeds.shape[0], multiscale_len, visual_dim
-                )
-                .permute(1, 0, 2)
-                .contiguous()
-            )
-            self._set_deepstack_input_embeds(deepstack_input_embeds)
+            deepstack_buffers = getattr(self, "deepstack_input_embeds", None)
+            if deepstack_buffers:
+                num_tokens = inputs_embeds.size(0)
+                if num_tokens > deepstack_buffers[0].size(0):
+                    self._resize_deepstack_input_embeds(num_tokens)
+                    deepstack_buffers = self.deepstack_input_embeds
+                self.deepstack_input_embeds_num_tokens = num_tokens
+                for level, buffer in enumerate(deepstack_buffers):
+                    start = level * visual_dim
+                    level_embeds = [
+                        embed[..., start : start + visual_dim]
+                        for embed in multimodal_embeddings_multiscale
+                    ]
+                    _merge_multimodal_embeddings(
+                        inputs_embeds=buffer[:num_tokens],
+                        multimodal_embeddings=(
+                            level_embeds[0] if len(level_embeds) == 1 else level_embeds
+                        ),
+                        is_multimodal=is_vision,
+                    )
 
         if is_interleaved:
             return merge_interleaved_embeddings(

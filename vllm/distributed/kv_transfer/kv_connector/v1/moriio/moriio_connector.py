@@ -1742,18 +1742,14 @@ class MoRIIOConnectorScheduler:
         """Per notified group, the leading blocks P must not write: D's null
         slots and prefix-cache hits. P still writes every Mamba state and ring
         buffer, and each group's last block."""
-        # 1: P skips the block (a null slot or a prefix-cache hit), 0: writes it.
-        held = [
-            [int(b.is_null or b.block_hash is not None) for b in group]
-            for group in blocks.blocks
-        ]
+        writable = blocks.get_unhashed_block_mask()
         # Same group order and span start as _clamp_to_prompt_blocks: the
         # skip counts from the first notified block of each group.
         config = self.kv_cache_config
-        starts = [0] * len(block_notify_list)
+        groups = config.transfer_groups
+        if len(writable) != len(groups):
+            writable = [writable[i] for i in config.transfer_group_ids]
         if self._has_mamba:
-            groups = config.transfer_groups
-            held = list(config.select_transfer_block_ids(held))
             # Sliding-window groups start at the window (_prompt_window_blocks).
             starts = [
                 self._prompt_window_span(req, g)[0]
@@ -1762,11 +1758,6 @@ class MoRIIOConnectorScheduler:
                 for g in groups
             ]
         else:
-            if len(held) != len(self.blocks_per_sw) and len(held) == len(
-                config.kv_cache_groups
-            ):
-                held = list(config.select_transfer_block_ids(held))
-            groups = config.transfer_groups
             num_tokens = self._write_prompt_tokens(req)
             starts = [
                 self._prompt_block_span(g, num_tokens)[0]
@@ -1774,14 +1765,14 @@ class MoRIIOConnectorScheduler:
             ]
         skips: list[int] = []
         for group, flags, notified, start in zip(
-            groups, held, block_notify_list, starts, strict=True
+            groups, writable, block_notify_list, starts, strict=True
         ):
             num_skip = 0
             if issubclass(
                 group.manager_cls, (FullAttentionManager, SlidingWindowManager)
             ):
                 flags = flags[start : start + max(len(notified) - 1, 0)]
-                num_skip = next((i for i, f in enumerate(flags) if not f), len(flags))
+                num_skip = next((i for i, f in enumerate(flags) if f), len(flags))
             skips.append(num_skip)
         return skips
 
