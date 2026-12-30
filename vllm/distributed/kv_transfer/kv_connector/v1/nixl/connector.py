@@ -476,10 +476,10 @@ class NixlPushConnector(NixlBaseConnector):
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
     def can_preempt(self, request_id: str) -> bool:
-        return (
-            self.connector_scheduler is None
-            or self.connector_scheduler.far.can_preempt(request_id)
-        )
+        if self.connector_scheduler is None:
+            return True
+        assert isinstance(self.connector_scheduler, NixlPushConnectorScheduler)
+        return self.connector_scheduler.far.can_preempt(request_id)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Drive push processing on the worker.
@@ -498,6 +498,7 @@ class NixlPushConnector(NixlBaseConnector):
         super().wait_for_save()
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+        assert isinstance(self.connector_worker, NixlPushConnectorWorker)
         self.connector_worker.wait_for_save(self._connector_metadata)
 
 
