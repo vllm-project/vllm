@@ -1,0 +1,15 @@
+suite: test pod disruption budget
+templates:
+  - poddisruptionbudget.yaml
+tests:
+  - it: should select pods using the configured labels
+    set:
+      labels:
+        environment: production
+        release: qwen-serving
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            environment: production
+            release: qwen-serving
