@@ -198,6 +198,10 @@ def load_audio_pyav(
                         chunks.append(arr)
                 else:
                     arr = frame.to_ndarray()
+                    if not frame.format.is_planar:
+                        # Packed frames are (1, samples * channels) with
+                        # interleaved channels; deinterleave to (channels, samples).
+                        arr = arr.reshape(-1, frame.layout.nb_channels).T
                     total_samples += arr.shape[-1]
                     total_decode_bytes += arr.nbytes
                     chunks.append(arr)
