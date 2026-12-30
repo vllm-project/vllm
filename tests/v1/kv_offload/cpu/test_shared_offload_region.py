@@ -1316,6 +1316,7 @@ def test_hugetlbfs_allocation_with_env_path(iid, mountinfo_available, request):
     hugepage_path = os.environ.get("VLLM_TEST_HUGETLBFS_PATH")
     if not hugepage_path:
         pytest.skip("VLLM_TEST_HUGETLBFS_PATH is not set")
+    assert hugepage_path is not None
     if not mountinfo_available:
         request.getfixturevalue("unreadable_mountinfo")
 
@@ -1575,6 +1576,38 @@ def test_ftruncate_failure_removes_newly_created_file(monkeypatch):
         monkeypatch.undo()
         os.close(fd)
         _cleanup_file(mmap_path)
+
+
+def test_hugetlbfs_mmap_enomem_reports_reservation_failure(monkeypatch, tmp_path, iid):
+    config = CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS, path=str(tmp_path)
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=2M",)),
+    )
+    mapped_fds = []
+
+    def fail_mmap(fd, length, **kwargs):
+        assert length == HUGEPAGE_2MB
+        assert os.fstat(fd).st_size == length
+        mapped_fds.append(fd)
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    monkeypatch.setattr(mmap, "mmap", fail_mmap)
+    with pytest.raises(OSError, match="check the hugepage pool") as exc_info:
+        _make_region(iid, num_chunks=1, memory_config=config)
+
+    path = config.mmap_path(iid)
+    assert exc_info.value.errno == errno.ENOMEM
+    assert exc_info.value.filename == path
+    assert f"{HUGEPAGE_2MB} bytes" in str(exc_info.value)
+    assert not os.path.exists(path)
+    (fd,) = mapped_fds
+    with pytest.raises(OSError) as closed_fd:
+        os.fstat(fd)
+    assert closed_fd.value.errno == errno.EBADF
 
 
 # ---------------------------------------------------------------------------

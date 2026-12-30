@@ -482,12 +482,23 @@ class SharedOffloadRegion:
 
             single = len(self._segments) == 1
             if single:
-                self.mmap_obj = mmap.mmap(
-                    self.fd,
-                    self.mapped_size_bytes,
-                    flags=mmap.MAP_SHARED,
-                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
-                )
+                try:
+                    self.mmap_obj = mmap.mmap(
+                        self.fd,
+                        self.mapped_size_bytes,
+                        flags=mmap.MAP_SHARED,
+                        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                    )
+                except OSError as exc:
+                    if not use_hugetlbfs or exc.errno != errno.ENOMEM:
+                        raise
+                    raise OSError(
+                        errno.ENOMEM,
+                        f"Failed to mmap {self.mapped_size_bytes} bytes on hugetlbfs; "
+                        "check the hugepage pool for "
+                        f"{self.memory_config.hugepage_block_size}-byte pages",
+                        self.mmap_path,
+                    ) from exc
             else:
                 reservation = os.memfd_create("vllm_offload_reservation")
                 try:

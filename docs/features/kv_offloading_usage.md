@@ -216,9 +216,9 @@ vllm serve <model> \
 Invalid or unavailable hugepage mappings fail startup with an actionable error.
 Examples include a missing or unwritable `cpu_memory_path`, using `/dev/shm` for
 `hugetlbfs`, an unverified or non-hugetlbfs filesystem, a detected mount page size
-that does not match `cpu_hugepage_block_size`, or insufficient reserved
-hugepages when sizing the mmap file. If `/proc/self/mountinfo` cannot identify
-the filesystem, vLLM uses `stat -f` from `PATH` to verify its type.
+that does not match `cpu_hugepage_block_size`, or too few available hugepages
+when reserving the mapping. If `/proc/self/mountinfo` cannot identify the
+filesystem, vLLM uses `stat -f` from `PATH` to verify its type.
 
 To verify that the offload region is backed by hugepages, inspect the vLLM
 process mappings and look for the offload file under `cpu_memory_path`:

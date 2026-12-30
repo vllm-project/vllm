@@ -10,7 +10,7 @@ import pytest
 
 import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 from tests.v1.kv_offload.conftest import make_offloading_config
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
 from vllm.v1.kv_offload.cpu.memory import (
     HUGEPAGE_2MB,
     CPUOffloadMemoryBackend,
@@ -104,14 +104,16 @@ def test_tiering_spec_threads_memory_config_to_scheduler_and_worker(
 ) -> None:
     created_regions: list[Any] = []
     secondary_views: list[memoryview] = []
+    worker_regions: list[Any] = []
 
     class FakeEndpoint:
         def __init__(self, *args: Any, mmap_region: Any, **kwargs: Any) -> None:
-            self.mmap_region = mmap_region
+            worker_regions.append(mmap_region)
 
     class FakeSecondaryTier:
         tier_type = "fake"
         tolerates_off_thread_polling = False
+        access_mode = OffloadAccessMode.READWRITE
 
     def create_secondary_tier(
         tier_config: dict[str, Any],
@@ -136,9 +138,7 @@ def test_tiering_spec_threads_memory_config_to_scheduler_and_worker(
         "LocalCPUEndpoint",
         FakeEndpoint,
     )
-    monkeypatch.setattr(
-        tiering_spec_module, "CPUOffloadingWorker", lambda endpoint: endpoint
-    )
+    monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", MagicMock())
     monkeypatch.setattr(
         tiering_spec_module.SecondaryTierFactory,
         "create_secondary_tier",
@@ -157,7 +157,7 @@ def test_tiering_spec_threads_memory_config_to_scheduler_and_worker(
     )
 
     spec.get_manager(None)
-    worker = spec.create_worker(MagicMock())
+    spec.create_worker(MagicMock())
 
     scheduler_region = created_regions[0]
     worker_region = created_regions[1]
@@ -167,7 +167,7 @@ def test_tiering_spec_threads_memory_config_to_scheduler_and_worker(
     assert worker_region.memory_config is spec.cpu_memory_config
     assert scheduler_region.mmap_path.startswith(str(tmp_path))
     assert worker_region.mmap_path.startswith(str(tmp_path))
-    assert worker.mmap_region is worker_region
+    assert worker_regions == [worker_region]
     assert secondary_views == [scheduler_region.kv_view]
 
 
