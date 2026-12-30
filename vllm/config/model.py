@@ -243,11 +243,11 @@ class ModelConfig:
       segment-based chat encoder (no `--trust-remote-code` required); selected
       automatically for `Qwen4MoeForConditionalGeneration`.
     - "glm5_next" uses the "hf" tokenizer and renderer on the Python frontend;
-      the Rust frontend renders GLM-5.3 and GLM-5.3-Flash prompts natively,
-      and selects this under "auto" for the `glm5_next` model type
-      (GLM-5.3-Flash). GLM-5.3-Flash multimodal inputs require the Rust
-      frontend; Python supports text-only inference with image and video
-      limits set to zero.
+      the Rust frontend renders GLM-5.3, GLM-5.3-Flash and GLM-5.4 prompts
+      natively, and selects this under "auto" for the `glm5_next`
+      (GLM-5.3-Flash) and `glm_loop` (GLM-5.4) model types. Multimodal inputs
+      of these two require the Rust frontend; Python supports text-only
+      inference with image and video limits set to zero.
     - "intellect4" will always use the "hf" tokenizer but render chat
       prompts with the INTELLECT-4 encoding instead of a Jinja template.
       INTELLECT-4 checkpoints are `DeepseekV4ForCausalLM`, so "auto" does
@@ -834,6 +834,14 @@ class ModelConfig:
                     f"You can pass `--convert {convert_option} to adapt "
                     "it into a pooling model."
                 )
+        if (
+            self.convert_type != "none"
+            and self.convert_type not in _RUNNER_CONVERTS[self.runner_type]
+        ):
+            raise ValueError(
+                f"`--convert {self.convert_type}` requires `--runner pooling`, "
+                f"got `--runner {self.runner_type}`."
+            )
 
         # Note: Initialize these attributes early because transformers fallback
         # may fail to load dynamic modules in child processes
