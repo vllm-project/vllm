@@ -527,6 +527,22 @@ Then set `"eviction_policy": "my_policy"` in `kv_connector_extra_config`, the sa
 
 Each entry in `secondary_tiers` is a dict with a required `type` field plus tier-specific fields.
 
+Set `batch.size` on each secondary tier to limit the number of keys per
+`lookup()` call during commit and re-commit. It must be a positive integer
+and overrides the default for that instance only. All built-in tiers default
+to `1`. For example, set `"batch.size": 16` in the `fs` entry and
+`"batch.size": 4` in the `obj` entry.
+
+A custom tier can set its own `commit_batch_size` class attribute. To support
+overrides, accept the optional `commit_batch_size` keyword and forward it to
+`super().__init__()`. The factory omits this keyword when `batch.size` is unset.
+
+Batching starts with the first primary miss. Each group contains at most
+as many keys as the largest batch size among eligible tiers. Each tier checks
+only keys the earlier tiers could not serve. The commit stops when no tier
+can serve a key. Larger batches can reduce calls but may trigger extra I/O
+for later keys in that group. Discovery and peer claims are unchanged.
+
 The filesystem and object-store tiers can publish hash-only `BlockStored` KV events for blocks they successfully store. Both tiers use the coarse-grained wire medium value `STORAGE`; the medium does not distinguish filesystem from object-store storage. To recover location semantics, set the optional `locality` field (`LOCAL` / `REMOTE`) on the tier entry — that field, not the medium, tells consumers whether the tier's blocks are local to the publishing vLLM instance. Set `enable_kv_events: true` in the tier's entry to opt in; events are published only when KV cache events are also enabled globally via `--kv-events-config`.
 
 Set the optional `locality` tier field to `LOCAL` or `REMOTE` to describe the tier's storage location relative to the publishing vLLM instance. `LOCAL` marks storage local to that instance, while `REMOTE` marks storage that is not local to it. When the setting is omitted, locality is unspecified. vLLM does not infer it from the tier type, so an `obj` tier is not implicitly `REMOTE`. A KV event includes `locality` only when the tier explicitly configures it. This metadata describes the tier property without implying that a consumer can already route requests to its blocks.

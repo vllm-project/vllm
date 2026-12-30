@@ -22,10 +22,10 @@ Key Design Principles:
 import functools
 import threading
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from itertools import chain
+from itertools import chain, islice
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -1593,6 +1593,66 @@ class TieringOffloadingManager(OffloadingManager):
         for state, plan_keys in self._plans_containing(keys):
             self._pin_readable(state, plan_keys)
 
+    def _probe_commit_batches(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+        exclude_tier_idx: int | None,
+        misses: Iterator[int],
+        results: list[LookupResult],
+        sources: list[int | None],
+    ) -> None:
+        """Filter tiers once per commit and stop at the first unavailable key."""
+        tiers: list[int] = []
+        window = 1
+        for i, tier in enumerate(self.secondary_tiers):
+            if i == exclude_tier_idx or not tier.access_mode.can_read:
+                continue
+            if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
+                continue
+            tiers.append(i)
+            window = max(window, tier.commit_batch_size)
+        if not tiers:
+            return
+
+        def record_hit(i: int, idx: int, result: LookupResult) -> bool:
+            if result is LookupResult.HIT:
+                results[idx] = LookupResult.HIT_PENDING
+                sources[idx] = i
+                return True
+            if result is LookupResult.RETRY:
+                results[idx] = result
+            return False
+
+        # Avoid building a generator per tier for single-key probes.
+        window = min(window, len(keys))
+        if window == 1:
+            for idx in misses:
+                for i in tiers:
+                    (result,) = self.secondary_tiers[i].lookup([keys[idx]], req_context)
+                    if record_hit(i, idx, result):
+                        break
+                else:
+                    return
+            return
+
+        def unresolved(i: int, indices: Iterator[int]) -> Iterator[int]:
+            tier = self.secondary_tiers[i]
+            size = min(tier.commit_batch_size, window)
+            while batch := list(islice(indices, size)):
+                answers = tier.lookup([keys[idx] for idx in batch], req_context)
+                for idx, result in zip(batch, answers, strict=True):
+                    if not record_hit(i, idx, result):
+                        yield idx
+
+        # Bound lookahead even when a downstream tier sees only sparse misses.
+        while batch := list(islice(misses, window)):
+            pending: Iterator[int] = iter(batch)
+            for i in tiers:
+                pending = unresolved(i, pending)
+            if next(pending, None) is not None:
+                break
+
     def _locate(
         self,
         keys: Sequence[OffloadKey],
@@ -1611,25 +1671,23 @@ class TieringOffloadingManager(OffloadingManager):
             misses = (
                 idx for idx, result in enumerate(results) if result is LookupResult.MISS
             )
-
-            def probe(i: int, batch: Sequence[OffloadKey]) -> Sequence[LookupResult]:
-                return self.secondary_tiers[i].lookup(batch, req_context)
-
-            # A commit stops at the first unavailable key. Claims need every result.
-            batches = ([idx] for idx in misses) if stop_on_miss else (list(misses),)
-            for batch in batches:
-                remaining = self._lookup_secondary(
+            if stop_on_miss:
+                self._probe_commit_batches(
+                    keys, req_context, exclude_tier_idx, misses, results, sources
+                )
+            else:
+                self._lookup_secondary(
                     keys,
                     req_context,
                     exclude_tier_idx,
-                    batch,
+                    list(misses),
                     results,
-                    probe=probe,
+                    probe=lambda i, batch: self.secondary_tiers[i].lookup(
+                        batch, req_context
+                    ),
                     hit_result=LookupResult.HIT_PENDING,
                     sources=sources,
                 )
-                if remaining:
-                    break
         return zip(keys, results, sources, strict=True)
 
     def _flush_pending_promotions(

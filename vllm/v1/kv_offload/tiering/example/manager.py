@@ -68,6 +68,7 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
         custom_param: int = 0,
         backpressure_detector: "BackpressureDetector | None" = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        commit_batch_size: int | None = None,
     ):
         """Initialize the example secondary tier.
 
@@ -79,6 +80,7 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
             backpressure_detector: Optional backpressure detector.
             access_mode: Direction(s) in which this tier may transfer data;
                 the tiering manager skips lookups and stores it cannot serve.
+            commit_batch_size: Maximum keys per commit lookup on this tier.
 
         """
         super().__init__(
@@ -87,6 +89,7 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
             tier_type=tier_type,
             backpressure_detector=backpressure_detector,
             access_mode=access_mode,
+            commit_batch_size=commit_batch_size,
         )
 
         self._config_info = ExampleTierInfo(example_info=custom_param)

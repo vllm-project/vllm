@@ -332,6 +332,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         remote_fw_dram_backend: str = "UCX",
         backpressure_detector: "BackpressureDetector | None" = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        commit_batch_size: int | None = None,
     ) -> None:
         super().__init__(
             offloading_spec,
@@ -339,6 +340,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             tier_type,
             backpressure_detector,
             access_mode=access_mode,
+            commit_batch_size=commit_batch_size,
         )
         primary_kv_view = parent_ctx.kv_view
         selected_policy = _resolve_policy(policy)

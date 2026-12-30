@@ -104,6 +104,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: Locality | str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        commit_batch_size: int | None = None,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -121,6 +122,7 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        commit_batch_size: Maximum keys per commit lookup on this tier.
 
         """
         super().__init__(
@@ -129,6 +131,7 @@ class FileSystemTierManager(SecondaryTierManager):
             tier_type,
             backpressure_detector,
             access_mode=access_mode,
+            commit_batch_size=commit_batch_size,
             enable_kv_events=enable_kv_events,
             locality=locality,
         )

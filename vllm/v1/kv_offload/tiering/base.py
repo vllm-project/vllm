@@ -23,7 +23,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.config import OffloadAccessMode, check_positive_int_option
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.backpressure import (
     BackpressureDetector,
@@ -350,6 +350,8 @@ class SecondaryTierManager(ABC):
     # instance built without __init__ (a stub, a test double) readable as
     # readwrite instead of raising; __init__ overrides it from config.
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
+    # Subclasses can set a different default for commit lookups.
+    commit_batch_size: int = 1
     # None when the tier emits no events, also for an instance without __init__.
     events: list[OffloadingEvent] | None = None
 
@@ -362,6 +364,7 @@ class SecondaryTierManager(ABC):
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         enable_kv_events: bool = False,
         locality: Locality | str | None = None,
+        commit_batch_size: int | None = None,
     ) -> None:
         """Args:
         offloading_spec: Offloading configuration.
@@ -376,6 +379,8 @@ class SecondaryTierManager(ABC):
             successfully stored to this tier.
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
+        commit_batch_size: Override the tier's default number of keys per
+            commit lookup.
 
         """
         self._offloading_spec = offloading_spec
@@ -391,6 +396,10 @@ class SecondaryTierManager(ABC):
             self.events = []
         self._bp_detector = backpressure_detector
         self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(access_mode)
+        self.commit_batch_size = check_positive_int_option(
+            f"{tier_type}.batch.size",
+            self.commit_batch_size if commit_batch_size is None else commit_batch_size,
+        )
         # Held while calling back into the manager, e.g. when a tier worker
         # thread materializes a promotion's deferred CPU allocation.
         self.manager_lock: threading.Lock = parent_ctx.lock

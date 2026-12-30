@@ -22,6 +22,12 @@ def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) ->
     return check_bool_option(key, extra_config.get(key, default))
 
 
+def check_positive_int_option(key: str, value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{key} must be a positive integer, got {value!r}")
+    return value
+
+
 def get_int_option(extra_config: Mapping[str, Any], key: str, default: int) -> int:
     value = extra_config.get(key, default)
     try:

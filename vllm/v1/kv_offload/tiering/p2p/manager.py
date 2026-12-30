@@ -266,6 +266,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         ucx_backend_params: dict[str, Any] | None = None,
         unbound_store_timeout_s: float = _UNBOUND_STORE_TIMEOUT_S,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        commit_batch_size: int | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the P2P secondary tier manager.
@@ -322,6 +323,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 blocks for them; `write` stages blocks for peers but never
                 fetches. The tiering manager skips the directions the mode
                 disables.
+            commit_batch_size: Maximum keys per commit lookup on this tier.
             **kwargs: Reserved for future tier-specific options.
 
         Raises:
@@ -348,6 +350,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             parent_ctx,
             tier_type,
             access_mode=access_mode,
+            commit_batch_size=commit_batch_size,
         )
         if self.access_mode.can_write and any(
             t is not StoreTrigger.ON_COMPUTE for t in offloading_spec.store_triggers
