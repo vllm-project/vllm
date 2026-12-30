@@ -43,12 +43,13 @@ def _skip_whitespace(text: str, pos: int) -> int:
     return pos
 
 
-def _mask_escaped(text: str) -> str:
+def _mask_escaped(text: str, start_token: str) -> str:
     """Blank out `<escape>` strings, keeping offsets, so tags inside them are
     not taken for real ones."""
-    parts = text.split(_ESCAPE)
+    prefix, start, call_text = text.partition(start_token)
+    parts = call_text.split(_ESCAPE)
     parts[1::2] = [" " * len(part) for part in parts[1::2]]
-    return _ESCAPE.join(parts)
+    return prefix + start + _ESCAPE.join(parts)
 
 
 def _decode_escaped(raw: str):
@@ -341,8 +342,8 @@ class FunctionGemmaToolParser(ToolParser):
             return None
 
         try:
-            masked_text = _mask_escaped(current_text)
-            masked_previous = _mask_escaped(previous_text)
+            masked_text = _mask_escaped(current_text, self.tool_call_start_token)
+            masked_previous = _mask_escaped(previous_text, self.tool_call_start_token)
             start_count = masked_text.count(self.tool_call_start_token)
             end_count = masked_text.count(self.tool_call_end_token)
             prev_start_count = masked_previous.count(self.tool_call_start_token)

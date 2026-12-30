@@ -272,6 +272,18 @@ class TestTemplateArgumentTypes:
         ]
         assert content == []
 
+    @pytest.mark.parametrize("size", [1, 1000])
+    def test_streaming_escape_in_leading_text_keeps_tool_call(
+        self, parser, mock_request, size
+    ):
+        output = (
+            f"Strings use <escape> here. {_START}"
+            f"call:get_weather{{location:<escape>Paris<escape>}}{_END}"
+        )
+        assert _stream(parser, mock_request, output, size) == [
+            ("get_weather", {"location": "Paris"})
+        ]
+
     def test_escaped_strings_keep_delimiters(self, parser):
         args = "note:<escape>a, b: {c} [d]<escape>,count:2"
         assert parser._parse_arguments(args) == {"note": "a, b: {c} [d]", "count": 2}
