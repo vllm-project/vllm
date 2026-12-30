@@ -36,6 +36,8 @@ from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 logger = init_logger(__name__)
 
 _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
+# The tracker sees about four new chunks for each chunk a large tier stores.
+_TRACKER_ENTRIES_PER_CHUNK = 4
 
 
 def _all_workers_barrier() -> None:
@@ -309,7 +311,10 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.store_threshold = self._store_threshold(self.extra_config)
         # Maximum entries in the internal tracker's LRU table.
         self.max_tracker_size = int(
-            self.extra_config.get("max_tracker_size", max(64_000, 4 * self.num_chunks))
+            self.extra_config.get(
+                "max_tracker_size",
+                max(64_000, _TRACKER_ENTRIES_PER_CHUNK * self.num_chunks),
+            )
         )
         if self.store_threshold >= 2 and self.max_tracker_size < 1:
             raise ValueError(
