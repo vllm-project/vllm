@@ -2660,6 +2660,38 @@ class TestTieringOffloadingManager:
         self.manager.commit_hits((), (), _CTX)
         assert not self._promotes(keys)
 
+    @pytest.mark.parametrize("between", ["preempted", "reset"])
+    def test_open_attempt_does_not_count_later(
+        self, manager_setup, monkeypatch, between
+    ):
+        """One job of an attempt lost its room and the other one is still to come
+        when the request is preempted or the cache is reset. The attempt counts no
+        more, so the next loss is a first one again."""
+        keys = to_keys(range(4))
+        for key in keys[:3]:
+            self.secondary_tier1.chunks[key] = True
+        self.secondary_tier2.chunks[keys[3]] = True
+        self._start_request()
+        self._commit_promotion(keys)
+        release = self._fill_primary(5)
+        if between == "reset":
+            self.manager._flush_pending_promotions(
+                [_CTX.req_id], tiers=[self.secondary_tier1]
+            )
+            release()
+            self.manager.reset_cache()
+            self.manager.on_reset_flushed()
+        else:
+            loads: list[TransferJob] = []
+            with monkeypatch.context() as m:
+                m.setattr(self.secondary_tier2, "submit_load", loads.append)
+                self._simulate_on_schedule_end(preempted_req_ids=(_CTX.req_id,))
+            self.secondary_tier2.submit_load(*loads)
+            self._simulate_on_schedule_end()
+            release()
+        self._lose_promotion_room(keys)
+        assert self._promotes(keys)
+
     def _fill_primary(self, num_chunks: int) -> Callable[[], None]:
         """Write `num_chunks` primary chunks. Returns what gives them back."""
         keys, writer = to_keys(range(90, 90 + num_chunks)), ReqContext(req_id="writer")

@@ -131,6 +131,11 @@ class RequestState:
     # cache reset start the count again.
     num_lost_attempts: int = 0
 
+    def restart_promotion_attempts(self) -> None:
+        """Start the count of lost attempts again, without those still open."""
+        self.promotion_attempts.clear()
+        self.num_lost_attempts = 0
+
 
 PrimaryAllocFn = Callable[
     [Collection[OffloadKey], Mapping[OffloadKey, int], ReqContext],
@@ -2278,7 +2283,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotion_failed_requests.difference_update(context.preempted_req_ids)
         for req_id in context.preempted_req_ids:
             if (state := self._req_state.get(req_id)) is not None:
-                state.num_lost_attempts = 0
+                state.restart_promotion_attempts()
 
         # Keys parked by this step's prepare_store cannot have completed yet, so
         # they are simply re-parked here and retried on the next step. That is
@@ -2384,7 +2389,7 @@ class TieringOffloadingManager(OffloadingManager):
         for state in self._req_state.values():
             state.plan_sources.clear()
             state.commit_pins.clear()
-            state.num_lost_attempts = 0
+            state.restart_promotion_attempts()
         self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
 
