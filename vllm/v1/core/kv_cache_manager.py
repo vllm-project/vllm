@@ -1314,15 +1314,26 @@ def create_kv_cache_manager(
     if mode is False or requires_gpu_block_pool:
         return KVCacheManager(**kwargs)
 
-    from vllm.v1.core.rust_kv_cache_manager import (
-        KVCacheManagerProtocol,
-        RustKVCacheManager,
-        create_rust_kv_cache_manager,
-    )
-
-    manager: KVCacheManagerProtocol[Any]
-    if mode is True:
-        manager = RustKVCacheManager(**kwargs)
+    try:
+        from vllm.v1.core.rust_kv_cache_manager import (
+            KVCacheManagerProtocol,
+            RustKVCacheManager,
+        )
+    except ImportError as exc:
+        if mode is True or exc.name != "vllm._rust_kv_cache":
+            raise
+        reason = str(exc)
     else:
-        manager = create_rust_kv_cache_manager(**kwargs)
-    return cast(KVCacheManager, manager)
+        reason = None
+        if mode is None:
+            reason = RustKVCacheManager.unsupported_reason(kwargs["kv_cache_config"])
+        if reason is None:
+            manager: KVCacheManagerProtocol[Any] = RustKVCacheManager(**kwargs)
+            return cast(KVCacheManager, manager)
+
+    logger.warning_once(
+        "VLLM_USE_RUST_KV_CACHE_MANAGER=auto falling back to Python "
+        "KVCacheManager (%s).",
+        reason,
+    )
+    return KVCacheManager(**kwargs)

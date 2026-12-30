@@ -6,8 +6,9 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, overload
+from typing import Any, Literal, Protocol, TypeVar, overload
 
+import vllm._rust_kv_cache as native
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
     AllBlocksCleared,
@@ -21,7 +22,7 @@ from vllm.v1.core.block_pool import build_block_stored_event
 from vllm.v1.core.kv_cache_coordinator import (
     _validate_prefix_cache_retention_interval,
 )
-from vllm.v1.core.kv_cache_manager import BlockHashInfo, KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_manager import BlockHashInfo, KVCacheBlocks
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -51,26 +52,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
-
-if TYPE_CHECKING:
-    from vllm._rust_kv_cache import KVCacheManagerCore as _NativeKVCacheManagerCore
-    from vllm._rust_kv_cache import ManagerConfig as _NativeManagerConfig
-    from vllm._rust_kv_cache import NativeBlockView as _NativeBlockView
-
-    _RUST_IMPORT_ERROR: ImportError | None = None
-else:
-    _RUST_IMPORT_ERROR = None
-    try:
-        from vllm._rust_kv_cache import (
-            KVCacheManagerCore as _NativeKVCacheManagerCore,
-        )
-        from vllm._rust_kv_cache import ManagerConfig as _NativeManagerConfig
-        from vllm._rust_kv_cache import NativeBlockView as _NativeBlockView
-    except ImportError as exc:  # pragma: no cover - optional Rust extension build.
-        _RUST_IMPORT_ERROR = exc
-        _NativeKVCacheManagerCore = None
-        _NativeManagerConfig = None
-        _NativeBlockView = None
 
 logger = init_logger(__name__)
 
@@ -132,8 +113,8 @@ class KVCacheBlockIds(KVCacheBlocks):
 
     def __init__(
         self,
-        view: _NativeBlockView | tuple[list[int], ...],
-        core: _NativeKVCacheManagerCore,
+        view: native.NativeBlockView | tuple[list[int], ...],
+        core: native.KVCacheManagerCore,
     ) -> None:
         self._view = view
         self._core = core
@@ -347,8 +328,6 @@ class RustKVCacheManager:
     @staticmethod
     def unsupported_reason(kv_cache_config: KVCacheConfig) -> str | None:
         """Return why `kv_cache_config` cannot use the Rust backend, or None."""
-        if _RUST_IMPORT_ERROR is not None:
-            return "vllm._rust_kv_cache extension is unavailable"
         reasons = sorted(
             {
                 (
@@ -383,11 +362,6 @@ class RustKVCacheManager:
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
     ) -> None:
-        if _RUST_IMPORT_ERROR is not None:
-            raise ImportError(
-                "VLLM_USE_RUST_KV_CACHE_MANAGER requires the vllm._rust_kv_cache "
-                "extension. Build it with `./tools/build_rust.sh`."
-            ) from _RUST_IMPORT_ERROR
         if max_in_flight_tokens is None:
             max_in_flight_tokens = max_model_len
 
@@ -461,7 +435,7 @@ class RustKVCacheManager:
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
         self._has_post_hooks = metrics_collector is not None or enable_kv_cache_events
 
-        self._core = _NativeKVCacheManagerCore(
+        self._core = native.KVCacheManagerCore(
             kv_cache_config.num_blocks,
             max_model_len,
             scheduler_block_size,
@@ -494,7 +468,7 @@ class RustKVCacheManager:
         dcp_world_size: int,
         enable_mamba_shared_prefix_checkpoint: bool,
     ) -> tuple[
-        list[_NativeManagerConfig],
+        list[native.ManagerConfig],
         list[int | None],
         list[int],
         bool,
@@ -538,7 +512,7 @@ class RustKVCacheManager:
             enable_mamba_shared_prefix_checkpoint and enable_partial_hash_hits
         )
 
-        manager_configs: list[_NativeManagerConfig] = []
+        manager_configs: list[native.ManagerConfig] = []
         effective_block_sizes: list[int] = []
 
         for group in groups:
@@ -563,7 +537,7 @@ class RustKVCacheManager:
                 assert params.enable_prefix_caching or not enable_caching, (
                     "Mamba prefix caching requires a group built with prefix caching"
                 )
-                cfg = _NativeManagerConfig.mamba(
+                cfg = native.ManagerConfig.mamba(
                     eff_bs,
                     enable_prefix_caching=params.enable_prefix_caching,
                     num_speculative_blocks=params.num_speculative_blocks,
@@ -573,14 +547,14 @@ class RustKVCacheManager:
                     max_admission_blocks=cap,
                 )
             elif mgr_cls is CircularBufferManager:
-                cfg = _NativeManagerConfig.circular_buffer(eff_bs)
+                cfg = native.ManagerConfig.circular_buffer(eff_bs)
             elif mgr_cls is CrossAttentionManager:
-                cfg = _NativeManagerConfig.cross_attention(
+                cfg = native.ManagerConfig.cross_attention(
                     eff_bs, max_admission_blocks=cap
                 )
             elif mgr_cls is DFlashSlidingWindowManager:
                 assert isinstance(params, DFlashSlidingWindowManager.Params)
-                cfg = _NativeManagerConfig.dflash_sliding_window(
+                cfg = native.ManagerConfig.dflash_sliding_window(
                     eff_bs,
                     params.sliding_window,
                     extra_retained_tokens=params.extra_retained_tokens,
@@ -591,7 +565,7 @@ class RustKVCacheManager:
                 )
             elif mgr_cls is SparseSlidingWindowManager:
                 assert isinstance(params, SparseSlidingWindowManager.Params)
-                cfg = _NativeManagerConfig.sparse_sliding_window(
+                cfg = native.ManagerConfig.sparse_sliding_window(
                     eff_bs,
                     params.sliding_window,
                     extra_retained_tokens=params.extra_retained_tokens,
@@ -602,7 +576,7 @@ class RustKVCacheManager:
                 )
             elif mgr_cls is SlidingWindowManager:
                 assert isinstance(params, SlidingWindowManager.Params)
-                cfg = _NativeManagerConfig.sliding_window(
+                cfg = native.ManagerConfig.sliding_window(
                     eff_bs,
                     params.sliding_window,
                     extra_retained_tokens=params.extra_retained_tokens,
@@ -612,22 +586,22 @@ class RustKVCacheManager:
                 )
             elif mgr_cls is ChunkedLocalAttentionManager:
                 assert isinstance(params, ChunkedLocalAttentionManager.Params)
-                cfg = _NativeManagerConfig.chunked_local(
+                cfg = native.ManagerConfig.chunked_local(
                     eff_bs, params.attention_chunk_size, max_admission_blocks=cap
                 )
             elif mgr_cls is RSWAManager:
                 assert isinstance(params, RSWAManager.Params)
-                cfg = _NativeManagerConfig.rswa(
+                cfg = native.ManagerConfig.rswa(
                     eff_bs, params.rswa_window, max_admission_blocks=cap
                 )
             elif mgr_cls is SinkFullAttentionManager:
                 assert isinstance(params, SinkFullAttentionManager.Params)
                 assert params.sink_len > 0 and params.sink_len % eff_bs == 0
-                cfg = _NativeManagerConfig.full_attention(
+                cfg = native.ManagerConfig.full_attention(
                     eff_bs, max_admission_blocks=cap
                 )
             elif mgr_cls is FullAttentionManager:
-                cfg = _NativeManagerConfig.full_attention(
+                cfg = native.ManagerConfig.full_attention(
                     eff_bs, max_admission_blocks=cap
                 )
             else:
@@ -774,7 +748,7 @@ class RustKVCacheManager:
     def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlocks) -> int:
         if new_computed_blocks is self.empty_kv_cache_blocks:
             return 0
-        computed: _NativeBlockView | Sequence[Sequence[int]] = (
+        computed: native.NativeBlockView | Sequence[Sequence[int]] = (
             new_computed_blocks._view
             if isinstance(new_computed_blocks, KVCacheBlockIds)
             else new_computed_blocks.get_block_ids()
@@ -838,7 +812,7 @@ class RustKVCacheManager:
             return num_tokens
         return self._core.extend_cached_prefix(block_hashes, num_tokens, max_tokens)
 
-    def _wrap_view(self, view: _NativeBlockView) -> KVCacheBlocks:
+    def _wrap_view(self, view: native.NativeBlockView) -> KVCacheBlocks:
         return (
             self.empty_kv_cache_blocks
             if view.is_empty()
@@ -930,7 +904,7 @@ class RustKVCacheManager:
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
     ) -> KVCacheBlocks | None:
-        computed: _NativeBlockView | Sequence[Sequence[int]] | None
+        computed: native.NativeBlockView | Sequence[Sequence[int]] | None
         if (
             new_computed_blocks is None
             or new_computed_blocks is self.empty_kv_cache_blocks
@@ -1223,25 +1197,9 @@ class RustKVCacheManager:
     def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
         if new_computed_blocks is self.empty_kv_cache_blocks:
             return False
-        computed: _NativeBlockView | Sequence[Sequence[int]] = (
+        computed: native.NativeBlockView | Sequence[Sequence[int]] = (
             new_computed_blocks._view
             if isinstance(new_computed_blocks, KVCacheBlockIds)
             else new_computed_blocks.get_block_ids()
         )
         return self._core.defers_hit(computed)
-
-
-def create_rust_kv_cache_manager(
-    **kwargs: Any,
-) -> RustKVCacheManager | KVCacheManager:
-    """Construct the unified native KV cache manager, falling back cleanly to
-    Python `KVCacheManager` when the Rust extension or layout is unsupported."""
-    kv_cache_config: KVCacheConfig = kwargs["kv_cache_config"]
-    if (reason := RustKVCacheManager.unsupported_reason(kv_cache_config)) is not None:
-        logger.warning_once(
-            "VLLM_USE_RUST_KV_CACHE_MANAGER=auto falling back to Python "
-            "KVCacheManager (%s).",
-            reason,
-        )
-        return KVCacheManager(**kwargs)
-    return RustKVCacheManager(**kwargs)

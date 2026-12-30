@@ -38,7 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheManager, create_kv_cache_manager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -221,7 +221,7 @@ def _make_target_model_layout(
 )
 def test_rust_manager_matches_important_model_layouts(model: str):
     """Protect sparse hits, recycling, and mixed block sizes used by target models."""
-    from vllm.v1.core.rust_kv_cache_manager import create_rust_kv_cache_manager
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     config, scheduler_block_size, hash_block_size = _make_target_model_layout(model)
 
@@ -305,12 +305,12 @@ def test_rust_manager_matches_important_model_layouts(model: str):
             final_state,
         )
 
-    assert exercise(create_rust_kv_cache_manager) == exercise(KVCacheManager)
+    assert exercise(RustKVCacheManager) == exercise(KVCacheManager)
 
 
 def test_rust_deepseek_v4_dspark_matches_speculative_block_lifecycle():
     """Guard DSpark's lookahead hashes and seven lookahead slots."""
-    from vllm.v1.core.rust_kv_cache_manager import create_rust_kv_cache_manager
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     config, scheduler_block_size, hash_block_size = _make_target_model_layout(
         "deepseek-v4"
@@ -365,7 +365,7 @@ def test_rust_deepseek_v4_dspark_matches_speculative_block_lifecycle():
         return result, manager.usage
 
     expected = exercise(KVCacheManager)
-    actual = exercise(create_rust_kv_cache_manager)
+    actual = exercise(RustKVCacheManager)
     assert actual == expected
     assert actual[0][0] == 768
     assert actual[0][1] == 0
@@ -482,7 +482,7 @@ def test_rust_hybrid_mamba_manager_matches_public_state_lifecycle(
 @pytest.mark.parametrize("spec_types", [["full", "sliding_window"], ["full", "mamba"]])
 def test_rust_sparse_retention_matches_python(spec_types: list[str]):
     """Guard sparse retention (`prefix_cache_retention_interval=0`) parity."""
-    from vllm.v1.core.rust_kv_cache_manager import create_rust_kv_cache_manager
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     block_size = 16
     config = _make_hybrid_kv_cache_config(
@@ -523,14 +523,11 @@ def test_rust_sparse_retention_matches_python(spec_types: list[str]):
             (extended_hit, extended_boundary),
         )
 
-    assert exercise(create_rust_kv_cache_manager) == exercise(KVCacheManager)
+    assert exercise(RustKVCacheManager) == exercise(KVCacheManager)
 
 
-def test_rust_manager_factory_routes_qwen_style_hybrid_groups():
-    from vllm.v1.core.rust_kv_cache_manager import (
-        RustKVCacheManager,
-        create_rust_kv_cache_manager,
-    )
+def test_rust_manager_factory_routes_qwen_style_hybrid_groups(monkeypatch):
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     block_size = 16
     config = _make_hybrid_kv_cache_config(
@@ -538,7 +535,8 @@ def test_rust_manager_factory_routes_qwen_style_hybrid_groups():
         num_blocks=256,
         spec_types=["full", "mamba", "mamba", "mamba"],
     )
-    manager = create_rust_kv_cache_manager(
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "auto")
+    manager = create_kv_cache_manager(
         kv_cache_config=config,
         max_model_len=4096,
         scheduler_block_size=block_size,
@@ -911,10 +909,7 @@ def test_rust_deepseek_v41_cache_aware_queue_and_async_decode_parity(monkeypatch
 def test_rust_universal_model_policies_match_python(model_family: str):
     """Verify RustKVCacheManager matches Python KVCacheManager across all
     standard vLLM attention/state policies and hybrid combinations."""
-    from vllm.v1.core.rust_kv_cache_manager import (
-        RustKVCacheManager,
-        create_rust_kv_cache_manager,
-    )
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def attn(bs: int) -> AttentionSpec:
         return AttentionSpec(
@@ -1020,8 +1015,6 @@ def test_rust_universal_model_policies_match_python(model_family: str):
             hash_block_size=hbs,
             enable_caching=enable_caching,
         )
-        if factory is create_rust_kv_cache_manager:
-            assert isinstance(mgr, RustKVCacheManager)
 
         tokens = list(range(256))
         req0 = make_request("req0", tokens[:160], hbs, sha256)
@@ -1089,7 +1082,7 @@ def test_rust_universal_model_policies_match_python(model_family: str):
             mgr.reset_prefix_cache(),
         )
 
-    assert exercise(create_rust_kv_cache_manager) == exercise(KVCacheManager)
+    assert exercise(RustKVCacheManager) == exercise(KVCacheManager)
 
 
 def test_rust_mamba_partial_hits_cow_checkpoints_and_tips_match_python():
@@ -1379,14 +1372,11 @@ def test_rust_kv_connector_and_metrics_match_python():
     assert res_rs[8] == (4, 0)
 
 
-def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
+def test_rust_manager_falls_back_cleanly_for_unsupported_configs(monkeypatch):
     """Host-resident/HiSparse configs must fall back to Python KVCacheManager
     rather than raising, while enable_kv_cache_events=True and
     same_step_hits=False run natively on RustKVCacheManager."""
-    from vllm.v1.core.rust_kv_cache_manager import (
-        RustKVCacheManager,
-        create_rust_kv_cache_manager,
-    )
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     host_cfg = KVCacheConfig(
         num_blocks=64,
@@ -1405,7 +1395,8 @@ def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
         ],
     )
     assert not RustKVCacheManager.is_supported(host_cfg)
-    mgr = create_rust_kv_cache_manager(
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "auto")
+    mgr = create_kv_cache_manager(
         kv_cache_config=host_cfg,
         max_model_len=1024,
         scheduler_block_size=16,
@@ -1415,7 +1406,7 @@ def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
 
     std_cfg = _make_hybrid_kv_cache_config(16, num_blocks=32, spec_types=["full"])
     assert RustKVCacheManager.is_supported(std_cfg)
-    ev_mgr = create_rust_kv_cache_manager(
+    ev_mgr = create_kv_cache_manager(
         kv_cache_config=std_cfg,
         max_model_len=512,
         scheduler_block_size=16,
@@ -1447,7 +1438,7 @@ def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
         ],
     )
     assert RustKVCacheManager.is_supported(deferred_swa_cfg)
-    swa_mgr = create_rust_kv_cache_manager(
+    swa_mgr = create_kv_cache_manager(
         kv_cache_config=deferred_swa_cfg,
         max_model_len=512,
         scheduler_block_size=16,
@@ -2667,14 +2658,11 @@ def test_rust_manager_rejects_unknown_policies():
 
 
 @pytest.mark.parametrize("chunks", [(100,), (13, 51, 36), (64, 36)])
-def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...]):
+def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...], monkeypatch):
     """Parity for #74292: SparseSlidingWindowManager chunked prefill,
     shared-prefix junction, resume from backed tail, external load, and
     capped-admission same-step deferral."""
-    from vllm.v1.core.rust_kv_cache_manager import (
-        RustKVCacheManager,
-        create_rust_kv_cache_manager,
-    )
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     spec = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
 
@@ -2776,7 +2764,8 @@ def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...]):
         assert rs_out[0] == [15, 23, 24]
 
     # Capped admission with same_step_hits=False defers same-step hit.
-    mgr_defer = create_rust_kv_cache_manager(
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "auto")
+    mgr_defer = create_kv_cache_manager(
         kv_cache_config=KVCacheConfig(
             num_blocks=64,
             kv_cache_tensors=[],
@@ -3788,105 +3777,31 @@ def test_rust_offload_free_block_order_and_secondary_hashes():
 
 
 @pytest.mark.cpu_test
-def test_rust_auto_mode_falls_back_when_extension_missing(monkeypatch):
-    """VLLM_USE_RUST_KV_CACHE_MANAGER=auto must fall back cleanly to Python
-    KVCacheManager if vllm._rust_kv_cache is unavailable, while forced=1 raises."""
-    import vllm.v1.core.rust_kv_cache_manager as rkvm
+def test_kv_cache_manager_without_native_extension(monkeypatch):
+    import sys
 
-    monkeypatch.setattr(rkvm, "_RUST_IMPORT_ERROR", ImportError("missing test ext"))
-    cfg = make_kv_cache_config(16, 32)
-    assert rkvm.RustKVCacheManager.is_supported(cfg) is False
-
-    mgr_auto = rkvm.create_rust_kv_cache_manager(
-        kv_cache_config=cfg,
+    adapter = "vllm.v1.core.rust_kv_cache_manager"
+    extension = "vllm._rust_kv_cache"
+    monkeypatch.delitem(sys.modules, adapter, raising=False)
+    monkeypatch.setitem(sys.modules, extension, None)
+    kwargs = dict(
+        kv_cache_config=make_kv_cache_config(16, 32),
         max_model_len=256,
         scheduler_block_size=16,
         hash_block_size=16,
     )
-    assert type(mgr_auto) is KVCacheManager
 
-    with pytest.raises(ImportError, match="vllm._rust_kv_cache"):
-        rkvm.RustKVCacheManager(
-            kv_cache_config=cfg,
-            max_model_len=256,
-            scheduler_block_size=16,
-            hash_block_size=16,
-        )
+    monkeypatch.delenv("VLLM_USE_RUST_KV_CACHE_MANAGER", raising=False)
+    assert type(create_kv_cache_manager(**kwargs)) is KVCacheManager
+    assert adapter not in sys.modules
 
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "auto")
+    assert type(create_kv_cache_manager(**kwargs)) is KVCacheManager
 
-@pytest.mark.cpu_test
-def test_rust_import_succeeds_when_native_extension_missing():
-    """Importing rust_kv_cache_manager must not fail at class-definition time
-    when vllm._rust_kv_cache is absent (e.g. None | None annotation evaluation)."""
-    import subprocess
-    import sys
-
-    code = """
-import os
-import sys
-from importlib.abc import MetaPathFinder
-
-class _BlockRustExt(MetaPathFinder):
-    def find_spec(self, fullname, path, target=None):
-        if fullname == "vllm._rust_kv_cache":
-            raise ModuleNotFoundError("blocked vllm._rust_kv_cache for test")
-        return None
-
-os.environ.pop("VLLM_USE_RUST_KV_CACHE_MANAGER", None)
-sys.meta_path.insert(0, _BlockRustExt())
-
-import torch
-from tests.v1.core.utils import new_kv_cache_group
-from vllm.v1.core.kv_cache_manager import KVCacheManager, create_kv_cache_manager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
-
-cfg = KVCacheConfig(
-    num_blocks=32,
-    kv_cache_tensors=[],
-    kv_cache_groups=[
-        new_kv_cache_group(
-            ["layer"],
-            AttentionSpec(
-                block_size=16,
-                num_kv_heads=1,
-                head_size=1,
-                dtype=torch.float16,
-            ),
-        )
-    ],
-)
-kwargs = dict(
-    kv_cache_config=cfg,
-    max_model_len=256,
-    scheduler_block_size=16,
-    hash_block_size=16,
-)
-assert type(create_kv_cache_manager(**kwargs)) is KVCacheManager
-assert "vllm.v1.core.rust_kv_cache_manager" not in sys.modules
-
-os.environ["VLLM_USE_RUST_KV_CACHE_MANAGER"] = "auto"
-assert type(create_kv_cache_manager(**kwargs)) is KVCacheManager
-from vllm.v1.core import rust_kv_cache_manager as rkvm
-
-assert rkvm._RUST_IMPORT_ERROR is not None
-assert rkvm._NativeKVCacheManagerCore is None
-assert rkvm.RustKVCacheManager.is_supported(cfg) is False
-
-os.environ["VLLM_USE_RUST_KV_CACHE_MANAGER"] = "1"
-try:
-    create_kv_cache_manager(**kwargs)
-except ImportError as exc:
-    assert "vllm._rust_kv_cache" in str(exc)
-else:
-    raise AssertionError("Expected ImportError when Rust extension is missing")
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "1")
+    with pytest.raises(ModuleNotFoundError) as exc:
+        create_kv_cache_manager(**kwargs)
+    assert exc.value.name == extension
 
 
 @pytest.mark.cpu_test
