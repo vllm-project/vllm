@@ -678,6 +678,49 @@ def test_preemption_swa_null_block_filtering(
         assert peer.num_scheduled_tokens == {"peer": len(prefix) + 1}
 
 
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2])
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("decode_steps", range(40, 48))
+def test_preemption_swa_stale_block_scan_starts_at_the_window(
+    request_runner, decode_steps: int, async_scheduling: bool, blocks_per_chunk: int
+):
+    """Each step clears reused SWA blocks from the first live chunk on, so a
+    spill must not read below any earlier first live chunk."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=60,
+        blocks_per_chunk=blocks_per_chunk,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=_hybrid_swa_full_groups(),
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    manager = _attach_cpu_manager(runner, num_chunks=64)
+    scheduler = runner.connector_scheduler
+    handler = scheduler._store_handlers[StoreTrigger.ON_PREEMPTION]
+    first_live = []
+
+    def record() -> None:
+        if status := scheduler._req_status.get("victim"):
+            first_live.append(handler.first_live_chunk_idx(status, 0))
+
+    runner.new_request([7] * 8, req_id="victim")
+    runner.run([8] * decode_steps, post_step_fn=record)
+    held = occupy_free_blocks(runner.scheduler.kv_cache_manager)
+    while not manager.store_positions:
+        output = runner.scheduler.schedule()
+        if not output.preempted_req_ids:
+            _complete_step(runner.scheduler, output, token_id=8)
+            record()
+    runner.scheduler.kv_cache_manager.free_block_ids(held)
+
+    # The SWA group comes first, and a position is the end of its chunk.
+    first_spilled = manager.store_positions[0] // (4 * blocks_per_chunk) - 1
+    highest_start = max(idx for idx in first_live if idx is not None)
+    assert first_spilled - 2 <= highest_start <= first_spilled
+    # Nothing reads the blocks of a preempted request.
+    assert handler.first_live_chunk_idx(scheduler._req_status["victim"], 0) is None
+
+
 def _new_block_ids(out) -> set[int]:
     return {
         bid

@@ -2275,14 +2275,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self, req_status: RequestOffloadState, config_group_idx: int
     ) -> int:
         """The first block position a handler may still read."""
-        first_idxs = (
-            handler.first_live_chunk_idx(req_status, config_group_idx)
+        first_idxs = [
+            idx
             for handler in self._store_handlers.values()
-        )
-        return (
-            min((idx for idx in first_idxs if idx is not None), default=0)
-            * self.config.blocks_per_chunk
-        )
+            if (idx := handler.first_live_chunk_idx(req_status, config_group_idx))
+            is not None
+        ]
+        if not first_idxs:
+            return len(req_status.group_states[config_group_idx].block_ids)
+        return min(first_idxs) * self.config.blocks_per_chunk
 
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""

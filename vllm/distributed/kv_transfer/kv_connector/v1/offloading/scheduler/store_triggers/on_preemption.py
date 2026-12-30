@@ -32,8 +32,14 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     StoreTrigger,
 )
+from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+def _committed_tokens(req: Request, computed_tokens: int) -> int:
+    """Leave out rejected speculative drafts and unconfirmed sampled slots."""
+    return min(computed_tokens, max(req.num_prompt_tokens, req.num_tokens - 1))
 
 
 class OnPreemptionStoreHandler(StoreTriggerHandler):
@@ -67,7 +73,34 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     def first_live_chunk_idx(
         self, req_status: RequestOffloadState, config_group_idx: int
     ) -> int | None:
-        return 0
+        req = req_status.req
+        if req.is_finished() or req.request_id not in self._last_computed_tokens:
+            # Only a scheduled request can be spilled.
+            return None
+        if self._config.supports_handoff:
+            # The spill ends at a recurrent state, which can be much earlier.
+            return 0
+        num_tokens = req_status.num_offloadable_tokens(
+            _committed_tokens(req, req.num_computed_tokens)
+        )
+        start_chunk, _ = self._spill_range(req_status, config_group_idx, num_tokens)
+        # The tokens only grow until the spill, but its window can start one
+        # chunk earlier when it does not end at a chunk boundary.
+        return max(0, start_chunk - 1)
+
+    def _spill_range(
+        self,
+        req_status: RequestOffloadState,
+        config_group_idx: int,
+        num_offloadable: int,
+    ) -> tuple[int, int]:
+        """The first and the end chunk of a group that a spill may read."""
+        group_config = self._config.kv_group_configs[config_group_idx]
+        num_chunks = req_status.storable_chunks(
+            group_config, req_status.group_states[config_group_idx], num_offloadable
+        )
+        window = group_config.load_window_size_in_chunks(num_offloadable)
+        return 0 if window is None else max(0, num_chunks - window), num_chunks
 
     @override
     def build_store_jobs(
@@ -96,11 +129,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                     len(req_status.transfer_jobs),
                 )
                 continue
-            # Bound to the committed KV horizon so rejected speculative drafts
-            # or unconfirmed sampled slots are never stored.
-            req = req_status.req
-            committed_cap = max(req.num_prompt_tokens, req.num_tokens - 1)
-            committed_tokens = min(computed_tokens, committed_cap)
+            committed_tokens = _committed_tokens(req_status.req, computed_tokens)
             if committed_tokens <= 0:
                 continue
             self._offer_preempted(req_status, committed_tokens, sink)
@@ -153,13 +182,11 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         ):
             if group_config.requires_cow_source:
                 continue
-            num_chunks = req_status.storable_chunks(
-                group_config, group_state, num_offloadable
+            start_chunk, num_chunks = self._spill_range(
+                req_status, group_idx, num_offloadable
             )
             if num_chunks <= 0:
                 continue
-            window = group_config.load_window_size_in_chunks(num_offloadable)
-            start_chunk = 0 if window is None else max(0, num_chunks - window)
             for chunk_idx in iter_store_chunks(
                 self._config,
                 group_config,
