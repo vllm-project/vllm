@@ -233,7 +233,11 @@ def _errors(out, caches, reference):
     [(64, 1, False), (64, 1, True), (16, 4, False)]
     + ([(8, 6, False), (8, 6, True)] if HOPPER else [(16, 4, True)]),
 )
-def test_kda_core_no_worse_than_stock(requests, q, fold):
+@pytest.mark.parametrize("heads", [16] if HOPPER else [16, 8])
+def test_kda_core_no_worse_than_stock(requests, q, fold, heads, monkeypatch):
+    monkeypatch.setitem(globals(), "HEADS", heads)
+    monkeypatch.setitem(globals(), "DIM", heads * HEAD_DIM)
+    monkeypatch.setitem(globals(), "PITCH", 3 * DIM + HEADS + 2 * HEAD_DIM)
     case = _Case(requests, q)
     ours_caches, stock_caches = case.clone_caches(), case.clone_caches()
     stage = case.stage(ours_caches, fold)

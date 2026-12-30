@@ -3,8 +3,8 @@
 import gc
 import itertools
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from itertools import groupby, product
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -146,6 +146,24 @@ def has_compiled_submodule(model: nn.Module) -> bool:
         and not getattr(m, "do_not_compile", True)
         for m in model.modules()
     )
+
+
+@contextmanager
+def capture_while_body(pred: torch.Tensor) -> Generator[None]:
+    """Captures the enclosed work as the body of a CUDA graph WHILE node.
+
+    The body runs while `pred` is true. `pred` is read before the first iteration
+    and after every iteration, so the body must leave it updated.
+    """
+    graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+    graph.begin_capture_to_while_node(pred)
+    # PyTorch captures the body on a stream it makes current in C++, which the
+    # current_stream() that vLLM caches does not follow.
+    torch.cuda.set_stream(torch.cuda.current_stream())
+    yield
+    graph.set_conditional_handle_for_current_node(pred)
+    graph.end_capture_to_conditional_node()
+    torch.cuda.set_stream(torch.cuda.current_stream())
 
 
 class CudaGraphManager:

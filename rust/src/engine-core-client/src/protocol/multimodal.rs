@@ -412,7 +412,7 @@ mod tests {
             Some(WireTensor::from_bool(vec![4], vec![true, false, true, false]).unwrap());
         assert_eq!(range.num_embeds(), Ok(2));
         range.is_embed.as_mut().unwrap().data = WireArrayData::AuxIndex(1);
-        assert!(range.num_embeds().is_err());
+        range.num_embeds().unwrap_err();
     }
 
     #[test]

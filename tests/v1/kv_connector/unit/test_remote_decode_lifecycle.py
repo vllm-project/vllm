@@ -68,11 +68,11 @@ def test_basic_lifecycle():
 
     # ... but blocks should not be freed.
     assert len(scheduler.requests) == 1
-    blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_id]
-    for block in blocks:
-        assert block.ref_cnt == 1
+    blocks = scheduler.kv_cache_manager.get_block_ids(request_id)[0]
+    assert blocks
+    assert all(
+        scheduler.kv_cache_manager.get_block_ref_count(bid) == 1 for bid in blocks
+    )
 
     # STEP (2): Send Finished to PB.
     # (2a): schedule() - pass finished request to PB.

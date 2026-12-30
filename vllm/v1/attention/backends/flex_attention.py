@@ -1213,7 +1213,6 @@ class FlexAttentionImpl(AttentionImpl):
             )
 
         assert self.num_heads % self.num_kv_heads == 0
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
         if kv_sharing_target_layer_name is not None:
             raise NotImplementedError("FlexAttention does not support kv sharing yet.")

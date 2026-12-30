@@ -374,18 +374,30 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             self.impl.dcp_rank = 0
         self.q_pad_num_heads = getattr(self.impl, "q_pad_num_heads", None)
 
+        from vllm.compilation.backends import model_tag
+
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
-        assert parallel_config.prefill_context_parallel_size == 1, (
+        assert parallel_config.prefill_context_parallel_size == 1 or model_tag in (
+            "dflash_head",
+            "dspark_head",
+        ), (
             "Kimi-K3 MultiHeadLatentAttention does not support prefill context "
             "parallelism."
         )
         self.dcp_world_size = parallel_config.decode_context_parallel_size
+        if (
+            parallel_config.prefill_context_parallel_size > 1
+            and self.dcp_world_size > 1
+        ):
+            raise NotImplementedError(
+                "Kimi-K3 MultiHeadLatentAttention does not support PCP+DCP."
+            )
         self.dcp_manager: MLADCPManager | None = None
         self.W_UV_dcp: torch.Tensor | None = None
         if self.dcp_world_size > 1:
             query_dtype = (
-                torch.float8_e4m3fn
+                current_platform.fp8_dtype()
                 if is_quantized_kv_cache(self.kv_cache_dtype)
                 and self.kv_cache_dtype not in ("fp8_ds_mla", "nvfp4")
                 else dtype
@@ -668,6 +680,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         attn_metadata = cast(
             "MLACommonMetadata", attn_metadata_by_layer[self.layer_name]
         )
+        assert not attn_metadata.pcp_partitioned, (
+            "Kimi-K3 MultiHeadLatentAttention does not support PCP-partitioned "
+            "forwards."
+        )
 
         num_actual_toks = attn_metadata.num_actual_tokens
         slot_mapping_by_layer = forward_context.slot_mapping
@@ -798,15 +814,12 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             )
             return torch.cat([ql_nope, q_pe], dim=-1)
         if is_quantized_kv_cache(self.kv_cache_dtype):
-            cache = self.kv_cache
-            if cache.dtype != torch.float8_e4m3fn:
-                cache = cache.view(torch.float8_e4m3fn)
             mqa_q = fused_mla_decode_q_concat_kv_cache_insert(
                 ql_nope,
                 q_pe,
                 kv_c_normed,
                 k_pe,
-                cache,
+                self.kv_cache,
                 slot_mapping,
                 q_scale_inv=self._q_scale_inv,
                 cache_scale_inv=self._k_scale_inv,
@@ -1142,16 +1155,13 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             )
             # Plain per-tensor fp8: quant q/k/v (unscaled, matching forward_mha's
             # unscaled `.to(fp8)`) and insert the fp8 latent (scaled by _k_scale).
-            kv_cache = self.kv_cache
-            if kv_cache.dtype != torch.float8_e4m3fn:
-                kv_cache = kv_cache.view(torch.float8_e4m3fn)
             q, k, v = fused_mla_qkv_quant_kv_cache_fp8_insert(
                 q,
                 k_nope,
                 k_pe,
                 kv_c_normed,
                 v,
-                kv_cache,
+                self.kv_cache,
                 slot_mapping,
                 self._one_scale,
                 self._one_scale,
