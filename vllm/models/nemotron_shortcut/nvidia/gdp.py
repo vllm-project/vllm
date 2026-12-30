@@ -1329,6 +1329,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if md is None:
             return
         step = self._plan_replay(md)
+        if step is None:
+            # A dummy decode on an idle DP rank can leave an uncommitted
+            # plan. Sampling this prefill must not publish that plan's rows.
+            trackers.step_batch.zero_()
         if (0 if step is None else step.num_rows) < md.num_actual_tokens:
             # The prefilled blocks' checkpoints are now the post-prompt states
             # and their conv rows 0..2 the last three prompt inputs. Only the

@@ -1118,6 +1118,52 @@ def test_chunked_prefill_reuses_a_recycled_page(forward_context, ssm_dtype):
 
 
 @pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "float32"])
+def test_prefill_boundary_after_dummy_decode(forward_context, ssm_dtype):
+    """An idle DP rank runs a dummy decode without a sampling commit."""
+    torch.manual_seed(17)
+    mixer = _replay_mixer(
+        HEADS, "dummy_then_prefill", _shared_weights(HEADS), 1, ssm_dtype=ssm_dtype
+    )
+    trackers = mixer.gdp_replay_trackers
+    assert trackers is not None
+    trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
+
+    def ints(*values):
+        return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+    # The dummy request owns no block and never reaches commit_sampled.
+    dummy = _metadata(ints(0).expand(1, TOKENS), ints(1))
+    mixer._gdn_metadata = _returning(dummy)
+    mixer.plan_replay_step()
+
+    # Finish a page of a resumed prompt. Only the checkpoint and conv taps
+    # are initialized. Publishing replay history here would corrupt the page.
+    page = trackers.pools[0].page
+    for ring in (page.k_ring, page.u_ring, page.g_ring):
+        ring[1].fill_(float("nan"))
+    md = _mixed_metadata(0, 16, ints(1))
+    md.spec_sequence_masks = None
+    md.has_initial_state.fill_(True)
+    mixer._gdn_metadata = _returning(md)
+    rows = torch.randn(16, _width(HEADS), device="cuda", dtype=torch.bfloat16)
+    run_replay(mixer, rows, rows.new_empty(16, HEADS, 64))
+    state = page.checkpoint[1].clone()
+    taps = page.conv[1, :3].clone()
+    assert torch.isfinite(state).all()
+    publish = PrefixCachePublish(
+        idx_mapping=ints(0),
+        num_computed_tokens=ints(32),
+        live_cols=ints(0),
+        block_tables=[ints(1).view(1, 1)],
+        block_size=32,
+    )
+    trackers.commit_sampled(ints(0), 1, publish)
+    torch.testing.assert_close(page.checkpoint[1], state, rtol=0, atol=0)
+    torch.testing.assert_close(page.conv[1, :3], taps, rtol=0, atol=0)
+    assert trackers._publish_metadata()["num_active"].item() == 0
+
+
+@pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "float32"])
 def test_a_hit_prefills_from_the_published_block(forward_context, ssm_dtype):
     """The whole hit on the real op, FlashInfer's materialize and the regular
     prefill. A request prefills 5 prompt rows into block 1 and decodes
