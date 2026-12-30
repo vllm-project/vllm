@@ -1,20 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Report AMD specialized decodes that have no `DecodeNumerics` adapter.
+"""Require every AMD specialized decode to have a `DecodeNumerics` adapter.
 
 A specialized decode replaces a whole decoder layer with one hand-written
 kernel, so "is it right?" cannot be answered by the surrounding code. The
 shared `DecodeNumerics` suite derives both a float64 reference and an error
 bound from one declaration of the arithmetic, instead of a hand-picked
-tolerance. Nothing makes a package join it, which is how a package can reach
-five figures of kernel code with its math checked by nothing.
+tolerance. Nothing made a package join it, which is how a package reached five
+figures of kernel code with its math checked by nothing.
 
-This reports the gap, it does not enforce it: the CI step that runs it turns a
-missing adapter into a warning annotation on a green step, so it is visible on
-the PR without blocking anything. That is why the reading below is deliberately
-trusting, and each place it trusts says so. The one exit that does fail the step
-is 2, the model source being absent, because that is the step misreporting
-rather than a model missing a test.
+A non-zero exit fails the CI step, so a package that lands with no adapter and
+no allowlist line turns the PR adding it red.
+
+The reading below is nonetheless deliberately trusting, and each place it
+trusts says so. That is not a contradiction. The mistake a blocking check must
+not make is rejecting code that is fine, and a trusting reader cannot make it:
+it errs by accepting a declaration that was never going to run, never by
+refusing one that was. Someone set on getting a kernel past this can do it
+either way, and they are not who it is for. It is for the package that simply
+never got a test, which is all nine in the allowlist today. Catching that needs
+no adversarial reading, and the attempt at one (#75707) reached 2482 lines and
+still rejected legitimate code.
 
 A package is enforced when it is a directory named `specialized_decode` or
 `mono` under `vllm/models/`, with an `__init__.py`, an `/amd/` path segment,
@@ -30,10 +36,10 @@ contract. A module-level `PACKAGE = "..."` constant is resolved; anything that
 does not resolve to a string, `None` included, declares nothing.
 
 Packages that predate the contract are listed in
-`.buildkite/decode_numerics_allowlist.txt` so the report starts clean, and
+`.buildkite/decode_numerics_allowlist.txt` so the check starts clean, and
 `tests/tools/test_check_decode_numerics.py` holds that list to shrinking only.
-That ratchet is the one part with teeth, and it is a plain unit test rather
-than anything this script does.
+That ratchet is what stops the allowlist being the easy way out: deleting a
+line needs no edit there, adding one is a reviewed test change.
 
 Usage:
     python3 .buildkite/check-decode-numerics.py
@@ -62,9 +68,9 @@ SRC_PREFIX = "src/"
 # package.
 CONTRACT_PREFIX = "tests/models/common/"
 
-# Where a contributor is sent when their package has no adapter. Named here
-# so the warning cannot drift from the file; the self-test holds it to a path
-# that exists.
+# Where a contributor is sent when their package has no adapter. Named here so
+# the message cannot drift from the file; the self-test holds it to a path that
+# exists. The step is blocking, so this is the only instruction an author gets.
 GUIDE_PATH = "docs/contributing/model/specialized_decode_numerics.md"
 
 PACKAGE_DIR_NAMES = ("specialized_decode", "mono")
@@ -383,7 +389,7 @@ def run_check() -> int:
         print(f"error: {message}")
     for package in pending:
         print(
-            f"warning: {package} has no {BASE_CLASS} adapter: add a numerics "
+            f"error: {package} has no {BASE_CLASS} adapter: add a numerics "
             f"test for it, see {GUIDE_PATH}"
         )
     print(

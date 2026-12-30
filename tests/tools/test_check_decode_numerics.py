@@ -1,32 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for the specialized-decode coverage report.
+"""Unit tests for the specialized-decode coverage check.
 
-The report warns rather than blocks, so these pin what it reads, not what it
-refuses. The direction that still matters is *false coverage*: a walk that
-folds two packages into one, or a reader that credits a package nobody tested,
-makes the report look clean while a kernel package is checked by nothing.
+The check blocks, but its reading is deliberately trusting, so these pin what
+it reads rather than every way a declaration could be faked. The direction that
+matters is *false coverage*: a walk that folds two packages into one, or a
+reader that credits a package nobody tested, passes the step while a kernel
+package is checked by nothing.
 
-`test_the_allowlist_only_ever_shrinks` is the one part with teeth: deleting an
-allowlist line needs no edit here, adding one means editing `KNOWN_GAPS` below,
-in review. It reads only `.buildkite/`, so it runs in every image, including
-the CPU one that ships no `vllm/` tree.
+`test_the_allowlist_only_ever_shrinks` keeps the escape hatch narrow: deleting
+an allowlist line needs no edit here, adding one means editing `KNOWN_GAPS`
+below, in review. It reads only `.buildkite/`, so it runs in every image,
+including the CPU one that ships no `vllm/` tree.
 
 Nothing here imports the `DecodeNumerics` suite: subclasses are source strings
 fed to the check's own reader, so this needs neither the contract nor a GPU.
 """
 
 import importlib.util
-import os
 import shutil
-import subprocess
 import textwrap
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-STEP_SCRIPT = REPO_ROOT / ".buildkite" / "scripts" / "check-decode-numerics.sh"
 STEP_YAML = REPO_ROOT / ".buildkite" / "test_areas" / "decode_numerics.yaml"
 
 # `.buildkite/` is not a package and the filename is hyphenated, so the check
@@ -537,33 +535,34 @@ def test_an_allowlisted_package_outside_the_scope_is_reported(fake_repo, capsys)
 # --------------------------------------------------------------------------- #
 
 
-def test_an_uncovered_package_warns(fake_repo, capsys):
+def test_an_uncovered_package_fails_the_check(fake_repo, capsys):
     _write(fake_repo, "vllm/models/ergo/amd/mono/__init__.py")
 
     assert checker.run_check() == 1
     out = capsys.readouterr().out
-    assert "warning: vllm/models/ergo/amd/mono has no DecodeNumerics adapter" in out
+    assert "error: vllm/models/ergo/amd/mono has no DecodeNumerics adapter" in out
     assert "note: 0 of 1 AMD" in out
 
 
-def test_the_warning_sends_the_author_to_the_guide_and_not_the_allowlist(
+def test_the_failure_sends_the_author_to_the_guide_and_not_the_allowlist(
     fake_repo, capsys
 ):
-    # The allowlist is for packages that predate the contract. Offering it in
-    # the warning would read as the supported way to land a new one, which is
-    # the opposite of what this report is for.
+    # The allowlist is for packages that predate the contract. Naming it in the
+    # message an author reads when their PR goes red would make it the obvious
+    # way out, and the obvious way out would be the only one anyone takes.
     _write(fake_repo, "vllm/models/ergo/amd/mono/__init__.py")
 
     assert checker.run_check() == 1
     out = capsys.readouterr().out
     assert checker.GUIDE_PATH in out
     assert "allowlist" not in out, (
-        "the warning offers the allowlist as a way out of writing the test"
+        "the failure offers the allowlist as a way out of writing the test"
     )
 
 
-def test_the_guide_the_warning_points_at_exists():
-    # A warning whose only instruction is a path has to have the path right.
+def test_the_guide_the_failure_points_at_exists():
+    # The step is blocking, so this path is the whole of what a blocked author
+    # is told to do. It has to be right.
     # Guarded on the directory that would hold the guide, not on `docs/`: the
     # CPU test image ships a `docs/` holding one mkdocs helper and nothing else,
     # so a guard on `docs/` alone passes there and then fails on a file that
@@ -572,61 +571,29 @@ def test_the_guide_the_warning_points_at_exists():
     if not guide.parent.is_dir():
         pytest.skip("this image does not ship the contributing docs")
 
-    assert guide.is_file(), f"the warning points at {checker.GUIDE_PATH}, which is gone"
+    assert guide.is_file(), f"the failure points at {checker.GUIDE_PATH}, which is gone"
 
 
-def _run_step_script(tmp_path, check_exit):
-    """Run the step's shell wrapper over a stub check and a stub agent.
+def test_the_amd_step_runs_the_check_without_swallowing_its_exit():
+    # The step is the whole enforcement: the check only prints and returns, and
+    # nothing fails until a command's exit status reaches Buildkite. A `||`, a
+    # `; true`, or a `soft_fail` here would leave the report intact and the
+    # teeth gone, which is not visible from the Python side at all.
+    mirror = STEP_YAML.read_text().split("mirror:", 1)[1]
+    assert "soft_fail" not in mirror
+    commands = mirror.split("commands:", 1)[1]
+    scan = [ln.strip() for ln in commands.splitlines() if "check-decode-numerics" in ln]
 
-    Returns the exit status the step would take, and the annotation body, or
-    `None` if nothing was annotated.
-    """
-    scripts = tmp_path / ".buildkite" / "scripts"
-    scripts.mkdir(parents=True)
-    shutil.copy(STEP_SCRIPT, scripts / STEP_SCRIPT.name)
-    (tmp_path / ".buildkite" / "check-decode-numerics.py").write_text(
-        f"import sys\n\nsys.exit({check_exit})\n"
+    assert scan == ["- python3 /vllm-workspace/.buildkite/check-decode-numerics.py"], (
+        f"the AMD step no longer runs the check as a bare command: {scan}"
     )
 
-    written = tmp_path / "annotation.txt"
-    stub_bin = tmp_path / "bin"
-    stub_bin.mkdir()
-    agent = stub_bin / "buildkite-agent"
-    agent.write_text(f"#!/bin/bash\ncat > {written}\n")
-    agent.chmod(0o755)
 
-    proc = subprocess.run(
-        ["bash", str(scripts / STEP_SCRIPT.name)],
-        env={**os.environ, "PATH": f"{stub_bin}{os.pathsep}{os.environ['PATH']}"},
-        capture_output=True,
-        text=True,
-    )
-    body = written.read_text() if written.exists() else None
-    return proc.returncode, body
-
-
-@pytest.mark.parametrize(
-    ("check_exit", "step_exit", "annotates"),
-    [(0, 0, False), (1, 0, True), (2, 1, False)],
-    ids=["clean", "a package has no adapter", "the source tree is missing"],
-)
-def test_the_step_warns_without_failing(tmp_path, check_exit, step_exit, annotates):
-    # The branch that decides green-with-a-warning against red. It is shell, in
-    # an image this suite never runs in, so it is exercised against a stub check
-    # and a stub agent rather than read and hoped for.
-    returncode, annotation = _run_step_script(tmp_path, check_exit)
-
-    assert returncode == step_exit
-    assert (annotation is not None) is annotates
-    if annotation is not None:
-        assert checker.GUIDE_PATH in annotation
-
-
-def test_the_amd_step_keeps_its_shell_in_the_script():
+def test_the_amd_step_commands_survive_the_mirror():
     # The AMD mirror rewrites step commands before running them: `$rc` expands
     # to nothing and an apostrophe becomes a double quote, which is how an
-    # inline block here once became a bash syntax error. Anything holding shell
-    # belongs behind a file name.
+    # inline block here once reached `bash -c` as a syntax error and took the
+    # step red without running anything.
     mirror = STEP_YAML.read_text().split("mirror:", 1)[1]
     commands = mirror.split("commands:", 1)[1]
 
@@ -639,13 +606,13 @@ def test_the_amd_step_keeps_its_shell_in_the_script():
         )
 
 
-def test_an_allowlisted_package_does_not_warn(fake_repo, capsys):
+def test_an_allowlisted_package_passes(fake_repo, capsys):
     _write(fake_repo, "vllm/models/ergo/amd/mono/__init__.py")
     _write(fake_repo, "allowlist.txt", "vllm/models/ergo/amd/mono  # why\n")
 
     assert checker.run_check() == 0
     out = capsys.readouterr().out
-    assert "warning:" not in out
+    assert "error:" not in out
     assert "note: 0 of 1 AMD specialized-decode packages" in out
     assert "1 pending" in out
 

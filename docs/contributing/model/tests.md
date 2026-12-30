@@ -25,7 +25,7 @@ This enables a unit test that loads dummy weights to ensure that the model can b
 
 ### Specialized decode numerics
 
-If your model ships a hand-written kernel that replaces a whole decoder layer (a `specialized_decode/` or `mono/` package under `vllm/models/`), it is held to a derived numerical bound rather than to a tolerance you choose. See [Specialized Decode Numerics](specialized_decode_numerics.md). CI reports a package without one as a warning, not a failure.
+If your model ships a hand-written kernel that replaces a whole decoder layer (a `specialized_decode/` or `mono/` package under `vllm/models/`), it is held to a derived numerical bound rather than to a tolerance you choose. See [Specialized Decode Numerics](specialized_decode_numerics.md). A package shipping without one fails CI.
 
 ## Optional Tests
 

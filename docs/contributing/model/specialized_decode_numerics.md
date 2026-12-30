@@ -88,12 +88,14 @@ The widths are swept from your `widths` and `max_width` rather than listed by ha
 [.buildkite/check-decode-numerics.py](../../../.buildkite/check-decode-numerics.py) walks `vllm/models/` for specialized-decode packages and `tests/` for `DecodeNumerics` subclasses, then reports the difference:
 
 ```text
-warning: vllm/models/<model>/amd/mono has no DecodeNumerics adapter: add a numerics test for it, see docs/contributing/model/specialized_decode_numerics.md
+error: vllm/models/<model>/amd/mono has no DecodeNumerics adapter: add a numerics test for it, see docs/contributing/model/specialized_decode_numerics.md
 ```
 
-It warns, it does not block. The Buildkite step stays green and posts a warning annotation on the build, so there is nothing to switch off and no label to chase. Write the adapter, or say in review why this decode cannot carry one yet.
+A package with no adapter fails the `Decode Numerics Coverage` step, so the PR that adds it goes red. The step runs on the AMD arm, which is the only test image that ships the model source. It needs no GPU and takes under a second.
 
-`.buildkite/decode_numerics_allowlist.txt` lists the packages that predate the contract, with a reason on each line, so the report starts clean. It is not the way to land a new package: the set of names it may hold is frozen by a unit test, so deleting a line is free and adding one is a reviewed change to `tests/tools/test_check_decode_numerics.py`.
+The fix is the adapter. If your decode genuinely cannot carry one yet, say so in review and add an allowlist line, which is a reviewed change rather than a switch you can flip yourself.
+
+`.buildkite/decode_numerics_allowlist.txt` lists the packages that predate the contract, with a reason on each line, so the check starts clean on an unchanged tree. The set of names it may hold is frozen by a unit test: deleting a line is free, adding one is a reviewed change to `tests/tools/test_check_decode_numerics.py`.
 
 ## Reference
 
