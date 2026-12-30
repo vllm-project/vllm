@@ -23,7 +23,7 @@ from .index import prepare_chunk_indices
 from .l2norm import l2norm_fwd
 from .op import exp2, log
 from .solve_tril import solve_tril
-from .utils import FLA_CHUNK_SIZE, is_amd
+from .utils import FLA_CHUNK_SIZE, is_amd, is_gfx9
 
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if is_amd else [4, 8, 16, 32]
@@ -649,10 +649,32 @@ def chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter(
     tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty), mask=m_A)
 
 
+def _prune_intra_sub_intra_configs(configs, named_args, **kwargs):
+    """Prune autotune configs so vector width and tl.sum grouping stay fixed."""
+    args = {**(named_args or {}), **kwargs}
+    q, k = args["q"], args["k"]
+    warp_size = (
+        torch.cuda.get_device_properties(k.device).warp_size
+        if k.is_cuda
+        else (64 if is_gfx9 else 32)
+    )
+    elems_per_thread = max(16 // min(q.element_size(), k.element_size()), 1)
+    min_threads = max(cdiv(args["BK"], elems_per_thread), warp_size)
+    max_threads = min(
+        max((args["BC"] * args["BK"]) // elems_per_thread, min_threads), 256
+    )
+    pruned = [c for c in configs if c.num_warps * warp_size <= max_threads]
+    bounded = [c for c in pruned if c.num_warps * warp_size >= min_threads]
+    return bounded or pruned
+
+
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @triton.autotune(
-    configs=[triton.Config({}, num_warps=num_warps) for num_warps in [1, 2, 4, 8]],
-    key=["BK", "BT"],
+    configs=[
+        triton.Config({}, num_warps=num_warps) for num_warps in [1, 2, 4, 8]
+    ],
+    key=["BC", "BK", "BT"],
+    prune_configs_by={"early_config_prune": _prune_intra_sub_intra_configs},
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra(
