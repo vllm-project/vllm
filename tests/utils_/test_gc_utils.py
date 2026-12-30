@@ -127,6 +127,34 @@ def test_freeze_gc_heap_unfreezes_once_at_exit():
     ]
 
 
+def test_unfreeze_gc_heap_cancels_exit_hook():
+    script = dedent("""
+        import atexit
+        import gc
+
+        from vllm.utils.gc_utils import freeze_gc_heap, unfreeze_gc_heap
+
+        def report(stage):
+            print(f"{stage}: {gc.get_freeze_count() > 0}")
+
+        atexit.register(report, "at exit")
+        freeze_gc_heap()
+        unfreeze_gc_heap()
+        report("after unfreeze")
+        gc.freeze()
+        report("after refreeze")
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-3:] == [
+        "after unfreeze: False",
+        "after refreeze: True",
+        "at exit: True",
+    ]
+
+
 def test_untracked_list_stays_untracked():
     blocks = untracked_list()
     blocks.extend(Normal(i) for i in range(4))

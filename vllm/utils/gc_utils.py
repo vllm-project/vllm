@@ -124,6 +124,18 @@ _unfreeze_atexit_registered = False
 
 
 def _unfreeze_gc_on_exit() -> None:
+    global _unfreeze_atexit_registered
+    _unfreeze_atexit_registered = False
+    if gc.get_freeze_count() > 0:
+        gc.unfreeze()
+
+
+def unfreeze_gc_heap() -> None:
+    """Unfreeze the GC permanent generation and cancel the atexit hook."""
+    global _unfreeze_atexit_registered
+    if _unfreeze_atexit_registered:
+        atexit.unregister(_unfreeze_gc_on_exit)
+        _unfreeze_atexit_registered = False
     if gc.get_freeze_count() > 0:
         gc.unfreeze()
 
