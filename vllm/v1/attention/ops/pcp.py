@@ -100,6 +100,8 @@ def sparse_zigzag_partition(
 ) -> list[list[QuerySegment]]:
     """Reassign whole zigzag pairs to balance visible keys across PCP ranks."""
     world = len(decode_tokens)
+    if not query_lens.any():
+        return [[] for _ in range(world)]
     starts, ends = _zigzag_ranges(query_lens, world, False, replicated_mask)
 
     # Prefix sum of min(position + 1, topk) at each segment boundary.
@@ -112,17 +114,17 @@ def sparse_zigzag_partition(
     tokens = (ends - starts).sum(axis=2)
     skew = np.ptp(work, axis=0)
     spread = np.ptp(tokens, axis=0)
-    movable = ((skew > 0) | (spread > 0)) & (query_lens > 2 * world) & ~replicated_mask
-    ramp = topk - context_lens
-    crossing = (ramp > 0) & (ramp < query_lens) & movable
+    movable = ((skew > 0) | (spread > 0)) & ~replicated_mask
+    if not movable.any():
+        return _query_segments(starts, ends)
     rank_work = work[:, ~movable].sum(axis=1) + decode_tokens * topk
     rank_tokens = tokens[:, ~movable].sum(axis=1) + decode_tokens
-    order = np.lexsort((-spread, -skew, ~crossing))
+    order = np.lexsort((-spread, -skew))
     order = order[movable[order]]
     # With an odd number of similarly skewed queries, matching the first two
     # exactly leaves the third unopposed. Stagger the second by half a world.
-    count = np.count_nonzero(crossing)
-    stagger = count >= 3 and count % 2 == 1 and 2 * skew[order[2]] > skew[order[1]]
+    heavy = np.count_nonzero(2 * skew[order] > skew[order[0]])
+    stagger = heavy >= 3 and heavy % 2 == 1
     for j, i in enumerate(order):
         pairs = np.lexsort((tokens[:, i], work[:, i]))
         if stagger and j == 1:

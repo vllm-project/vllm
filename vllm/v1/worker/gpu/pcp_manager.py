@@ -266,11 +266,11 @@ class PCPManager:
             decodes[rank % num_owners :: num_owners]
             for rank in range(self.pcp_world_size)
         ]
-        if len(decodes) == len(num_scheduled_tokens):
-            return decode_rows
         prefill_lens = num_scheduled_tokens - num_decode_tokens
+        if not prefill_lens.any():
+            return decode_rows
         replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
-        if self.index_topk and np.any(prefill_lens > 2 * self.pcp_world_size):
+        if self.index_topk:
             if num_computed_tokens is None:
                 num_computed_tokens = np.zeros_like(num_scheduled_tokens)
             # Dispatch and partitioning share one plan. Identical query lengths

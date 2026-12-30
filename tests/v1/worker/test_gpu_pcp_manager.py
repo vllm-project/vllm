@@ -672,6 +672,8 @@ def test_sparse_pcp_replans_continued_prefill_with_same_query_length():
         assert peak == max(sum(s.length for s in local) for local in segments)
     fresh = manager._partition_queries(scheduled, prefilling)
     assert fresh[0][-4].offset != fresh[0][-2].offset
+    short = np.array([4, 4], dtype=np.int32)
+    assert manager.get_num_tokens_for_dispatch(short, np.ones(2, dtype=np.bool_)) == 1
 
 
 def _rank_request_ids(
