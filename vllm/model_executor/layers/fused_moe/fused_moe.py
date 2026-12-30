@@ -824,28 +824,6 @@ def invoke_fused_moe_wna16_triton_kernel(
     assert B_zp is None or B_zp.ndim == 3
     assert block_shape is not None and block_shape[0] == 0
 
-    if current_platform.is_rocm() and use_int4_w4a16 and B_zp is None:
-        from vllm.model_executor.layers.fused_moe.gfx12x_int4_moe import (
-            maybe_invoke_gfx12x_int4_moe,
-        )
-
-        if maybe_invoke_gfx12x_int4_moe(
-            A,
-            B,
-            C,
-            B_scale,
-            topk_weights,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            mul_routed_weight,
-            top_k,
-            config,
-            compute_type,
-            block_shape,
-        ):
-            return
-
     M = A.size(0)
     num_tokens = M * top_k
 

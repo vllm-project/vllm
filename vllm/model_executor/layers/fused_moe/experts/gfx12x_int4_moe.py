@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Symmetric int4 (W4A16) Triton MoE kernel for RDNA 4 (gfx12x).
+"""Symmetric int4 (W4A16) Triton MoE experts for RDNA 4 (gfx12x).
 
-Takes symmetric int4 weights without zero points and bf16 activations on the
-packed uint8 `[E, N, K // 2]` layout of the Triton WNA16 MoE backend. Every
-other launch, and any config that sets its own N tile, stays on the generic
-kernel.
+`Gfx12xInt4Experts` is `TritonWNA16Experts` with its own kernel for symmetric
+int4 weights and bf16 activations, on the same packed uint8 `[E, N, K // 2]`
+layout. Launches the kernel does not cover, and any config that sets its own N
+tile, stay on the generic kernel.
 """
 
 from typing import Any
@@ -13,22 +13,16 @@ from typing import Any
 import torch
 
 import vllm.envs as envs
+from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
+    TritonWNA16Experts,
+)
 from vllm.model_executor.layers.fused_moe.fused_moe import write_zeros_to_output
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kInt4Static,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-
-
-def gfx12x_int4_moe_enabled() -> bool:
-    """Whether the kernel below may replace the generic WNA16 Triton kernel.
-
-    Off under batch invariance: the tiles depend on the batch size.
-    """
-    if not current_platform.is_rocm() or envs.VLLM_BATCH_INVARIANT:
-        return False
-
-    from vllm.platforms.rocm import on_gfx12x
-
-    return on_gfx12x()
 
 
 @triton.jit
@@ -367,11 +361,12 @@ def fused_moe_kernel_gptq_int4_adaptive(
         )
 
 
-def maybe_invoke_gfx12x_int4_moe(
+def _try_launch(
     A: torch.Tensor,
     B: torch.Tensor,
     C: torch.Tensor,
     B_scale: torch.Tensor,
+    B_zp: torch.Tensor | None,
     topk_weights: torch.Tensor | None,
     sorted_token_ids: torch.Tensor,
     expert_ids: torch.Tensor,
@@ -382,17 +377,14 @@ def maybe_invoke_gfx12x_int4_moe(
     compute_type: tl.dtype,
     block_shape: list[int],
 ) -> bool:
-    """Launch the gfx12x kernel for symmetric int4 weights if it applies.
-
-    Returns False, without launching anything, if it does not. The caller
-    guarantees int4 W4A16 weights without zero points.
-    """
+    """Launch the kernel above if it covers this GEMM; otherwise return False
+    without launching anything."""
     num_experts, N, K = B.size(0), B.size(1), A.size(1)
     group_size = block_shape[1]
     block_m = config["BLOCK_SIZE_M"]
     block_k = 128 if group_size % 128 == 0 else 64
     if not (
-        gfx12x_int4_moe_enabled()
+        B_zp is None
         and "BLOCK_SIZE_N" not in config
         and block_m in (16, 32, 64)
         and compute_type == tl.bfloat16
@@ -448,3 +440,74 @@ def maybe_invoke_gfx12x_int4_moe(
         num_stages=1,
     )
     return True
+
+
+class Gfx12xInt4Experts(TritonWNA16Experts):
+    """Triton WNA16 experts with a symmetric int4 kernel for gfx12x."""
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        # Not under batch invariance: the tiles depend on the batch size.
+        if not current_platform.is_rocm() or envs.VLLM_BATCH_INVARIANT:
+            return False
+        from vllm.platforms.rocm import on_gfx12x
+
+        return on_gfx12x()
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return weight_key == kInt4Static and activation_key is None
+
+    def _invoke_gemm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        B_scale: torch.Tensor,
+        B_zp: torch.Tensor | None,
+        topk_weights: torch.Tensor | None,
+        sorted_token_ids: torch.Tensor,
+        expert_ids: torch.Tensor,
+        num_tokens_post_padded: torch.Tensor,
+        mul_routed_weight: bool,
+        top_k: int,
+        config: dict[str, Any],
+        compute_type: tl.dtype,
+        num_input_tokens: int | None = None,
+    ) -> None:
+        assert self.block_shape is not None
+        if not _try_launch(
+            A,
+            B,
+            C,
+            B_scale,
+            B_zp,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config,
+            compute_type,
+            self.block_shape,
+        ):
+            super()._invoke_gemm(
+                A,
+                B,
+                C,
+                B_scale,
+                B_zp,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                mul_routed_weight,
+                top_k,
+                config,
+                compute_type,
+                num_input_tokens,
+            )
