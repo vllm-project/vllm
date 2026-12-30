@@ -425,9 +425,6 @@ class CommittedLoadPlan(NamedTuple):
 class RequestGroupState:
     offload_keys: Sequence[OffloadKey]
     block_ids: list[int] = field(default_factory=list)
-    # Chunks of the local prefix plus the offload hit adopted by Core at
-    # admission, used to start the store cursor
-    num_hit_chunks: int = 0
     # End (exclusive) of the chunks that the current complete-chunk lookup
     # confirmed as ready hits.
     lookup_hit_end_chunk_idx: int = 0
@@ -497,10 +494,14 @@ class RequestOffloadState:
     # Scheduler cap from the last get_num_new_matched_tokens() call. The
     # off-step re-run reuses it so it scans the same range as the poll.
     last_max_num_new_tokens: int | None = None
+    # Commit policy of that call, which the off-step re-run follows.
+    last_commit_readable_hits: bool = True
     # upper bound on tokens to offload for this request; None means no cap
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
+    # Set while lookup is deferred or restarted, until the first scheduled step.
+    admission_pending: bool = False
     # Offload tokens beyond the locally computed prefix that this admission's
     # own lookup confirmed readable from the offload tiers and Core adopted.
     # 0 when lookup missed (e.g. when this connector cannot read the
@@ -533,8 +534,8 @@ class RequestOffloadState:
     # A load for this request failed; all its later lookups, including after
     # preemption, skip the offloaded cache so a faulting load is not retried.
     load_failed: bool = False
-    # Committed again instead of re-walked while its inputs hold; dropped once
-    # the load is prepared or the plan is released.
+    # Committed again instead of re-walked while its keys are pending and its
+    # inputs hold; dropped once it is readable or the plan is released.
     committed_plan: CommittedLoadPlan | None = None
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
@@ -605,18 +606,19 @@ class RequestOffloadState:
         the request's own for this call."""
         if self.finished_context is not None:
             return self.finished_context
-        if load_tier_filter is None:
-            load_tier_filter = self.load_tier_filter
+        req = self.req
         return ReqContext(
-            req_id=self.req.request_id,
-            kv_transfer_params=self.req.kv_transfer_params,
-            kv_hints=self.req.kv_hints,
-            session_id=self.req.session_id,
-            load_tier_filter=load_tier_filter,
-            num_computed_tokens=self.req.num_computed_tokens,
-            num_in_flight_tokens=self.req.num_in_flight_tokens,
-            num_prompt_tokens=self.req.num_prompt_tokens,
-            num_tokens=self.req.num_tokens,
+            req_id=req.request_id,
+            kv_transfer_params=req.kv_transfer_params,
+            kv_hints=req.kv_hints,
+            session_id=req.session_id,
+            load_tier_filter=(
+                self.load_tier_filter if load_tier_filter is None else load_tier_filter
+            ),
+            num_computed_tokens=req.num_computed_tokens,
+            num_in_flight_tokens=req.num_in_flight_tokens,
+            num_prompt_tokens=req.num_prompt_tokens,
+            num_tokens=req.num_tokens,
         )
 
     def update_block_id_groups(
@@ -641,26 +643,47 @@ class RequestOffloadState:
         num_allocated_chunks = (
             len(group_state.block_ids) // self.config.blocks_per_chunk
         )
-        num_keyed_chunks = len(group_state.offload_keys)
-        return min(num_chunks, num_allocated_chunks, num_keyed_chunks)
+        offload_keys = group_state.offload_keys
+        if type(offload_keys) is _ChunkKeys and offload_keys.indices is None:
+            num_keyed_chunks = len(offload_keys.hashes) // offload_keys.stride
+        else:
+            num_keyed_chunks = len(offload_keys)
+        if num_allocated_chunks < num_chunks:
+            num_chunks = num_allocated_chunks
+        if num_keyed_chunks < num_chunks:
+            return num_keyed_chunks
+        return num_chunks
 
     @property
     def offload_token_limit(self) -> int | None:
         """Tokens at or past this position are never offloaded."""
-        limits = [self.max_offload_tokens]
-        if self.config.offload_prompt_only:
-            limits.append(self.req.num_prompt_tokens)
-        return min((n for n in limits if n is not None), default=None)
+        max_offload = self.max_offload_tokens
+        if not self.config.offload_prompt_only:
+            return max_offload
+        prompt_tokens = self.req.num_prompt_tokens
+        if max_offload is None or prompt_tokens < max_offload:
+            return prompt_tokens
+        return max_offload
 
     def num_offloadable_tokens(self, num_computed_tokens: int) -> int:
         # Only hashed tokens can be keyed; lookahead hashes lag the tokens.
-        num = min(
-            num_computed_tokens,
-            self.req.num_tokens,
-            len(self.req.block_hashes) * self.config.tokens_per_hash,
-        )
-        limit = self.offload_token_limit
-        return num if limit is None else min(num, limit)
+        req = self.req
+        config = self.config
+        num = num_computed_tokens
+        req_tokens = req.num_tokens
+        if req_tokens < num:
+            num = req_tokens
+        hashed_tokens = len(req.block_hashes) * config.tokens_per_hash
+        if hashed_tokens < num:
+            num = hashed_tokens
+        if config.offload_prompt_only:
+            prompt_tokens = req.num_prompt_tokens
+            if prompt_tokens < num:
+                num = prompt_tokens
+        max_offload = self.max_offload_tokens
+        if max_offload is not None and max_offload < num:
+            return max_offload
+        return num
 
     def boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
         hash_idx = boundary_tokens // self.config.tokens_per_hash - 1
@@ -710,11 +733,3 @@ class RequestOffloadState:
             )
             self.num_reported_boundary_keys = len(self.boundary_keys)
         return batches
-
-    def update_num_hit_chunks(self, num_cached_tokens: int) -> None:
-        for group_config, group_state in zip(
-            self.config.kv_group_configs, self.group_states
-        ):
-            group_state.num_hit_chunks = (
-                num_cached_tokens // group_config.tokens_per_chunk
-            )
