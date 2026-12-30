@@ -2456,6 +2456,7 @@ class _RecordingConn:
         self.peer_id = peer_id
         self.close_calls: int = 0
         self.sent: list[dict] = []
+        self.send_failed = False
 
     def send(self, msg: dict) -> None:
         self.sent.append(msg)
@@ -3178,11 +3179,12 @@ class TestSessionCapLimit:
         conn = _RecordingConn("new-peer:2")
 
         def fail_send(msg: dict) -> None:
+            conn.send_failed = True
             raise ConnectionError("send failed")
 
         monkeypatch.setattr(conn, "send", fail_send)
         mgr._accept_new_peers([conn])
-        assert conn.sent == []
+        assert conn.send_failed
         assert conn.close_calls == 1
         assert "new-peer:2" not in mgr._sessions
 
