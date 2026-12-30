@@ -133,3 +133,41 @@ def test_cpu_dummy_prefill_decode_preserves_request_state(
             num_drafts = metrics["vllm:spec_decode_num_drafts"]
             assert isinstance(num_drafts, Counter)
             assert num_drafts.value > 0
+
+
+def test_qwen4_exp_fused_expert_block_shape():
+    """Regression test: Qwen4Exp fused op must only accept 3D Fp8MoeBackend.CPU
+    weights (not 5D CPU_W8A8) or bias-free Mxfp4MoeBackend.CPU."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.models.qwen4_exp.cpu.model import Qwen4ExpSparseMoeBlock
+
+    fn = Qwen4ExpSparseMoeBlock._fused_expert_block_shape
+    assert fn(
+        SimpleNamespace(fp8_backend=Fp8MoeBackend.CPU, moe_block_shape=[128, 128])
+    ) == [128, 128]
+    assert (
+        fn(
+            SimpleNamespace(
+                fp8_backend=Fp8MoeBackend.CPU_W8A8, moe_block_shape=[128, 128]
+            )
+        )
+        is None
+    )
+    assert fn(
+        SimpleNamespace(
+            mxfp4_backend=Mxfp4MoeBackend.CPU,
+            moe=SimpleNamespace(has_bias=False),
+        )
+    ) == [1, 32]
+    assert (
+        fn(
+            SimpleNamespace(
+                mxfp4_backend=Mxfp4MoeBackend.CPU,
+                moe=SimpleNamespace(has_bias=True),
+            )
+        )
+        is None
+    )
