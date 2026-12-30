@@ -144,8 +144,9 @@ error names the earliest records of the rank's CTAs.
   (`layout`), the health words (`abi`); `common/`: device primitives (`ops`),
   the grid barrier and fold counters (`grid`), build keys (`plan`);
   `stages/`: the batch-tiled GEMM (`tiled`), the gated residual (`hc`), the
-  gated delta net (`gdn`), the MoE (`moe`), MXFP4 activations (`mx`), the TP
-  exchange (`exchange`).
+  gated delta net (`gdn`), the full-attention projections (`qsa`), the MoE
+  (`moe`), MXFP4 activations (`mx`), the TP exchange (`exchange`), the tagged
+  hand-offs (`tagged`).
 
 ### Toolchain
 

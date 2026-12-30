@@ -1406,9 +1406,8 @@ def small_down(g, s, lds, w, b, sc, xch):
         if const_expr(OWNERS <= BLOCKS):
             _own_arrive(g, xch, sc, tile, s.rows)
     if const_expr(OWNERS > BLOCKS):
-        # on fewer CTAs than owners a CTA owns tiles `bid, bid + BLOCKS, ..`. Store
-        # every tile's sums before the first arrival: arriving between tiles broke
-        # the later tiles' sums
+        # on fewer CTAs than owners a CTA owns tiles `bid, bid + BLOCKS, ..`: every
+        # tile's sums first, then the arrivals
         for tile in range(g.bid + BLOCKS, OWNERS, BLOCKS):
             fx.barrier()  # the previous tile's sums read `contrib`
             _own_tile(g, s, lds, w, sc, tile, down_issue(g, s, lds, w, tile))
@@ -1422,6 +1421,11 @@ def _own_arrive(g, xch, sc, tile, rows: int):
     grp = tile // LINE_OWNERS
     if fold_arrive(g, grp, LINE_OWNERS):
         push_group(g, xch, sc.y, grp, rows)
+        # Rejoin the wave before the CTA's next tile. The push ends in a store from
+        # lane 0 alone; without a barrier here LLVM merged it into the next tile's
+        # loop, and lane 0 ran that tile by itself, out of step at its barriers
+        # (wrong sums at 8 and 12 rows on 128 CTAs when a push came between tiles).
+        fx.barrier()
 
 
 @traced
