@@ -336,7 +336,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             cleanup()
 
     def _accepting(self) -> bool:
-        return not (self._abandoned or self._stopped)
+        return not (self._abandoned or self._stopped or self._closing)
 
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec

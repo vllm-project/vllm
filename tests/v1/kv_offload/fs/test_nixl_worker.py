@@ -917,6 +917,7 @@ def test_dispatcher_failure_finishes_in_flight_work_and_refuses_new_jobs(
         failed.result(timeout=_TIMEOUT_S)
     with pytest.raises(RuntimeError, match="shut down"):
         _submit(w, [(str(tmp_path / "c.bin"), ops)], True)
+    assert not w.submit_load(2, FSLoadStoreSpec(_keys(1)), _ptrs(kv_caches, [1]))
     assert not in_flight.done()
     nixl.complete()
     assert in_flight.result(timeout=_TIMEOUT_S) is None
