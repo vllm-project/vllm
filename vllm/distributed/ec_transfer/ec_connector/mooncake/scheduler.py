@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -48,7 +48,18 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
     SchedulerTransferTable,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
+    TensorSpec,
+    build_embedding_namespace,
+    make_embedding_key,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import (
+    StoreLoadScheduler,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (  # noqa: E501
+    EmbeddingStoreOperationError,
+    create_mooncake_embedding_lookup_client,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     ensure_mooncake_available,
 )
@@ -90,6 +101,14 @@ class ECMooncakeScheduler:
 
         self._store_candidates: list[tuple[str, str, TensorSpec]] = []
         self._cross_encoder_cache = config.cross_encoder_cache
+        self._store_loading: StoreLoadScheduler | None = None
+        self._store_lookup_client = None
+        if config.cross_encoder_cache and config.is_producer:
+            self._store_loading = StoreLoadScheduler(
+                config.store_read_buffer_bytes,
+                self._describe_store_input,
+                self._lookup_store,
+            )
         self._is_producer = config.is_producer
         self._is_consumer = config.is_consumer
         self._control_addr = config.control_addr
@@ -452,6 +471,42 @@ class ECMooncakeScheduler:
             return f"{prefix}:{index}"
         return None
 
+    def _uses_unlisted_local_input(self, request: Any, index: int) -> bool:
+        """A hash-addressed transfer list may omit locally supplied inputs."""
+        feature = request.mm_features[index]
+        params = getattr(request, "ec_transfer_params", None) or {}
+        items = params.get("ec_items") or []
+        if not items:
+            return False
+        # An unknown hash may be a typo for this feature, not an omission.
+        media_hashes = {
+            request.mm_features[i].identifier for i, _ in self._media_indices(request)
+        }
+        media_hashes.discard(feature.identifier)
+        return all(
+            item.get("mm_hash") and item["mm_hash"] in media_hashes for item in items
+        ) and self._metadata_resolver.has_encoder_input(feature)
+
+    def get_async_load_scheduler(self) -> StoreLoadScheduler | None:
+        return self._store_loading
+
+    def _describe_store_input(self, request: Any, index: int) -> TensorSpec | None:
+        if request.mm_features[index].modality == "image":
+            return self._encoder_output_spec(request, index)
+        return None
+
+    def _lookup_store(self, expected: Mapping[str, TensorSpec]) -> set[str]:
+        try:
+            if self._store_lookup_client is None:
+                self._store_lookup_client = create_mooncake_embedding_lookup_client()
+            namespace = build_embedding_namespace(self._vllm_config)
+            exists = self._store_lookup_client.batch_exists(
+                [make_embedding_key(namespace, key) for key in expected]
+            )
+        except (EmbeddingStoreOperationError, OSError):
+            return set()
+        return {key for key, hit in zip(expected, exists, strict=True) if hit}
+
     def _is_outbound_push(self, request: Any) -> bool:
         if not self._is_producer:
             return False
@@ -551,6 +606,11 @@ class ECMooncakeScheduler:
                 all_ready = False
             elif not outbound_push and getattr(request, "ec_transfer_params", None):
                 # Only requests with inbound EC params expect a push.
+                if transfer_id is None and self._uses_unlisted_local_input(
+                    request, index
+                ):
+                    # Reuse transfers by hash, but never wait for a new push.
+                    continue
                 waiting_id = transfer_id or f"{request.request_id}:{index}"
                 self._note_awaiting_push(mm_hash, waiting_id, request.request_id, now)
                 all_ready = False
@@ -664,7 +724,8 @@ class ECMooncakeScheduler:
             return
         transfer_id = self._request_transfer_id(request, index)
         if transfer_id is None:
-            self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
+            if not self._uses_unlisted_local_input(request, index):
+                self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
             return
         mm_hash = feature.identifier
         if not self._is_push_awaited(transfer_id, mm_hash):
@@ -698,6 +759,8 @@ class ECMooncakeScheduler:
             for request_id, identifier, output in self._store_candidates
             if request_id not in preempted
         }
+        if self._store_loading is not None:
+            meta.store_loads = self._store_loading.metadata()
         self._store_candidates.clear()
         for push_spec in self._pushes_to_prepare.values():
             meta.pushes.append(push_spec)
@@ -713,6 +776,19 @@ class ECMooncakeScheduler:
         meta = connector_output.ec_connector_worker_meta
         if not isinstance(meta, ECMooncakeWorkerMetadata):
             return
+        if self._store_loading is not None:
+            self._local_cache.update(
+                self._store_loading.complete(
+                    {
+                        **{
+                            key: False
+                            for key, hit in meta.store_read_results.items()
+                            if not hit
+                        },
+                        **dict.fromkeys(meta.store_copy_done, True),
+                    }
+                )
+            )
         for mm_hash in meta.reclaimed:
             self._transfers.reclaim(mm_hash, time.monotonic())
         for transfer_id in meta.loaded:
@@ -723,7 +799,9 @@ class ECMooncakeScheduler:
         self._failed_saves.update(meta.failed_saves)
 
     def has_pending_push_work(self) -> bool:
-        return self._scheduler_pending_work
+        return self._scheduler_pending_work or (
+            self._store_loading is not None and self._store_loading.has_pending()
+        )
 
     def _unneeded_loads(self, request: Any) -> list[str]:
         """Its images no live request needs and the engine never allocated.
@@ -746,6 +824,8 @@ class ECMooncakeScheduler:
         return unneeded
 
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
+        if self._store_loading is not None:
+            self._store_loading.request_finished(request.request_id)
         unneeded = self._unneeded_loads(request) if self._is_consumer else []
         if (
             self._is_consumer
@@ -755,7 +835,10 @@ class ECMooncakeScheduler:
             for index, media_index in self._media_indices(request):
                 transfer_id = self._request_transfer_id(request, index, media_index)
                 if transfer_id is None:
-                    self._warn_unresolved_transfer_id(request, index, "request finish")
+                    if not self._uses_unlisted_local_input(request, index):
+                        self._warn_unresolved_transfer_id(
+                            request, index, "request finish"
+                        )
                     continue
                 mm_hash = request.mm_features[index].identifier
                 users = self._push_users.get((transfer_id, mm_hash), {})
@@ -804,9 +887,12 @@ class ECMooncakeScheduler:
         records are expired so a later request cannot treat a consumed
         `transfer_id` as a cache hit. Unconsumed AVAILABLE
         reservations remain Load-able. This does not make in-flight
-        reset concurrency-safe.
+        reset concurrency-safe. Store loading requires the caller to pause
+        dispatch and drain worker I/O before resetting scheduling state.
         """
         self._local_cache.clear()
+        if self._store_loading is not None:
+            self._store_loading.reset()
         self._released.clear()
         self._transfers.invalidate_local(time.monotonic())
         self._scheduler_pending_work = False
@@ -817,6 +903,11 @@ class ECMooncakeScheduler:
         self._event_ready_shards.clear()
 
     def close(self) -> None:
-        self._control_executor.shutdown(wait=True, cancel_futures=True)
+        if self._store_lookup_client is not None:
+            self._store_lookup_client.close()
+            self._store_lookup_client = None
+        self._control_executor.shutdown(wait=False, cancel_futures=True)
+        # Closing the client wakes requests blocked on an unresponsive shard.
         self._control_client.close()
+        self._control_executor.shutdown(wait=True)
         self._event_inbox.close()

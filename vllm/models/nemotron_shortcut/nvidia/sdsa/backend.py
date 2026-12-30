@@ -174,6 +174,7 @@ class SdsaPagesMetadata(AttentionMetadata):
     its slots with its own pages."""
 
     num_actual_tokens: int
+    max_query_len: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
 
@@ -279,6 +280,7 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
     ) -> SdsaPagesMetadata:
         return SdsaPagesMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
+            max_query_len=common_attn_metadata.max_query_len,
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=self.kernel_page_slots(common_attn_metadata),
         )
@@ -486,6 +488,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             )
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
+            max_query_len=common.max_query_len,
             block_table=common.block_table_tensor[table_rows],
             slot_mapping=self.kernel_page_slots(common),
             num_decodes=num_decodes,
@@ -627,6 +630,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                 )
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
+            max_query_len=common.max_query_len,
             block_table=common.block_table_tensor[:num_reqs],
             slot_mapping=self.kernel_page_slots(common),
             table_rows=slice(None, num_reqs),
@@ -660,7 +664,7 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        spec = SdsaCoreSpec.from_spec(spec)
+        spec = replace(SdsaCoreSpec.from_spec(spec), max_tp_shards=1)
         # NVFP4: 2 x 144 B per token; the core reads each kernel page as the K
         # of its tokens, then their V, each its values, then their block scales.
         if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
