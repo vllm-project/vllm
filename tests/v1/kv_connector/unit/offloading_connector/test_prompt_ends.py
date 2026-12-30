@@ -111,7 +111,8 @@ def test_older_ends_are_demoted_two_turns_later(runner):
     assert first.stored and second.stored and third.stored
     assert not first.demoted and not second.demoted
     assert third.demoted == first.stored
-    assert fourth.demoted == second.stored
+    # A turn also offers the chunks of its hit again.
+    assert fourth.demoted == second.stored - first.stored
 
 
 def test_next_turn_resumes_after_the_stored_end(runner):
