@@ -412,13 +412,16 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             # {"quant_algo": "...", "quant_method": "modelopt"}
             quant_method = config.get("quant_algo")
 
-            # "kv_cache_scheme" (a dict) instead of "kv_cache_quant_algo" (a string).
+            # "kv_cache_scheme" is a dict for FP8. Other algorithms, NVFP4 among
+            # them, would come as a bare string under "kv_cache_scheme".
             kv_cache_scheme = config.get("kv_cache_scheme")
             if isinstance(kv_cache_scheme, dict) and (
                 kv_cache_scheme.get("type") == "float"
                 and kv_cache_scheme.get("num_bits") == 8
             ):
                 kv_cache_quant_method = "FP8"
+            elif isinstance(kv_cache_scheme, str):
+                kv_cache_quant_method = kv_cache_scheme
             else:
                 kv_cache_quant_method = None
 
@@ -847,6 +850,23 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
                 f"Supported: {' / '.join(supported)}."
             )
 
+    def moe_activation_key(self) -> QuantKey | None:
+        """The activation key routed experts run with: the checkpoint's, or the
+        `quantization_config.moe` override of a W4A4 checkpoint."""
+        use_a16 = self.quant_method == "W4A16_NVFP4"
+        override = self.moe_activation_override
+        if override is None:
+            return None if use_a16 else kNvfp4Dynamic
+        if use_a16:
+            raise ValueError("NVFP4 activation overrides require a W4A4 checkpoint.")
+        if override not in (kNvfp4Dynamic, kNvfp4DynamicToken):
+            raise ValueError(
+                f"Unsupported ModelOpt NVFP4 MoE activation override: {override}. "
+                "Use quantization_config.moe.activation='nvfp4_per_token' or omit "
+                "the override."
+            )
+        return override
+
     def get_name(self) -> QuantizationMethods:
         return "modelopt_fp4"
 
@@ -961,20 +981,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             scale_encoding = quant_config.weight_scale_encoding
         # Whether the selected backend reads the activation input scales.
         self.uses_input_scales = True
-        activation_key = None if self.use_a16 else kNvfp4Dynamic
-
-        if quant_config.moe_activation_override is not None:
-            if self.use_a16:
-                raise ValueError(
-                    "NVFP4 activation overrides require a W4A4 checkpoint."
-                )
-            activation_key = quant_config.moe_activation_override
-            if activation_key not in (kNvfp4Dynamic, kNvfp4DynamicToken):
-                raise ValueError(
-                    "Unsupported ModelOpt NVFP4 MoE activation override: "
-                    f"{activation_key}. Use quantization_config.moe.activation="
-                    "'nvfp4_per_token' or omit the override."
-                )
+        activation_key = quant_config.moe_activation_key()
         self.per_token_activation = activation_key == kNvfp4DynamicToken
 
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
@@ -1384,12 +1391,16 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
                     f"moe_quant_format={config.get('moe_quant_format')!r}, "
                     f"group_size={config.get('group_size')!r}."
                 )
+            excluded = config.get("ignored_layers") or []
+            if not excluded and config.get("modules_to_not_convert"):
+                # FP8-style MXFP8 checkpoints also keep the output heads in BF16.
+                excluded = [*config["modules_to_not_convert"], "lm_head", "*.head"]
             config = {
                 "quant_method": "modelopt",
                 "quantization": {
                     "quant_algo": "MXFP8",
                     "kv_cache_quant_algo": config.get("kv_cache_quant_algo"),
-                    "exclude_modules": config.get("ignored_layers", []) or [],
+                    "exclude_modules": excluded,
                     "moe_quant_algo": moe_quant_algo,
                 },
             }
