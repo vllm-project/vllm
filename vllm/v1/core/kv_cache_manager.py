@@ -3,7 +3,15 @@
 
 import itertools
 from array import array
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Iterator,
+    Sequence,
+)
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, overload
 
@@ -942,6 +950,23 @@ class KVCacheManager:
         """Release refcounts on GPU blocks by block ID."""
         pool = self.block_pool
         pool.free_blocks(pool.blocks[bid] for bid in block_ids)
+
+    @contextmanager
+    def hold_block_ids_for_step(self, block_ids: Iterable[int]) -> Generator[None]:
+        """Exclude blocks from allocation without adding a lasting request owner."""
+        pool = self.block_pool
+        blocks = [
+            pool.blocks[bid] for bid in block_ids if bid != pool.null_block.block_id
+        ]
+        pool.touch(blocks)
+        for block in blocks:
+            block.step_ref_cnt += 1
+        try:
+            yield
+        finally:
+            for block in blocks:
+                block.step_ref_cnt -= 1
+            pool.free_blocks(blocks)
 
     def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None:
         """Move free cached GPU blocks ahead of normal LRU blocks for eviction."""

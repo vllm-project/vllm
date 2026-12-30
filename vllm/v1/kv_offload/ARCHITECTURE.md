@@ -113,6 +113,8 @@ search for `from vllm` under the package and fix the one you touch.
    `MultiConnector` calls `protect_pending_stores` before allocation.
    The offload adapter holds temporary GPU references to exposed store
    sources. The allocator can use other blocks or retry the request later.
+   These references expire at step teardown, so recycling estimates exclude
+   them when counting owners of a shared prefix.
 3. `allocate_slots` → `update_state_after_alloc` → `manager.prepare_load`; the
    adapter builds a load spec of destination block ids.
 4. `build_connector_meta` packs load/store jobs, calls `manager.on_schedule_end`

@@ -4016,7 +4016,11 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
 
 
 def _nixl_offload_config(
-    connector: str, offload_idx: int, trigger: str, cpu_chunks: int
+    connector: str,
+    offload_idx: int,
+    trigger: str,
+    cpu_chunks: int,
+    **offload_options: object,
 ) -> VllmConfig:
     children: list[dict[str, Any]] = [
         {"kv_connector": connector, "kv_role": "kv_consumer"}
@@ -4030,6 +4034,7 @@ def _nixl_offload_config(
                 "cpu_bytes_to_use": cpu_chunks
                 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
                 "store_trigger": trigger,
+                **offload_options,
             },
         },
     )
@@ -4043,6 +4048,23 @@ def _nixl_offload_config(
     )
     config.cache_config.kv_cache_layout = "LBNHC"
     return config
+
+
+def _offload_meta(
+    output: SchedulerOutput, offload_idx: int = 1
+) -> OffloadingConnectorMetadata:
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, MultiKVConnectorMetadata)
+    offload = meta.metadata[offload_idx]
+    assert isinstance(offload, OffloadingConnectorMetadata)
+    return offload
+
+
+def _offload_reports(
+    job_ids: Iterable[int], offload_idx: int = 1
+) -> MultiKVConnectorWorkerMetadata:
+    ack = OffloadingWorkerMetadata(completed_jobs=dict.fromkeys(job_ids, 1))
+    return MultiKVConnectorWorkerMetadata((None, ack) if offload_idx else (ack, None))
 
 
 @pytest.mark.cpu_test
@@ -4090,11 +4112,7 @@ def test_nixl_cannot_overwrite_a_pending_store(
 
         def step(running: list[Request]) -> None:
             output = scheduler.schedule()
-            meta = output.kv_connector_metadata
-            assert isinstance(meta, MultiKVConnectorMetadata)
-            offload = meta.metadata[offload_idx]
-            assert isinstance(offload, OffloadingConnectorMetadata)
-            jobs.update(offload.store_jobs)
+            jobs.update(_offload_meta(output, offload_idx).store_jobs)
             scheduler.update_from_output(output, create_model_runner_output(running))
 
         step([writer])
@@ -4140,13 +4158,11 @@ def test_nixl_cannot_overwrite_a_pending_store(
             assert isinstance(nixl, NixlConnectorMetadata)
             assert reader.request_id not in nixl.reqs_to_recv
             assert reader.request_id not in nixl.push_registrations
-            ack = OffloadingWorkerMetadata(completed_jobs={job_id: 1})
-            reports = (None, ack) if offload_idx else (ack, None)
             scheduler.update_from_output(
                 output,
                 create_model_runner_output(
                     [writer] if resume else [],
-                    kv_connector_worker_meta=MultiKVConnectorWorkerMetadata(reports),
+                    kv_connector_worker_meta=_offload_reports([job_id], offload_idx),
                 ),
             )
 
@@ -4161,6 +4177,127 @@ def test_nixl_cannot_overwrite_a_pending_store(
         if connector == "NixlPushConnector":
             assert reader.request_id in nixl.push_registrations
     finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+@patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
+def test_read_only_preemption_does_not_block_nixl():
+    """A CPU hit can update preemption tracking even when stores are disabled."""
+    config = _nixl_offload_config(
+        "NixlConnector",
+        1,
+        "on_preemption",
+        cpu_chunks=4,
+        access_mode="read",
+        sync_load_budget_bytes=1 << 20,
+    )
+    config.scheduler_config.async_scheduling = False
+    config.scheduler_config.policy = "priority"
+    scheduler = create_scheduler(config, num_blocks=5)
+    try:
+        multi = scheduler.connector
+        assert isinstance(multi, MultiConnector)
+        offload = multi.sub_connectors[1]
+        assert isinstance(offload, OffloadingConnector)
+        manager = offload.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        writer = create_request(request_id=1, num_tokens=16, block_size=4)
+        # Seed a single CPU chunk so the remaining prompt is computed locally.
+        keys = [make_offload_key(writer.block_hashes[0], 0)]
+        ctx = ReqContext("seed")
+        manager.on_new_request(ctx)
+        trigger = StoreTrigger.ON_PREEMPTION
+        assert manager.prepare_store(keys, [4], ctx, trigger=trigger) is not None
+        manager.complete_store(keys, [4], ctx, trigger=trigger)
+        manager.on_request_finished(ctx)
+
+        scheduler.add_request(writer)
+        output = scheduler.schedule()
+        assert output.has_sync_kv_loads
+        (job,) = _offload_meta(output).load_jobs
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                [writer], kv_connector_worker_meta=_offload_reports([job])
+            ),
+        )
+        assert scheduler.reset_prefix_cache(reset_running_requests=True)
+        reader = create_request(
+            request_id=2,
+            num_tokens=16,
+            block_size=4,
+            do_remote_prefill=True,
+            num_remote_blocks=4,
+        )
+        reader.priority = -1
+        scheduler.add_request(reader)
+        scheduler.schedule()
+        assert reader.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+@patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
+def test_store_hold_does_not_inflate_parked_swa_reservation():
+    """A parked receive can recycle its shared prefix once the step hold ends."""
+    config = _nixl_offload_config("NixlConnector", 1, "on_compute", cpu_chunks=16)
+    config.scheduler_config.async_scheduling = False
+    config.scheduler_config.max_num_batched_tokens = 16
+    cache = make_kv_cache_config(4, swa_enabled=True, sw_size=8, num_blocks=64)
+    scheduler = create_scheduler(config, num_blocks=64, kv_cache_config=cache)
+    manager = scheduler.kv_cache_manager
+    held: list[int] = []
+    try:
+        writer = create_request(
+            request_id=1, block_size=4, num_tokens=8, common_prefix_len=8, max_tokens=1
+        )
+        scheduler.add_request(writer)
+        fill = scheduler.schedule()
+        stores = _offload_meta(fill).store_jobs
+        assert stores
+        scheduler.update_from_output(fill, create_model_runner_output([writer]))
+
+        # Adopt two cached blocks and fetch one more. The remaining prompt
+        # exceeds the sliding-window cap and depends on recycling the hit.
+        parked = create_request(
+            request_id=2,
+            block_size=4,
+            num_tokens=76,
+            common_prefix_len=8,
+            do_remote_prefill=True,
+            num_remote_blocks=3,
+        )
+        assert parked.kv_transfer_params is not None
+        parked.kv_transfer_params["remote_num_tokens"] = 12
+        scheduler.add_request(parked)
+        output = scheduler.schedule()
+        assert parked.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                [], kv_connector_worker_meta=_offload_reports(stores)
+            ),
+        )
+
+        # Leave exactly one block per group beyond the first load's real need.
+        remaining = manager.get_request_remaining_blocks(parked)
+        held = occupy_free_blocks(
+            manager, manager.get_num_free_blocks() - remaining - 2
+        )
+        reader = create_request(
+            request_id=3,
+            block_size=4,
+            num_tokens=4,
+            do_remote_prefill=True,
+            num_remote_blocks=1,
+        )
+        scheduler.add_request(reader)
+        scheduler.schedule()
+        assert reader.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    finally:
+        manager.free_block_ids(held)
         scheduler.shutdown()
 
 
@@ -7917,14 +8054,7 @@ def test_deferred_receive_during_partial_drain(reader_blocks):
     get_hisparse_coordinator(manager)
 
     def complete(output: SchedulerOutput, running: list[Request]) -> None:
-        meta = output.kv_connector_metadata
-        assert isinstance(meta, MultiKVConnectorMetadata)
-        offload = meta.metadata[1]
-        assert isinstance(offload, OffloadingConnectorMetadata)
-        ack = OffloadingWorkerMetadata(
-            completed_jobs=dict.fromkeys(offload.store_jobs, 1)
-        )
-        reports = MultiKVConnectorWorkerMetadata((None, ack))
+        reports = _offload_reports(_offload_meta(output).store_jobs)
         scheduler.update_from_output(
             output,
             create_model_runner_output(running, kv_connector_worker_meta=reports),
@@ -7960,11 +8090,7 @@ def test_deferred_receive_during_partial_drain(reader_blocks):
         drain = scheduler.schedule()
         targets = manager.get_block_ids(reader.request_id)[1]
         assert set(targets).isdisjoint(source[2:])
-        meta = drain.kv_connector_metadata
-        assert isinstance(meta, MultiKVConnectorMetadata)
-        offload = meta.metadata[1]
-        assert isinstance(offload, OffloadingConnectorMetadata)
-        (job,) = offload.store_jobs.values()
+        (job,) = _offload_meta(drain).store_jobs.values()
         assert isinstance(job.src_spec, GPULoadStoreSpec)
         assert job.src_spec.block_ids.tolist() == source[2:3]
         if reader_blocks == 3:

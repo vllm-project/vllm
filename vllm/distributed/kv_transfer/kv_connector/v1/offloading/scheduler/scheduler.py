@@ -576,14 +576,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
             sources.update(job.fenced_block_ids or ())
             sources.update(job.deferred_fence_block_ids or ())
 
-        for handler in self._store_handlers.values():
-            sources.update(handler.pending_store_block_ids(self._req_status))
-        sources.discard(0)
+        if self._offloading_enabled and self.access_mode.can_write:
+            for handler in self._store_handlers.values():
+                sources.update(handler.pending_store_block_ids(self._req_status))
 
         if sources:
             assert kv_cache_manager is not None
-            kv_cache_manager.touch_block_ids(sources)
-            self._step_region.callback(kv_cache_manager.free_block_ids, sources)
+            self._step_region.enter_context(
+                kv_cache_manager.hold_block_ids_for_step(sources)
+            )
 
     def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
         for bid in block_ids or ():
