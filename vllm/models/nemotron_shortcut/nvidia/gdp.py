@@ -748,16 +748,15 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         self._recurrence = self.num_spec > 0 and gdp_recur.supported(
             self.num_householder, self.key_head_dim, self.head_dim
         )
+        device = torch.device("cuda", torch.accelerator.current_device_index())
         if self._recurrence:
             # NVRTC builds the kernels now: module loading is not allowed during
             # a CUDA graph capture. A build error raises.
-            device = torch.device("cuda", torch.accelerator.current_device_index())
             gdp_recur.precompile(self.num_spec + 1, device)
         # The prefill conv, head split and q/k L2 norm as one FlashInfer kernel
         # where it serves this layer; built and loaded now.
         from flashinfer import cake_gdp
 
-        device = torch.device("cuda", torch.accelerator.current_device_index())
         dtype = self.conv1d.weight.dtype
         self._in_proj_width = self.value_dim + self.conv_dim + (n + 1) * self.num_heads
         state_dtype = get_kv_cache_torch_dtype(
