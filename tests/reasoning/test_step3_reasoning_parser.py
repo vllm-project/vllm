@@ -56,26 +56,43 @@ def _stream_chunks(
     parser: Step3ReasoningParser,
     tokenizer: _FakeStep3Tokenizer,
     chunks: list[str],
-) -> tuple[str, str | None]:
+) -> tuple[str | None, str | None]:
     prev_text = ""
     prev_ids: list[int] = []
     reasoning_parts: list[str] = []
     content_parts: list[str] = []
+    end_id = parser.think_end_token_id
     for delta_text in chunks:
         delta_ids = tokenizer.encode(delta_text)
         curr_text = prev_text + delta_text
         curr_ids = prev_ids + delta_ids
+        had_end = end_id in prev_ids
+        has_end_in_delta = end_id in delta_ids
+        expected_ended = had_end or has_end_in_delta
+
+        # End-detection methods must agree with extraction on the same inputs,
+        # and is_reasoning_end_streaming must depend only on delta_ids (O(1)).
+        assert parser.is_reasoning_end(curr_ids) is expected_ended
+        assert parser.is_reasoning_end_streaming(curr_ids, delta_ids) is (
+            has_end_in_delta
+        )
+        assert parser.is_reasoning_end_streaming([], delta_ids) is has_end_in_delta
+
         delta = parser.extract_reasoning_streaming(
             prev_text, curr_text, delta_text, prev_ids, curr_ids, delta_ids
         )
         if delta is not None:
+            if not expected_ended:
+                assert delta.content is None
+            elif had_end:
+                assert delta.reasoning is None
             if delta.reasoning:
                 reasoning_parts.append(delta.reasoning)
             if delta.content:
                 content_parts.append(delta.content)
         prev_text = curr_text
         prev_ids = curr_ids
-    return "".join(reasoning_parts), "".join(content_parts) or None
+    return "".join(reasoning_parts) or None, "".join(content_parts) or None
 
 
 @pytest.fixture(scope="module")
@@ -160,23 +177,70 @@ def test_streaming_first_end_token_split_in_multi_token_delta(
     delta = parser.extract_reasoning_streaming(
         "", delta_text, delta_text, [], delta_ids, delta_ids
     )
+    assert parser.is_reasoning_end(delta_ids) is True
+    assert parser.is_reasoning_end_streaming(delta_ids, delta_ids) is True
+    # Backwards single-token scan (as in StructuredOutputManager) lands on the
+    # first </think>, matching where extract_reasoning_streaming splits.
+    constraint_start = len(delta_ids) + 1
+    for i in range(len(delta_ids), 0, -1):
+        if parser.is_reasoning_end_streaming(delta_ids[:i], (delta_ids[i - 1],)):
+            constraint_start = i
+    assert constraint_start == delta_ids.index(parser.think_end_token_id) + 1
     assert delta is not None
     assert delta.reasoning == expected_reasoning
     assert delta.content == expected_content
 
 
+def test_streaming_multi_token_end_only_delta_returns_none():
+    """A multi-token delta decoding solely to </think> returns None."""
+    tok = _FakeStep3Tokenizer()
+    parser = Step3ReasoningParser(cast(TokenizerLike, tok))
+    # Simulate </think> paired with a stripped special token (e.g. EOS).
+    delta_ids = [parser.think_end_token_id, 999]
+    delta = parser.extract_reasoning_streaming(
+        "", "</think>", "</think>", [], delta_ids, delta_ids
+    )
+    assert parser.is_reasoning_end(delta_ids) is True
+    assert parser.is_reasoning_end_streaming(delta_ids, delta_ids) is True
+    assert delta is None
+
+
 @pytest.mark.parametrize(
-    "chunks",
+    ("chunks", "expected_streaming", "expected_non_streaming"),
     [
-        ["thought", "</think>", "mid", "</think>", "end"],
-        ["thought", "</think>", "tag </think> ok"],
-        ["thought</think>a</think>b", " tail"],
-        ["</think>", "ans", "</think>"],
-        ["still thinking", " no end"],
+        (
+            ["thought", "</think>", "mid", "</think>", "end"],
+            ("thought", "mid</think>end"),
+            ("thought", "mid</think>end"),
+        ),
+        (
+            ["thought", "</think>", "tag </think> ok"],
+            ("thought", "tag </think> ok"),
+            ("thought", "tag </think> ok"),
+        ),
+        (
+            ["thought</think>a</think>b", " tail"],
+            ("thought", "a</think>b tail"),
+            ("thought", "a</think>b tail"),
+        ),
+        (
+            ["</think>", "ans", "</think>"],
+            (None, "ans</think>"),
+            ("", "ans</think>"),
+        ),
+        (
+            ["still thinking", " no end"],
+            ("still thinking no end", None),
+            ("still thinking no end", None),
+        ),
     ],
 )
-def test_streaming_matches_non_streaming(chunks: list[str]):
-    """Streaming reconstruction matches extract_reasoning across chunkings."""
+def test_streaming_matches_non_streaming(
+    chunks: list[str],
+    expected_streaming: tuple[str | None, str | None],
+    expected_non_streaming: tuple[str | None, str | None],
+):
+    """Streaming reconstruction and end-detection match non-streaming."""
     tok = _FakeStep3Tokenizer()
     parser = Step3ReasoningParser(cast(TokenizerLike, tok))
     full_text = "".join(chunks)
@@ -184,7 +248,7 @@ def test_streaming_matches_non_streaming(chunks: list[str]):
         model="step3", messages=[{"role": "user", "content": "hi"}]
     )
 
-    ns_reasoning, ns_content = parser.extract_reasoning(full_text, req)
-    st_reasoning, st_content = _stream_chunks(parser, tok, chunks)
-    assert st_reasoning == (ns_reasoning or "")
-    assert st_content == ns_content
+    ns_result = parser.extract_reasoning(full_text, req)
+    st_result = _stream_chunks(parser, tok, chunks)
+    assert st_result == expected_streaming
+    assert ns_result == expected_non_streaming
