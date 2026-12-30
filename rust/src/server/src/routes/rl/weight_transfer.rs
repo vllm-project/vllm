@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use vllm_engine_core_client::protocol::utility::WeightUpdateState;
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
@@ -81,6 +82,7 @@ pub(crate) struct UpdateWeightVersionResponse {
 #[derive(Serialize)]
 pub(crate) struct WeightInfoResponse {
     weight_version: String,
+    state: WeightUpdateState,
 }
 
 /// Initialize weight transfer for RL training.
@@ -209,15 +211,9 @@ pub async fn finish_weight_update(
         // The comparison below is not part of the operation.
         let _recorder = METRICS.api_server.record_weight_operation("finish");
         client
-            .finish_weight_update()
+            .finish_weight_update(request.weight_version.as_deref())
             .await
             .map_err(|error| utility_call_error("finish_weight_update", error))?;
-        if let Some(version) = request.weight_version {
-            client
-                .set_weight_version(&version)
-                .await
-                .map_err(|error| utility_call_error("set_weight_version", error))?;
-        }
     }
     let mismatches = match request.baseline {
         Some(baseline) => Some(mismatches(
@@ -255,11 +251,14 @@ pub async fn update_weight_version(
 pub async fn weight_info(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<WeightInfoResponse>, ApiError> {
-    let weight_version = state
+    let (weight_version, state) = state
         .engine_core_client()
-        .get_weight_version()
+        .get_weight_info()
         .await
-        .map_err(|error| utility_call_error("get_weight_version", error))?;
+        .map_err(|error| utility_call_error("get_weight_info", error))?;
 
-    Ok(Json(WeightInfoResponse { weight_version }))
+    Ok(Json(WeightInfoResponse {
+        weight_version,
+        state,
+    }))
 }
