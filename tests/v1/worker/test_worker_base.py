@@ -156,7 +156,7 @@ def test_cuda_graph_capture_hooks_run_after_on_capture_error(make_wrapper):
         wrapper.worker.events.append("capture")
         raise RuntimeError("capture boom")
 
-    # Depth is restored, so a later capture phase still fires both hooks.
+    # A later capture phase still fires both hooks.
     with cuda_graph_capture_hooks(wrapper.worker):
         wrapper.worker.events.append("recapture")
 
@@ -211,37 +211,3 @@ def test_cuda_graph_capture_hooks_support_single_sided_extensions(make_wrapper):
     with cuda_graph_capture_hooks(before_wrapper.worker):
         before_wrapper.worker.events.append("capture")
     assert before_wrapper.worker.events == ["before-only", "capture"]
-
-
-def test_cuda_graph_capture_hooks_nested_reentrancy(make_wrapper):
-    wrapper = make_wrapper("ExtensionA")
-    wrapper.worker.events.clear()
-
-    with cuda_graph_capture_hooks(wrapper.worker):
-        wrapper.worker.events.append("outer-start")
-        with cuda_graph_capture_hooks(wrapper.worker):
-            wrapper.worker.events.append("inner")
-        wrapper.worker.events.append("outer-end")
-
-    with (
-        pytest.raises(RuntimeError, match="inner boom"),
-        cuda_graph_capture_hooks(wrapper.worker),
-        cuda_graph_capture_hooks(wrapper.worker),
-    ):
-        raise RuntimeError("inner boom")
-
-    with cuda_graph_capture_hooks(wrapper.worker):
-        wrapper.worker.events.append("after-recovery")
-
-    assert wrapper.worker.events == [
-        "before-a",
-        "outer-start",
-        "inner",
-        "outer-end",
-        "after-a",
-        "before-a",
-        "after-a",
-        "before-a",
-        "after-recovery",
-        "after-a",
-    ]

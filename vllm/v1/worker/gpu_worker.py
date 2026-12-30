@@ -908,13 +908,7 @@ class Worker(WorkerBase):
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         )
         if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
-            capture_hooks = (
-                nullcontext()
-                if self.cache_config.enable_extensible_kv_cache
-                or getattr(self.model_config, "enforce_eager", False)
-                else cuda_graph_capture_hooks(self)
-            )
-            with capture_hooks:
+            with cuda_graph_capture_hooks(self):
                 cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
 
         init_free_memory = self.init_snapshot.free_memory

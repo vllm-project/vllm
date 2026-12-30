@@ -103,8 +103,9 @@ capture error mode, concurrent CUDA calls on background threads can fail with
 - **Unsafe during capture:** blocking pageable host-to-device copies, fresh
   device allocations, `tensor.to("cuda")`, and device-wide synchronizations
   (`torch.cuda.synchronize()`).
-- **Safe during capture:** preallocated pinned host-to-device copies on a side
-  stream (`non_blocking=True`) and in-place kernels on preallocated GPU tensors.
+- **Did not invalidate capture in the tests on #76112:** preallocated pinned
+  host-to-device copies on a side stream (`non_blocking=True`) and in-place
+  kernels on preallocated GPU tensors.
 
 A worker extension (`--worker-extension-cls`) that runs a background CUDA
 thread can pause and resume it around capture by implementing optional

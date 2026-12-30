@@ -1418,16 +1418,11 @@ class _CaptureHookRecorder:
 
 
 @pytest.mark.parametrize(
-    "extensible,enforce_eager,raise_in_profile,expect_hooks",
-    [
-        (False, False, False, True),
-        (False, False, True, True),
-        (True, False, False, False),
-        (False, True, False, False),
-    ],
+    "extensible,raise_in_profile",
+    [(False, False), (False, True), (True, False)],
 )
 def test_determine_available_memory_wraps_cudagraph_profiling_with_hooks(
-    monkeypatch, extensible, enforce_eager, raise_in_profile, expect_hooks
+    monkeypatch, extensible, raise_in_profile
 ):
     events: list[str] = []
 
@@ -1448,9 +1443,7 @@ def test_determine_available_memory_wraps_cudagraph_profiling_with_hooks(
             resolved_gpu_memory_utilization=0.9,
             enable_extensible_kv_cache=extensible,
         ),
-        model_config=SimpleNamespace(
-            multimodal_config=None, enforce_eager=enforce_eager
-        ),
+        model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         model_runner=SimpleNamespace(
             profile_run=lambda **kwargs: None,
@@ -1488,12 +1481,7 @@ def test_determine_available_memory_wraps_cudagraph_profiling_with_hooks(
     else:
         gpu_worker.Worker.determine_available_memory(worker)
 
-    expected = (
-        ["before_capture", "profile_cudagraph_memory", "after_capture"]
-        if expect_hooks
-        else ["profile_cudagraph_memory"]
-    )
-    assert events == expected
+    assert events == ["before_capture", "profile_cudagraph_memory", "after_capture"]
 
 
 @pytest.mark.parametrize("raise_in_capture", [False, True])
@@ -1665,6 +1653,8 @@ class _BackgroundCudaWorkerExtension:
     """Worker extension that runs unsafe-during-capture CUDA ops on a
     background thread and pauses/resumes them via capture lifecycle hooks."""
 
+    device: torch.device
+
     def init_worker_extension(self) -> None:
         import threading
 
@@ -1706,6 +1696,7 @@ class _BackgroundCudaWorkerExtension:
         self._bg_before_count += 1
         self._bg_allow_cuda.clear()
         self._bg_cuda_lock.acquire()
+        self._bg_ran_after_capture.clear()
 
     def after_cuda_graph_capture(self) -> None:
         self._bg_after_count += 1
@@ -1731,8 +1722,13 @@ class _BackgroundCudaWorkerExtension:
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize(
+    "kv_cache_kwargs",
+    [{}, {"enable_extensible_kv_cache": False}],
+    ids=["default", "profiled-graphs"],
+)
 @create_new_process_for_each_test("spawn")
-def test_worker_extension_cuda_graph_capture_hooks_e2e():
+def test_worker_extension_cuda_graph_capture_hooks_e2e(kv_cache_kwargs):
     """A background CUDA thread paused by before/after_cuda_graph_capture
     must not invalidate CUDA graph capture and must resume cleanly afterward."""
     from vllm import SamplingParams
@@ -1747,10 +1743,14 @@ def test_worker_extension_cuda_graph_capture_hooks_e2e():
             "decode_cudagraph_capture_request_sizes": [1, 2],
         },
         worker_extension_cls=f"{__name__}._BackgroundCudaWorkerExtension",
+        **kv_cache_kwargs,
     )
     (state,) = llm.collective_rpc("get_capture_hook_state")
     assert state["errors"] == []
-    assert state["before_count"] >= 1
+    expected_pairs = (
+        2 if gpu_worker.envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS else 1
+    )
+    assert state["before_count"] == expected_pairs
     assert state["before_count"] == state["after_count"]
     assert state["iterations"] > 0
     assert state["ran_after_capture"] is True

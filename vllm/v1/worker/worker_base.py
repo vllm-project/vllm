@@ -49,33 +49,24 @@ _R = TypeVar("_R")
 def cuda_graph_capture_hooks(worker: Any) -> Generator[None]:
     """Run optional worker extension hooks around CUDA graph capture.
 
-    Invokes `before_cuda_graph_capture(worker)` on outermost entry and
-    `after_cuda_graph_capture(worker)` on outermost exit (including on
-    exception, provided the enter hook completed). Nested calls are no-ops.
+    Invokes `before_cuda_graph_capture(worker)` on entry and
+    `after_cuda_graph_capture(worker)` on exit (including on exception,
+    provided the enter hook completed).
     """
     ext_cls = getattr(worker, "_worker_extension_cls", None)
     if ext_cls is None:
         yield
         return
 
-    depth = getattr(worker, "_cuda_graph_capture_hook_depth", 0)
-    worker._cuda_graph_capture_hook_depth = depth + 1
-    entered = False
+    before = getattr(ext_cls, "before_cuda_graph_capture", None)
+    if callable(before):
+        before(worker)
     try:
-        if depth == 0:
-            before = getattr(ext_cls, "before_cuda_graph_capture", None)
-            if callable(before):
-                before(worker)
-        entered = True
         yield
     finally:
-        try:
-            if depth == 0 and entered:
-                after = getattr(ext_cls, "after_cuda_graph_capture", None)
-                if callable(after):
-                    after(worker)
-        finally:
-            worker._cuda_graph_capture_hook_depth = depth
+        after = getattr(ext_cls, "after_cuda_graph_capture", None)
+        if callable(after):
+            after(worker)
 
 
 class CompilationTimes(NamedTuple):
@@ -138,7 +129,6 @@ class WorkerBase:
         self.device: torch.device | None = None
         self.model_runner: nn.Module | None = None
         self._worker_extension_cls: type | None = None
-        self._cuda_graph_capture_hook_depth: int = 0
 
         # IR op priority and torch-wrap state are constant for the worker's
         # lifetime.
