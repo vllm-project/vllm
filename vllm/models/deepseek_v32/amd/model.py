@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.fused_moe import (
@@ -29,7 +30,6 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2ForCausalLM,
     DeepseekV2MLP,
     DeepseekV2MoE,
-    _try_load_fp8_indexer_wk,
     get_spec_layer_idx_from_weight_name,
 )
 from vllm.model_executor.models.utils import (
@@ -37,14 +37,18 @@ from vllm.model_executor.models.utils import (
     copy_pp_buffers,
     extract_layer_index,
     get_fused_shared_expert_layers,
-    get_pp_missing_layer_names,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
     make_layers,
     pp_topk_buffers,
+    sequence_parallel_chunk,
 )
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import (
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 
 from .rocm import DeepseekV32MLAAttention
 
@@ -56,6 +60,7 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         prefix: str,
         config=None,
         topk_indices_buffer: torch.Tensor | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
 
@@ -75,9 +80,11 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
             config=config,
             prefix=f"{prefix}.self_attn",
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
         )
 
         self.zero_mlp_output = False
+        self.mlp_on_own_rows = False
         if (
             config.n_routed_experts is not None
             and layer_idx >= config.first_k_dense_replace
@@ -91,10 +98,16 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
             )
             moe_cfg = self.mlp.experts.moe_config
             pc = moe_cfg.moe_parallel_config
-            # Validated on MoRI only. DeepEP, pplx and the other combines
-            # keep the previous always-skip behavior.
-            if pc.use_mori_epv1_kernels or pc.use_mori_epv2_kernels:
-                # Combine is already all-reduced; the next fused norm sums TP.
+            # Validated on MoRI and allgather_reducescatter. Without sequence
+            # parallelism, DeepEP, pplx and the other combines keep the previous
+            # always-skip behavior.
+            if pc.is_sequence_parallel:
+                # Each TP rank keeps the output of its own rows and zeros the
+                # others; the next fused norm sums TP, so no all-gather is needed.
+                self.mlp_on_own_rows = True
+            elif pc.use_mori_epv1_kernels or pc.use_mori_epv2_kernels:
+                # Every TP rank already holds the full output from an all-reduced
+                # combine; the next fused norm sums TP.
                 self.zero_mlp_output = get_tensor_model_parallel_rank() > 0
             else:
                 moe_cfg.skip_final_all_reduce = True
@@ -130,6 +143,19 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         hidden_states, residual = fused_allreduce_rms_norm(
             hidden_states, residual, self.post_attention_layernorm
         )
+        if self.mlp_on_own_rows:
+            num_tokens = hidden_states.shape[0]
+            rows = self.mlp(
+                sequence_parallel_chunk(hidden_states), already_sequence_parallel=True
+            )
+            # The last ranks' rows may be padding only; the cut drops them.
+            chunk = rows.shape[0]
+            start = get_tensor_model_parallel_rank() * chunk
+            hidden_states = rows.new_zeros(
+                chunk * get_tensor_model_parallel_world_size(), rows.shape[1]
+            )
+            hidden_states[start : start + chunk] = rows
+            return hidden_states[:num_tokens], residual
         hidden_states = self.mlp(hidden_states)
         if self.zero_mlp_output:
             hidden_states = torch.zeros_like(hidden_states)
@@ -150,12 +176,15 @@ class DeepseekV32Model(torch.nn.Module):
         self.device = current_platform.device_type
 
         self.vocab_size = config.vocab_size
-        self.is_v32 = True
         self.topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
             device=self.device,
+        )
+        index_group_builder = SparseMLAIndexGroupBuilder(
+            self.topk_indices_buffer,
+            get_sparse_mla_index_group_max_rows(vllm_config),
         )
 
         if get_pp_group().is_first_rank:
@@ -174,6 +203,7 @@ class DeepseekV32Model(torch.nn.Module):
                 vllm_config=vllm_config,
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
+                index_group_builder=index_group_builder,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -229,8 +259,11 @@ class DeepseekV32Model(torch.nn.Module):
             start=self.start_layer,
         ):
             if idx in self.aux_hidden_state_layers:
+                # Layer outputs are partial sums over TP; drafts read the full state.
                 aux_hidden_states.append(
-                    hidden_states if residual is None else hidden_states + residual
+                    hidden_states
+                    if residual is None
+                    else residual + tensor_model_parallel_all_reduce(hidden_states)
                 )
             hidden_states, residual = layer(positions, hidden_states, residual)
 
@@ -255,8 +288,6 @@ class DeepseekV32Model(torch.nn.Module):
             ("gate_up_proj", "up_proj", 1),
             ("fused_qkv_a_proj", "q_a_proj", 0),
             ("fused_qkv_a_proj", "kv_a_proj_with_mqa", 1),
-            ("wk_weights_proj", "wk", 0),
-            ("wk_weights_proj", "weights_proj", 1),
         ]
         expert_params_mapping = fused_moe_make_expert_params_mapping(
             self,
@@ -269,19 +300,21 @@ class DeepseekV32Model(torch.nn.Module):
             num_redundant_experts=self.num_redundant_experts,
         )
 
-        pp_missing_layer_names = get_pp_missing_layer_names(self)
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
-        # Reordering loaders (e.g. runai_streamer) can split an FP8 indexer wk
-        # weight/scale pair across load_weights() calls; keep the pending
-        # buffer on the model so pairs survive the call boundary.
-        _pending_wk_fp8 = getattr(self, "_pending_indexer_wk_fp8", None)
-        if _pending_wk_fp8 is None:
-            self._pending_indexer_wk_fp8 = _pending_wk_fp8 = {}
+        # With index_topk_freq>1 only some layers build an indexer, yet the
+        # checkpoint ships indexer weights for all of them; track the built ones.
+        indexer_present_prefixes = {
+            n.rsplit(".indexer.", 1)[0] for n in params_dict if ".indexer." in n
+        }
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
             if get_spec_layer_idx_from_weight_name(self.config, name) is not None:
+                continue
+            if ".indexer." in name and (
+                name.rsplit(".indexer.", 1)[0] not in indexer_present_prefixes
+            ):
                 continue
             # Only parse the layer index when FSE is enabled.
             is_fusion_moe_shared_experts_layer = (
@@ -289,15 +322,6 @@ class DeepseekV32Model(torch.nn.Module):
                 and bool(rocm_aiter_ops.is_fusion_moe_shared_experts_enabled())
                 and extract_layer_index(name) in self.fused_shared_expert_layers
             )
-            if _try_load_fp8_indexer_wk(
-                name,
-                loaded_weight,
-                _pending_wk_fp8,
-                params_dict,
-                loaded_params,
-                pp_missing_layer_names,
-            ):
-                continue
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
@@ -318,6 +342,7 @@ class DeepseekV32Model(torch.nn.Module):
                     continue
                 param = params_dict[name]
                 param.weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 is_expert_weight = False
@@ -380,10 +405,7 @@ class DeepseekV32Model(torch.nn.Module):
                             return_success=True,
                         )
                         if success:
-                            if not is_fusion_moe_shared_experts_layer:
-                                name = name_mapped
-                            else:
-                                loaded_params.add(name_mapped)
+                            loaded_params.add(name_mapped)
                             break
                     else:
                         if is_expert_weight:
@@ -398,8 +420,7 @@ class DeepseekV32Model(torch.nn.Module):
                         param = params_dict[name]
                         loader = getattr(param, "weight_loader", default_weight_loader)
                         loader(param, loaded_weight)
-            if name is not None and not is_fusion_moe_shared_experts_layer:
-                loaded_params.add(name)
+                        loaded_params.add(name)
         return loaded_params
 
 

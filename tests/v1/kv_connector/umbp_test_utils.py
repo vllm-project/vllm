@@ -1,12 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU byte-copy runtime for UMBP connector contract tests."""
+"""Shared fixtures for UMBP connector tests.
 
+Configs, request and scheduler-output builders, fake runtime handles, a CPU
+byte-copy runtime, and a `umbp_standalone_server` launcher.
+"""
+
+import contextlib
 import ctypes
+import math
 import multiprocessing as mp
+import os
+import signal
+import subprocess
 import threading
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -16,8 +27,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockTransferPlan,
     KVLayoutDescriptor,
     RankTopology,
+    StoreEventResult,
     TransferJobState,
     TransferJobStatus,
+    UMBPConnectorWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.base import (
     IUMBPRuntime,
@@ -27,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.factory import (
     UMBPRuntimeFactory,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -34,6 +48,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
 )
+from vllm.v1.outputs import KVConnectorOutput
 
 
 class _EmbeddedStore:
@@ -240,6 +255,47 @@ def mori_has_umbp() -> bool:
     return True
 
 
+@dataclass(slots=True)
+class StandaloneServer:
+    address: str
+    process: subprocess.Popen
+
+    def kill(self) -> None:
+        self.process.kill()
+        self.process.wait(10)
+
+
+@contextlib.contextmanager
+def standalone_server(
+    log_dir: Path, socket_dir: str, capacity_bytes: int
+) -> Generator[StandaloneServer]:
+    """Run a `umbp_standalone_server` with a DRAM pool of `capacity_bytes`."""
+    import mori
+
+    binary = Path(mori.__file__).with_name("umbp_standalone_server")
+    assert binary.is_file(), f"MORI was built without UMBP: no {binary}"
+    address = f"unix://{socket_dir}/umbp.grpc.sock"
+    env = dict(
+        os.environ,
+        UMBP_STANDALONE_ADDRESS=address,
+        UMBP_DRAM_CAPACITY=str(capacity_bytes),
+    )
+    with open(log_dir / "server.log", "w") as log:
+        process = subprocess.Popen(
+            [binary], env=env, stdout=log, stderr=subprocess.STDOUT
+        )
+        try:
+            yield StandaloneServer(address, process)
+        finally:
+            process.send_signal(signal.SIGCONT)
+            process.terminate()
+            try:
+                process.wait(10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(10)
+
+
 def _report(errors, target: Callable, *args) -> None:
     try:
         target(*args)
@@ -312,7 +368,7 @@ def _hybrid_kv_cache_config() -> KVCacheConfig:
     )
     mamba = MambaManager.layer_config(
         MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,)),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
     )
     return KVCacheConfig(
         num_blocks=8,
@@ -321,6 +377,29 @@ def _hybrid_kv_cache_config() -> KVCacheConfig:
             new_kv_cache_group(["attention"], full),
             new_kv_cache_group(["mamba"], mamba),
         ],
+    )
+
+
+def make_kv_cache_manager(
+    kv_cache_config: KVCacheConfig | None = None,
+    *,
+    num_gpu_blocks: int | None = None,
+    hash_block_size: int = 16,
+    scheduler_block_size: int | None = None,
+    enable_kv_cache_events: bool = False,
+) -> KVCacheManager:
+    cfg = kv_cache_config or _kv_cache_config()
+    if num_gpu_blocks is not None and cfg.num_blocks != num_gpu_blocks:
+        cfg = replace(cfg, num_blocks=num_gpu_blocks)
+    if scheduler_block_size is None:
+        scheduler_block_size = math.lcm(*(g.block_size for g in cfg.kv_cache_groups))
+    return KVCacheManager(
+        kv_cache_config=cfg,
+        max_model_len=max(1024, scheduler_block_size * cfg.num_blocks),
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+        enable_caching=True,
+        enable_kv_cache_events=enable_kv_cache_events,
     )
 
 
@@ -334,6 +413,7 @@ def _vllm_config(
         "world_size": 1,
     }
     parallel.update(parallel_overrides)
+    parallel.setdefault("max_dcp_size", parallel["decode_context_parallel_size"])
     return SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
             kv_connector="UMBPStoreConnector",
@@ -375,6 +455,7 @@ def make_request(request_id: str = "req", **overrides) -> SimpleNamespace:
         "block_ids": ([1, 2],),
         "prompt_token_ids": list(range(num_prompt_tokens)),
         "all_token_ids": list(range(num_tokens)),
+        "kv_transfer_params": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -399,6 +480,31 @@ def make_scheduler_output(
         ),
         num_scheduled_tokens=dict(scheduled_tokens or {}),
         kv_connector_block_state=block_state,
+        new_block_ids_to_zero=None,
+    )
+
+
+def complete_store(
+    scheduler,
+    event_id: int,
+    workers: int = 1,
+    failed: Iterable[tuple[int, bytes]] = (),
+) -> None:
+    """Report store event `event_id` done by `workers` workers.
+
+    Args:
+        scheduler: The `UMBPStoreConnectorScheduler` that planned the store.
+        event_id: The `store_event` of the step's connector metadata.
+        workers: How many workers report the event in this output.
+        failed: `(group_id, block_hash)` objects that failed to store.
+
+    """
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=UMBPConnectorWorkerMetadata(
+                store_events={event_id: StoreEventResult(workers, set(failed))}
+            )
+        )
     )
 
 

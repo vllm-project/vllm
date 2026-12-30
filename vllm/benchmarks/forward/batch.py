@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build a `SchedulerOutput` for an exact batch, without the scheduler."""
 
+from array import array
 from dataclasses import dataclass
 
 import numpy as np
@@ -18,7 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec
 
 
-@dataclass
+@dataclass(slots=True)
 class BenchBatch:
     scheduler_output: SchedulerOutput
     # req_id -> token IDs of the query tokens, in order.
@@ -118,7 +119,9 @@ def build_batch(
             skipped, live = _num_blocks(
                 group, computed, req.kv_len + lookahead, dcp_size
             )
-            block_ids.append([0] * skipped + list(range(cursor, cursor + live)))
+            block_ids.append(
+                array("i", [0] * skipped + list(range(cursor, cursor + live)))
+            )
             ranges.append((cursor, cursor + live))
             cursor += live
         tokens = rng.integers(0, vocab_size, req.kv_len, dtype=np.int64)
@@ -133,7 +136,7 @@ def build_batch(
                 mm_features=[],
                 sampling_params=sampling_params,
                 pooling_params=None,
-                block_ids=tuple(block_ids),
+                packed_block_ids=tuple(block_ids),
                 num_computed_tokens=computed,
                 lora_request=None,
                 replay_start=computed if replay else 0,

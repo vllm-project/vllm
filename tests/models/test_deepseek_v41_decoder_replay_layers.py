@@ -101,6 +101,69 @@ def test_run_gathers_states():
     assert outputs[0][1:173].abs().sum() == 0
 
 
+def test_parts_run_in_order_under_their_contexts():
+    """A replay batch with parts: each part's rows run under its own forward
+    context, in order, and the outputs land on the batch's rows."""
+    seen = []
+
+    def run_layers(hidden_states, positions, input_ids, pre_mix, post, res, residual):
+        seen.append((get_forward_context().attn_metadata, hidden_states.clone()))
+        return residual, pre_mix
+
+    layers = DecoderReplayLayers(WINDOW, run_layers, MagicMock(), set(), "swa")
+    states = _states(NUM_TOKENS)
+    hidden, residual = states[0], states[-1]
+    # the last part starts over rows that the part before it ran
+    spans = [(0, 100), (100, 200), (129, 229)]
+    _set_replay_batch(layers, REPLAY_ROWS, {})
+    layers.replay_batch.parts = lambda: (
+        (lo, hi, _context(i)) for i, (lo, hi) in enumerate(spans)
+    )
+    with override_forward_context(_context(object())):
+        outputs = layers(*states)
+
+    rows = torch.tensor(REPLAY_ROWS, device=DEVICE)
+    assert [metadata for metadata, _ in seen] == [0, 1, 2]
+    for (lo, hi), (_, part_hidden) in zip(spans, seen):
+        assert torch.equal(part_hidden, hidden[rows[lo:hi]])
+    assert torch.equal(outputs[0][rows], residual[rows])
+    assert outputs[0][1:173].abs().sum() == 0
+
+
+@pytest.mark.parametrize("declines", [False, True])
+def test_finalize_runs_on_the_replay_rows(declines):
+    """`finalize` turns the replay rows' (hidden states, pre_mix) into the final
+    hidden states before the scatter; a declined finalize keeps the outputs."""
+    seen = []
+
+    def run_layers(hidden_states, positions, input_ids, pre_mix, post, res, residual):
+        return residual, pre_mix, hidden_states
+
+    def finalize(hidden_states, pre_mix):
+        seen.append(hidden_states.shape[0])
+        return None if declines else hidden_states.sum(1) * pre_mix.sum(1, True)
+
+    layers = DecoderReplayLayers(
+        WINDOW, run_layers, MagicMock(), set(), "swa", finalize=finalize
+    )
+    states = _states(NUM_TOKENS)
+    _set_replay_batch(layers, REPLAY_ROWS, object())
+    with override_forward_context(_context(object())):
+        outputs = layers(*states)
+
+    rows = torch.tensor(REPLAY_ROWS, device=DEVICE)
+    residual, pre_mix, aux = states[-1], states[3], states[0]
+    assert seen == [len(REPLAY_ROWS)]
+    if declines:
+        assert outputs[0].shape == residual.shape and outputs[1] is not None
+        return
+    final = residual[rows].sum(1) * pre_mix[rows].sum(1, True)
+    assert outputs[1] is None and outputs[0].shape == (NUM_TOKENS, HIDDEN)
+    assert torch.equal(outputs[0][rows], final)
+    assert outputs[0][1:173].abs().sum() == 0
+    assert torch.equal(outputs[2][rows], aux[rows])
+
+
 def test_no_replay_batch_runs_the_whole_batch():
     seen = {}
 
@@ -178,6 +241,7 @@ def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype):
     cfg.cache_config.use_kda_recoverssm = False
     cfg.model_config.hf_config = MagicMock(hc_mult=HC, hidden_size=HIDDEN)
     cfg.model_config.dtype = torch.float32
+    cfg.model_config.max_model_len = 64
     cfg.kernel_config.moe_backend = moe_backend
 
     def run_layers(hidden, positions, ids, pre, post, mix, residual):

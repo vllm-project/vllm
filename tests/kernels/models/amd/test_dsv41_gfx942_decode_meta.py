@@ -29,13 +29,13 @@ MAX_SEQS = 128
 TOPK = 512
 
 
-def _swa_case(g, max_rows):
-    """A random decode batch. It mixes short sequences, sequences at 128k,
-    padded tokens with slot -1, a replay start inside the window, null blocks
-    (block 0) and block sizes 64 and 128. Returns None when the batch has more
-    rows than the fused launch takes."""
+def _swa_case(g, max_rows, max_reqs=5):
+    """A random decode batch of up to max_reqs requests. It mixes short
+    sequences, sequences at 128k, padded tokens with slot -1, a replay start
+    inside the window, null blocks (block 0) and block sizes 64 and 128.
+    Returns None when the batch has more than max_rows rows."""
     block_size = (64, 128)[int(torch.randint(0, 2, (1,), generator=g))]
-    num_reqs = int(torch.randint(1, 6, (1,), generator=g))
+    num_reqs = int(torch.randint(1, max_reqs + 1, (1,), generator=g))
     q_len = (1, 6)[int(torch.randint(0, 2, (1,), generator=g))]
     lens = []
     for _ in range(num_reqs):
@@ -84,6 +84,7 @@ def _swa_buffers(width, noncausal):
         lens=torch.full((MAX_TOKENS,), 5, dtype=torch.int32, device="cuda"),
         ragged=torch.empty(MAX_TOKENS * width, dtype=torch.int32, device="cuda"),
         indptr=torch.empty(MAX_TOKENS + 1, dtype=torch.int32, device="cuda"),
+        counts=torch.empty(MAX_TOKENS, dtype=torch.int32, device="cuda"),
     )
 
 
@@ -138,7 +139,12 @@ def _swa_old_ops(c, b):
 
 
 @pytest.mark.parametrize("noncausal", [False, True])
-def test_swa_decode_meta_matches_vllm_ops(noncausal):
+@pytest.mark.parametrize(
+    "max_reqs, cases",
+    # one program (up to ONE_PROGRAM_ROWS rows) and the two launches
+    [(5, 300), (MAX_SEQS, 40)],
+)
+def test_swa_decode_meta_matches_vllm_ops(noncausal, max_reqs, cases):
     from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
     from vllm.v1.attention.backends.mla.compressor_utils import (
         get_dspark_swa_index_width,
@@ -147,8 +153,8 @@ def test_swa_decode_meta_matches_vllm_ops(noncausal):
     width = get_dspark_swa_index_width(WINDOW, 5) if noncausal else WINDOW
     g = torch.Generator().manual_seed(1234)
     failed, done = [], 0
-    while done < 300:
-        c = _swa_case(g, swa_decode_meta.MAX_ROWS)
+    while done < cases:
+        c = _swa_case(g, MAX_TOKENS, max_reqs)
         if c is None:
             continue
         done += 1
@@ -173,6 +179,7 @@ def test_swa_decode_meta_matches_vllm_ops(noncausal):
             b["lens"],
             b["ragged"],
             b["indptr"],
+            b["counts"],
             c["query_start_loc"],
             c["seq_lens"],
             c["token_to_req"],
@@ -198,13 +205,93 @@ def test_swa_decode_meta_matches_vllm_ops(noncausal):
     )
 
 
+@pytest.mark.parametrize("decodes", [[], [6], [1, 6, 6]])
+def test_swa_decode_meta_of_replay_parts(decodes):
+    """A prefill's replay batch run as parts (`split_replay_rows`): a part is a
+    decode-only step whose last request ends where the part does, and every
+    row gets the window that vLLM's ops give it in the whole batch."""
+    from vllm.models.deepseek_v41.amd.model_state import split_replay_rows
+    from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+    part_rows, block_size = swa_decode_meta.GFX942_MAX_ROWS, 64
+    g = torch.Generator().manual_seed(len(decodes))
+    # the decodes' rows, then the prefill's last WINDOW rows
+    kept = torch.tensor([*decodes, WINDOW])
+    num_reqs, n = len(kept), int(kept.sum())
+    seq_lens = torch.tensor(
+        [int(torch.randint(k, 5000, (1,), generator=g)) for k in decodes] + [4000],
+        dtype=torch.int32,
+    )
+    starts = torch.zeros(num_reqs + 1, dtype=torch.int32)
+    starts[1:] = kept.cumsum(0)
+    block_table = torch.randint(
+        1, 200000, (MAX_SEQS, 5000 // block_size + 2), generator=g, dtype=torch.int32
+    ).cuda()
+    slot_mapping = torch.randint(0, 1 << 30, (n,), generator=g).cuda()
+    replay = torch.zeros(MAX_SEQS + 1, dtype=torch.int32)
+    replay[num_reqs - 1] = 4000 - 100  # a replay start inside the prefill's window
+    replay = replay.cuda()
+
+    def token_to_req(lens):
+        return torch.repeat_interleave(
+            torch.arange(len(lens), dtype=torch.int32), lens
+        ).cuda()
+
+    whole = dict(
+        n=n,
+        block_size=block_size,
+        slot_mapping=slot_mapping,
+        query_start_loc=starts.cuda(),
+        seq_lens=seq_lens.cuda(),
+        token_to_req=token_to_req(kept),
+        block_table=block_table,
+        replay_start=replay,
+    )
+    b = _swa_buffers(WINDOW, False)
+    _swa_old_ops(whole, b)
+    want_indices, want_lens = b["indices"][:n].clone(), b["lens"][:n].clone()
+
+    before, last = n - WINDOW, num_reqs - 1
+    parts = split_replay_rows(kept.numpy(), part_rows, 6, WINDOW)
+    assert parts is not None and len(parts) == (5 if decodes else 4)
+    for p, (lo, hi) in enumerate(parts):
+        first_req, lo = (0, 0) if p == 0 else (last, before + lo)
+        hi += before
+        part_starts = (starts[first_req:] - lo).clamp(0, part_rows)
+        part_seq_lens = seq_lens[first_req:].clone()
+        part_seq_lens[-1] -= n - hi
+        b = _swa_buffers(WINDOW, False)
+        for key in ("indices", "lens", "ragged", "indptr"):
+            b[key].fill_(-7)
+        swa_decode_meta.launch(
+            slot_mapping[lo:hi].clone(),
+            b["is_valid"][:part_rows],
+            b["indices"],
+            b["lens"],
+            b["ragged"],
+            b["indptr"],
+            b["counts"],
+            part_starts.cuda(),
+            part_seq_lens.cuda(),
+            token_to_req(part_starts.diff()),
+            block_table[first_req:].clone(),
+            replay[first_req:].clone(),
+            part_rows,
+            WINDOW,
+            block_size,
+            noncausal=False,
+        )
+        assert torch.equal(b["lens"][:part_rows], want_lens[lo:hi]), (p, lo, hi)
+        assert torch.equal(b["indices"][:part_rows], want_indices[lo:hi]), (p, lo, hi)
+
+
 def _topk_case(
-    g, max_rows
+    g, max_rows, min_rows=1
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor]:
     """A decode batch of top-512 rows as the indexer writes them: valid local
     indices first and -1 after them, some rows shorter than 512, some rows
     with a -1 inside the valid entries, and padded tokens."""
-    n = int(torch.randint(1, max_rows + 1, (1,), generator=g))
+    n = int(torch.randint(min_rows, max_rows + 1, (1,), generator=g))
     num_reqs = int(torch.randint(1, n + 1, (1,), generator=g))
     block_size = (32, 64, 128)[int(torch.randint(0, 3, (1,), generator=g))]
     comp_len = int(torch.randint(1, 70000, (1,), generator=g))
@@ -256,3 +343,49 @@ def test_topk_pack_matches_vllm():
         if bad:
             failed.append((i, case[0].shape[0], bad))
     assert not failed, f"batches that differ (case, rows, outputs): {failed}"
+
+
+def test_topk_pack_warmup_covers_every_batch_size():
+    """Warmup compiles the variant of every batch size up to MAX_ROWS, so a
+    step shorter than the captured decode sizes compiles nothing."""
+    from vllm.models.deepseek_v41.amd.ops import topk_pack
+
+    kernel = topk_pack._topk_pack_kernel
+    kernel_cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
+    kernel_cache.clear()
+    topk_pack.TOPK_PACK_KERNEL.warmup(topk=TOPK)
+    num_warmed = len(kernel_cache)
+    assert num_warmed == len(topk_pack.TOPK_PACK_KERNEL.get_warmup_keys(topk=TOPK))
+    g = torch.Generator().manual_seed(1234)
+    for rows in range(1, topk_pack.MAX_ROWS + 1):
+        topk_pack.launch(*_topk_case(g, rows, rows))
+    assert len(kernel_cache) == num_warmed
+
+
+@pytest.mark.parametrize("rows", [1024, 2048])
+def test_topk_pack_from_row_lens_matches_vllm(rows):
+    from vllm.models.deepseek_v41.amd import rocm
+
+    g = torch.Generator().manual_seed(rows)
+    block_size = 64
+    row_lens = torch.randint(0, 2 * TOPK, (rows,), generator=g, dtype=torch.int32)
+    topk = torch.randint(0, 2 * TOPK, (rows, TOPK), generator=g, dtype=torch.int32)
+    topk[torch.arange(TOPK) >= row_lens[:, None]] = -1
+    block_table = torch.randint(
+        0, 300000, (rows, 2 * TOPK // block_size), generator=g, dtype=torch.int32
+    )
+    case = (
+        topk.cuda(),
+        torch.arange(rows, dtype=torch.int32).cuda(),
+        block_table.cuda(),
+        block_size,
+        (torch.rand(rows, generator=g) > 0.15).cuda(),
+    )
+    ref = rocm._compute_global_topk_ragged_indices_and_indptr_old(*case)
+    out = rocm.compute_global_topk_ragged_indices_and_indptr(
+        *case, row_lens=row_lens.cuda()
+    )
+    nnz = int(ref[1][-1])
+    assert torch.equal(out[2], ref[2])
+    assert torch.equal(out[1], ref[1])
+    assert torch.equal(out[0][:nnz], ref[0][:nnz])

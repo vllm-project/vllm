@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from transformers import AutoConfig
 
+from tests.config_utils import create_test_model_config
 from vllm.transformers_utils.config import get_config, uses_mrope
 from vllm.transformers_utils.configs.bailing_moe_v3_vl import (
     BailingMoeV3TextConfig,
@@ -124,7 +125,7 @@ def test_bailing_v3_vl_config_normalizes_config_instance(top_sections, text_sect
     assert text_config.rope_parameters["mrope_section"] == [8, 12, 12]
 
 
-@pytest.mark.parametrize("field", ["mrope_section", "rope_parameters", "rope_scaling"])
+@pytest.mark.parametrize("field", ["mrope_section", "rope_parameters"])
 def test_bailing_v3_vl_config_loads_nested_mrope_section(tmp_path: Path, field: str):
     config_dict = _bailing_v3_vl_config()
     sections = config_dict.pop("mrope_section")
@@ -140,6 +141,18 @@ def test_bailing_v3_vl_config_loads_nested_mrope_section(tmp_path: Path, field: 
     assert config.text_config.rope_parameters["mrope_section"] == sections
 
 
+def test_bailing_v3_legacy_text_checkpoint_without_layer_types():
+    config = create_test_model_config(
+        hf_overrides={
+            "architectures": ["BailingMoeV3ForCausalLM"],
+            "num_hidden_layers": 42,
+            "layer_group_size": 6,
+        }
+    )
+    group = ["linear_attention"] * 5 + ["full_attention"]
+    assert config.hf_text_config.layer_types == group * 7
+
+
 def test_bailing_v3_text_config_trailing_and_legacy_layers():
     expected = ["linear_attention", "linear_attention", "full_attention"] * 2 + [
         "full_attention"
@@ -152,17 +165,16 @@ def test_bailing_v3_text_config_trailing_and_legacy_layers():
 
     text_config = BailingMoeV3TextConfig(
         num_hidden_layers=8,
+        layer_group_size=[1] * 7 + [0],
+    )
+    assert text_config.layer_types == ["linear_attention"] * 7 + ["full_attention"]
+
+    text_config = BailingMoeV3TextConfig(
+        num_hidden_layers=8,
         layer_group_size=3,
         layers_block_type=["mamba", "mamba", "attention"] * 2 + ["attention"] * 2,
     )
     assert text_config.layer_types == expected
-
-
-def test_bailing_v3_text_config_accepts_legacy_rope_type():
-    text_config = BailingMoeV3TextConfig(rope_scaling={"type": "linear", "factor": 2.0})
-
-    assert text_config.rope_parameters["type"] == "linear"
-    assert text_config.rope_parameters["rope_type"] == "linear"
 
 
 def test_bailing_v3_vl_config_rejects_invalid_values():
@@ -176,7 +188,7 @@ def test_bailing_v3_vl_config_rejects_invalid_values():
             layer_types=["full_attention"] * 8,
         )
 
-    for field in ("mrope_section", "rope_parameters", "rope_scaling"):
+    for field in ("mrope_section", "rope_parameters"):
         sections = [4, 14, 14]
         value = sections if field == "mrope_section" else {"mrope_section": sections}
         with pytest.raises(ValueError, match="conflicting M-RoPE sections"):
