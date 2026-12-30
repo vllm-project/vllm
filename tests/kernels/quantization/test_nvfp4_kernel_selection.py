@@ -74,6 +74,11 @@ def test_w4a16_kernel_does_not_precede_w4a4_kernels(w4a4_kernel):
             HummingNvFp4LinearKernel,
             MarlinNvFp4LinearKernel,
         ),
+        (
+            DeviceCapability(8, 9),
+            MarlinNvFp4LinearKernel,
+            FlashInferCuteDslNvFp4W4A16LinearKernel,  # first in the registry
+        ),
     ],
 )
 def test_w4a16_auto_default_honors_disabled_kernels(

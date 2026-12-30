@@ -1463,8 +1463,8 @@ def init_nvfp4_linear_kernel(
         cutedsl_ok, _ = FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported(
             compute_capability
         )
-        # A default listed in VLLM_DISABLED_KERNELS is not forced; selection
-        # falls through to the registry below, which skips it.
+        # A default listed in VLLM_DISABLED_KERNELS is not forced; the next
+        # default (or the registry below) is used instead.
         disabled = envs.VLLM_DISABLED_KERNELS
         cutedsl_ok = (
             cutedsl_ok
