@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
-
 import httpx
 import numpy as np
 import pytest
@@ -130,13 +128,11 @@ def test_default_ocr_budget_accepts_multipage_scans(
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("ocr", [False, True], ids=["vl2", "ocr"])
 def test_http_rejects_image_preprocessing_over_budget(tmp_path, ocr):
-    config = DeepseekVLV2Config(
+    DeepseekVLV2Config(
         architectures=["DeepseekOCRForCausalLM" if ocr else "DeepseekVLV2ForCausalLM"],
         tile_tag="2D",
         candidate_resolutions=((16, 16),),
-    ).to_dict()
-    config["language_config"] = config.pop("text_config")
-    (tmp_path / "config.json").write_text(json.dumps(config))
+    ).save_pretrained(tmp_path)
     if ocr:
         DeepseekOCRProcessor(tokenizer=_make_tokenizer()).save_pretrained(tmp_path)
         # Three global views and one view's scratch fit; four global views do not.
@@ -204,13 +200,11 @@ def processor():
 
 
 def test_profiling_dummy_image_ignores_request_budget(tmp_path, monkeypatch):
-    config = DeepseekVLV2Config(
+    DeepseekVLV2Config(
         architectures=["DeepseekVLV2ForCausalLM"],
         tile_tag="2D",
         candidate_resolutions=((16, 16),),
-    ).to_dict()
-    config["language_config"] = config.pop("text_config")
-    (tmp_path / "config.json").write_text(json.dumps(config))
+    ).save_pretrained(tmp_path)
     DeepseekVLV2Processor(
         tokenizer=_make_tokenizer(),
         candidate_resolutions=((16, 16),),

@@ -105,13 +105,20 @@ class DeepseekVLV2Config(PreTrainedConfig):
         tile_tag: str = "tile_tag",
         global_view_pos: str = "head",
         candidate_resolutions: tuple[tuple[int, int]] = ((384, 384),),
+        text_config: DeepseekVLV2TextConfig | dict | None = None,
         **kwargs,
     ):
         architectures = kwargs.setdefault("architectures", ["DeepseekVLV2ForCausalLM"])
 
         self.vision_config = VisionEncoderConfig(**kwargs.pop("vision_config", {}))
         self.projector_config = MlpProjectorConfig(**kwargs.pop("projector_config", {}))
-        self.text_config = DeepseekVLV2TextConfig(**kwargs.pop("language_config", {}))
+        # Checkpoints use language_config, while save_pretrained writes text_config.
+        text_config = kwargs.pop("language_config", text_config)
+        self.text_config = (
+            text_config
+            if isinstance(text_config, PreTrainedConfig)
+            else DeepseekVLV2TextConfig(**(text_config or {}))
+        )
 
         self.tile_tag = tile_tag
         self.global_view_pos = global_view_pos
