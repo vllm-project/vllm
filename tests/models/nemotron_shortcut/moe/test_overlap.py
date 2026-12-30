@@ -312,17 +312,23 @@ def test_mtp_routing_follows_rejections_on_replay(group):
 
 @pytest.mark.parametrize("one_sided", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype, one_sided):
+@pytest.mark.parametrize("full_graph", [False, True])
+def test_graph_pieces_join_the_dispatch_before_they_end(
+    group, dtype, one_sided, full_graph
+):
     """Piecewise capture splits the stages at the mixer's attention op, here
     between the two graphs: the first must join the dispatch it forked, or
-    its capture fails."""
+    its capture fails. A full graph joins there too with `joins_in_full_graph`
+    (DCP's NVFP4 KV compaction)."""
     moe = _moe(dtype, one_sided)
+    moe.runner.joins_in_full_graph = full_graph
     routed, shared = _inputs(moe)
     _warm_up(moe, routed, shared)
     pool = torch.cuda.graph_pool_handle()
     before, after = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    mode = CUDAGraphMode.FULL if full_graph else CUDAGraphMode.PIECEWISE
     with set_forward_context(
-        None, get_current_vllm_config(), cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+        None, get_current_vllm_config(), cudagraph_runtime_mode=mode
     ):
         with torch.cuda.graph(before, pool=pool):
             dispatch = moe.begin_staged(routed)
