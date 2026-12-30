@@ -351,6 +351,21 @@ def test_cutlass_fp8_scaled_mm_cross_bucket_and_bias_batch_invariant(
             f"(dtype={out_dtype}, bias={with_bias})"
         )
 
+    for offset in (64, 128):
+        for m in (1, 16, 17, 32, 33, 64, 128, 257):
+            sub = ops.cutlass_scaled_mm(
+                a[offset : offset + m],
+                b,
+                scale_a[offset : offset + m],
+                scale_b,
+                out_dtype,
+                bias,
+            )
+            assert torch.equal(sub, ref[offset : offset + m]), (
+                f"FP8 scaled_mm shifted mismatch at offset={offset}, M={m} "
+                f"vs M={max_m} (dtype={out_dtype}, bias={with_bias})"
+            )
+
 
 @_NVFP4_REQUIRES_SM100
 @pytest.mark.parametrize("dtype", _NVFP4_LINEAR_DTYPES)
@@ -388,6 +403,19 @@ def test_cutlass_nvfp4_scaled_mm_cross_bucket_and_bias_batch_invariant(
             f"NVFP4 scaled_mm row mismatch at M={m} vs M={max_m} "
             f"(dtype={dtype}, bias={with_bias})"
         )
+
+    for offset in (64, 128):
+        for m in (1, 16, 64, 128, 129):
+            a_fp4_sub, a_sf_sub = ops.scaled_fp4_quant(
+                a_dtype[offset : offset + m], a_global_scale
+            )
+            sub = ops.cutlass_scaled_fp4_mm(
+                a_fp4_sub, b_fp4, a_sf_sub, b_sf, alpha, dtype, bias
+            )
+            assert torch.equal(sub, ref[offset : offset + m]), (
+                f"NVFP4 scaled_mm shifted mismatch at offset={offset}, M={m} "
+                f"vs M={max_m} (dtype={dtype}, bias={with_bias})"
+            )
 
 
 def _make_cutlass_fp4_moe_batch_invariant_case(

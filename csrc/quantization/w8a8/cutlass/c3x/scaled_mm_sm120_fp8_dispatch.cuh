@@ -194,7 +194,7 @@ inline int sm120_fp8_get_sm_count(int device) {
   int sms = 0;
   cudaError_t const err =
       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-  STD_TORCH_CHECK(err == cudaSuccess,
+  STD_TORCH_CHECK(err == cudaSuccess && sms > 0,
                   "Failed to query cudaDevAttrMultiProcessorCount: ",
                   cudaGetErrorString(err));
   if (device >= 0 && device < kMaxDevices) {
@@ -207,6 +207,11 @@ template <typename Config, typename RefConfig>
 consteval void assert_sm120_fp8_batch_invariant_config() {
   using GemmKernel = typename Config::Cutlass3xGemm::GemmKernel;
   using RefGemmKernel = typename RefConfig::Cutlass3xGemm::GemmKernel;
+  using ExpectedPersistentScheduler =
+      typename cutlass::gemm::kernel::detail::TileSchedulerSelector<
+          cutlass::gemm::PersistentScheduler, typename GemmKernel::ArchTag,
+          typename GemmKernel::TileShape, typename GemmKernel::ClusterShape,
+          GemmKernel::TileSchedulerPipelineStageCount>::Scheduler;
   static_assert(cute::size<2>(typename Config::TileShape{}) ==
                     cute::size<2>(typename RefConfig::TileShape{}),
                 "SM120 batch-invariant FP8 configs must share TileShape_K");
@@ -215,10 +220,16 @@ consteval void assert_sm120_fp8_batch_invariant_config() {
       "SM120 batch-invariant FP8 configs require a 1x1x1 cluster shape");
   static_assert(
       cute::is_same_v<typename GemmKernel::TileScheduler,
-                      typename RefGemmKernel::TileScheduler> &&
-          !cute::is_same_v<typename GemmKernel::TileSchedulerTag,
-                           cutlass::gemm::StreamKScheduler>,
+                      ExpectedPersistentScheduler> &&
+          cute::is_same_v<typename GemmKernel::TileScheduler,
+                          typename RefGemmKernel::TileScheduler>,
       "SM120 batch-invariant FP8 configs require a persistent tile scheduler");
+  static_assert(
+      cute::is_same_v<
+          typename Config::Cutlass3xGemm::CollectiveMainloop::TiledMma::Atom,
+          typename RefConfig::Cutlass3xGemm::CollectiveMainloop::TiledMma::
+              Atom>,
+      "SM120 batch-invariant FP8 configs must share the same MMA atom");
 }
 
 template <typename InType, typename OutType,
@@ -263,11 +274,17 @@ inline void cutlass_gemm_sm120_fp8_batch_invariant_dispatch(
   }
   int const sms = sm120_fp8_get_sm_count(a.get_device());
   int64_t const N = b.size(1);
-  int64_t const tiles_128 = ((int64_t{M} + 127) / 128) * ((N + 127) / 128);
-  // 128x128 Cooperative fits only 2 mainloop stages in SM120 SMEM (vs 5 stages
-  // for 64x64 Pingpong). Keep M64 when 128x128 tiles fill < 2/3 of an SM wave,
-  // or for medium M*N shapes on <=40-SM GPUs (e.g. 36-SM GB206).
-  if (3 * tiles_128 < 2 * int64_t{sms} ||
+  int64_t const tiles_64 =
+      div_ceil(int64_t{M}, int64_t{64}) * div_ceil(N, int64_t{64});
+  int64_t const tiles_128 =
+      div_ceil(int64_t{M}, int64_t{128}) * div_ceil(N, int64_t{128});
+  int64_t const waves_64 = div_ceil(tiles_64, int64_t{sms});
+  int64_t const waves_128 = div_ceil(tiles_128, int64_t{sms});
+  // 128x128 Cooperative (2 stages) does 4x the tile work of 64x64 Pingpong
+  // (5 stages) and costs ~3.1-3.5x per wave on >=64-SM GDDR7 GPUs (~2.8x on
+  // 48-SM GB10). Keep M64 when 128x128 does not save enough waves (including
+  // sparse tail waves just past a wave boundary) or for medium M*N on <=40 SMs.
+  if ((sms >= 64 ? waves_64 <= 3 * waves_128 : waves_64 < 3 * waves_128) ||
       (sms <= 40 && int64_t{M} * N <= int64_t{1024} * 6144)) {
     return cutlass_gemm_caller<typename ConfigM64::Cutlass3xGemm>(
         out, a, b, std::forward<EpilogueArgs>(args)...);

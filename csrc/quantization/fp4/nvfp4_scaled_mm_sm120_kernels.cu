@@ -224,7 +224,6 @@ void cutlass_fp4_gemm_dispatch(torch::stable::Tensor& D,
                                torch::stable::Tensor const& alpha,
                                torch::stable::Tensor const* bias, int m, int n,
                                int k, cudaStream_t stream) {
-  uint32_t const mp2 = std::max(static_cast<uint32_t>(16), next_pow_2(m));
   if (vllm::vllm_is_batch_invariant()) {
     using BiGemmM256 = Fp4GemmSm120<sm120_fp4_config_M256, OutType, HasBias>;
     using BiGemmDefault =
@@ -242,9 +241,12 @@ void cutlass_fp4_gemm_dispatch(torch::stable::Tensor& D,
             cute::is_same_v<typename BiGemmM256::ClusterShape,
                             Shape<_1, _1, _1>> &&
             cute::is_same_v<typename BiGemmDefault::ClusterShape,
-                            Shape<_1, _1, _1>>,
-        "SM120 batch_invariant NVFP4 configs must share TileShape_K and a "
-        "1x1x1 cluster shape");
+                            Shape<_1, _1, _1>> &&
+            cute::is_same_v<
+                typename BiGemmM256::CollectiveMainloop::TiledMma::Atom,
+                typename BiGemmDefault::CollectiveMainloop::TiledMma::Atom>,
+        "SM120 batch_invariant NVFP4 configs must share TileShape_K, a "
+        "1x1x1 cluster shape, and the same MMA atom");
     if (m <= 128) {
       runGemm<typename BiGemmM256::Gemm, HasBias>(D, A, B, A_sf, B_sf, alpha,
                                                   bias, m, n, k, stream);
@@ -254,6 +256,7 @@ void cutlass_fp4_gemm_dispatch(torch::stable::Tensor& D,
     }
     return;
   }
+  uint32_t const mp2 = std::max(static_cast<uint32_t>(16), next_pow_2(m));
   if (mp2 <= 256) {
     using Gemm =
         typename Fp4GemmSm120<sm120_fp4_config_M256, OutType, HasBias>::Gemm;
