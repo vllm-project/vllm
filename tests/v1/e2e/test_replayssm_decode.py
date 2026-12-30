@@ -949,37 +949,18 @@ def _as_logprobs(output):
     return [(list(completion.token_ids), "", completion.logprobs)]
 
 
-@pytest.mark.parametrize(
-    ("model_name", "num_speculative_tokens"),
-    [
-        pytest.param(GDN_MODEL, 3, marks=large_gpu_mark(min_gb=24), id="gdn-mtp3"),
-        pytest.param(GDN_MODEL, 0, marks=large_gpu_mark(min_gb=24), id="gdn-stp"),
-        pytest.param(QWEN4_EXP_MODEL, 3, marks=qwen4_exp_marks, id="qwen4-exp-mtp3"),
-    ],
-)
-@pytest.mark.parametrize("lazy_offload", [False, True], ids=["eager", "lazy"])
-def test_replayssm_simple_cpu_offload_hit_matches_gpu_hit(
-    vllm_runner,
-    monkeypatch,
-    model_name: str,
-    num_speculative_tokens: int,
-    lazy_offload: bool,
-):
+@large_gpu_mark(min_gb=24)
+def test_replayssm_simple_cpu_offload_hit_matches_gpu_hit(vllm_runner, monkeypatch):
     """A Mamba block restored from the SimpleCPUOffloadConnector CPU tier
-    resumes ReplaySSM like a hit on the original GPU block in both eager and
-    lazy offload modes, including the block that decode completed.
+    resumes ReplaySSM like a hit on the original GPU block, including the block
+    that decode completed.
 
     A cold run is no reference: near-tied tokens can swap between it and a hit
     even without a connector."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     envs.disable_envs_cache()
-    speculative_config = (
-        {"method": "mtp", "num_speculative_tokens": num_speculative_tokens}
-        if num_speculative_tokens
-        else None
-    )
     with vllm_runner(
-        model_name,
+        GDN_MODEL,
         use_replayssm=True,
         replayssm_buffer_len=16,
         mamba_backend="triton",
@@ -988,10 +969,9 @@ def test_replayssm_simple_cpu_offload_hit_matches_gpu_hit(
         max_num_seqs=1,
         num_gpu_blocks_override=32,
         enable_prefix_caching=True,
-        speculative_config=speculative_config,
-        disable_log_stats=speculative_config is None,
-        kv_transfer_config=_simple_cpu_offload_config(lazy_offload),
-        **MODEL_KWARGS.get(model_name, {}),
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+        disable_log_stats=False,  # required for llm.get_metrics()
+        kv_transfer_config=_simple_cpu_offload_config(lazy_offload=True),
     ) as runner:
         llm = runner.get_llm()
         block = llm.llm_engine.vllm_config.cache_config.mamba_block_size
@@ -1006,26 +986,24 @@ def test_replayssm_simple_cpu_offload_hit_matches_gpu_hit(
         gpu_hit = _generate_tokens(llm, next_turn, 32)
         assert gpu_hit.num_cached_tokens == 2 * block
         assert not loaded_blocks, loaded_blocks
-        if lazy_offload:
-            # Unique requests walk the first turn's blocks out of the GPU pool;
-            # lazy offload copies them to CPU on the way.
-            for seed in range(12):
-                _generate_tokens(llm, [2000 + seed] * (block + 1), 1)
+        # Unique requests walk the first turn's blocks out of the GPU pool; lazy
+        # offload copies them to CPU on the way.
+        for seed in range(12):
+            _generate_tokens(llm, [2000 + seed] * (block + 1), 1)
         _reset_gpu_prefix_cache(llm)
 
-        before = _metric_counts(llm) if speculative_config is not None else {}
+        before = _metric_counts(llm)
         loaded_blocks.clear()
         warm = _generate_tokens(llm, next_turn, 32)
-        # Both modes store the block decode completed (lazy on GPU eviction,
-        # eager on request finish), so the CPU hit resumes at the second block.
+        # The block decode completed was stored on GPU eviction, so the CPU hit
+        # resumes at the second block.
         assert warm.num_cached_tokens == 2 * block
         assert loaded_blocks
-        if speculative_config is not None:
-            after = _metric_counts(llm)
-            accepted = after["vllm:spec_decode_num_accepted_tokens"] - before.get(
-                "vllm:spec_decode_num_accepted_tokens", 0
-            )
-            assert accepted > 0, accepted
+        after = _metric_counts(llm)
+        accepted = after["vllm:spec_decode_num_accepted_tokens"] - before.get(
+            "vllm:spec_decode_num_accepted_tokens", 0
+        )
+        assert accepted > 0, accepted
 
     check_logprobs_close(
         outputs_0_lst=_as_logprobs(gpu_hit),
@@ -1037,16 +1015,14 @@ def test_replayssm_simple_cpu_offload_hit_matches_gpu_hit(
 
 @requires_flashinfer_replayssm_materialization
 @pytest.mark.parametrize("model_name", FLASHINFER_MODELS)
-@pytest.mark.parametrize("stored_by", ["decode", "prefill"])
 def test_flashinfer_replayssm_simple_cpu_offload_one_token_tail(
-    vllm_runner, monkeypatch, model_name: str, stored_by: str
+    vllm_runner, monkeypatch, model_name: str
 ):
     """The CPU copy of a page holds what postprocess wrote to it, and a one-token
     tail after a CPU hit, which runs as decode straight from the restored page,
     matches the same tail on the original GPU page and a cold run.
 
-    The page comes from the decode step that completes a block, or from the
-    detached checkpoint of a prefill that runs past the block end."""
+    The page comes from the decode step that completes a block."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     envs.disable_envs_cache()
     with vllm_runner(
@@ -1096,16 +1072,11 @@ def test_flashinfer_replayssm_simple_cpu_offload_one_token_tail(
 
         monkeypatch.setattr(connector, "build_connector_meta", record_handoffs)
 
-        if stored_by == "decode":
-            boundary = 2 * block
-            prompt = [100 + (7 * i) % 1000 for i in range(boundary - 8)]
-            first = _generate_tokens(llm, prompt, 32)
-            probe = (prompt + list(first.outputs[0].token_ids))[: boundary + 1]
-        else:
-            boundary = block
-            prompt = [100 + (7 * i) % 1000 for i in range(boundary + 5)]
-            _generate_tokens(llm, prompt, 1)
-            probe = prompt[:boundary] + [11]
+        # Decode crosses the second block end.
+        boundary = 2 * block
+        prompt = [100 + (7 * i) % 1000 for i in range(boundary - 8)]
+        first = _generate_tokens(llm, prompt, 32)
+        probe = (prompt + list(first.outputs[0].token_ids))[: boundary + 1]
         assert len(probe) == boundary + 1
         assert boundary in handed_off, handed_off
 

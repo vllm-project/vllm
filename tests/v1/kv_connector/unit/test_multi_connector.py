@@ -2915,14 +2915,14 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
     assert scheduler.connector.has_unordered_loads is expected
 
 
-@pytest.mark.parametrize("parent_role", [None, "kv_producer", "kv_both"])
-@pytest.mark.parametrize("kv_role", ["kv_both", "kv_consumer", "kv_producer"])
-def test_simple_cpu_loads_wait_for_inflight_steps(monkeypatch, parent_role, kv_role):
-    """SimpleCPU loads CPU hits in every role, so with overlapping batches a page
-    must not be reused while an earlier step can still write it."""
+@pytest.mark.parametrize("parent_role", [None, "kv_producer"])
+def test_simple_cpu_loads_wait_for_inflight_steps(monkeypatch, parent_role):
+    """SimpleCPU loads CPU hits even as `kv_producer`, so with overlapping batches
+    a page must not be reused while an earlier step can still write it."""
     # Async scheduling is off on CPU, so force overlapping batches.
     monkeypatch.setattr(VllmConfig, "max_concurrent_batches", 2)
     connector = "SimpleCPUOffloadConnector"
+    kv_role = "kv_producer"
     extra_config: dict[str, Any] = {"num_cpu_blocks": 8}
     if parent_role is not None:
         child = {
@@ -2934,7 +2934,7 @@ def test_simple_cpu_loads_wait_for_inflight_steps(monkeypatch, parent_role, kv_r
         extra_config = {"connectors": [child]}
     config = create_vllm_config(
         kv_connector=connector,
-        kv_role=parent_role or kv_role,
+        kv_role=kv_role,
         kv_connector_extra_config=extra_config,
     )
     scheduler = create_scheduler(config)

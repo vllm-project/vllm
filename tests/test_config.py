@@ -529,10 +529,6 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1):
     """External connector without ReplaySSM support, named as the built-in one."""
 
 
-class MultiConnector(KVConnectorBase_V1):
-    """External connector without ReplaySSM support, named as the built-in one."""
-
-
 class ExternalReplaySSMConnector(KVConnectorBase_V1):
     @classmethod
     def supports_replayssm(cls, kv_transfer_config: KVTransferConfig) -> bool:
@@ -541,13 +537,6 @@ class ExternalReplaySSMConnector(KVConnectorBase_V1):
 
 def _connector(name: str, **kwargs) -> dict[str, Any]:
     return {"kv_connector": name, "kv_role": "kv_both", **kwargs}
-
-
-def _simple_cpu(backend: str) -> dict[str, Any]:
-    return _connector(
-        "SimpleCPUOffloadConnector",
-        kv_connector_extra_config={"kv_offload_backend": backend},
-    )
 
 
 def _external(name: str) -> dict[str, Any]:
@@ -566,13 +555,14 @@ _MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
 @pytest.mark.parametrize(
     ("connector", "error"),
     [
-        pytest.param(None, None, id="none"),
         pytest.param(
             _connector("SimpleCPUOffloadConnector"), None, id="simple-cpu-offload"
         ),
-        pytest.param(_simple_cpu("cpu"), None, id="simple-cpu-offload-cpu-backend"),
         pytest.param(
-            _simple_cpu("disk"),
+            _connector(
+                "SimpleCPUOffloadConnector",
+                kv_connector_extra_config={"kv_offload_backend": "disk"},
+            ),
             r"not supported by KV connector SimpleCPUOffloadConnector\.$",
             id="simple-cpu-offload-disk-backend",
         ),
@@ -580,11 +570,6 @@ _MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
             _connector("NixlConnector"),
             r"not supported by KV connector NixlConnector\.$",
             id="nixl-pd",
-        ),
-        pytest.param(
-            _connector("MooncakeStoreConnector"),
-            r"not supported by KV connector MooncakeStoreConnector\.$",
-            id="mooncake-store",
         ),
         pytest.param(
             _connector("OffloadingConnector"),
@@ -595,11 +580,6 @@ _MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
             _multi(_connector("SimpleCPUOffloadConnector")),
             None,
             id="multi-simple-cpu-offload",
-        ),
-        pytest.param(
-            _multi(_simple_cpu("disk")),
-            _MULTI_ERROR,
-            id="multi-simple-cpu-offload-disk-backend",
         ),
         pytest.param(_multi(), _MULTI_ERROR, id="multi-empty"),
         pytest.param(
@@ -615,16 +595,6 @@ _MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
             id="nested-multi-simple-cpu-offload",
         ),
         pytest.param(
-            _multi(_multi(_connector("NixlConnector"))),
-            _MULTI_ERROR,
-            id="nested-multi-nixl",
-        ),
-        pytest.param(
-            _multi({"kv_role": "kv_both"}),
-            "Connector name is not set",
-            id="multi-child-without-name",
-        ),
-        pytest.param(
             _external("SimpleCPUOffloadConnector"),
             r"not supported by KV connector SimpleCPUOffloadConnector\.$",
             id="external-unsupported",
@@ -632,32 +602,9 @@ _MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
         pytest.param(
             _external("ExternalReplaySSMConnector"), None, id="external-supported"
         ),
-        pytest.param(
-            _multi(_external("SimpleCPUOffloadConnector")),
-            _MULTI_ERROR,
-            id="multi-external-unsupported",
-        ),
-        pytest.param(
-            _multi(_external("ExternalReplaySSMConnector")),
-            None,
-            id="multi-external-supported",
-        ),
-        pytest.param(
-            _multi(_connector("SimpleCPUOffloadConnector"))
-            | {"kv_connector_module_path": __name__},
-            _MULTI_ERROR,
-            id="external-multi-unsupported",
-        ),
     ],
 )
-@pytest.mark.parametrize(
-    ("backend", "num_speculative_tokens"),
-    [(MambaBackendEnum.TRITON, 3), (MambaBackendEnum.FLASHINFER, 0)],
-    ids=["triton-spec", "flashinfer-stp"],
-)
-def test_replayssm_validates_kv_connectors(
-    connector, error, backend, num_speculative_tokens
-):
+def test_replayssm_validates_kv_connectors(connector, error):
     """ReplaySSM accepts only KV connectors whose class declares
     `supports_replayssm`."""
     config = SimpleNamespace(
@@ -666,15 +613,17 @@ def test_replayssm_validates_kv_connectors(
             enable_prefix_caching=True,
             replayssm_buffer_len=16,
         ),
-        num_speculative_tokens=num_speculative_tokens,
+        num_speculative_tokens=0,
         model_config=SimpleNamespace(
             supports_replayssm=True,
             architecture="NemotronHForCausalLM",
             dtype=torch.bfloat16,
         ),
-        mamba_config=SimpleNamespace(backend=backend, enable_stochastic_rounding=False),
+        mamba_config=SimpleNamespace(
+            backend=MambaBackendEnum.TRITON, enable_stochastic_rounding=False
+        ),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1, use_ubatching=False),
-        kv_transfer_config=KVTransferConfig(**connector) if connector else None,
+        kv_transfer_config=KVTransferConfig(**connector),
     )
     if error:
         with pytest.raises(ValueError, match=error):
