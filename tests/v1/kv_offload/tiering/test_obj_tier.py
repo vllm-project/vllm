@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO, make_offloading_config
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -94,7 +94,9 @@ def _make_offloading_config(
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test/model", dtype="float16"),
         cache=OffloadingCacheConfig(
-            tokens_per_hash=16, blocks_per_chunk=blocks_per_chunk
+            tokens_per_hash=16,
+            blocks_per_chunk=blocks_per_chunk,
+            hash_algo=TEST_HASH_ALGO,
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,
@@ -1645,17 +1647,17 @@ def test_obj_tier_canonical_isolates_incompatible_kv_layouts(make_tier):
     assert lookup_and_wait(canon_hnd_reader, keys) == [LookupResult.MISS] * 2
 
 
-def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
+def test_obj_tier_eviction_and_cross_tp_restart_promotion(
+    manager_lock, cross_tp_restart
+):
     """Canonical blocks cascaded to object storage survive CPU eviction and a
     restart at another TP size, promoting exact bytes back into primary CPU."""
-    tp1_spec = _gqa_obj_spec(1, canonical=True)
-    tp2_spec = _gqa_obj_spec(2, canonical=True)
-    chunk_bytes = tp1_spec.kv_bytes_per_chunk
+    writer, reader, target_keys = cross_tp_restart
+    chunk_bytes = writer.kv_bytes_per_chunk
     shared_objects: dict[str, bytes] = {}
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
     expected = ((expected % 229) + 9).to(torch.uint8)
 
-    target_keys = [key(70), key(71)]
     tiers: list[ObjectStoreSecondaryTierManager] = []
 
     def make_obj_tier(spec, view, lock):
@@ -1671,8 +1673,8 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
     run_eviction_and_cross_tp_restart_promotion(
         make_tier_fn=make_obj_tier,
         alloc_tensor_fn=lambda n, size: torch.zeros((n, size), dtype=torch.uint8),
-        tp1_spec=tp1_spec,
-        tp2_spec=tp2_spec,
+        writer_spec=writer,
+        reader_spec=reader,
         manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(72), key(73)],
@@ -1728,8 +1730,8 @@ def test_obj_tier_cross_dcp_restart_promotion_and_chunk_isolation(
     run_eviction_and_cross_tp_restart_promotion(
         make_tier_fn=make_obj_tier,
         alloc_tensor_fn=lambda n, size: torch.zeros((n, size), dtype=torch.uint8),
-        tp1_spec=dcp2_spec,
-        tp2_spec=dcp1_spec,
+        writer_spec=dcp2_spec,
+        reader_spec=dcp1_spec,
         manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(82), key(83)],
