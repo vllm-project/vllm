@@ -774,6 +774,32 @@ steps:
       commands:
       - pytest -v -s tests/kernels/quantization -k "not test_nvfp4_dense_emulation"
 
+- label: ":amd: (Strix Halo) [Nightly] Quantization Kernels"
+  key: amd-quantization-kernels-strix-halo
+  automatic_shard: true
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/rocm/
+  - vllm/model_executor/kernels/linear/
+  - vllm/model_executor/layers/fused_moe/experts/rdna3_int4_int8_moe.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/quantization/test_rdna_hybrid_w4a16.py
+  - tests/kernels/quantization/test_rdna_w8a16.py
+  - tests/kernels/quantization/test_mxfp4_w4a8_rdna3.py
+  - tests/kernels/quantization/test_rdna3_moe_int4_int8.py
+  commands:
+  - pytest -v -s tests/kernels/quantization/test_rdna_hybrid_w4a16.py
+  - pytest -v -s tests/kernels/quantization/test_rdna_w8a16.py
+  - pytest -v -s tests/kernels/quantization/test_mxfp4_w4a8_rdna3.py
+  - pytest -v -s tests/kernels/quantization/test_rdna3_moe_int4_int8.py
+
 - label: ":nvidia: (L4) MoE Kernels"
   key: kernels-moe-test
   automatic_shard: true
