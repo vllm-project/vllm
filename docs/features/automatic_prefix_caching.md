@@ -119,6 +119,27 @@ The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt s
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
+### Nemotron Shortcut GDP ReplaySSM
+
+On Nemotron Shortcut, `--use-replayssm` enables speculative decoding with a shared FP16 state for Gated DeltaProduct (GDP) prefill and decode. cuDNN writes the state directly to the checkpoint that FlashInfer reads during decode. Prefix caching is optional.
+
+Use an SM100-class GPU, BF16 activations and convolution state, and 1 to 7 speculative tokens. Install cuDNN frontend 1.33.0 or newer and a FlashInfer build that includes [GDP replay](https://github.com/flashinfer-ai/flashinfer/pull/10771). FlashInfer 0.7.7 lacks these kernels.
+
+Set `MODEL` to a Nemotron Shortcut checkpoint with an MTP head.
+
+```bash
+vllm serve "$MODEL" \
+    --dtype bfloat16 \
+    --use-replayssm \
+    --mamba-ssm-cache-dtype float16 \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+    --enable-prefix-caching
+```
+
+With GDP replay, `--mamba-ssm-cache-dtype auto` selects FP16. You can also select `float32` or `bfloat16` for both phases. Without replay, GDP defaults to FP32 and rejects `float16`.
+
+FP16 decode uses shared-seed stochastic rounding for checkpoint writes. The Mamba rounding flags and `--replayssm-buffer-len` have no effect on GDP replay. KV connectors, microbatching and adaptive verification are unsupported.
+
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:
