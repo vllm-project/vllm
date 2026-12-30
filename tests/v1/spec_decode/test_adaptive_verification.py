@@ -259,7 +259,10 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             query_start_loc=object(),
             num_bonus_tokens=1,
             max_total_logits=1,
-            vllm_config=SimpleNamespace(max_concurrent_batches=2),
+            vllm_config=SimpleNamespace(
+                max_concurrent_batches=2,
+                scheduler_config=SimpleNamespace(max_num_active_seqs=None),
+            ),
             target_layer_names={"target"},
             additional_attn_cg_support=additional,
         )
@@ -474,6 +477,7 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
     manager.num_speculative_steps = 7
     manager.num_bonus_tokens = 1
+    manager.max_num_active_seqs = None
     curves: dict[str, Any] = {}
     monkeypatch.setattr(
         manager,
@@ -522,6 +526,41 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
     # count they would land inside the captured range and, once made monotonic,
     # smear that eager cost across every larger request count.
     assert curves["draft"] == [(1, 1.0), (64, 1.0)]
+
+
+def test_profiled_batches_stay_within_the_admission_limit():
+    """The scheduler admits at most max_num_active_seqs requests into a step, so
+    larger batches time shapes it never forms. The limit rounds up to the
+    requests of the next captured size, which the limit's own batch pads into."""
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.req_states = SimpleNamespace(max_num_batched_tokens=2048, max_num_reqs=256)
+    manager.num_speculative_steps = 7
+    manager.max_num_active_seqs = 9
+    capture_sizes = [8, 16, 32, 64, 80, 1024]
+
+    shapes = {
+        (b["num_tokens"], b["num_reqs"])
+        for b in manager.batches_to_profile(capture_sizes)
+    }
+    # At 8 tokens per request the limit holds 72, which pads to the captured 80:
+    # a graph of 10 requests, so the profile runs 10 and no more.
+    assert shapes == {
+        (8, 1),
+        (16, 2),
+        (32, 4),
+        (64, 8),
+        (80, 10),
+        (1024, 10),
+        (1536, 10),
+        (2048, 10),
+    }
+
+    manager.max_num_active_seqs = None
+    uncapped = {
+        (b["num_tokens"], b["num_reqs"])
+        for b in manager.batches_to_profile(capture_sizes)
+    }
+    assert (1024, 128) in uncapped and (2048, 256) in uncapped
 
 
 def test_kv_reads_are_a_fixed_cost_that_drafts_amortize():
