@@ -100,7 +100,9 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - Number of KV cache blocks (determined by available memory on each instance)
 - `num_speculative_tokens` (prefill and decode may use different draft depths;
   for hybrid SSM/Mamba models, this requires the default `SD` conv-state layout
-  — `VLLM_SSM_CONV_STATE_LAYOUT=DS` requires matching `num_speculative_tokens`)
+  — `VLLM_SSM_CONV_STATE_LAYOUT=DS` requires matching `num_speculative_tokens` —
+  and an explicit shared `--block-size` so auto-sized Mamba pages do not pick
+  different block sizes or cache-group counts across P and D)
 - Draft-model `attention_backend` (each instance auto-selects independently; the
   resulting KV block layout is validated at handshake time rather than via the
   compatibility hash)
