@@ -28,15 +28,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     TransferJob,
     TransferJobStatus,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
-    OffloadingEventsTracker,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
     _TransferMetricName,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
+    OffloadingEventsTracker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (  # noqa: E501
     CommittedLoadPlan,
     GroupOffloadConfig,
     KeyBatch,
@@ -47,13 +47,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     parse_load_tier_filter,
     resolve_mamba_align_size,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers import (  # noqa: E501
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
     OnPreemptionStoreHandler,
     StoreTriggerHandler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.boundary import (  # noqa: E501
     collect_finished_decode_states,
 )
 from vllm.logger import init_logger
