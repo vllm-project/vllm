@@ -462,6 +462,33 @@ class TestStreamingScheduler(unittest.TestCase):
             "block_hashes[0] still fingerprints the discarded sampled token"
         )
 
+    def test_second_streaming_turn_reports_prefill_stats(self):
+        scheduler = create_scheduler()
+
+        def run_turn(prompt):
+            params = SamplingParams(stop_token_ids=[STOP_TOKEN], max_tokens=16)
+            scheduler.add_request(Request("s", prompt, params, None, resumable=True))
+            scheduled = scheduler.schedule()
+            output = ModelRunnerOutput(
+                req_ids=["s"],
+                sampled_token_ids=[[STOP_TOKEN]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            )
+            result = scheduler.update_from_output(scheduled, output)[0].outputs[0]
+            return scheduled.num_scheduled_tokens["s"], result.prefill_stats
+
+        first_scheduled, first_stats = run_turn(list(range(40)))
+        second_scheduled, second_stats = run_turn(list(range(40, 80)))
+
+        assert first_scheduled == second_scheduled == 40
+        assert first_stats is not None
+        assert second_stats is not None
+        assert second_stats.num_prompt_tokens == 80
+        assert second_stats.num_cached_tokens == 40
+        assert second_stats.num_computed_tokens == 40
+
     def test_streaming_e2e_lifecycle(self):
         """Comprehensive integration test covering complete streaming request lifecycle
         including scheduler state management and aliasing bug prevention.

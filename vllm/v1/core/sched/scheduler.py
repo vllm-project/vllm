@@ -89,6 +89,7 @@ from vllm.v1.metrics.stats import (
     KV_FETCH_IN_PROGRESS,
     KV_FETCH_STAGES,
     KV_FETCH_WAITING_TO_START,
+    PrefillStats,
     PrefixCacheStats,
     RequestSpecDecodeMetrics,
     SchedulerStats,
@@ -2244,6 +2245,13 @@ class Scheduler(SchedulerInterface):
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
+        # A new streaming turn reuses tokens already materialized by earlier turns.
+        session.prefill_stats = PrefillStats()
+        session.prefill_stats.set(
+            num_prompt_tokens=session.num_prompt_tokens,
+            num_local_cached_tokens=session.num_computed_tokens,
+            num_external_cached_tokens=0,
+        )
         session.status = RequestStatus.WAITING
         self._refresh_queued_workload(session)
 
