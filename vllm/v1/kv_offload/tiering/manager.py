@@ -1584,6 +1584,7 @@ class TieringOffloadingManager(OffloadingManager):
                 if (
                     result is LookupResult.MISS
                     and keys[idx] in self._inflight_promotion_keys
+                    and not self._promotion_cannot_hit(keys[idx])
                 ):
                     results[idx] = LookupResult.HIT_PENDING
         return results
@@ -1618,6 +1619,8 @@ class TieringOffloadingManager(OffloadingManager):
             # A commit stops at the first unavailable key. Claims need every result.
             batches = ([idx] for idx in misses) if stop_on_miss else (list(misses),)
             for batch in batches:
+                if stop_on_miss and self._promotion_cannot_hit(keys[batch[0]]):
+                    break
                 remaining = self._lookup_secondary(
                     keys,
                     req_context,

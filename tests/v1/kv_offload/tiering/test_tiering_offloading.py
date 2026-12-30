@@ -5501,6 +5501,94 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
     assert sec.submitted_stores == []
 
 
+def test_invalidated_primary_chunk_not_treated_as_pending_promotion():
+    """An invalidated primary chunk must not look HIT_PENDING in _lookup_primary."""
+    mgr, sec = _make_hint_tiering(3)
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    resident, k1 = to_keys([1, 2])
+
+    # Populate an idle resident chunk in primary so we can test mixed waiting plans.
+    seeder = ReqContext("seeder")
+    mgr.primary_tier.on_new_request(seeder)
+    assert (
+        mgr.primary_tier.prepare_store([resident], [16], seeder, trigger=trigger)
+        is not None
+    )
+    mgr.primary_tier.complete_store([resident], [16], seeder, trigger=trigger)
+    mgr.primary_tier.on_request_finished(seeder)
+    assert mgr.primary_tier.is_evictable(resident)
+
+    # Queue a promotion for k1 (puts k1 in _inflight_promotion_keys) and let two
+    # waiters commit [resident, k1], pinning resident on their pending plans.
+    sec.lookup_result = LookupResult.HIT
+    promoter, waiter, unscheduled_waiter, other, peer = (
+        ReqContext("promoter"),
+        ReqContext("waiter"),
+        ReqContext("unscheduled_waiter"),
+        ReqContext("other"),
+        ReqContext("peer"),
+    )
+    for ctx in (promoter, waiter, unscheduled_waiter, other, peer):
+        mgr.on_new_request(ctx)
+    assert mgr.commit_hits([k1], [16], promoter) is not None
+    for ctx in (waiter, unscheduled_waiter):
+        plan = mgr.commit_hits([resident, k1], [16, 32], ctx)
+        assert plan is not None and not plan.readable
+    assert not mgr.primary_tier.is_evictable(resident)
+
+    # A writer with request-scoped cpu.invalidate starts storing k1 and finishes
+    # while the write is still pending, marking k1 invalidated in primary.
+    writer = _invalidate_request_ctx("writer")
+    mgr.on_new_request(writer)
+    assert mgr.prepare_store([k1], [16], writer, trigger=trigger) is not None
+    mgr.on_request_finished(writer)
+    assert mgr.primary_tier.is_invalidated(k1)
+
+    # New commit and pending_commit re-commit must reject k1; unscheduled_waiter
+    # still holds resident until on_schedule_end clears its doomed plan.
+    assert mgr.commit_hits([k1], [16], other) is None
+    assert mgr.commit_hits([resident, k1], [16, 32], waiter) is None
+    assert not mgr.primary_tier.is_evictable(resident)
+
+    mgr.on_schedule_end(step)
+    assert mgr.primary_tier.is_evictable(resident)
+
+    claim = mgr._claim([k1], {}, peer, None, kind=JobKind.SERVE)
+    assert claim.pending_keys == []
+    assert claim.rejected_keys == [k1]
+
+
+def test_commit_hits_skips_secondary_lookup_for_invalidated_primary_chunk(monkeypatch):
+    """commit_hits stops before probing secondary tiers for an invalidated key."""
+    mgr, sec = _make_hint_tiering(2)
+    trigger = StoreTrigger.ON_COMPUTE
+    k1, k2 = to_keys([1, 2])
+
+    writer = _invalidate_request_ctx("writer")
+    mgr.on_new_request(writer)
+    assert mgr.prepare_store([k1], [16], writer, trigger=trigger) is not None
+    mgr.on_request_finished(writer)
+    assert mgr.primary_tier.is_invalidated(k1)
+
+    probed: list[list[OffloadKey]] = []
+    orig_lookup = sec.lookup
+
+    def recording_lookup(keys, req_context):
+        probed.append(list(keys))
+        return orig_lookup(keys, req_context)
+
+    sec.lookup_result = LookupResult.HIT
+    monkeypatch.setattr(sec, "lookup", recording_lookup)
+
+    other = ReqContext("other")
+    mgr.on_new_request(other)
+    assert mgr.commit_hits([k1, k2], [16, 32], other) is None
+    assert probed == []
+
+
 def _commit_waiting_plan(primary):
     mgr = TieringOffloadingManager(lock=threading.Lock(), primary_tier=primary)
     head = _invalidate_request_ctx("head")
