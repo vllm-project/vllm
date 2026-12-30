@@ -3,9 +3,10 @@
 """Regression tests for the Dynamic SD batch-size schedule helpers."""
 
 import pytest
+from pydantic import ValidationError
 
 from tests.v1.core.utils import create_requests, create_scheduler
-from vllm.config.speculative import build_dynamic_sd_schedule_lookup
+from vllm.config.speculative import SpeculativeConfig, build_dynamic_sd_schedule_lookup
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -96,6 +97,31 @@ def test_dynamic_sd_clamps_k_to_runtime_max():
 def test_dynamic_sd_rejects_invalid_schedule_entry():
     with pytest.raises(ValueError, match="3-item sequence"):
         _make_lookup([(1, 16, 3), (32, 64)])  # type: ignore[list-item]
+
+
+@pytest.mark.parametrize(
+    "entry", [(True, 16, 3), (1, True, 3), (1, 16, False), (1, 16, -0.5), (1, 16, 2.5)]
+)
+def test_dynamic_sd_rejects_non_integer_entries(entry):
+    with pytest.raises(ValidationError, match="num_speculative_tokens_per_batch_size"):
+        SpeculativeConfig(
+            method="ngram",
+            num_speculative_tokens=3,
+            num_speculative_tokens_per_batch_size=[entry],
+        )
+    with pytest.raises(ValueError, match="integer schedule value"):
+        _make_lookup([entry])
+
+
+@pytest.mark.parametrize("entry", [("1", "16", "3"), (1.0, 16.0, 3.0)])
+def test_dynamic_sd_preserves_integer_coercion(entry):
+    config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=3,
+        num_speculative_tokens_per_batch_size=[entry],
+    )
+    assert config.num_speculative_tokens_per_batch_size == [(1, 16, 3)]
+    assert _make_lookup([entry]) == _make_lookup([(1, 16, 3)])
 
 
 def test_dynamic_sd_rejects_overlapping_ranges():
