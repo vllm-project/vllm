@@ -53,7 +53,11 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionStreamResponse,
     ChatMessage,
 )
-from vllm.entrypoints.serve.engine.protocol import PromptTokenUsageInfo, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import (
+    CompletionTokenUsageInfo,
+    PromptTokenUsageInfo,
+    UsageInfo,
+)
 from vllm.entrypoints.serve.exception_handling.error_response import (
     create_error_response,
 )
@@ -838,6 +842,20 @@ class TestBuildAnthropicUsage:
         assert result.input_tokens == 100
         assert result.cache_read_input_tokens is None
         assert result.cache_creation_input_tokens is None
+        assert result.output_tokens_details is None
+
+    def test_thinking_tokens_passthrough(self):
+        """Reasoning tokens map to upstream's thinking_tokens, inside
+        output_tokens."""
+        usage = UsageInfo(
+            prompt_tokens=100,
+            completion_tokens=10,
+            completion_tokens_details=CompletionTokenUsageInfo(reasoning_tokens=7),
+        )
+        result = _build_anthropic_usage(usage)
+        assert result.output_tokens == 10
+        assert result.output_tokens_details is not None
+        assert result.output_tokens_details.thinking_tokens == 7
 
 
 class TestInlineSystemMessageInMessagesArray:
@@ -1444,6 +1462,40 @@ class TestStreamingCacheUsageSemantics:
         assert "cache_creation_input_tokens" not in delta_usage
 
 
+class TestStreamingThinkingTokensSemantics:
+    """`output_tokens_details` is reported only on the final `message_delta`,
+    even though the first chunk's usage carries `reasoning_tokens=0`."""
+
+    @pytest.mark.asyncio
+    async def test_thinking_tokens_absent_on_start_populated_on_delta(self):
+        def usage(completion_tokens: int, reasoning_tokens: int) -> UsageInfo:
+            return UsageInfo(
+                prompt_tokens=100,
+                completion_tokens=completion_tokens,
+                total_tokens=100 + completion_tokens,
+                completion_tokens_details=CompletionTokenUsageInfo(
+                    reasoning_tokens=reasoning_tokens
+                ),
+            )
+
+        async def chunk_input():
+            yield _make_stream_chunk(
+                delta=DeltaMessage(role="assistant", content="hi"), usage=usage(0, 0)
+            )
+            yield _make_stream_chunk(finish_reason="stop")
+            yield _make_stream_chunk(choices=[], usage=usage(20, 7))
+
+        converter = _make_stream_converter()
+        output = [e async for e in converter.message_stream_converter(chunk_input())]
+        events = dict(_parse_sse_events(output))
+
+        start_usage = events["message_start"]["message"]["usage"]
+        assert "output_tokens_details" not in start_usage
+        assert events["message_delta"]["usage"]["output_tokens_details"] == {
+            "thinking_tokens": 7
+        }
+
+
 # ======================================================================
 # Auto-detection of system-first template requirement
 # ======================================================================
@@ -1473,6 +1525,44 @@ class TestDetectMergeInlineSystem:
     2. Template without restrictions → no merge, cache-friendly
     3. No template provided → safe default: merge
     """
+
+    @pytest.mark.asyncio
+    async def test_server_template_merges_inline_system_and_keeps_kwargs(self):
+        from tests.config_utils import create_test_vllm_config
+        from vllm.renderers.hf import HfRenderer
+        from vllm.renderers.online_renderer import OnlineRenderer
+        from vllm.tokenizers import get_tokenizer
+
+        tokenizer = get_tokenizer("vllm/tiny-random-LlamaForCausalLM")
+        renderer = HfRenderer(create_test_vllm_config(), tokenizer)
+        template = Q35_TEMPLATE + (
+            "{% for m in messages %}{{ m.role }} {% endfor %}{{ suffix }}"
+        )
+        renderer.set_chat_template_config(
+            ChatTemplateConfig(chat_template=template, trust_request_chat_template=True)
+        )
+        online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
+        request = _make_request(
+            [
+                {"role": "user", "content": "Hello"},
+                {"role": "system", "content": "Reminder"},
+                {"role": "user", "content": "Continue"},
+            ],
+            chat_template_kwargs={"suffix": "done"},
+        )
+        try:
+            merge = AnthropicServingMessages._should_merge_inline_system(online)
+            chat_request = _convert(request, merge_inline_system=merge)
+            result = await online.render_chat(chat_request)
+        finally:
+            renderer.shutdown()
+
+        assert isinstance(result, tuple)
+        _, (prompt,) = result
+        assert prompt["type"] == "token"
+        assert prompt["prompt_token_ids"] == tokenizer.encode(
+            "system user user done", add_special_tokens=False
+        )
 
     def test_qwen_template_requires_merge(self):
         """Template with loop.first guard rejects mid-conversation system."""
@@ -1572,7 +1662,11 @@ class TestDetectMergeInlineSystem:
         config = ChatTemplateConfig(
             chat_template="custom",
             chat_template_content_format="string",
-            default_chat_template_kwargs={"thinking": False},
+            default_chat_template_kwargs={
+                "thinking": False,
+                "add_generation_prompt": False,
+                "continue_final_message": True,
+            },
         )
         renderer = MagicMock(chat_template_config=config)
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
@@ -1590,6 +1684,7 @@ class TestDetectMergeInlineSystem:
         assert params.chat_template_kwargs == {
             "thinking": False,
             "add_generation_prompt": True,
+            "continue_final_message": False,
         }
 
     def test_non_jinja_merge_warning_omits_chat_template_hint(self, monkeypatch):
@@ -1598,7 +1693,7 @@ class TestDetectMergeInlineSystem:
 
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
-        renderer = MagicMock(chat_template_config=None)
+        renderer = MagicMock(chat_template_config=ChatTemplateConfig())
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
             renderer
         )
@@ -1977,7 +2072,7 @@ class TestToolUseStopReason:
 
 class TestClientErrorResponses:
     @staticmethod
-    def _make_api_app(handler: MagicMock):
+    def _make_api_app(handler: MagicMock | None = None):
         app = FastAPI()
         attach_router(app)
         app.state.args = Namespace(log_error_stack=False)
@@ -2004,6 +2099,24 @@ class TestClientErrorResponses:
         with pytest.raises(ValidationError) as exc_info:
             _StubRequest(stop=["a"] * 6)
         return exc_info.value
+
+    @pytest.mark.parametrize("suffix", ["", "/count_tokens", "/render"])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_rejects_chat_template_override(self, suffix, nested):
+        from vllm.entrypoints.scale_out.render.api_router import router
+
+        app = self._make_api_app()
+        app.include_router(router)
+        body = self._request_body()
+        if suffix == "/count_tokens":
+            del body["max_tokens"]
+        override = {"chat_template": "{{ messages }}"}
+        body.update({"chat_template_kwargs": override} if nested else override)
+        with TestClient(app) as client:
+            response = client.post(f"/v1/messages{suffix}", json=body)
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "chat_template" in response.json()["error"]["message"]
 
     def test_validation_error_returns_bad_request(self):
         """A pydantic ValidationError during Anthropic->OpenAI conversion is

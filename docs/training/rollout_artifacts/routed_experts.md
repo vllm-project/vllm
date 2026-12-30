@@ -16,7 +16,7 @@ Startup fails with a `ValueError` unless:
 - the runner is `generate` and the model is **MoE**;
 - **prefix caching is enabled** (the default). `--no-enable-prefix-caching` fails; the old v0.21 advice to disable it is wrong.
 
-Rejected at startup: adaptive speculative verification, PP > 1 and PCP > 1. Regular speculative decoding and DCP work.
+Startup rejects adaptive speculative verification, PP > 1, and `external_launcher` when PCP > 1. Regular speculative decoding is supported. PCP and DCP can be enabled together on compatible attention backends.
 
 KV connectors are not rejected, including the prefill/decode ones (`NixlConnector`, `MoRIIOConnector`, `MooncakeConnector`, ...). In a prefill/decode deployment, however, the decode engine holds no rows for the KV the prefill engine computed. It accepts that KV only up to `routed_experts_prompt_start` and computes the rest of the prompt again, so the output is correct but the prefill work past that position is lost.
 
@@ -26,7 +26,9 @@ A backend's `MoERunner` or `RoutedExpertsCaptureSource` can optionally implement
 `restore_routed_experts_rows(topk_ids, ctx) -> Tensor`. During binding, the capturer
 selects the first such module in `model.modules()` order and uses its callback
 for every captured layer. Without a provider, the existing DP/TP recovery is used.
-Existing capture sources need no changes.
+Existing capture sources need no changes. PCP rejects row restorers: each layer
+keeps the PCP rank's own rows, and the global batch order is restored after the
+forward.
 
 The callback must restore this DP rank's token-ordered logical expert IDs for all
 captured layers, using the supplied `ForwardContext` rather than the provider's
@@ -155,7 +157,7 @@ The cache salt is the unit of sharing. Requests with one salt reuse each other's
 
 `object_store.AuxSampleReleaser(store, object_key_prefix, cache_salt, num_samples, num_shared_tokens)` counts, for every object of the salt, the registered samples that list it. `num_samples` is the exact number of samples that will be released: the release of the last of them removes the salt's prefix. `num_shared_tokens` is the longest token prefix requests of different samples can have in common: the group prompt, or a longer prompt every sample's sub-agents start with, plus an output opening every sample produces, such as a fixed template. The objects of these positions stay until the last sample is released, the samples' own objects below it included, so a larger value releases less early. `add` each response's `aux_objects` as it arrives, not when its sample is consumed. A release removes the sample's other objects that no unreleased sample has registered, and the last release removes the salt's prefix, objects no response listed included. Call `release` for a sample dropped before it returned, too, keep a sample's id across its retries, and send no new sample with the salt after its first release. Two samples whose tokens agree from the start through a whole span past `num_shared_tokens` share its object: a release that drops its last registration while another such sample has not registered a response listing it yet removes it, and that sample's listing names a missing key and is masked.
 
-A salt per sample (`g1/s0`) also releases samples one by one, with one prefix removal each and the encoded prefix of `g1/` for the whole group, but every sample then computes and stores the prompt again. In a GRPO rollout of DeepSeek-V4.1-Flash with 4 samples per group and multi-turn tool use, group scopes left generated tokens per second unchanged (0.997 of the run without objects, standard error 0.021), and per-sample scopes lowered them to 0.907 (standard error 0.017), the first-turn hit rate falling from 82% to 0%. In a rollout of Qwen3.5-397B-A17B with 8 samples per group and 30k-60k-token prompts, per-sample scopes ran at 0.43 of the run without objects, group scopes at 0.98. Requests without a salt all share one scope: release them together, or with one `AuxSampleReleaser` for all of them.
+A salt per sample (`g1/s0`) also releases samples one by one, with one prefix removal each and the encoded prefix of `g1/` for the whole group, but every sample then computes and stores the prompt again. In a GRPO rollout of DeepSeek-V4.1-Flash with 4 samples per group and multi-turn tool use, group scopes left generated tokens per second unchanged (0.997 of the run without objects, standard error 0.021), and per-sample scopes lowered them to 0.907 (standard error 0.017), the first-turn hit rate falling from 82% to 0%. In a rollout of Qwen3.5-397B-A17B with 8 samples per group and 30k-60k-token prompts, per-sample scopes ran at 0.43 of the run without objects, group scopes at 0.98. Requests without a salt all share the `@none` scope: release them together via `remove_prefix(aux_salt_prefix(object_key_prefix, None))`, or pass an explicit `cache_salt` when using `AuxSampleReleaser`.
 
 ### Sharing beyond one group (advanced)
 
