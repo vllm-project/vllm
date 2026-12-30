@@ -125,7 +125,7 @@ impl BucketConfig {
             BucketFamily::IterationTokens => ITERATION_TOKENS_BUCKETS.to_vec(),
             BucketFamily::RequestParamsN => REQUEST_PARAMS_N_BUCKETS.to_vec(),
             BucketFamily::RequestNumPreemptions => REQUEST_NUM_PREEMPTIONS_BUCKETS.to_vec(),
-            BucketFamily::RequestTokens => build_1_2_5_buckets(
+            BucketFamily::RequestTokens => request_tokens_buckets(
                 *self
                     .max_model_len
                     .get()
@@ -158,6 +158,16 @@ impl MetricConstructor<Histogram> for FamilyHistogram {
     }
 }
 
+/// The 1-2-5 series plus `max_model_len` itself, so no valid count lands only
+/// in `+Inf`.
+fn request_tokens_buckets(max_model_len: u32) -> Vec<f64> {
+    let mut buckets = build_1_2_5_buckets(max_model_len);
+    if buckets.last() != Some(&f64::from(max_model_len)) {
+        buckets.push(f64::from(max_model_len));
+    }
+    buckets
+}
+
 /// Build a 1-2-5 series of buckets capped at `max_value`, like Python's
 /// `build_1_2_5_buckets`: `100` gives `[1, 2, 5, 10, 20, 50, 100]`.
 fn build_1_2_5_buckets(max_value: u32) -> Vec<f64> {
@@ -181,6 +191,13 @@ mod tests {
     use expect_test::expect;
 
     use super::*;
+
+    #[test]
+    fn request_tokens_buckets_end_at_max_model_len() {
+        assert_eq!(request_tokens_buckets(100).last(), Some(&100.0));
+        assert_eq!(request_tokens_buckets(100), build_1_2_5_buckets(100));
+        assert_eq!(request_tokens_buckets(4096).last(), Some(&4096.0));
+    }
     use crate::{EngineLabels, Metrics};
 
     /// A family listed in `--custom-histogram-buckets` replaces the defaults of

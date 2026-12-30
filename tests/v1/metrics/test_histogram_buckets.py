@@ -169,6 +169,7 @@ REQUEST_TOKENS_SNAPSHOT_FOR_TEST_MODEL: list[float] = [
     200,
     500,
     1000,
+    1024,
 ]
 
 
@@ -195,8 +196,16 @@ def test_request_tokens_bucket_snapshot():
         5000,
         10000,
         20000,
+        32768,
     ]
     assert build_1_2_5_buckets(100) == [1, 2, 5, 10, 20, 50, 100]
+
+
+@pytest.mark.parametrize("max_model_len", [1, 100, 4096, 131072])
+def test_request_tokens_ends_at_max_model_len(max_model_len):
+    buckets = histogram_buckets("request_tokens", max_model_len=max_model_len)
+    assert buckets[-1] == max_model_len
+    assert buckets == sorted(set(buckets))
 
 
 def test_request_tokens_requires_max_model_len():

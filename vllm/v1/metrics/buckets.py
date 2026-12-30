@@ -236,5 +236,10 @@ def histogram_buckets(
             raise ValueError(
                 "max_model_len is required for the 'request_tokens' bucket family"
             )
-        return build_1_2_5_buckets(max_model_len)
+        buckets = build_1_2_5_buckets(max_model_len)
+        # Without this, counts between the last 1-2-5 step and max_model_len
+        # land only in +Inf.
+        if buckets[-1] != max_model_len:
+            buckets.append(max_model_len)
+        return buckets
     return list(_STATIC_FAMILY_DEFAULTS[family])
