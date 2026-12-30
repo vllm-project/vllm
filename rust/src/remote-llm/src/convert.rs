@@ -8,7 +8,10 @@ use std::num::NonZeroU32;
 use serde_json::Value;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
-use vllm_llm::{Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob};
+use vllm_llm::{
+    EncodedImage, Error as LlmError, GenerateRequest, Logprobs, MmInputs, PositionLogprobs,
+    TokenLogprob,
+};
 use vllm_proto as pb;
 use vllm_proto::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson;
 use vllm_proto::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson;
@@ -35,6 +38,15 @@ pub(crate) fn to_grpc_request(
             )
         });
     let logprob_token_ids = sampling_params.logprob_token_ids.filter(|ids| !ids.is_empty());
+    let media = match request.mm_inputs {
+        None => Vec::new(),
+        Some(MmInputs::Images(images)) => images.into_iter().map(image_to_proto).collect(),
+        Some(MmInputs::Features(_)) => {
+            return Err(LlmError::Unsupported {
+                field: "preprocessed multimodal features",
+            });
+        }
+    };
     let mut extra_args = sampling_params.extra_args.unwrap_or_default();
     let kv = pb::KvCacheParameters {
         cache_salt: request.cache_salt.unwrap_or_default(),
@@ -51,6 +63,7 @@ pub(crate) fn to_grpc_request(
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
             ids: request.prompt_token_ids,
         })),
+        media,
         temperature: Some(sampling_params.temperature),
         sampling: Some(pb::RandomSampling {
             num_sequences: 1,
@@ -191,6 +204,23 @@ pub(crate) fn logprobs_from_proto(
     Ok(Some(Logprobs { positions }))
 }
 
+fn image_to_proto(image: EncodedImage) -> pb::MediaItem {
+    // An empty wire uuid is no uuid.
+    let uuid = image.uuid.unwrap_or_default();
+    pb::MediaItem {
+        modality: pb::Modality::Image as i32,
+        source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
+            source: Some(pb::expanded_media::Source::RawBytes(image.bytes.into())),
+            offset: image.offset as u64,
+            length: image.length as u64,
+            // The worker takes one key per item.
+            mm_hash: uuid.is_empty().then_some(image.mm_hash),
+        })),
+        uuid,
+        ..Default::default()
+    }
+}
+
 /// Convert a structured-output constraint to its proto form. Constraint options
 /// are not carried: the engine reads them from its own config.
 fn structured_output_to_proto(constraint: StructuredOutputConstraint) -> pb::StructuredOutput {
@@ -226,7 +256,7 @@ mod tests {
             request_id: String::new(),
             prompt_token_ids: vec![1],
             sampling_params: Default::default(),
-            mm_features: None,
+            mm_inputs: None,
             arrival_time: None,
             cache_salt: None,
             trace_headers: None,
@@ -370,5 +400,39 @@ mod tests {
             panic!("expected chat_template_kwargs_json");
         };
         assert_eq!(json, json!({"kwargs": kwargs}).to_string());
+    }
+
+    #[test]
+    fn encoded_image_carries_one_key() {
+        let encode = |uuid: Option<&str>| {
+            let request = GenerateRequest {
+                mm_inputs: Some(MmInputs::Images(vec![EncodedImage {
+                    bytes: vec![0xff, 0xd8].into(),
+                    uuid: uuid.map(str::to_owned),
+                    mm_hash: "content:abc123".to_owned(),
+                    offset: 2,
+                    length: 4,
+                }])),
+                ..base_request()
+            };
+            to_grpc_request(Uuid::nil(), request).expect("encode request").media
+        };
+        let expected = |uuid: &str, mm_hash: Option<&str>| {
+            vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
+                    source: Some(pb::expanded_media::Source::RawBytes(vec![0xff, 0xd8])),
+                    offset: 2,
+                    length: 4,
+                    mm_hash: mm_hash.map(str::to_owned),
+                })),
+                uuid: uuid.to_owned(),
+                ..Default::default()
+            }]
+        };
+
+        assert_eq!(encode(None), expected("", Some("content:abc123")));
+        assert_eq!(encode(Some("")), expected("", Some("content:abc123")));
+        assert_eq!(encode(Some("caller-id")), expected("caller-id", None));
     }
 }
