@@ -947,6 +947,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
+            self._warn_if_xqa_nvfp4_kv_pool_overflows(kv_caches_dict)
             self.kv_connector = get_kv_connector(
                 self.vllm_config,
                 self.kv_cache_config,
@@ -957,6 +958,47 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # AuxOutput connector requires resolved kv_cache_config.
             if (connector := attach_aux_output_connector(self)) is not None:
                 connector.initialize_output_storage(kv_cache_config)
+
+    def _warn_if_xqa_nvfp4_kv_pool_overflows(
+        self, kv_caches_dict: dict[str, torch.Tensor]
+    ) -> None:
+        warn_fn = None
+        speculator = getattr(self, "speculator", None)
+        speculator_groups = getattr(speculator, "attn_groups", None) or []
+        for groups in [*self.attn_groups, *speculator_groups]:
+            for group in groups:
+                builders = group.metadata_builders
+                if not builders:
+                    continue
+                builder = builders[0]
+                if not (
+                    getattr(builder, "use_xqa", False)
+                    and getattr(builder, "is_kvcache_nvfp4", False)
+                ):
+                    continue
+                head_size = getattr(builder, "head_dim", 0) or getattr(
+                    group.kv_cache_spec, "head_size", 0
+                )
+                if not head_size:
+                    continue
+                if warn_fn is None:
+                    from vllm.v1.attention.backends.flashinfer import (
+                        warn_if_xqa_nvfp4_kv_pool_overflows_32bit,
+                    )
+
+                    warn_fn = warn_if_xqa_nvfp4_kv_pool_overflows_32bit
+                for layer_name in group.layer_names:
+                    kv_cache = kv_caches_dict.get(layer_name)
+                    if kv_cache is None or kv_cache.ndim < 1:
+                        continue
+                    warn_fn(
+                        num_blocks=int(kv_cache.shape[0]),
+                        block_stride_bytes=int(
+                            kv_cache.stride(0) * kv_cache.element_size()
+                        ),
+                        head_size=int(head_size),
+                    )
+                    break
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
