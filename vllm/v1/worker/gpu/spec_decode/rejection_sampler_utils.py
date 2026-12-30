@@ -645,7 +645,10 @@ def _rejection_kernel(
             can_defer = False
             accepted = False
             pos = tl.load(pos_ptr + logit_idx)
-            step_seed = spec_step_seed(seed, i) if USE_BLOCK_VERIFICATION else seed
+            step_seed = seed
+            if USE_BLOCK_VERIFICATION or pending_rejection >= 0:
+                # Draws past an uncommitted position are redone next round.
+                step_seed = spec_step_seed(seed, i)
             u = tl_rand32(step_seed, pos, includes_zero=False)
             if is_greedy:
                 # Greedy sampling. Accept IFF draft matches target argmax.
