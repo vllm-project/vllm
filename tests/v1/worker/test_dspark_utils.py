@@ -144,14 +144,25 @@ def test_dspark_parallel_config_preserves_data_parallel_index(
     assert draft_config.enable_eplb == (enable_eplb and draft_enable_eplb)
 
 
+@pytest.mark.parametrize(
+    ("draft_enable_eplb", "resolved_redundant_experts"),
+    [(False, None), (True, 2)],
+)
 def test_load_dspark_model_preserves_data_parallel_index_after_draft_overrides(
     monkeypatch,
+    draft_enable_eplb: bool,
+    resolved_redundant_experts: int | None,
 ):
     """Draft EPLB overrides call replace() again and must not drop the DP index."""
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+
     target_parallel = ParallelConfig(
         tensor_parallel_size=2,
         data_parallel_size=2,
         data_parallel_rank=1,
+        enable_expert_parallel=draft_enable_eplb,
+        enable_eplb=draft_enable_eplb,
+        eplb_config=EPLBConfig(num_redundant_experts=2 if draft_enable_eplb else 0),
         distributed_executor_backend="mp",
     )
     target_parallel.reconfigure_for_independent_dp_rank()
@@ -176,8 +187,8 @@ def test_load_dspark_model_preserves_data_parallel_index_after_draft_overrides(
     spec_config.moe_backend = None
     spec_config.kv_cache_dtype = None
     spec_config.draft_load_config = None
-    spec_config.draft_enable_eplb = False
-    spec_config.resolved_draft_num_redundant_experts = None
+    spec_config.draft_enable_eplb = draft_enable_eplb
+    spec_config.resolved_draft_num_redundant_experts = resolved_redundant_experts
 
     @dataclass(slots=True)
     class _FakeAttentionConfig:
@@ -239,7 +250,15 @@ def test_load_dspark_model_preserves_data_parallel_index_after_draft_overrides(
 
     draft_vllm_config = captured["vllm_config"]
     assert draft_vllm_config.parallel_config.data_parallel_index == 1
+    assert draft_vllm_config.parallel_config.enable_eplb is draft_enable_eplb
+    assert draft_vllm_config.parallel_config.eplb_config.num_redundant_experts == (
+        resolved_redundant_experts or 0
+    )
     assert target_vllm_config.parallel_config.data_parallel_index == 1
+    assert target_vllm_config.parallel_config.enable_eplb is draft_enable_eplb
+    assert target_vllm_config.parallel_config.eplb_config.num_redundant_experts == (
+        2 if draft_enable_eplb else 0
+    )
 
 
 def test_dspark_parallel_config_can_disable_draft_eplb():
