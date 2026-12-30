@@ -142,6 +142,15 @@ class ExtractHiddenStatesSpeculator(DraftModelSpeculator):
             name: slot_mappings[name][:num_tokens]
             for name in self.draft_attn_layer_names
         }
+        # GLM53 PCP: write post-restore aux in logical prompt order.
+        pcp = getattr(self, "pcp_manager", None)
+        if pcp is not None:
+            global_slots = pcp._global_batch_slot_mappings
+            assert global_slots is not None and global_slots.shape[1] >= num_tokens
+            groups = self.kv_cache_config.kv_cache_groups
+            for name in self.draft_attn_layer_names:
+                (gid,) = (i for i, g in enumerate(groups) if name in g.layer_names)
+                draft_slot_mappings[name] = global_slots[gid, :num_tokens]
         with set_forward_context(
             draft_attn_metadata,
             self.vllm_config,

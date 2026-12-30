@@ -20,7 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     SupportsHMA,
 )
-from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
+from vllm.distributed.parallel_state import get_pp_group, get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import token_ids_to_tensor
@@ -41,6 +41,10 @@ def extract_from_kv_cache(
     num_tokens: int,
 ) -> torch.Tensor:
     """Extract data from KV cache."""
+    if kv_cache.device.type == "npu":
+        from vllm_ascend.ops.triton.hidden_state_cache import transfer_rows
+
+        return transfer_rows(kv_cache, slot_mapping[:num_tokens])
     block_size = kv_cache.shape[2]
     return kv_cache[slot_mapping // block_size, :, slot_mapping % block_size][
         :num_tokens
@@ -176,9 +180,18 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         )
         # Read the hidden-states group and its block size from the group spec;
         # cache_config.block_size is bumped (wrong) for hybrid verifiers.
-        self._cache_kv_group_id = self._find_cache_kv_group_id(kv_cache_config)
+        # PP projects the global groups onto each stage, so a non-last
+        # worker has no HiddenStateCacheSpec even during construction.
+        capture_config: KVCacheConfig | None = kv_cache_config
+        if (
+            role == KVConnectorRole.WORKER
+            and vllm_config.parallel_config.pipeline_parallel_size > 1
+            and not get_pp_group().is_last_rank
+        ):
+            capture_config = None
+        self._cache_kv_group_id = self._find_cache_kv_group_id(capture_config)
         self._block_size = self._get_cache_block_size(
-            vllm_config, kv_cache_config, self._cache_kv_group_id
+            vllm_config, capture_config, self._cache_kv_group_id
         )
         self._storage_path = self._kv_transfer_config.get_from_extra_config(
             "shared_storage_path", "/tmp"
@@ -290,6 +303,8 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if not self._is_tp_rank_zero:
             return
+        if getattr(self, "_inert", False):
+            return
         if not self.use_lock or not self.has_connector_metadata():
             return
         metadata = self._get_connector_metadata()
@@ -312,6 +327,12 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         # Delay tp rank0 initialization until after distributed init
         self._is_tp_rank_zero = get_tensor_model_parallel_rank() == 0
+        if self._vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            from vllm.distributed.parallel_state import get_pcp_group
+
+            self._is_tp_rank_zero = (
+                self._is_tp_rank_zero and get_pcp_group().rank_in_group == 0
+            )
 
         from vllm.model_executor.models.extract_hidden_states import (
             CacheOnlyAttentionLayer,
@@ -322,6 +343,18 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             self._vllm_config, CacheOnlyAttentionLayer, list(kv_caches.keys())
         )
         self.cache_layers = list(layers.keys())
+        if (
+            not self.cache_layers
+            and self._vllm_config.parallel_config.pipeline_parallel_size > 1
+            and not get_pp_group().is_last_rank
+        ):
+            # non-last PP stages host no hidden-states cache
+            # layer (the dummy drafter exists only on the last stage); this
+            # worker-side connector instance stays inert.
+            self._kv_cache = None
+            self._inert = True
+            return
+        self._inert = False
         assert len(self.cache_layers) == 1, (
             f"Expected 1 CacheOnlyAttentionLayer, got {len(self.cache_layers)}"
         )
@@ -379,6 +412,8 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if not self._is_tp_rank_zero:
             return
+        if getattr(self, "_inert", False):
+            return
         assert self._kv_cache is not None
 
         # Compute slot mapping from block_ids
@@ -408,14 +443,29 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                 slot_mapping_gpu = slot_mapping.to(
                     device=self._kv_cache.device, non_blocking=True
                 )
-            hidden_states_gpu = extract_from_kv_cache(
-                self._kv_cache, slot_mapping_gpu, num_tokens
-            )
-            # Async DtoH copy into pinned host memory.
-            pinned_hs = torch.empty_like(
-                hidden_states_gpu, device="cpu", pin_memory=True
-            )
-            pinned_hs.copy_(hidden_states_gpu, non_blocking=True)
+            assert slot_mapping_gpu.numel() >= num_tokens
+            if self._kv_cache.device.type in ("npu", "cpu"):
+                # Bound temporary device storage without pinning the entire
+                # prompt. Keep slot order across chunk boundaries.
+                cpu_hs = torch.empty(
+                    (num_tokens, self._kv_cache.shape[1], self._kv_cache.shape[3]),
+                    device="cpu",
+                    dtype=self._kv_cache.dtype,
+                )
+                for start in range(0, num_tokens, 512):
+                    end = min(start + 512, num_tokens)
+                    chunk = extract_from_kv_cache(
+                        self._kv_cache, slot_mapping_gpu[start:end], end - start
+                    )
+                    cpu_hs[start:end].copy_(chunk, non_blocking=False)
+            else:
+                hidden_states_gpu = extract_from_kv_cache(
+                    self._kv_cache, slot_mapping_gpu, num_tokens
+                )
+                cpu_hs = torch.empty_like(
+                    hidden_states_gpu, device="cpu", pin_memory=True
+                )
+                cpu_hs.copy_(hidden_states_gpu, non_blocking=True)
 
         # Record completion of this copy on the copy stream.
         copy_done = torch.cuda.Event()
@@ -426,7 +476,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             "Expected token_ids on CPU, got CUDA tensor"
         )
         tensors = {
-            "hidden_states": pinned_hs,
+            "hidden_states": cpu_hs,
             "token_ids": pending.token_ids.clone(),
         }
 
@@ -590,6 +640,8 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         once its DtoH copy event is complete. The subsequent disk write may
         still be in flight; clients block on the per-file flock to wait for it.
         """
+        if getattr(self, "_inert", False):
+            return None, None
         # Extract and submit async writes for newly finished requests
         if self.has_connector_metadata():
             connector_metadata = self._get_connector_metadata()

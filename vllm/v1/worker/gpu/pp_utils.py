@@ -47,6 +47,7 @@ class DeferredRecv:
     num_reqs: int
     sample_len: int
     recv_drafts: bool
+    use_cpu: bool
     idx_mapping: torch.Tensor  # [num_reqs]
     idx_mapping_np: np.ndarray  # [num_reqs]
     need_sampled_mask: np.ndarray  # [num_reqs]
@@ -90,12 +91,18 @@ class PPHandler:
     """
 
     def __init__(
-        self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
+        self,
+        max_num_reqs: int,
+        num_speculative_steps: int,
+        device: torch.device,
+        *,
+        hs_cpu_broadcast: bool = False,
     ):
         self.is_last_rank = get_pp_group().is_last_rank
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
         self.device = device
+        self._hs_cpu_broadcast = hs_cpu_broadcast
         self.main_stream = current_stream()
         self.broadcast_stream = torch.cuda.Stream(device)
 
@@ -379,13 +386,34 @@ class PPHandler:
             draft_tokens=slot.draft_tokens,
         )
 
+    def _send_values(self, name: str, tensors: dict[str, torch.Tensor]) -> None:
+        if not self._hs_cpu_broadcast:
+            self.broadcasts[name].send(tensors)
+            return
+        pp = get_pp_group()
+        for value in tensors.values():
+            host = value.detach().cpu().contiguous()
+            torch.distributed.broadcast(host, src=pp.last_rank, group=pp.cpu_group)
+
+    def _recv_values(self, use_cpu: bool, name: str, shapes: dict) -> dict:
+        if not use_cpu:
+            return self.broadcasts[name].recv(shapes)
+        pp = get_pp_group()
+        out = {}
+        for key, shape in shapes.items():
+            dtype, _ = self.broadcast_specs[name][key]
+            host = torch.empty(shape, dtype=dtype, device="cpu")
+            torch.distributed.broadcast(host, src=pp.last_rank, group=pp.cpu_group)
+            out[key] = host.to(self.device)
+        return out
+
     def broadcast_drafts(self, draft_tokens: torch.Tensor) -> None:
         """Broadcast draft proposals so non-last ranks can embed real token ids."""
         assert self.is_last_rank
         if self.sampled_tokens_broadcast:
             with torch.cuda.stream(self.broadcast_stream):
                 self.broadcast_stream.wait_stream(self.main_stream)
-                self.broadcasts["drafts"].send({"drafts": draft_tokens})
+                self._send_values("drafts", {"drafts": draft_tokens})
                 draft_tokens.record_stream(self.broadcast_stream)
 
     def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
@@ -407,13 +435,14 @@ class PPHandler:
             input_batch.num_reqs,
             self._sample_len(input_batch),
             recv_drafts,
+            self._hs_cpu_broadcast,
             input_batch.idx_mapping,
             input_batch.idx_mapping_np,
             need_sampled_mask,
             gen_at_receive_np,
         )
         self.queue[-1] = recv
-        immediate = not self.broadcasts["sampled"].can_defer_recv()
+        immediate = recv.use_cpu or not self.broadcasts["sampled"].can_defer_recv()
         self._post_recvs(len(self.queue) if immediate else 1)
         return bool(need_sampled_mask.all())
 
@@ -429,17 +458,21 @@ class PPHandler:
         num_reqs = recv.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
-            received = self.broadcasts["sampled"].recv(
+            received = self._recv_values(
+                recv.use_cpu,
+                "sampled",
                 {
                     "tokens": (num_reqs, recv.sample_len),
                     "counts": (2, num_reqs),
-                }
+                },
             )
             sampled_tokens, combined = received["tokens"], received["counts"]
             draft_tokens = None
             if recv.recv_drafts:
-                draft_tokens = self.broadcasts["drafts"].recv(
-                    {"drafts": (num_reqs, self.num_speculative_steps)}
+                draft_tokens = self._recv_values(
+                    recv.use_cpu,
+                    "drafts",
+                    {"drafts": (num_reqs, self.num_speculative_steps)},
                 )["drafts"]
             event = self.broadcast_stream.record_event()
             num_sampled, num_rejected = combined.unbind(dim=0)
@@ -485,8 +518,8 @@ class PPHandler:
             # receive() allocates the same width on the other ranks.
             assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
             combined = torch.stack((num_sampled, num_rejected), dim=0)
-            self.broadcasts["sampled"].send(
-                {"tokens": sampled_token_ids, "counts": combined}
+            self._send_values(
+                "sampled", {"tokens": sampled_token_ids, "counts": combined}
             )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)
