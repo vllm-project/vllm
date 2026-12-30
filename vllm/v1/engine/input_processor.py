@@ -323,25 +323,23 @@ class InputProcessor:
         lora_request: LoRARequest | None,
     ) -> str:
         """When enable_tower_connector_lora is True, multi-modal embeddings
-        vary depending on the LoRA request. Therefore, the mm_hash must be
-        generated based on the adapter name, path and version (if set) to
-        prevent incorrect cache hits when the same name is loaded with different
-        weights. Together they must identify immutable adapter weights for
-        persistent cache reuse.
+        vary depending on the LoRA request. Therefore, base and LoRA requests
+        must be domain-separated (`base:` vs `lora:<hash>:`), with LoRA keys
+        hashed over adapter name, path, and version (if set) so that caller-
+        controlled UUIDs cannot alias across base and LoRA namespaces and
+        reloaded adapters cannot reuse stale cached outputs.
         """
-        if (
-            lora_request is None
-            or self.lora_config is None
-            or not self.lora_config.enable_tower_connector_lora
-        ):
+        if self.lora_config is None or not self.lora_config.enable_tower_connector_lora:
             return mm_hash
+        if lora_request is None:
+            return f"base:{mm_hash}"
         factors = {
             "lora_name": lora_request.lora_name,
             "lora_path": lora_request.lora_path,
         }
         if lora_request.lora_version is not None:
             factors["lora_version"] = lora_request.lora_version
-        return f"{hash_factors(factors)}:{mm_hash}"
+        return f"lora:{hash_factors(factors)}:{mm_hash}"
 
     def inject_into_mm_cache(
         self,
