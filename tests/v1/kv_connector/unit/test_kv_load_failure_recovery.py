@@ -585,8 +585,8 @@ def test_async_progressive_load_failure(
 
 
 @pytest.mark.cpu_test
-def test_block_level_load_failure_fails_closed_with_multiple_groups():
-    """Flat block IDs remain ambiguous with multiple KV cache groups."""
+def test_multi_group_rejects_flat_invalid_block_ids():
+    """Block IDs are only unique within a single KV cache group."""
     vllm_config = create_vllm_config()
     scheduler = create_scheduler(
         vllm_config,
