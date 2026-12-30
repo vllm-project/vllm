@@ -187,6 +187,14 @@ class Qwen4MegaMoEWorkspace:
             device=device,
         )
         self._num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        # the 48-CTA grids wait for all their CTAs: one CTA per SM must fit
+        min_sms = max(_PUSH_CTAS, tuning.small_ctas)
+        if self._num_sms < min_sms:
+            raise ValueError(
+                f"qwen4_mega_moe needs at least {min_sms} SMs per GPU, this "
+                f"process has {self._num_sms} (e.g. under an MPS SM limit); use "
+                "another --moe-backend"
+            )
         self._pusher = DispatchPush(self.cap, geo, _PUSH_CTAS, _STREAM_GROUP)
         # Combine slot of this rank on each home rank: comb[rank][t]; FC2
         # takes one base per possible EP rank.
