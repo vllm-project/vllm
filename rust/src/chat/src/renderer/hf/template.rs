@@ -7,13 +7,15 @@
 //! - thinking-related detection/state is removed
 //! - special tokens are wired to `vllm_text::backends::hf::HfSpecialTokens`
 
+use fs_err as fs;
 use std::collections::HashMap;
 use std::error::Error as _;
 use std::ffi::OsStr;
-use std::fs;
 use std::iter;
 use std::path::Path;
 
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::Serde;
 use minijinja::{Environment, Error as MinijinjaError, ErrorKind, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{self};
@@ -23,9 +25,10 @@ use vllm_tokenizer::parse_checkpoint_json;
 
 use super::developer::DeveloperRole;
 use super::error::TemplateError;
+use super::float;
 use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, ContentCapabilities, ProbeContext,
-    renders_tool_references,
+    none_effort_fallback, renders_tool_references,
 };
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
@@ -35,9 +38,9 @@ use crate::request::{ChatDocument, ChatMessage};
 type Result<T> = std::result::Result<T, TemplateError>;
 
 /// Default fuel budget for rendering request-supplied templates. Prevents
-/// unbounded loops and string operations from exhausting CPU. Each template
-/// instruction consumes one unit of fuel; when depleted, rendering aborts with
-/// an error.
+/// unbounded loops and string operations from exhausting CPU. Template
+/// instructions and the data that filters and functions process consume fuel;
+/// when depleted, rendering aborts with an error.
 const DEFAULT_TEMPLATE_FUEL: u64 = 500_000;
 
 /// Fuel budget for request-supplied templates from the value of
@@ -56,22 +59,28 @@ pub(super) fn request_template_fuel(value: Option<&OsStr>) -> Result<Option<u64>
 /// Render the `chat` template of `env` with `ctx`.
 fn render(env: &Environment<'_>, ctx: TemplateContext<'_>) -> Result<String> {
     let tmpl = env.get_template("chat")?;
-    tmpl.render(ctx).map_err(|error| match error.kind() {
+    tmpl.render(Serde(ctx)).map_err(|error| match error.kind() {
         ErrorKind::OutOfFuel => TemplateError::OutOfFuel(error),
         _ => TemplateError::Jinja(error),
     })
+}
+
+/// Whitespace handling Transformers compiles chat templates with.
+pub(super) fn template_syntax() -> std::result::Result<SyntaxConfig, MinijinjaError> {
+    SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build()
 }
 
 /// Build a pre-configured environment with the given template string.
 fn build_environment(template: String) -> Result<Environment<'static>> {
     let mut env = Environment::new();
 
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
+    env.set_syntax(template_syntax()?);
 
     env.add_template_owned("chat".to_owned(), template)?;
 
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.set_formatter(float::format_value);
+    env.add_filter("string", float::string);
     env.add_filter("tojson", hf_tojson_filter);
     env.add_filter("length", length);
     env.add_filter("count", length);
@@ -166,9 +175,12 @@ pub fn load_chat_template(template_path: &Path) -> Result<Option<String>> {
         }
 
         let json_value =
-            parse_checkpoint_json(&content).map_err(TemplateError::ParseTemplateJson)?;
-        let json_template =
-            serde_json::from_value(json_value).map_err(|_| TemplateError::InvalidTemplateJson)?;
+            parse_checkpoint_json(&content).map_err(|source| TemplateError::ParseTemplateJson {
+                path: template_path.to_owned(),
+                source,
+            })?;
+        let json_template = serde_json::from_value(json_value)
+            .map_err(|_| TemplateError::InvalidTemplateJson(template_path.to_owned()))?;
 
         return Ok(Some(match json_template {
             ChatTemplateFile::String(template) => template,
@@ -192,7 +204,7 @@ pub fn resolve_chat_template(chat_template: &str) -> Result<String> {
         return Ok(chat_template.to_string());
     }
 
-    Err(TemplateError::MissingTemplatePath)
+    Err(TemplateError::MissingTemplatePath(chat_template.to_owned()))
 }
 
 /// One compiled chat template with its Jinja environment and content format
@@ -204,21 +216,33 @@ pub(super) struct CompiledChatTemplate {
     developer_role: DeveloperRole,
     /// Whether the template renders `tool_reference` parts.
     renders_tool_references: bool,
+    /// The effort to use for `none` if the template cannot turn reasoning off
+    /// with it.
+    none_effort_fallback: Option<&'static str>,
 }
 
 /// How a template's content format is chosen.
 enum ContentFormatSelection {
     /// Configured with `--chat-template-content-format`.
     Configured(ChatTemplateContentFormat),
-    /// Chosen per request from the template's capabilities, probed when the
+    /// Chosen per message from the template's capabilities, probed when the
     /// template is compiled.
     Auto(ContentCapabilities),
+}
+
+impl ContentFormatSelection {
+    fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
+        match self {
+            Self::Configured(content_format) => *content_format,
+            Self::Auto(capabilities) => capabilities.content_format_for(message),
+        }
+    }
 }
 
 impl CompiledChatTemplate {
     /// Compile the given chat template string into a [`CompiledChatTemplate`].
     ///
-    /// Each render is limited to `fuel` template instructions; `None` removes
+    /// Each render is limited to `fuel` units of MiniJinja fuel; `None` removes
     /// the limit. With [`ChatTemplateContentFormatOption::Auto`], the template
     /// is probed here, rendering with `probe` and under the same fuel limit.
     pub fn new(
@@ -247,11 +271,17 @@ impl CompiledChatTemplate {
             probe,
         );
         let renders_tool_references = renders_tool_references(&|ctx| render(&env, ctx), probe);
+        let none_effort_fallback = none_effort_fallback(
+            &|ctx| render(&env, ctx),
+            probe,
+            content_format.content_format_for(&ChatMessage::user("")),
+        );
         Ok(Self {
             env,
             content_format,
             developer_role,
             renders_tool_references,
+            none_effort_fallback,
         })
     }
 
@@ -261,12 +291,9 @@ impl CompiledChatTemplate {
         render(&self.env, ctx)
     }
 
-    /// The content format to render `messages` with.
-    pub fn content_format_for(&self, messages: &[ChatMessage]) -> ChatTemplateContentFormat {
-        match &self.content_format {
-            ContentFormatSelection::Configured(content_format) => *content_format,
-            ContentFormatSelection::Auto(capabilities) => capabilities.content_format_for(messages),
-        }
+    /// The content format to render `message` with.
+    pub fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
+        self.content_format.content_format_for(message)
     }
 
     /// How developer messages reach this template.
@@ -278,6 +305,12 @@ impl CompiledChatTemplate {
     /// `content_format`: they reach it only as parts, in the `openai` format.
     pub fn renders_tool_references(&self, content_format: ChatTemplateContentFormat) -> bool {
         self.renders_tool_references && content_format == ChatTemplateContentFormat::OpenAi
+    }
+
+    /// The effort to use for `none` if this template cannot turn reasoning
+    /// off with it.
+    pub fn none_effort_fallback(&self) -> Option<&'static str> {
+        self.none_effort_fallback
     }
 }
 
@@ -302,7 +335,7 @@ mod tests {
     fn content_format_for_user_message(
         template: &CompiledChatTemplate,
     ) -> ChatTemplateContentFormat {
-        template.content_format_for(&[ChatMessage::user("hello")])
+        template.content_format_for(&ChatMessage::user("hello"))
     }
 
     #[test]
@@ -619,7 +652,28 @@ mod tests {
     fn test_resolve_chat_template_rejects_missing_path_like_value() {
         let error = resolve_chat_template("missing_template.jinja").unwrap_err();
 
-        assert!(matches!(error, TemplateError::MissingTemplatePath));
+        expect![[
+            r#"chat template "missing_template.jinja" looks like a file path but does not exist"#
+        ]]
+        .assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn test_load_chat_template_errors_name_the_file() {
+        let dir = TempDir::new().unwrap();
+        let invalid_json = dir.path().join("custom.json");
+        fs::write(&invalid_json, "{").unwrap();
+        let invalid_shape = dir.path().join("template.json");
+        fs::write(&invalid_shape, "[]").unwrap();
+        let missing = dir.path().join("missing.jinja");
+
+        let errors = [&invalid_json, &invalid_shape, &missing]
+            .map(|path| load_chat_template(path).unwrap_err().to_report_string() + "\n");
+        expect![[r#"
+            failed to parse chat template file <dir>/custom.json: EOF parsing object at line 1 column 1
+            chat template file <dir>/template.json does not contain a valid template
+            failed to read chat template file: failed to open file `<dir>/missing.jinja`: No such file or directory (os error 2)
+        "#]].assert_eq(&errors.concat().replace(dir.path().to_str().unwrap(), "<dir>"));
     }
 
     #[test]

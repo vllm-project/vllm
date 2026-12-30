@@ -8,6 +8,7 @@ license.workspace = true
 asynk-strim-attr.workspace = true
 chrono.workspace = true
 easy-ext.workspace = true
+fs-err.workspace = true
 futures.workspace = true
 half.workspace = true
 image.workspace = true
@@ -21,7 +22,7 @@ ndarray.workspace = true
 reqwest-0-13.workspace = true
 serde.workspace = true
 serde-json-fmt.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_with.workspace = true
 strum.workspace = true
 subenum.workspace = true
@@ -51,11 +52,11 @@ clap.workspace = true
 expect-test.workspace = true
 paste.workspace = true
 rmp-serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
 tempfile.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
+vllm-llm = { workspace = true, features = ["test-util"] }
 vllm-parser = { workspace = true, features = ["test-util"] }
 vllm-text = { workspace = true, features = ["test-util"] }
 vllm-tokenizer = { workspace = true, features = ["test-utils"] }

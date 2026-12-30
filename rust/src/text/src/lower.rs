@@ -408,8 +408,8 @@ fn tokenize_bad_words(
 /// `get_max_tokens()` in `vllm/entrypoints/utils.py`.
 ///
 /// Takes the minimum of the requested (or default) value and
-/// `max_model_len - prompt_len`; a [`DefaultMaxTokens::Cap`] also bounds the
-/// requested value.
+/// `max_model_len - prompt_len`; a cap in [`DefaultMaxTokens`] also bounds
+/// the requested value.
 pub fn resolve_max_tokens(
     user_max_tokens: Option<u32>,
     default_max_tokens: Option<DefaultMaxTokens>,
@@ -437,6 +437,9 @@ pub fn resolve_max_tokens(
         None => user_max_tokens,
         Some(DefaultMaxTokens::Fallback(fallback)) => Some(user_max_tokens.unwrap_or(fallback)),
         Some(DefaultMaxTokens::Cap(cap)) => Some(user_max_tokens.map_or(cap, |n| n.min(cap))),
+        Some(DefaultMaxTokens::FallbackAndCap { fallback, cap }) => {
+            Some(user_max_tokens.unwrap_or(fallback).min(cap))
+        }
     };
     let resolved = request_max_tokens.map_or(model_max_tokens, |n| n.min(model_max_tokens));
     if resolved == 0 {
@@ -1913,6 +1916,18 @@ mod tests {
             resolve_max_tokens(Some(10), Some(Cap(30)), 200, 100).unwrap(),
             10
         );
+    }
+
+    #[test]
+    fn resolve_max_tokens_applies_a_default_below_the_cap() {
+        let hint = DefaultMaxTokens::FallbackAndCap {
+            fallback: 8,
+            cap: 64,
+        };
+        for (user, expected) in [(None, 8), (Some(32), 32), (Some(80), 64)] {
+            let result = resolve_max_tokens(user, Some(hint), 200, 100);
+            assert_eq!(result.unwrap(), expected);
+        }
     }
 
     #[test]

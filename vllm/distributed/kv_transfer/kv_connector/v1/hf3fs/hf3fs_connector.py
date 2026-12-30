@@ -1079,31 +1079,30 @@ class HF3FSKVConnector(KVConnectorBase_V1):
     def _gather_or_scatter_kv_caches(
         self, block_ids: list[int], block_buffers, operation: str
     ):
-        for buffer_tensor, block_id in zip(block_buffers, block_ids):
-            start_idx = block_id * self._local_block_size
-            token_indices = list(range(start_idx, start_idx + self._local_block_size))
-            if operation == "gather":
-                gather_scatter_helper.gather_kv_caches(
-                    self._kvcache_ptrs,
-                    self._local_total_tokens,
-                    buffer_tensor,
-                    token_indices,
-                    self._local_block_size,
-                    self._num_heads,
-                    self._content_dim,
-                    self._kv_cache_strides,
-                )
-            else:
-                gather_scatter_helper.scatter_kv_caches(
-                    self._kvcache_ptrs,
-                    self._local_total_tokens,
-                    buffer_tensor,
-                    token_indices,
-                    self._local_block_size,
-                    self._num_heads,
-                    self._content_dim,
-                    self._kv_cache_strides,
-                )
+        if operation == "scatter":
+            gather_scatter_helper.scatter_kv_caches_batch(
+                self._kvcache_ptrs,
+                block_buffers,
+                block_ids,
+                self._local_total_tokens,
+                self._local_block_size,
+                self._num_heads,
+                self._content_dim,
+                self._kv_cache_strides,
+            )
+        elif operation == "gather":
+            gather_scatter_helper.gather_kv_caches_batch(
+                self._kvcache_ptrs,
+                block_buffers,
+                block_ids,
+                self._local_total_tokens,
+                self._local_block_size,
+                self._num_heads,
+                self._content_dim,
+                self._kv_cache_strides,
+            )
+        else:
+            raise ValueError(f"Unsupported KV cache operation: {operation}")
 
     def _compute_prefix_hash(
         self, token_ids: list[int], previous_hash: str = ""

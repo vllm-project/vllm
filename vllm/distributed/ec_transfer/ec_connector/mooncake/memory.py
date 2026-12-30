@@ -74,6 +74,10 @@ class ContiguousAllocator:
         self.tensor: torch.Tensor | None = None
         self._disabled = False
 
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
     def prepare(self, device: torch.device, transfer: MooncakeTransfer) -> None:
         if self.tensor is not None or self._disabled:
             return
@@ -359,6 +363,10 @@ class ConsumerMemoryPool:
         self.lock = threading.RLock()
 
     @property
+    def capacity(self) -> int:
+        return self._allocator.capacity
+
+    @property
     def tensor(self) -> torch.Tensor | None:
         return self._allocator.tensor
 
@@ -456,6 +464,15 @@ class ConsumerMemoryPool:
                 raise ValueError("conflicting cached tensor for mm_hash")
             return self._residents.acquire(mm_hash)
 
+    def acquire_resident_lease(
+        self, mm_hash: str, tensor: torch.Tensor
+    ) -> ResidentLease[MemoryAllocation] | None:
+        with self.lock:
+            allocation = self._residents.get(mm_hash)
+            if allocation is None or allocation.tensor is not tensor:
+                return None
+            return self._residents.acquire(mm_hash)
+
     def take_resident(
         self, mm_hash: str, shape: tuple[int, ...], dtype_name: str
     ) -> torch.Tensor | None:
@@ -512,6 +529,18 @@ class ConsumerMemoryPool:
                 if released is not None:
                     self._defer_or_free(released, self._record_release_event())
                 return canonical
+            resident = self._residents.get(mm_hash)
+            if (
+                resident is not None
+                and resident is not allocation
+                and resident.tensor.shape == allocation.tensor.shape
+                and resident.tensor.dtype == allocation.tensor.dtype
+            ):
+                if pin:
+                    self._residents.pin(mm_hash)
+                    self._retire_events.pop(mm_hash, None)
+                self._free(allocation)
+                return resident
             previous = self._residents.peek(mm_hash)
             displaced = self._residents.insert(mm_hash, allocation)
             if not pin:

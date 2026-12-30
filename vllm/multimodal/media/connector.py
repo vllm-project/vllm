@@ -640,7 +640,7 @@ class MediaConnector:
     ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
         """Load video from an HTTP or base64 data URL."""
         image_io = self._image_io(image_mode)
-        video_io_kwargs = {
+        video_io_kwargs: dict[str, Any] = {
             **(video_io_defaults or {}),
             **self.media_io_kwargs.get("video", {}),
         }
@@ -671,7 +671,7 @@ class MediaConnector:
         original image mode (e.g. preserving the alpha channel).
         """
         image_io = self._image_io(image_mode)
-        video_io_kwargs = {
+        video_io_kwargs: dict[str, Any] = {
             **(video_io_defaults or {}),
             **self.media_io_kwargs.get("video", {}),
         }

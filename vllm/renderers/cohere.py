@@ -757,6 +757,14 @@ class CohereRenderer(BaseHfRenderer[HfTokenizer]):
         # adapter on every request.
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # Melody gives template_id precedence over the server's custom template.
+        if params.chat_template and not params.chat_template_kwargs.get("template_id"):
+            return super().continues_chat_message(messages, params)
+        return False
+
     def _render(self, fmt: str, config_dict: dict[str, Any]) -> str:
         if fmt == "cmd3":
             return self._melody.render_cmd3(config_dict)

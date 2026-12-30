@@ -17,6 +17,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheBlockSpan,
@@ -32,6 +34,7 @@ from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -40,6 +43,23 @@ class _StoreJob(NamedTuple):
     job_id: int
     src_spec: GPULoadStoreSpec
     dst_spec: LoadStoreSpec
+
+
+class _LoadJob(NamedTuple):
+    # None for a sync load, whose request runs in the same step.
+    req_id: ReqId | None
+    dst_spec: GPULoadStoreSpec
+
+
+def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
+    """Whether rewinding to failed block ids is safe for every group."""
+    groups = kv_cache_config.kv_cache_groups
+    if len(groups) != 1:
+        return False
+    group = groups[0]
+    if isinstance(group.manager_config.params, SlidingWindowManager.Params):
+        return False
+    return not is_mamba_prefix_caching_group(group)
 
 
 class OffloadingConnectorWorker:
@@ -68,8 +88,11 @@ class OffloadingConnectorWorker:
             )
         )
 
-        # job_id -> req_id for in-flight loads (None for sync loads).
-        self._load_jobs: dict[int, ReqId | None] = {}
+        # job_id -> the load's request and destination spec.
+        self._load_jobs: dict[int, _LoadJob] = {}
+        self._load_error_block_ids: set[int] = set()
+        # Invalid-block recovery needs a single full-attention group.
+        self._block_error_recovery = _supports_block_error_recovery(kv_cache_config)
         self._failed_recving: set[ReqId] = set()
         # Loads rejected at submit time, reported on the next get_finished().
         self._rejected_loads: set[ReqId] = set()
@@ -189,8 +212,8 @@ class OffloadingConnectorWorker:
         assert self.worker is not None
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
-        # Pop the flushed jobs out of store_jobs: their copies come first, and
-        # prepare_store_kv must not defer them to a later step.
+        # Pop the flushed jobs out of store_jobs so they run in this step
+        # ahead of background stores, and prepare_store_kv must not defer them.
         flushed: list[_StoreJob] = []
         for job_id in jobs_to_flush:
             entry = kv_connector_metadata.store_jobs.pop(job_id, None)
@@ -202,23 +225,33 @@ class OffloadingConnectorWorker:
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
 
+        if (
+            kv_connector_metadata.store_jobs
+            and StoreTrigger.ON_PREEMPTION in self.spec.store_triggers
+        ):
+            # Remaining preemption stores already have computed KV; queue them
+            # so the drain below submits them after any compute waits.
+            self.prepare_store_kv(kv_connector_metadata)
+            kv_connector_metadata.store_jobs.clear()
+
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
-            flushed_deferred: list[_StoreJob] = []
             unflushed_deferred: list[_StoreJob] = []
             for job in deferred:
                 if job.job_id in jobs_to_flush:
-                    flushed_deferred.append(job)
+                    self._submit_store(job)
                 else:
                     unflushed_deferred.append(job)
 
-            # Submit the flush copies before the unflushed ones, so they do not
-            # queue behind transfers that may overlap this step's forward.
-            for job in flushed + flushed_deferred:
+            # Loads may still be reading chunks that stores reuse after a reset.
+            flushed_loads = jobs_to_flush & self._load_jobs.keys()
+            if flushed_loads:
+                self.worker.make_compute_wait(flushed_loads)
+            for job in flushed:
                 self._submit_store(job)
-            # This step's forward waits for the copies on the device, so the
-            # host does not sleep here.
-            self.worker.make_compute_wait(jobs_to_flush)
+            if remaining := jobs_to_flush - flushed_loads:
+                self.worker.make_compute_wait(remaining)
+
             for job in unflushed_deferred:
                 self._submit_store(job)
         else:
@@ -242,27 +275,21 @@ class OffloadingConnectorWorker:
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
+            load = _LoadJob(None if entry.sync else entry.req_id, entry.dst_spec)
+            self._load_jobs[job_id] = load
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
             if entry.sync:
-                # Its request already runs this step: no finished_recving.
                 sync_job_ids.add(job_id)
-                self._load_jobs[job_id] = None
                 success = self.worker.submit_load(
                     job_id, entry.src_spec, device_ptrs, expedited=True
                 )
             else:
-                self._load_jobs[job_id] = entry.req_id
                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
             if success:
                 continue
             self._load_jobs.pop(job_id, None)
             self._connector_worker_meta.mark_completed(job_id, success=False)
-            if entry.sync:
-                # Its request runs this step on unloaded KV; fail loudly.
-                raise RuntimeError(f"KV offload sync load job {job_id} failed")
-            assert entry.req_id is not None
-            self._failed_recving.add(entry.req_id)
-            self._rejected_loads.add(entry.req_id)
+            self._rejected_loads.add(self._finish_failed_load(job_id, load))
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
 
@@ -272,9 +299,10 @@ class OffloadingConnectorWorker:
                 # Gate before queueing: no _unsubmitted_store_jobs entry.
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
-            # NOTE(orozery): defer the store to the beginning of the next
-            # engine step, so that offloading starts AFTER transfers related
-            # to token sampling, thereby avoiding delays to token generation.
+            # NOTE(orozery): ON_COMPUTE stores are deferred to the beginning of
+            # the next engine step so offloading starts AFTER transfers related
+            # to token sampling; ON_PREEMPTION stores queued from
+            # handle_preemptions() drain in the same step after compute waits.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
                 _StoreJob(job_id, entry.src_spec, entry.dst_spec)
@@ -303,14 +331,9 @@ class OffloadingConnectorWorker:
                 self._connector_worker_meta.mark_completed(
                     job_id, success=False, fatal=transfer_result.fatal
                 )
-                req_id = self._load_jobs.pop(job_id, None)
-                if is_load and req_id is None:
-                    # Its request already ran this step on the unloaded KV,
-                    # which failed_recving cannot undo.
-                    raise RuntimeError(f"KV offload sync load job {job_id} failed")
-                if req_id is not None:
-                    self._failed_recving.add(req_id)
-                    finished_recving.add(req_id)
+                load = self._load_jobs.pop(job_id, None)
+                if load is not None:
+                    finished_recving.add(self._finish_failed_load(job_id, load))
                 continue
             if (
                 transfer_result.transfer_time is not None
@@ -326,16 +349,32 @@ class OffloadingConnectorWorker:
                 )
 
             self._connector_worker_meta.mark_completed(job_id)
-            req_id = self._load_jobs.pop(job_id, None)
-            if req_id is not None:
-                finished_recving.add(req_id)
+            load = self._load_jobs.pop(job_id, None)
+            if load is not None and load.req_id is not None:
+                finished_recving.add(load.req_id)
 
         return set(), finished_recving
+
+    def _finish_failed_load(self, job_id: int, load: _LoadJob) -> ReqId:
+        """Record a failed load; return the request to report finished."""
+        if load.req_id is None:
+            # Its request already ran this step on the unloaded KV.
+            raise RuntimeError(f"KV offload sync load job {job_id} failed")
+        if self._block_error_recovery:
+            self._load_error_block_ids.update(int(b) for b in load.dst_spec.block_ids)
+        else:
+            self._failed_recving.add(load.req_id)
+        return load.req_id
 
     def take_failed_recving(self) -> set[ReqId]:
         """Drain the requests whose load failed since the last call."""
         failed_recving, self._failed_recving = self._failed_recving, set()
         return failed_recving
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Drain the destination blocks that failed to load."""
+        block_ids, self._load_error_block_ids = self._load_error_block_ids, set()
+        return block_ids
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
         """Return job completions, and readiness under async_init, since the
@@ -355,6 +394,7 @@ class OffloadingConnectorWorker:
     def shutdown(self) -> None:
         self._unsubmitted_store_jobs.clear()
         self._load_jobs.clear()
+        self._load_error_block_ids.clear()
         self._failed_recving.clear()
         self._connector_worker_meta = OffloadingWorkerMetadata()
         if self.worker is not None:

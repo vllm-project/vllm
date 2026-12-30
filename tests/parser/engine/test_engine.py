@@ -792,9 +792,7 @@ class TestRegexTerminalInfraRemoved:
     matching loop were removed."""
 
     def test_terminal_def_no_priority(self):
-        import regex as re
-
-        td = TerminalDef(name="X", pattern=re.compile("x"))
+        td = TerminalDef(name="X", literal="x")
         assert not hasattr(td, "priority")
 
     def test_lexer_shape_no_regex_terminals(self):
@@ -808,7 +806,6 @@ class TestRegexTerminalInfraRemoved:
         names = {d.name for d in defs}
         assert names == {"TOOL_START", "TOOL_END"}
         for d in defs:
-            assert d.is_literal
             assert d.literal in ("<tool_call>", "</tool_call>")
 
 

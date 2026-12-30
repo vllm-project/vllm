@@ -17,6 +17,7 @@ use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_llm::PromptCacheUsage;
+use vllm_remote_llm::engine_error_to_status;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
     PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest, TruncationSide,
@@ -420,13 +421,7 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         FinishReason::Stop(_) => PbFinishReason::Stop,
         FinishReason::Repetition(_) => PbFinishReason::Repetition,
         FinishReason::Length => PbFinishReason::Length,
-        FinishReason::Error(Some(error)) if error.is_validation_error() => {
-            return Err(Status::invalid_argument(error.message.clone()));
-        }
-        FinishReason::Error(Some(error)) if error.retryable => {
-            return Err(Status::unavailable(error.message.clone()));
-        }
-        FinishReason::Error(_) => return Err(Status::internal("engine failed during generation")),
+        FinishReason::Error(error) => return Err(engine_error_to_status(error.as_deref())),
         FinishReason::Abort => PbFinishReason::Aborted,
     };
     let stop_reason = match finished.finish_reason.as_stop_reason() {

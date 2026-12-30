@@ -274,10 +274,13 @@ async fn spawn_server_with_timeouts(
     tls_config: Option<TlsConfig>,
     timeouts: ConnectionTimeouts,
 ) -> (String, CancellationToken) {
-    let listener = Listener::bind(&HttpListenerMode::BindTcp {
-        host: "127.0.0.1".to_string(),
-        port: 0,
-    })
+    let listener = Listener::bind(
+        "test",
+        &HttpListenerMode::BindTcp {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
     .await
     .expect("bind listener");
     let addr = listener.local_addr_display().expect("local addr");

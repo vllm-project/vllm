@@ -251,6 +251,14 @@ class TieringMetricsTracker:
                 for labelvalues, value in label_values.items()
             }
 
+    def record_tier_ready(self, tiers: list[SecondaryTierManager]) -> None:
+        for i, tier in enumerate(tiers):
+            self._stats.set_gauge(
+                TieringOffloadingMetrics.TIER_READY,
+                int(tier.is_ready()),
+                labelvalues=self.tier_label(i),
+            )
+
     def take_stats(self) -> OffloadingConnectorStats | None:
         active_transfer_stats = OffloadingConnectorStats()
         self._observe_active_transfer_stats(active_transfer_stats)
@@ -320,13 +328,14 @@ class TieringMetricsTracker:
     ) -> None:
         """Record promotion time from job creation to reported completion.
 
-        This is broader than the tier-reported `JobResult.transfer_time`, which
-        covers only the active data movement, and so includes tier queueing.
+        This is broader than the tier-reported `JobResult.transfer_time`, whose
+        timing scope depends on the tier, and includes any tier queueing.
         Failed promotions are observed too; PROMOTION_JOB_FAILURES counts them.
         """
         self._stats.observe_histogram(
             TieringOffloadingMetrics.PROMOTION_LATENCY,
-            time.monotonic() - job_metadata.transfer_job.submit_time,
+            (time.monotonic() if result.finished_at is None else result.finished_at)
+            - job_metadata.transfer_job.submit_time,
             (
                 *self.tier_label(job_metadata.tier_idx),
                 "success" if result.success else "failure",

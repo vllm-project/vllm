@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
+use fs_err as fs;
 use futures::future::join_all;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -174,10 +175,7 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
     }
 
     // Spawn the managed headless Python engine (real weights, real encoder).
-    let handshake_port = args
-        .engine
-        .resolve_handshake_port()
-        .context("failed to allocate handshake port")?;
+    let handshake_port = args.engine.resolve_handshake_port()?;
     let mut python_args = args.engine.python_args.clone();
     if args.trust_remote_code {
         python_args.push("--trust-remote-code".to_string());
@@ -675,7 +673,7 @@ fn write_result_json(
         mm_processor_stats,
     };
     let json = serde_json::to_string_pretty(&result).context("failed to serialize result")?;
-    std::fs::write(path, format!("{json}\n")).with_context(|| format!("failed to write {path}"))?;
+    fs::write(path, format!("{json}\n"))?;
     Ok(())
 }
 

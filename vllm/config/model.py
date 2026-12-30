@@ -7,7 +7,13 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import torch
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 import vllm.envs as envs
 from vllm.config.model_arch import (
@@ -21,6 +27,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
     MultiModalConfig,
 )
+from vllm.config.parallel import ParallelGroup
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS, PoolerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.scheduler import RunnerType
@@ -116,6 +123,7 @@ TokenizerMode = Literal[
     "glm5_next",
     "alpamayo2_super",
     "hy_v4",
+    "minicpmo5_5",
     "mistral",
     "deepseek_v32",
     "deepseek_v4",
@@ -140,6 +148,27 @@ LayerBlockType = Literal["attention", "linear_attention", "mamba"]
 _ATTENTION_LAYER_TYPES = frozenset({"full_attention", "indexed_attention"})
 """`layer_types` spellings that consume a full attention KV cache. Sparse
 attention still caches every token, so it counts as attention here."""
+
+_GENERATION_CONFIG_SAMPLING_PARAMS = (
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "max_new_tokens",
+    "skip_special_tokens",
+)
+
+_OVERRIDE_GENERATION_CONFIG_KEYS = frozenset(
+    {
+        *_GENERATION_CONFIG_SAMPLING_PARAMS,
+        "default_max_new_tokens",
+        # Read by Llama 4.
+        "attn_temperature_tuning",
+    }
+)
 
 _RUNNER_CONVERTS: dict[RunnerType, list[ConvertType]] = {
     "generate": [],
@@ -200,6 +229,7 @@ class ModelConfig:
       trajectory and special tokens added; selected automatically for
       `nvidia/Alpamayo2-Super`.
     - "hy_v4" uses the HF tokenizer with HYV4 VL chat rendering.
+    - "minicpmo5_5" uses the HF tokenizer with MiniCPM-o 5.5 chat rendering.
     - "mistral" will always use the tokenizer from `mistral_common`.
     - "deepseek_v32" will always use the tokenizer from `deepseek_v32`.
     - "deepseek_v4" will always use the tokenizer from `deepseek_v4`.
@@ -396,13 +426,17 @@ class ModelConfig:
     generation config will be loaded from model path. If set to `"vllm"`, no
     generation config is loaded, vLLM defaults will be used. If set to a folder
     path, the generation config will be loaded from the specified folder path.
-    If `max_new_tokens` is specified in generation config, then it sets a
-    server-wide limit on the number of output tokens for all requests."""
+    `max_new_tokens` in the model's own generation config is a default for
+    requests that do not set a limit; in a generation config loaded from a
+    folder path it is a server-wide limit on the output tokens of all
+    requests."""
     override_generation_config: dict[str, Any] = field(default_factory=dict)
     """Overrides or sets generation config. e.g. `{"temperature": 0.5}`. If
     used with `--generation-config auto`, the override parameters will be
     merged with the default config from the model. If used with
-    `--generation-config vllm`, only the override parameters are used."""
+    `--generation-config vllm`, only the override parameters are used.
+    `max_new_tokens` here also caps every request's `max_tokens`, while
+    `default_max_new_tokens` only applies to requests that do not set it."""
     masked_token_ids: list[int] | None = None
     """Token ids that are never sampled (their logits are set to -inf before
     sampling), e.g. the lm_head rows past the tokenizer or placeholder tokens.
@@ -842,6 +876,8 @@ class ModelConfig:
                 self.tokenizer_mode = "qwen4"
             elif arch == "HYV4VLForConditionalGeneration":
                 self.tokenizer_mode = "hy_v4"
+            elif arch == "MiniCPMO5_5":
+                self.tokenizer_mode = "minicpmo5_5"
             elif arch == "DeepseekV32ForCausalLM":
                 self.tokenizer_mode = "deepseek_v32"
             elif arch in (
@@ -1153,6 +1189,34 @@ class ModelConfig:
     @field_validator("tokenizer_mode", mode="after")
     def _lowercase_tokenizer_mode(cls, tokenizer_mode: str) -> str:
         return tokenizer_mode.lower()
+
+    @field_validator("override_generation_config", mode="after")
+    @classmethod
+    def _validate_override_generation_config(
+        cls, value: dict[str, Any], info: ValidationInfo
+    ) -> dict[str, Any]:
+        default_max_tokens = value.get("default_max_new_tokens")
+        if default_max_tokens is not None:
+            if type(default_max_tokens) is not int or default_max_tokens < 1:
+                raise ValueError(
+                    "`default_max_new_tokens` must be a positive integer, got "
+                    f"{default_max_tokens!r}."
+                )
+            # There, the default `max_tokens` is also the server-wide cap.
+            if info.data.get("generation_config") not in ("auto", "vllm"):
+                raise ValueError(
+                    "`default_max_new_tokens` is not supported when "
+                    "`generation_config` is a folder path."
+                )
+
+        if unknown := sorted(value.keys() - _OVERRIDE_GENERATION_CONFIG_KEYS):
+            logger.warning_once(
+                "Ignoring unsupported keys in `override_generation_config`: %s. "
+                "Supported keys: %s.",
+                ", ".join(unknown),
+                ", ".join(sorted(_OVERRIDE_GENERATION_CONFIG_KEYS)),
+            )
+        return value
 
     @field_validator("quantization", mode="before")
     @classmethod
@@ -1743,9 +1807,12 @@ class ModelConfig:
 
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
+        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
         if (
             decode_context_parallel_size > prefill_context_parallel_size
             and not self.use_mla
+            # With replicated queries, a DCP group's ranks share all their heads.
+            and q_tp == tensor_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
                 raise ValueError(
@@ -2180,20 +2247,11 @@ class ModelConfig:
         # Overriding with given generation config
         config.update(self.override_generation_config)
 
-        available_params = [
-            "repetition_penalty",
-            "presence_penalty",
-            "frequency_penalty",
-            "temperature",
-            "top_k",
-            "top_p",
-            "min_p",
-            "max_new_tokens",
-            "skip_special_tokens",
-        ]
-        if any(p in config for p in available_params):
+        if any(p in config for p in _GENERATION_CONFIG_SAMPLING_PARAMS):
             diff_sampling_param = {
-                p: config.get(p) for p in available_params if config.get(p) is not None
+                p: config.get(p)
+                for p in _GENERATION_CONFIG_SAMPLING_PARAMS
+                if config.get(p) is not None
             }
             # Huggingface definition of max_new_tokens is equivalent
             # to vLLM's max_tokens
@@ -2203,6 +2261,12 @@ class ModelConfig:
                 )
         else:
             diff_sampling_param = {}
+
+        default_max_tokens = self.override_generation_config.get(
+            "default_max_new_tokens"
+        )
+        if default_max_tokens is not None:
+            diff_sampling_param["max_tokens"] = default_max_tokens
 
         if diff_sampling_param and src != "vllm":
             logger.warning_once(

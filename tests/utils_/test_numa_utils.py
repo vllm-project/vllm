@@ -11,6 +11,7 @@ import pytest
 
 from vllm.config import ParallelConfig
 from vllm.config.utils import hash_config
+from vllm.platforms import current_platform
 from vllm.utils import numa_utils
 
 
@@ -651,6 +652,10 @@ def _patch_auto_numa(
     monkeypatch.setattr(numa_utils.Path, "read_text", read_text)
 
 
+@pytest.mark.skipif(
+    current_platform.is_xpu(),
+    reason="XPU forces shutdown_timeout > 0, so direct launch is not used",
+)
 def test_direct_launch_leaves_automatic_binding_to_manager(monkeypatch, tmp_path):
     from transformers import GPT2Config
 
