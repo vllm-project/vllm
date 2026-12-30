@@ -7,7 +7,7 @@ import os
 import time
 import uuid
 from abc import abstractmethod
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import accumulate
@@ -24,11 +24,14 @@ from vllm.v1.kv_offload.base import (
     KVCacheAccess,
     LoadStoreSpec,
     OffloadingWorker,
-    OffloadKey,
     TransferResult,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
-from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
+from vllm.v1.kv_offload.fs.common import (
+    FileLayout,
+    FSLoadStoreSpec,
+    StoreFile,
+)
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
 logger = init_logger(__name__)
@@ -81,19 +84,21 @@ class FSOffloadingWorker(OffloadingWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        file_layout: FileLayout,
         kv_caches: CanonicalKVCaches,
     ):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
+        self._file_layout = file_layout
         self._kv_caches = kv_caches
         self._transfers: dict[int, _Transfer] = {}
-        # A file is laid out like this worker's slot in a CPU row
+        # This worker's slot in a file is laid out like its slot in a CPU row
         # (SharedOffloadRegion.create_next_worker_view): each tensor's padded
         # pages, one tensor after another.
         self._tensor_offsets = list(
             accumulate(
                 (blocks_per_file * t.page_size_bytes for t in kv_caches.tensors),
-                initial=0,
+                initial=file_layout.slot_offset,
             )
         )
 
@@ -112,14 +117,17 @@ class FSOffloadingWorker(OffloadingWorker):
     @abstractmethod
     def submit_io(
         self,
-        file_ops: list[tuple[str, list[FileOp]]],
+        file_ops: Sequence[tuple[str | StoreFile, list[FileOp]]],
         is_store: bool,
         ready_event: torch.Event,
     ) -> list[IOCompletion]:
         """Submit a batch of per-file I/O operations.
 
         Args:
-            file_ops: list of (file_path, ops) pairs.
+            file_ops: list of (file, ops) pairs. A load gets file paths. A store
+                gets StoreFiles: on an I/O thread, call begin(). If it returns
+                True, write the ops to tmp_path, which exists already, and
+                call finish(), or discard() after a failure.
             is_store: True for device->file, False for file->device.
             ready_event: device data is not valid until this event
                 completes. Honor it with ready_event.synchronize() on an
@@ -145,9 +153,7 @@ class FSOffloadingWorker(OffloadingWorker):
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
     ) -> bool:
         assert isinstance(dst_spec, FSLoadStoreSpec)
-        completions, num_bytes = self._submit_io(
-            device_ptrs, dst_spec.keys, is_store=True
-        )
+        completions, num_bytes = self._submit_io(device_ptrs, dst_spec, is_store=True)
         self._transfers[job_id] = _Transfer(
             job_id=job_id,
             completions=completions,
@@ -164,9 +170,7 @@ class FSOffloadingWorker(OffloadingWorker):
         expedited: bool = False,
     ) -> bool:
         assert isinstance(src_spec, FSLoadStoreSpec)
-        completions, num_bytes = self._submit_io(
-            device_ptrs, src_spec.keys, is_store=False
-        )
+        completions, num_bytes = self._submit_io(device_ptrs, src_spec, is_store=False)
         self._transfers[job_id] = _Transfer(
             job_id=job_id,
             completions=completions,
@@ -243,10 +247,11 @@ class FSOffloadingWorker(OffloadingWorker):
     def _submit_io(
         self,
         device_ptrs: DevicePointers,
-        keys: list[OffloadKey],
+        spec: FSLoadStoreSpec,
         is_store: bool,
     ) -> tuple[list[IOCompletion], int]:
         """Build per-file ops from device pointers and delegate to submit_io."""
+        keys = spec.keys
         file_ops: list[tuple[str, list[FileOp]]] = []
         total_bytes = 0
         key_idx = 0
@@ -285,14 +290,18 @@ class FSOffloadingWorker(OffloadingWorker):
         assert key_idx == len(keys)
         ready_event = torch.Event()
         ready_event.record()
-        completions = self.submit_io(file_ops, is_store, ready_event)
-        return completions, total_bytes
+        if not is_store:
+            return self.submit_io(file_ops, False, ready_event), total_bytes
+        # Ranks that each write a whole file must not share its temp file.
+        store_id, layout = spec.store_id or uuid.uuid4().hex, self._file_layout
+        store_ops = [(StoreFile(path, store_id, layout), ops) for path, ops in file_ops]
+        return self.submit_io(store_ops, True, ready_event), total_bytes
 
 
 class ThreadPoolFSWorker(FSOffloadingWorker):
     """FSOffloadingWorker that dispatches per-file I/O to a thread pool.
 
-    Subclasses implement write_block / read_block for the actual I/O. Files
+    Subclasses implement write_ops / read_block for the actual I/O. Files
     must follow the FileOp sizes and offsets: after a failed read, a file that
     ends before the last byte its ops need is removed.
     """
@@ -301,6 +310,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        file_layout: FileLayout,
         kv_caches: CanonicalKVCaches,
         device: torch.device | None = None,
         max_io_threads: int = DEFAULT_MAX_THREADS,
@@ -309,6 +319,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
+            file_layout=file_layout,
             kv_caches=kv_caches,
         )
 
@@ -321,12 +332,24 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self._pool = ThreadPoolExecutor(max_workers=max_io_threads, initializer=_init)
 
     @abstractmethod
-    def write_block(self, file_path: str, ops: list[FileOp]) -> None:
-        """Write device data to a file."""
+    def write_ops(self, file_path: str, ops: list[FileOp]) -> None:
+        """Write device data to a file. Other ranks may write other parts of it
+        at the same time, so it can exist already and must not be truncated.
+        Raise on a short write: a load cannot notice it in a padded file."""
 
     @abstractmethod
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Read file data into device memory."""
+
+    def _store_block(self, file: StoreFile, ops: list[FileOp]) -> None:
+        if not file.begin():
+            return
+        try:
+            self.write_ops(file.tmp_path, ops)
+            file.finish()
+        except Exception:
+            file.discard()
+            raise
 
     def _load_block(self, file_path: str, ops: list[FileOp]) -> None:
         try:
@@ -354,26 +377,26 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
 
     def submit_io(
         self,
-        file_ops: list[tuple[str, list[FileOp]]],
+        file_ops: Sequence[tuple[str | StoreFile, list[FileOp]]],
         is_store: bool,
         ready_event: torch.Event,
     ) -> list[IOCompletion]:
-        io_fn = self.write_block if is_store else self._load_block
+        io_fn = self._store_block if is_store else self._load_block
 
         def _do_io(
             event: torch.Event,
             fn,
-            path: str,
+            file: str | StoreFile,
             ops: list[FileOp],
         ) -> FileTiming:
             event.synchronize()
             start = time.perf_counter()
-            fn(path, ops)
+            fn(file, ops)
             return FileTiming(start, time.perf_counter())
 
         return [
-            self._pool.submit(_do_io, ready_event, io_fn, path, ops)
-            for path, ops in file_ops
+            self._pool.submit(_do_io, ready_event, io_fn, file, ops)
+            for file, ops in file_ops
         ]
 
     def shutdown_dispatch(self) -> None:
@@ -407,6 +430,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        file_layout: FileLayout,
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
@@ -415,6 +439,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
+            file_layout=file_layout,
             kv_caches=kv_caches,
             device=device,
             max_io_threads=max_io_threads,
@@ -464,8 +489,8 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         finally:
             os.close(fd)
 
-    def _write(self, path: str, ops: list[FileOp]) -> None:
-        with self._open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY) as handle:
+    def write_ops(self, file_path: str, ops: list[FileOp]) -> None:
+        with self._open(file_path, os.O_CREAT | os.O_WRONLY) as handle:
             for op in ops:
                 ret = self.write_op(handle, op)
                 if ret != op.size_bytes:
@@ -490,7 +515,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         path = os.path.join(root_dir, f".direct_io_probe_{uuid.uuid4().hex}.tmp")
         with torch.accelerator.device_index(device.index):
             try:
-                self._write(path, ops)
+                self.write_ops(path, ops)
                 self.read_block(path, ops)
             except Exception as e:
                 raise RuntimeError(
@@ -502,34 +527,6 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
                 with contextlib.suppress(FileNotFoundError):
                     os.remove(path)
         logger.info("%s: direct path verified (compat disabled)", self.api_name)
-
-    def write_block(self, file_path: str, ops: list[FileOp]) -> None:
-        """Write to a temp file, then atomically rename it into place, so
-        readers never see a partially written file."""
-        # File names are content hashes: an existing file holds this block.
-        if os.path.exists(file_path):
-            return
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
-        try:
-            self._write(tmp_path, ops)
-            try:
-                os.replace(tmp_path, file_path)
-            except FileExistsError:
-                # Some shared filesystems fail the rename with EEXIST instead
-                # of replacing; another writer already published this block.
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_path)
-        except Exception:
-            try:
-                os.remove(tmp_path)
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_exc:
-                logger.warning(
-                    "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
-                )
-            raise
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         with self._open(file_path, os.O_RDONLY) as handle:

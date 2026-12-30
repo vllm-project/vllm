@@ -199,7 +199,15 @@ vllm serve <model> \
   }'
 ```
 
-Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
+Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model, parallel configuration and executor are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
+
+`FSOffloadingSpec` and the [`fs` secondary tier](#filesystem-fs) of `TieringOffloadingSpec` can load each other's files from the same `root_dir` if their engines:
+
+- use the same configuration, without `canonical_layout`
+- run on hosts with the same memory page size (otherwise, give them separate `root_dir`s)
+- have a world size of 1, or run on one host with the `mp` executor
+
+`FSOffloadingSpec` logs at startup if it writes one file per worker, which the `fs` tier doesn't find. It does so only if the last point doesn't hold, or if one worker's part of a chunk isn't a multiple of 4 KiB, which another `blocks_per_chunk` can change.
 
 For direct storage, `llm.reset_prefix_cache(reset_connector=True)` clears the in-memory index and ignores results from file lookups started before the reset, even for requests that continue afterward. Files remain on disk and can be found again.
 
@@ -603,7 +611,7 @@ Inside that subdirectory, blocks are sharded across hash-prefix subdirectories t
         <hash_hex>.bin        # full block hash (in hex)
 ```
 
-`config.json` records the run (block size, number of KV groups, etc.) and is written on first start. Each rank writes blocks under its own `_r<rank>` sibling directory, so multiple ranks can safely share the same `root_dir`.
+`config.json` records the run (block size, number of KV groups, etc.) and is written on first start. A block file holds the KV of all workers. `<rank>` is 0 unless each rank runs its own scheduler (`external_launcher`). `FSOffloadingSpec` uses the same files. If it writes one file per worker, they are in another directory, with one `_r<rank>` for each worker (see [Direct Storage Setup](#direct-storage-setup)).
 
 #### Cross-Process Sharing
 
