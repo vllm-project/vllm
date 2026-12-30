@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from functools import wraps
 from multiprocessing.process import BaseProcess
@@ -202,10 +203,15 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             super().check_health()
 
     @staticmethod
-    def _ensure_worker_termination(worker_procs: list[BaseProcess]):
+    def _ensure_worker_termination(
+        worker_procs: list[BaseProcess],
+        on_grace_timeout: Callable[[], None] | None = None,
+    ):
         # Dedicated workers can be inside locked CUDA calls. Destroy their
         # processes without restoring GPU memory or waiting for CUDA cleanup.
         # Reap within the outer process manager's shutdown window.
+        if on_grace_timeout is not None:
+            on_grace_timeout()
         for proc in worker_procs:
             if proc.is_alive():
                 proc.kill()

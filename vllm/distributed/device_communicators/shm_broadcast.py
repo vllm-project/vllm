@@ -11,7 +11,7 @@ import threading
 import time
 import weakref
 from collections.abc import Sized
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
 from pickle import PickleBuffer
@@ -76,6 +76,24 @@ SHM_READER_RECHECK_INTERVAL_MS = 5000
 # but libzmq still queues an internal command per notification until the socket
 # is polled, so a reader that never goes idle would grow without bound.
 SHM_NOTIFY_POLL_INTERVAL_S = 2.0
+# How long a shutting-down local reader waits for an already-signaled overflow
+# frame on local_socket before cancelling.
+SHM_OVERFLOW_SHUTDOWN_GRACE_S = 0.5
+
+
+def _make_cancel_pair(context: zmq.Context) -> tuple[zmq.Socket, zmq.Socket]:
+    cancel_path = get_open_zmq_inproc_path()
+    write_sock = context.socket(zmq.PAIR)
+    write_sock.bind(cancel_path)
+    read_sock = context.socket(zmq.PAIR)
+    read_sock.connect(cancel_path)
+    return write_sock, read_sock
+
+
+def _send_cancel(write_sock: zmq.Socket | None) -> None:
+    if write_sock is not None:
+        with suppress(zmq.Again, zmq.ZMQError):
+            write_sock.send(b"\x00", flags=zmq.NOBLOCK)
 
 
 from_bytes_big = functools.partial(int.from_bytes, byteorder="big")
@@ -165,11 +183,9 @@ class SpinCondition:
             self.local_notify_socket.connect(notify_address)
 
             # Readers require a process-local socket to poll for cancellation
-            cancel_path = get_open_zmq_inproc_path()
-            self.write_cancel_socket: zmq.Socket = context.socket(zmq.PAIR)
-            self.write_cancel_socket.bind(cancel_path)
-            self.read_cancel_socket: zmq.Socket = context.socket(zmq.PAIR)
-            self.read_cancel_socket.connect(cancel_path)
+            self.write_cancel_socket, self.read_cancel_socket = _make_cancel_pair(
+                context
+            )
 
             # Poller allows waiting on either `.notify()` or `.cancel()`
             self.poller = zmq.Poller()
@@ -204,7 +220,7 @@ class SpinCondition:
         # This is done from a monitor thread in the same process as the reader.
         if self.is_reader:
             logger.debug("Canceling waiting reads on SHM Buffer")
-            self.write_cancel_socket.send(b"\x00")
+            _send_cancel(self.write_cancel_socket)
 
     def wait(self, timeout_ms: int | None = None) -> None:
         """Wait for data on the shared memory buffer.
@@ -587,6 +603,9 @@ class MessageQueue:
         # rank does not matter for remote readers
         self._is_remote_reader = False
         self._pending_overflow = False
+        self._overflow_grace_deadline: float | None = None
+        self._read_cancel_socket: zmq.Socket | None = None
+        self._write_cancel_socket: zmq.Socket | None = None
 
         self.handle = Handle(
             local_reader_ranks=local_reader_ranks,
@@ -607,7 +626,12 @@ class MessageQueue:
         # pyzmq's Context.__del__ can block forever in term() when the context
         # and its sockets are collected in the same GC cycle, so the finalizer
         # keeps them alive and closes the sockets before terminating.
-        sockets = [self.local_socket, self.remote_socket]
+        sockets = [
+            self.local_socket,
+            self.remote_socket,
+            self._write_cancel_socket,
+            self._read_cancel_socket if self._spin_condition is None else None,
+        ]
         if self._spin_condition is not None:
             sockets += [
                 self._spin_condition.local_notify_socket,
@@ -667,6 +691,8 @@ class MessageQueue:
             self._spin_condition = SpinCondition(
                 is_reader=True, context=context, notify_address=handle.local_notify_addr
             )
+            self._read_cancel_socket = self._spin_condition.read_cancel_socket
+            self._write_cancel_socket = None
         else:
             self.buffer = None
             self.current_idx = -1
@@ -683,12 +709,68 @@ class MessageQueue:
             socket_addr = handle.remote_subscribe_addr
             logger.debug("Connecting to %s", socket_addr)
             self.remote_socket.connect(socket_addr)
+            self._write_cancel_socket, self._read_cancel_socket = _make_cancel_pair(
+                context
+            )
             self._spin_condition = None
 
         self.shutting_down = False
         self._pending_overflow = False
+        self._overflow_grace_deadline = None
         self._close_zmq_on_collect(context)
         return self
+
+    def _overflow_shutdown_deadline(self, now: float | None = None) -> float:
+        if self._overflow_grace_deadline is None:
+            if now is None:
+                now = time.monotonic()
+            self._overflow_grace_deadline = now + SHM_OVERFLOW_SHUTDOWN_GRACE_S
+        return self._overflow_grace_deadline
+
+    def _poll_until_readable(
+        self,
+        socket: zmq.Socket,
+        timeout: float | None = None,
+        *,
+        pending_overflow: bool = False,
+    ) -> None:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        cancel_socket = self._read_cancel_socket
+        poller: zmq.Poller | None = None
+        while True:
+            shutting_down = self.shutting_down
+            if socket.poll(timeout=0):
+                return
+            now = time.monotonic()
+            next_deadline = deadline
+            if shutting_down:
+                if not pending_overflow:
+                    raise RuntimeError("cancelled")
+                grace_deadline = self._overflow_shutdown_deadline(now)
+                if now >= grace_deadline:
+                    self._pending_overflow = False
+                    self._overflow_grace_deadline = None
+                    raise RuntimeError("cancelled")
+                next_deadline = (
+                    grace_deadline
+                    if next_deadline is None
+                    else min(next_deadline, grace_deadline)
+                )
+            if deadline is not None and now >= deadline:
+                raise TimeoutError
+            wait_ms = (
+                None
+                if next_deadline is None
+                else max(0, int((next_deadline - now) * 1000))
+            )
+            if cancel_socket is not None and not shutting_down:
+                if poller is None:
+                    poller = zmq.Poller()
+                    poller.register(socket, zmq.POLLIN)
+                    poller.register(cancel_socket, zmq.POLLIN)
+                poller.poll(timeout=wait_ms)
+            else:
+                socket.poll(timeout=wait_ms)
 
     def wait_until_ready(self):
         """This is a collective operation. All processes (including the
@@ -716,12 +798,12 @@ class MessageQueue:
                 self.remote_socket.send(b"READY")
         elif self._is_local_reader:
             # wait for the writer to send a message
-            recv = self.local_socket.recv()
-            assert recv == b"READY"
+            self._poll_until_readable(self.local_socket)
+            assert self.local_socket.recv() == b"READY"
         elif self._is_remote_reader:
             # wait for the writer to send a message
-            recv = self.remote_socket.recv()
-            assert recv == b"READY"
+            self._poll_until_readable(self.remote_socket)
+            assert self.remote_socket.recv() == b"READY"
 
     def shutdown(self):
         """If this is an idle reader, wakes it up so it can clean up and shut
@@ -729,6 +811,8 @@ class MessageQueue:
         self.shutting_down = True
         if self._spin_condition is not None:
             self._spin_condition.cancel()
+        else:
+            _send_cancel(self._write_cancel_socket)
 
     @contextmanager
     def acquire_write(self, timeout: float | None = None):
@@ -744,10 +828,12 @@ class MessageQueue:
                     written_flag = metadata_buffer[0]
                     return not (written_flag and read_count != self.buffer.n_reader)
 
-                if SPINLOOP_EXT_ENABLED and not check():
+                if SPINLOOP_EXT_ENABLED and not self.shutting_down and not check():
                     spinloop(metadata_buffer, check, timeout=SPINLOOP_TIMEOUT_SECONDS)
 
                 if not check():
+                    if self.shutting_down:
+                        raise RuntimeError("cancelled")
                     # this block is written and not read by all readers
                     # for writers, `self.current_idx` is the next block to write
                     # if this block is not ready to write,
@@ -853,15 +939,18 @@ class MessageQueue:
         def check_readable() -> bool:
             return self._is_readable(metadata_buffer)
 
-        if SPINLOOP_EXT_ENABLED and not check_readable():
+        if SPINLOOP_EXT_ENABLED and not self.shutting_down and not check_readable():
             spinloop(
                 metadata_buffer[0 : self.local_reader_rank + 1],
                 check_readable,
                 timeout=SPINLOOP_TIMEOUT_SECONDS,
             )
 
+        shutting_down = self.shutting_down
         if check_readable():
             return True
+        if shutting_down:
+            raise RuntimeError("cancelled")
 
         # this block is either
         # (1) not written
@@ -872,7 +961,10 @@ class MessageQueue:
         # we need to wait until it is written
         self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
 
-        if self.shutting_down:
+        shutting_down = self.shutting_down
+        if check_readable():
+            return True
+        if shutting_down:
             raise RuntimeError("cancelled")
 
         # if we wait for a long time, log a message
@@ -889,17 +981,29 @@ class MessageQueue:
 
     def readable(self) -> bool:
         """Non-blocking check for whether a message is ready to be dequeued.
-        Raises RuntimeError if the queue has been shut down."""
-        if self.shutting_down:
-            raise RuntimeError("cancelled")
+        Raises RuntimeError if the queue has been shut down with no unread
+        messages."""
+        shutting_down = self.shutting_down
         if self._is_local_reader:
             if self._pending_overflow:
-                return bool(self.local_socket.poll(timeout=0))
+                if self.local_socket.poll(timeout=0):
+                    return True
+                if shutting_down and (
+                    time.monotonic() >= self._overflow_shutdown_deadline()
+                ):
+                    self._pending_overflow = False
+                    self._overflow_grace_deadline = None
+                    raise RuntimeError("cancelled")
+                return False
             with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
-                return self._is_readable(metadata_buffer)
-        if self._is_remote_reader:
-            return bool(self.remote_socket.poll(timeout=0))
-        raise RuntimeError("Only readers can check readability")
+                is_ready = self._is_readable(metadata_buffer)
+        elif self._is_remote_reader:
+            is_ready = bool(self.remote_socket.poll(timeout=0))
+        else:
+            raise RuntimeError("Only readers can check readability")
+        if not is_ready and shutting_down:
+            raise RuntimeError("cancelled")
+        return is_ready
 
     def spin_until_readable(self, pending: Sized, deadline: float) -> None:
         """Spin until a message is ready to be dequeued, `pending` is non-empty or
@@ -920,6 +1024,8 @@ class MessageQueue:
             while not pending and monotonic() < deadline:
                 memory_fence()
                 if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
+                    return
+                if self.shutting_down:
                     return
                 sched_yield()
 
@@ -1050,10 +1156,15 @@ class MessageQueue:
                 if overflow:
                     self._pending_overflow = True
             if self._pending_overflow:
-                obj = MessageQueue.recv(self.local_socket, timeout)
+                self._poll_until_readable(
+                    self.local_socket, timeout, pending_overflow=True
+                )
+                obj = self.recv(self.local_socket, timeout=0)
                 self._pending_overflow = False
+                self._overflow_grace_deadline = None
         elif self._is_remote_reader:
-            obj = MessageQueue.recv(self.remote_socket, timeout)
+            self._poll_until_readable(self.remote_socket, timeout)
+            obj = self.recv(self.remote_socket, timeout=0)
         else:
             raise RuntimeError("Only readers can dequeue")
         return obj

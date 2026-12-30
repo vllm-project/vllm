@@ -758,6 +758,179 @@ def test_readable_reports_pending_message_without_consuming():
         reader.shutdown()
 
 
+@pytest.mark.parametrize(
+    "mode",
+    ["before_shutdown", "committed_during_wait", "overflow", "remote"],
+)
+def test_shutdown_drains_unread_messages_before_cancelling(mode: str):
+    """A reader whose queue is shut down after messages were already committed
+    must observe and dequeue those messages before raising cancelled, so
+    lagging TP ranks drain the same final RPC prefix as faster peers."""
+    is_remote = mode == "remote"
+    max_chunk_bytes = 4096 if mode == "overflow" else 1024 * 1024
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=0 if is_remote else 1,
+        max_chunk_bytes=max_chunk_bytes,
+        max_chunks=4,
+        connect_ip="127.0.0.1" if is_remote else None,
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    payload: Any = b"x" * 8192 if mode == "overflow" else f"msg-{mode}"
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+
+        if mode == "committed_during_wait":
+            entered_wait = threading.Event()
+            release_wait = threading.Event()
+            orig_wait = reader._spin_condition.wait
+
+            def gated_wait(timeout_ms: int | None = None) -> None:
+                if not entered_wait.is_set():
+                    entered_wait.set()
+                    assert release_wait.wait(timeout=5)
+                    return
+                orig_wait(timeout_ms=timeout_ms)
+
+            result: list[Any] = []
+            errors: list[BaseException] = []
+
+            def run_dequeue() -> None:
+                try:
+                    result.append(reader.dequeue(indefinite=True))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            with mock.patch.object(
+                reader._spin_condition, "wait", side_effect=gated_wait
+            ):
+                t = threading.Thread(target=run_dequeue, daemon=True)
+                t.start()
+                assert entered_wait.wait(timeout=5)
+                writer.enqueue(payload)
+                reader.shutdown()
+                release_wait.set()
+                t.join(timeout=5)
+                assert not t.is_alive()
+            assert not errors, errors
+            assert result == [payload]
+        else:
+            writer.enqueue(payload)
+            if is_remote:
+                deadline = time.monotonic() + 5.0
+                while not reader.readable():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.005)
+            reader.shutdown()
+            assert reader.readable() is True
+            assert reader.dequeue(indefinite=True) == payload
+
+        with pytest.raises(RuntimeError, match="cancelled"):
+            reader.readable()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            reader.dequeue(indefinite=True)
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
+def test_shutdown_unblocks_waiting_readers_and_abandoned_overflow():
+    """Verify shutdown() wakes blocked wait_until_ready() and remote dequeue()
+    calls, and cancels abandoned _pending_overflow states after grace expiry."""
+    orig_poller = shm_broadcast.zmq.Poller
+
+    def _assert_shutdown_cancels_blocked_call(reader_mq: MessageQueue, fn: Any) -> None:
+        poll_entered = threading.Event()
+        errors: list[BaseException] = []
+
+        class _SignalingPoller(orig_poller):
+            def poll(self, timeout=None):
+                poll_entered.set()
+                return super().poll(timeout)
+
+        def run_blocked() -> None:
+            try:
+                fn()
+            except BaseException as exc:
+                errors.append(exc)
+
+        with mock.patch.object(shm_broadcast.zmq, "Poller", _SignalingPoller):
+            t = threading.Thread(target=run_blocked, daemon=True)
+            t.start()
+            assert poll_entered.wait(timeout=5)
+            reader_mq.shutdown()
+            t.join(timeout=5)
+            assert not t.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+        assert "cancelled" in str(errors[0])
+
+    for is_remote in (False, True):
+        writer = MessageQueue(
+            n_reader=1,
+            n_local_reader=0 if is_remote else 1,
+            max_chunk_bytes=4096,
+            max_chunks=2,
+            connect_ip="127.0.0.1" if is_remote else None,
+        )
+        reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+        try:
+            _assert_shutdown_cancels_blocked_call(reader, reader.wait_until_ready)
+        finally:
+            writer.shutdown()
+            reader.shutdown()
+
+    # Remote reader already ready and blocked in dequeue(indefinite=True).
+    remote_writer = MessageQueue(
+        n_reader=1, n_local_reader=0, connect_ip="127.0.0.1", max_chunks=2
+    )
+    remote_reader = MessageQueue.create_from_handle(
+        remote_writer.export_handle(), rank=0
+    )
+    try:
+        remote_writer.wait_until_ready()
+        remote_reader.wait_until_ready()
+        _assert_shutdown_cancels_blocked_call(
+            remote_reader, lambda: remote_reader.dequeue(indefinite=True)
+        )
+    finally:
+        remote_writer.shutdown()
+        remote_reader.shutdown()
+
+    # Abandoned overflow (writer wrote buf[0] = 1 into SHM without sending
+    # multipart socket payload): both readable() and dequeue() cancel after grace.
+    for check_readable in (False, True):
+        ovf_writer = MessageQueue(
+            n_reader=1, n_local_reader=1, max_chunk_bytes=4096, max_chunks=2
+        )
+        ovf_reader = MessageQueue.create_from_handle(ovf_writer.export_handle(), rank=0)
+        try:
+            ovf_writer.wait_until_ready()
+            ovf_reader.wait_until_ready()
+            with mock.patch.object(
+                shm_broadcast, "SHM_OVERFLOW_SHUTDOWN_GRACE_S", 0.04
+            ):
+                with ovf_writer.acquire_write(timeout=1.0) as buf:
+                    buf[0] = 1
+                if check_readable:
+                    with pytest.raises(TimeoutError):
+                        ovf_reader.dequeue(timeout=0.0)
+                    ovf_reader.shutdown()
+                    assert ovf_reader.readable() is False
+                    deadline = time.monotonic() + 2.0
+                    with pytest.raises(RuntimeError, match="cancelled"):
+                        while time.monotonic() < deadline:
+                            ovf_reader.readable()
+                            time.sleep(0.005)
+                else:
+                    ovf_reader.shutdown()
+                    with pytest.raises(RuntimeError, match="cancelled"):
+                        ovf_reader.dequeue(indefinite=True)
+        finally:
+            ovf_writer.shutdown()
+            ovf_reader.shutdown()
+
+
 def test_spin_until_readable_returns_on_each_condition():
     writer = MessageQueue(
         n_reader=1,

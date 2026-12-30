@@ -1,17 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import multiprocessing
+import os
+import queue
+import signal
+import sys
 import threading
+import time
 import weakref
 from collections import deque
+from contextlib import contextmanager, suppress
+from multiprocessing import shared_memory
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
+from tests.config_utils import create_test_vllm_config
+from vllm.config import DeviceConfig, ParallelConfig
+from vllm.platforms import current_platform
+from vllm.v1.executor.multiproc_executor import (
+    MultiprocExecutor,
+    WorkerProc,
+    _WorkerShutdownState,
+)
 from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.worker.worker_base import WorkerBase
 
 
 class _ExitWorkerLoop(RuntimeError):
@@ -193,6 +210,8 @@ def test_collective_rpc_discards_stale_failure_and_timeout_replies():
     worker_mqs: list[deque[Any]] = [deque(), deque()]
 
     class _FakeMQ:
+        shutting_down = False
+
         def __init__(self, idx: int):
             self.idx = idx
             self.fail_next_timeout = False
@@ -276,6 +295,8 @@ def test_collective_rpc_poll_discards_stale_without_blocking():
     worker_mqs: list[deque[Any]] = [deque(), deque()]
 
     class _PollFakeMQ:
+        shutting_down = False
+
         def __init__(self, idx: int):
             self.idx = idx
 
@@ -456,6 +477,8 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
     state = {"fail_rank0": True, "delay_rank1": False}
 
     class _PollFakeMQ:
+        shutting_down = False
+
         def __init__(self, rank: int) -> None:
             self._q = worker_mqs[rank]
 
@@ -573,19 +596,17 @@ def test_monitor_death_pipe_dump_on_termination_only_when_enabled(dump_on_termin
     worker_proc: Any = WorkerProc.__new__(WorkerProc)
     worker_proc.rpc_broadcast_mq = _TrackingQueue(log, done)
     worker_proc.worker_response_mq = _TrackingQueue(log, done)
-    shutdown_requested = threading.Event()
+    shutdown_state = _WorkerShutdownState(dump_on_termination=dump_on_termination)
     watchdog = MagicMock()
 
     with patch(
         "vllm.v1.executor.multiproc_executor.get_watch_dog",
         return_value=watchdog,
     ):
-        worker_proc.monitor_death_pipe(
-            _DeadDeathPipe(), shutdown_requested, dump_on_termination
-        )
+        worker_proc.monitor_death_pipe(_DeadDeathPipe(), shutdown_state)
         assert done.wait(timeout=5), "worker queues were not shut down"
 
-    assert shutdown_requested.is_set()
+    assert shutdown_state.shutdown_requested
     assert log == [worker_proc.rpc_broadcast_mq, worker_proc.worker_response_mq]
     if dump_on_termination:
         watchdog.handle_failure.assert_called_once_with("shutdown")
@@ -597,11 +618,354 @@ def test_monitor_death_pipe_without_pipe_does_nothing():
     worker_proc: Any = WorkerProc.__new__(WorkerProc)
     worker_proc.rpc_broadcast_mq = MagicMock()
     worker_proc.worker_response_mq = MagicMock()
-    shutdown_requested = threading.Event()
+    shutdown_state = _WorkerShutdownState(dump_on_termination=True)
 
     with patch("vllm.v1.executor.multiproc_executor.get_watch_dog") as get_watch_dog:
-        worker_proc.monitor_death_pipe(None, shutdown_requested, True)
+        worker_proc.monitor_death_pipe(None, shutdown_state)
 
     get_watch_dog.assert_not_called()
-    assert not shutdown_requested.is_set()
+    assert not shutdown_state.shutdown_requested
     worker_proc.rpc_broadcast_mq.shutdown.assert_not_called()
+
+
+class _RecordingWatchDog:
+    def __init__(self) -> None:
+        self.failures: list[str] = []
+
+    def feed(self) -> None:
+        return
+
+    @contextmanager
+    def disable(self):
+        yield
+
+    def handle_failure(self, reason: str) -> None:
+        self.failures.append(reason)
+
+
+def test_worker_signal_handler_defers_and_escalates_on_death_pipe_eof():
+    """Verify WorkerProc dumps before SystemExit during startup, defers group
+    signals across pre-shutdown and Phase-1 drain, and self-delivers a deferred
+    signal when death_pipe reaches EOF."""
+    startup_watchdog = _RecordingWatchDog()
+    startup_state = _WorkerShutdownState(dump_on_termination=True)
+    with (
+        patch(
+            "vllm.v1.executor.multiproc_executor.get_watch_dog",
+            return_value=startup_watchdog,
+        ),
+        pytest.raises(SystemExit),
+    ):
+        startup_state.handle_signal(signal.SIGTERM, None)
+    assert startup_state.teardown_started and startup_state.shutdown_requested
+    assert startup_watchdog.failures == ["SIGTERM"]
+
+    done = threading.Event()
+    escalated = threading.Event()
+    killed_signals: list[tuple[int, int]] = []
+    log: list[Any] = []
+    worker_proc: Any = WorkerProc.__new__(WorkerProc)
+    worker_proc.rpc_broadcast_mq = _TrackingQueue(log, done)
+    worker_proc.worker_response_mq = _TrackingQueue(log, done)
+    state = _WorkerShutdownState(
+        defer_signals_to_executor=True, dump_on_termination=True
+    )
+    watchdog = _RecordingWatchDog()
+    death_reader, death_writer = multiprocessing.Pipe(duplex=False)
+
+    def fake_kill(pid: int, signum: int) -> None:
+        killed_signals.append((pid, signum))
+        escalated.set()
+
+    try:
+        with (
+            patch(
+                "vllm.v1.executor.multiproc_executor.get_watch_dog",
+                return_value=watchdog,
+            ),
+            patch("vllm.v1.executor.multiproc_executor.os.kill", side_effect=fake_kill),
+        ):
+            worker_proc.monitor_death_pipe(death_reader, state)
+
+            # Deferred group SIGTERM dumps live stack once without exiting;
+            # subsequent SIGINT keeps SIGTERM sticky as deferred_signum.
+            state.handle_signal(signal.SIGTERM, None)
+            state.handle_signal(signal.SIGINT, None)
+            assert not state.shutdown_requested and not state.teardown_started
+            assert state.deferred_signum == signal.SIGTERM
+            assert watchdog.failures == ["SIGTERM"]
+
+            # Phase 1 sentinel shuts down queues without re-dumping or escalating.
+            death_writer.send(True)
+            assert done.wait(timeout=5)
+            assert state.shutdown_requested and not state.parent_exited
+            assert watchdog.failures == ["SIGTERM"]
+            assert killed_signals == []
+
+            # Phase 2 / parent exit (EOFError): sets parent_exited and escalates
+            # the previously deferred SIGTERM.
+            death_writer.close()
+            assert escalated.wait(timeout=5)
+            assert state.parent_exited
+            assert killed_signals == [(os.getpid(), signal.SIGTERM)]
+
+            with pytest.raises(SystemExit):
+                state.handle_signal(signal.SIGTERM, None)
+            assert state.teardown_started
+            state.handle_signal(signal.SIGTERM, None)
+    finally:
+        with suppress(OSError):
+            death_writer.close()
+        with suppress(OSError):
+            death_reader.close()
+
+
+def test_enqueue_output_reraises_steady_state_runtime_error():
+    """Steady-state RuntimeErrors during response enqueue must propagate; only
+    RuntimeErrors concurrent with response_mq.shutting_down are suppressed."""
+    worker_proc: Any = WorkerProc.__new__(WorkerProc)
+
+    class _FakeResponseMQ:
+        def __init__(self, flip_shutting_down: bool) -> None:
+            self.shutting_down = False
+            self._flip = flip_shutting_down
+
+        def enqueue(self, obj: Any) -> None:
+            if self._flip:
+                self.shutting_down = True
+                raise RuntimeError("cancelled")
+            raise RuntimeError("arena overflow")
+
+    worker_proc.worker_response_mq = _FakeResponseMQ(flip_shutting_down=False)
+    with pytest.raises(RuntimeError, match="arena overflow"):
+        worker_proc.enqueue_output({"ok": True}, call_id=3)
+
+    worker_proc.worker_response_mq = _FakeResponseMQ(flip_shutting_down=True)
+    worker_proc.enqueue_output({"ok": True}, call_id=4)
+
+
+class _CollectiveStreamWorker(WorkerBase):
+    """Lightweight worker modelling an asynchronous device stream with an
+    unbounded cross-rank collective kernel and a synchronizing shutdown()."""
+
+    def init_device(self) -> None:
+        self._shm: shared_memory.SharedMemory | None = None
+        self._stream_tasks: queue.Queue[Any] = queue.Queue()
+        self._stream_thread = threading.Thread(
+            target=self._stream_loop,
+            daemon=True,
+            name=f"FakeDeviceStream-{self.rank}",
+        )
+        self._stream_thread.start()
+
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        return
+
+    def _attach_shm(self, shm_name: str) -> shared_memory.SharedMemory:
+        if self._shm is None:
+            with patch(
+                "multiprocessing.resource_tracker.register",
+                lambda *args, **kwargs: None,
+            ):
+                self._shm = shared_memory.SharedMemory(name=shm_name)
+        return self._shm
+
+    def _stream_loop(self) -> None:
+        while (task := self._stream_tasks.get()) is not None:
+            task()
+
+    def gate_lagging_rank(self, shm_name: str, lagging_rank: int) -> int:
+        shm = self._attach_shm(shm_name)
+        assert shm.buf is not None
+        if self.rank == lagging_rank:
+            handler = signal.getsignal(signal.SIGTERM)
+            shutdown_state = getattr(handler, "__self__", None)
+            owner = next(
+                (o for o in gc.get_objects() if type(o) is WorkerProc),
+                None,
+            )
+            shm.buf[6] = 1
+            while shm.buf[7] == 0:
+                if getattr(shutdown_state, "deferred_signum", 0) == signal.SIGTERM:
+                    shm.buf[8] = 1
+                if (
+                    owner is not None
+                    and owner.rpc_broadcast_mq is not None
+                    and owner.rpc_broadcast_mq.shutting_down
+                ):
+                    shm.buf[9] = 1
+                time.sleep(0.001)
+        return self.rank
+
+    def run_collective_step(self, shm_name: str, world_size: int) -> int:
+        shm = self._attach_shm(shm_name)
+        assert shm.buf is not None
+        shm.buf[self.rank] = 1
+
+        def collective_kernel() -> None:
+            assert shm.buf is not None
+            while any(shm.buf[r] == 0 for r in range(world_size)):
+                time.sleep(0.001)
+            shm.buf[world_size + self.rank] = 1
+
+        self._stream_tasks.put(collective_kernel)
+        return self.rank
+
+    def shutdown(self) -> None:
+        if hasattr(self, "_stream_thread"):
+            self._stream_tasks.put(None)
+            self._stream_thread.join()
+        if getattr(self, "_shm", None) is not None:
+            assert self._shm is not None and self._shm.buf is not None
+            world_size = self.parallel_config.world_size
+            self._shm.buf[2 * world_size + self.rank] = 1
+            self._shm.close()
+            self._shm = None
+
+
+def _run_pg_sigterm_session(
+    shm_name: str,
+    await_rpc_before_shutdown: bool,
+    result_conn: Any,
+) -> None:
+    os.setsid()
+    os.environ["VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"] = "15"
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)
+
+    with patch(
+        "multiprocessing.resource_tracker.register",
+        lambda *args, **kwargs: None,
+    ):
+        shm = shared_memory.SharedMemory(name=shm_name)
+
+    vllm_config = create_test_vllm_config(
+        device_config=DeviceConfig(device=current_platform.device_type or "cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            distributed_executor_backend="mp",
+            worker_cls=f"{__name__}._CollectiveStreamWorker",
+        ),
+    )
+    executor = MultiprocExecutor(vllm_config, monitor_workers=True)
+    try:
+        w0, w1 = executor.workers
+        assert shm.buf is not None
+
+        gate_fut = executor.collective_rpc(
+            "gate_lagging_rank",
+            args=(shm_name, 1),
+            non_block=True,
+            unique_reply_rank=0,
+            timeout=15.0,
+        )
+        gate_fut.result()
+        deadline = time.monotonic() + 10.0
+        while shm.buf[6] == 0:
+            assert time.monotonic() < deadline, "rank 1 did not enter gate"
+            time.sleep(0.002)
+
+        fut = executor.collective_rpc(
+            "run_collective_step",
+            args=(shm_name, 2),
+            non_block=True,
+            unique_reply_rank=None if await_rpc_before_shutdown else 0,
+            timeout=15.0,
+        )
+        deadline = time.monotonic() + 10.0
+        while shm.buf[0] == 0:
+            assert time.monotonic() < deadline, "rank 0 did not queue step"
+            time.sleep(0.002)
+
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+        deadline = time.monotonic() + 10.0
+        while shm.buf[8] == 0:
+            assert time.monotonic() < deadline, "rank 1 did not observe SIGTERM"
+            time.sleep(0.002)
+
+        rpc_error: str | None = None
+        if await_rpc_before_shutdown:
+            shm.buf[7] = 1
+            try:
+                fut.result()
+            except Exception as exc:
+                rpc_error = f"{type(exc).__name__}: {exc}"
+            executor.shutdown()
+        else:
+            try:
+                fut.result()
+            except Exception as exc:
+                rpc_error = f"{type(exc).__name__}: {exc}"
+            shutdown_thread = threading.Thread(target=executor.shutdown)
+            shutdown_thread.start()
+            deadline = time.monotonic() + 10.0
+            while shm.buf[9] == 0:
+                assert time.monotonic() < deadline, "rank 1 queues did not shut down"
+                time.sleep(0.002)
+            shm.buf[7] = 1
+            shutdown_thread.join(timeout=15.0)
+            assert not shutdown_thread.is_alive(), "executor.shutdown() timed out"
+
+        w0.proc.join(timeout=2.0)
+        w1.proc.join(timeout=2.0)
+        result_conn.send(
+            {
+                "exitcodes": [w0.proc.exitcode, w1.proc.exitcode],
+                "launched": [int(shm.buf[0]), int(shm.buf[1])],
+                "completed": [int(shm.buf[2]), int(shm.buf[3])],
+                "shutdown_clean": [int(shm.buf[4]), int(shm.buf[5])],
+                "rpc_error": rpc_error,
+            }
+        )
+    finally:
+        with suppress(Exception):
+            executor.shutdown()
+        shm.close()
+        result_conn.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+@pytest.mark.parametrize("await_rpc_before_shutdown", [True, False])
+def test_process_group_sigterm_completes_inflight_collective_rpc(
+    await_rpc_before_shutdown: bool,
+) -> None:
+    """Regression test for #75114: SIGTERM sent to the whole process group while
+    one TP rank lags behind must not abort that rank mid-step and leave peer
+    ranks stuck in synchronize() during shutdown."""
+    shm = shared_memory.SharedMemory(create=True, size=10)
+    proc: Any = None
+    recv_conn: Any = None
+    try:
+        assert shm.buf is not None
+        shm.buf[:10] = b"\x00" * 10
+        ctx = multiprocessing.get_context("spawn")
+        recv_conn, send_conn = ctx.Pipe(duplex=False)
+        proc = ctx.Process(
+            target=_run_pg_sigterm_session,
+            args=(shm.name, await_rpc_before_shutdown, send_conn),
+        )
+        proc.start()
+        send_conn.close()
+        proc.join(timeout=45)
+        if proc.is_alive():
+            assert proc.pid is not None
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.kill()
+            proc.join()
+            pytest.fail("Session leader hung during process-group SIGTERM shutdown")
+        assert proc.exitcode == 0
+        assert recv_conn.poll(timeout=1)
+        summary = recv_conn.recv()
+        assert summary["rpc_error"] is None
+        assert summary["launched"] == [1, 1], summary
+        assert summary["completed"] == [1, 1], summary
+        assert summary["shutdown_clean"] == [1, 1], summary
+        assert summary["exitcodes"] == [0, 0], summary
+    finally:
+        if proc is not None and proc.pid is not None:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        if recv_conn is not None:
+            recv_conn.close()
+        shm.close()
+        shm.unlink()
