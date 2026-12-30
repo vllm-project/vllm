@@ -191,6 +191,24 @@ def _as_window_blocks(
     return meta
 
 
+def _continues_run(last: _OffloadEventMetadata, meta: _OffloadEventMetadata) -> bool:
+    """Whether the event that ends with `last` can also describe `meta`.
+
+    Only for chunks of one block: a larger chunk is found by its last hash
+    alone, so it keeps an event of its own. State checkpoints and window blocks
+    carry no tokens and stay apart too.
+    """
+    return (
+        len(last.block_hashes) == len(meta.block_hashes) == 1
+        and meta.parent_block_hash == last.block_hashes[0]
+        and bool(last.token_ids and meta.token_ids)
+        and meta.block_size == last.block_size
+        and meta.group_idx == last.group_idx
+        and meta.lora_name == last.lora_name
+        and meta.extra_keys is None
+    )
+
+
 class OffloadingEventsTracker:
     """Builds complete stores from request context and expands removals.
 
@@ -615,6 +633,7 @@ class OffloadingEventsTracker:
             assert len(positions) == len(event.keys), (
                 "OffloadingEvent.positions length must match keys length"
             )
+        run: list[_OffloadEventMetadata] = []
         for idx, key in enumerate(event.keys):
             meta = self._pending_event_metadata.get(key)
             captured = (
@@ -637,6 +656,9 @@ class OffloadingEventsTracker:
                     self._pending_event_metadata[key] = meta
             if meta is not None and event.removal_expected:
                 meta.active_residencies |= residency_bit
+            if run and (meta is None or not _continues_run(run[-1], meta)):
+                yield self._stored_event(run, event, locality)
+                run = []
             if meta is None:
                 if self.self_describing_enabled:
                     # Expected for unsupported shapes; warn once only.
@@ -652,34 +674,49 @@ class OffloadingEventsTracker:
                 )
                 continue
 
-            yield BlockStored(
-                block_hashes=list(
-                    maybe_convert_block_hash(h) for h in meta.block_hashes
-                ),
-                parent_block_hash=(
-                    maybe_convert_block_hash(meta.parent_block_hash)
-                    if meta.parent_block_hash is not None
-                    else None
-                ),
-                token_ids=list(meta.token_ids),
-                lookahead_token_ids=(
-                    [list(tokens) for tokens in meta.lookahead_token_ids]
-                    if meta.lookahead_token_ids is not None
-                    else None
-                ),
-                block_size=meta.block_size,
-                lora_id=meta.lora_id,
-                medium=_MEDIUM_TO_EVENT_STR[event.medium],
-                lora_name=meta.lora_name,
-                extra_keys=to_event_extra_keys(meta.extra_keys),
-                group_idx=meta.group_idx,
-                kv_cache_spec_kind=meta.kv_cache_spec.kv_cache_spec_kind,
-                kv_cache_spec_sliding_window=(
-                    meta.kv_cache_spec.kv_cache_spec_sliding_window
-                ),
-                locality=locality,
-                ownership=event.ownership,
-            )
+            run.append(meta)
+        if run:
+            yield self._stored_event(run, event, locality)
+
+    def _stored_event(
+        self,
+        run: list[_OffloadEventMetadata],
+        event: OffloadingEvent,
+        locality: str | None,
+    ) -> BlockStored:
+        """One event for chunks that follow each other (see `_continues_run`)."""
+        first = run[0]
+        lookahead_token_ids = None
+        if first.lookahead_token_ids is not None:
+            lookahead_token_ids = [
+                list(tokens)
+                for meta in run
+                for tokens in meta.lookahead_token_ids or ()
+            ]
+        return BlockStored(
+            block_hashes=[
+                maybe_convert_block_hash(h) for meta in run for h in meta.block_hashes
+            ],
+            parent_block_hash=(
+                maybe_convert_block_hash(first.parent_block_hash)
+                if first.parent_block_hash is not None
+                else None
+            ),
+            token_ids=[token for meta in run for token in meta.token_ids],
+            lookahead_token_ids=lookahead_token_ids,
+            block_size=first.block_size,
+            lora_id=first.lora_id,
+            medium=_MEDIUM_TO_EVENT_STR[event.medium],
+            lora_name=first.lora_name,
+            extra_keys=to_event_extra_keys(first.extra_keys),
+            group_idx=first.group_idx,
+            kv_cache_spec_kind=first.kv_cache_spec.kv_cache_spec_kind,
+            kv_cache_spec_sliding_window=(
+                first.kv_cache_spec.kv_cache_spec_sliding_window
+            ),
+            locality=locality,
+            ownership=event.ownership,
+        )
 
     def _take_removed_event(self, event: OffloadingEvent) -> Iterable[KVCacheEvent]:
         # Keep group_idx unambiguous if a manager batch spans groups.

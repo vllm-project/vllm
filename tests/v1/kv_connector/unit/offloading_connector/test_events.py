@@ -735,21 +735,19 @@ def test_take_events_publishes_routable_block_stored():
     )
     keys = _record_chunks(tracker, req, group_config, num_chunks=6)
 
-    batch1 = list(tracker.take_events([_stored_event(keys[:3])]))
-    assert len(batch1) == 3
-
-    for i, event in enumerate(batch1):
+    for start in (0, 3):
+        end = start + 3
+        [event] = tracker.take_events([_stored_event(keys[start:end])])
         assert isinstance(event, BlockStored)
         assert event.medium == _CPU_MEDIUM.value
-        assert event.block_hashes == [_wire_hash(_hash(i))]
+        assert event.block_hashes == [_wire_hash(_hash(i)) for i in range(start, end)]
+        assert event.parent_block_hash == (
+            _wire_hash(_hash(start - 1)) if start else None
+        )
         assert event.block_size == block_size
         assert event.token_ids == list(
-            range(i * block_size + 1, (i + 1) * block_size + 1)
+            range(start * block_size + 1, end * block_size + 1)
         )
-        if i == 0:
-            assert event.parent_block_hash is None
-        else:
-            assert event.parent_block_hash == _wire_hash(_hash(i - 1))
         assert event.lora_id is None
         assert event.lora_name is None
         assert event.extra_keys is None
@@ -757,11 +755,39 @@ def test_take_events_publishes_routable_block_stored():
         assert event.kv_cache_spec_kind == KVCacheSpecKind.FULL_ATTENTION.value
         assert event.kv_cache_spec_sliding_window is None
 
-    batch2 = list(tracker.take_events([_stored_event(keys[3:])]))
-    assert len(batch2) == 3
-    assert batch2[0].parent_block_hash == batch1[-1].block_hashes[-1]
-
     assert len(tracker._pending_event_metadata) == 6
+
+
+@pytest.mark.parametrize(
+    ("blocks_per_chunk", "stored_chunks", "expected_blocks"),
+    [
+        pytest.param(1, [0, 1, 3, 4], [[0, 1], [3, 4]], id="gap"),
+        pytest.param(1, [2, 0, 1], [[2], [0, 1]], id="out_of_order"),
+        # Such a chunk is found by its last hash alone.
+        pytest.param(2, [0, 1], [[0, 1], [2, 3]], id="two_blocks_per_chunk"),
+    ],
+)
+def test_stored_event_covers_chunks_that_follow_each_other(
+    blocks_per_chunk, stored_chunks, expected_blocks
+):
+    tracker = _tracker()
+    group_config = _group_config(block_size=4, blocks_per_chunk=blocks_per_chunk)
+    num_chunks = max(stored_chunks) + 1
+    num_blocks = num_chunks * blocks_per_chunk
+    req = _request(
+        block_hashes=[_hash(i) for i in range(num_blocks)], token_count=num_blocks * 4
+    )
+    keys = _record_chunks(tracker, req, group_config, num_chunks=num_chunks)
+
+    events = tracker.take_events([_stored_event([keys[i] for i in stored_chunks])])
+
+    assert [(event.block_hashes, event.token_ids) for event in events] == [
+        (
+            [_wire_hash(_hash(i)) for i in blocks],
+            list(range(blocks[0] * 4 + 1, blocks[-1] * 4 + 5)),
+        )
+        for blocks in expected_blocks
+    ]
 
 
 def test_promotion_emits_full_cpu_stored_event():
