@@ -58,13 +58,11 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
-    _repad_in_own_storage,
 )
 from vllm.model_executor.model_loader.reload.direct import (
     begin_direct_reload,
     record_checkpoint_layout,
 )
-from vllm.model_executor.utils import storage_view
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -757,23 +755,27 @@ def test_triton_moe_padding_survives_direct_reload(
     )
 
 
-def test_repad_in_own_storage_keeps_allocator_cache() -> None:
-    """A direct reload re-pads every expert weight, and waking the KV cache right
-    after it waits for all memory the reload freed to the driver. So the re-pad's
-    temporary must stay in torch's cache."""
-    num_pad = PAD_BYTES // DTYPE.itemsize
-    rows = 8192  # large enough that the temporary has an allocator segment of its own
-    dense = torch.randn(NUM_EXPERTS, rows, HIDDEN_SIZE, device=DEVICE, dtype=DTYPE)
-    padded_numel = NUM_EXPERTS * rows * (HIDDEN_SIZE + num_pad)
-    storage = torch.empty(padded_numel, device=DEVICE, dtype=DTYPE).untyped_storage()
-    weight = storage_view(storage, 0, tuple(dense.shape), dense.stride(), DTYPE)
-    weight.copy_(dense)
-    torch.accelerator.empty_cache()
-    torch.empty(padded_numel, device=DEVICE, dtype=DTYPE)  # cached for the re-pad
-    reserved = torch.accelerator.memory_reserved()
+def test_triton_moe_direct_reload_keeps_allocator_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+    workspace_init,
+) -> None:
+    """Post-load processing on a direct reload runs once per layer: emptying the
+    allocator cache there frees every layer's temporaries to the driver, and the
+    KV cache's wake-up right after the reload then waits for that memory."""
+    assert default_vllm_config is not None
+    assert workspace_init is None
+    _set_padding_env_with_triton(monkeypatch, True)
 
-    padded = _repad_in_own_storage(weight, num_pad)
+    with torch.device(DEVICE):
+        layer = _make_routed_experts(HIDDEN_SIZE, INTERMEDIATE_SIZE)
+        layer.load_weights(_expert_weight_iterator(1, HIDDEN_SIZE, INTERMEDIATE_SIZE))
+        record_checkpoint_layout(layer)
+        layer.quant_method.process_weights_after_loading(layer)
+        begin_direct_reload(layer)
+        torch.empty(2**26, dtype=torch.uint8)  # freed at once: a cached segment
+        reserved = torch.accelerator.memory_reserved()
+        layer.quant_method.process_weights_after_loading(layer)
 
-    assert torch.accelerator.memory_reserved() == reserved
-    assert padded.data_ptr() == weight.data_ptr()
-    assert torch.equal(padded, dense)
+    _assert_weight_row_strides(layer, padding=True)
+    assert torch.accelerator.memory_reserved() >= reserved
