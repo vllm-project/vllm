@@ -293,9 +293,9 @@ _FI_GDN_PREFILL_CP_MIN_TOKENS_MULTI = 8192
 
 
 @functools.cache
-def _fi_gdn_cp_work_fits(device_index: int) -> Callable[[int], bool]:
-    """Test on `num_prefills * heads` for whether FlashInfer's `use_cp="auto"`
-    can take the CP route on this device."""
+def _fi_gdn_cp_work_fits(device_index: int) -> Callable[[int, int], bool]:
+    """Test on `num_prefills * heads` and the SM count for whether FlashInfer's
+    `use_cp="auto"` can take the CP route on this device."""
     props = torch.cuda.get_device_properties(device_index)
     num_sms = props.multi_processor_count
     capability = (props.major, props.minor)
@@ -311,10 +311,10 @@ def _fi_gdn_cp_work_fits(device_index: int) -> Callable[[int], bool]:
         except (ImportError, TypeError):
             pass
         else:
-            return lambda work: should_use_cp_host(
+            return lambda work, num_sms: should_use_cp_host(
                 work, num_sms, props.name, device_capability=capability
             )
-    return lambda work: work < num_sms
+    return lambda work, num_sms: work < num_sms
 
 
 @functools.cache
@@ -3130,7 +3130,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 or in_piecewise_cudagraph()
             )
             and _fi_gdn_cp_work_fits(v.device.index)(
-                attn_metadata.num_prefills * v.shape[-2]
+                attn_metadata.num_prefills * v.shape[-2],
+                current_platform.num_compute_units(v.device.index),
             )
             and (plan is None or plan.slots is None)
         )
