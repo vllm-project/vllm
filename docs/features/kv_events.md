@@ -208,7 +208,7 @@ Sliding-window and Mamba groups do not keep every block. Their `BlockStored` lis
 
 Some connector stores name a hash without its tokens: `token_ids` is empty. Such a store adds a copy in another tier for a hash that an earlier store announced with its tokens.
 
-Consumers that do not know the hash ignore the store. The `OffloadingConnector` emits stores with their tokens and `extra_keys` instead when `self_describing_kv_events` is enabled, and falls back to a hash-only store for a block it did not capture; see [KV offloading](kv_offloading_usage.md). Its hash-only stores leave `extra_keys` unset.
+Consumers that do not know the hash ignore the store. The `OffloadingConnector` emits stores with their tokens and `extra_keys` instead when `self_describing_kv_events` is enabled; see [KV offloading](kv_offloading_usage.md). In that mode, a store of a Mamba group carries one hash with its parent and `extra_keys` but no tokens, and a block the connector did not capture still gets a hash-only store with neither a parent nor `extra_keys`.
 
 ### Ordering
 
