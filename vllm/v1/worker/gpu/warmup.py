@@ -33,7 +33,8 @@ from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
     num_committable_kv_blocks,
 )
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner, fixed_draft_counts
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.spec_decode.adaptive_verification import fixed_draft_counts
 
 logger = init_logger(__name__)
 

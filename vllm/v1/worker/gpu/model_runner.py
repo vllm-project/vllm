@@ -190,6 +190,7 @@ from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
+    fixed_draft_counts,
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
@@ -223,28 +224,6 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
-
-
-@contextmanager
-def fixed_draft_counts(model_runner: "GPUModelRunner") -> Generator[None]:
-    """Verify fixed draft counts: adaptive costs are calibrated during
-    capture, after the warmups."""
-    adaptive_verification = model_runner.adaptive_verification
-    model_runner.adaptive_verification = None
-    rejection_sampler = model_runner.rejection_sampler
-    adaptive_sampling = (
-        rejection_sampler is not None and rejection_sampler.enable_adaptive_verification
-    )
-    if adaptive_sampling:
-        assert rejection_sampler is not None
-        rejection_sampler.enable_adaptive_verification = False
-    try:
-        yield
-    finally:
-        model_runner.adaptive_verification = adaptive_verification
-        if adaptive_sampling:
-            assert rejection_sampler is not None
-            rejection_sampler.enable_adaptive_verification = True
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
