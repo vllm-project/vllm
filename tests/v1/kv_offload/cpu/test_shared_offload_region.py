@@ -1747,6 +1747,39 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("second_page", [3 * PAGE_SIZE // 2, 3 * PAGE_SIZE // 4])
+def test_layer_major_pin_cut_backtracks_to_previous_slab(iid, second_page):
+    """The target can precede the first aligned block end of its slab."""
+    limit = 2 * PAGE_SIZE
+    sizes = (PAGE_SIZE // 2, second_page)
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=3,
+        rank=0,
+        kv_bytes_per_chunk=limit,
+        cpu_page_size=sum(sizes),
+        private=True,
+        unlink_owner=True,
+        populate=False,
+        layer_major=True,
+        tensor_page_sizes=sizes,
+    )
+    try:
+        for size in sizes:
+            region.create_next_worker_view(size)
+        ranges = list(region.iter_layer_major_pin_ranges(limit, worker_slot_only=False))
+        # With 4 KiB pages the 8192 target must backtrack to 4096.
+        assert ranges[:2] == [(0, PAGE_SIZE), (PAGE_SIZE, limit)]
+        if second_page == 3 * PAGE_SIZE // 2:
+            # The last two 6144-byte blocks meet at 18432, off the page grid.
+            assert ranges[2:] == [(3 * PAGE_SIZE, 3 * PAGE_SIZE)]
+        else:
+            assert all(length <= limit for _, length in ranges)
+        assert sum(length for _, length in ranges) == region.total_size_bytes
+    finally:
+        region.cleanup()
+
+
 def test_layer_major_views_are_contiguous_and_disjoint(iid):
     """In layer-major mode, each tensor gets a contiguous (num_chunks, page)
     slab with stride (page, 1), and multiple tensors never overlap."""

@@ -25,11 +25,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
-from vllm.v1.kv_offload.cpu.coalesce import (
-    DirectGroupLayout,
-    build_direct_group_layout,
-    fill_direct_group,
-)
+from vllm.v1.kv_offload.cpu.coalesce import fill_direct_group
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
@@ -130,7 +126,11 @@ class CopyPlanner:
         self.layer_refs_per_group = layer_refs_per_group
         self.blocks_per_chunk = blocks_per_chunk
         self._pin_interior_bounds: np.ndarray | None = (
-            np.asarray(sorted(registration_boundaries), dtype=np.uint64)
+            # A sentinel gives every run a next boundary, even in the last range.
+            np.asarray(
+                [*sorted(registration_boundaries), np.iinfo(np.uint64).max],
+                dtype=np.uint64,
+            )
             if registration_boundaries
             else None
         )
@@ -154,16 +154,7 @@ class CopyPlanner:
             if canonical_layout
             else None
         )
-        self._direct_layouts: list[DirectGroupLayout] = (
-            []
-            if canonical_layout
-            else [
-                build_direct_group_layout(
-                    cols, layer_refs, blocks_per_chunk, coalesce=coalesce
-                )
-                for cols, layer_refs in zip(self._cpu_columns, layer_refs_per_group)
-            ]
-        )
+        self._coalesce = coalesce
         self._direct_group_bytes: list[int] = (
             []
             if canonical_layout
@@ -289,31 +280,24 @@ class CopyPlanner:
                 chunk_idxs, pages = np.divmod(blocks, self.blocks_per_chunk)
                 chunk_ids = cpu_blocks[cpu_offset:cpu_end_offset][chunk_idxs]
 
-            cols = self._cpu_columns[g.group_idx]
-            num_refs = cols.shape[1]
-            dev_ops = slice(
-                g.dev_ptr_offset, g.dev_ptr_offset + num_refs * g.group_size
-            )
-            dev_ptrs = device_ptrs.ptrs[dev_ops].reshape(num_refs, g.group_size)
+            base, stride, page_size = self._cpu_columns[g.group_idx]
+            cpu_ptrs = base + chunk_ids * stride
+            if pages is not None:
+                cpu_ptrs += pages * page_size
+            dev_ops = slice(g.dev_ptr_offset, g.dev_ptr_offset + cpu_ptrs.size)
+            dev_ptrs = device_ptrs.ptrs[dev_ops].reshape(cpu_ptrs.shape)
             if self._canonical_copy_plans is None:
                 op_idx = fill_direct_group(
-                    cols,
-                    self._direct_layouts[g.group_idx],
                     dev_ptrs,
+                    cpu_ptrs,
                     device_ptrs.sizes[dev_ops],
-                    chunk_ids,
-                    pages,
-                    self.blocks_per_chunk,
+                    self._coalesce,
                     self._pin_interior_bounds,
                     out_direct,
                     op_idx,
                 )
                 num_direct_bytes += g.group_size * self._direct_group_bytes[g.group_idx]
             else:
-                base, stride, page_size = cols
-                cpu_ptrs = base + chunk_ids * stride
-                if pages is not None:
-                    cpu_ptrs = cpu_ptrs + pages * page_size
                 src, dst = (
                     (dev_ptrs, cpu_ptrs) if self.device_to_cpu else (cpu_ptrs, dev_ptrs)
                 )

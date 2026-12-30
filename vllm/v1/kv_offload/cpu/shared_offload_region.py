@@ -226,35 +226,31 @@ def _find_layer_major_pin_cut(
     Prefers the largest safe cut <= target; if none exists in (pos, target],
     advances to the first safe cut > pos (at most end).
     """
-    cut = target
-    shrinking = True
-    while cut < end:
-        for v_start, v_end, block_bytes in slabs:
-            if not (v_start < cut < v_end):
+    # Search earlier slabs before allowing a registration to exceed its limit.
+    for backward in (True, False):
+        cut = target
+        for start, stop, block_bytes in reversed(slabs) if backward else slabs:
+            if not start < cut < stop:
                 continue
             g = math.gcd(page_size, block_bytes)
-            if v_start % g == 0:
+            if start % g == 0:
+                # Aligned block boundaries repeat every lcm(page, block) bytes.
                 step = math.lcm(page_size, block_bytes)
                 mod = page_size // g
-                k0 = (-(v_start // g) * pow(block_bytes // g, -1, mod)) % mod
-                first_cut = v_start + k0 * block_bytes
-                if shrinking and first_cut <= cut:
-                    cand = first_cut + ((cut - first_cut) // step) * step
-                    if cand > pos:
-                        return cand
-                shrinking = False
-                if first_cut > pos:
-                    nxt = first_cut
-                else:
-                    nxt = first_cut + ((pos - first_cut) // step + 1) * step
-                if nxt < v_end:
-                    return min(nxt, end)
-            else:
-                shrinking = False
-            cut = min(round_up(v_end, page_size), end)
-            break
-        else:
-            return cut
+                k = (-(start // g) * pow(block_bytes // g, -1, mod)) % mod
+                first = start + k * block_bytes
+                candidate = (
+                    cut - (cut - first) % step
+                    if backward
+                    else cut + (first - cut) % step
+                )
+                if start <= candidate <= stop:
+                    cut = candidate
+                    break
+            # Rounding out of this slab may place the cut inside its neighbor.
+            cut = start - start % page_size if backward else round_up(stop, page_size)
+        if cut > pos:
+            return min(cut, end)
     return end
 
 

@@ -242,6 +242,29 @@ def test_direct_coalescing_splits_at_registration_boundaries() -> None:
     np.testing.assert_array_equal(sizes, [2 * PAGE, PAGE, 2 * PAGE])
 
 
+@pytest.mark.parametrize(
+    ("start", "count", "run_lengths"),
+    [(0, 2, [2]), (0, 3, [3]), (0, 6, [3, 3]), (3, 3, [3]), (6, 2, [2])],
+)
+def test_direct_registration_endpoints(start, count, run_lengths):
+    """An exclusive end on a cut and a start in the final range need no split."""
+    base = 0x1000
+    planner = CopyPlanner(
+        [TensorRows(base=base, stride=PAGE, size=PAGE)],
+        1,
+        [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=PAGE)]],
+        device_to_cpu=False,
+        registration_boundaries=(base + 3 * PAGE, base + 6 * PAGE),
+    )
+    device = _device_ptrs(*(0x4000 + i * PAGE for i in range(count)))
+    cpu = CPULoadStoreSpec(list(range(start, start + count)))
+    src, dst, sizes = _plan(planner, device, cpu)
+    offsets = np.cumsum([0, *run_lengths[:-1]]) * PAGE
+    np.testing.assert_array_equal(src, base + start * PAGE + offsets)
+    np.testing.assert_array_equal(dst, 0x4000 + offsets)
+    np.testing.assert_array_equal(sizes, np.array(run_lengths) * PAGE)
+
+
 def test_direct_coalescing_multilayer_partial_boundary_split() -> None:
     """When only a subset of multi-layer runs crosses a boundary, non-crossing
     runs before, between, and after still emit intact in order."""
@@ -314,8 +337,7 @@ def test_direct_coalescing_multilayer_partial_boundary_split() -> None:
 
 
 def test_direct_coalescing_multilayer_uniform_and_heterogeneous_breaks() -> None:
-    """Uniform multi-layer groups take the 2D vectorized path; if two layers
-    have different device breaks, planning falls back cleanly per layer."""
+    """Each layer's device breaks determine its own runs."""
     rows = [
         TensorRows(base=0x1000, stride=PAGE, size=PAGE),
         TensorRows(base=0x8000, stride=PAGE, size=PAGE),
@@ -377,6 +399,29 @@ def test_direct_coalescing_multilayer_uniform_and_heterogeneous_breaks() -> None
     np.testing.assert_array_equal(src, [0x2000, 0x5000, 0x9000])
     np.testing.assert_array_equal(dst, [0x1000, 0x8000, 0x8000 + PAGE])
     np.testing.assert_array_equal(sizes, [3 * PAGE, PAGE, 2 * PAGE])
+
+
+def test_direct_store_skips_replica_and_uses_rank_slots() -> None:
+    """A read-only group still occupies space in both input arrays."""
+    planner = CopyPlanner(
+        [TensorRows(base=0x1000, stride=PAGE, size=PAGE)],
+        1,
+        [[], [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=PAGE)]],
+        device_to_cpu=True,
+        rank=1,
+    )
+    device = DevicePointers(
+        ptrs=np.array([0x2000, 0x3000, 0x3000 + PAGE], dtype=np.uint64),
+        sizes=np.full(3, PAGE, dtype=np.uint64),
+        group_block_counts=(1, 2),
+        group_data_ref_counts=(1, 1),
+        block_indices=(0, 0),
+    )
+    cpu = CPULoadStoreSpec([0, 1, 2], rank_chunk_ids=[[0, 1, 2], [0, 4, 5]])
+    src, dst, sizes = _plan(planner, device, cpu)
+    np.testing.assert_array_equal(src, [0x3000])
+    np.testing.assert_array_equal(dst, [0x1000 + 4 * PAGE])
+    np.testing.assert_array_equal(sizes, [2 * PAGE])
 
 
 def test_direct_coalescing_across_multiple_groups_and_partial_page() -> None:
