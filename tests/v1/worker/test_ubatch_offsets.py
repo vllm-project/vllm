@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 from vllm.v1.worker import ubatching
+from vllm.v1.worker.gpu.ubatch_utils import compute_ubatch_slices
 from vllm.v1.worker.ubatch_utils import maybe_create_ubatch_slices
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_context,
@@ -86,3 +87,25 @@ def test_ubatch_slice_bounds_are_python_ints():
         for s in slices:
             for bound in (s.token_slice.start, s.token_slice.stop):
                 assert type(bound) is int
+
+
+def test_padded_ubatch_request_and_token_bounds():
+    # Request bounds come from np.searchsorted; numpy scalars leaking into the
+    # per-ubatch metadata break Triton argument specialization.
+    ubatch_slices = compute_ubatch_slices(
+        num_scheduled_tokens=np.array([5, 9, 6], dtype=np.int32),
+        num_reqs=3,
+        num_reqs_padded=4,
+        num_tokens_padded=24,
+        num_ubatches=2,
+    )
+    assert ubatch_slices[-1].request_slice == slice(1, 4)
+    assert ubatch_slices[-1].token_slice == slice(12, 24)
+    for s in ubatch_slices:
+        for bound in (
+            s.request_slice.start,
+            s.request_slice.stop,
+            s.token_slice.start,
+            s.token_slice.stop,
+        ):
+            assert type(bound) is int
