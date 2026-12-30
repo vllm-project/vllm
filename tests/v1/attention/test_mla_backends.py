@@ -689,6 +689,8 @@ def test_aiter_fused_rope_kv_cache_decode_query_matches_unfused_ops(
         "fp8",
         k_scale_t,
     )
+    # This AITER path excludes DCP and leaves padding queries unrotated.
+    ref_q_pe = torch.where((slot_mapping < 0)[:, None, None], q_pe, ref_q_pe)
     ref = _unfused_padded_decode_query(q_nope, w_uk_t, ref_q_pe, q_scale)
     out = rocm_aiter_ops.fused_bf16_bmm_rope_cat_quant_pad_cache_mla(
         q_nope,
@@ -1296,6 +1298,7 @@ class MockMLAAttentionLayer(MLAAttention):
     def __init__(
         self,
         impl: MLAAttentionImpl,
+        kv_cache_dtype: str,
         num_heads: int,
         qk_nope_head_dim: int,
         qk_rope_head_dim: int,
@@ -1308,6 +1311,7 @@ class MockMLAAttentionLayer(MLAAttention):
     ):
         torch.nn.Module.__init__(self)
         self.impl = impl
+        self.kv_cache_dtype = kv_cache_dtype
         self.num_heads = num_heads
         self.qk_nope_head_dim = qk_nope_head_dim
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -1517,6 +1521,7 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
     with set_current_vllm_config(default_vllm_config):
         layer = MockMLAAttentionLayer(
             impl=impl,
+            kv_cache_dtype=impl.kv_cache_dtype,
             num_heads=num_heads,
             qk_nope_head_dim=qk_nope_head_dim,
             qk_rope_head_dim=qk_rope_head_dim,
@@ -2147,6 +2152,7 @@ def run_attention_backend(
         # Create mock MLA layer
         mock_layer = MockMLAAttentionLayer(
             impl=impl,
+            kv_cache_dtype=kv_cache_dtype,
             num_heads=num_heads,
             qk_nope_head_dim=qk_nope_head_dim,
             qk_rope_head_dim=qk_rope_head_dim,

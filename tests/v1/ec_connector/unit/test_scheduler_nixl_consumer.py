@@ -62,6 +62,46 @@ def _create_ec_scheduler(monkeypatch, session, **kwargs):
     )
 
 
+def test_idle_p2p_consumer_has_no_pending_work(monkeypatch):
+    scheduler = _create_ec_scheduler(monkeypatch, _FakeSession())
+    try:
+        assert not scheduler.has_requests()
+
+        (request,) = create_requests(num_requests=1)
+        scheduler.add_request(request)
+        scheduler.schedule()
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_STOPPED)
+        assert scheduler.schedule().finished_req_ids == {request.request_id}
+        assert not scheduler.has_requests()
+    finally:
+        scheduler.shutdown()
+
+
+def test_pending_read_keeps_p2p_consumer_busy_after_abort(monkeypatch):
+    session = _FakeSession()
+    scheduler = _create_ec_scheduler(monkeypatch, session)
+    try:
+        (request,) = create_requests(
+            num_requests=1,
+            mm_hashes_list=[["h1"]],
+            mm_positions=[[PlaceholderRange(offset=0, length=1)]],
+        )
+        request.ec_transfer_params = _params("h1", 1)
+        scheduler.add_request(request)
+        scheduler.schedule()
+        assert session.started == ["h1"]
+
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+        assert scheduler.schedule().finished_req_ids == {request.request_id}
+        assert scheduler.has_requests()
+
+        session._results.completed.add("h1")
+        scheduler.schedule()
+        assert not scheduler.has_requests()
+    finally:
+        scheduler.shutdown()
+
+
 def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
     """A waiting READ owner must not block the only running request."""
     session = _FakeSession()
@@ -468,6 +508,7 @@ def test_new_remote_read_defers_then_completes(monkeypatch):
 
     # Step 3: still cached -> admitted directly, no new transfer.
     assert s.ensure_cache_available(req, 0) is True
+    assert s.get_ec_connector_stats().reduce() == {"vllm:ec_cpu_remote_hits": 1}
     s.shutdown()
 
 
@@ -558,6 +599,43 @@ def test_runner_cache_hit_skips_remote_read(
         s.shutdown()
 
 
+@pytest.mark.cpu_test
+def test_remote_start_failure_counted_once_after_deferral(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    data = MultiModalKwargsItem(
+        {
+            "pixel_values": MultiModalFieldElem(
+                torch.ones(1, 3), MultiModalSharedField(batch_size=1)
+            )
+        }
+    )
+    req = _Request([_feature("h1", data=data)], params=_params("h1", 1))
+
+    def fail_connect(addr):
+        raise RuntimeError("producer unavailable")
+
+    monkeypatch.setattr(s._transport, "connect", fail_connect, raising=False)
+    try:
+        # No read was attempted while the cache lacked space.
+        with monkeypatch.context() as patch:
+            patch.setattr(s._cache, "alloc", lambda *args: None)
+            assert not s.ensure_cache_available(req, 0)
+        assert s.get_ec_connector_stats() is None
+        s.build_connector_meta(scheduler_output=None)
+
+        assert s.ensure_cache_available(req, 0)
+        assert s._cache.get("h1") is None
+        assert s.get_ec_connector_stats().reduce() == {
+            "vllm:ec_cpu_remote_failures": 1,
+            "vllm:ec_cpu_local_fallbacks": 1,
+        }
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(req, 0)
+        assert s.get_ec_connector_stats() is None
+    finally:
+        s.shutdown()
+
+
 @pytest.mark.parametrize("payload", [None, "metadata", "pixels", "embeds", "shm"])
 def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
     """A remote miss is fatal only when local model input is unavailable."""
@@ -609,6 +687,16 @@ def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
         s.build_connector_meta(scheduler_output=None)
         assert s.ensure_cache_available(req, 0)
         assert fake.started == ["h1"]
+        s.prepare_local_save(req, 0)
+    expected = {"vllm:ec_cpu_remote_failures": 1}
+    if can_fallback:
+        expected["vllm:ec_cpu_local_fallbacks"] = 1
+        if payload != "embeds":
+            expected["vllm:ec_cpu_local_recomputes"] = 1
+    else:
+        expected["vllm:ec_cpu_unavailable_requests"] = 1
+    assert s.get_ec_connector_stats().reduce() == expected
+    assert s.get_ec_connector_stats() is None
     s.shutdown()
 
 
@@ -745,6 +833,7 @@ def test_retryable_read_re_requests_without_admitting(monkeypatch):
     assert "h1" in s._in_flight
     assert "h1" not in s._tombstones
     assert fake.started.count("h1") == 2
+    assert s.get_ec_connector_stats().reduce() == {"vllm:ec_cpu_remote_retries": 1}
     s.shutdown()
 
 
