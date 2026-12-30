@@ -354,6 +354,155 @@ pub fn take_json_object(
     Ok(text.len())
 }
 
+/// Return the raw value span of the first top-level member named `key`.
+///
+/// Nested members and string contents do not match; `None` means the key is
+/// absent.
+pub fn json_object_member<'a>(raw: &'a str, key: &str) -> ModalResult<Option<&'a str>> {
+    let error = || {
+        json_scan_error(
+            "JSON object member",
+            StrContextValue::Description("balanced JSON object"),
+        )
+    };
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return Err(error());
+    }
+
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut string_start = 0usize;
+    let mut member_key: Option<&str> = None;
+    let mut key_position = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        index += 1;
+
+        if in_string {
+            if escape {
+                escape = false;
+            } else if byte == b'\\' {
+                escape = true;
+            } else if byte == b'"' {
+                in_string = false;
+                if depth == 1 && key_position {
+                    member_key = Some(&raw[string_start..index - 1]);
+                    key_position = false;
+                }
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' => {
+                in_string = true;
+                string_start = index;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                if depth == 1 {
+                    member_key = None;
+                    key_position = true;
+                }
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    return Err(error());
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(None);
+                }
+            }
+            b':' if depth == 1 => {
+                if member_key == Some(key) {
+                    let mut value_start = index;
+                    while value_start < bytes.len() && is_json_whitespace(bytes[value_start]) {
+                        value_start += 1;
+                    }
+                    let value_end = scan_json_value_end(raw, value_start)?;
+                    return Ok(Some(&raw[value_start..value_end]));
+                }
+                member_key = None;
+                key_position = false;
+            }
+            b',' if depth == 1 => {
+                member_key = None;
+                key_position = true;
+            }
+            _ => {}
+        }
+    }
+
+    Err(error())
+}
+
+fn is_json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Return the byte offset of the end of one JSON value starting at `start`.
+fn scan_json_value_end(raw: &str, start: usize) -> ModalResult<usize> {
+    let error = || {
+        json_scan_error(
+            "JSON value",
+            StrContextValue::Description("complete JSON value"),
+        )
+    };
+    let bytes = raw.as_bytes();
+    if start >= bytes.len() {
+        return Err(error());
+    }
+
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut end = start;
+    let mut index = start;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        index += 1;
+
+        if in_string {
+            if escape {
+                escape = false;
+            } else if byte == b'\\' {
+                escape = true;
+            } else if byte == b'"' {
+                in_string = false;
+                end = index;
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                end = index;
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                end = index;
+            }
+            b',' if depth == 0 => break,
+            _ if depth == 0 && is_json_whitespace(byte) => break,
+            _ => end = index,
+        }
+    }
+
+    if in_string || depth != 0 || end == start {
+        return Err(error());
+    }
+    Ok(end)
+}
+
 /// Streaming lexical state for a JSON string literal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JsonStringScanState {
@@ -508,9 +657,9 @@ mod tests {
     use winnow::stream::{Offset, Partial, Stream};
 
     use super::{
-        JsonObjectScanState, JsonStringScanState, MarkerScanState, json_str, parse_buffered_event,
-        partial_prefix_len, safe_text_len, safe_text_len_mul, take_json_object, take_json_string,
-        take_until_marker, take_until_marker_mul,
+        JsonObjectScanState, JsonStringScanState, MarkerScanState, json_object_member, json_str,
+        parse_buffered_event, partial_prefix_len, safe_text_len, safe_text_len_mul,
+        take_json_object, take_json_string, take_until_marker, take_until_marker_mul,
     };
 
     #[test]
@@ -759,6 +908,28 @@ mod tests {
 
         assert_eq!(len, arguments.len());
         assert!(state.complete());
+    }
+
+    #[test]
+    fn json_object_member_returns_raw_top_level_value_span() {
+        let raw = r#"{"nested":{"args":"Paris"},"args": { "location" : "Paris}" } ,"name":"get_weather"}"#;
+        let args = json_object_member(raw, "args").unwrap().unwrap();
+        assert_eq!(args, r#"{ "location" : "Paris}" }"#);
+        let name = json_object_member(raw, "name").unwrap().unwrap();
+        assert_eq!(name, r#""get_weather""#);
+        assert!(json_object_member(raw, "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn json_object_member_does_not_treat_value_strings_as_keys() {
+        let raw = r#"{"note":"args":1,"args":{"city":"SF"}}"#;
+        let args = json_object_member(raw, "args").unwrap().unwrap();
+        assert_eq!(args, r#"{"city":"SF"}"#);
+    }
+
+    #[test]
+    fn json_object_member_rejects_unbalanced_wrapper() {
+        assert!(json_object_member(r#"{"name":"get_weather""#, "missing").is_err());
     }
 
     #[test]

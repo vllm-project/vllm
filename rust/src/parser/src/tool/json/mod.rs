@@ -20,14 +20,14 @@ mod qwen;
 use vllm_tokenizer::DecodedText;
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, seq};
-use winnow::error::{AddContext, ModalResult, StrContext, StrContextValue};
+use winnow::error::{AddContext, ContextError, ErrMode, ModalResult, StrContext, StrContextValue};
 use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
 use winnow::token::literal;
 
 use super::utils::{
-    JsonObjectScanState, json_str, parse_buffered_event, safe_text_len, safe_text_len_mul,
-    take_json_object,
+    JsonObjectScanState, decode_json_str, json_object_member, json_str, parse_buffered_event,
+    safe_text_len, safe_text_len_mul, take_json_object,
 };
 use super::{Result, ToolCallDelta, ToolParserError, ToolParserOutput};
 
@@ -268,6 +268,40 @@ fn tool_call_name(
     Ok(function_name)
 }
 
+/// Parse a complete tool-call wrapper with members in any order.
+///
+/// Extra members are ignored, missing arguments default to `{}`, and the
+/// arguments are returned verbatim from the wrapper.
+pub(crate) fn complete_tool_call(
+    wrapper: &str,
+    config: JsonToolCallConfig,
+) -> ModalResult<(String, String)> {
+    let name_raw =
+        json_object_member(wrapper, config.name_key)?.ok_or_else(|| invalid_tool_call(config))?;
+    let name = decode_json_str(name_raw).map_err(|_| invalid_tool_call(config))?;
+    let mut arguments = None;
+    for key in config.arguments_key {
+        let Some(raw) = json_object_member(wrapper, key)? else {
+            continue;
+        };
+        if !raw.starts_with('{') {
+            return Err(invalid_tool_call(config));
+        }
+        arguments = Some(raw.to_string());
+        break;
+    }
+    Ok((name, arguments.unwrap_or_else(|| "{}".to_string())))
+}
+
+fn invalid_tool_call(config: JsonToolCallConfig) -> ErrMode<ContextError> {
+    let mut error = ContextError::new();
+    error.push(StrContext::Label(config.parser_name));
+    error.push(StrContext::Expected(StrContextValue::Description(
+        "valid JSON tool-call wrapper",
+    )));
+    ErrMode::Cut(error)
+}
+
 /// Validate the separator and arguments key before streaming the value.
 fn tool_call_arguments_start(
     input: &mut JsonToolInput<'_>,
@@ -428,7 +462,9 @@ mod tests {
     use expect_test::expect;
     use vllm_tokenizer::DecodedText;
 
-    use super::{JsonToolCallConfig, JsonToolCallParser, JsonToolCallWhitespace};
+    use super::{
+        JsonToolCallConfig, JsonToolCallParser, JsonToolCallWhitespace, complete_tool_call,
+    };
     use crate::tool::ToolParserOutput;
 
     const DELIMITED_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
@@ -457,6 +493,36 @@ mod tests {
         }
         output.append(parser.finish().unwrap());
         output.coalesce()
+    }
+
+    #[test]
+    fn complete_tool_call_accepts_any_member_order_and_preserves_arguments() {
+        let (name, arguments) = complete_tool_call(
+            r#"{"nested":{"parameters":{}},"parameters": { "location" : "Shanghai}" },"function":"get_weather"}"#,
+            DELIMITED_CONFIG,
+        )
+        .unwrap();
+        assert_eq!(name, "get_weather");
+        assert_eq!(arguments, r#"{ "location" : "Shanghai}" }"#);
+    }
+
+    #[test]
+    fn complete_tool_call_defaults_missing_arguments() {
+        let (name, arguments) =
+            complete_tool_call(r#"{"function":"get_weather"}"#, DELIMITED_CONFIG).unwrap();
+        assert_eq!(name, "get_weather");
+        assert_eq!(arguments, "{}");
+    }
+
+    #[test]
+    fn complete_tool_call_rejects_non_object_arguments() {
+        assert!(
+            complete_tool_call(
+                r#"{"function":"get_weather","parameters":[1]}"#,
+                DELIMITED_CONFIG,
+            )
+            .is_err()
+        );
     }
 
     #[test]
