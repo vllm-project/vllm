@@ -7,13 +7,16 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
 
 import torch
 
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
+from vllm.v1.kv_offload.config import OffloadingGroupConfig
+from vllm.v1.kv_offload.cpu.common import GroupSlotLayout
 from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -50,6 +53,46 @@ def _canonical_block_sizes(
             )
     assert all(size > 0 for size in canonical_bytes_per_block)
     return canonical_bytes_per_block
+
+
+def _canonical_tensor_layout(
+    layer_refs_per_group: list[list[CanonicalKVCacheRef]],
+    num_tensors: int,
+    *,
+    packed: bool = False,
+) -> list[tuple[int, int]]:
+    """Per-tensor `(row_offset, canonical_block_bytes)` within a chunk row.
+
+    Non-packed layouts (`packed=False`) place tensors consecutively from byte 0
+    in ascending `tensor_idx` order across all groups, keeping row offsets
+    contiguous even when groups are disjoint. Packed layouts (`packed=True`)
+    have disjoint per-layer tensors per group and reset each group to byte 0 so
+    mixed-page-size groups fit within `row_stride`.
+    """
+    sizes = _canonical_block_sizes(layer_refs_per_group, num_tensors)
+    if not packed:
+        offset = 0
+        result: list[tuple[int, int]] = []
+        for size in sizes:
+            result.append((offset, size))
+            offset += size
+        return result
+
+    offsets: list[int | None] = [None] * num_tensors
+    for layer_refs in layer_refs_per_group:
+        group_offset = 0
+        for ref in layer_refs:
+            assert offsets[ref.tensor_idx] is None, (
+                f"Duplicate canonical tensor {ref.tensor_idx}"
+            )
+            offsets[ref.tensor_idx] = group_offset
+            group_offset += sizes[ref.tensor_idx]
+
+    result = []
+    for off, size in zip(offsets, sizes):
+        assert off is not None
+        result.append((off, size))
+    return result
 
 
 def pin_mmap_region(
@@ -154,13 +197,16 @@ class LocalCPUEndpoint(CPUEndpoint):
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
+        groups: tuple[OffloadingGroupConfig, ...] = (),
+        rank: int = 0,
+        slot_layouts: Mapping[int, GroupSlotLayout] | None = None,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
         and pin_pace paces its pinning (see pin_mmap_region)."""
         self._mmap_region = mmap_region
         self._blocks_per_chunk = blocks_per_chunk
-        self._layer_refs = kv_caches.group_data_refs
+        self._rank = rank
         self._pin_memory = PIN_MEMORY
         self._canonical_layout = canonical_layout
         self._worker_slot_only = not canonical_layout
@@ -189,22 +235,57 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
             )
-            canonical_bytes_per_block = (
-                _canonical_block_sizes(
-                    kv_caches.group_data_refs, len(kv_caches.tensors)
+            canonical_layout_views = (
+                _canonical_tensor_layout(
+                    kv_caches.group_data_refs,
+                    len(kv_caches.tensors),
+                    packed=kv_caches.packed,
                 )
                 if canonical_layout
                 else None
             )
-            logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
-            for t_idx, kv_cache_tensor in enumerate(kv_caches.tensors):
+            logger.info(
+                "Allocating %d CPU tensors...",
+                sum(map(len, kv_caches.group_data_refs))
+                if groups
+                else len(kv_caches.tensors),
+            )
+            cpu_refs = kv_caches.group_data_refs
+            if groups:
+                # Groups can share a device tensor but need different CPU offsets.
+                assert mmap_region is not None and not canonical_layout
+                assert len(groups) == len(cpu_refs)
+                assert slot_layouts is not None
+                cpu_refs = []
+                for group, refs in zip(groups, kv_caches.group_data_refs):
+                    assert (
+                        sum(r.page_size_bytes for r in refs) == group.kv_bytes_per_block
+                    )
+                    offset = slot_layouts[group.group_id].rank_offsets[rank]
+                    group_refs = []
+                    for ref in refs:
+                        group_refs.append(
+                            replace(ref, tensor_idx=len(self._cpu_tensors))
+                        )
+                        self._cpu_tensors.append(
+                            mmap_region.create_next_worker_view(
+                                ref.page_size_bytes * blocks_per_chunk, offset=offset
+                            )
+                        )
+                        offset += ref.page_size_bytes * blocks_per_chunk
+                    cpu_refs.append(group_refs)
+            for t_idx, kv_cache_tensor in enumerate(
+                kv_caches.tensors if not groups else ()
+            ):
                 device_page_size_bytes = kv_cache_tensor.page_size_bytes
                 cpu_page_size_bytes = device_page_size_bytes * blocks_per_chunk
 
-                if canonical_bytes_per_block is not None:
+                if canonical_layout_views is not None:
                     assert mmap_region is not None
-                    cpu_tensor = mmap_region.create_next_canonical_view(
-                        canonical_bytes_per_block[t_idx] * blocks_per_chunk
+                    row_offset, canonical_bytes = canonical_layout_views[t_idx]
+                    cpu_tensor = mmap_region.create_canonical_view(
+                        row_offset * blocks_per_chunk,
+                        canonical_bytes * blocks_per_chunk,
                     )
                 elif mmap_region is not None:
                     cpu_tensor = mmap_region.create_next_worker_view(
@@ -227,6 +308,15 @@ class LocalCPUEndpoint(CPUEndpoint):
                     )
 
                 self._cpu_tensors.append(cpu_tensor)
+            self._layer_refs = cpu_refs
+            self._store_layer_refs = (
+                [
+                    [] if group.replicated_layout and rank != 0 else refs
+                    for group, refs in zip(groups, cpu_refs)
+                ]
+                if groups
+                else cpu_refs
+            )
             self._cpu_rows = [TensorRows.of(t) for t in self._cpu_tensors]
             self._page_sizes = [
                 r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
@@ -244,12 +334,20 @@ class LocalCPUEndpoint(CPUEndpoint):
         return self._canonical_layout
 
     @property
+    def rank(self) -> int:
+        return self._rank
+
+    @property
     def blocks_per_chunk(self) -> int:
         return self._blocks_per_chunk
 
     @property
     def layer_refs_per_group(self) -> list[list[CanonicalKVCacheRef]]:
         return self._layer_refs
+
+    @property
+    def store_layer_refs_per_group(self) -> list[list[CanonicalKVCacheRef]]:
+        return self._store_layer_refs
 
     def create_engine(self, device_to_cpu: bool) -> CopyEngine:
         return self._runtime.create_copy_engine(

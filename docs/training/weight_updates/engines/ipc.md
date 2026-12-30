@@ -8,7 +8,7 @@ The IPC weight transfer engine uses **CUDA IPC** (Inter-Process Communication) h
 
 ## How It Works
 
-1. The trainer creates CUDA tensors for each weight and generates IPC handles using `torch.multiprocessing.reductions.reduce_tensor`. In multi-GPU setups (e.g. FSDP), each trainer rank materializes the full tensor for each parameter onto its own GPU before generating the handle — which `ModuleSource` does for you. Each rank serves its colocated worker, so every rank must own every parameter; a partitioned source is rejected.
+1. The trainer creates CUDA tensors for each weight and generates IPC handles using `torch.multiprocessing.reductions.reduce_tensor`. In multi-GPU setups (e.g. FSDP), each trainer rank materializes the full tensor for each parameter onto its own GPU before generating the handle — which `ModuleSource` does for you. With `IPCTrainerWeightTransferEngine`, every rank must own every parameter; for per-worker subsets (e.g. EP-local MoE experts without cross-rank all-gather), use [Rank-Local Updates](#rank-local-updates).
 2. Every trainer rank contributes its handles to an all-gather; the sender merges them so each payload maps every GPU UUID to its args, and ships the merged handles to the inference engine through the client. Each worker reads only the handle for its own GPU.
 3. The inference worker reconstructs the tensors from the handles using `rebuild_cuda_tensor`, reading directly from the trainer's GPU memory.
 
@@ -155,23 +155,32 @@ the first `/update_weights` returns 500. Reference:
 
 ## Rank-Local Updates
 
-For different parameter subsets per worker, `update_info` may be a list indexed
-by worker rank. This form is IPC-only because collective backends require every
-worker to participate.
+For per-worker parameter subsets (e.g. EP-local MoE experts without cross-rank
+all-gather), pass `update_info: list[dict]` to `/update_weights` (IPC-only;
+collective backends require every worker to participate). `GPUWorker._local_update_info`
+indexes it by `parallel_config.data_parallel_index * parallel_config.world_size + worker.rank`:
+
+```json
+{
+  "update_info": [
+    {"names": ["model.layers.0.mlp.experts.0.gate_proj.weight"], "dtype_names": ["bfloat16"], "shapes": [[2048, 4096]], "ipc_handles_pickled": "<base64(pickle.dumps([{gpu0_uuid: args0}]))>"},
+    {"names": [], "dtype_names": [], "shapes": [], "ipc_handles": []}
+  ]
+}
+```
+
+- **Empty / `packed` entries:** Each entry is validated as `IPCWeightTransferUpdateInfo` (bare `{}` fails). Use empty lists for no-op workers in unpacked mode; in `packed` mode, each worker runs an independent `PackedIpcConsumer` and must send its own chunk sequence ending in `"last": true`.
+- **GPU UUID & slicing:** Each entry's handles must come from the physical GPU assigned to that worker rank (`torch.cuda.get_device_properties(i).uuid`). With multiple independent vLLM servers, send each server only its local workers' slice to avoid `O(N^2)` HTTP fan-out.
 
 ## Limitations
 
 - **Colocated only.** Each trainer rank shares memory with the inference worker
   on its own GPU; trainer and inference on separate GPUs need another backend.
-- **Pipeline-parallel trainers are not supported yet (work in progress).** Every
-  trainer rank serves its colocated worker the whole model, so every rank must
-  own every parameter. A source whose ranks own different parameters (pipeline
-  stages, or experts held by only some ranks) is rejected at `trainer_init`.
-- **A full copy per GPU.** Each rank materializes every parameter in full on its
-  GPU. Unpacked, the whole model stays resident until the round finishes; set
-  `packed=True` to bound it to one chunk.
-- The handle all-gather runs over the default process group, which must be
-  exactly the colocated trainer ranks.
+- **`IPCTrainerWeightTransferEngine` helper limits:** Rejects partitioned sources
+  (PP stages, rank-local MoE experts) at `trainer_init`, requires a full copy
+  per GPU (use `packed=True` to bound to one chunk), and runs handle all-gather
+  over the default process group. To send per-worker subsets directly, use
+  [Rank-Local Updates](#rank-local-updates).
 
 ## Examples
 

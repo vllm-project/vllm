@@ -39,6 +39,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import QuickGELU
@@ -83,7 +84,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .ernie45_vl_moe import Ernie4_5_VLMoeForCausalLM
+from .ernie45_vl_moe import Ernie4_5_VLMoeForCausalLM, split_tokens_by_modality
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEncoderCudaGraph,
@@ -1462,7 +1463,8 @@ class Ernie4_5_VLMoeForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
-        self.visual_token_mask = None
+        self._is_patch: torch.Tensor | None = None
+        self._mm_input_ids: torch.Tensor | None = None
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
@@ -1516,21 +1518,6 @@ class Ernie4_5_VLMoeForConditionalGeneration(
             )
         image_features = self.vision_model(pixel_values, grid_thw)
         return image_features
-
-    def _set_visual_token_mask(self, input_ids: torch.Tensor) -> None:
-        """Set mask for visual tokens (image/video patches and delimiters)."""
-        if self._visual_token_ids_tensor_cache is None:
-            self.visual_token_mask = None
-            return
-        # Create tensor on the correct device
-        visual_token_ids_tensor = self._visual_token_ids_tensor_cache.to(
-            device=input_ids.device,
-            dtype=input_ids.dtype,
-        )
-
-        self.visual_token_mask = torch.isin(input_ids, visual_token_ids_tensor).reshape(
-            -1, 1
-        )
 
     def get_mrope_input_positions(
         self,
@@ -1878,8 +1865,18 @@ class Ernie4_5_VLMoeForConditionalGeneration(
         *,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if multimodal_embeddings is not None and len(multimodal_embeddings) > 0:
-            self._set_visual_token_mask(input_ids)
+        if (
+            multimodal_embeddings is not None
+            and len(multimodal_embeddings) > 0
+            and self._visual_token_ids_tensor_cache is not None
+        ):
+            # The runner builds is_multimodal on the CPU.
+            self._is_patch = (
+                is_multimodal
+                if is_multimodal is not None
+                else input_ids == self.config.im_patch_id
+            )
+            self._mm_input_ids = input_ids
 
         # This is to satisfy the type checker for each overload
         if multimodal_embeddings is None or is_multimodal is None:
@@ -1906,19 +1903,21 @@ class Ernie4_5_VLMoeForConditionalGeneration(
             "inputs_embeds": inputs_embeds,
         }
 
-        if self.visual_token_mask is not None:
-            if self.visual_token_mask.shape[0] != inputs_embeds.shape[0]:
-                padding_len = inputs_embeds.shape[0] - self.visual_token_mask.shape[0]
-                # right pad False
-                pad = torch.zeros(
-                    (padding_len, self.visual_token_mask.shape[1]),
-                    dtype=self.visual_token_mask.dtype,
-                    device=self.visual_token_mask.device,
-                )
-                self.visual_token_mask = torch.cat([self.visual_token_mask, pad], dim=0)
-
-            forward_kwargs.update({"visual_token_mask": self.visual_token_mask})
-            self.visual_token_mask = None
+        if self._is_patch is not None:
+            assert inputs_embeds is not None and self._mm_input_ids is not None
+            delimiter_ids = self._visual_token_ids_tensor_cache
+            assert isinstance(delimiter_ids, torch.Tensor)
+            forward_kwargs["token_indices"] = split_tokens_by_modality(
+                self._is_patch,
+                self._mm_input_ids,
+                inputs_embeds.shape[0],
+                delimiter_ids.to(self._mm_input_ids.device),
+                get_forward_context().query_start_loc_cpu
+                if is_forward_context_available()
+                else None,
+            )
+            self._is_patch = None
+            self._mm_input_ids = None
 
         hidden_states = self.language_model.model(
             **forward_kwargs,
