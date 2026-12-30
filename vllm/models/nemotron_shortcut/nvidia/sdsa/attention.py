@@ -22,7 +22,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
-from vllm.models.nemotron_shortcut.nvidia.prompt_cache import (
+from vllm.models.nemotron_shortcut.nvidia.gdp import (
     ShortcutAttention,
     attention_config,
 )

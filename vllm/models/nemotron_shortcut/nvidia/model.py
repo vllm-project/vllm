@@ -64,10 +64,14 @@ from vllm.sequence import IntermediateTensors
 
 from . import resid_fast as _resid_fast
 from . import resid_quant as _resid_quant
-from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
+from .gdp import (
+    NemotronShortcutGDPMixer,
+    ShortcutAttention,
+    gdp_state_dtype,
+    gdp_state_shape,
+)
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
-from .prompt_cache import ShortcutAttention
 from .sdsa import (
     SdsaAttention,
     SdsaBuffers,
