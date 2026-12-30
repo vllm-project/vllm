@@ -401,7 +401,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
     step5_dsa_warmup(worker)
-    if current_platform.is_cuda():
+    if (
+        current_platform.is_cuda()
+        and "vllm.models.glm_loop.nvidia.attention" in sys.modules
+    ):
         from vllm.models.glm_loop.nvidia.warmup import glm_loop_prefill_warmup
 
         glm_loop_prefill_warmup(worker)

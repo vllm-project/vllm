@@ -8,6 +8,7 @@ the first serving prefill with a long cached prefix; under DP and EP every
 rank stalls on that rank.
 """
 
+import sys
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
@@ -20,8 +21,10 @@ logger = init_logger(__name__)
 
 
 def glm_loop_prefill_warmup(worker: "Worker") -> None:
-    from .attention import GlmLoopAttention
-
+    attention_mod = sys.modules.get("vllm.models.glm_loop.nvidia.attention")
+    if attention_mod is None:
+        return
+    GlmLoopAttention = attention_mod.GlmLoopAttention
     context = worker.vllm_config.compilation_config.static_forward_context
     if not any(isinstance(layer, GlmLoopAttention) for layer in context.values()):
         return
