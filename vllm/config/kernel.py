@@ -140,6 +140,7 @@ InTreeMoEBackend = Literal[
     "flashinfer_trtllm",
     "flashinfer_cutlass",
     "flashinfer_cutedsl",
+    "flashinfer_batch_invariant",
     "flashinfer_moe_ep_cutedsl",
     "flashinfer_b12x",
     "b12x",
@@ -529,6 +530,9 @@ class KernelConfig:
       MXFP4 with the clamped squared ReLU activation, and MXFP8 with
       `--all2all-backend deepep_low_latency` or `nixl_ep`, on Blackwell;
       unquantized bf16/fp16 on Hopper)
+    - "flashinfer_batch_invariant": Use FlashInfer's batch-invariant MoE
+      kernels (unquantized bf16 on Blackwell; requires VLLM_BATCH_INVARIANT=1,
+      no expert parallelism)
     - "flashinfer_moe_ep_cutedsl": Use FlashInfer's CuTeDSL MoE-EP
       mega-kernel with NVFP4 or MXFP4 weights on Blackwell (SM100/SM103 and
       SM107, where MXFP4 runs as stored with MXFP8 activations), or with
@@ -547,7 +551,8 @@ class KernelConfig:
     - "aiter": Use AMD AITer kernels (ROCm only)
     - "aiter_mega_moe": Use the AITER MegaMoE fused dispatch/GEMM/combine
       kernel (ROCm gfx950, requires DP+EP with a MoRI all2all backend;
-      DeepSeek-V4 and V4.1 only)
+      DeepSeek-V4 and V4.1 only); MXFP8 activations, or MXFP4 for the target
+      model with `--quantization-config.moe.activation mxfp4`
     - "aiter_triton_mxfp4_bf16": Use the AITER Triton MXFP4 W4A16
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
