@@ -5,6 +5,7 @@ tokens, with prefix-match buffering for ambiguous boundaries."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -37,16 +38,26 @@ class LexerShape:
         "literal_first_chars",
         "prefix_set",
         "literals_by_first",
+        "single_char_literals",
+        "literals_by_first2",
+        "single_first_char",
+        "first_char_re",
+        "has_empty_literal",
     )
 
     def __init__(self, terminals: list[TerminalDef]) -> None:
         literal_strings = [(t.literal, t.name) for t in terminals]
         self.literal_strings = literal_strings
         max_len = 0
+        has_empty_literal = False
         for lit, _ in literal_strings:
-            if len(lit) > max_len:
-                max_len = len(lit)
+            lit_len = len(lit)
+            if lit_len == 0:
+                has_empty_literal = True
+            elif lit_len > max_len:
+                max_len = lit_len
         self.max_literal_len = max_len
+        self.has_empty_literal = has_empty_literal
         self.literal_first_chars = frozenset(
             lit[0] for lit, _ in literal_strings if lit
         )
@@ -58,10 +69,34 @@ class LexerShape:
         self.prefix_set = frozenset(prefix_set)
 
         by_first: dict[str, list[tuple[str, str]]] = {}
+        single_char_literals: dict[str, str] = {}
+        by_first2: dict[str, list[tuple[str, str]]] = {}
         for lit, name in literal_strings:
-            if lit:
-                by_first.setdefault(lit[0], []).append((lit, name))
+            if not lit:
+                continue
+            by_first.setdefault(lit[0], []).append((lit, name))
+            if len(lit) == 1:
+                single_char_literals.setdefault(lit, name)
+            else:
+                by_first2.setdefault(lit[:2], []).append((lit, name))
+        # Sort 2-char buckets descending by length (stable sort preserves
+        # first-seen tie order) so the first matching candidate is longest.
+        for items in by_first2.values():
+            items.sort(key=lambda pair: -len(pair[0]))
         self.literals_by_first = by_first
+        self.single_char_literals = single_char_literals
+        self.literals_by_first2 = by_first2
+
+        if len(self.literal_first_chars) == 1:
+            self.single_first_char: str | None = next(iter(self.literal_first_chars))
+            self.first_char_re: re.Pattern[str] | None = None
+        elif self.literal_first_chars:
+            self.single_first_char = None
+            escaped = "".join(re.escape(ch) for ch in sorted(self.literal_first_chars))
+            self.first_char_re = re.compile(f"[{escaped}]")
+        else:
+            self.single_first_char = None
+            self.first_char_re = None
 
 
 class IncrementalLexer:
@@ -87,17 +122,21 @@ class IncrementalLexer:
         self._shape = shape
         self.content_terminal = content_terminal
         self.buffer = ""
-        self._token_counts: list[int] = []
+        # None represents implicit all-zero per-character token counts.
+        self._token_counts: list[int] | None = None
 
-        self._literal_strings = shape.literal_strings
         self._max_literal_len = shape.max_literal_len
         self._literal_first_chars = shape.literal_first_chars
         self._prefix_set = shape.prefix_set
-        self._literals_by_first = shape.literals_by_first
+        self._single_char_literals = shape.single_char_literals
+        self._literals_by_first2 = shape.literals_by_first2
+        self._single_first_char = shape.single_first_char
+        self._first_char_re = shape.first_char_re
+        self._has_empty_literal = shape.has_empty_literal
 
     def reset(self) -> None:
         self.buffer = ""
-        self._token_counts.clear()
+        self._token_counts = None
 
     def feed(
         self,
@@ -105,15 +144,31 @@ class IncrementalLexer:
         token_texts: tuple[str, ...] = (),
         token_count: int = 0,
     ) -> list[LexToken]:
-        char_token_counts = self._char_token_counts(text, token_texts, token_count)
         if not self.buffer and self._literal_first_chars:
-            for ch in text:
-                if ch in self._literal_first_chars:
-                    break
-            else:
-                return [LexToken(self.content_terminal, text, sum(char_token_counts))]
+            sfc = self._single_first_char
+            if (sfc is not None and sfc not in text) or (
+                sfc is None and self._literal_first_chars.isdisjoint(text)
+            ):
+                if not text:
+                    return [LexToken(self.content_terminal, "", 0)]
+                if not token_texts or token_count >= len(token_texts):
+                    return [LexToken(self.content_terminal, text, token_count)]
+                return [
+                    LexToken(
+                        self.content_terminal,
+                        text,
+                        sum(self._char_token_counts(text, token_texts, token_count)),
+                    )
+                ]
+        if token_count or token_texts:
+            if self._token_counts is None:
+                self._token_counts = [0] * len(self.buffer)
+            self._token_counts.extend(
+                self._char_token_counts(text, token_texts, token_count)
+            )
+        elif self._token_counts is not None:
+            self._token_counts.extend([0] * len(text))
         self.buffer += text
-        self._token_counts.extend(char_token_counts)
         return self._drain()
 
     def flush(self) -> list[LexToken]:
@@ -122,10 +177,14 @@ class IncrementalLexer:
             tokens.extend(self._drain(final=True))
         if self.buffer:
             tokens.append(
-                LexToken(self.content_terminal, self.buffer, sum(self._token_counts))
+                LexToken(
+                    self.content_terminal,
+                    self.buffer,
+                    sum(self._token_counts) if self._token_counts is not None else 0,
+                )
             )
             self.buffer = ""
-            self._token_counts.clear()
+            self._token_counts = None
         return tokens
 
     @staticmethod
@@ -160,9 +219,10 @@ class IncrementalLexer:
         # Walk an index through the buffer and trim it once at the end, so
         # draining a long buffer costs time linear in its length.
         tokens: list[LexToken] = []
-        first_chars = self._literal_first_chars
         content_terminal = self.content_terminal
-        literals_by_first = self._literals_by_first
+        first_chars = self._literal_first_chars
+        literals_by_first2 = self._literals_by_first2
+        single_char_literals = self._single_char_literals
         prefix_set = self._prefix_set
         max_literal_len = self._max_literal_len
         buf = self.buffer
@@ -176,68 +236,89 @@ class IncrementalLexer:
                 LexToken(
                     terminal,
                     buf[pos:end] if value is None else value,
-                    sum(counts[pos:end]),
+                    sum(counts[pos:end]) if counts is not None else 0,
                 )
             )
             pos = end
 
         while pos < n:
-            if first_chars:
-                for i in range(pos, n):
-                    if buf[i] in first_chars:
-                        break
-                else:
-                    emit(content_terminal, n)
+            ch = buf[pos]
+            if ch in first_chars:
+                rem = n - pos
+                # If the remaining suffix is a proper prefix of any terminal,
+                # wait for the next chunk (even if a shorter prefix already
+                # matches, e.g. "<invoke name=" before '<invoke name="').
+                if not final and rem < max_literal_len and buf[pos:] in prefix_set:
                     break
 
-            best_match: tuple[str, str, int] | None = None
-
-            first = buf[pos]
-            for lit, name in literals_by_first.get(first, ()):
-                if buf.startswith(lit, pos) and (
-                    best_match is None or len(lit) > best_match[2]
-                ):
-                    best_match = (name, lit, len(lit))
-
-            # If the rest of the buffer is both a complete literal and the
-            # prefix of a longer literal, wait for the next chunk. For example,
-            # "<invoke name=" should not be emitted before the next chunk
-            # proves whether this is the quoted form '<invoke name="'.
-            rest = buf[pos:] if n - pos < max_literal_len else None
-            if rest is not None and rest in prefix_set and not final:
+                best_match: tuple[str, str, int] | None = None
+                if rem >= 2:
+                    cands2 = literals_by_first2.get(buf[pos : pos + 2])
+                    if cands2 is not None:
+                        for lit, name in cands2:
+                            if buf.startswith(lit, pos):
+                                best_match = (name, lit, len(lit))
+                                break
+                if best_match is None:
+                    sc_name = single_char_literals.get(ch)
+                    if sc_name is not None:
+                        best_match = (sc_name, ch, 1)
                 if best_match is not None:
-                    longer_match = False
-                    for lit, _ in literals_by_first.get(first, ()):
-                        if len(lit) > best_match[2] and lit.startswith(rest):
-                            longer_match = True
-                            break
-                    if not longer_match:
-                        emit(best_match[0], pos + best_match[2], best_match[1])
-                        continue
-                    break
-                else:
-                    break
+                    emit(best_match[0], pos + best_match[2], best_match[1])
+                    continue
 
-            if best_match is not None:
-                emit(best_match[0], pos + best_match[2], best_match[1])
-            else:
-                emit(content_terminal, self._find_content_boundary(buf, pos))
+            emit(content_terminal, self._find_content_boundary(buf, pos))
 
         self.buffer = buf[pos:]
-        del counts[:pos]
+        if counts is not None:
+            if pos == n:
+                self._token_counts = None
+            elif pos:
+                del counts[:pos]
         return tokens
 
     def _find_content_boundary(self, buf: str, start: int) -> int:
         n = len(buf)
-        first_chars = self._literal_first_chars
-        for i in range(start + 1, n):
-            if buf[i] not in first_chars:
-                continue
-            remaining = n - i
-            for lit, _ in self._literal_strings:
-                check_len = min(remaining, len(lit))
-                if buf[i : i + check_len] == lit[:check_len]:
+        literals_by_first2 = self._literals_by_first2
+        single_char_literals = self._single_char_literals
+        prefix_set = self._prefix_set
+        max_literal_len = self._max_literal_len
+        has_empty_literal = self._has_empty_literal
+
+        sfc = self._single_first_char
+        if sfc is not None:
+            always_stop = has_empty_literal or sfc in single_char_literals
+            i = buf.find(sfc, start + 1)
+            while i >= 0:
+                if always_stop:
                     return i
+                if n - i < max_literal_len and buf[i:] in prefix_set:
+                    return i
+                cands2 = literals_by_first2.get(buf[i : i + 2])
+                if cands2 is not None:
+                    for lit, _ in cands2:
+                        if buf.startswith(lit, i):
+                            return i
+                i = buf.find(sfc, i + 1)
+            return n
+
+        first_char_re = self._first_char_re
+        if first_char_re is None:
+            return n
+        search = first_char_re.search
+        m = search(buf, start + 1)
+        while m is not None:
+            i = m.start()
+            if has_empty_literal or buf[i] in single_char_literals:
+                return i
+            if n - i < max_literal_len and buf[i:] in prefix_set:
+                return i
+            cands2 = literals_by_first2.get(buf[i : i + 2])
+            if cands2 is not None:
+                for lit, _ in cands2:
+                    if buf.startswith(lit, i):
+                        return i
+            m = search(buf, i + 1)
         return n
 
 
