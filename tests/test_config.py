@@ -4,6 +4,7 @@
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import textwrap
@@ -3011,6 +3012,54 @@ def test_dp_group_uses_configured_timeout_without_current_config(monkeypatch):
     ):
         config.stateless_init_dp_group()
     assert init_group.call_args.kwargs["timeout"] == timedelta(seconds=30)
+
+
+@pytest.mark.parametrize(
+    "master_ip, expected_family",
+    [
+        ("127.0.0.1", socket.AF_INET),
+        ("::1", socket.AF_INET6),
+        ("[::1]", socket.AF_INET6),
+    ],
+)
+def test_pick_stateless_dp_port_uses_matching_address_family(
+    master_ip: str, expected_family: socket.AddressFamily
+):
+    if expected_family == socket.AF_INET6:
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                probe.bind(("::1", 0))
+        except OSError:
+            pytest.skip("IPv6 loopback is not available on this host")
+
+    class _FakeStore:
+        def __init__(self) -> None:
+            self.data: dict[str, bytes] = {}
+
+        def set(self, key: str, value: bytes) -> None:
+            self.data[key] = value
+
+        def get(self, key: str) -> bytes:
+            return self.data[key]
+
+    fake_store = _FakeStore()
+    config = ParallelConfig(data_parallel_size=2, data_parallel_rank=0)
+    config.data_parallel_master_ip = master_ip
+    config._coord_store_port = 12345
+
+    with patch(
+        "vllm.distributed.utils.get_cached_tcp_store_client",
+        return_value=fake_store,
+    ):
+        port, listen_socket = config._pick_stateless_dp_port()
+    try:
+        assert listen_socket is not None
+        assert listen_socket.family == expected_family
+        assert port > 0
+        assert fake_store.get("dp_master_port") == str(port).encode()
+    finally:
+        if listen_socket is not None:
+            listen_socket.close()
 
 
 @pytest.mark.parametrize(
