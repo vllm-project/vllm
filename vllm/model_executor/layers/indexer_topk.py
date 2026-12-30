@@ -186,7 +186,9 @@ def _canonical_topk_kernel(
     out = topk_ptr + row * topk_stride
     slots = tl.arange(0, TOPK)
     picked = tl.load(out + slots)
-    is_picked = picked >= 0
+    # Drop indices outside the row: top_k_per_row_prefill can return stale
+    # shared memory for rows with NaN scores.
+    is_picked = (picked >= 0) & (picked < end - start)
     values = tl.where(
         is_picked,
         tl.load(scores + start + picked, mask=is_picked, other=0.0).to(tl.float32),
