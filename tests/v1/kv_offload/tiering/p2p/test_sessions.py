@@ -74,6 +74,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.session import (
 # Shared PYTHONHASHSEED used by the session under test and the fake peer's
 # ConnectMsg so the handshake succeeds unless a test overrides one side.
 _DEFAULT_HASH_SEED = "0"
+_DEFAULT_REFERENCE_HASH = b"reference"
 
 
 class FakeDataTransport:
@@ -381,6 +382,7 @@ def _make_session(
     peer_id: str = "peer:8000",
     local_id: str = "local:9000",
     local_hash_seed: str = _DEFAULT_HASH_SEED,
+    local_reference_hash: bytes = _DEFAULT_REFERENCE_HASH,
 ) -> tuple[P2PSession, FakeConnection, FakeDataTransport]:
     if conn is None:
         conn = FakeConnection(peer_id=peer_id)
@@ -392,6 +394,7 @@ def _make_session(
         transport=transport,
         local_block_len=transport.block_len,
         local_hash_seed=local_hash_seed,
+        local_reference_hash=local_reference_hash,
         conn=conn,
     )
     return session, conn, transport
@@ -647,6 +650,48 @@ class TestConnectHandshake:
         """Session advertises its own PYTHONHASHSEED in the ConnectMsg."""
         _, conn, _ = _make_session(local_hash_seed="777")
         assert conn._sent[0][ConnectMsg.HASH_SEED] == "777"
+
+    def test_reference_hash_mismatch_marks_dead(self):
+        """Peers that hash one block differently never find each other's blocks.
+
+        The seeds differ too: the error must still name the algorithm option.
+        """
+        _, peer_conn, _ = _make_session(
+            local_hash_seed="other", local_reference_hash=b"other"
+        )
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "--prefix-caching-hash-algo" in (session.death_reason or "")
+
+    def test_seed_mismatch_rejected_when_reference_hash_matches(self):
+        """The reference hash does not cover the seed."""
+        _, peer_conn, _ = _make_session(local_hash_seed="other")
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "PYTHONHASHSEED" in (session.death_reason or "")
+
+    def test_reference_hash_match_succeeds(self, caplog):
+        """Matching reference hashes register the peer without a warning."""
+        _, peer_conn, _ = _make_session()
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        with caplog.at_level(logging.WARNING):
+            session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert "--prefix-caching-hash-algo" not in caplog.text
+
+    def test_missing_reference_hash_allowed_with_warning(self, caplog):
+        """A peer that predates the field connects, and the log says so."""
+        session, conn, transport = _make_session()
+        conn.enqueue(_peer_connect_msg())  # no reference hash
+        with caplog.at_level(logging.WARNING):
+            session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert "--prefix-caching-hash-algo" in caplog.text
 
     def test_ucx_mode_advertised_in_connect_msg(self):
         """Session advertises the transport's UCX error handling mode."""
@@ -1407,7 +1452,7 @@ class TestLookupFlow:
         closed = session.close()
         assert closed.failed_req_ids == ["stalled"]
         assert closed.failed_jobs == []
-        assert closed.failed_stores == []
+        assert closed.stores == []
 
     @pytest.mark.parametrize("action", ["resolve", "finish", "fetch"])
     def test_lookup_deadline_cleared_before_next_batch(self, lookup_clock, action):
@@ -1985,7 +2030,7 @@ class TestServerLookupHandling:
         else:
             assert conn._sent[-1][TransferDoneMsg.SUCCESS] is True
         if completion == "close":
-            assert session.close().failed_stores == [1000]
+            assert session.close().stores == [StoreResult(1000, True)]
             return
         assert session.poll().stores == [StoreResult(1000, True)]
         assert not session.has_pending_work
@@ -2123,7 +2168,7 @@ class TestServerLookupHandling:
         _serve(session, cb)
         if failure == "close":
             result = session.close()
-            assert result.failed_stores == [1000]
+            assert result.stores == [StoreResult(1000, False)]
             assert len(result.failed_serves) == 1
             return
         if failure == "reset":
@@ -3506,6 +3551,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -3526,6 +3572,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         conn = FakeConnection(peer_id="peer:8000")
@@ -3548,6 +3595,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -3555,7 +3603,10 @@ class TestPendingSession:
         result = session.close()
         assert result.failed_jobs == []
         assert result.failed_req_ids == []
-        assert set(result.failed_stores) == {1, 2}
+        assert result.stores == [
+            StoreResult(job_id=1, success=False),
+            StoreResult(job_id=2, success=False),
+        ]
         assert result.failed_serves == []
 
 
@@ -3777,7 +3828,7 @@ class TestDisconnect:
         result = session.close()
         assert set(result.failed_jobs) == {1, 2}
         assert set(result.failed_req_ids) == {"req-1", "req-2"}
-        assert set(result.failed_stores) == {10}
+        assert result.stores == [StoreResult(job_id=10, success=False)]
         assert result.failed_serves == []
 
     def test_close_retains_running_transfer(self):
@@ -3801,7 +3852,7 @@ class TestDisconnect:
         assert data._cancel_calls == [([tid], "wait")]
         assert tid in data._transfers
         assert result.retained == {tid: frozenset({1})}
-        assert result.failed_stores == [2]
+        assert result.stores == [StoreResult(job_id=2, success=False)]
 
     def test_close_releases_stopped_transfer(self):
         """A transfer that has already stopped is released, not retained."""
@@ -3815,7 +3866,83 @@ class TestDisconnect:
 
         assert data._transfers == {}
         assert result.retained == {}
-        assert result.failed_stores == [1]
+        assert result.stores == [StoreResult(job_id=1, success=False)]
+
+    def test_close_flushes_pending_store_results(self):
+        """close() must return uncollected entries in `_pending_store_results`."""
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        transport._peer_faults["peer:8000"] = "NIXL_ERR_REMOTE_DISCONNECT"
+        _fetch(conn, "req-1", [b"k1"], [5])
+        session.poll()
+        # peer_fault already faulted the session; replaying a store finalizes
+        # it into _pending_store_results instead of keeping it in _store_jobs.
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=7)
+
+        result = session.close()
+
+        assert result.stores == [StoreResult(job_id=7, success=False)]
+
+    def test_close_preserves_pending_store_success(self):
+        """close() must preserve success=True for uncollected results."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        # Terminal empty fetch outside collect_results() finalizes job 1 into
+        # _pending_store_results with success=True before the next poll drains it.
+        session._server.on_fetch("req-1", [], [])
+        session.add_stored_blocks("req-2", [OffloadKey(b"k2")], [1], job_id=2)
+
+        result = session.close()
+
+        assert result.stores == [
+            StoreResult(job_id=1, success=True),
+            StoreResult(job_id=2, success=False),
+        ]
+
+    def test_poll_without_conn_drains_pending_store_results(self):
+        """P2PSession.poll() with _conn is None must still drain queued results."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        session._server.on_fetch("req-1", [], [])
+        # Simulate transport/conn already dropped before close() while a
+        # deferred StoreResult sits in _pending_store_results.
+        session._conn = None
+
+        poll_result = session.poll()
+
+        assert poll_result.stores == [StoreResult(job_id=1, success=True)]
+        assert session._server._pending_store_results == []
+
+    def test_drain_pending_aborts_returns_pending_store_results(self):
+        """drain_pending_aborts() must return StoreResults finalized during drain."""
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        _fetch(conn, "req-1", [b"k1"], [5])
+        session.poll()
+        (tid,) = transport._transfers
+        transport._cancel_still_inflight.add(tid)
+
+        conn.enqueue(
+            {
+                TYPE_KEY: AbortFetchMsg.TYPE,
+                AbortFetchMsg.ROUND_SEQ: 0,
+                AbortFetchMsg.KV_REQUEST_ID: "req-1",
+            }
+        )
+        session.poll()
+
+        transport._cancel_still_inflight.discard(tid)
+        rnd = _srv_outbound(session, "req-1")
+        assert rnd is not None
+        rnd.last_cancel_at = None
+
+        stores = session._server.drain_pending_aborts()
+
+        assert stores == [StoreResult(job_id=1, success=False)]
+        assert session._server.drain_pending_aborts() == []
 
     def test_send_failure_marks_connection_dead(self):
         """A raising send must mark the connection dead, not silently drop
@@ -4231,6 +4358,12 @@ class TestConnectMsgValidation:
         with pytest.raises(ValueError, match="hash_seed"):
             ConnectMsg.validate(msg)
 
+    def test_reference_hash_wrong_type(self):
+        msg = self._valid_msg()
+        msg[ConnectMsg.REFERENCE_HASH] = "not bytes"
+        with pytest.raises(ValueError, match="reference_hash"):
+            ConnectMsg.validate(msg)
+
 
 class TestFetchMsgValidation:
     def _valid_msg(self) -> dict:
@@ -4302,6 +4435,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
 
@@ -4329,6 +4463,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
 
@@ -4369,6 +4504,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
         session._connected_at = time.monotonic() - 5
@@ -4398,6 +4534,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
         before = session._last_activity_at
@@ -4544,7 +4681,7 @@ class TestPeerFaultEscalation:
 
         result = session.close()
         assert result.retained == {tid: frozenset({1})}
-        assert 1 not in result.failed_stores
+        assert 1 not in {sr.job_id for sr in result.stores}
         assert tid in transport._transfers
         assert all(mode == "wait" for _, mode in transport._cancel_calls)
 
