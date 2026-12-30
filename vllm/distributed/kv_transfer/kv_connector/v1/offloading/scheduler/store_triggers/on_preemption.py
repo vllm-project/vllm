@@ -32,7 +32,6 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     StoreTrigger,
 )
-from vllm.v1.request import RequestStatus
 
 logger = init_logger(__name__)
 
@@ -82,7 +81,14 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         """A cache reset can preempt a request before the next allocation."""
         for req_id in self._last_computed_tokens:
             state = req_states[req_id]
-            if state.req.status is RequestStatus.PREEMPTED and not state.transfer_jobs:
+            # Preemption resets progress. An intervening abort changes the
+            # status but leaves the spill pending until build_store_jobs.
+            req = state.req
+            if (
+                req.num_preemptions > 0
+                and req.num_computed_tokens == 0
+                and not state.transfer_jobs
+            ):
                 for group in state.group_states:
                     yield from group.block_ids
 

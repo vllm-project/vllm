@@ -4023,6 +4023,8 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
         ("on_compute", "preempt"),
         ("on_compute", "resume"),
         ("on_preemption", "preempt"),
+        ("on_preemption", "reset_spill"),
+        ("on_preemption", "abort_spill"),
     ],
 )
 @pytest.mark.parametrize(
@@ -4059,12 +4061,15 @@ def test_nixl_cannot_overwrite_a_pending_store(
     config.scheduler_config.async_scheduling = False
     config.parallel_config.tensor_parallel_size = 2
     config.parallel_config.world_size = 2
+    pending_spill = release in ("reset_spill", "abort_spill")
+    if pending_spill:
+        config.scheduler_config.policy = "priority"
     # On resume the writer needs five fresh blocks, leaving only its four
     # old store sources available for the receive.
     resume = release == "resume"
     scheduler = create_scheduler(config, num_blocks=10 if resume else 5)
     try:
-        preempt = release in ("preempt", "resume")
+        preempt = release not in ("finish", "reset")
         writer = create_request(
             request_id=1, num_tokens=16, block_size=4, max_tokens=4 if preempt else 1
         )
@@ -4073,8 +4078,8 @@ def test_nixl_cannot_overwrite_a_pending_store(
             writer.prefix_cache_hit_limit = 0
         scheduler.add_request(writer)
         jobs: set[int] = set()
-        steps = [[writer], []] if release == "preempt" else [[writer]]
-        for running in steps:
+
+        def step(running: list[Request]) -> None:
             output = scheduler.schedule()
             meta = output.kv_connector_metadata
             assert isinstance(meta, MultiKVConnectorMetadata)
@@ -4082,14 +4087,19 @@ def test_nixl_cannot_overwrite_a_pending_store(
             assert isinstance(offload, OffloadingConnectorMetadata)
             jobs.update(offload.store_jobs)
             scheduler.update_from_output(output, create_model_runner_output(running))
-        if resume:
+
+        step([writer])
+        if release == "preempt":
+            step([])
+        elif resume or pending_spill:
             assert scheduler.reset_prefix_cache(reset_running_requests=True)
         assert writer.status == (
             RequestStatus.PREEMPTED if preempt else RequestStatus.FINISHED_LENGTH_CAPPED
         )
-        (job_id,) = jobs
         if release == "reset":
             assert scheduler.reset_connector_cache()
+        elif release == "abort_spill":
+            scheduler.finish_requests(writer.request_id, RequestStatus.FINISHED_ABORTED)
 
         reader = create_request(
             request_id=2,
@@ -4100,7 +4110,16 @@ def test_nixl_cannot_overwrite_a_pending_store(
         )
         assert reader.kv_transfer_params is not None
         reader.kv_transfer_params["transfer_id"] = "remote-prefill"
+        if pending_spill:
+            reader.priority = -1
         scheduler.add_request(reader)
+        if pending_spill:
+            # The reader reaches allocation before the reset spill has a job.
+            assert not jobs
+            step([])
+            assert reader.status == RequestStatus.WAITING
+        (job_id,) = jobs
+
         # Either D rank can authorize the peer to write both ranks.
         for _ in range(2):
             output = scheduler.schedule()
@@ -4122,7 +4141,7 @@ def test_nixl_cannot_overwrite_a_pending_store(
                 ),
             )
 
-        if release == "preempt":
+        if writer.status == RequestStatus.PREEMPTED:
             scheduler.finish_requests(writer.request_id, RequestStatus.FINISHED_ABORTED)
         meta = scheduler.schedule().kv_connector_metadata
         assert isinstance(meta, MultiKVConnectorMetadata)
