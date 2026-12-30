@@ -475,11 +475,7 @@ def _chunked_local_tier(
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={
-            "blocks_per_chunk": blocks_per_chunk,
-            # A chunk of these one-head layers fits in one aligned page.
-            "cpu_bytes_to_use": num_cpu_chunks * CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
-        },
+        kv_connector_extra_config={"blocks_per_chunk": blocks_per_chunk},
     )
     kv_config = as_single_stage(
         KVCacheConfig(
@@ -488,7 +484,11 @@ def _chunked_local_tier(
             kv_cache_groups=groups or _chunked_local_groups(),
         )
     )
-    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
+    offloading_config = replace(
+        build_offloading_config(config, kv_config),
+        default_num_blocks=num_cpu_chunks * blocks_per_chunk,
+    )
+    spec = CPUOffloadingSpec(offloading_config)
     assert spec.num_chunks == num_cpu_chunks
     manager = spec.get_manager(None)
     assert isinstance(manager, CPUOffloadingManager)
