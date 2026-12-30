@@ -46,6 +46,7 @@ class CPUActions:
     retains: dict[str, float] = field(default_factory=dict)
     # Whether the keys the request stored are dropped when it finishes.
     invalidate_request: bool = False
+    invalidate_promotions: bool = False
     # (action_type, outcome) -> count.
     outcomes: dict[tuple[str, str], int] = field(default_factory=dict)
 
@@ -93,11 +94,15 @@ def parse_cpu_actions(
             continue
         action_ids.add(action.action_id)
         if action_type == INVALIDATE_ACTION_TYPE and "scope" in action.payload:
-            if action.payload["scope"] != "request" or "lease_id" in action.payload:
+            scope = action.payload["scope"]
+            if scope not in ("request", "promotions") or "lease_id" in action.payload:
                 logger.debug("Rejecting %s with an invalid scope", action_type)
                 actions.record(action_type, OUTCOME_REJECTED)
                 continue
-            actions.invalidate_request = True
+            if scope == "request":
+                actions.invalidate_request = True
+            else:
+                actions.invalidate_promotions = True
             actions.record(action_type, OUTCOME_APPLIED)
             continue
         lease_id = action.payload.get("lease_id")

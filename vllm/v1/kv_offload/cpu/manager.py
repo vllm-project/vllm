@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from time import monotonic
@@ -69,6 +69,9 @@ class _RequestCacheAccess:
     # Chunks stored from the GPU by key, without tiering promotions. Recorded only
     # for a request-scoped cpu.invalidate, which drops them when the request finishes.
     stored_chunks: dict[OffloadKey, ChunkStatus] | None = None
+    promoted_chunks: dict[OffloadKey, ChunkStatus] | None = None
+    # Distinguish this request's outstanding reads from other requests' pins.
+    promotion_pins: Counter[OffloadKey] | None = None
     reused_keys: set[OffloadKey] = field(default_factory=set)
     store_miss_keys: set[OffloadKey] = field(default_factory=set)
     # Keys this request has counted toward store_threshold. Each counts once
@@ -211,11 +214,15 @@ class CPUOffloadingManager(OffloadingManager):
                 )
 
     def _invalidate(
-        self, targets: Iterable[tuple[OffloadKey, ChunkStatus | None]]
-    ) -> None:
-        """Drop keys no live lease retains; ones in use are dropped once released."""
+        self,
+        targets: Iterable[tuple[OffloadKey, ChunkStatus | None]],
+        *,
+        own_pins: Counter[OffloadKey] | None = None,
+    ) -> set[OffloadKey]:
+        """Return the keys whose original copies this call invalidated."""
+        dropped: set[OffloadKey] = set()
         removed_keys: list[OffloadKey] = []
-        applied = not_cached = retained = 0
+        not_cached = retained = shared = 0
         for key, expected in targets:
             chunk = self._policy.get(key)
             if chunk is None or chunk.invalidated or chunk is not expected:
@@ -224,7 +231,10 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk.retained:
                 retained += 1
                 continue
-            applied += 1
+            if own_pins is not None and chunk.ref_cnt > own_pins[key]:
+                shared += 1
+                continue
+            dropped.add(key)
             if chunk.ref_cnt == 0:
                 self._num_evictable_cache_chunks -= chunk.num_slots
                 assert self._num_evictable_cache_chunks >= 0
@@ -237,8 +247,14 @@ class CPUOffloadingManager(OffloadingManager):
         self._add_removed_event(removed_keys)
         self._count_hint_keys(
             INVALIDATE_ACTION_TYPE,
-            HintKeyOutcomes(applied=applied, not_cached=not_cached, retained=retained),
+            HintKeyOutcomes(
+                applied=len(dropped),
+                not_cached=not_cached,
+                retained=retained,
+                shared=shared,
+            ),
         )
+        return dropped
 
     def _get_load_store_spec(
         self,
@@ -389,6 +405,9 @@ class CPUOffloadingManager(OffloadingManager):
         invalidations = self._retention.on_new_request(req_context)
         if invalidations.invalidate_request and state.stored_chunks is None:
             state.stored_chunks = {}
+        if invalidations.invalidate_promotions and state.promoted_chunks is None:
+            state.promoted_chunks = {}
+            state.promotion_pins = Counter()
         if invalidations.lease_keys:
             self._invalidate(
                 (key, self._policy.get(key)) for key in invalidations.lease_keys
@@ -488,6 +507,9 @@ class CPUOffloadingManager(OffloadingManager):
                 self._mark_demand(chunk, monotonic())
             self._pin(key, chunk)
             chunks.append(chunk)
+        state = self._request_accesses.get(req_context.req_id)
+        if state is not None and state.promotion_pins is not None:
+            state.promotion_pins.update(keys)
         if record_access:
             self._record_request_cache_access(
                 keys, positions, req_context, reused_keys=keys
@@ -497,6 +519,9 @@ class CPUOffloadingManager(OffloadingManager):
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
+        state = self._request_accesses.get(req_context.req_id)
+        if state is not None and state.promotion_pins is not None:
+            state.promotion_pins.subtract(keys)
         self._drop_refs(keys)
 
     def _drop_refs(self, keys: Iterable[OffloadKey]) -> None:
@@ -722,9 +747,9 @@ class CPUOffloadingManager(OffloadingManager):
             self._policy.insert(key, chunk, positions.get(key), req_context)
         self._num_write_pending_chunks += num_slots
         state.inserted_keys.update(keys_to_store)
-        # Promotions are not recorded, so a request-scoped invalidate keeps them.
-        if record_stored and state.stored_chunks is not None:
-            state.stored_chunks.update(zip(keys_to_store, chunks))
+        targets = state.stored_chunks if record_stored else state.promoted_chunks
+        if targets is not None:
+            targets.update(zip(keys_to_store, chunks))
 
         # build store specs for allocated chunks
         store_spec = self._get_load_store_spec(keys_to_store, chunks)
@@ -830,15 +855,22 @@ class CPUOffloadingManager(OffloadingManager):
             self._retention.on_request_finished(req_context, frozenset())
             return
         stored_chunks = state.stored_chunks
-        # After policy finalization and all of the request's prepare_store calls.
-        outcomes = self._retention.on_request_finished(
-            req_context, state.seen_keys, dropped_keys=(stored_chunks or {}).keys()
-        )
-        self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
-        if stored_chunks:
+        promoted = state.promoted_chunks
+        if stored_chunks or promoted:
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
             self._retention.sweep_expired()
+        dropped_keys = (stored_chunks or {}).keys()
+        if stored_chunks:
             self._invalidate(stored_chunks.items())
+        if promoted:
+            # A replacement is still eligible for this request's lease.
+            dropped_keys = dropped_keys | self._invalidate(
+                promoted.items(), own_pins=state.promotion_pins
+            )
+        outcomes = self._retention.on_request_finished(
+            req_context, state.seen_keys, dropped_keys=dropped_keys
+        )
+        self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
 
     def _finalize_request_access(
         self, req_context: ReqContext
@@ -887,10 +919,14 @@ class CPUOffloadingManager(OffloadingManager):
         self._request_accesses = {
             req_id: _RequestCacheAccess(
                 stored_chunks={} if state.stored_chunks is not None else None,
+                promoted_chunks={} if state.promoted_chunks is not None else None,
+                promotion_pins=Counter() if state.promotion_pins is not None else None,
                 counted_keys=state.counted_keys,
             )
             for req_id, state in self._request_accesses.items()
-            if state.counted_keys or state.stored_chunks is not None
+            if state.counted_keys
+            or state.stored_chunks is not None
+            or state.promoted_chunks is not None
         }
         self._finished_req_ids.clear()
         self._commit_pins.clear()

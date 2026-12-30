@@ -2611,6 +2611,66 @@ class TestTieringOffloadingManager:
         assert self.manager.lookup([chunks[0]], _CTX)[0] is LookupResult.HIT
         assert self.manager.lookup([chunks[1]], _CTX)[0] is LookupResult.MISS
 
+    @pytest.mark.parametrize("retain", [False, True])
+    def test_promotion_invalidate_during_load(self, manager_setup, retain):
+        actions = [KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "promotions"})]
+        if retain:
+            actions.append(
+                KvHintAction(
+                    "b", "cpu.retain", "1.0", {"lease_id": "L1", "ttl_s": 600.0}
+                )
+            )
+        owner = ReqContext("owner", kv_hints=KvHintsEnvelope("0.1", "owner", actions))
+        reader = ReqContext("reader")
+        self._start_request(owner)
+        self._start_request(reader)
+        shared, private = keys = to_keys([1, 2])
+        self.secondary_tier1.chunks.update(dict.fromkeys(keys, True))
+        self._commit_promotion(keys, owner)
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        self.manager.prepare_load(keys, [16, 32], owner)
+        assert self.manager.commit_hits([shared], [16], reader) is not None
+
+        # Abort before the worker reports completion.
+        self.manager.on_request_finished(owner)
+        self.manager.complete_load(keys, owner)
+        assert self.primary_tier.lookup([private], reader)[0] is LookupResult.MISS
+        assert self.manager.lookup([shared], reader)[0] is LookupResult.HIT
+        self.manager.prepare_load([shared], [16], reader)
+        self.manager.complete_load([shared], reader)
+        assert self.primary_tier.lookup([shared], reader)[0] is LookupResult.HIT
+
+        # Only the shared copy survives, and its lease outlasts the reader's pin.
+        retained = self._reduced_stats()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC]
+        assert (retained > 0) == retain
+
+    def test_reset_promotion_invalidation(self, manager_setup):
+        ctx = _invalidate_request_ctx("owner", "promotions")
+        self._start_request(ctx)
+        old, new = to_keys([1, 2])
+        self.secondary_tier1.chunks[old] = True
+        self._commit_promotion([old], ctx)
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup([old], ctx)[0] is LookupResult.HIT
+        self.manager.reset_cache()
+        self.manager.on_reset_flushed()
+        assert self.primary_tier.lookup([old], ctx)[0] is LookupResult.MISS
+
+        other = ReqContext("other")
+        self._start_request(other)
+        self._write_primary([old], other)
+        self.secondary_tier1.chunks[new] = True
+        self._commit_promotion([new], ctx)
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        self.manager.prepare_load([new], [16], ctx)
+        self.manager.complete_load([new], ctx)
+        self.manager.on_request_finished(ctx)
+        assert self.primary_tier.lookup([old], other)[0] is LookupResult.HIT
+        assert self.primary_tier.lookup([new], other)[0] is LookupResult.MISS
+
     def test_reset_holds_promotions_until_flushed(self, manager_setup):
         chunk = to_keys(range(1))[0]
         self._start_request()
@@ -5303,7 +5363,7 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     mgr.on_request_finished(rel)
 
     sec.lookup_result = LookupResult.HIT
-    promo = ReqContext("promo")
+    promo = _invalidate_request_ctx("promo", "promotions")
     mgr.on_new_request(promo)
     assert mgr.lookup([k1], promo)[0] is LookupResult.HIT_PENDING
     assert mgr.commit_hits([k1], [16], promo) is not None
@@ -5331,6 +5391,35 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     assert out is not None and out.evicted_keys == to_keys([4])
 
 
+def test_retain_covers_replacement_of_invalidated_promotion():
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=1, mmap_region=None)
+    actions = [
+        KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "promotions"}),
+        KvHintAction("b", "cpu.retain", "1.0", {"lease_id": "L1", "ttl_s": 600.0}),
+    ]
+    owner = ReqContext("owner", kv_hints=KvHintsEnvelope("0.1", "owner", actions))
+    primary.on_new_request(owner)
+    key, other = to_keys([1, 2])
+    assert primary.prepare_write([key], {key: 16}, owner) is not None
+    primary.complete_write([key], {key: 16}, owner)
+
+    for i, (new, old) in enumerate([(other, key), (key, other)]):
+        writer = ReqContext(f"writer-{i}")
+        primary.on_new_request(writer)
+        out = primary.prepare_store(
+            [new], [16], writer, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None and out.evicted_keys == [old]
+        primary.complete_store([new], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
+        primary.on_request_finished(writer)
+    primary.on_request_finished(owner)
+
+    assert primary.lookup([key], ReqContext("reader"))[0] is LookupResult.HIT
+    stats = primary.get_stats()
+    assert stats is not None
+    assert flatten_stats(stats)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 1.0
+
+
 def _make_hint_tiering(num_chunks: int):
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=num_chunks, mmap_region=_mock_mmap_region(num_chunks)
@@ -5346,10 +5435,10 @@ def _make_hint_tiering(num_chunks: int):
     ), sec
 
 
-def _invalidate_request_ctx(req_id: str) -> ReqContext:
+def _invalidate_request_ctx(req_id: str, scope: str = "request") -> ReqContext:
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
-    action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
+    action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": scope})
     return ReqContext(
         req_id,
         kv_hints=KvHintsEnvelope("0.1", req_id, [action]),
@@ -5399,7 +5488,14 @@ def test_promotion_preserves_prefix_under_pressure():
     assert out.evicted_keys == [tail]
 
 
-def test_tiering_request_invalidate_keeps_promoted_keys():
+@pytest.mark.parametrize(
+    "scope,promoted,stored",
+    [
+        ("request", LookupResult.HIT, LookupResult.MISS),
+        ("promotions", LookupResult.MISS, LookupResult.HIT),
+    ],
+)
+def test_tiering_invalidate_scope(scope, promoted, stored):
     mgr, sec = _make_hint_tiering(2)
     step = ScheduleEndContext(
         new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
@@ -5407,7 +5503,7 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
     trigger = StoreTrigger.ON_COMPUTE
     k1, k2 = to_keys([1, 2])
     sec.lookup_result = LookupResult.HIT
-    req = _invalidate_request_ctx("r1")
+    req = _invalidate_request_ctx("r1", scope)
     mgr.on_new_request(req)
     assert mgr.lookup([k1], req)[0] is LookupResult.HIT_PENDING
     assert mgr.commit_hits([k1], [16], req) is not None
@@ -5420,7 +5516,6 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
     assert mgr.lookup([k1], req)[0] is LookupResult.HIT
     mgr.prepare_load([k1], [16], req)
     mgr.complete_load([k1], req)
-    # The request also stores k2 from the GPU, which it drops on finish.
     out = mgr.prepare_store([k2], [32], req, trigger=trigger)
     assert out is not None and out.keys_to_store == [k2]
     mgr.complete_store([k2], [32], req, trigger=trigger)
@@ -5428,8 +5523,8 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
 
     other = ReqContext("r2")
     mgr.on_new_request(other)
-    assert mgr.lookup([k1], other)[0] is LookupResult.HIT
-    assert mgr.primary_tier.lookup([k2], other)[0] is LookupResult.MISS
+    assert mgr.primary_tier.lookup([k1], other)[0] is promoted
+    assert mgr.primary_tier.lookup([k2], other)[0] is stored
 
 
 def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
