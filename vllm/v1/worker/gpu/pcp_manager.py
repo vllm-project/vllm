@@ -116,29 +116,21 @@ class PCPManager:
         )
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
+        self._global_view_indices: tuple[torch.Tensor, torch.Tensor] | None = None
         self.set_block_tables(block_tables)
 
-    def set_block_tables(
-        self,
-        block_tables: BlockTables | None,
-        *,
-        needs_global_view: bool = False,
-    ) -> None:
-        """Attach the KV block tables and reserve stable graph input buffers."""
-        if not needs_global_view:
-            self._restore_idx_buffer = self._gather_idx_buffer = None
-        elif self._restore_idx_buffer is None:
-            max_num_tokens = self._max_num_tokens
-            assert max_num_tokens is not None
-            # PIECEWISE graphs retain views of the same indices used for partitioning
-            # and sampling. Both permutations cover the padded all-gather.
-            self._restore_idx_buffer = torch.empty(
-                max_num_tokens * self.pcp_world_size,
+    def enable_global_view(self) -> None:
+        """Reserve stable restore and gather indices for PIECEWISE graph replay."""
+        if self._global_view_indices is None:
+            assert self._max_num_tokens is not None
+            restore = torch.empty(
+                self._max_num_tokens * self.pcp_world_size,
                 dtype=torch.long,
                 device=self.device,
             )
-            self._gather_idx_buffer = torch.empty_like(self._restore_idx_buffer)
+            self._global_view_indices = restore, torch.empty_like(restore)
 
+    def set_block_tables(self, block_tables: BlockTables | None) -> None:
         self._block_tables = block_tables
         if block_tables is not None:
             self.cp_interleave = block_tables.cp_interleave
@@ -339,8 +331,7 @@ class PCPManager:
         )[::-1]
         gathered_kv_write_mask[hidden_restore_idx] = True
 
-        restore = self._restore_idx_buffer
-        gather = self._gather_idx_buffer
+        restore, gather = self._global_view_indices or (None, None)
         self._hidden_restore_idx = async_tensor_h2d(
             hidden_restore_idx,
             device=self.device,
@@ -400,13 +391,14 @@ class PCPManager:
     def _global_view(
         self, batch: InputBatch, local_tokens: int, *, dummy: bool = False
     ) -> PCPGlobalBatch | None:
-        if self._restore_idx_buffer is None or self._block_tables is None:
+        if self._global_view_indices is None:
             return None
         assert self._global_batch_slot_mappings is not None
-        restore = self._restore_idx_buffer[: local_tokens * self.pcp_world_size]
+        assert self._block_tables is not None
+        restore_buffer, gather_buffer = self._global_view_indices
+        restore = restore_buffer[: local_tokens * self.pcp_world_size]
         if dummy:
-            assert self._gather_idx_buffer is not None
-            local = self._local_indices(self._gather_idx_buffer, local_tokens)
+            local = self._local_indices(gather_buffer, local_tokens)
             restore.zero_()
             local.zero_()
         else:
@@ -719,7 +711,7 @@ class PCPManager:
 
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         assert self._local_block_tables is not None
-        if self._restore_idx_buffer is not None:
+        if self._global_view_indices is not None:
             assert self._block_tables is not None
             self._block_tables.get_dummy_block_tables(self._block_tables.max_num_reqs)
         return tuple(
@@ -738,8 +730,8 @@ class PCPManager:
             out=self._local_block_tables,
             out_ptrs=self._local_block_table_ptrs,
         )
-        if self._restore_idx_buffer is not None:
-            batch = self.global_batch
+        if input_batch.pcp is not None and (view := input_batch.pcp.global_view):
+            batch = view.batch
             self._block_tables.gather_block_tables(batch.idx_mapping, batch.num_reqs)
         slot_mappings = self.prepare_slot_mappings()
         return block_tables, slot_mappings
@@ -760,7 +752,7 @@ class PCPManager:
 
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         assert self._gathered_kv_slot_mappings is not None
-        if self._restore_idx_buffer is not None:
+        if self._global_view_indices is not None:
             assert self._global_batch_slot_mappings is not None
             self._global_batch_slot_mappings.fill_(PAD_SLOT_ID)
         self._gathered_kv_slot_mappings.fill_(PAD_SLOT_ID)

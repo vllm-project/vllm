@@ -750,6 +750,7 @@ def test_dcp_group_ranks_match_collective_order(
         engram_config=None,
     )
     groups = _init_parallel_groups(monkeypatch, config)
+    assert "tp_pcp" not in groups
     dcp_groups = groups["dcp"]
     assert all(len(ranks) == dcp_size for ranks in dcp_groups)
     assert all(ranks == sorted(ranks) for ranks in dcp_groups)
@@ -820,17 +821,15 @@ def test_kda_group_stays_within_pipeline_stage(monkeypatch, tp):
     from vllm.distributed.parallel_state import get_tp_pcp_group
 
     config = create_test_vllm_config()
-    monkeypatch.setattr(
-        config.model_config.hf_text_config, "model_type", "glm5_next_text"
-    )
     config.parallel_config = ParallelConfig(
         distributed_executor_backend="mp",
         tensor_parallel_size=tp,
         pipeline_parallel_size=2,
         prefill_context_parallel_size=2,
     )
-    groups = _init_parallel_groups(monkeypatch, config)
     size = 2 * tp
+    config.parallel_config.recurrent_tp_size = size
+    groups = _init_parallel_groups(monkeypatch, config)
     assert get_tp_pcp_group().ranks == list(range(size))
     assert groups["pcp" if tp == 1 else "tp_pcp"] == [
         list(range(size)),

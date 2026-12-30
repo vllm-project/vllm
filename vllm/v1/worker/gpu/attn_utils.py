@@ -517,12 +517,23 @@ def build_attn_metadata_for_batch(
 ) -> dict[str, Any]:
     view = input_batch.pcp.global_view if input_batch.pcp is not None else None
     if view is not None:
+        # A cache group can contain backends using different token orders.
+        local_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
+        global_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
+        for i, groups in enumerate(attn_groups):
+            for group in groups:
+                if group.backend.uses_global_pcp_batch:
+                    global_groups[i].append(group)
+                else:
+                    local_groups[i].append(group)
+
+        # Request metadata is indexed by the original batch, not local segments.
         local_metadata = _build_attn_metadata_for_view(
             input_batch,
             cudagraph_mode,
             block_tables,
             slot_mappings,
-            attn_groups,
+            local_groups,
             kv_cache_config,
             capture_max_seq_len,
             ubatch_idx,
@@ -533,6 +544,7 @@ def build_attn_metadata_for_batch(
         input_batch = view.batch
         block_tables = view.block_tables
         slot_mappings = view.slot_mappings
+        attn_groups = global_groups
 
     metadata = _build_attn_metadata_for_view(
         input_batch,
@@ -677,17 +689,7 @@ def build_attn_metadata(
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
-        if pcp is None:
-            groups = groups_with_metadata_builders(attn_groups[i])
-        else:
-            # A KV cache group can contain both local and global backends.
-            global_view = not pcp_partitioned
-            groups = [
-                group
-                for group in attn_groups[i]
-                if group.metadata_builders
-                and group.backend.uses_global_pcp_batch == global_view
-            ]
+        groups = groups_with_metadata_builders(attn_groups[i])
         if not groups:
             continue
         block_table = block_tables[i]

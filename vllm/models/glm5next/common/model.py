@@ -566,7 +566,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # MTP layers use the non-mHC path which has no sp_reduce_scatter, so
         # their o_proj must still reduce normally.
         # KDA under PCP reduces across the whole stage before selecting local rows.
-        kda_pcp = is_kda_layer and parallel_config.prefill_context_parallel_size > 1
+        kda_pcp = is_kda_layer and self.self_attn.pcp_size > 1
         if self.is_sequence_parallel and not is_mtp_layer and not kda_pcp:
             self.self_attn.o_proj.reduce_results = False
         self.post_attention_layernorm = RMSNorm(
@@ -1334,7 +1334,7 @@ class Glm5NextForCausalLM(
             else 0
         )
         return MambaStateShapeCalculator.kda_state_shape(
-            vllm_config.recurrent_tp_size,
+            vllm_config.parallel_config.recurrent_tp_size,
             hf_config.linear_num_heads,
             hf_config.linear_head_dim,
             conv_kernel_size=hf_config.linear_conv_kernel_dim,

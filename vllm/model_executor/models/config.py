@@ -462,15 +462,16 @@ class Glm5NextModelConfig(VerifyAndUpdateConfig):
         from vllm.config.vllm import OptimizationLevel
         from vllm.platforms import current_platform
 
-        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+        pc = vllm_config.parallel_config
+        if pc.prefill_context_parallel_size > 1:
+            pc.recurrent_tp_size = (
+                pc.tensor_parallel_size * pc.prefill_context_parallel_size
+            )
             spec = vllm_config.speculative_config
             if spec is not None and spec.enable_adaptive_verification:
                 raise NotImplementedError(
                     "GLM-5.3-Flash PCP does not support adaptive verification."
                 )
-            if spec is not None and spec.method == "mtp":
-                # Draft graphs cannot replay rank-local PCP inputs.
-                spec.enforce_eager = True
             compilation = vllm_config.compilation_config
             mode = compilation.cudagraph_mode
             # TODO(qcs): Support FULL graphs with local queries and global KDA state.

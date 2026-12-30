@@ -467,7 +467,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         prefix: str = "",
     ) -> None:
         super().__init__(config, vllm_config, prefix)
-        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        pc = vllm_config.parallel_config
+        self.pcp_size = divide(pc.recurrent_tp_size, pc.tensor_parallel_size)
         tp = get_tp_pcp_group() if self.pcp_size > 1 else get_tp_group()
         self.tp_size, self.tp_rank = tp.world_size, tp.rank_in_group
 

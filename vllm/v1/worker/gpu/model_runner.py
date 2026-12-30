@@ -849,14 +849,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cp_interleave=self.cp_interleave,
         )
         if self.pcp_manager is not None:
-            self.pcp_manager.set_block_tables(
-                self.block_tables,
-                needs_global_view=any(
-                    group.backend.uses_global_pcp_batch
-                    for groups in self.attn_groups
-                    for group in groups
-                ),
-            )
+            self.pcp_manager.set_block_tables(self.block_tables)
+            if any(
+                group.backend.uses_global_pcp_batch
+                for groups in self.attn_groups
+                for group in groups
+            ):
+                self.pcp_manager.enable_global_view()
         self.ubatch_runner = maybe_build_ubatch_runner(
             self.vllm_config,
             self.device,

@@ -15,6 +15,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops import pcp as attention_pcp
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
 from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
@@ -67,7 +68,9 @@ def _make_capture_manager(
         max_num_reqs=4,
         max_num_tokens=8,
     )
-    manager.set_block_tables(block_tables, needs_global_view=needs_global_view)
+    manager.set_block_tables(block_tables)
+    if needs_global_view:
+        manager.enable_global_view()
     return manager, block_tables
 
 
@@ -589,6 +592,19 @@ def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
     assert aux_hidden_states is None
     assert batch is manager.global_batch
     assert restored.shape[0] == dummy.num_tokens
+
+
+def test_block_table_rebind_preserves_global_view():
+    manager, _ = _make_capture_manager(
+        torch.zeros((4, 2), dtype=torch.int32), needs_global_view=True
+    )
+    tables = BlockTables([2], 4, 8, [2], torch.device("cpu"))
+    manager.set_block_tables(tables)
+    batch = InputBatch.make_dummy(2, 2, manager.input_buffers, max_query_len=1)
+    local, _ = manager.prepare_inputs_for_capture_or_profile(batch)
+    view = local.pcp.global_view
+    assert view is not None
+    assert view.block_tables[0].data_ptr() == tables.input_block_tables[0].data_ptr()
 
 
 def test_block_table_rebind_updates_interleave():

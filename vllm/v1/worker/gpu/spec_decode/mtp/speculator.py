@@ -3,7 +3,6 @@
 
 import torch.nn as nn
 
-from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
@@ -12,11 +11,6 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 
 class MTPSpeculator(TargetDependentARSpeculator):
     share_mtp_topk_indices: bool = False
-
-    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        if self.speculative_config.enforce_eager:
-            cudagraph_mode = CUDAGraphMode.NONE
-        super().init_cudagraph_manager(cudagraph_mode)
 
     def load_draft_model(
         self,

@@ -23,8 +23,9 @@ HIDDEN, INTERMEDIATE, TP_SIZE = 8, 16, 2
 
 
 class _Attention(nn.Module):
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *, vllm_config, **kwargs) -> None:
         super().__init__()
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.o_proj = SimpleNamespace(reduce_results=True)
 
 

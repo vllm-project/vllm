@@ -32,6 +32,7 @@ from vllm.model_executor.models.config import (
 from vllm.models.glm5next.common.kda import Glm5NextLinearAttentionBackend
 from vllm.models.glm5next.common.model import Glm5NextForCausalLM
 from vllm.models.glm5next.nvidia import sparse_indexer
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.mla import compressor_utils
 from vllm.v1.attention.backends.mla import indexer as mla_indexer
 from vllm.v1.attention.backends.mla.indexer import (
@@ -50,6 +51,7 @@ from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -75,14 +77,15 @@ def hybrid_config(request):
         model_config_kwargs={"max_model_len": 128, "dtype": "bfloat16"},
     )
     # Exercise the model hook independently of CPU runner platform restrictions.
-    tp, pcp = getattr(request, "param", (2, 2))
+    tp, pcp, pp = getattr(request, "param", (2, 2, 2))
     config.parallel_config = ParallelConfig(
         tensor_parallel_size=tp,
         prefill_context_parallel_size=pcp,
-        pipeline_parallel_size=2,
+        pipeline_parallel_size=pp,
         enable_expert_parallel=True,
         distributed_executor_backend="mp",
     )
+    Glm5NextModelConfig.verify_and_update_config(config)
     HybridAttentionMambaModelConfig.verify_and_update_config(config)
     return config
 
@@ -124,7 +127,10 @@ def test_glm5next_pcp_rejects_adaptive_verification(hybrid_config):
         Glm5NextModelConfig.verify_and_update_config(hybrid_config)
 
 
-def test_glm5next_pcp_disables_only_draft_graphs(hybrid_config):
+@pytest.mark.parametrize("hybrid_config", [(1, 2, 1)], indirect=True)
+def test_glm5next_pcp_disables_only_draft_graphs(hybrid_config, default_state):
+    hybrid_config.model_config.multimodal_config.language_model_only = True
+    hybrid_config.cache_config.kv_cache_layout = "BLHNC"
     spec = SpeculativeConfig(
         method="mtp",
         num_speculative_tokens=3,
@@ -133,17 +139,28 @@ def test_glm5next_pcp_disables_only_draft_graphs(hybrid_config):
     )
     hybrid_config.speculative_config = spec
     hybrid_config.compilation_config = CompilationConfig(
-        cudagraph_mode=CUDAGraphMode.PIECEWISE
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+        use_breakable_cudagraph=True,
+        prefill_cudagraph_capture_token_sizes=[4],
     )
     Glm5NextModelConfig.verify_and_update_config(hybrid_config)
-    assert spec.enforce_eager
-    assert hybrid_config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    runner = GPUModelRunner(hybrid_config, torch.device("cpu"))
+    runner.model = torch.nn.Identity()
+    runner.model_state = default_state
+    runner.decode_query_len = hybrid_config.uniform_decode_query_len
+    draft = runner.speculator
+    draft.draft_attn_layer_names = set()
+    runner.initialize_kv_cache(KVCacheConfig(1, [], []))
+    assert runner.cudagraph_manager.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    assert draft.prefill_cudagraph_manager.cudagraph_mode == CUDAGraphMode.NONE
+    assert draft.decode_cudagraph_manager.cudagraph_mode == CUDAGraphMode.NONE
 
 
 def test_hybrid_pcp_shards_state_within_each_stage(hybrid_config):
     pc = hybrid_config.parallel_config
     assert pc.for_group(None) == GroupParallelConfig(2, 2, 1)
     assert pc.world_size == 8
+    assert pc.recurrent_tp_size == 4
     _, state = Glm5NextForCausalLM.get_mamba_state_shape_from_config(hybrid_config)
     assert state == (2, 16, 16)
 
@@ -199,15 +216,18 @@ TAIL = (
 
 def _init_builders(state, groups):
     kv = KVCacheConfig(12, [], [])
-    for (group,) in groups:
-        cache_group = new_kv_cache_group(group.layer_names, group.kv_cache_spec)
+    for backends in groups:
+        names = [name for group in backends for name in group.layer_names]
+        cache_group = new_kv_cache_group(names, backends[0].kv_cache_spec)
         kv.kv_cache_groups.append(cache_group)
-        group.create_metadata_builders(
-            state.vllm_config,
-            torch.device("cpu"),
-            kernel_block_size=128 if group.backend is Glm5NextIndexerBackend else None,
-            kv_cache_group=cache_group,
-        )
+        for group in backends:
+            is_indexer = group.backend is Glm5NextIndexerBackend
+            group.create_metadata_builders(
+                state.vllm_config,
+                torch.device("cpu"),
+                kernel_block_size=128 if is_indexer else None,
+                kv_cache_group=cache_group,
+            )
     return kv
 
 
@@ -238,7 +258,8 @@ def _partition(state, batch, layers, rank=0, mode=CUDAGraphMode.NONE):
         [AttentionGroup(backend, [name], spec, i)]
         for i, (name, backend, spec) in enumerate(layers)
     ]
-    manager.set_block_tables(tables, needs_global_view=True)
+    manager.set_block_tables(tables)
+    manager.enable_global_view()
     local = manager.partition_batch(batch, desc)
     return local, local.pcp.global_view, groups, manager
 
@@ -285,6 +306,24 @@ def test_tail_writes_use_global_requests_without_mamba(default_state, rank):
     assert local.num_tokens == 1 - rank
     assert tail.num_decodes == 1
     assert tail.slot_mapping.tolist() == [41]
+
+
+def test_pcp_routes_backends_sharing_one_cache_group(state):
+    batch = InputBatch.make_dummy(
+        2, 2, InputBuffers(2, 2, torch.device("cpu")), max_query_len=1
+    )
+    local, view, groups, _ = _partition(state, batch, [KDA], rank=1)
+    groups[0].append(AttentionGroup(GDNAttentionBackend, ["gdn"], KDA[2], 0))
+    view.block_tables[0][:, 0] = torch.tensor([4, 5])
+    metadata = _prepare(
+        state,
+        local,
+        groups,
+        (torch.tensor([[5]], dtype=torch.int32),),
+        torch.full((1, 2), -1),
+    )
+    assert metadata["gdn"].non_spec_state_indices_tensor.tolist() == [5]
+    assert metadata["kda"].non_spec_state_indices_tensor.tolist() == [4, 5]
 
 
 def test_kda_idle_rank_updates_global_state(hybrid_config, state):
@@ -459,7 +498,7 @@ def kpool_writes(monkeypatch):
     return writes
 
 
-@pytest.mark.parametrize("hybrid_config", [(1, 8)], indirect=True)
+@pytest.mark.parametrize("hybrid_config", [(1, 8, 2)], indirect=True)
 @pytest.mark.parametrize(
     "state,order,start,chunks,decode_tokens",
     [
