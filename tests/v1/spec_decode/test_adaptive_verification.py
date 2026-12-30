@@ -888,7 +888,7 @@ def test_nan_confidences_do_not_affect_other_requests():
     batch = SimpleNamespace(num_reqs=2, idx_mapping=idx_mapping, idx_mapping_np=slots)
     probs = torch.tensor([[float("nan")] * 2, [0.9, 0.9]], device=device)
     for _ in range(3):
-        manager.record_confidences(probs, batch)  # type: ignore[arg-type]
+        manager.record_confidences(probs, batch, 2)  # type: ignore[arg-type]
 
     # Two target tokens and both of the valid request's drafts.
     assert manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), slots) == 4
