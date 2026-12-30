@@ -569,16 +569,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
         assert self._step_region is not None
         self._stores_protected = True
 
-        # A preempted request can resume on different blocks while its old
-        # store is still reading the original sources.
-        sources: set[int] = set()
+        # A writer may have resumed on different blocks. Preserve the original
+        # sources in first-seen order for tail-first release.
+        sources: dict[int, None] = {}
         for job in chain(self._job_statuses.values(), self._reset_fence.values()):
-            sources.update(job.fenced_block_ids or ())
-            sources.update(job.deferred_fence_block_ids or ())
+            for block_id in chain(
+                job.fenced_block_ids or (), job.deferred_fence_block_ids or ()
+            ):
+                sources[block_id] = None
 
         if self._offloading_enabled and self.access_mode.can_write:
             for handler in self._store_handlers.values():
-                sources.update(handler.pending_store_block_ids(self._req_status))
+                for block_id in handler.pending_store_block_ids(self._req_status):
+                    sources[block_id] = None
 
         if sources:
             assert kv_cache_manager is not None

@@ -966,7 +966,8 @@ class KVCacheManager:
         finally:
             for block in blocks:
                 block.step_ref_cnt -= 1
-            pool.free_blocks(blocks)
+            # Evict the tail first so earlier prefix blocks remain usable.
+            pool.free_blocks(reversed(blocks))
 
     def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None:
         """Move free cached GPU blocks ahead of normal LRU blocks for eviction."""

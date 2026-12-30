@@ -4181,6 +4181,60 @@ def test_nixl_cannot_overwrite_a_pending_store(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("reuse_high_prefix", [False, True])
+@patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
+def test_store_hold_preserves_cached_prefix_on_eviction(reuse_high_prefix):
+    """The first eviction after a store hold should cost only the final block."""
+    config = _nixl_offload_config("NixlConnector", 1, "on_compute", cpu_chunks=16)
+    config.scheduler_config.async_scheduling = False
+    scheduler = create_scheduler(config, num_blocks=17)
+    manager = scheduler.kv_cache_manager
+    try:
+        if reuse_high_prefix:
+            # Place the first half above the second half in physical block order.
+            held = occupy_free_blocks(manager, 8)
+            prefix = create_request(num_tokens=32, common_prefix_len=32, block_size=4)
+            assert manager.allocate_slots(prefix, 32) is not None
+            manager.free(prefix)
+            manager.free_block_ids(held)
+
+        writer = create_request(
+            num_tokens=64, common_prefix_len=64, block_size=4, max_tokens=1
+        )
+        scheduler.add_request(writer)
+        fill = scheduler.schedule()
+        stores = _offload_meta(fill).store_jobs
+        assert stores
+        scheduler.update_from_output(fill, create_model_runner_output([writer]))
+
+        # The extra token lets the lookup use all 16 complete blocks.
+        probe = create_request(num_tokens=65, common_prefix_len=64, block_size=4)
+        cached, hit_tokens, _ = manager.get_computed_blocks(probe)
+        assert hit_tokens == 64
+        if reuse_high_prefix:
+            (ids,) = cached.get_block_ids()
+            assert ids[0] > ids[-1]
+
+        reader = create_request(
+            num_tokens=4, block_size=4, do_remote_prefill=True, num_remote_blocks=1
+        )
+        scheduler.add_request(reader)
+        blocked = scheduler.schedule()
+        assert reader.status == RequestStatus.WAITING
+        scheduler.update_from_output(
+            blocked,
+            create_model_runner_output(
+                [], kv_connector_worker_meta=_offload_reports(stores)
+            ),
+        )
+        scheduler.schedule()
+        assert reader.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert manager.get_computed_blocks(probe)[1] == 15 * 4
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
 @patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
 def test_read_only_preemption_does_not_block_nixl():
     """A CPU hit can update preemption tracking even when stores are disabled."""
