@@ -1208,10 +1208,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
 
         # Prefer TRTLLM/XQA for decoding whenever supported. The decode kernel
         # must be selected statically for FULL cudagraph capture.
-        # XQA reads an NVFP4 cache only on SM12x; SM90 decodes it with fa2.
+        # XQA reads an NVFP4 cache on SM120; SM90 and SM121 (GB10) decode it
+        # with fa2 (on SM121, FA2 beats XQA across B=1..8 at 32K-127K).
         can_use_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
             self.num_qo_heads, self.num_kv_heads, is_prefill=False
-        ) and (not self.nvfp4_fa2 or current_platform.is_device_capability_family(120))
+        ) and (not self.nvfp4_fa2 or current_platform.is_device_capability(120))
         # Page sizes >= 128 require the trtllm-gen GQA/MQA path (guaranteed by
         # get_supported_kernel_block_sizes).
         assert self.page_size <= 64 or (
