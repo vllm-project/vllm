@@ -298,10 +298,27 @@ def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
     _run("full", prompt_chunks, CAPACITY_CHUNKS * BS, resend=True)
 
 
-@pytest.mark.parametrize("layout,hit_tokens", [("full", 48), ("full/swa3", 36)])
+@pytest.mark.parametrize(
+    "layout,hit_tokens", [("full", 48), ("full/full", 24), ("full/swa2", 40)]
+)
+def test_oversized_hit_is_looked_up_only_to_the_cpu_tier_capacity(layout, hit_tokens):
+    """The walk stops at what one load can read, so its hit commits as is."""
+    commit_hits = TieringOffloadingManager.commit_hits
+    committed = []
+
+    def record(self, keys, *args):
+        committed.append(len(keys))
+        return commit_hits(self, keys, *args)
+
+    with patch.object(TieringOffloadingManager, "commit_hits", record):
+        _run(layout, 16, hit_tokens)
+    assert max(committed) == CAPACITY_CHUNKS
+
+
+@pytest.mark.parametrize("layout,hit_tokens", [("full", 32), ("full/swa3", 20)])
 def test_hit_is_refused_once_per_plan(layout, hit_tokens):
     """The refusal says how much fits, so the next commit takes it."""
-    commits = _run(layout, 16, hit_tokens)
+    commits = _run(layout, 16, hit_tokens, taken_chunks=4)
     assert [fits for _, fits in commits[:2]] == [False, True]
 
 
@@ -326,7 +343,7 @@ def test_second_request_adds_to_the_chunks_the_first_promotes():
     """The first request promotes 7 + 2 chunks and leaves two slots free. The
     second one shares them, so 8 + 2 chunks fit."""
     commits = _run("full/swa2", 7, 28, 64, cpu_chunks=11, second_prompt_chunks=16)
-    assert commits[:4] == [(9, True), (18, False), (11, False), (10, True)]
+    assert commits[:3] == [(9, True), (11, False), (10, True)]
 
 
 def test_longer_load_can_read_fewer_chunks():

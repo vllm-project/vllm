@@ -642,6 +642,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 max_hit_size_tokens,
                 num_computed_tokens + req_status.max_load_tokens,
             )
+        max_load_keys = req_status.offloading_context.max_load_keys
+        if (
+            max_load_keys is not None
+            and self._num_keys_to_commit(req_status, max_hit_size_tokens)
+            > max_load_keys
+        ):
+            max_hit_size_tokens = self._largest_load_of(
+                req_status, max_hit_size_tokens, max_load_keys
+            )
         if self._sliding_window_groups and self._mamba_align_size is not None:
             # Constrain hit-window to the mamba block size.
             max_hit_size_tokens = round_down(

@@ -162,6 +162,11 @@ class CPUOffloadingManager(OffloadingManager):
         neither counts."""
         return self._invalidation_epoch
 
+    @property
+    def num_chunks(self) -> int:
+        """How many chunks the cache holds."""
+        return self._num_chunks
+
     # --- chunk pool ---
 
     def _get_num_free_chunks(self) -> int:
