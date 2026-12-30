@@ -3099,18 +3099,25 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
         ):
             return cls(engine, role, kv_config)
 
-    for extra in ({}, {"advertise_store_lookup_layout": "true"}):
-        assert connector(**extra).get_handshake_metadata() is None
-    owner = connector(advertise_store_lookup_layout=True)
+    assert connector(enable_lookup=False).get_handshake_metadata() is None
+    with monkeypatch.context() as env:
+        env.setenv("MC_MS_AUTO_DISC", "1")
+        assert connector().get_handshake_metadata() is None
+    owner = connector()
     metadata = owner.get_handshake_metadata()
     assert metadata is not None
-    scheduler = connector(KVConnectorRole.SCHEDULER, advertise_store_lookup_layout=True)
-    scheduler.set_xfer_handshake_metadata_pp_aware({(0, 0): metadata})
+    scheduler = connector(KVConnectorRole.SCHEDULER)
 
-    report = scheduler.get_kv_cache_lookup_metadata
-    assert report(hash_block_size=16, partial_hash_hits=True) == {}
-    assert report(hash_block_size=400, partial_hash_hits=False) == {}
-    lookup = report(hash_block_size=400, partial_hash_hits=True)
+    def report(block_size, partial):
+        scheduler.bind_kv_cache_manager(
+            MagicMock(hash_block_size=block_size, enable_partial_hash_hits=partial)
+        )
+        scheduler.set_xfer_handshake_metadata_pp_aware({(0, 0): metadata})
+        return scheduler.kv_connector_layout
+
+    assert report(16, True) is None
+    assert report(400, False) is None
+    lookup = report(400, True)
     assert lookup is not None
     layout = lookup["mooncake_store"]
     assert layout["data_master"] == config["master_server_address"]
@@ -3130,7 +3137,7 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
         for prefix in group["object_prefixes"]
     ]
     scheduler.set_xfer_handshake_metadata_pp_aware({(1, 0): metadata})
-    assert report(hash_block_size=400, partial_hash_hits=True) == {}
+    assert scheduler.kv_connector_layout is None
 
     class CustomStore(store_connector.MooncakeStoreConnector):
         def set_xfer_handshake_metadata(self, metadata):
@@ -3139,7 +3146,7 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
     custom = connector(KVConnectorRole.SCHEDULER, CustomStore)
     custom.set_xfer_handshake_metadata_pp_aware({(0, 0): metadata})
     assert custom.received == {0: metadata}
-    custom_worker = connector(cls=CustomStore, advertise_store_lookup_layout=True)
+    custom_worker = connector(cls=CustomStore)
     assert custom_worker.get_handshake_metadata() is None
 
 

@@ -465,6 +465,13 @@ booleans, negatives, strings, and floats, are ignored with a warning.
 - **kv_consumer**: For instances that load KV caches from the pool.
 - **kv_both**: The instance both stores and loads KV caches. Use this for single-node CPU offloading or prefiller instances.
 
+### Discover the Store layout
+
+With lookup enabled and a static Master, call `Control.GetKvEventSources` with
+`include_mooncake_store_layouts=true`. No KV event publisher is required.
+Restrict gRPC access to trusted clients. Any client on that port can request the
+Master address, tenant ID and object key prefixes.
+
 ### Lookup timeout and circuit breaker
 
 Prefix lookups (blocking, async, and arrival-time prefetch) wait at most
@@ -487,9 +494,6 @@ reset waits at most 60 seconds.
 - `lookup_prefetch_ttl_s` (float): Maximum age of a completed async lookup result, measured from when its RPC returned. Older results are looked up again, as are lookups whose token/hash range changed. Pending lookups use the separate lookup timeout above. Default: `2.0` seconds.
 - `lookup_timeout_s` (float): Maximum wait for a prefix lookup, including executor queue time. Default: `1.0` seconds.
 - `lookup_rpc_port` (int): Custom port for the ZMQ lookup RPC socket. Default: `0`.
-- `advertise_store_lookup_layout` (bool) defaults to `false`. Enable only with a static
-  Master (`host:port`) on a trusted network. Compatible gRPC frontends can expose
-  the Master address, tenant ID and object key prefixes to clients.
 - `custom_mem_pool` (str): Optional Mooncake allocator for the GPU KV cache.
   `"NVLINK"` is used in the [EGM deployment example](#standalone-egm-over-nvlink);
   `"BAREX"` selects the BAR-exposed allocator. Unset by default. Both are

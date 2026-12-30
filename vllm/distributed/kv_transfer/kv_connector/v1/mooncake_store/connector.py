@@ -224,7 +224,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert kv_cache_config is not None, "kv_cache_config is required"
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        self._lookup_metadata: _StoreLookup | None = None
         save_decode_cache = extra_config.get("save_decode_cache", False)
         # Capacity-only: contributes its segment to the store pool but transfers
         # no KV, so the KV-cache-shape invariants below cannot be reached.
@@ -274,30 +273,18 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if type(self) is not MooncakeStoreConnector:
             return super().set_xfer_handshake_metadata_pp_aware(metadata)
         owner = metadata.get((0, 0))
-        extra = self._kv_transfer_config.kv_connector_extra_config
-        self._lookup_metadata = None
+        manager = self._kv_cache_manager
+        self.kv_connector_layout = None
         if (
-            extra.get("advertise_store_lookup_layout") is True
-            and self.connector_scheduler is not None
+            self.connector_scheduler is not None
             and self.connector_scheduler.enable_lookup
             and len(metadata) == 1
             and isinstance(owner, _StoreLookup)
+            and manager is not None
+            and owner.hash_block_size == manager.hash_block_size
+            and owner.partial_hash_hits == manager.enable_partial_hash_hits
         ):
-            self._lookup_metadata = owner
-
-    def get_kv_cache_lookup_metadata(
-        self, *, hash_block_size: int, partial_hash_hits: bool
-    ) -> dict[str, Any] | None:
-        if type(self) is not MooncakeStoreConnector:
-            return None
-        lookup = self._lookup_metadata
-        if (
-            lookup is None
-            or lookup.hash_block_size != hash_block_size
-            or lookup.partial_hash_hits != partial_hash_hits
-        ):
-            return {}
-        return {"mooncake_store": lookup.layout}
+            self.kv_connector_layout = {"mooncake_store": owner.layout}
 
     def on_new_request(self, request: Request) -> None:
         assert self.connector_scheduler is not None
@@ -326,6 +313,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         assert self.connector_scheduler is not None
+        super().bind_kv_cache_manager(kv_cache_manager)
         self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
 
     def has_pending_push_work(self) -> bool:

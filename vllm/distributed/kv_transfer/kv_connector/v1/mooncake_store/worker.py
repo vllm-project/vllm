@@ -1951,7 +1951,6 @@ class MooncakeStoreWorker:
         self._init_lookup_key_prefixes()
         if (
             self.lookup_server is not None
-            and extra_config.get("advertise_store_lookup_layout") is True
             and extra_config.get("enable_lookup", True)
             and os.getenv("MC_MS_AUTO_DISC", "0") == "0"
             and _is_static_master(store_config.master_server_address)

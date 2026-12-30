@@ -213,6 +213,9 @@ class KVConnectorWorkerMetadata(ABC):
 class KVConnectorBase_V1(ABC):
     """Base class for KV connectors."""
 
+    # Optional lookup bindings for trusted frontends, populated at handshake.
+    kv_connector_layout: dict[str, Any] | None = None
+
     # Source label for this connector's external hits. Subclasses must set
     # HOST/DISK/P2P or override get_external_cache_hit_sources().
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED
