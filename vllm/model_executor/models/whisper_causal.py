@@ -37,7 +37,7 @@ from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
-from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.attention.selector import get_attn_backend, has_valid_logits_soft_cap
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
@@ -381,6 +381,7 @@ class WhisperCausalAttentionWithBlockPooling(Attention):
             dtype,
             kv_cache_dtype,
             attn_type=attn_type,
+            has_logits_soft_cap=has_valid_logits_soft_cap(logits_soft_cap),
         )
         attn_backend = create_whisper_attention_backend_with_block_pooling(
             underlying_attn_backend, block_pool_size

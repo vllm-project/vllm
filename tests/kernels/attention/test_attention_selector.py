@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
+from importlib.util import find_spec
 from typing import Literal
 from unittest.mock import patch
 
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
@@ -899,3 +901,174 @@ def test_gemma4_without_fa4_backend(architecture, kv_cache_dtype, expected):
     ):
         Gemma4Config.verify_and_update_config(config)
     assert config.attention_config.backend == AttentionBackendEnum[expected]
+
+
+@pytest.mark.parametrize(
+    ("backend_enum", "attn_type", "expected"),
+    [
+        (AttentionBackendEnum.XPU_ATTN, AttentionType.DECODER, False),
+        (AttentionBackendEnum.FLEX_ATTENTION, AttentionType.DECODER, False),
+        (AttentionBackendEnum.STEP5_DSA, AttentionType.DECODER, False),
+        (AttentionBackendEnum.TRITON_ATTN, AttentionType.DECODER, True),
+        (AttentionBackendEnum.TRITON_ATTN, AttentionType.ENCODER_ONLY, False),
+        (AttentionBackendEnum.FLASH_ATTN, AttentionType.DECODER, True),
+        (AttentionBackendEnum.CPU_ATTN, AttentionType.DECODER, True),
+        (AttentionBackendEnum.CPU_ATTN, AttentionType.ENCODER_ONLY, True),
+        (AttentionBackendEnum.TRITON_FLASH_ATTN, AttentionType.DECODER, True),
+        pytest.param(
+            AttentionBackendEnum.FLASHINFER,
+            AttentionType.DECODER,
+            True,
+            marks=pytest.mark.skipif(
+                find_spec("flashinfer") is None,
+                reason="flashinfer not installed",
+            ),
+        ),
+        pytest.param(
+            AttentionBackendEnum.CAKE,
+            AttentionType.DECODER,
+            False,
+            marks=pytest.mark.skipif(
+                find_spec("flashinfer") is None,
+                reason="flashinfer not installed",
+            ),
+        ),
+    ],
+)
+def test_logits_soft_cap_backend_capabilities(backend_enum, attn_type, expected):
+    """Only backends whose kernels apply logits_soft_cap advertise support."""
+    from vllm.models.step5.nvidia.sparse_attention import (
+        Step5SplitKVFlashAttentionBackend,
+    )
+
+    assert backend_enum.get_class().supports_logits_soft_cap(attn_type) is expected
+    assert not Step5SplitKVFlashAttentionBackend.supports_logits_soft_cap()
+    if backend_enum == AttentionBackendEnum.CAKE:
+        cake_cfg = create_test_vllm_config(
+            attention_config=AttentionConfig(backend=AttentionBackendEnum.CAKE)
+        )
+        with set_current_vllm_config(cake_cfg):
+            assert not (
+                AttentionBackendEnum.FLASHINFER.get_class().supports_logits_soft_cap()
+            )
+
+
+def test_encoder_and_composite_logits_soft_cap():
+    """Triton encoder and mixed composites reject soft-cap; CPU disables ZenTorch."""
+    from vllm.v1.attention.backends.composite import (
+        MMPrefixAttentionRouting,
+        create_composite_attention_backend,
+    )
+    from vllm.v1.attention.backends.cpu_attn import (
+        CPUAttentionBackend,
+        CPUAttentionBackendImpl,
+    )
+    from vllm.v1.attention.backends.flex_attention import FlexAttentionBackend
+    from vllm.v1.attention.backends.triton_attn import (
+        TritonAttentionBackend,
+        TritonAttentionImpl,
+    )
+
+    mixed = create_composite_attention_backend(
+        TritonAttentionBackend,
+        FlexAttentionBackend,
+        name="_TestUnsupportedComposite",
+        backend_name="TEST_UNSUPPORTED_COMPOSITE",
+        module=__name__,
+        routing_policy=MMPrefixAttentionRouting,
+    )
+    assert not mixed.supports_logits_soft_cap()
+
+    cfg = AttentionSelectorConfig(
+        head_size=128,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        block_size=32,
+        attn_type=AttentionType.ENCODER_ONLY,
+        has_logits_soft_cap=True,
+    )
+    triton_reasons = TritonAttentionBackend.validate_configuration(
+        device_capability=DeviceCapability(9, 0), **cfg._asdict()
+    )
+    assert any("logits_soft_cap not supported" in r for r in triton_reasons)
+    assert not CPUAttentionBackend.validate_configuration(
+        device_capability=DeviceCapability(9, 0), **cfg._asdict()
+    )
+
+    common = dict(
+        num_heads=8,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=4,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+        logits_soft_cap=50.0,
+        attn_type=AttentionType.ENCODER_ONLY,
+    )
+    with pytest.raises(NotImplementedError, match="logits_soft_cap"):
+        TritonAttentionImpl(**common)
+
+    with set_current_vllm_config(create_test_vllm_config()):
+        cpu_impl = CPUAttentionBackendImpl(**common)
+        assert cpu_impl.logits_soft_cap == 50.0
+        assert not cpu_impl.use_zentorch_sdpa
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() or current_platform.is_rocm()),
+    reason="Requires GPU platform selector",
+)
+def test_attention_layer_logits_soft_cap_selection(monkeypatch):
+    """Attention and wrapper layers validate and route logits_soft_cap."""
+    from vllm.model_executor.layers.attention.attention import Attention
+    from vllm.model_executor.layers.attention.encoder_only_attention import (
+        EncoderOnlyAttention,
+    )
+    from vllm.model_executor.layers.attention.prefill_prefix_lm_attention import (
+        PrefillPrefixLMAttention,
+    )
+
+    monkeypatch.setattr(torch, "get_default_dtype", lambda: torch.bfloat16)
+    common = dict(num_heads=8, head_size=128, scale=128**-0.5, num_kv_heads=4)
+
+    for layer_cls in (Attention, EncoderOnlyAttention):
+        for invalid_cap in (-1.0, float("nan")):
+            with (
+                set_current_vllm_config(VllmConfig()),
+                pytest.raises(ValueError, match="non-negative"),
+            ):
+                layer_cls(
+                    **common,
+                    logits_soft_cap=invalid_cap,
+                    prefix="test_invalid_soft_cap",
+                )
+
+    unsupported = [AttentionBackendEnum.ROCM_ATTN]
+    if current_platform.is_cuda():
+        unsupported = [AttentionBackendEnum.FLEX_ATTENTION]
+        if find_spec("flashinfer") is not None:
+            unsupported.append(AttentionBackendEnum.CAKE)
+
+    for backend_enum in unsupported:
+        _cached_get_attn_backend.cache_clear()
+        vllm_config = VllmConfig(attention_config=AttentionConfig(backend=backend_enum))
+        with (
+            set_current_vllm_config(vllm_config),
+            pytest.raises(ValueError, match="logits_soft_cap not supported"),
+        ):
+            Attention(
+                **common,
+                logits_soft_cap=50.0,
+                prefix=f"test_soft_cap_reject_{backend_enum.name}",
+            )
+
+    _cached_get_attn_backend.cache_clear()
+    with set_current_vllm_config(VllmConfig()):
+        layer = Attention(**common, logits_soft_cap=50.0, prefix="test_soft_cap_auto")
+        prefix_lm = PrefillPrefixLMAttention(
+            **common, logits_soft_cap=50.0, prefix="test_soft_cap_prefix_lm"
+        )
+    assert layer.attn_backend.supports_logits_soft_cap()
+    assert prefix_lm.attn_backend.supports_logits_soft_cap()
+    assert prefix_lm.attn_backend.supports_non_causal()

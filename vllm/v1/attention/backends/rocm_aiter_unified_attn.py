@@ -110,6 +110,10 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
         return True
 
     @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = AttentionType.DECODER) -> bool:
+        return attn_type not in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY)
+
+    @classmethod
     def supports_non_causal(cls) -> bool:
         return False
 
@@ -164,6 +168,8 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
 
 
 class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
+    _supports_logits_soft_cap: ClassVar[bool] = True
+
     def fused_output_quant_supported(self, quant_key: QuantKey):
         return quant_key == kFp8StaticTensorSym
 
@@ -214,6 +220,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         self._use_shuffle_kv = (
             self._shuffle_kv_layout and self.attn_type != AttentionType.ENCODER_DECODER
         )
+        self._kv_quant_mode = get_kv_quant_mode(self.kv_cache_dtype)
 
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
@@ -338,6 +345,10 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 shuffled_kv_cache=self._use_shuffle_kv,
             )
         else:
+            if self._use_shuffle_kv:
+                raise NotImplementedError(
+                    "Shuffled KV cache is causal-only in RocmAiterUnifiedAttentionImpl."
+                )
             # The aiter kernel is causal-only. Non-causal cross-attention
             # (ENCODER_DECODER, e.g. Whisper) falls back to the vLLM Triton
             # unified kernel, which shares this layout and honors the flag.
@@ -367,6 +378,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 v_descale=layer._v_scale.expand(descale_shape),
                 sinks=self.sinks,
                 output_scale=output_scale,
+                kv_quant_mode=self._kv_quant_mode,
             )
 
         return output
@@ -390,10 +402,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 reshape_and_cache_shuffle_triton,
             )
 
-            if get_kv_quant_mode(self.kv_cache_dtype) == KVQuantMode.FP8_PER_TENSOR:
+            if self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR:
                 key_cache = key_cache.view(self.fp8_dtype)
                 value_cache = value_cache.view(self.fp8_dtype)
-            _dummy = torch.empty(1, dtype=torch.float32, device=key.device)
             reshape_and_cache_shuffle_triton(
                 key,
                 value,
@@ -401,8 +412,8 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 value_cache,
                 slot_mapping,
                 self.kv_cache_dtype,
-                _dummy,
-                _dummy,
+                layer._k_scale,
+                layer._v_scale,
             )
             return
 

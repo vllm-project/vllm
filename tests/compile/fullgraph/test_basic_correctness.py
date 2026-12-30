@@ -51,7 +51,7 @@ class TestSetting:
             ],
             pp_size=1,
             tp_size=1,
-            attn_backend=ATTN_BACKEND,
+            attn_backend="auto" if current_platform.is_rocm() else ATTN_BACKEND,
             method="encode",
         ),
     ],

@@ -362,6 +362,10 @@ class DASHAttentionBackend(TritonAttentionBackend):
     def get_builder_cls() -> type[DASHAttentionMetadataBuilder]:
         return DASHAttentionMetadataBuilder
 
+    @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = "decoder") -> bool:
+        return False
+
 
 class DASHAttention(nn.Module):
     def __init__(

@@ -554,6 +554,10 @@ class FlashAttentionBackend(AttentionBackend):
         return True
 
     @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = "decoder") -> bool:
+        return True
+
+    @classmethod
     def supports_batch_invariance(cls) -> bool:
         return True
 

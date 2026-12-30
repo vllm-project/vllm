@@ -178,16 +178,17 @@ def test_segmented_attention_uses_dedicated_backend_components():
     assert RocmSegmentedAttentionBackend.get_name() == "ROCM_SEGMENTED_ATTN"
     assert RocmSegmentedAttentionBackend.supports_non_causal()
     assert RocmSegmentedAttentionBackend.supports_sliding_window()
+    assert not RocmSegmentedAttentionBackend.supports_logits_soft_cap()
     assert RocmSegmentedAttentionBackend.supports_sink()
     assert not RocmSegmentedAttentionBackend.supports_mm_prefix()
 
 
 @pytest.mark.parametrize(
-    "sliding_window,logits_soft_cap,has_sinks",
-    [(4096, None, False), (None, 50.0, False), (None, None, True)],
+    "sliding_window,has_sinks",
+    [(4096, False), (None, True)],
 )
 def test_segmented_attention_admits_unified_fallback_features(
-    monkeypatch, sliding_window, logits_soft_cap, has_sinks
+    monkeypatch, sliding_window, has_sinks
 ):
     from vllm.platforms import rocm
     from vllm.v1.attention.backend import AttentionType
@@ -207,7 +208,7 @@ def test_segmented_attention_admits_unified_fallback_features(
         alibi_slopes=None,
         sliding_window=sliding_window,
         kv_cache_dtype="auto",
-        logits_soft_cap=logits_soft_cap,
+        logits_soft_cap=None,
         attn_type=AttentionType.DECODER,
         sinks=sinks,
     )
@@ -1225,6 +1226,196 @@ def test_unified_attn_drops_lhbnc_with_kv_connector():
 
     assert layouts
     assert all(layout.is_block_compact for layout in layouts)
+
+
+def _soft_cap_selector_config(
+    *,
+    has_logits_soft_cap: bool = True,
+    attn_type: str = "decoder",
+) -> AttentionSelectorConfig:
+    return AttentionSelectorConfig(
+        head_size=256,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        block_size=16,
+        use_mla=False,
+        has_sink=False,
+        use_sparse=False,
+        attn_type=attn_type,
+        has_logits_soft_cap=has_logits_soft_cap,
+    )
+
+
+def test_rocm_mla_validate_configuration_rejects_logits_soft_cap():
+    """ROCm MLA validate_configuration overrides enforce has_logits_soft_cap."""
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLABackend
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
+    )
+
+    cap = DeviceCapability(9, 5)
+    for backend_cls in (AiterMLABackend, ROCMAiterMLASparseBackend):
+        cfg = AttentionSelectorConfig(
+            head_size=576,
+            dtype=torch.bfloat16,
+            kv_cache_dtype="auto",
+            block_size=16,
+            use_mla=True,
+            use_sparse=backend_cls.is_sparse(),
+            has_logits_soft_cap=True,
+        )
+        reasons = backend_cls.validate_configuration(
+            device_capability=cap, **cfg._asdict()
+        )
+        assert "logits_soft_cap not supported" in reasons
+
+
+def test_rocm_impl_logits_soft_cap_guards():
+    """Verify ROCm attention impls enforce logits_soft_cap support guards."""
+    from importlib.util import find_spec
+
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.backend import AttentionType
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionImpl
+    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+        RocmAiterUnifiedAttentionBackend,
+        RocmAiterUnifiedAttentionImpl,
+    )
+    from vllm.v1.attention.backends.rocm_attn import RocmAttentionImpl
+    from vllm.v1.attention.backends.rocm_segmented_attn import (
+        RocmSegmentedAttentionImpl,
+    )
+
+    common = dict(
+        num_heads=8,
+        head_size=256,
+        scale=256**-0.5,
+        num_kv_heads=4,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+    )
+
+    for cap in (None, 0.0):
+        assert RocmAttentionImpl(**common, logits_soft_cap=cap).logits_soft_cap == 0
+
+    for impl_cls in (RocmAttentionImpl, AiterFlashAttentionImpl):
+        with pytest.raises(NotImplementedError, match="logits_soft_cap"):
+            impl_cls(**common, logits_soft_cap=50.0)
+
+    with (
+        patch(
+            "vllm.v1.attention.backends.rocm_segmented_attn.is_rdna",
+            return_value=True,
+        ),
+        pytest.raises(NotImplementedError, match="logits_soft_cap"),
+    ):
+        RocmSegmentedAttentionImpl(**common, logits_soft_cap=50.0)
+
+    enc_reasons = RocmAiterUnifiedAttentionBackend.validate_configuration(
+        device_capability=DeviceCapability(9, 5),
+        **_soft_cap_selector_config(attn_type=AttentionType.ENCODER_ONLY)._asdict(),
+    )
+    assert any("logits_soft_cap not supported" in r for r in enc_reasons)
+
+    if find_spec("aiter") is not None:
+        unified = RocmAiterUnifiedAttentionImpl(**common, logits_soft_cap=50.0)
+        assert unified.logits_soft_cap == 50.0
+        with pytest.raises(NotImplementedError, match="encoder attention"):
+            RocmAiterUnifiedAttentionImpl(
+                **common, logits_soft_cap=50.0, attn_type=AttentionType.ENCODER_ONLY
+            )
+
+
+@pytest.mark.parametrize(
+    "backend_enum",
+    [
+        AttentionBackendEnum.ROCM_ATTN,
+        AttentionBackendEnum.ROCM_AITER_FA,
+        AttentionBackendEnum.ROCM_AITER_FA_GLUON,
+        AttentionBackendEnum.ROCM_RDNA_ATTN,
+        AttentionBackendEnum.ROCM_SEGMENTED_ATTN,
+        AttentionBackendEnum.ROCM_OCTAVE,
+    ],
+)
+def test_rocm_unsupported_backends_reject_logits_soft_cap(
+    backend_enum, mock_get_cdna_version, cleared_attention_selector_cache
+):
+    """Verify unsupported ROCm backends fail validation on logits_soft_cap."""
+    from vllm.platforms.rocm import RocmPlatform
+
+    try:
+        backend_enum.get_class()
+    except ImportError as exc:
+        pytest.skip(f"{backend_enum.name} unavailable: {exc}")
+
+    with pytest.raises(ValueError, match="logits_soft_cap not supported"):
+        RocmPlatform.get_attn_backend_cls(
+            selected_backend=backend_enum,
+            attn_selector_config=_soft_cap_selector_config(),
+        )
+
+
+@pytest.mark.parametrize(
+    (
+        "has_logits_soft_cap",
+        "gfx115x",
+        "gfx1201",
+        "shuffle_kv",
+        "aiter_found",
+        "expected_backend",
+    ),
+    [
+        (False, False, False, False, True, AttentionBackendEnum.ROCM_ATTN),
+        (True, False, False, False, True, AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN),
+        (True, False, False, True, True, AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN),
+        (True, False, False, False, False, AttentionBackendEnum.TRITON_ATTN),
+        (False, True, False, False, False, AttentionBackendEnum.ROCM_RDNA_ATTN),
+        (True, True, False, False, False, AttentionBackendEnum.TRITON_ATTN),
+        (False, False, True, False, False, AttentionBackendEnum.TRITON_ATTN),
+        (True, False, True, False, False, AttentionBackendEnum.TRITON_ATTN),
+    ],
+)
+def test_auto_selection_for_logits_soft_cap(
+    has_logits_soft_cap,
+    gfx115x,
+    gfx1201,
+    shuffle_kv,
+    aiter_found,
+    expected_backend,
+    mock_get_cdna_version,
+    cleared_attention_selector_cache,
+    monkeypatch,
+):
+    """Verify capped layers route to unified or Triton attention across ROCm."""
+    import vllm._aiter_ops as aiter_ops
+    import vllm.platforms.rocm as rocm
+
+    is_rdna = gfx115x or gfx1201
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: gfx1201)
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: gfx1201)
+    monkeypatch.setattr(rocm, "on_rdna", lambda: is_rdna)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx115x", lambda: gfx115x)
+    monkeypatch.setattr(
+        aiter_ops.rocm_aiter_ops,
+        "is_shuffle_kv_cache_enabled",
+        lambda: shuffle_kv,
+    )
+    monkeypatch.setattr(aiter_ops.rocm_aiter_ops, "is_mha_enabled", lambda: aiter_found)
+    monkeypatch.setattr(
+        aiter_ops.rocm_aiter_ops, "is_rdna_aiter_enabled", lambda: False
+    )
+    monkeypatch.setattr(aiter_ops, "is_aiter_found_and_supported", lambda: aiter_found)
+
+    backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+        selected_backend=None,
+        attn_selector_config=_soft_cap_selector_config(
+            has_logits_soft_cap=has_logits_soft_cap
+        ),
+    )
+    assert backend_path == expected_backend.get_path()
 
 
 def test_ultraquant_starts_with_automatic_backend_selection(vllm_runner):

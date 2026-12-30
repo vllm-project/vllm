@@ -46,7 +46,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.attention.selector import get_attn_backend, has_valid_logits_soft_cap
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     FullAttentionManager,
@@ -296,6 +296,7 @@ class Attention(nn.Module, AttentionLayerBase):
         `self.kv_cache`.
         """
         super().__init__()
+        has_logits_soft_cap = has_valid_logits_soft_cap(logits_soft_cap)
         sliding_window: int | None
         if per_layer_sliding_window is not None:
             # per-layer sliding window
@@ -409,6 +410,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 use_per_head_quant_scales=use_per_head_quant_scales,
                 attn_type=attn_type,
                 has_sliding_window=sliding_window is not None,
+                has_logits_soft_cap=has_logits_soft_cap,
             )
         else:
             self.attn_backend = attn_backend

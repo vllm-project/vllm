@@ -370,6 +370,10 @@ class TritonAttentionBackend(AttentionBackend):
         return True
 
     @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = AttentionType.DECODER) -> bool:
+        return attn_type not in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY)
+
+    @classmethod
     def supports_batch_invariance(cls) -> bool:
         return True
 
@@ -539,6 +543,13 @@ class TritonAttentionImpl(AttentionImpl):
                     f"{cap_str}); bfloat16 requires SM80+. Re-run with "
                     f"--kv-cache-dtype float16."
                 )
+        if logits_soft_cap and attn_type in (
+            AttentionType.ENCODER,
+            AttentionType.ENCODER_ONLY,
+        ):
+            raise NotImplementedError(
+                "TRITON_ATTN does not support logits_soft_cap for encoder attention."
+            )
         if logits_soft_cap is None:
             # In flash-attn, setting logits_soft_cap as 0 means no soft cap.
             logits_soft_cap = 0

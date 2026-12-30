@@ -25,7 +25,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash_diffkv,
 )
-from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.attention.selector import get_attn_backend, has_valid_logits_soft_cap
 from vllm.v1.core.single_type_kv_cache_manager import SinkFullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -133,7 +133,14 @@ class StaticSinkAttention(Attention, CustomOp):
         if attn_backend is not None:
             underlying_attn_backend = attn_backend
         else:
-            underlying_attn_backend = get_attn_backend(head_size, dtype, kv_cache_dtype)
+            underlying_attn_backend = get_attn_backend(
+                head_size,
+                dtype,
+                kv_cache_dtype,
+                has_logits_soft_cap=has_valid_logits_soft_cap(
+                    kwargs.get("logits_soft_cap")
+                ),
+            )
         attn_backend = create_static_sink_attention_backend(
             underlying_attn_backend,  # type: ignore[arg-type]
             sink_len=sink_len,

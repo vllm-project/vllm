@@ -16,7 +16,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     subclass_attention_backend_with_overrides,
 )
-from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.attention.selector import get_attn_backend, has_valid_logits_soft_cap
 from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -212,6 +212,9 @@ class CrossAttention(Attention):
             dtype,
             kv_cache_dtype,
             attn_type=AttentionType.ENCODER_DECODER,
+            has_logits_soft_cap=has_valid_logits_soft_cap(
+                kwargs.get("logits_soft_cap")
+            ),
         )
         attn_backend = create_cross_attention_backend(underlying_attn_backend)
 
