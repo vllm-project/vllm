@@ -17,6 +17,7 @@ from tests.v1.kv_connector.unit.utils import (
     occupy_free_blocks,
 )
 from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.test_factory import SingleArgExternalOffloadingSpec
 from vllm.config import SpeculativeConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
@@ -39,6 +40,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import RequestStatus
@@ -122,17 +124,25 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
     assert tiering_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
     assert tiering_spec.offload_prompt_only is False
 
-    # FSOffloadingSpec still only allows on_compute.
+    # FSOffloadingSpec also allows on_preemption.
+    fs_spec = FSOffloadingSpec(
+        make_offloading_config(
+            spec_name="FSOffloadingSpec",
+            cpu_bytes_to_use=None,
+            extra_config={
+                "root_dir": str(tmp_path),
+                "store_trigger": "on_preemption",
+            },
+        )
+    )
+    assert fs_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert fs_spec.offload_prompt_only is False
+
+    # Specs inheriting OffloadingSpec's default STORE_TRIGGERS_ALLOWED still
+    # reject on_preemption.
     with pytest.raises(ValueError, match="Invalid store_trigger"):
-        FSOffloadingSpec(
-            make_offloading_config(
-                spec_name="FSOffloadingSpec",
-                cpu_bytes_to_use=None,
-                extra_config={
-                    "root_dir": str(tmp_path),
-                    "store_trigger": "on_preemption",
-                },
-            )
+        SingleArgExternalOffloadingSpec(
+            make_offloading_config(extra_config={"store_trigger": "on_preemption"})
         )
 
 
@@ -1056,9 +1066,10 @@ def test_preemption_split_keeps_multiblock_chunk_atomic(request_runner):
     assert bg_src.block_ids.tolist() == req1_blocks[0:2]
 
 
-def test_preemption_split_interleaved_chunks(request_runner):
+@pytest.mark.parametrize("spec_kind", ["cpu", "fs"])
+def test_preemption_split_interleaved_chunks(request_runner, spec_kind: str):
     """Interleaved urgent [1, 3] and background [0, 2] accepted chunks with a
-    resident hole slice CPULoadStoreSpec by accepted index and keep positions."""
+    resident hole slice CPU/FS load-store specs by accepted index and keep positions."""
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=16,
@@ -1077,25 +1088,34 @@ def test_preemption_split_interleaved_chunks(request_runner):
     keys = list(req_status.group_states[0].offload_keys[:5])
     offered_positions = [(i + 1) * 4 for i in range(len(keys))]
 
-    emitted: list[tuple[list[tuple[OffloadKey, int]], list[int], list[int]]] = []
+    emitted: list[tuple[list[tuple[OffloadKey, int]], list[int], list[object]]] = []
 
     class _RecordingSink:
         def add_job(self, req_id, positions, src_spec, dst_spec, **_):
             assert isinstance(src_spec, GPULoadStoreSpec)
-            assert isinstance(dst_spec, CPULoadStoreSpec)
+            if spec_kind == "cpu":
+                assert isinstance(dst_spec, CPULoadStoreSpec)
+                dst_items: list[object] = dst_spec.chunk_ids.tolist()
+            else:
+                assert isinstance(dst_spec, FSLoadStoreSpec)
+                dst_items = list(dst_spec.keys)
             emitted.append(
-                (
-                    list(positions.items()),
-                    src_spec.block_ids.tolist(),
-                    dst_spec.chunk_ids.tolist(),
-                )
+                (list(positions.items()), src_spec.block_ids.tolist(), dst_items)
             )
 
-    # Offered [k0..k4] with k0 already resident -> accepted [k1..k4] at CPU
-    # slots [7, 2, 9, 4]; blocks[2], blocks[4] are urgent (accepted idx 1, 3).
+    # Offered [k0..k4] with k0 already resident -> accepted [k1..k4];
+    # blocks[2], blocks[4] are urgent (accepted idx 1, 3).
+    if spec_kind == "cpu":
+        store_spec: LoadStoreSpec = CPULoadStoreSpec([7, 2, 9, 4])
+        urgent_dst: list[object] = [2, 4]
+        bg_dst: list[object] = [7, 9]
+    else:
+        store_spec = FSLoadStoreSpec(keys[1:])
+        urgent_dst = [keys[2], keys[4]]
+        bg_dst = [keys[1], keys[3]]
     store_output = PrepareStoreOutput(
         keys_to_store=keys[1:],
-        store_spec=CPULoadStoreSpec([7, 2, 9, 4]),
+        store_spec=store_spec,
         evicted_keys=[],
     )
     add_store_job(
@@ -1110,8 +1130,8 @@ def test_preemption_split_interleaved_chunks(request_runner):
         write_candidate_block_ids={blocks[2], blocks[4]},
     )
     assert emitted == [
-        ([(keys[2], 12), (keys[4], 20)], [blocks[2], blocks[4]], [2, 4]),
-        ([(keys[1], 8), (keys[3], 16)], [blocks[1], blocks[3]], [7, 9]),
+        ([(keys[2], 12), (keys[4], 20)], [blocks[2], blocks[4]], urgent_dst),
+        ([(keys[1], 8), (keys[3], 16)], [blocks[1], blocks[3]], bg_dst),
     ]
 
 
