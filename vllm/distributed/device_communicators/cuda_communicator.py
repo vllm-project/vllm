@@ -15,6 +15,10 @@ from vllm.distributed.device_communicators.all_reduce_utils import (
     should_nccl_symm_mem_ag_rs,
     should_nccl_symm_mem_allreduce,
 )
+from vllm.distributed.device_communicators.nccl_quant_all_reduce import (
+    nccl_quant_all_reduce,
+    should_use_nccl_quant_all_reduce,
+)
 from vllm.distributed.device_communicators.pynccl import register_nccl_symmetric_ops
 from vllm.distributed.device_communicators.pynccl_allocator import (
     is_symmetric_memory_enabled,
@@ -502,6 +506,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             torch.distributed.all_reduce(out, group=self.device_group)
             return out
         assert pynccl_comm is not None
+        if pynccl_comm.world_size > 1 and should_use_nccl_quant_all_reduce(input_):
+            return nccl_quant_all_reduce(input_, pynccl_comm)
         out = pynccl_comm.all_reduce(input_)
         if out is None:
             # fall back to the default all-reduce using PyTorch.
