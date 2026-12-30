@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.distributed.tensor.debug import CommDebugMode
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
@@ -96,14 +97,20 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
         manager.query_start_loc = torch.empty(3, dtype=torch.int32)
         manager._draft_survival = None
         manager._copy_admitted_drafts_to_host = False
+        with CommDebugMode() as warmup:
+            manager.warmup_budget_kernel()
+
         # Batch rows use slots [1, 0] and have different non-draft counts.
         slots = np.array([1, 0], dtype=np.int32)
         num_tokens = manager.get_num_tokens(
             np.array([3, 2], dtype=np.int32), np.ones(2, dtype=np.int32), slots
         )
-        cu_num_logits, query_start_loc, *_ = manager.reallocate_drafts(
-            torch.from_numpy(slots)
-        )
+        with CommDebugMode() as verify:
+            cu_num_logits, query_start_loc, *_ = manager.reallocate_drafts(
+                torch.from_numpy(slots)
+            )
+        # No new collective should initialize on the first binding step.
+        assert verify.get_comm_counts().keys() <= warmup.get_comm_counts().keys()
         layouts: list = [None] * world_size
         dist.all_gather_object(
             layouts, (num_tokens, cu_num_logits.tolist(), query_start_loc.tolist())
