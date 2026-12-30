@@ -127,6 +127,10 @@ message LoraAdapter {
 message LoadLoraRequest {
   string lora_name = 1;
   string source_path = 2;
+  // Replace an existing adapter while keeping its ID.
+  bool load_inplace = 3;
+  // Change this version when weights change at the same path to avoid reusing stale KV.
+  optional string lora_version = 4;
 }
 message LoadLoraResponse { LoraAdapter adapter = 1; }
 message UnloadLoraRequest { string lora_name = 1; }
