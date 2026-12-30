@@ -17,6 +17,22 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 
 
+def rocm_backends() -> list[str]:
+    backends = ["TRITON_ATTN"]
+    if current_platform.is_rocm():
+        from vllm._aiter_ops import rocm_aiter_ops
+        from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+            RocmAiterUnifiedAttentionBackend,
+        )
+
+        if (
+            rocm_aiter_ops.is_enabled()
+            and RocmAiterUnifiedAttentionBackend.supports_batch_invariance()
+        ):
+            backends.append("ROCM_AITER_UNIFIED_ATTN")
+    return backends
+
+
 class DeviceConfig(NamedTuple):
     available: bool
     backends: list[str]
@@ -37,7 +53,7 @@ DEVICE_BACKENDS: dict[str, DeviceConfig] = {
     ),
     "rocm": DeviceConfig(
         available=current_platform.is_rocm() and HAS_TRITON,
-        backends=["TRITON_ATTN"],
+        backends=rocm_backends(),
     ),
 }
 
