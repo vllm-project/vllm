@@ -41,6 +41,14 @@ SLEEP_TAGS = frozenset(("weights", "kv_cache"))
 FailureCallback = Callable[[], None]
 
 
+class WorkerRPCError(RuntimeError):
+    """Executor exception carrying failed workers' tracebacks for reporting."""
+
+    def __init__(self, message: str, worker_tracebacks: list[str] | None = None):
+        super().__init__(message)
+        self.worker_tracebacks = worker_tracebacks or []
+
+
 def _check_worker_profile_kwargs(worker_cls: str, kwargs: dict[str, int]) -> None:
     """Raise if the worker's `profile` cannot accept the given overrides."""
     params = inspect.signature(resolve_obj_by_qualname(worker_cls).profile).parameters

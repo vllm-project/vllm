@@ -22,7 +22,11 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.executor import multiproc_executor as multiproc_executor_module
 from vllm.v1.executor.abstract import Executor
-from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
+from vllm.v1.executor.multiproc_executor import (
+    MultiprocExecutor,
+    WorkerFailure,
+    WorkerProc,
+)
 from vllm.v1.executor.uniproc_executor import (
     ExecutorWithExternalLauncher,
     UniProcExecutor,
@@ -235,9 +239,10 @@ def _make_failed_step_executor(enable_ft: bool) -> MultiprocExecutor:
             [
                 (
                     1,
-                    WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT,
-                    (
+                    WorkerProc.ResponseStatus.FAILURE,
+                    WorkerFailure(
                         "worker failed",
+                        "",
                         KVConnectorOutput(
                             finished_recving={"req1"}, invalid_block_ids={7}
                         ),
@@ -310,10 +315,17 @@ def test_ft_rpc_failure_keeps_next_rpc_responses_aligned(
     success = WorkerProc.ResponseStatus.SUCCESS
     failure = WorkerProc.ResponseStatus.FAILURE
     executor.response_mqs = [
-        _FakeResponseMQ([(1, failure, "device error"), (2, success, "recovered0")]),
         _FakeResponseMQ(
             [
-                (1, failure if second_fails else success, "previous step"),
+                (1, failure, WorkerFailure("device error", "")),
+                (2, success, "recovered0"),
+            ]
+        ),
+        _FakeResponseMQ(
+            [
+                (1, failure, WorkerFailure("previous step", ""))
+                if second_fails
+                else (1, success, "previous step"),
                 (2, success, "recovered1"),
             ]
         ),

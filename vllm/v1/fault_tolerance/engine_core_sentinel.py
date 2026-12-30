@@ -33,6 +33,7 @@ from vllm.v1.engine import (
     EngineStatusType,
     UtilityOutput,
 )
+from vllm.v1.executor.abstract import WorkerRPCError
 from vllm.v1.fault_tolerance.utils import (
     ALLOWED_FT_INSTRUCTIONS,
     FaultToleranceRequest,
@@ -77,6 +78,8 @@ def _format_fault_info(exc: Exception) -> str:
 def _format_fault_traceback(exc: Exception) -> str:
     """Format an exception traceback, truncating if it exceeds the size cap."""
     tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    if isinstance(exc, WorkerRPCError) and exc.worker_tracebacks:
+        tb += "\n" + "\n".join(exc.worker_tracebacks)
     if len(tb) > _MAX_FAULT_TRACEBACK_LEN:
         tb = tb[: _MAX_FAULT_TRACEBACK_LEN - 15] + "\n... [truncated]"
     return tb
