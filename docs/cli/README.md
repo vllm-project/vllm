@@ -145,6 +145,13 @@ vllm bench forward \
     --case mix=2048,32*1@4096
 ```
 
+The input KV length may be up to `--max-model-len`. When the drafter is enabled,
+prefix jitter reserves space for the configured draft tokens and one bonus token.
+If even the shortest allowed prefix cannot fit, the benchmark raises an error.
+With `--exclude-drafter`, jitter can use the full model length, so the same seed
+can produce different KV lengths. For a direct timing comparison, use
+`--kv-len-jitter 0` and lengths that leave room for the drafter.
+
 For hybrid attention/recurrent models, verification reserves the recurrent
 state slots for all configured speculative tokens. Every replay restores these
 states and the attention blocks it can overwrite, including packed KV layouts.

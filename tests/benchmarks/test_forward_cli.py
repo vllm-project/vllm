@@ -365,6 +365,8 @@ def test_bench_forward_drafter(tmp_path, method):
         draft.mkdir()
         (draft / "config.json").write_text(json.dumps(draft_config))
         spec["model"] = str(draft)
+    # Exercise jitter at the context limit for MTP and exact shapes otherwise.
+    jitter = method == "mtp"
     command = [
         sys.executable,
         "-m",
@@ -383,9 +385,12 @@ def test_bench_forward_drafter(tmp_path, method):
         "--gpu-memory-utilization",
         "0.2",
         "--kv-len-jitter",
+        "0.5" if jitter else "0",
+        # With seed 0, at least one jittered verify request hits the KV limit.
+        "--seed",
         "0",
         "--case",
-        "verify=4*4@128:3",
+        "verify=4*4@2044:3" if jitter else "verify=4*4@128:3",
         "--case",
         "prefill=128",
         "--case",
@@ -402,11 +407,17 @@ def test_bench_forward_drafter(tmp_path, method):
             args += ["--exclude-drafter", "--exclude-sampler"]
         result = subprocess.run(args, capture_output=True, text=True, timeout=600)
         assert result.returncode == 0, result.stdout + result.stderr
-        for row in json.loads(output.read_text()):
+        rows = json.loads(output.read_text())
+        assert {row["case"] for row in rows} == {"verify", "prefill", "mixed"}
+        for row in rows:
             assert row["median_us"] > 0
             (rank,) = row["ranks"]
             assert rank["finite"] and rank["graph_deterministic"]
             assert rank["graph_vs_eager"]["relative_rms"] == 0
+            if jitter and row["case"] == "verify":
+                # Three draft tokens and a bonus token need four free slots.
+                limit = 2048 if exclude else 2044
+                assert max(r["kv_len"] for r in row["requests"]) == limit
             if exclude:
                 assert rank["timing_scope"] == "target_only"
                 assert "drafter" not in rank and "sampler" not in rank
@@ -579,6 +590,26 @@ def test_jitter_kv_lens():
     assert jitter_kv_lens(case, 0, 2048, 0) == case
     with pytest.raises(ValueError, match="KV length"):
         jitter_kv_lens(case, 0, 1000, 0)
+
+
+def test_jitter_kv_lens_with_lookahead():
+    # A prefix of eight can shrink to exactly four at 50% jitter.
+    case = parse_case("hit=2040@2048,2044")
+    hit, fresh = jitter_kv_lens(case, 0.5, 2048, 0, lookahead=4).requests
+    assert hit.prefix_len == 4
+    assert fresh == case.requests[1]
+    assert jitter_kv_lens(case, 0, 2048, 0, lookahead=4) == case
+
+    with pytest.raises(ValueError, match="KV length"):
+        jitter_kv_lens(case, 0.5, 2047, 0, lookahead=4)
+
+
+@pytest.mark.parametrize("request_shape", ["2043@2048", "2044@2045"])
+def test_jitter_kv_lens_no_room(request_shape):
+    # A 1% draw cannot shrink five tokens to one or erase a one-token prefix.
+    case = parse_case(f"hit={request_shape}")
+    with pytest.raises(ValueError, match="draft lookahead"):
+        jitter_kv_lens(case, 0.01, 2048, 0, lookahead=4)
 
 
 def test_bench_packed_kv_blocks():

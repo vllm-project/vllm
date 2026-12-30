@@ -56,9 +56,10 @@ def add_cli_args(parser: FlexibleArgumentParser) -> None:
         type=float,
         default=0.5,
         help="Draw each request's prefix (KV length minus query length) "
-        "uniformly within +-this fraction of its value, like the varied lengths "
-        "of a real batch, capped at the max model length. Seeded by --seed only, "
-        "so every DP rank gets the same lengths. 0 keeps the exact lengths.",
+        "uniformly within +-this fraction of its value. Cap KV lengths at the "
+        "model length, reserving space for draft lookahead when enabled. "
+        "Seeded by --seed only, so every DP rank gets the same lengths. "
+        "0 keeps the exact lengths.",
     )
     parser.add_argument(
         "--kv-init",
@@ -156,6 +157,13 @@ def _sampling_params(runner) -> SamplingParams:
     return SamplingParams()
 
 
+def _draft_lookahead(runner, include_drafter: bool) -> int:
+    if include_drafter and runner.vllm_config.speculative_config is not None:
+        # Full acceptance appends a bonus token after the draft tokens.
+        return runner.num_speculative_steps + 1
+    return 0
+
+
 def run_case(
     runner,
     case: BenchCase,
@@ -185,11 +193,7 @@ def run_case(
     dcp_size = runner.parallel_config.max_dcp_size
     rng = np.random.default_rng([args.seed, runner.dp_rank])
     include_drafter = not args.exclude_drafter
-    lookahead = (
-        runner.num_speculative_steps + 1
-        if include_drafter and runner.vllm_config.speculative_config is not None
-        else 0
-    )
+    lookahead = _draft_lookahead(runner, include_drafter)
     if lookahead and any(
         r.kv_len + lookahead > runner.model_config.max_model_len for r in case.requests
     ):
@@ -270,10 +274,14 @@ def main(args: argparse.Namespace) -> None:
 
     llm = LLM.from_engine_args(_make_engine_args(args, cases))
     runner = llm.llm_engine.model_executor.driver_worker.worker.model_runner
-    # Same draw on every rank: shapes are balanced across DP ranks.
+    lookahead = _draft_lookahead(runner, not args.exclude_drafter)
     max_kv_len = runner.model_config.max_model_len
+    # Same draw on every rank: shapes are balanced across DP ranks.
     cases = [
-        jitter_kv_lens(c, args.kv_len_jitter, max_kv_len, args.seed) for c in cases
+        jitter_kv_lens(
+            c, args.kv_len_jitter, max_kv_len, args.seed, lookahead=lookahead
+        )
+        for c in cases
     ]
     world = get_world_group()
     sampling_params = _sampling_params(runner)
