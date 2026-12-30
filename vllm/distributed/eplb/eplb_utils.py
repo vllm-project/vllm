@@ -50,13 +50,27 @@ class CpuGpuEvent:
         self._event = torch.Event()
         self._recorded = threading.Event()
 
-    def wait(self, stream: torch.Stream | None = None):
+    def wait_for_record(self, timeout: float | None = None) -> bool:
+        """Wait for the producer to publish the event on the CPU."""
+        return self._recorded.wait(timeout)
+
+    def wait(
+        self, stream: torch.Stream | None = None, timeout: float | None = None
+    ) -> bool:
         """Blocks the calling thread until record finishes. Used to guarantee that the
         record kernel is called before wait.
 
         Should only be called by the Async Eplb thread.
+
+        Returns False if the CPU wait times out before record().
         """
-        self._recorded.wait()
+        if not self.wait_for_record(timeout):
+            return False
+        self.wait_on_device(stream)
+        return True
+
+    def wait_on_device(self, stream: torch.Stream | None = None) -> None:
+        """Consume the device event after wait_for_record() succeeds."""
         try:
             self._event.wait(stream)
         finally:
@@ -64,16 +78,20 @@ class CpuGpuEvent:
             # not leave the event armed for the next iteration.
             self._recorded.clear()
 
-    def record(self, stream: torch.Stream | None = None):
-        """Unblocks the waiting thread after calling event.record().
-
-        Should only be called by the main thread.
-        """
+    def ensure_unrecorded(self) -> None:
+        """Check that the producer can publish a new signal."""
         if self._recorded.is_set():
             raise RuntimeError(
                 "CpuGpuEvent.record() called before the previous event was "
                 "consumed by wait()"
             )
+
+    def record(self, stream: torch.Stream | None = None):
+        """Unblocks the waiting thread after calling event.record().
+
+        Should only be called by the main thread.
+        """
+        self.ensure_unrecorded()
         self._event = torch.Event()
         self._event.record(stream)
         self._recorded.set()

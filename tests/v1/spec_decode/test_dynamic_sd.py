@@ -5,8 +5,8 @@
 import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
+from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.structured_output import StructuredOutputManager
 
 
@@ -44,7 +44,7 @@ def _make_scheduler_with_dynamic_sd(
         vllm_config=base_scheduler.vllm_config,
         kv_cache_config=base_scheduler.kv_cache_config,
         block_size=base_scheduler.block_size,
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(base_scheduler.vllm_config),
     )
 

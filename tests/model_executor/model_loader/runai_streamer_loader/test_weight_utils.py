@@ -71,6 +71,7 @@ class _FakeOwnedStreamer(_FakeStreamer):
 
     def stream_files(self, paths, device, is_distributed, owned=True):
         self.stream_kwargs = {"owned": owned}
+        self.device = device
 
     def get_tensors(self):
         for name, tensor in super().get_tensors():
@@ -98,6 +99,28 @@ def test_runai_safetensors_weights_iterator_streamer_versions(
     assert streamer.stream_kwargs == expected_kwargs
     assert torch.equal(tensors["first"], torch.tensor([1.0, 1.0]))
     assert torch.equal(tensors["second"], torch.tensor([3.0, 3.0]))
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "expected_device"), [(1, "cuda:3"), (8, "cpu"), (None, "cpu")]
+)
+def test_runai_safetensors_weights_iterator_streams_to_the_gpu_on_one_rank(
+    monkeypatch, tp_size, expected_device
+):
+    """`tp_size` None is a call outside an engine, where no group exists."""
+    streamer = _FakeOwnedStreamer()
+    monkeypatch.setattr(weight_utils, "SafetensorsStreamer", lambda: streamer)
+    monkeypatch.setattr(weight_utils.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(weight_utils.current_platform, "current_device", lambda: 3)
+    if tp_size is not None:
+        monkeypatch.setattr(weight_utils, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(
+            weight_utils, "get_tensor_model_parallel_world_size", lambda: tp_size
+        )
+
+    list(runai_safetensors_weights_iterator(["unused"], False))
+
+    assert streamer.device == expected_device
 
 
 def test_runai_model_loader():

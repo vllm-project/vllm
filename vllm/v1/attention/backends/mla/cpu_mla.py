@@ -32,7 +32,6 @@ import torch
 
 from vllm import _cpu_ops as ops
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonBackend,
     MLACommonImpl,
@@ -43,8 +42,6 @@ from vllm.v1.attention.backend import (
     AttentionType,
     MultipleOf,
 )
-
-logger = init_logger(__name__)
 
 
 class CPUMLABackend(MLACommonBackend):
@@ -143,10 +140,6 @@ class CPUMLAImpl(MLACommonImpl[MLACommonMetadata]):
 
         # Never take the flashinfer specialisation of ``_concat_k_nope_k_pe``.
         self._use_flashinfer_concat_mla_k = False
-
-        # We do not need V padding since our SDPA prefill takes k / v with
-        # matching head dims.
-        self._pad_v = False
 
         # Distributed / context-parallel bookkeeping expected by the parent.
         self.dcp_world_size = 1

@@ -36,6 +36,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "deepseek_v41_engine_reasoning_parser",
         "DeepSeekV41ParserReasoningAdapter",
     ),
+    "ergo": (
+        "ergo_engine_reasoning_parser",
+        "ErgoParserReasoningAdapter",
+    ),
     "poolside_v1": (
         "poolside_v1_reasoning_parser",
         "PoolsideV1ReasoningParser",
@@ -169,6 +173,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "qwen3_engine_reasoning_parser",
         "Qwen3ParserReasoningAdapter",
     ),
+    "qwen4": (
+        "qwen4_engine_reasoning_parser",
+        "Qwen4ParserReasoningAdapter",
+    ),
     "ripple": (
         "ripple_engine_reasoning_parser",
         "RippleParserReasoningAdapter",
@@ -192,6 +200,10 @@ _REASONING_PARSERS_TO_REGISTER = {
     "inkling": (
         "inkling_reasoning_parser",
         "InklingParserReasoningAdapter",
+    ),
+    "intellect4": (
+        "intellect4_reasoning_parser",
+        "Intellect4ReasoningParser",
     ),
     "zaya": (
         "zaya_engine_reasoning_parser",

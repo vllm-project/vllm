@@ -9,6 +9,7 @@ import pytest
 from vllm.v1.core.sched.output import IterationDetails
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
+from vllm.v1.metrics.iteration_workload import ScheduledWorkload
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 
 
@@ -29,10 +30,10 @@ def make_iteration_details() -> SchedulerIterationDetails:
 
 
 def make_fake_engine(
-    log_stats: bool = True, gpu_iteration_timing: bool = False
+    collect_stats: bool = True, gpu_iteration_timing: bool = False
 ) -> SimpleNamespace:
     return SimpleNamespace(
-        log_stats=log_stats,
+        collect_stats=collect_stats,
         vllm_config=SimpleNamespace(
             observability_config=SimpleNamespace(
                 enable_logging_iteration_details=True,
@@ -43,7 +44,7 @@ def make_fake_engine(
 
 
 def test_untimed_iteration_details_disabled_without_log_stats():
-    engine = make_fake_engine(log_stats=False)
+    engine = make_fake_engine(collect_stats=False)
 
     assert EngineCore._untimed_iteration_details(engine, None) is None
     assert not hasattr(engine, "_iteration_index")
@@ -62,15 +63,23 @@ def test_untimed_iteration_details_have_no_elapsed_time():
 
 def test_untimed_iteration_details_copy_the_scheduled_counts():
     engine = make_fake_engine()
+    workload = ScheduledWorkload(sum_decode_kv_tokens=7)
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=11,
-        iteration_details=IterationDetails(1, 8, 2, 3, 4, 5),
+        iteration_details=IterationDetails(1, 8, 2, 3, 4, 5, workload),
     )
 
     iteration_details = EngineCore._untimed_iteration_details(engine, scheduler_output)
 
     assert iteration_details == SchedulerIterationDetails(
-        0, 1, 8, 2, 3, num_encoder_inputs=4, num_encoder_output_tokens=5
+        0,
+        1,
+        8,
+        2,
+        3,
+        num_encoder_inputs=4,
+        num_encoder_output_tokens=5,
+        scheduled_workload=workload,
     )
 
 
@@ -145,3 +154,16 @@ def test_dummy_batch_publishes_nothing_without_gpu_timings_or_stats(records, sta
     EngineCoreProc.execute_dummy_batch(engine)
 
     assert engine.output_queue.empty()
+
+
+def test_idle_state_is_reported_once_per_change():
+    engine = make_fake_engine()
+    engine.scheduler = SimpleNamespace(make_stats=SchedulerStats)
+    engine.output_queue = queue.Queue()
+    engine._reported_idle = False
+
+    for idle in (True, True, False, False, True):
+        EngineCoreProc._report_idle(engine, idle)
+
+    sent = [outputs for _, outputs in engine.output_queue.queue]
+    assert [o.scheduler_stats.engine_idle for o in sent] == [True, False, True]

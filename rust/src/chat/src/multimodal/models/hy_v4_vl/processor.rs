@@ -32,7 +32,7 @@
 //! OPENAI_CLIP_STD): in the Python serving path the on-device
 //! `FusedMMInputNorm` is built from the image processor config and applies to
 //! `pixel_values` and `pixel_values_videos` alike
-//! (`models/hy_v4/nvidia/vision.py`, `vl_model.py`), and the video
+//! (`models/hy_v4/common/vision.py`, `vl_model.py`), and the video
 //! processor's own 0.5/0.5 class defaults are never exercised in serving
 //! (`do_normalize` is forced off, `config/multimodal.py`). A checkpoint's
 //! `image_mean`/`image_std`/`rescale_factor` still override the defaults,
@@ -41,18 +41,19 @@
 //! Resampling note: the reference image processor is torchvision-backed and
 //! its resize is `torch.nn.functional.interpolate(mode="bicubic",
 //! antialias=True)` on a `uint8` tensor, so this port uses
-//! [`resize_bicubic_torch_aa`] / [`resize_bicubic_torch_aa_rgb`], which mirror
-//! that resampler bit-exactly, rather than the Pillow-exact bicubic variant.
+//! [`resize_bicubic_torch_aa_rgb`], which mirrors that resampler bit-exactly,
+//! rather than the Pillow-exact bicubic variant.
 
 use image::{DynamicImage, RgbImage};
 
-use llm_multimodal::vision::transforms::{
-    resize_bicubic_torch_aa, resize_bicubic_torch_aa_rgb, round_half_to_even,
-};
+use llm_multimodal::vision::transforms::resize_bicubic_torch_aa_rgb;
 use llm_multimodal::{
     ModelSpecificValue, PixelNorm, PreProcessorConfig, PreprocessedEncoderInputs, RgbFrameRef,
     TransformError, VideoClipOptions, VisionPreProcessor,
 };
+
+use super::round_half_to_even;
+use crate::multimodal::models::{CLIP_MEAN, CLIP_STD, PreProcessorConfigExt};
 
 const DEFAULT_PATCH_SIZE: usize = 16;
 const DEFAULT_MERGE_SIZE: usize = 2;
@@ -122,8 +123,8 @@ impl HyV4VisionParams {
             video_max_image_size: DEFAULT_VIDEO_MAX_IMAGE_SIZE,
             use_image_newline_token: true,
             cat_extra_token: 0,
-            image_mean: PreProcessorConfig::CLIP_MEAN,
-            image_std: PreProcessorConfig::CLIP_STD,
+            image_mean: CLIP_MEAN,
+            image_std: CLIP_STD,
             rescale_factor: 1.0 / 255.0,
         }
     }
@@ -405,11 +406,11 @@ impl VisionPreProcessor for HyV4VLImageProcessor {
         // Reference `HYV4VLImageProcessor.image_mean` (OPENAI_CLIP_MEAN), the
         // stats `preprocess` normalizes with unless the checkpoint overrides
         // them (see the module docs).
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
@@ -436,7 +437,7 @@ impl VisionPreProcessor for HyV4VLImageProcessor {
             let rgb = image.to_rgb8();
             let (width, height) = rgb.dimensions();
             let (h, w) = smart_resize(height, width, factor, params.min_pixels, params.max_pixels)?;
-            let resized = resize_bicubic_torch_aa(&DynamicImage::ImageRgb8(rgb), w, h).to_rgb8();
+            let resized = resize_bicubic_torch_aa_rgb(rgb.as_raw(), width, height, w, h)?;
             append_patchified(&resized, params.patch_size, &table, &mut pixels);
 
             let grid_h = h as usize / params.patch_size;
@@ -653,11 +654,11 @@ impl VisionPreProcessor for HyV4VLVideoProcessor {
         // The reference `HYV4VLVideoProcessor.image_mean` is 0.5/0.5, but
         // serving normalizes both lanes with the image processor's CLIP stats
         // (see the module docs), which is what `preprocess_video` applies.
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
@@ -788,10 +789,10 @@ mod tests {
 
     #[test]
     fn smart_resize_rejects_extreme_aspect_and_bad_inputs() {
-        assert!(smart_resize(1, 201, 32, 512 * 512, 2048 * 2048).is_err());
-        assert!(smart_resize(201, 1, 32, 512 * 512, 2048 * 2048).is_err());
-        assert!(smart_resize(0, 512, 32, 512 * 512, 2048 * 2048).is_err());
-        assert!(smart_resize(512, 512, 32, 2048 * 2048, 512 * 512).is_err());
+        smart_resize(1, 201, 32, 512 * 512, 2048 * 2048).unwrap_err();
+        smart_resize(201, 1, 32, 512 * 512, 2048 * 2048).unwrap_err();
+        smart_resize(0, 512, 32, 512 * 512, 2048 * 2048).unwrap_err();
+        smart_resize(512, 512, 32, 2048 * 2048, 512 * 512).unwrap_err();
     }
 
     #[test]
@@ -819,7 +820,7 @@ mod tests {
             adaptive_resize(16, 16, 4, 16, 2, 33_554_432, 1024, 4, 2000).unwrap(),
             (32, 32)
         );
-        assert!(adaptive_resize(512, 512, 0, 16, 2, 33_554_432, 1024, 4, 2000).is_err());
+        adaptive_resize(512, 512, 0, 16, 2, 33_554_432, 1024, 4, 2000).unwrap_err();
     }
 
     #[test]
@@ -832,7 +833,7 @@ mod tests {
         // smart_resize(2048, 4096) -> (1440, 2880): 45 * (90 + 1) = 4095.
         assert_eq!(processor.calculate_num_tokens(4096, 2048).unwrap(), 4095);
         // Extreme aspect is refused, not silently clamped to a count.
-        assert!(processor.calculate_num_tokens(201, 1).is_err());
+        processor.calculate_num_tokens(201, 1).unwrap_err();
     }
 
     #[test]
@@ -856,8 +857,8 @@ mod tests {
     /// The normalized value a patch byte carries: the processor's fused
     /// rescale (1/255) + CLIP normalize in byte units.
     fn normalized(byte: u8, channel: usize) -> f32 {
-        let mean = PreProcessorConfig::CLIP_MEAN[channel] as f32;
-        let std = PreProcessorConfig::CLIP_STD[channel] as f32;
+        let mean = CLIP_MEAN[channel] as f32;
+        let std = CLIP_STD[channel] as f32;
         (f32::from(byte) - mean * 255.0) / (std * 255.0)
     }
 
@@ -1052,7 +1053,9 @@ mod tests {
 
         // A clip longer than max_frames is refused (sampling is upstream).
         let frames = vec![solid_frame(512, 512, [0, 0, 0]); 5];
-        assert!(processor.preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0)).is_err());
+        processor
+            .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+            .unwrap_err();
 
         // 600x600 exceeds the 512 video_max_image_size: scale 512/600 ->
         // int(512.0)//32*32 = 512; the configured budget leaves room.
@@ -1108,13 +1111,13 @@ mod tests {
     #[test]
     fn video_rejects_empty_clips_and_bad_sample_rates() {
         let processor = HyV4VLVideoProcessor::default();
-        assert!(processor.preprocess_video(&[], &VideoClipOptions::sampled_at(2.0)).is_err());
+        processor.preprocess_video(&[], &VideoClipOptions::sampled_at(2.0)).unwrap_err();
         let frames = vec![solid_frame(512, 512, [0, 0, 0]); 2];
-        assert!(processor.preprocess_video(&frames, &VideoClipOptions::sampled_at(0.0)).is_err());
-        assert!(
-            processor
-                .preprocess_video(&frames, &VideoClipOptions::sampled_at(f64::NAN))
-                .is_err()
-        );
+        processor
+            .preprocess_video(&frames, &VideoClipOptions::sampled_at(0.0))
+            .unwrap_err();
+        processor
+            .preprocess_video(&frames, &VideoClipOptions::sampled_at(f64::NAN))
+            .unwrap_err();
     }
 }

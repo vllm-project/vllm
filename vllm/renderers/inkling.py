@@ -20,18 +20,17 @@ from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.tokenizers.hf import HfTokenizer
 from vllm.utils.async_utils import make_async
 
-from .base import BaseRenderer
+from .hf import BaseHfRenderer
 from .inkling_encoding import (
     CONTENT_MODEL_END_SAMPLING,
     DEFAULT_REASONING_EFFORT,
     OPTIONAL_SPECIAL_TOKENS,
     SPECIAL_TOKEN_SPELLINGS,
+    continuation_prefix,
     render_inkling2_messages,
     render_inkling_messages,
 )
@@ -117,7 +116,7 @@ class _HfBackedTmlTokenizer:
             raise ValueError(f"Inkling tokenizer does not define {token}") from None
 
 
-class InklingRenderer(BaseRenderer[HfTokenizer]):
+class InklingRenderer(BaseHfRenderer[HfTokenizer]):
     def __init__(
         self,
         config: VllmConfig,
@@ -127,22 +126,33 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
 
         # Inkling2 shares the format but has its own reference rendering, and
         # payload text never encodes to framing tokens.
-        self._is_inkling2 = (
-            getattr(self.model_config.hf_config, "model_type", None) == "inkling2"
-        )
+        self._is_inkling2 = getattr(
+            self.model_config.hf_config, "model_type", None
+        ) in ("inkling2", "inkling2_loop")
         self._inkling_tokenizer = _HfBackedTmlTokenizer(
             self.get_tokenizer(), split_special_tokens=self._is_inkling2
         )
         self._render_async = make_async(self._render, executor=self._executor)
+
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # Only vLLM's Inkling2 encoder can leave a text prefix open, including "".
+        return (
+            self._is_inkling2
+            and params.continue_final_message
+            and bool(messages)
+            and continuation_prefix(messages[-1]) is not None
+        )
 
     def _render(
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> list[int]:
-        kwargs = params.chat_template_kwargs or {}
+        kwargs = params.chat_template_kwargs
 
-        if not self._is_inkling2 and kwargs.get("continue_final_message"):
+        if not self._is_inkling2 and params.continue_final_message:
             raise ValueError("Inkling renderer does not support continue_final_message")
 
         try:
@@ -159,12 +169,12 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
                     reasoning_effort=_resolve_inkling2_reasoning_effort(
                         kwargs.get("reasoning_effort")
                     ),
-                    continue_final_message=bool(kwargs.get("continue_final_message")),
+                    continue_final_message=params.continue_final_message,
                 )
             return render_inkling_messages(
                 messages,
                 self._inkling_tokenizer,
-                add_generation_prompt=kwargs.get("add_generation_prompt", True),
+                add_generation_prompt=params.add_generation_prompt,
                 tools=kwargs.get("tools"),
                 reasoning_effort=_resolve_reasoning_effort(
                     kwargs.get("reasoning_effort")
@@ -190,12 +200,8 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, params, content_format="string"
         )
 
         token_ids = self._render(messages, params)
@@ -213,12 +219,8 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, params, content_format="string"
         )
 
         token_ids = await self._render_async(messages, params)

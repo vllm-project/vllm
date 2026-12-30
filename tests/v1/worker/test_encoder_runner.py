@@ -21,6 +21,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalKwargsItem,
@@ -91,6 +92,39 @@ def test_encoder_graph_unsupported_modality_uses_eager_output():
     manager.execute.assert_not_called()
 
 
+def test_encoder_outputs_do_not_share_batch_storage():
+    """Per-item slices of a batch output must not pin the whole batch in cache."""
+    tokens_per_item = 3
+    slices: list[torch.Tensor] = []
+
+    def embed_multimodal(**kwargs):
+        n = kwargs["pixel_values"].shape[0]
+        flat = torch.randn(n * tokens_per_item, HIDDEN)
+        slices.extend(
+            flat[i * tokens_per_item : (i + 1) * tokens_per_item] for i in range(n)
+        )
+        return slices[-n:]
+
+    def item() -> MultiModalKwargsItem:
+        return MultiModalKwargsItem(
+            {
+                "pixel_values": MultiModalFieldElem(
+                    data=torch.zeros(1), field=MultiModalBatchedField()
+                )
+            }
+        )
+
+    runner = _make_runner([], [])
+    runner.model = MagicMock()
+    runner.model.embed_multimodal.side_effect = embed_multimodal
+    result = runner.execute_mm_encoder([("image", item()) for _ in range(4)])
+
+    assert len(result) == 4
+    for output, expected in zip(result, slices):
+        assert output.untyped_storage().nbytes() == output.nbytes
+        assert torch.equal(output, expected)
+
+
 def _model_state(cache: EncoderCache) -> MagicMock:
     """A mock ModelState backed by a real EncoderCache."""
     state = MagicMock()
@@ -126,7 +160,7 @@ def _make_runner(
     cache = EncoderCache()
     cache.mm_features["req0"] = features
     for f in cached:
-        length = f.mm_position.length
+        length = f.mm_position.get_num_embeds()
         cache.encoder_outputs[f.identifier] = torch.arange(
             length * HIDDEN, dtype=torch.float32
         ).reshape(length, HIDDEN)
@@ -157,6 +191,72 @@ def _gather(
         num_computed_tokens=np.array([num_computed]),
         draft_lookahead=draft_lookahead,
     )
+
+
+def test_empty_pcp_segment_inside_image_span():
+    """An idle PCP rank must not gather a zero-width slice of an image."""
+    feature = _feature("image", offset=8, length=10)
+    runner = _make_runner([feature], cached=[feature])
+
+    mm_embeds, is_mm_embed = _gather(
+        runner, num_scheduled=0, num_computed=10, draft_lookahead=0
+    )
+
+    assert mm_embeds == []
+    assert is_mm_embed.numel() == 0
+
+
+@pytest.mark.parametrize("with_embed_mask", [False, True])
+def test_pcp_segments_gather_image_embeddings_in_local_order(with_embed_mask):
+    """Repeated request IDs use each segment's absolute image offset."""
+    feature = _feature("image", offset=8, length=10)
+    if with_embed_mask:
+        feature = replace(
+            feature,
+            mm_position=PlaceholderRange(
+                offset=8,
+                length=10,
+                is_embed=torch.tensor(
+                    [True, False, True, True, False, True, True, False, True, True]
+                ),
+            ),
+        )
+    runner = _make_runner([feature], cached=[feature])
+    image = runner.encoder_cache.encoder_outputs[feature.identifier]
+    # A leading text row, two noncontiguous parts of the same image, and an
+    # empty PCP segment whose cursor is inside the image.
+    starts = np.array([6, 14, 10])
+    lengths = np.array([5, 5, 0])
+    mm_embeds, is_mm_embed = runner.gather_mm_embeddings(
+        req_ids=["req0"] * 3,
+        total_num_scheduled_tokens=10,
+        num_scheduled_tokens=lengths,
+        query_start_loc=np.array([0, 5, 10, 10]),
+        prefill_lens=np.full(3, 1000),
+        num_computed_tokens=starts,
+    )
+
+    assert len(mm_embeds) == 2
+    if with_embed_mask:
+        expected = [image[:2], image[4:7]]
+        expected_mask = [
+            False,
+            False,
+            True,
+            False,
+            True,
+            True,
+            False,
+            True,
+            True,
+            False,
+        ]
+    else:
+        expected = [image[:3], image[6:10]]
+        expected_mask = [False, False, True, True, True, True, True, True, True, False]
+    for actual, reference in zip(mm_embeds, expected, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    assert is_mm_embed.tolist() == expected_mask
 
 
 def test_draft_lookahead_uses_boundary_feature_when_cached():
