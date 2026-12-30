@@ -1,14 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MiMo-V2 vision window attention has to apply the per-head sink logits."""
+"""MiMo-V2-Omni vision attention and audio tokenizer loading."""
+
+import json
+from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.model_executor.models import mimo_v2_omni
 from vllm.model_executor.models.interfaces import (
     supports_multimodal_encoder_tp_data,
+)
+from vllm.model_executor.models.mimo_audio import (
+    MimoAudioEncoder,
+    MiMoAudioTokenizer,
+    MiMoAudioTokenizerConfig,
 )
 from vllm.platforms import current_platform
 
@@ -18,6 +27,53 @@ HEAD_DIM = 64
 WINDOW = 8
 # One sequence shorter than the window, one longer.
 SEQ_LENS = [5, 37]
+
+TOKENIZER_CONFIG = {
+    "max_audio_seconds": 10,
+    "stride_size": 2,
+    "avg_pooler": 1,
+    "d_model": 8,
+    "scale_embedding": True,
+    "kernel_size": 3,
+    "activation_function": "gelu",
+    "encoder_layers": 1,
+    "encoder_attn_window_size": [-1, -1],
+    "encoder_attention_heads": 2,
+    "encoder_ffn_dim": 16,
+    "n_mels": 4,
+    "sampling_rate": 100,
+    "hop_length": 10,
+    "num_quantizers": 1,
+    "codebook_size": [16],
+    "threshold_ema_dead_code": 2,
+}
+ENCODER_CONFIG = {
+    "speech_vocab_size": "16-16",
+    "speech_zeroemb_idx": "15-15",
+    "group_size": 2,
+    "audio_channels": 2,
+    "input_local_layers": 1,
+    "input_local_dim": 8,
+    "input_local_attn_heads": 2,
+    "input_local_intermediate_size": 16,
+    "out_hidden_size": 8,
+    "partial_rotary_factor": 0.5,
+    "audio_segment_size": 100,
+}
+
+
+def _write_audio_tokenizer(
+    model_path: Path, state_dict: dict[str, torch.Tensor]
+) -> None:
+    audio_dir = model_path / "audio_tokenizer"
+    audio_dir.mkdir(parents=True)
+    (audio_dir / "config.json").write_text(json.dumps(TOKENIZER_CONFIG))
+    save_file(state_dict, str(audio_dir / "model.safetensors"))
+
+
+def _tokenizer_state_dict() -> dict[str, torch.Tensor]:
+    config = MiMoAudioTokenizerConfig(**TOKENIZER_CONFIG)
+    return MiMoAudioTokenizer(config).state_dict()
 
 
 @pytest.fixture
@@ -177,3 +233,29 @@ def test_model_advertises_encoder_tp_data():
     from vllm.model_executor.models.mimo_v2_omni import MiMoV2OmniForCausalLM
 
     assert supports_multimodal_encoder_tp_data(MiMoV2OmniForCausalLM)
+
+
+@pytest.mark.core_model
+def test_audio_tokenizer_rejects_missing_weights(tmp_path: Path):
+    """A partial checkpoint must fail instead of keeping random weights."""
+    state_dict = _tokenizer_state_dict()
+    del state_dict["encoder.conv1.weight"]
+    _write_audio_tokenizer(tmp_path, state_dict)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        MimoAudioEncoder(ENCODER_CONFIG, model_path=str(tmp_path))
+    assert "encoder.conv1.weight" in str(exc_info.value)
+
+
+@pytest.mark.core_model
+def test_audio_tokenizer_loads_with_unused_decoder_weights(tmp_path: Path):
+    """Real checkpoints carry decoder weights the encoder-only model omits."""
+    state_dict = _tokenizer_state_dict()
+    state_dict["decoder.example.weight"] = torch.zeros(1)
+    _write_audio_tokenizer(tmp_path, state_dict)
+
+    encoder = MimoAudioEncoder(ENCODER_CONFIG, model_path=str(tmp_path))
+    assert encoder.audio_tokenizer is not None
+    loaded = encoder.audio_tokenizer.encoder.conv1.weight
+    expected = state_dict["encoder.conv1.weight"].to(loaded.dtype)
+    assert torch.equal(loaded, expected)

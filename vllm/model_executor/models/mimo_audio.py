@@ -1247,7 +1247,7 @@ class MimoAudioEncoder(nn.Module):
 
     @staticmethod
     def _load_audio_tokenizer(path: str, device: torch.device) -> MiMoAudioTokenizer:
-        """Load MiMoAudioTokenizer from directory."""
+        """Load MiMoAudioTokenizer from directory, failing on missing weights."""
         from safetensors.torch import load_file
 
         config_path = os.path.join(path, "config.json")
@@ -1266,7 +1266,15 @@ class MimoAudioEncoder(nn.Module):
                 f"No model weights found in {path} "
                 "(expected model.safetensors or pytorch_model.bin)"
             )
-        model.load_state_dict(state_dict, strict=False)
+        incompatible_keys = model.load_state_dict(state_dict, strict=False)
+        # Checkpoints include decoder weights that this encoder-only model does
+        # not use, so reject missing weights instead of loading strictly.
+        if incompatible_keys.missing_keys:
+            missing = ", ".join(incompatible_keys.missing_keys)
+            raise RuntimeError(
+                f"MiMo audio tokenizer checkpoint at {path} is missing "
+                f"required weights: {missing}"
+            )
         model = model.to(device=device, dtype=torch.bfloat16)
         model.eval()
         model.requires_grad_(False)
