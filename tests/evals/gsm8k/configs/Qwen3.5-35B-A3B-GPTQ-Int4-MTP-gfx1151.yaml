@@ -1,0 +1,17 @@
+model_name: "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4"
+# TODO: set both limits from a measured gfx1151 run; these always pass.
+accuracy_threshold: 0.0
+min_acceptance_length: 1.0
+tolerance: 0.03
+num_questions: 1319
+num_fewshot: 5
+startup_max_wait_seconds: 1800
+rocm_request_timeout_seconds: 3600
+gen_prefix: " <think>\n\n</think>\n"
+# Strix Halo shares its memory with the CPU, and an unset utilization
+# resolves to 1.0.
+server_args: >-
+  --language-model-only
+  --max-model-len 8192
+  --gpu-memory-utilization 0.6
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}'

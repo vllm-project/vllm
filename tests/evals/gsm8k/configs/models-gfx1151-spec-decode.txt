@@ -1,0 +1,1 @@
+Qwen3.5-35B-A3B-GPTQ-Int4-MTP-gfx1151.yaml

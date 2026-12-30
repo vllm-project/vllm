@@ -1715,6 +1715,31 @@ steps:
   commands:
   - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1151.txt
 
+- label: ":amd: (Strix Halo) [Nightly] GSM8K Eval (MTP)"
+  key: amd-gsm8k-eval-mtp-strix-halo
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 40
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/config/speculative.py
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/models/qwen3_5_mtp.py
+  - vllm/models/qwen3_5/
+  - vllm/platforms/rocm.py
+  - vllm/v1/attention/backends/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/v1/worker/gpu/spec_decode/
+  - tests/evals/gsm8k/
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1151-spec-decode.txt
+
 - label: ":amd: (R9700) [Nightly] GPQA Eval (GPT-OSS)"
   key: amd-gpqa-eval-gpt-oss-r9700
   automatic_shard: true
