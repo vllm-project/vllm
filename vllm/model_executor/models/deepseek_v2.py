@@ -301,6 +301,9 @@ class DeepseekV2MLP(nn.Module):
 
 
 class DeepseekV2MoE(nn.Module):
+    # Set in __init__; the class default covers instances built without it.
+    use_mega_moe: bool = False
+
     def __init__(
         self,
         config: DeepseekV2Config | DeepseekV3Config,
@@ -2068,7 +2071,8 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
 
 def mega_moe_routed_experts_prefix(mlps: Iterable[nn.Module]) -> str:
     """Submodule of ``mlp.experts`` that holds the routed expert weights:
-    MegaMoE registers them on the experts module itself."""
+    MegaMoE registers them on the experts module itself. ``mlps`` may be any
+    modules (e.g. ``model.modules()``); only those with ``use_mega_moe`` count."""
     use_mega_moe = any(getattr(mlp, "use_mega_moe", False) for mlp in mlps)
     return "" if use_mega_moe else "routed_experts"
 

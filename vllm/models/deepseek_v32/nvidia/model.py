@@ -386,11 +386,7 @@ class DeepseekV32Model(torch.nn.Module):
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts,
             num_redundant_experts=self.num_redundant_experts,
-            routed_experts_prefix=mega_moe_routed_experts_prefix(
-                layer.mlp
-                for layer in self.layers
-                if not isinstance(layer, PPMissingLayer)
-            ),
+            routed_experts_prefix=mega_moe_routed_experts_prefix(self.modules()),
         )
 
         params_dict = dict(self.named_parameters())
