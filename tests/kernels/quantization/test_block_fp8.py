@@ -3,7 +3,6 @@
 
 # Adapted from https://github.com/sgl-project/sglang/pull/2575
 import itertools
-import types
 
 import pytest
 import torch
@@ -293,7 +292,7 @@ def test_w8a8_block_fp8_cutlass_matmul(M):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("K", [128, 2304, 7168])
 @torch.inference_mode()
-def test_w8a8_block_fp8_torch_scaled_mm_matmul(K, compiled):
+def test_w8a8_block_fp8_torch_scaled_mm_matmul(K, compiled, default_vllm_config):
     # M=83 and the 1 and 18 blocks of K are not multiples of 4, which
     # cuBLASLt requires of the scale strides.
     from vllm.model_executor.kernels.linear.fp8.pytorch import (
@@ -331,14 +330,21 @@ def test_w8a8_block_fp8_torch_scaled_mm_matmul(K, compiled):
         A_fp32, block_size[1], column_major_scales=True
     )
 
-    stub = BlockWiseTorchFp8LinearKernel.__new__(BlockWiseTorchFp8LinearKernel)
-    stub.config = types.SimpleNamespace(out_dtype=out_dtype)
+    kernel = BlockWiseTorchFp8LinearKernel(
+        Fp8LinearLayerConfig(
+            weight_quant_key=kFp8Static128BlockSym,
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_shape=(N, K),
+            input_dtype=out_dtype,
+            out_dtype=out_dtype,
+        )
+    )
     layer = torch.nn.Module()
     layer.weight = torch.nn.Parameter(B_fp8.cuda(), requires_grad=False)
     layer.weight_scale_inv = torch.nn.Parameter(Bs.cuda(), requires_grad=False)
-    stub.process_weights_after_loading(layer)
+    kernel.process_weights_after_loading(layer)
 
-    fn = stub.apply_block_scaled_mm
+    fn = kernel.apply_block_scaled_mm
     if compiled:
         # As in vLLM: compile once, here at an aligned M, and drop the guards.
         fn = torch.compile(

@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from tests.config_utils import create_test_model_config
+from tests.models.utils import check_logprobs_close
 from tests.quantization.utils import (
     is_quant_method_supported,
     load_model_without_vllm_runner,
@@ -1235,3 +1236,29 @@ def test_ignored_full_layer_names_still_match():
     assert config.is_ignored("model.layers.1.mlp.down_proj")
     assert not config.is_ignored("model.layers.1.mlp.gate_up_proj")
     assert not config.is_ignored("model.layers.10.mlp.down_proj")
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
+    reason="torch._scaled_mm block scaling only supports SM90.",
+)
+@pytest.mark.parametrize("enforce_eager", [True, False])
+def test_torch_block_fp8_matches_auto_backend(vllm_runner, enforce_eager):
+    """The torch backend must also work when a layer has a number of scale
+    blocks that is not a multiple of 4, like the 768-wide layers here (6)."""
+    prompts = ["The capital of France is", "Water boils at"]
+    outputs = {}
+    for backend in ("auto", "torch"):
+        with vllm_runner(
+            "facebook/opt-125m",
+            quantization="fp8_per_block",
+            enforce_eager=enforce_eager,
+            kernel_config={"linear_backend": backend, "enable_jit_warmup": False},
+        ) as llm:
+            outputs[backend] = llm.generate_greedy_logprobs(prompts, 16, 5)
+    check_logprobs_close(
+        outputs_0_lst=outputs["auto"],
+        outputs_1_lst=outputs["torch"],
+        name_0="auto",
+        name_1="torch",
+    )
