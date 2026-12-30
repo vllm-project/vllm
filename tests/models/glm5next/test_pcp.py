@@ -197,11 +197,12 @@ def default_state(hybrid_config, dist_init, monkeypatch):
 
 def test_global_tail_cache_does_not_require_prompt_rollback(default_state):
     runner = _make_runner({"tail": (32, 33)}, decode_query_len=4)
-    runner.model_state = default_state
     device = torch.device("cpu")
-    _, _, runner.pcp_manager = _partition(
+    _, view, runner.pcp_manager = _partition(
         default_state, InputBatch.make_dummy(1, 1, InputBuffers(2, 2, device)), [TAIL]
     )
+    kv = _init_builders(default_state, view.groups.source)
+    runner.has_mamba_layers = kv.has_mamba_layers
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens = {"tail": 4}
     output.total_num_scheduled_tokens = 4
@@ -247,11 +248,11 @@ def test_kda_idle_rank_updates_global_state(hybrid_config, state):
         assert torch.ops.vllm.pcp_causal_scatter(rows, 2, "kda").tolist() == [[0, 0]]
 
 
-def _hybrid_batch(state, requests, drafts=None, decode_query_len=4):
+def _hybrid_batch(requests, drafts=None, decode_query_len=4):
     # Request values are (computed prompt tokens, prompt length, scheduled).
     runner = _make_runner({r: v[:2] for r, v in requests.items()}, decode_query_len)
     device = torch.device("cpu")
-    runner.model_state = state
+    runner.has_mamba_layers = True
     runner.pcp_manager = PCPManager(2, 0, device, True, 4, 16)
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens = {r: v[2] for r, v in requests.items()}
@@ -291,7 +292,7 @@ def test_pcp_prompt_tail_uses_rollback_states(state, prefix_hit):
     if prefix_hit:
         drafts["T"] = [-1] * 3
     batch = _hybrid_batch(
-        state, {"D": (16, 16, 4), "T": (32, 33, 4) if prefix_hit else (0, 1, 1)}, drafts
+        {"D": (16, 16, 4), "T": (32, 33, 4) if prefix_hit else (0, 1, 1)}, drafts
     )
     local, ctx, _ = _partition(state, batch, [KDA])
     ctx.block_tables[0].copy_(torch.arange(4, 12).view(2, 4))
@@ -427,7 +428,6 @@ def test_kpool_writes_on_idle_rank(
     for count in chunks:
         requests["C"] = (start, 263, count)
         batch = _hybrid_batch(
-            state,
             {r: requests[r] for r in order},
             drafts={"T": [-1]} if "T" in order else None,
             decode_query_len=state.num_speculative_tokens + 1,

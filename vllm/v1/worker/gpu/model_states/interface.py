@@ -42,8 +42,6 @@ class ModelSpecificAttnMetadata:
 
 
 class ModelState(ABC):
-    requires_prompt_tail_rollback: ClassVar[bool] = False
-
     supports_prompt_embeds: ClassVar[bool] = False
     """Whether this state implements user-provided prompt embeddings."""
 
