@@ -88,9 +88,6 @@ class PCPManager:
         self.shard_decode_requests = shard_decode_requests
         self.moe_gathers_tokens = moe_gathers_tokens
         self.index_topk = index_topk
-        self._sparse_plan: (
-            tuple[tuple[bytes, bytes, bytes], list[list[QuerySegment]]] | None
-        ) = None
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -273,16 +270,6 @@ class PCPManager:
         if self.index_topk:
             if num_computed_tokens is None:
                 num_computed_tokens = np.zeros_like(num_scheduled_tokens)
-            # Dispatch and partitioning share one plan. Identical query lengths
-            # can cross top-k at different offsets on consecutive steps.
-            key = (
-                num_scheduled_tokens.tobytes(),
-                is_prefilling.tobytes(),
-                num_computed_tokens.tobytes(),
-            )
-            if self._sparse_plan is not None and self._sparse_plan[0] == key:
-                return self._sparse_plan[1]
-
             prefills_by_rank = sparse_zigzag_partition(
                 prefill_lens,
                 num_computed_tokens,
@@ -290,17 +277,14 @@ class PCPManager:
                 np.array([sum(s.length for s in rows) for rows in decode_rows]),
                 self.index_topk,
             )
-            segments = [d + p for d, p in zip(decode_rows, prefills_by_rank)]
-            self._sparse_plan = key, segments
-            return segments
-
-        # Equal first chunks let every rank derive the same DCP chunk plan.
-        prefills_by_rank = zigzag_partition(
-            prefill_lens,
-            self.pcp_world_size,
-            distribute_evenly=False,
-            replicated_mask=replicated,
-        )
+        else:
+            # Equal first chunks let every rank derive the same DCP chunk plan.
+            prefills_by_rank = zigzag_partition(
+                prefill_lens,
+                self.pcp_world_size,
+                distribute_evenly=False,
+                replicated_mask=replicated,
+            )
         return [d + p for d, p in zip(decode_rows, prefills_by_rank)]
 
     def _build_batch_layout(
@@ -420,7 +404,7 @@ class PCPManager:
 
         segments_by_rank, per_rank_num_tokens = self._build_batch_layout(
             num_scheduled_tokens,
-            global_batch.num_computed_prefill_tokens_np,
+            num_computed_tokens,
             is_prefilling,
             global_batch.query_start_loc_np,
             padded_num_tokens=padded_num_tokens,
