@@ -36,9 +36,10 @@ VLLM_ROCM_USE_AITER=1 vllm serve <Qwen4-35B-A3B> --monokernel \
   [--quantization mxfp4 --quantization-config '{"linear":{"weight":null,"activation":null}}']
 ```
 
-With MTP a step serves at most 16 rows (`MAX_ROWS` in `runtime.py`; the full mode 20), 4 requests
-with 3 draft tokens; without MTP at most 8 requests (`MAX_ROWS_PLAIN`). Wider steps measured faster
-on the stock path: 32 rows (8 requests under MTP3), and 10 to 16 requests without MTP.
+With MTP a step serves at most 16 rows (the full mode 20), 4 requests with 3 draft tokens; without
+MTP 1 to 8 requests, or 2 to 8 with MXFP4 experts (`request_range` in `runtime.py`). Outside these
+limits the stock path measured faster: at 32 rows (8 requests under MTP3), at 10 to 16 requests
+without MTP, and at 1 with MXFP4 experts.
 
 Unsupported deployments fail at startup and list every reason (`runtime.unsupported`):
 
