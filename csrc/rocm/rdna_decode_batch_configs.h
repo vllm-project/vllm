@@ -96,6 +96,18 @@ inline constexpr DecodeConfig kGfx1151DecodeBatchConfigs[] = {
     {HeadDim::k96, 32, 32, 0, 7, Dtype::kBf16, 16, 1, 1, 1, 2, 0, 0, 0, 0},
     {HeadDim::k96, 32, 32, 0, 8, Dtype::kFp16, 16, 1, 1, 1, 2, 0, 0, 0, 0},
     {HeadDim::k96, 32, 32, 0, 8, Dtype::kBf16, 16, 1, 1, 1, 2, 0, 0, 0, 0},
+    {HeadDim::k128, 8, 1, 0, 1, Dtype::kFp16, 16, 5, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 0, 1, Dtype::kFp16, 32, 5, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 0, 1, Dtype::kBf16, 16, 5, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 0, 1, Dtype::kBf16, 32, 5, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 2048, 1, Dtype::kFp16, 16, 5, 2, 1, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 2048, 1, Dtype::kFp16, 32, 5, 2, 1, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 2048, 1, Dtype::kBf16, 16, 5, 2, 1, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 2048, 1, Dtype::kBf16, 32, 5, 2, 1, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 2, 0, 1, Dtype::kFp16, 16, 3, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 2, 0, 1, Dtype::kFp16, 32, 3, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 2, 0, 1, Dtype::kBf16, 16, 3, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 2, 0, 1, Dtype::kBf16, 32, 3, 1, 4, 4, 0, 0, 1, 0},
     {HeadDim::k128, 10, 10, 0, 1, Dtype::kFp16, 16, 1, 1, 1, 2, 0, 0, 1, 0},
     {HeadDim::k128, 10, 10, 0, 1, Dtype::kBf16, 16, 1, 1, 1, 2, 0, 0, 1, 0},
     {HeadDim::k128, 10, 10, 0, 2, Dtype::kFp16, 16, 1, 1, 1, 2, 0, 0, 1, 0},
@@ -1463,6 +1475,9 @@ inline constexpr DecodeConfig kGfx1100DecodeBatchConfigs[] = {
     {HeadDim::k512, 32, 4, 0, 8, Dtype::kBf16, 32, 1, 4, 1, 8, 0, 0, 0, 0},
 };
 
+// gfx1150's, tuned on a Radeon 890M, except the D=128 rows for 8/1 (window 0
+// and 2048) and 8/2 (window 0): untuned copies of gfx1151's, kept so that
+// every family covers the same shapes.
 inline constexpr DecodeConfig kGfx1150DecodeBatchConfigs[] = {
     {HeadDim::k64, 14, 2, 0, 1, Dtype::kFp16, 16, 1, 1, 1, 8, 0, 1, 0, 0},
     {HeadDim::k64, 14, 2, 0, 1, Dtype::kBf16, 16, 1, 1, 1, 8, 0, 1, 0, 0},
@@ -1544,6 +1559,18 @@ inline constexpr DecodeConfig kGfx1150DecodeBatchConfigs[] = {
     {HeadDim::k96, 32, 32, 0, 7, Dtype::kBf16, 16, 1, 1, 1, 2, 0, 0, 0, 0},
     {HeadDim::k96, 32, 32, 0, 8, Dtype::kFp16, 16, 1, 2, 1, 2, 0, 0, 0, 0},
     {HeadDim::k96, 32, 32, 0, 8, Dtype::kBf16, 16, 1, 2, 1, 2, 0, 0, 0, 0},
+    {HeadDim::k128, 8, 1, 0, 1, Dtype::kFp16, 16, 5, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 0, 1, Dtype::kFp16, 32, 5, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 0, 1, Dtype::kBf16, 16, 5, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 0, 1, Dtype::kBf16, 32, 5, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 2048, 1, Dtype::kFp16, 16, 5, 2, 1, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 2048, 1, Dtype::kFp16, 32, 5, 2, 1, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 2048, 1, Dtype::kBf16, 16, 5, 2, 1, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 1, 2048, 1, Dtype::kBf16, 32, 5, 2, 1, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 2, 0, 1, Dtype::kFp16, 16, 3, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 2, 0, 1, Dtype::kFp16, 32, 3, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 2, 0, 1, Dtype::kBf16, 16, 3, 1, 4, 4, 0, 0, 1, 0},
+    {HeadDim::k128, 8, 2, 0, 1, Dtype::kBf16, 32, 3, 1, 4, 4, 0, 0, 1, 0},
     {HeadDim::k128, 10, 10, 0, 1, Dtype::kFp16, 16, 3, 1, 2, 4, 0, 0, 0, 0},
     {HeadDim::k128, 10, 10, 0, 1, Dtype::kBf16, 16, 3, 1, 2, 4, 0, 0, 0, 0},
     {HeadDim::k128, 10, 10, 0, 2, Dtype::kFp16, 16, 1, 1, 1, 2, 0, 0, 1, 0},
