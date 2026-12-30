@@ -27,7 +27,7 @@ from vllm.config import (
     get_current_vllm_config,
     set_current_vllm_config,
 )
-from vllm.model_executor.kernels.linear import TritonFp8BlockScaledMMKernel
+from vllm.model_executor.kernels.linear import TritonFp8BlockLinearKernel
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -145,7 +145,7 @@ class TestFusedAddRMSNormBlockQuant(TestFusedAddRMSNorm):
                 activation_quant_key=kFp8Dynamic128Sym,
                 weight_quant_key=kFp8Static128BlockSym,
                 # a kernel that quantizes activations, so there is a quant to fuse
-                force_kernel=TritonFp8BlockScaledMMKernel,
+                force_kernel=TritonFp8BlockLinearKernel,
                 input_dtype=get_current_vllm_config().model_config.dtype,
             )
 
