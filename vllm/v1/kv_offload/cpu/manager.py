@@ -122,6 +122,9 @@ class CPUOffloadingManager(OffloadingManager):
         # Chunks a fatal store may still write to. They are out of the pool and
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
+        # Slots of ready chunks a failed reader may still touch. They stay
+        # allocated until eviction or reset, then join `_quarantined_chunk_ids`.
+        self._read_quarantine_slots: set[int] = set()
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
@@ -183,7 +186,15 @@ class CPUOffloadingManager(OffloadingManager):
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self._retention.on_chunk_evicted(key)
-        self._free_list.extend(self._chunk_slots.pop(chunk.chunk_id, [chunk.chunk_id]))
+        slots = self._chunk_slots.pop(chunk.chunk_id, [chunk.chunk_id])
+        free: list[int] = []
+        for slot in slots:
+            if slot in self._read_quarantine_slots:
+                self._read_quarantine_slots.discard(slot)
+                self._quarantined_chunk_ids.add(slot)
+            else:
+                free.append(slot)
+        self._free_list.extend(free)
 
     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.is_ready:
@@ -898,7 +909,9 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
 
-        # Quarantined chunks stay allocated: a failed write may still touch them.
+        # Quarantined chunks stay allocated: a failed transfer may still touch them.
+        self._quarantined_chunk_ids.update(self._read_quarantine_slots)
+        self._read_quarantine_slots.clear()
         self._chunk_slots.clear()
         self._free_list = [
             chunk_id
@@ -929,6 +942,20 @@ class CPUOffloadingManager(OffloadingManager):
                 OffloadingEvent(
                     keys=held, medium=self.medium, removed=True, metadata_only=True
                 )
+            )
+
+    def quarantine_read(self, keys: Collection[OffloadKey]) -> None:
+        """Keep slots of chunks a failed reader may still touch.
+
+        Ready keys stay in the cache. Their slots leave the free pool when
+        the chunk is evicted or the cache is reset, and they are never reused.
+        """
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is None:
+                continue
+            self._read_quarantine_slots.update(
+                self._chunk_slots.get(chunk.chunk_id, (chunk.chunk_id,))
             )
 
     @override
