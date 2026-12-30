@@ -11,6 +11,7 @@ from typing import Any, assert_never
 
 import torch
 from torch import nn
+from torch.nn.parameter import UninitializedParameter
 
 import vllm.envs as envs
 from vllm.config import (
@@ -26,10 +27,10 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
-from vllm.model_executor.model_loader.reload.meta import SKIP_MODULES, SKIP_TENSORS
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
+from vllm.model_executor.parameter import SharedWeightParameter
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
     runtime_scratch_device,
@@ -584,10 +585,12 @@ def _register_processed_tensors(
                 obj: torch.Tensor = tensor
             else:
                 obj = nn.Parameter(tensor, requires_grad=False)
-                if old_param is not None and (
-                    leaf in SKIP_TENSORS
-                    or module.__class__.__name__ in SKIP_MODULES
-                    or getattr(module, "_skip_layerwise_reload", False)
+                if (
+                    old_param is not None
+                    and not isinstance(
+                        old_param, (UninitializedParameter, SharedWeightParameter)
+                    )
+                    and not getattr(old_param, "requantization_source", False)
                 ):
                     obj.__class__ = old_param.__class__
                     obj.__dict__ = old_param.__dict__.copy()
