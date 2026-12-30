@@ -34,19 +34,20 @@ from dataclasses import dataclass
 from datetime import timedelta
 from math import gcd
 from multiprocessing import shared_memory
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import torch
 import torch.distributed
 import torch.distributed._functional_collectives as funcol
 import torch.distributed._symmetric_memory
-from torch.distributed import Backend, ProcessGroup, Store
+from torch.distributed import Backend, P2POp, ProcessGroup, Store
 from torch.distributed.constants import default_pg_timeout
 
 import vllm.envs as envs
 from vllm.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
+    Handle,
 )
 from vllm.distributed.utils import (
     StatelessProcessGroup,
@@ -76,14 +77,6 @@ class GraphCaptureContext:
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
 
-class Handle(Protocol):
-    """Minimal async work handle used by P2P send/recv methods."""
-
-    def is_completed(self) -> bool: ...
-
-    def wait(self) -> None: ...
-
-
 class _RetainedHandle:
     """Handle that retains source tensors until all posted work completes.
 
@@ -104,7 +97,8 @@ class _RetainedHandle:
         self._waited = False
 
     def is_completed(self) -> bool:
-        return all(w.is_completed() for w in self._works)
+        # Only an explicit wait reliably releases Gloo's source buffers.
+        return self._waited
 
     def wait(self) -> None:
         if self._waited:
@@ -1171,9 +1165,8 @@ class GroupCoordinator:
         is then guaranteed complete, so `wait()` on it is ~instant and only
         serves to drop the retained refs.
 
-        Metadata-only entries (`handles[1:]` empty, e.g. an empty
-        `IntermediateTensors`) have no reliable completion signal; drop them
-        best-effort without blocking on the gloo metadata wait.
+        Metadata-only entries stay retained until their caller waits the
+        metadata handle. Querying it is conservative and never blocks here.
         """
         pending = getattr(self, "_pending_isends", None)
         if pending is None:
@@ -1182,16 +1175,35 @@ class GroupCoordinator:
             self._pending_isends = pending = deque()
         while pending:
             handles, _ = pending[0]
-            tensor_handles = handles[1:]
-            if not tensor_handles:
-                pending.popleft()
-                continue
+            tensor_handles = handles[1:] or handles
             if not all(h.is_completed() for h in tensor_handles):
                 # The oldest send is still in flight; FIFO ordering means the
                 # rest are no further along, so stop here.
                 break
             handles[0].wait()
             pending.popleft()
+
+    def prepare_p2p(self) -> None:
+        """Collectively enable batched device P2P on this group.
+
+        Only transports using batched P2P should call this. Other callers
+        retain the per-tensor path without allocating backend resources.
+        """
+        if getattr(self, "_p2p_prepared", False):
+            return
+        if self.world_size > 2 and torch.device(self.device).type != "cpu":
+            # First-use batched P2P needs participation by the full group.
+            torch.distributed.all_reduce(
+                torch.zeros(1, device=self.device), group=self.device_group
+            )
+        self._p2p_prepared = True
+
+    def _batch_p2p(self, p2p_ops: list[P2POp]) -> list[Handle]:
+        if not getattr(self, "_p2p_prepared", False):
+            return [op.op(op.tensor, op.peer, op.group) for op in p2p_ops]
+        if self.device_communicator is None:
+            return torch.distributed.batch_isend_irecv(p2p_ops)
+        return self.device_communicator.batch_p2p(p2p_ops)
 
     def isend_tensor_dict(
         self,
@@ -1209,6 +1221,9 @@ class GroupCoordinator:
         sends are still in flight. Callers that do keep the handles may
         `wait()` them as before; the retention entry is dropped on reap
         either way.
+
+        Metadata-only callers must wait the returned metadata handle to
+        allow its retained buffers to be reclaimed.
         """
         if self.world_size <= 1:
             return []
@@ -1230,6 +1245,7 @@ class GroupCoordinator:
         )
 
         group = self.device_group
+        dst_rank = self.ranks[dst]
         metadata_group = self.cpu_group
 
         metadata_list, tensor_list = _split_tensor_dict(tensor_dict)
@@ -1242,6 +1258,7 @@ class GroupCoordinator:
         self._reap_completed_isends()
         handles: list[Handle] = [self.isend_object(metadata_list, dst=dst)]
 
+        send_ops: list[P2POp] = []
         sent_tensors: list[torch.Tensor] = []
         for key, tensor in zip(tensor_keys, tensor_list):
             if tensor.numel() == 0:
@@ -1252,14 +1269,18 @@ class GroupCoordinator:
             ):
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
-            comm_group = metadata_group if tensor.is_cpu else group
-            handle = torch.distributed.isend(
-                tensor, dst=self.ranks[dst], group=comm_group
-            )
+            if tensor.is_cpu:
+                handles.append(
+                    torch.distributed.isend(tensor, dst=dst_rank, group=metadata_group)
+                )
+            else:
+                send_ops.append(P2POp(torch.distributed.isend, tensor, dst_rank, group))
             if tensor.is_cuda:
                 tensor.record_stream(torch.cuda.current_stream(tensor.device))
-            handles.append(handle)
             sent_tensors.append(tensor)
+
+        if send_ops:
+            handles.extend(self._batch_p2p(send_ops))
 
         # Self-retain for fire-and-forget callers: keep the handles and
         # the source tensors alive until the sends complete (reaped
@@ -1343,12 +1364,14 @@ class GroupCoordinator:
         )
 
         group = self.device_group
+        src_rank = self.ranks[src]
         metadata_group = self.cpu_group
 
         recv_metadata_list = self.recv_object(src=src)
         tensor_dict: dict[str, Any] = {}
         handles: list[Handle] = []
         postprocess: list[Callable[[], None]] = []
+        recv_ops: list[P2POp] = []
 
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
@@ -1366,11 +1389,6 @@ class GroupCoordinator:
                     slice_tensor = full_tensor.reshape(all_gather_size, -1)[
                         all_gather_rank
                     ]
-                    comm_group = metadata_group if slice_tensor.is_cpu else group
-                    handle = torch.distributed.irecv(
-                        slice_tensor, src=self.ranks[src], group=comm_group
-                    )
-                    handles.append(handle)
 
                     def _postprocess(
                         key: str = key,
@@ -1386,14 +1404,23 @@ class GroupCoordinator:
                     postprocess.append(_postprocess)
                     tensor_dict[key] = slice_tensor
                 else:
-                    comm_group = metadata_group if full_tensor.is_cpu else group
-                    handle = torch.distributed.irecv(
-                        full_tensor, src=self.ranks[src], group=comm_group
-                    )
-                    handles.append(handle)
                     tensor_dict[key] = full_tensor
+                tensor = tensor_dict[key]
+                if tensor.is_cpu:
+                    handles.append(
+                        torch.distributed.irecv(
+                            tensor, src=src_rank, group=metadata_group
+                        )
+                    )
+                else:
+                    recv_ops.append(
+                        P2POp(torch.distributed.irecv, tensor, src_rank, group)
+                    )
             else:
                 tensor_dict[key] = value
+
+        if recv_ops:
+            handles.extend(self._batch_p2p(recv_ops))
 
         return tensor_dict, handles, postprocess
 
@@ -2461,7 +2488,6 @@ def initialize_model_parallel(
     _PP = init_model_parallel_group(
         group_ranks, get_world_group().local_rank, backend, group_name="pp"
     )
-
     # Build one PP group per rank for `single_pp_stage()`.
     global _PP_SINGLE_STAGE, _PP_BROADCAST
     assert _PP_SINGLE_STAGE is None, "single-stage PP group is already initialized"

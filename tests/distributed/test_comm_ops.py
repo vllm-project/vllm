@@ -5,8 +5,12 @@
 Run `pytest tests/distributed/test_comm_ops.py`.
 """
 
+import time
 from collections import deque
 from collections.abc import Callable
+from datetime import timedelta
+from itertools import product
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
@@ -17,11 +21,16 @@ import torch
 from vllm.distributed import (
     broadcast_tensor_dict,
     get_pp_group,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.distributed.device_communicators import flashinfer_all_reduce
+from vllm.distributed.device_communicators.base_device_communicator import (
+    DeviceCommunicatorBase,
+    Handle,
+)
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
@@ -29,7 +38,11 @@ from vllm.distributed.parallel_state import (
     _RetainedHandle,
     single_pp_stage,
 )
-from vllm.distributed.pp_transport import AsyncIntermediateTensors
+from vllm.distributed.pp_transport import (
+    AsyncIntermediateTensors,
+    IntermediateTensorSpec,
+    NcclTransport,
+)
 from vllm.platforms import current_platform
 
 from ..utils import (
@@ -217,6 +230,23 @@ def broadcast_tensor_dict_test_worker(
         torch.testing.assert_close(recv_dict["f"], test_dict["f"])
 
 
+class _BatchHandle:
+    def __init__(self, handles: list[Handle]):
+        self.handles = handles
+
+    def is_completed(self) -> bool:
+        return all(handle.is_completed() for handle in self.handles)
+
+    def wait(self) -> None:
+        for handle in self.handles:
+            handle.wait()
+
+
+class _BatchP2PCommunicator(DeviceCommunicatorBase):
+    def batch_p2p(self, p2p_ops: list[torch.distributed.P2POp]) -> list[Handle]:
+        return [_BatchHandle(super().batch_p2p(p2p_ops))]
+
+
 @ray.remote(num_gpus=1, max_calls=1)
 def send_recv_tensor_dict_test_worker(
     monkeypatch: pytest.MonkeyPatch,
@@ -240,23 +270,60 @@ def send_recv_tensor_dict_test_worker(
         "e": {"a": 1, "b": 2},
         # empty tensor
         "f": torch.tensor([], dtype=torch.float32, device=device),
+        "residual": torch.arange(8, device=device) + rank % tp_size,
+        **{
+            f"small_{i}": torch.full((2,), i, dtype=torch.bfloat16, device=device)
+            for i in range(16)
+        },
     }
 
-    if not get_pp_group().is_first_rank:
-        recv_dict = get_pp_group().recv_tensor_dict()
-
-    if not get_pp_group().is_last_rank:
-        get_pp_group().send_tensor_dict(test_dict)
-
-    if not get_pp_group().is_first_rank:
-        assert recv_dict is not None
-        assert len(recv_dict) == len(test_dict)
-        torch.testing.assert_close(recv_dict["a"], test_dict["a"])
-        torch.testing.assert_close(recv_dict["b"], test_dict["b"])
-        assert recv_dict["c"] == test_dict["c"]
-        assert recv_dict["d"] == test_dict["d"]
-        assert recv_dict["e"] == test_dict["e"]
-        torch.testing.assert_close(recv_dict["f"], test_dict["f"])
+    pp_group = get_pp_group()
+    pp_group.prepare_p2p()
+    default_communicator = pp_group.device_communicator
+    custom_communicator = _BatchP2PCommunicator(
+        pp_group.cpu_group, device=device, device_group=pp_group.device_group
+    )
+    for communicator, all_gather_group, async_op in product(
+        (default_communicator, custom_communicator),
+        (None, get_tp_group()),
+        (False, True),
+    ):
+        pp_group.device_communicator = communicator
+        kwargs: dict[str, Any] = {
+            "all_gather_group": all_gather_group,
+            "all_gather_tensors": {"residual": False, "b": False},
+        }
+        for payload in (test_dict, {"empty": test_dict["f"]}, {"meta": 1}):
+            if not pp_group.is_first_rank:
+                if async_op:
+                    received, handles, postprocess = pp_group.irecv_tensor_dict(
+                        **kwargs
+                    )
+                    if communicator is custom_communicator and payload is test_dict:
+                        assert isinstance(handles[-1], _BatchHandle)
+                    for handle in handles:
+                        handle.wait()
+                    for fn in postprocess:
+                        fn()
+                else:
+                    received = pp_group.recv_tensor_dict(**kwargs)
+                assert received is not None
+                assert received.keys() == payload.keys()
+                for key, value in payload.items():
+                    if isinstance(value, torch.Tensor):
+                        torch.testing.assert_close(received[key], value, rtol=0, atol=0)
+                    else:
+                        assert received[key] == value
+            if not pp_group.is_last_rank:
+                if async_op:
+                    handles = pp_group.isend_tensor_dict(payload, **kwargs)
+                    if communicator is custom_communicator and payload is test_dict:
+                        assert isinstance(handles[-1], _BatchHandle)
+                    for handle in handles:
+                        handle.wait()
+                else:
+                    pp_group.send_tensor_dict(payload, **kwargs)
+    pp_group.device_communicator = default_communicator
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -922,13 +989,18 @@ def test_isend_tensor_dict_self_retains_for_fire_and_forget(
     g.isend_tensor_dict(td, dst=1)
     assert len(g._pending_isends) == 2
 
-    # metadata-only send (no tensors) is dropped best-effort on the next
-    # reap, since it has no reliable completion signal.
-    g.isend_tensor_dict({"meta": "no-tensors"}, dst=1)
+    metadata_handles = g.isend_tensor_dict({"meta": "no-tensors"}, dst=1)
     assert len(g._pending_isends) == 3
 
-    # complete every posted work; the next call reaps all three old entries
-    # (the metadata-only one unconditionally) and keeps only its own.
+    # An unobserved metadata-only send must stay alive even when Gloo
+    # reports completion. Reaping must not wait on it and block the caller.
+    for w in works:
+        w.completed = True
+    g.isend_tensor_dict(td, dst=1)
+    assert len(g._pending_isends) == 2
+    assert not metadata_handles[0].is_completed()
+    metadata_handles[0].wait()
+    assert metadata_handles[0].is_completed()
     for w in works:
         w.completed = True
     g.isend_tensor_dict(td, dst=1)
@@ -983,6 +1055,59 @@ def test_async_intermediate_tensors_lazy_wait() -> None:
     _ = it.tensors
     assert work.wait_calls == 1
     assert post_calls["n"] == 1
+
+
+def _empty_pp_batch_worker(rank: int, store: str) -> None:
+    from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import parallel_state as ps
+
+    config = VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=2))
+    with set_current_vllm_config(config):
+        ps.init_distributed_environment(
+            2, rank, f"file://{store}", rank, "gloo", timeout=timedelta(seconds=30)
+        )
+        ps.initialize_model_parallel(1, 2, backend="gloo")
+        try:
+            group = ps.get_pp_group()
+            specs = {
+                "hidden_states": IntermediateTensorSpec(torch.float32, (4,), False)
+            }
+            transport = NcclTransport(group, specs if rank else {})
+            for step, rows in enumerate((4, 0, 0, 4, 0)):
+                transport.wait_sends()
+                expected = torch.full((rows, 4), float(step))
+                if rank == 0:
+                    transport.send({"hidden_states": expected}, group)
+                else:
+                    received = transport.recv(group).tensors
+                    assert torch.equal(received["hidden_states"], expected)
+            transport.wait_sends()
+            torch.distributed.barrier(group=group.cpu_group)
+        finally:
+            ps.destroy_model_parallel()
+            ps.destroy_distributed_environment()
+
+
+def test_pp_transport_empty_batches_keep_metadata_alive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Empty batches must not lose metadata while later sends reap the FIFO."""
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    # Spawn fresh interpreters so GPU test workers retain their own platform.
+    context = torch.multiprocessing.spawn(
+        _empty_pp_batch_worker, args=(str(tmp_path / "store"),), nprocs=2, join=False
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not context.join(timeout=1):
+            if time.monotonic() > deadline:
+                raise TimeoutError("Empty PP batch did not complete within 60 seconds")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
 
 
 @ray.remote(num_gpus=1, max_calls=1)

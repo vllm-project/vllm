@@ -121,6 +121,7 @@ class NcclTransport(PPTransport):
         pp_group: "GroupCoordinator",
         recv_specs: dict[str, IntermediateTensorSpec],
     ):
+        pp_group.prepare_p2p()
         # Every stage's intermediate tensors, as its model declares them.
         specs: list[dict[str, IntermediateTensorSpec]] = [{}] * pp_group.world_size
         torch.distributed.all_gather_object(specs, recv_specs, group=pp_group.cpu_group)
@@ -133,8 +134,7 @@ class NcclTransport(PPTransport):
         self.recv_all_gather = {
             k: False for k, s in specs[rank].items() if s.sequence_parallel
         }
-        # Device handles of the last send; the GroupCoordinator reaps its
-        # metadata handle.
+        # Payload handles, or the metadata handle when there is no payload.
         self.send_work: list[Handle] = []
 
     def wait_sends(self) -> None:
@@ -151,7 +151,7 @@ class NcclTransport(PPTransport):
             all_gather_group=get_tp_group(),
             all_gather_tensors=self.send_all_gather,
         )
-        self.send_work = handles[1:]
+        self.send_work = handles[1:] or handles
 
     def recv(self, pp_group: "GroupCoordinator") -> IntermediateTensors:
         from vllm.distributed.parallel_state import get_tp_group
