@@ -103,6 +103,16 @@ class MultiModalBudget:
                 tuple(sorted_embed_only_modalities),
             )
 
+        # In a decoder-only model, a placeholder item longer than the context
+        # window can never be served, so do not size the encoder cache or profile
+        # the encoder for it. Encoder-decoder models (e.g., Whisper) are skipped
+        # because max_model_len only limits their decoder.
+        if not model_config.is_encoder_decoder:
+            all_mm_max_toks_per_item = {
+                modality: min(num_tokens, self.max_model_len)
+                for modality, num_tokens in all_mm_max_toks_per_item.items()
+            }
+
         # Some models (e.g., Qwen3Omni with use_audio_in_video=True) share
         # placeholders between modalities, so not all active modalities will
         # have their own entry in the returned dict. We filter to only include
