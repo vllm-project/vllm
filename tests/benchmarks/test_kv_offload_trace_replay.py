@@ -96,6 +96,35 @@ def test_trace_replay_compares_store_policies(tmp_path, capsys, ids_per_block):
     )
 
 
+def test_storage_returns_a_block_that_the_tracker_has_forgotten(tmp_path, capsys):
+    """The CPU tier and the tracker hold one prompt each, so the second prompt pushes
+    the first one out of both. Storage still has it, and the last turn loads it."""
+    trace = tmp_path / "forgotten.jsonl"
+    with trace.open("w") as f:
+        for second, ids in enumerate([[1, 2], [1, 2], [3, 4], [3, 4], [1, 2]]):
+            request = {
+                "timestamp": second,
+                "input_length": 1025,
+                "hash_ids": [*ids, 0],
+            }
+            f.write(json.dumps(request) + "\n")
+
+    main(
+        [
+            str(trace),
+            "--gpu-tokens=1024",
+            "--cpu-tokens=1024",
+            "--tracker-tokens=1024",
+            "--storage-tokens=inf",
+        ]
+    )
+
+    assert (
+        "| store_threshold 2 | 59.9% | 1,024 | 2,048 | 50.0% | 1,024 | 2,048 |"
+        in capsys.readouterr().out
+    )
+
+
 def test_oracle_label_skips_partial_blocks():
     """The second turn completes the first one's last block, and the third reuses it.
 

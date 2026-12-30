@@ -59,6 +59,7 @@ from vllm.v1.kv_offload.base import (
     Medium,
     OffloadingManager,
     OffloadKey,
+    PrepareStoreOutput,
     ReqContext,
     ScheduleEndContext,
     StepEndContext,
@@ -131,6 +132,18 @@ class StorageTier(SecondaryTierManager):
         pass
 
 
+class CPUTier(CPUPrimaryTierOffloadingManager):
+    """Takes every block that storage returns. `store_threshold` admitted it once,
+    and the tracker may have forgotten its offers since."""
+
+    def prepare_write(self, *args: Any, **kwargs: Any) -> PrepareStoreOutput | None:
+        store_threshold, self.store_threshold = self.store_threshold, 0
+        try:
+            return super().prepare_write(*args, **kwargs)
+        finally:
+            self.store_threshold = store_threshold
+
+
 def make_manager(
     args: argparse.Namespace, store_threshold: int
 ) -> tuple[OffloadingManager, StorageTier | None]:
@@ -143,7 +156,7 @@ def make_manager(
     if not args.storage_tokens:
         return CPUOffloadingManager(**options), None
     lock = threading.Lock()
-    cpu_tier = CPUPrimaryTierOffloadingManager(mmap_region=None, **options)
+    cpu_tier = CPUTier(mmap_region=None, **options)
     parent_ctx = ParentContext(lock, cpu_tier.get_kv_memoryview())
     storage = StorageTier(parent_ctx, args.storage_tokens / args.block_size)
     return TieringOffloadingManager(lock, cpu_tier, [storage]), storage
