@@ -127,10 +127,11 @@ class RippleStreamingParserEngine(StreamingParserEngine):
             and terminal in ("THINK_START", "THINK_END")
         ):
             return self._emit_for_state(value, token_count)
+        # A stray </tool_call> is answer text. Only a forwarded call has a closer.
+        closing_tool = self._in_skipped_tool_span and terminal == "TOOL_END"
         content_started = self._content_started
         events = super()._on_terminal(terminal, value, token_count)
-        if self.skip_tool_parsing and terminal in self._tool_terminals:
-            # Forwarded tool-call markers are not answer content either.
+        if closing_tool:
             self._content_started = content_started
         return events
 

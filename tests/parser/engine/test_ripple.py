@@ -79,6 +79,12 @@ CASES = {
         "Write `<think>\nquoted\n</think>` literally.",
         [],
     ),
+    "unmatched_tool_end": (
+        "</tool_call> <think>literal</think>",
+        "",
+        "</tool_call> <think>literal</think>",
+        [],
+    ),
     "reasoning_then_literal_tags": (
         "<think>\nCompute.\n</think>\nThe tag <think> is literal.</think> DONE",
         "Compute.",
