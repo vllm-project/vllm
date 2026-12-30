@@ -88,10 +88,9 @@ class RetentionLeases:
         self._expiry_heap: list[tuple[float, str]] = []
         # req_id -> retains of unfinished requests.
         self._pending_retains: dict[str, _PendingRetains] = {}
-        # Keys whose resident chunk carries a lease. A set rather than a count:
-        # every edge is then idempotent, so a repeated insert or a chunk that
-        # leaves twice cannot skew it, and a gauge read never walks the leases.
-        self._retained_resident: set[OffloadKey] = set()
+        # Retained resident keys -> their slots.
+        self._retained_resident: dict[OffloadKey, int] = {}
+        self._num_retained_slots = 0
         # The ones that a live lease covers, not only a request's hold.
         self._leased_resident: set[OffloadKey] = set()
         # (action_type, outcome) -> count for vllm:kv_offload_hint_actions.
@@ -100,7 +99,7 @@ class RetentionLeases:
     def _add_lease(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         chunk.lease_cnt += 1
         if chunk.lease_cnt == 1:
-            self._retained_resident.add(key)
+            self._set_resident_slots(key, chunk.num_slots)
             self._policy.on_retention_changed(key, True)
 
     def _drop_lease(self, key: OffloadKey, chunk: ChunkStatus) -> None:
@@ -108,7 +107,7 @@ class RetentionLeases:
         chunk.lease_cnt -= 1
         assert chunk.lease_cnt >= 0
         if chunk.lease_cnt == 0:
-            self._retained_resident.discard(key)
+            self._set_resident_slots(key)
             self._policy.on_retention_changed(key, False)
 
     def _pop_pending(self, req_id: str) -> None:
@@ -122,6 +121,12 @@ class RetentionLeases:
     def _num_missing(self) -> int:
         """Number of leased keys without a chunk."""
         return len(self._key_to_leases) - len(self._leased_resident)
+
+    def _set_resident_slots(self, key: OffloadKey, num_slots: int = 0) -> None:
+        previous = self._retained_resident.pop(key, 0)
+        if num_slots:
+            self._retained_resident[key] = num_slots
+        self._num_retained_slots += num_slots - previous
 
     def _unlink(self, key: OffloadKey, lease_id: str) -> None:
         lease_ids = self._key_to_leases[key]
@@ -337,7 +342,7 @@ class RetentionLeases:
         `chunk.retained` once it becomes evictable.
         """
         if (lease_ids := self._key_to_leases.get(key)) is not None:
-            self._retained_resident.add(key)
+            self._set_resident_slots(key, chunk.num_slots)
             self._leased_resident.add(key)
             chunk.lease_cnt = len(lease_ids)
 
@@ -348,7 +353,7 @@ class RetentionLeases:
         keep the key, so this is the only place that sees the resident retained
         set shrink.
         """
-        self._retained_resident.discard(key)
+        self._set_resident_slots(key)
         self._leased_resident.discard(key)
 
     def is_leased(self, key: OffloadKey) -> bool:
@@ -357,12 +362,13 @@ class RetentionLeases:
 
     @property
     def resident_retained(self) -> int:
-        """Number of resident chunks that a live lease covers or a request holds."""
-        return len(self._retained_resident)
+        """Number of resident slots that a live lease covers or a request holds."""
+        return self._num_retained_slots
 
     def reset_cache(self) -> None:
         self._leases.clear()
         self._retained_resident.clear()
+        self._num_retained_slots = 0
         self._leased_resident.clear()
         self._key_to_leases.clear()
         self._expiry_heap.clear()
