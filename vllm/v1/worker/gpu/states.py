@@ -72,10 +72,10 @@ class RequestState:
         # Max total seq length (prompt_len + max_tokens).
         self.max_seq_len = np.zeros(self.max_num_reqs, dtype=np.int32)
 
-        # Draft tokens.
-        self.draft_tokens = torch.zeros(
-            self.max_num_reqs,
-            self.num_speculative_steps,
+        # Draft tokens (-1 marks a draft slot without a proposed draft token).
+        self.draft_tokens = torch.full(
+            (self.max_num_reqs, self.num_speculative_steps),
+            -1,
             dtype=torch.int64,
             device=device,
         )
@@ -115,7 +115,7 @@ class RequestState:
         self.num_computed_tokens.stage_write_elem(req_idx, num_computed_tokens)
 
         if self.num_speculative_steps > 0:
-            self.draft_tokens[req_idx].zero_()
+            self.draft_tokens[req_idx].fill_(-1)
 
     def apply_staged_writes(self) -> None:
         self.prompt_len.copy_to_uva()
