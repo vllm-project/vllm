@@ -2774,9 +2774,8 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
 
         ray.shutdown()
     gc.collect()
-    from vllm.platforms import current_platform
 
-    if not current_platform.is_cpu():
+    if torch.accelerator.is_available():
         from vllm.triton_utils import HAS_TRITON
 
         if HAS_TRITON:
