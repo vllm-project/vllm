@@ -38,14 +38,17 @@ def select_snapshot_coordinator(
         # A request can resume after any block, not only where a state was saved.
         return None
     # TODO: models without full attention.
-    host = any(group.host_resident for group in groups)
-    if host or None in kinds or "prefix" not in kinds:
+    if None in kinds or "prefix" not in kinds:
         logger.warning_once(
             "Using block prefix caching: snapshots do not support this layout yet: %s.",
             ", ".join(sorted({group.manager_cls.__name__ for group in groups})),
         )
         return None
     logger.info_once("Using snapshot prefix caching.")
+    if any(group.host_resident for group in groups):
+        from vllm.v1.hisparse.snapshot import HiSparseSnapshotCoordinator
+
+        return HiSparseSnapshotCoordinator
     return SnapshotKVCacheCoordinator
 
 

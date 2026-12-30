@@ -19,6 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHotManager,
     SingleTypeKVCacheManager,
 )
+from vllm.v1.hisparse.snapshot import HiSparseSnapshotCoordinator
 from vllm.v1.hisparse.types import (
     ACTIVE_TAIL_PAGES,
     HiSparsePageTransfer,
@@ -107,6 +108,7 @@ class HiSparseCoordinator:
         num_reprefillable_tokens: int,
     ) -> None:
         self.num_reprefillable_tokens = num_reprefillable_tokens
+        self.snapshots: HiSparseSnapshotCoordinator | None = None
         groups = kv_cache_config.kv_cache_groups
 
         device_managers: list[HiSparseDeviceManager] = []
@@ -1061,7 +1063,11 @@ class HiSparseCoordinator:
             state = self.request_states[request_id]
             while state.num_host_synced_prefix_pages in state.host_synced_pages:
                 state.num_host_synced_prefix_pages += 1
+            publication, snapshots = state.pending_publication, self.snapshots
+            start = snapshots._num_cached_tokens(request_id) if snapshots else 0
             self._publish_if_host_synced(request_id)
+            if snapshots is not None and publication is not None:
+                snapshots._commit_snapshots(publication.request, start)
 
     def _publish_finished_prefix(self, state: _HiSparseRequestState) -> None:
         publication = state.pending_publication
@@ -1085,6 +1091,8 @@ class HiSparseCoordinator:
             block_size=self.host_manager.block_size,
             kv_cache_group_id=self.host_manager.kv_cache_group_id,
         )
+        if self.snapshots is not None:
+            self.snapshots.finish_written(publication.request)
         self.host_manager.block_pool.free_blocks(reversed(blocks))
         state.pending_publication = None
 
@@ -1183,4 +1191,8 @@ def get_hisparse_coordinator(
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    if isinstance(kv_cache_manager.coordinator, HiSparseSnapshotCoordinator):
+        coordinator.snapshots = kv_cache_manager.coordinator
+        # The host group has moved to a pool of its own.
+        coordinator.snapshots.connect_pools()
     return coordinator

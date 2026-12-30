@@ -647,6 +647,37 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     assert connector._max_loadable_tokens(resumed, num_local) == 0
 
 
+@pytest.mark.parametrize("extra", ["window", "drafter"])
+def test_hisparse_indexer_offload_never_resumes_past_a_window(extra: str):
+    """Attention KV can be reused at any shorter length. A window or a recurrent state
+    cannot, and the indexer tier does not restore them. A drafter can miss its own."""
+    config = make_hisparse_kv_cache_config(32, 16)
+    (spec,) = config.kv_cache_groups[0].kv_cache_specs.values()
+    layer = sliding_window_layer(spec, 20)
+    if extra == "drafter":
+        layer = DFlashSlidingWindowManager.layer_config(
+            spec, sliding_window=20, num_speculative_tokens=2
+        )
+    config.kv_cache_groups.append(new_kv_cache_group([extra], layer))
+    connector = object.__new__(OffloadingConnector)
+    connector._kv_cache_config = config
+    connector.connector_scheduler = None
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+        prefix_caching_mode="snapshot",
+    )
+    # Every other group covers 48 tokens, but the window is only at 48.
+    hits = MagicMock(return_value=(48, 0, 0, 0, 48))
+    manager.get_num_cached_tokens_per_group = hits
+    connector.bind_kv_cache_manager(manager)
+    request = make_request("0", list(range(64)), HISPARSE_BLOCK_SIZE, sha256)
+    expected = 0 if extra == "window" else 48
+    assert connector._max_loadable_tokens(request, 0) == expected
+
+
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize(
     "available_tokens,imported_tokens,host_blocks",
