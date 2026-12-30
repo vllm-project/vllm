@@ -29,12 +29,52 @@ _SCALED_MM_OUT_MIN_ELEMENTS = 1 << 22
 
 
 @lru_cache
+def _can_use_symm_mem() -> bool:
+    """Whether symmetric memory can import peer allocations. It uses
+    `pidfd_getfd`, which container seccomp profiles block without
+    CAP_SYS_PTRACE."""
+    from torch.distributed import _symmetric_memory as symm
+
+    from vllm.distributed import get_tp_group
+
+    tp_group = get_tp_group()
+    if tp_group.world_size < 2:
+        return False
+    reason = "a peer rank failed"
+    try:
+        tensor = symm.empty(1 << 10, dtype=torch.bfloat16, device=tp_group.device)
+        symm.rendezvous(tensor, tp_group.device_group.group_name)
+        ok = 1
+    except RuntimeError as e:
+        reason, ok = str(e), 0
+    # Every rank must take the same path: the fused ops are collective.
+    flag = torch.tensor([ok], device="cpu")
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
+    )
+    if flag.item():
+        return True
+
+    logger.warning_once(
+        "Symmetric memory cannot import peer allocations (%s); falling back to "
+        "unfused all-gather GEMMs for sequence parallelism, which may degrade "
+        "performance. In a container this is usually the seccomp profile "
+        "blocking pidfd_getfd: start it with --cap-add=SYS_PTRACE (or "
+        "--security-opt seccomp=unconfined).",
+        reason,
+    )
+    return False
+
+
+@lru_cache
 def _has_fused_all_gather_matmul() -> bool:
     try:
         import torch.distributed._symmetric_memory  # noqa: F401
     except ImportError:
         return False
-    return hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
+    return (
+        hasattr(torch.ops.symm_mem, "fused_all_gather_matmul") and _can_use_symm_mem()
+    )
 
 
 @lru_cache
@@ -45,7 +85,7 @@ def _has_pipelined_all_gather() -> bool:
         )
     except ImportError:
         return False
-    return True
+    return _can_use_symm_mem()
 
 
 class AgGemm:
@@ -90,8 +130,6 @@ class BF16AgGemm(AgGemm):
         ok, reason = super().can_implement(linear)
         if not ok:
             return False, reason
-        if not _has_fused_all_gather_matmul():
-            return False, "fused_all_gather_matmul op is not registered"
         if type(linear.quant_method) is not UnquantizedLinearMethod:
             return False, "requires an unquantized linear"
         return True, ""
@@ -102,6 +140,7 @@ class BF16AgGemm(AgGemm):
             x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
             and x.dtype == weight.dtype == torch.bfloat16
             and weight.ndim == 2
+            and _has_fused_all_gather_matmul()
         )
 
     def _fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:

@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 
 use super::{
-    ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext, tool_call_arguments_or_empty,
+    ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext, python_json,
+    tool_call_arguments_or_empty,
 };
 use crate::EffortValue;
 use crate::error::{Error, Result};
@@ -258,7 +258,7 @@ impl InklingChatRenderer {
                 "type": "function",
             }));
         }
-        let payload = compact_json(&sort_json(&Value::Array(specs)))?;
+        let payload = python_json::dumps_compact(&sort_json(&Value::Array(specs)));
 
         self.write_message_start(out, self.special.message_system, Some("tool_declare"))?;
         out.push(self.special.content_xml);
@@ -322,7 +322,7 @@ impl InklingChatRenderer {
         out: &mut Vec<u32>,
         tool_call: &AssistantToolCall,
     ) -> Result<()> {
-        let payload = tool_call_json(tool_call)?;
+        let payload = tool_call_json(tool_call);
 
         self.write_message_start(out, self.special.message_model, Some(&tool_call.name))?;
         out.push(self.special.content_invoke_tool_json);
@@ -571,11 +571,11 @@ fn resolve_special_token(tokenizer: &dyn Tokenizer, token: &str) -> Result<u32> 
     })
 }
 
-fn tool_call_json(tool_call: &AssistantToolCall) -> Result<String> {
+fn tool_call_json(tool_call: &AssistantToolCall) -> String {
     let (name, arguments) = tool_call_json_value(tool_call);
-    let name_json = compact_json(&Value::from(name))?;
-    let args_json = compact_json(&sort_json(&arguments))?;
-    Ok(format!("{{\"name\":{name_json},\"args\":{args_json}}}"))
+    let name_json = python_json::dumps_compact(&Value::from(name));
+    let args_json = python_json::dumps_compact(&sort_json(&arguments));
+    format!("{{\"name\":{name_json},\"args\":{args_json}}}")
 }
 
 /// Return a tool call's name and its arguments as a JSON object (anything but
@@ -585,10 +585,6 @@ fn tool_call_json_value(tool_call: &AssistantToolCall) -> (&str, Value) {
         &tool_call.name,
         Value::Object(tool_call_arguments_or_empty(&tool_call.arguments)),
     )
-}
-
-fn compact_json(value: &Value) -> Result<String> {
-    serde_json::to_string(value).map_err(|error| Error::ChatTemplate(error.as_report().to_string()))
 }
 
 fn sort_json(value: &Value) -> Value {

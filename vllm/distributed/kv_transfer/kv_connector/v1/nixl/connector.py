@@ -20,6 +20,7 @@ from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
+    reject_mixed_dcp_sizes,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
@@ -115,6 +116,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 "kv_role='kv_consumer' for decode instances. "
             )
 
+        reject_mixed_dcp_sizes(vllm_config)
         parallel_config = vllm_config.parallel_config
         pcp_size = parallel_config.prefill_context_parallel_size
         kv_role = vllm_config.kv_transfer_config.kv_role
@@ -473,17 +475,29 @@ class NixlPushConnector(NixlBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def can_preempt(self, request_id: str) -> bool:
+        return (
+            self.connector_scheduler is None
+            or self.connector_scheduler.far.can_preempt(request_id)
+        )
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Drive push processing on the worker.
 
         The worker enqueues registrations / finished blocks for the
-        background `nixl-push-writer` thread; the writer issues the
-        WRITE transfers and polls NIXL notifs without further
-        engine-thread involvement.
+        background `nixl-push-writer` thread; armed blocks are handed over
+        in `wait_for_save`. The writer issues the WRITE transfers and polls
+        NIXL notifs without further engine-thread involvement.
         """
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
+
+    def wait_for_save(self):
+        super().wait_for_save()
+        assert self.connector_worker is not None
+        assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+        self.connector_worker.wait_for_save(self._connector_metadata)
 
 
 # Backward compatibility: NixlConnector is the pull-based connector.
