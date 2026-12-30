@@ -24,6 +24,7 @@ from vllm.preload.protocol import (
     CacheConfigMismatchError,
     VaultEntry,
     VaultRequest,
+    VaultResponse,
     WeightCacheKey,
     WeightCacheState,
     WeightCacheUnavailableError,
@@ -108,14 +109,30 @@ class IpcWeightCacheLoader(BaseModelLoader):
         cache_key = build_weight_cache_key(
             vllm_config, model_config, is_draft=self.is_draft
         )
+        vault_responded = False
         try:
-            state = self._fetch_state(cache_key)
+            resp = vault_rpc(
+                self.socket_path,
+                VaultRequest(
+                    "get",
+                    (get_current_device_uuid(), self.role),
+                    cache_key=cache_key,
+                ),
+                timeout=self.state_timeout_s,
+                strict_perms=self._strict_perms,
+            )
+            vault_responded = True
+            state = self._state_from_response(resp, cache_key)
         except (WeightCacheUnavailableError, CacheConfigMismatchError) as e:
             if not self.fallback:
                 raise
             logger.warning("Weight vault miss/unusable (%s); loading from disk", e)
             record_external_weight_fallback(self.charge_key)
             model = self._default_loader().load_model(vllm_config, model_config, prefix)
+            # A stale socket can outlive the vault. Avoid packing weights
+            # after a failed get, even if the vault restarts during loading.
+            if not vault_responded:
+                return model
             deposit_to_vault(
                 model,
                 VaultTarget(
@@ -171,17 +188,10 @@ class IpcWeightCacheLoader(BaseModelLoader):
         record_external_weight_charge(self.charge_key, resp)
         return resp
 
-    def _fetch_state(self, cache_key: WeightCacheKey) -> WeightCacheState:
-        resp = vault_rpc(
-            self.socket_path,
-            VaultRequest(
-                "get",
-                (get_current_device_uuid(), self.role),
-                cache_key=cache_key,
-            ),
-            timeout=self.state_timeout_s,
-            strict_perms=self._strict_perms,
-        )
+    @staticmethod
+    def _state_from_response(
+        resp: VaultResponse, cache_key: WeightCacheKey
+    ) -> WeightCacheState:
         if resp is None:
             raise WeightCacheUnavailableError("Weight vault has no cached weights")
         if isinstance(resp, WeightCacheKey):
