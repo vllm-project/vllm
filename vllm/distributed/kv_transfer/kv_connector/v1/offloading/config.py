@@ -4,6 +4,9 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    certify_canonical_layer,
+)
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
@@ -16,12 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheGroupRole,
-    KVCacheSpec,
-    MLAAttentionSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheGroupRole
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -38,7 +36,13 @@ if TYPE_CHECKING:
 
 
 _CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
-    {"block_size", "blocks_per_chunk", "canonical_layout", "sync_load_budget_bytes"}
+    {
+        "block_size",
+        "blocks_per_chunk",
+        "canonical_layout",
+        "range_aware_load",
+        "sync_load_budget_bytes",
+    }
 )
 
 
@@ -192,13 +196,27 @@ def build_offloading_config(
                 f"'blocks_per_chunk' to express the chunk size in blocks."
             )
 
+    stages = kv_cache_config.pipeline_stages
+    stage_groups = (
+        [kv_cache_config.stage_groups(stage.layers) for stage in stages]
+        if len(stages) > 1
+        else []
+    )
+    # The whole model's layers, so every pipeline stage names files alike; a
+    # config not split into stages already holds them.
+    global_groups = (
+        kv_cache_config.global_kv_cache_groups or kv_cache_config.kv_cache_groups
+    )
     groups = tuple(
         OffloadingGroupConfig(
             group_id=group_id,
             tokens_per_block=tokens_per_block,
-            layer_names=tuple(group.layer_names),
+            layer_names=tuple(global_groups[group_id].layer_names),
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
                 group, tokens_per_block * blocks_per_chunk
+            ),
+            stage_layer_names=tuple(
+                tuple(stage[group_id].layer_names) for stage in stage_groups
             ),
         )
         for (group_id, group), tokens_per_block in zip(
@@ -236,72 +254,46 @@ def build_offloading_config(
     # group, qualifies; certification happens per layer at registration and
     # create_worker fails closed on this flag.
     is_parallelism_agnostic = False
+    canonical_kv_replicas = 1
     if canonical_layout:
+        replicated_layout = False
         tp_size = parallel_config.tensor_parallel_size
+        dcp_size = parallel_config.max_dcp_size
+        pcp_size = parallel_config.prefill_context_parallel_size
+        interleave = parallel_config.cp_kv_cache_interleave_size
         total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
+        raw_layout = vllm_config.cache_config.kv_cache_layout
+        kv_cache_layout = raw_layout if isinstance(raw_layout, str) else None
 
-        def spec_certifiable(group: "KVCacheGroup", spec: KVCacheSpec) -> bool:
-            """Conservative static mirror of _layer_mapping's per-layer checks."""
-            if not isinstance(spec, AttentionSpec):
-                return False
-            if spec.kv_quant_mode.is_per_token_head:
-                return False
-            if type(spec) is MLAAttentionSpec and issubclass(
-                group.manager_cls, FullAttentionManager
-            ):
-                return (
-                    spec.tokens_per_state == 1
-                    and spec.real_page_size_bytes % spec.block_size == 0
-                )
-            if isinstance(spec, MLAAttentionSpec):
-                return False
-            if not (
-                issubclass(group.manager_cls, FullAttentionManager)
-                or issubclass(group.manager_cls, SlidingWindowManager)
-            ):
-                return False
-            return (
-                total_kv_heads % tp_size == 0 or tp_size % total_kv_heads == 0
-            ) and spec.num_kv_heads == max(1, total_kv_heads // tp_size)
-
-        # Certify per layer, as the mapping derivation does.
-        layer_specs = [
-            (group, spec)
+        # Certify per layer, as the mapping derivation does. Shared CPU rows
+        # use one canonical_kv_replicas divisor and need uniform writer counts
+        # across layers.
+        writers_per_layer = [
+            certify_canonical_layer(
+                spec,
+                group.manager_cls,
+                tp_size=tp_size,
+                dcp_size=dcp_size,
+                pcp_size=pcp_size,
+                interleave=interleave,
+                total_kv_heads=total_kv_heads,
+                kv_cache_layout=kv_cache_layout,
+            )
             for group in kv_cache_config.kv_cache_groups
             for spec in group.kv_cache_specs.values()
         ]
+        unique_writers = set(writers_per_layer)
         is_parallelism_agnostic = (
-            len(layer_specs) > 0
-            and all(spec_certifiable(group, spec) for group, spec in layer_specs)
-            and parallel_config.max_dcp_size == 1
-            and parallel_config.prefill_context_parallel_size == 1
+            len(writers_per_layer) > 0
+            and None not in unique_writers
+            and len(unique_writers) == 1
+            and pcp_size == 1
             and parallel_config.world_size == tp_size
         )
-
-    canonical_kv_replicas = 1
-    if canonical_layout:
-        total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
-        if is_parallelism_agnostic and all(
-            not isinstance(spec, MLAAttentionSpec)
-            for _, group in selected_groups
-            for spec in group.kv_cache_specs.values()
-        ):
-            canonical_kv_replicas = max(
-                1, parallel_config.tensor_parallel_size // total_kv_heads
-            )
-        replicated_layout = (
-            is_parallelism_agnostic
-            and all(
-                type(spec) is MLAAttentionSpec
-                for _, group in selected_groups
-                for spec in group.kv_cache_specs.values()
-            )
-            and parallel_config.nnodes_within_dp == 1
-            and (
-                parallel_config.world_size == 1
-                or parallel_config.distributed_executor_backend == "mp"
-            )
-        )
+        if is_parallelism_agnostic:
+            (num_writers,) = unique_writers
+            assert num_writers is not None
+            canonical_kv_replicas = num_writers
 
     kv_events_config = vllm_config.kv_events_config
     # MLA workers normalize cache_config.cache_dtype in place (e.g. fp8 ->
