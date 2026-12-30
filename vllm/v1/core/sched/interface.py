@@ -2,14 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 
 if TYPE_CHECKING:
-    from concurrent.futures import Future
-
     from vllm.config import VllmConfig
     from vllm.config.kv_events import KVEventsConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
@@ -224,17 +222,17 @@ class SchedulerInterface(ABC):
     def set_pause_state(self, pause_state: PauseState) -> None:
         raise NotImplementedError
 
-    def pause_request(self, request_id: str, lease: str) -> "Future[int | None]":
-        """Hold a request until released, returning its drained output offset."""
-        raise NotImplementedError("This scheduler does not support request pauses")
+    def hold_request(
+        self, request_id: str, report: Callable[[int | None], None]
+    ) -> None:
+        """Stop dispatch. Report the drained token count, then None on release
+        or request completion. Report only None if the hold ends before drain.
+        """
+        raise NotImplementedError("This scheduler does not support request holds")
 
-    def resume_request(self, request_id: str, lease: str) -> bool:
-        """Release a matching hold. Already finished requests return False."""
-        return False
-
-    def release_pauses(self) -> None:
-        """Release any request holds before draining the engine on shutdown."""
-        return None
+    def release_request_hold(self, request_id: str) -> None:
+        """Remove the scheduling constraint and report the end of the hold."""
+        raise NotImplementedError("This scheduler does not support request holds")
 
     @abstractmethod
     def reset_prefix_cache(

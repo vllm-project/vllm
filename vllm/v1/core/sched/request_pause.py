@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Opt-in resident pauses for single-replica text decoding."""
 
-from concurrent.futures import Future
-from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -15,21 +14,6 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 
-@dataclass
-class _Pause:
-    lease: str
-    ready: Future[int | None]
-
-    def acknowledge(self, request: Request) -> None:
-        if not (
-            self.ready.done()
-            or request.num_in_flight_tokens
-            or request.num_output_placeholders
-            or request.num_output_placeholder_steps
-        ):
-            self.ready.set_result(request.num_output_tokens)
-
-
 class PausableScheduler(Scheduler):
     """A paused request stays RUNNING and owns its slot and KV references."""
 
@@ -39,11 +23,12 @@ class PausableScheduler(Scheduler):
             self, AsyncScheduler
         ):
             raise ValueError("Select the pause scheduler matching async_scheduling")
-        self._pauses: dict[str, _Pause] = {}
+        self._holds: dict[str, Callable[[int | None], None]] = {}
         self.blocked_by_pause = False
 
-    def pause_request(self, request_id: str, lease: str) -> Future[int | None]:
-        """Resolve to the committed output count, or None if the request ends."""
+    def hold_request(
+        self, request_id: str, report: Callable[[int | None], None]
+    ) -> None:
         req = self.requests.get(request_id)
         if (
             req is None
@@ -52,7 +37,7 @@ class PausableScheduler(Scheduler):
             or not req.num_output_tokens
             or req.is_prefill_chunk
             or req.num_stale_output_tokens
-            or request_id in self._pauses
+            or request_id in self._holds
         ):
             raise ValueError("Expected a running, unpaused decode request")
         if (
@@ -74,47 +59,42 @@ class PausableScheduler(Scheduler):
             or req.use_structured_output
         ):
             raise NotImplementedError("Pause supports single-rank text decoding only")
-        pause = _Pause(lease, Future())
-        self._pauses[request_id] = pause
-        pause.acknowledge(req)
-        return pause.ready
+        self._holds[request_id] = report
+        self._report_if_drained(req)
 
-    def resume_request(self, request_id: str, lease: str) -> bool:
-        pause = self._pauses.get(request_id)
-        if pause is None or pause.lease != lease:
-            return False
-        self._release_pause(request_id)
-        return True
+    def _report_if_drained(self, request: Request) -> None:
+        if not (
+            request.num_in_flight_tokens
+            or request.num_output_placeholders
+            or request.num_output_placeholder_steps
+        ):
+            self._holds[request.request_id](request.num_output_tokens)
 
-    def _release_pause(self, request_id: str) -> None:
-        pause = self._pauses.pop(request_id, None)
+    def release_request_hold(self, request_id: str) -> None:
+        report = self._holds.pop(request_id, None)
         self.blocked_by_pause = False
-        if pause is not None and not pause.ready.done():
-            pause.ready.set_result(None)
-
-    def release_pauses(self) -> None:
-        for request_id in list(self._pauses):
-            self._release_pause(request_id)
+        if report is not None:
+            report(None)
 
     def _needs_no_more_steps(self, request: Request) -> bool:
-        return request.request_id in self._pauses or super()._needs_no_more_steps(
+        return request.request_id in self._holds or super()._needs_no_more_steps(
             request
         )
 
     def _connector_allows_preemption(self, request: Request) -> bool:
         return (
-            request.request_id not in self._pauses
+            request.request_id not in self._holds
             and super()._connector_allows_preemption(request)
         )
 
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        self._release_pause(request.request_id)
+        self.release_request_hold(request.request_id)
         return super()._free_request(request, delay_free_blocks)
 
     def set_pause_state(self, pause_state: PauseState) -> None:
-        if self._pauses and pause_state != PauseState.UNPAUSED:
+        if self._holds and pause_state != PauseState.UNPAUSED:
             raise RuntimeError(
                 "Resume or abort paused requests before pausing the engine"
             )
@@ -127,13 +107,13 @@ class PausableScheduler(Scheduler):
     def has_requests(self) -> bool:
         # The engine drains issued steps from its batch queue independently.
         if (
-            not self._pauses
+            not self._holds
             or self.has_finished_requests()
             or self.dropped_streaming_updates
         ):
             return super().has_requests()
         if self.blocked_by_pause or (
-            len(self.running) == len(self._pauses)
+            len(self.running) == len(self._holds)
             and (
                 len(self.running) >= self.max_num_active_reqs
                 or not (self.waiting or self.kv_holding_waiting)
@@ -144,11 +124,11 @@ class PausableScheduler(Scheduler):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # A held decode cannot advance the engine's prefill cadence.
-        if self._pauses and len(self.running) == len(self._pauses):
+        if self._holds and len(self.running) == len(self._holds):
             throttle_prefills = False
         step = super().schedule(throttle_prefills)
         if (
-            self._pauses
+            self._holds
             and not step.total_num_scheduled_tokens
             and not step.finished_req_ids
             and not step.preempted_req_ids
@@ -164,10 +144,10 @@ class PausableScheduler(Scheduler):
         self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
     ) -> dict[int, EngineCoreOutputs]:
         outputs = super().update_from_output(scheduler_output, model_runner_output)
-        if self._pauses:
+        if self._holds:
             for rid in scheduler_output.num_scheduled_tokens:
-                if pause := self._pauses.get(rid):
-                    pause.acknowledge(self.requests[rid])
+                if rid in self._holds:
+                    self._report_if_drained(self.requests[rid])
         return outputs
 
 

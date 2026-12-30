@@ -1077,10 +1077,12 @@ class AsyncLLM(EngineClient):
             raise ValueError("Expected a single non-streaming-input text decode")
 
         lease = random_uuid()
-        call = self.engine_core.call_utility_async
+        core = self.engine_core
         try:
             async with asyncio.timeout(30):
-                count = await call("pause_request", internal_id, lease)
+                count = await core.call_utility_async(
+                    "pause_request", internal_id, lease
+                )
                 # Utility replies and token outputs use different frontend queues.
                 while (
                     count is not None
@@ -1106,7 +1108,10 @@ class AsyncLLM(EngineClient):
         finally:
             if not self.errored:
                 await asyncio.shield(
-                    asyncio.wait_for(call("resume_request", internal_id, lease), 30)
+                    asyncio.wait_for(
+                        core.call_utility_async("resume_request", internal_id, lease),
+                        30,
+                    )
                 )
 
     async def pause_generation(
