@@ -458,7 +458,9 @@ class OpenAIServingChat(GenerateBaseServing):
                     )
                 yield f"data: {data}\n\n"
         except Exception as e:
-            logger.exception("Error serializing chat completion stream.")
+            logger.exception(
+                "Error serializing chat completion stream. Request id: %s", request_id
+            )
             data = self.create_streaming_error_response(e)
             yield f"data: {data}\n\n"
         yield "data: [DONE]\n\n"
@@ -519,7 +521,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     )
                 )
         except Exception as e:
-            logger.exception("Error in parser creation.")
+            logger.exception("Error in parser creation. Request id: %s", request_id)
             yield self.create_error_response(e)
             return
 
@@ -923,7 +925,9 @@ class OpenAIServingChat(GenerateBaseServing):
                 str(e), err_type="InternalServerError", status_code=e.status_code
             )
         except Exception as e:
-            logger.exception("Error in chat completion stream generator.")
+            logger.exception(
+                "Error in chat completion stream generator. Request id: %s", request_id
+            )
             yield self.create_error_response(e)
 
     async def chat_completion_full_generator(

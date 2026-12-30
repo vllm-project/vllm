@@ -352,7 +352,7 @@ async def test_streaming_chunks_keep_usage_and_metadata(raw):
 
 
 @pytest.mark.asyncio
-async def test_streaming_serialization_failure_emits_error_and_done():
+async def test_streaming_serialization_failure_emits_error_and_done(caplog_vllm):
     serving = _build_minimal_metrics_serving_chat(False)
     parser = MagicMock()
     parser.parse_delta.return_value = DeltaMessage(
@@ -377,6 +377,7 @@ async def test_streaming_serialization_failure_emits_error_and_done():
     assert frames[-1] == "data: [DONE]\n\n"
     error = ErrorResponse.model_validate_json(frames[-2].removeprefix("data: "))
     assert "serialize" in error.error.message
+    assert "Request id: chatcmpl-test" in caplog_vllm.text
 
 
 @pytest.mark.asyncio
@@ -384,7 +385,7 @@ async def test_streaming_serialization_failure_emits_error_and_done():
 @pytest.mark.parametrize(
     "failure", ["parser", "before_first", "after_content", "generation"]
 )
-async def test_streaming_errors_preserve_envelope(raw, failure):
+async def test_streaming_errors_preserve_envelope(raw, failure, caplog_vllm):
     serving = _build_minimal_metrics_serving_chat(False)
     error = (
         GenerationError("backend failed")
@@ -439,6 +440,8 @@ async def test_streaming_errors_preserve_envelope(raw, failure):
         )
     assert error_response.error.message == "backend failed"
     assert error_response.error.code == (500 if failure == "generation" else 400)
+    if failure != "generation":
+        assert "Request id: chatcmpl-test" in caplog_vllm.text
 
 
 def test_build_per_request_timing_metrics_valid_timestamps():

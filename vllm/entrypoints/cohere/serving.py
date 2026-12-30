@@ -1500,7 +1500,10 @@ class CohereServingChatV2(OpenAIServingChat):
                         yield ev
 
         except Exception as exc:
-            logger.exception("Error converting chat completion stream to v2")
+            logger.exception(
+                "Error converting chat completion stream to v2. Request id: %s",
+                state.last_chunk_id or None,
+            )
             if not state.ended:
                 for ev in self._close_open_blocks(state):
                     yield ev

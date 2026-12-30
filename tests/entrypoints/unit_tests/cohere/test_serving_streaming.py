@@ -808,7 +808,7 @@ class TestChatCompletionStreamToV2:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("block_type", [None, "text", "thinking", "tool_call"])
-    async def test_upstream_error_preserves_message(self, block_type):
+    async def test_upstream_error_preserves_message(self, block_type, caplog_vllm):
         serving = _serving()
         items: list[ChatCompletionStreamResponse | ErrorResponse] = []
         if block_type is not None:
@@ -842,6 +842,7 @@ class TestChatCompletionStreamToV2:
         }
         assert events[-1] == error_ends[0]
         if block_type is not None:
+            assert "Request id: chunk_0" in caplog_vllm.text
             assert events[-2]["type"] == (
                 "tool-call-end" if block_type == "tool_call" else "content-end"
             )

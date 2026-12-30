@@ -896,7 +896,11 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             )
 
         except Exception as e:
-            logger.exception("Error in %s stream generator.", self.task_type)
+            logger.exception(
+                "Error in %s stream generator. Request id: %s",
+                self.task_type,
+                request_id,
+            )
             data = self.create_streaming_error_response(e)
             yield f"data: {data}\n\n"
         # Send the final done message after all response.n are finished

@@ -1323,7 +1323,9 @@ class ServingTokens(GenerateBaseServing):
                 f"data: {self._convert_generation_error_to_streaming_response(e)}\n\n"
             )
         except Exception as e:
-            logger.exception("Error in token generation stream.")
+            logger.exception(
+                "Error in token generation stream. Request id: %s", request_id
+            )
             # Stop the engine decoding for a stream nobody reads without
             # delaying the error event or being cancelled by a disconnect.
             task = asyncio.create_task(

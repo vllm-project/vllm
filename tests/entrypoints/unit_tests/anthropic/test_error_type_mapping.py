@@ -7,6 +7,9 @@ import json
 import pytest
 
 from vllm.entrypoints.anthropic.api_router import translate_error_response
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionStreamResponse,
+)
 from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -90,14 +93,14 @@ async def test_stream_error_event_uses_translated_type(
 
 
 @pytest.mark.asyncio
-async def test_stream_mid_stream_exception_maps_to_api_error():
+async def test_stream_mid_stream_exception_maps_to_api_error(caplog_vllm):
     """An exception raised mid-stream (not an ErrorResponse) surfaces as
     `api_error` in the SSE error event."""
     from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 
     async def failing_generator():
+        yield ChatCompletionStreamResponse(id="chatcmpl-test", model="m", choices=[])
         raise RuntimeError("kaboom")
-        yield  # pragma: no cover - make this an async generator
 
     converter = AnthropicServingMessages.__new__(AnthropicServingMessages)
     events = [e async for e in converter.message_stream_converter(failing_generator())]
@@ -109,3 +112,4 @@ async def test_stream_mid_stream_exception_maps_to_api_error():
     payload = json.loads(payload_line[len("data: ") :])
     assert payload["error"]["type"] == "api_error"
     assert payload["error"]["message"] == "kaboom"
+    assert "Request id: chatcmpl-test" in caplog_vllm.text

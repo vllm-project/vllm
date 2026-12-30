@@ -187,7 +187,11 @@ class OpenAIServingTranscription(SpeechToTextBaseServing):
             )
             yield f"data: {done.model_dump_json()}\n\n"
         except Exception as e:
-            logger.exception("Error in %s stream generator.", self.task_type)
+            logger.exception(
+                "Error in %s stream generator. Request id: %s",
+                self.task_type,
+                request_id,
+            )
             data = self.create_streaming_error_response(e)
             yield f"data: {data}\n\n"
         yield "data: [DONE]\n\n"

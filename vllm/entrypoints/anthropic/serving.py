@@ -1024,6 +1024,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         self,
         generator: AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None],
     ) -> AsyncGenerator[str, None]:
+        request_id = None
         try:
 
             class _ActiveBlockState:
@@ -1136,6 +1137,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                 if isinstance(origin_chunk, ErrorResponse):
                     raise _StreamError(origin_chunk.error)
                 if first_item:
+                    request_id = origin_chunk.id
                     chunk = AnthropicStreamEvent(
                         type="message_start",
                         message=AnthropicMessagesResponse(
@@ -1333,7 +1335,9 @@ class AnthropicServingMessages(OpenAIServingChat):
             yield wrap_data_with_event(data, "message_stop")
 
         except Exception as e:
-            logger.exception("Error in message stream converter.")
+            logger.exception(
+                "Error in message stream converter. Request id: %s", request_id
+            )
             for event in stop_active_block():
                 yield event
             if isinstance(e, _StreamError):
