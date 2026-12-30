@@ -286,12 +286,14 @@ def _inputs(kind: str, m: int, seed: int, device):
     x, logits = _uniform(m, seed, device)
     if kind == "skewed":
         logits = logits_routing_to(_skewed_ids(m, seed + 1, device), seed + 2)
-        # signed zeros tie for the last slot: vLLM takes the lower expert
-        for row, zeros in zip(range(m), ((-0.0, 0.0), (0.0, -0.0))):
+        # As in vLLM's top-k, signed zeros tie for the last slot (the lower
+        # expert wins), and a NaN or +Inf logit leaves the token no weight.
+        rows = ((-0.0, 0.0), (0.0, -0.0), (math.inf, 0.0), (math.nan, 0.0))
+        for row, (a, b) in zip(range(m), rows):
             logits[row] = -8.0
             logits[row, : TOP_K - 1] = 1.0
-            logits[row, TOP_K - 1] = zeros[0]
-            logits[row, TOP_K] = zeros[1]
+            logits[row, TOP_K - 1] = a
+            logits[row, TOP_K] = b
     elif kind == "one-rank":
         topk_ids = torch.arange(TOP_K, dtype=torch.int32, device=device)
         logits = logits_routing_to(topk_ids.expand(m, -1).contiguous(), seed + 2)

@@ -62,8 +62,9 @@ LOGITS_PER_LANE = NUM_EXPERTS // 32
 LOGIT_WORDS = LOGITS_PER_LANE // 2
 LOG2E = math.log2(math.e)
 _HI16 = -0x10000
-# a bf16 -0.0 in the high half
+# a bf16 -0.0, and the exponent bits of a bf16 NaN or infinity, in the high half
 _NEG_ZERO = -0x80000000
+_EXP_BITS = 0x7F800000
 
 
 def _sort_desc(xs):
@@ -808,12 +809,14 @@ class DispatchSort:
         my_id = Int32(NO_EXPERT)
         my_p = Float32(0.0)
         top = Float32(0.0)
+        top_bits = Int32(0)
         total = Float32(0.0)
         for k in cutlass.range_constexpr(TOPK):
             key = cute.arch.warp_redux_sync(keys[0], "max")
             e = 0xFFFF - (key & 0xFFFF)
             o = key & _HI16
-            xk = recast_val(o ^ ((Int32(0) - Int32(o < 0)) & 0x7FFF0000), Float32)
+            bits = o ^ ((Int32(0) - Int32(o < 0)) & 0x7FFF0000)
+            xk = recast_val(bits, Float32)
             # the winning lane drops its head; a lane can win at most
             # TOPK - 1 - k more rounds
             hit = Int32(0) - Int32(keys[0] == key)
@@ -823,11 +826,19 @@ class DispatchSort:
             ]
             if cutlass.const_expr(k == 0):
                 top = xk
+                top_bits = bits
             p = cute.math.exp2((xk - top) * LOG2E, fastmath=True)
             total = total + p
             if lane == k:
                 my_id = e
                 my_p = p
+        # fused_topk zeroes non-finite scores: with a NaN or +Inf largest
+        # logit, or only -Inf ones, the token gets experts 0.. and no weight
+        if (top_bits & _EXP_BITS) == _EXP_BITS:
+            if lane < TOPK:
+                my_id = Int32(lane)
+            my_p = Float32(0.0)
+            total = Float32(1.0)
         if pad != 0:
             if ptx.ld_u8(pad + t) != 0:
                 my_id = Int32(NO_EXPERT)
