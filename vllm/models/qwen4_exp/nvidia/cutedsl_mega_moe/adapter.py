@@ -92,21 +92,22 @@ def qwen4_mega_moe_weights(
     """The layer's local experts as the megakernel reads them.
 
     The oracle prepared them like `FLASHINFER_CUTEDSL`: w13 reordered to
-    [up; gate] and interleaved in groups of 64 rows, block scales swizzled with
-    MMA-layout views in the quant config, and the input scales reduced to one
+    [up; gate] and interleaved in groups of 64 rows, block scales swizzled (the
+    kernels read them in the MMA layout), and the input scales reduced to one
     value shared by all experts, so every EP rank quantizes its tokens with the
     global scale the expert ranks dequantize with. The alphas already include
-    the input scales. Every per-expert tensor aliases its layer parameter, so
-    EPLB permutations reach the kernel.
+    the input scales. Every per-expert tensor is its layer parameter, whose
+    storage the kernels take at each call: EPLB permutations write into it, and
+    the weight cache's deposit (`--load-format ipc_cache`) moves it.
     """
     from .runtime import Qwen4MegaMoEWeights
 
     a1_gscale, a2_gscale = quant_config.a1_gscale, quant_config.a2_gscale
     assert a1_gscale is not None and a2_gscale is not None
     weights = Qwen4MegaMoEWeights(
-        w13=layer.w13_weight.data,
+        w13=layer.w13_weight,
         w13_sf=quant_config.w1_scale,
-        w2=layer.w2_weight.data,
+        w2=layer.w2_weight,
         w2_sf=quant_config.w2_scale,
         fc1_alpha=quant_config.g1_alphas,
         fc2_alpha=quant_config.g2_alphas,
@@ -114,11 +115,8 @@ def qwen4_mega_moe_weights(
         a2_gscale=a2_gscale.reshape(-1)[:1],
     )
     for name, param_name in _KERNEL_PARAMS:
-        tensor = getattr(weights, name)
-        if tensor is None or tensor.data_ptr() != getattr(layer, param_name).data_ptr():
-            raise ValueError(
-                f"the megakernel's {name} must alias layer.{param_name} (EPLB)"
-            )
+        if getattr(weights, name) is not getattr(layer, param_name):
+            raise ValueError(f"the megakernel's {name} must be layer.{param_name}")
     for name in ("fc1_alpha", "fc2_alpha", "a1_gscale", "a2_gscale"):
         tensor = getattr(weights, name)
         if tensor.dtype != torch.float32 or not tensor.is_contiguous():

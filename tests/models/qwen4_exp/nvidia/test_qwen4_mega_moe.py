@@ -950,6 +950,19 @@ def _layer_runs_on_pre_processed_weights(
         source = make_layer(0, device, RandomExperts(0, device))
         reference = make_flashinfer_reference(source)
         params = dict(source.routed_experts.named_parameters())
+        # The weight cache's deposit moves each processed parameter to new
+        # storage (`set_`): the layer must run on it and free the old storage,
+        # zeroed here.
+        nbytes = sum(p.numel() * p.element_size() for p in params.values())
+        allocated = torch.accelerator.memory_allocated(device)
+        with torch.no_grad():
+            for param in params.values():
+                old = param.data
+                param.set_(old.clone())
+                old.view(torch.uint8).zero_()
+            del old
+        growth = torch.accelerator.memory_allocated(device) - allocated
+        assert growth < nbytes // 2, f"rank {rank}: kept {growth} of {nbytes} bytes"
         stored = {name: p.view(torch.uint8).clone() for name, p in params.items()}
         layer = new_layer(1, device)
         for name, param in params.items():
@@ -976,23 +989,26 @@ def _layer_runs_on_pre_processed_weights(
             router_logits = torch.randn(
                 m, NUM_EXPERTS, generator=generator, device=device
             ).bfloat16()
-            with set_forward_context(
-                None,
-                vllm_config,
-                num_tokens=m,
-                num_tokens_across_dp=torch.tensor(step, dtype=torch.int32),
-            ):
-                output = layer(hidden_states, router_logits)
             expected = reference(hidden_states, *route(hidden_states, router_logits))
-            rel_l2 = _rel_l2(output, expected)
-            assert rel_l2 < MAX_REL_L2, f"rank {rank}, tokens {step}: rel-L2 {rel_l2}"
+            for name, moe in (("moved", source), ("pre-processed", layer)):
+                with set_forward_context(
+                    None,
+                    vllm_config,
+                    num_tokens=m,
+                    num_tokens_across_dp=torch.tensor(step, dtype=torch.int32),
+                ):
+                    output = moe(hidden_states, router_logits)
+                rel_l2 = _rel_l2(output, expected)
+                case = f"rank {rank}, {name} layer, tokens {step}"
+                assert rel_l2 < MAX_REL_L2, f"{case}: rel-L2 {rel_l2}"
 
 
 @requires_sm100
 def test_dep4_layer_runs_on_pre_processed_weights():
-    """A layer post-processed from another layer's processed tensors, which
-    the weight cache and model share loaders hand over in their shared
-    storage, leaves them unchanged and matches the reference."""
+    """A layer whose processed parameters the weight cache's deposit moves to
+    new storage runs on it and frees the old one. A layer post-processed from
+    those tensors, which the weight cache and model share loaders hand over in
+    their shared storage, leaves them unchanged. Both match the reference."""
     if torch.accelerator.device_count() < EP_SIZE:
         pytest.skip(f"Need at least {EP_SIZE} GPUs")
     distributed_run(_layer_runs_on_pre_processed_weights, EP_SIZE, get_open_port())

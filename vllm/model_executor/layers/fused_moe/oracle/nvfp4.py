@@ -608,7 +608,7 @@ def make_nvfp4_moe_quant_config(
             gemm1_clamp_limit=swiglu_limit,
         )
 
-    if backend in (NvFp4MoeBackend.FLASHINFER_CUTEDSL, NvFp4MoeBackend.QWEN4_MEGA_MOE):
+    if backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
         w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
         w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
 
