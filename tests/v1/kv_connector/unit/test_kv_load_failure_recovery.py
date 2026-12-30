@@ -661,6 +661,8 @@ def test_sync_load_failure_drops_in_flight_steps():
 
 
 class _HMAMockConnector(Mock, SupportsHMA):
+    num_receiver_computed_tokens = 0
+
     def request_finished_all_groups(self, request, block_ids):
         return False, None
 

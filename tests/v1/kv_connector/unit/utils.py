@@ -96,6 +96,7 @@ EOS_TOKEN_ID = 50256
 
 def create_mock_connector() -> Mock:
     connector = Mock()
+    connector.num_receiver_computed_tokens = 0
     connector.get_loaded_kv_cache_group_ids.return_value = (0,)
     connector.get_loaded_kv_cache_group_ids_for_prefix.side_effect = (
         lambda request, end_token: connector.get_loaded_kv_cache_group_ids(request)

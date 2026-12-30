@@ -217,6 +217,10 @@ class KVConnectorBase_V1(ABC):
     # HOST/DISK/P2P or override get_external_cache_hit_sources().
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED
 
+    # Prompt tokens at the end that the receiver of a hand-off computes. A finished
+    # request keeps the window blocks that they read until these are sent.
+    num_receiver_computed_tokens = 0
+
     @property
     def supports_transfer_polling(self) -> bool:
         """Whether the worker may call `get_transfer_results()` and

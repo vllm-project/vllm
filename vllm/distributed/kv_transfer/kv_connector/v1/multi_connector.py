@@ -244,6 +244,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
+        self.num_receiver_computed_tokens = max(
+            (c.num_receiver_computed_tokens for c in self._connectors), default=0
+        )
 
         self._range_load = load_policy == "range_aware"
         self._scheduler_block_size = None

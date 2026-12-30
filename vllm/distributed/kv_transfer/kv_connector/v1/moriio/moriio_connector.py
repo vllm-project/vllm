@@ -406,6 +406,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
                 MoRIIOConnectorScheduler(vllm_config, self.engine_id, kv_cache_config)
             )
             self.connector_worker: MoRIIOConnectorWorker | None = None
+            if self.connector_scheduler.is_producer:
+                self.num_receiver_computed_tokens = (
+                    self.connector_scheduler._write_load_backoff
+                )
         elif role == KVConnectorRole.WORKER:
             self.connector_scheduler = None
             self.connector_worker = MoRIIOConnectorWorker(

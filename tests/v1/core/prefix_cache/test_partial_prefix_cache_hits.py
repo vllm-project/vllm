@@ -1266,6 +1266,8 @@ def test_finished_partial_tail_uses_table_source_once():
 
 def test_connector_finish_registers_partial_tail_before_cleanup():
     class _Connector(SupportsHMA):
+        num_receiver_computed_tokens = 0
+
         def register_finished_partial_tail(self, request, block_ids, offloads):
             self.registered = (request, block_ids, offloads)
             return True

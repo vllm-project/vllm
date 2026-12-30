@@ -107,6 +107,7 @@ class MockConnector(KVConnectorBase_V1):
             cls._supports_divergent_local_hybrid_hits
         )
         mock.supports_transfer_polling = False
+        mock.num_receiver_computed_tokens = 0
         # Override just build_kv_connector_stats
         mock.build_kv_connector_stats = cls.build_kv_connector_stats
         mock.get_kv_connector_stats.return_value = None
@@ -152,6 +153,7 @@ class MockHMAConnector(KVConnectorBase_V1, SupportsHMA):
             cls._supports_divergent_local_hybrid_hits
         )
         mock.supports_transfer_polling = False
+        mock.num_receiver_computed_tokens = 0
         mock.get_kv_connector_stats.return_value = None
         return mock
 
@@ -2466,6 +2468,8 @@ def test_multi_connector_overrides_all_base_methods(mc):
     # get_kv_connector_kv_cache_events from INHERITED_OK once implemented.
     INHERITED_OK = {
         "role",
+        # Set in `__init__`.
+        "num_receiver_computed_tokens",
         "has_connector_metadata",
         "get_kv_connector_kv_cache_events",
         # MultiConnector does not support process checkpoints yet.
