@@ -118,8 +118,8 @@ def test_gdn_conv_masks_uncommitted_history():
     )
 
 
-def _draft_config() -> dict:
-    return {
+def _draft_config(new_schema: bool = False) -> dict:
+    config = {
         "architectures": ["Qwen4DSpine2DraftModel"],
         "model_type": "qwen3",
         "hidden_size": 2048,
@@ -173,6 +173,28 @@ def _draft_config() -> dict:
             "pass1_topk_cand": 1024,
         },
     }
+    if new_schema:
+        dspine2 = config["dspine2_config"]
+        del dspine2["qsp_num_clusters"]
+        del dspine2["qsp_cluster_cap"]
+        del dspine2["qsp_top_clusters"]
+        dspine2.update(
+            {
+                "use_per_layer_ctx_inject": True,
+                "gdn_use_conv_silu": True,
+                "clsm_gate_mode": "static",
+                "clsm_gate_base_init": 0.15,
+                "qsp_top_m": 16,
+                "qsp_inject_pos": "pre_mlp",
+                "qsp_hop_layers": [3, 4],
+                "qsp_minimal_spine": True,
+                "tail_intermediate_size": 4096,
+                "tail_use_self_attn": False,
+                "tail_use_lm_head_emb": False,
+                "use_fp8_weights": True,
+            }
+        )
+    return config
 
 
 def _target_text_config():
@@ -362,6 +384,30 @@ def test_dspine2_aux_layers():
 def test_dspine2_rejects_invalid_checkpoint(section, key, value, error):
     bad = _draft_config()
     bad[section][key] = value
+    with pytest.raises(ValueError, match=error):
+        DSpine2SpeculatorConfig._validate_checkpoint(SimpleNamespace(**bad))
+
+
+def test_dspine2_accepts_minimal_schema():
+    DSpine2SpeculatorConfig._validate_checkpoint(
+        SimpleNamespace(**_draft_config(new_schema=True))
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "error"),
+    [
+        ("tail_intermediate_size", 2048, "tail_intermediate_size"),
+        ("clsm_gate_mode", "dynamic", "clsm_gate_mode"),
+        ("qsp_hop_layers", [0, 1], "qsp_hop_layers"),
+        ("qsp_top_m", 8, "qsp_top_m"),
+        ("tail_use_self_attn", True, "tail_use_self_attn"),
+        ("use_per_layer_ctx_inject", False, "use_per_layer_ctx_inject"),
+    ],
+)
+def test_dspine2_rejects_invalid_minimal_checkpoint(key, value, error):
+    bad = _draft_config(new_schema=True)
+    bad["dspine2_config"][key] = value
     with pytest.raises(ValueError, match=error):
         DSpine2SpeculatorConfig._validate_checkpoint(SimpleNamespace(**bad))
 
