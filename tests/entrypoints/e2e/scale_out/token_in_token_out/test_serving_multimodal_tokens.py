@@ -300,27 +300,9 @@ async def test_generate_rejects_untrusted_raw_media_options(client, field, value
     ("case", "error"),
     [
         ("default", "KV consumer"),
-        pytest.param(
-            "prompt-logprobs",
-            "requires reading transferred KV",
-            marks=pytest.mark.skip_rust_frontend(
-                "does not validate prompt logprobs with metadata-only KV handoff"
-            ),
-        ),
-        pytest.param(
-            "terminal-embedding",
-            "cannot end on a media embedding token",
-            marks=pytest.mark.skip_rust_frontend(
-                "does not validate terminal embeddings with metadata-only KV handoff"
-            ),
-        ),
-        pytest.param(
-            "partial-kv",
-            "outside transferred KV coverage",
-            marks=pytest.mark.skip_rust_frontend(
-                "does not validate metadata-only KV coverage"
-            ),
-        ),
+        ("prompt-logprobs", "requires reading transferred KV"),
+        ("terminal-embedding", "cannot end on a media embedding token"),
+        ("partial-kv", "outside transferred KV coverage"),
     ],
 )
 async def test_metadata_only_remote_prefill_validation(client, test_image, case, error):
