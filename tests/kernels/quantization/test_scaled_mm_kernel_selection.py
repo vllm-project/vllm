@@ -323,17 +323,18 @@ def test_aiter_int8_per_tensor_weight_selection_and_loading(
     ids=["fbgemm", "modelopt", "online_reload"],
 )
 @pytest.mark.parametrize(
-    "target_kernel_name",
+    ("target_kernel_name", "k_in"),
     [
-        "AiterHipbMMPerTokenFp8LinearKernel",
-        "AiterPreshuffledPerTokenFp8LinearKernel",
-        "AiterPerTokenFp8LinearKernel",
+        pytest.param("AiterHipbMMPerTokenFp8LinearKernel", 128, id="hipb_mm"),
+        pytest.param("AiterHipbMMPerTokenFp8LinearKernel", 144, id="hipb_mm-k144"),
+        pytest.param("AiterPreshuffledPerTokenFp8LinearKernel", 128, id="preshuffled"),
+        pytest.param("AiterPerTokenFp8LinearKernel", 128, id="per_token"),
     ],
-    ids=["hipb_mm", "preshuffled", "per_token"],
 )
 def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scales(
     scheme_kind: str,
     target_kernel_name: str,
+    k_in: int,
     default_vllm_config,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -369,7 +370,7 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
     target_kernel = getattr(aiter_mod, target_kernel_name)
     is_hipb_mm = target_kernel is aiter_mod.AiterHipbMMPerTokenFp8LinearKernel
     device = torch.device("cuda")
-    n_out, k_in = 128, 128
+    n_out = 128
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
@@ -479,13 +480,14 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
             atol=0,
         )
         if is_hipb_mm:
-            assert layer.weight.shape == (k_in, n_out)
+            assert layer.weight.shape == (k_in + (-k_in % 64), n_out)
             assert not layer.weight.is_contiguous()
 
         seen_bs_shapes: list[tuple[int, ...]] = []
 
         def _make_fake_gemm(n_dim: int):
             def _gemm(a, b, _as, bs, _bias, dt):
+                assert b.shape[1 - n_dim] == a.shape[1] == k_in
                 seen_bs_shapes.append(tuple(bs.shape))
                 return torch.zeros(
                     (a.shape[0], b.shape[n_dim]), dtype=dt, device=a.device
