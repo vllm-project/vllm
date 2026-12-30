@@ -140,6 +140,6 @@ mod tests {
     #[test]
     fn test_prefix_repetition_too_few_requests_errors() {
         let tok = test_tokenizer();
-        assert!(generate_prefix_repetition_dataset(&tok, 2, 32, 16, 3, 64, 0, "t-", true).is_err());
+        generate_prefix_repetition_dataset(&tok, 2, 32, 16, 3, 64, 0, "t-", true).unwrap_err();
     }
 }
