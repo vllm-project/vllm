@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""How much of a request's offloaded prefix gets loaded when the promotion it
-needs does not fit in the CPU tier.
+"""End-to-end TieringOffloadingManager tests through the engine scheduler.
 
-Runs the real engine scheduler, OffloadingConnector and TieringOffloadingManager
-with a small CPU tier and the example secondary tier made to hold every key, so
-every lookup is a secondary-tier hit that needs a promotion. A single request is
-added and stepped until it is scheduled or for a pre-determined number of steps;
-its num_computed_tokens then measures how much offloaded KV actually loaded.
-
-Expected hits: How many tokens we expect to load for different attention patterns;
+Runs the real engine scheduler, OffloadingConnector, and TieringOffloadingManager
+with a small CPU tier to verify promotion shrinking when a secondary-tier hit
+exceeds CPU capacity, resending prompts larger than the CPU tier, and promoting
+stored bytes back from the FS tier after a cache reset.
 """
 
+import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -43,13 +43,16 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
-from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+
+pytestmark = pytest.mark.skip_global_cleanup
 
 BS = 4  # tokens per block, and per offloaded chunk
 MAX_STEPS = 40
+TIMEOUT_S = 60
 CAPACITY_CHUNKS = 12
 
 
@@ -67,6 +70,15 @@ def _hybrid_kv_cache(monkeypatch):
 class _HoldsEverything(dict):
     def __contains__(self, key):
         return True
+
+
+class HoldsEverythingTier(ExampleSecondaryTierManager):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.chunks = _HoldsEverything()
+
+
+HOLDS_EVERYTHING = {"type": HoldsEverythingTier.__name__, "module_path": __name__}
 
 
 def _groups(layout):
@@ -93,8 +105,14 @@ def _groups(layout):
     return [new_kv_cache_group([f"layer{i}"], s) for i, s in enumerate(specs)]
 
 
-def _serve(scheduler, prompt_chunks):
-    """Run one prompt and its stores to completion; return its hit tokens."""
+def _serve(
+    scheduler,
+    prompt_chunks: int,
+    copy: Callable[[OffloadingConnectorMetadata], None] = lambda meta: None,
+    max_steps: int | None = MAX_STEPS,
+):
+    """Run one prompt, its stores and their cascades to completion; return its
+    hit tokens. `copy` moves the bytes of each step's jobs."""
     num_tokens = prompt_chunks * BS + 1
     request = create_request(
         num_tokens=num_tokens,
@@ -105,7 +123,11 @@ def _serve(scheduler, prompt_chunks):
     scheduler.add_request(request)
     hit = None
     steps = 0
-    while scheduler.has_requests() and steps < MAX_STEPS:
+    deadline = time.monotonic() + TIMEOUT_S
+    while scheduler.has_requests():
+        if max_steps is not None:
+            assert steps < max_steps, f"not finished within {max_steps} steps"
+        assert time.monotonic() < deadline, f"not finished within {TIMEOUT_S} s"
         steps += 1
         output = scheduler.schedule()
         is_scheduled = False
@@ -121,6 +143,7 @@ def _serve(scheduler, prompt_chunks):
         # complete; async loads therefore report finished_recving now.
         meta = output.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
+        copy(meta)
         jobs = set(meta.load_jobs) | set(meta.store_jobs)
         finished_recving = {e.req_id for e in meta.load_jobs.values() if not e.sync}
 
@@ -135,11 +158,16 @@ def _serve(scheduler, prompt_chunks):
             ),
         )
 
-    assert request.is_finished(), f"not finished within {MAX_STEPS} steps"
+    assert request.is_finished()
     return hit
 
 
-def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
+@contextmanager
+def _engine(
+    layout: str,
+    secondary_tier: dict[str, Any],
+) -> Generator[tuple[Any, SharedOffloadRegion]]:
+    """Yield the engine scheduler and the CPU tier's memory as a worker maps it."""
     mixed = layout == "full/full8"
     vllm_config = create_vllm_config(
         block_size=2 * BS if mixed else BS,
@@ -154,7 +182,7 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
             "spec_name": "TieringOffloadingSpec",
             "cpu_bytes_to_use": CAPACITY_CHUNKS
             * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
-            "secondary_tiers": [{"type": "example"}],
+            "secondary_tiers": [secondary_tier],
         },
     )
     kv_cache_config = KVCacheConfig(
@@ -173,23 +201,17 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
             assert isinstance(connector, OffloadingConnector)
             assert connector.connector_scheduler is not None
             manager = connector.connector_scheduler.manager
-            assert isinstance(manager, TieringOffloadingManager)
-            secondary = manager.secondary_tiers[0]
-            assert isinstance(secondary, ExampleSecondaryTierManager)
-            secondary.chunks = _HoldsEverything()
-            assert manager.primary_tier._get_num_free_chunks() == CAPACITY_CHUNKS
-
-            if resend:
-                secondary.chunks = {}
-                assert _serve(scheduler, prompt_chunks) == 0
-                assert scheduler.reset_prefix_cache()
-            assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
+            with manager.lock:
+                cpu_info = manager.config_info()[0]
+            assert cpu_info["cpu_num_chunks"] == CAPACITY_CHUNKS
+            yield scheduler, worker_region
         finally:
             scheduler.shutdown()
     finally:
         worker_region.cleanup()
 
 
+@pytest.mark.usefixtures("manager_calls")
 @pytest.mark.parametrize(
     "layout,prompt_chunks,expected_hit_tokens",
     [
@@ -210,13 +232,54 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
     ],
 )
 def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
-    _run(layout, prompt_chunks, expected_hit_tokens)
+    with _engine(layout, HOLDS_EVERYTHING) as (scheduler, _):
+        assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
 
 
+@pytest.mark.usefixtures("manager_calls")
 @pytest.mark.parametrize("prompt_chunks", [16, 24])
 def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
     """Storing the prompt leaves part of it only on the secondary tier."""
-    _run("full", prompt_chunks, CAPACITY_CHUNKS * BS, resend=True)
+    with _engine("full", {"type": "example"}) as (scheduler, _):
+        assert _serve(scheduler, prompt_chunks) == 0
+        assert scheduler.reset_prefix_cache()
+        assert _serve(scheduler, prompt_chunks) == CAPACITY_CHUNKS * BS
+
+
+@pytest.mark.usefixtures("manager_calls")
+def test_fs_tier_returns_the_stored_bytes_after_a_cache_reset(tmp_path):
+    """The stored prompt cascades to disk, and once a reset has emptied the CPU
+    tier, the same bytes are promoted back for the resent prompt."""
+    prompt_chunks = 8
+    fs_tier = {"type": "fs", "root_dir": str(tmp_path)}
+    with _engine("full", fs_tier) as (scheduler, worker_region):
+        # Chunk i of the prompt holds the byte i + 1.
+        stored: list[int] = []
+        loaded: list[int] = []
+
+        def cpu_chunks() -> torch.Tensor:
+            return worker_region.base_tensor.view(CAPACITY_CHUNKS, -1)
+
+        def copy(meta: OffloadingConnectorMetadata) -> None:
+            for job in meta.store_jobs.values():
+                assert isinstance(job.dst_spec, CPULoadStoreSpec)
+                for chunk_id in job.dst_spec.chunk_ids:
+                    stored.append(len(stored) + 1)
+                    cpu_chunks()[chunk_id] = stored[-1]
+            for job in meta.load_jobs.values():
+                assert isinstance(job.src_spec, CPULoadStoreSpec)
+                for chunk_id in job.src_spec.chunk_ids:
+                    loaded.append(int(cpu_chunks()[chunk_id].unique().item()))
+
+        # The FS tier's I/O takes any number of steps.
+        assert _serve(scheduler, prompt_chunks, copy, max_steps=None) == 0
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+        cpu_chunks().zero_()
+        hit = _serve(scheduler, prompt_chunks, copy, max_steps=None)
+        assert hit == prompt_chunks * BS
+
+        assert len(stored) == prompt_chunks
+        assert loaded == stored
 
 
 def test_promoted_hit_reports_its_secondary_tier():
@@ -230,14 +293,13 @@ def test_promoted_hit_reports_its_secondary_tier():
 
     with (
         # The example tier is CPU-backed; give it a source the primary lacks.
-        patch.object(
-            ExampleSecondaryTierManager, "cache_hit_source", CacheHitSource.DISK
-        ),
+        patch.object(HoldsEverythingTier, "cache_hit_source", CacheHitSource.DISK),
         patch.object(
             OffloadingConnectorScheduler,
             "get_external_cache_hit_sources",
             record_hit_sources,
         ),
+        _engine("full", HOLDS_EVERYTHING) as (scheduler, _),
     ):
-        _run("full", 8, 32)
+        assert _serve(scheduler, 8) == 32
     assert reported[-1] == {CacheHitSource.DISK: 32}

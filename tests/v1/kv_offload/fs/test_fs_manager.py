@@ -22,9 +22,15 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+
+pytestmark = [
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.usefixtures("manager_calls"),
+]
 
 _CTX = ReqContext(req_id="r1")
 _STEP_END = ScheduleEndContext(
@@ -204,10 +210,13 @@ def test_commit_accepts_keys_the_index_dropped(manager, mapper):
         assert _resolve(manager, key) is LookupResult.HIT
 
     committed = manager.commit_hits(keys, [16, 32, 48], _CTX)
+    load_spec = manager.prepare_load(keys, [16, 32, 48], _CTX)
 
     assert committed == CommittedHits(
         dict.fromkeys(keys, CacheHitSource.DISK), readable=True
     )
+    assert isinstance(load_spec, FSLoadStoreSpec)
+    assert load_spec.keys == keys
 
 
 def test_commit_is_not_readable_while_a_key_is_being_stored(manager):

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import dataclass
+
 import pytest
 import torch
 
@@ -43,7 +45,11 @@ from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import RequestStatus
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [
+    pytest.mark.cpu_test,
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.usefixtures("manager_calls"),
+]
 
 
 class _RecordingCPUManager(CPUOffloadingManager):
@@ -1148,9 +1154,13 @@ def test_preemption_unsupported_split_falls_back_to_whole_job(
     """When dst_spec does not implement SupportsChunkSelection, one whole job
     is emitted and fenced on conflict."""
 
+    @dataclass
+    class _OpaqueSpec(LoadStoreSpec):
+        pass
+
     class _OpaqueSpecCPUManager(CPUOffloadingManager):
         def _get_load_store_spec(self, keys, chunks):
-            return LoadStoreSpec()
+            return _OpaqueSpec()
 
     manager = _OpaqueSpecCPUManager(num_chunks=16)
     _, _, req1_blocks, out_fb = _setup_two_req_preemption(
