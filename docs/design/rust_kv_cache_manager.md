@@ -57,7 +57,7 @@ flowchart TB
 
     subgraph PyLayer["Python Adapter Layer (vllm/v1/core/)"]
         Factory["create_kv_cache_manager() · KVCacheManagerProtocol"]
-        Adapter["rust_kv_cache_manager.py<br/>Config compilation · KVCacheBlocks views · Post-hooks"]
+        Adapter["rust_kv_cache_manager.py<br/>Config compilation · KVCacheBlockIds views · Post-hooks"]
     end
 
     subgraph Binding["Thin PyO3 Binding — vllm-kv-cache-py (vllm._rust_kv_cache)"]
@@ -83,7 +83,7 @@ flowchart TB
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| Python adapter | [`rust_kv_cache_manager.py`](../../vllm/v1/core/rust_kv_cache_manager.py) | Compiles `KVCacheConfig` into native layout configs, implements `KVCacheManagerProtocol`, exposes `KVCacheBlocks` wrappers, and flushes Python-side hooks (events and metrics). |
+| Python adapter | [`rust_kv_cache_manager.py`](../../vllm/v1/core/rust_kv_cache_manager.py) | Compiles `KVCacheConfig` into native layout configs, implements `KVCacheManagerProtocol`, returns `KVCacheBlockIds`, and flushes Python-side hooks (events and metrics). |
 | PyO3 binding | [`rust/src/kv-cache/python/`](../../rust/src/kv-cache/python/src/lib.rs), [`vllm/_rust_kv_cache.pyi`](../../vllm/_rust_kv_cache.pyi) | Thin `cdylib` (`abi3-py310` on GIL builds) exposing only `KVCacheManagerCore`, `ManagerConfig`, and frozen `NativeBlockView`. Contains no policy logic. |
 | Pure-Rust core | [`rust/src/kv-cache/src/`](../../rust/src/kv-cache/src/lib.rs) | Self-contained metadata engine (`BlockPool`, `BlockTable`, `KVCacheCoordinator`, `allocation`, and per-policy `managers/`). Builds and tests with plain `cargo test`, without `libpython`. |
 
@@ -210,13 +210,13 @@ sequenceDiagram
     S->>A: get_computed_blocks(request)
     A->>C: Prefix scan (zero-copy hash borrow)
     C-->>A: Frozen NativeBlockView + hit tokens
-    A-->>S: KVCacheBlocks wrapper
+    A-->>S: KVCacheBlockIds
 
     S->>A: allocate_slots(request, new_tokens, computed_blocks)
     A->>C: Lazy request read -> admit -> adopt -> allocate -> cache
     C-->>A: Block IDs, native view or allocation failure + buffered events and metrics
     A->>A: Flush Python-side post-hooks
-    A-->>S: KVCacheBlocks wrapper
+    A-->>S: KVCacheBlockIds
 
     S->>A: blocks.get_block_ids(packed=True)
     A->>C: Pack u32 block IDs into contiguous bytes
@@ -249,5 +249,3 @@ in the same group can also appear in any order. The tests preserve group
 order and count every removal, including duplicates.
 
 Run `cargo test -p vllm-kv-cache` in the Rust workspace for core invariants.
-The [public-API microbenchmark](../../benchmarks/benchmark_kv_cache_manager.py)
-compares metadata latency across single-group and hybrid layouts.

@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from typing import Any, Literal, Protocol, TypeVar, overload
+from typing import Any, Literal, Protocol, overload
+
+from typing_extensions import TypeVar
 
 import vllm._rust_kv_cache as native
 from vllm.distributed.kv_events import (
@@ -103,7 +105,7 @@ def _unpack_to_arrays(raw: bytes, lens: Sequence[int]) -> tuple[array[int], ...]
     return tuple(groups)
 
 
-class KVCacheBlockIds(KVCacheBlocks):
+class KVCacheBlockIds:
     """KV cache allocation result backed directly by block ID sequences.
 
     Avoids materializing Python `KVCacheBlock` objects (and, on the packed
@@ -181,7 +183,7 @@ class KVCacheBlockIds(KVCacheBlocks):
                 groups = tuple(group[:] for group in groups)
         return None if allow_none and not any(groups) else groups
 
-    def __add__(self, other: KVCacheBlocks) -> KVCacheBlockIds:
+    def __add__(self, other: _BlockInput) -> KVCacheBlockIds:
         groups = zip(self.get_block_ids(), other.get_block_ids(), strict=True)
         return KVCacheBlockIds(tuple(a + b for a, b in groups), self._core)
 
@@ -212,11 +214,14 @@ class KVCacheBlockIds(KVCacheBlocks):
         return tuple(self._core.count_hashed_view(self._view))
 
 
+_BlockInput = KVCacheBlockIds | KVCacheBlocks
+_Blocks = TypeVar("_Blocks", default=Any)
+
 # Deferred frees return these references unchanged to the owning manager.
 _RetainedBlock = TypeVar("_RetainedBlock")
 
 
-class KVCacheManagerProtocol(Protocol[_RetainedBlock]):
+class KVCacheManagerProtocol(Protocol[_RetainedBlock, _Blocks]):
     """Top-level `KVCacheManager` contract shared by Python and Rust backends."""
 
     @property
@@ -231,7 +236,7 @@ class KVCacheManagerProtocol(Protocol[_RetainedBlock]):
     def get_request_remaining_blocks(
         self, request: Request, num_extra_tokens: int = 0
     ) -> int: ...
-    def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlocks) -> int: ...
+    def num_recyclable_hit_blocks(self, new_computed_blocks: _Blocks) -> int: ...
     def get_cached_block_id(
         self, block_hash: BlockHash, group_id: int
     ) -> int | None: ...
@@ -248,20 +253,20 @@ class KVCacheManagerProtocol(Protocol[_RetainedBlock]):
     def record_prefix_cache_stats(self, request: Request, num_hits: int) -> None: ...
     def get_computed_blocks(
         self, request: Request, max_cache_hit_length: int | None = None
-    ) -> tuple[KVCacheBlocks, int, int]: ...
+    ) -> tuple[_Blocks, int, int]: ...
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
-    ) -> tuple[KVCacheBlocks, int, int, bool]: ...
+    ) -> tuple[_Blocks, int, int, bool]: ...
     def truncate_computed_blocks(
-        self, blocks: KVCacheBlocks, num_computed_tokens: int
-    ) -> KVCacheBlocks: ...
-    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool: ...
+        self, blocks: _Blocks, num_computed_tokens: int
+    ) -> _Blocks: ...
+    def defers_hit(self, new_computed_blocks: _Blocks) -> bool: ...
     def allocate_slots(
         self,
         request: Request,
         num_new_tokens: int,
         num_new_computed_tokens: int = 0,
-        new_computed_blocks: KVCacheBlocks | None = None,
+        new_computed_blocks: _Blocks | None = None,
         num_lookahead_tokens: int = 0,
         num_external_computed_tokens: int = 0,
         delay_cache_blocks: bool = False,
@@ -271,7 +276,7 @@ class KVCacheManagerProtocol(Protocol[_RetainedBlock]):
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
-    ) -> KVCacheBlocks | None: ...
+    ) -> _Blocks | None: ...
     def cache_retained_blocks(self, request: Request) -> None: ...
     def remove_skipped_blocks(
         self,
@@ -285,7 +290,7 @@ class KVCacheManagerProtocol(Protocol[_RetainedBlock]):
     def touch_block_ids(self, block_ids: Iterable[int]) -> None: ...
     def free_block_ids(self, block_ids: Iterable[int]) -> None: ...
     def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None: ...
-    def get_blocks(self, request_id: str) -> KVCacheBlocks: ...
+    def get_blocks(self, request_id: str) -> _Blocks: ...
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]: ...
     def get_num_skipped_blocks(self, num_computed_tokens: int) -> tuple[int, ...]: ...
     def get_block_ids_for_computed_tokens(
@@ -745,7 +750,7 @@ class RustKVCacheManager:
     ) -> int:
         return self._core.get_request_remaining_blocks(request, num_extra_tokens)
 
-    def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlocks) -> int:
+    def num_recyclable_hit_blocks(self, new_computed_blocks: _BlockInput) -> int:
         if new_computed_blocks is self.empty_kv_cache_blocks:
             return 0
         computed: native.NativeBlockView | Sequence[Sequence[int]] = (
@@ -812,7 +817,7 @@ class RustKVCacheManager:
             return num_tokens
         return self._core.extend_cached_prefix(block_hashes, num_tokens, max_tokens)
 
-    def _wrap_view(self, view: native.NativeBlockView) -> KVCacheBlocks:
+    def _wrap_view(self, view: native.NativeBlockView) -> KVCacheBlockIds:
         return (
             self.empty_kv_cache_blocks
             if view.is_empty()
@@ -821,7 +826,7 @@ class RustKVCacheManager:
 
     def get_computed_blocks(
         self, request: Request, max_cache_hit_length: int | None = None
-    ) -> tuple[KVCacheBlocks, int, int]:
+    ) -> tuple[KVCacheBlockIds, int, int]:
         if not self.prefix_cache_lookup_enabled(request):
             return self.empty_kv_cache_blocks, 0, 0
         max_len = request.get_max_cache_hit_length(max_cache_hit_length)
@@ -855,7 +860,7 @@ class RustKVCacheManager:
 
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
-    ) -> tuple[KVCacheBlocks, int, int, bool]:
+    ) -> tuple[KVCacheBlockIds, int, int, bool]:
         fa_group_id = self._core.full_attention_group_id
         if not (
             self.kv_cache_config.has_mamba_layers
@@ -893,7 +898,7 @@ class RustKVCacheManager:
         request: Request,
         num_new_tokens: int,
         num_new_computed_tokens: int = 0,
-        new_computed_blocks: KVCacheBlocks | None = None,
+        new_computed_blocks: _BlockInput | None = None,
         num_lookahead_tokens: int = 0,
         num_external_computed_tokens: int = 0,
         delay_cache_blocks: bool = False,
@@ -903,7 +908,7 @@ class RustKVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
-    ) -> KVCacheBlocks | None:
+    ) -> KVCacheBlockIds | None:
         computed: native.NativeBlockView | Sequence[Sequence[int]] | None
         if (
             new_computed_blocks is None
@@ -1000,7 +1005,7 @@ class RustKVCacheManager:
             request_id, processed_computed_tokens, num_prompt_tokens
         )
 
-    def get_blocks(self, request_id: str) -> KVCacheBlocks:
+    def get_blocks(self, request_id: str) -> KVCacheBlockIds:
         return self._wrap_view(self._core.get_blocks(request_id))
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
@@ -1099,8 +1104,8 @@ class RustKVCacheManager:
         return stats
 
     def truncate_computed_blocks(
-        self, blocks: KVCacheBlocks, num_computed_tokens: int
-    ) -> KVCacheBlocks:
+        self, blocks: _BlockInput, num_computed_tokens: int
+    ) -> KVCacheBlockIds:
         view = (
             blocks._view
             if isinstance(blocks, KVCacheBlockIds)
@@ -1194,7 +1199,7 @@ class RustKVCacheManager:
     def new_step_starts(self) -> None:
         self._core.new_step_starts()
 
-    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
+    def defers_hit(self, new_computed_blocks: _BlockInput) -> bool:
         if new_computed_blocks is self.empty_kv_cache_blocks:
             return False
         computed: native.NativeBlockView | Sequence[Sequence[int]] = (
