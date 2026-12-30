@@ -694,6 +694,3 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
             )
 
             self.model._fused_draft_norms = build_draft_norms(self.model)
-
-
-EntryClass = MuseSparkDSparkForCausalLM

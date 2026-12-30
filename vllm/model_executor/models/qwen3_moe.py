@@ -39,7 +39,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -81,10 +80,7 @@ from .utils import (
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
-
-logger = init_logger(__name__)
 
 
 class Qwen3MoeMLP(nn.Module):
@@ -461,11 +457,7 @@ class Qwen3MoeModel(nn.Module, EagleModelMixin):
         # Read the config the causal LMs tie by: in multimodal models,
         # `with_hf_config` updates `hf_config` but not `hf_text_config`.
         tied = vllm_config.model_config.hf_config.get_text_config().tie_word_embeddings
-        if (
-            get_pp_group().is_first_rank
-            or (tied and get_pp_group().is_last_rank)
-            or spec_decode_needs_target_embed(vllm_config)
-        ):
+        if get_pp_group().is_first_rank or (tied and get_pp_group().is_last_rank):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,

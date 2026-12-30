@@ -9,26 +9,35 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
+from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
+_cuda_sm12x = (
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+)
+
+_is_rocm = current_platform.is_rocm()
 if not (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
-    or current_platform.is_device_capability_family(120)
+    or _cuda_sm12x
+    or (_is_rocm and is_supported_rocm_arch())
+    or current_platform.is_xpu()
 ):
-    pytest.skip("Inkling2 requires Hopper or Blackwell", allow_module_level=True)
+    pytest.skip(
+        "Inkling2 requires Hopper, Blackwell, gfx942, gfx950, RDNA4 or an Intel GPU",
+        allow_module_level=True,
+    )
 
-from vllm.models.inkling2.nvidia.dspark import (  # noqa: E402
+from vllm.models.inkling2 import (  # noqa: E402
     Inkling2MarkovHead,
-)
-from vllm.models.inkling2.nvidia.ops.attention import block_decode_attention  # noqa: E402
-from vllm.models.inkling2.nvidia.ops.dspark import (  # noqa: E402
     add_softcap,
+    block_decode_attention,
     markov_gate,
     mix_rmsnorm,
 )
 
-DEVICE = "cuda"
+DEVICE = current_platform.device_type
 
 
 @pytest.mark.parametrize("rows,taps,width", [(1, 3, 128), (17, 8, 4608)])
@@ -194,6 +203,11 @@ def _all_reduce_norm_worker(rank: int, world: int, port: int, queue) -> None:
     queue.put((rank, failures, stats))
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="FlashInfer's fused all-reduce + RMSNorm is CUDA-only (ROCm runs "
+    "all_reduce_add_rmsnorm unfused)",
+)
 @pytest.mark.parametrize("world", [2, 4])
 def test_all_reduce_add_rmsnorm_matches_unfused(world):
     """The fused all-reduce + residual add + RMSNorm keeps the unfused bf16

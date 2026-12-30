@@ -48,11 +48,12 @@ _ALLOWED_TRANSITIONS = {
     },
     ConsumerReservationState.CANCEL_PENDING: {ConsumerReservationState.CANCELLED},
     ConsumerReservationState.EXPIRE_PENDING: {
+        ConsumerReservationState.CANCEL_PENDING,
         ConsumerReservationState.CANCELLED,
         ConsumerReservationState.EXPIRED,
     },
     ConsumerReservationState.CANCELLED: set(),
-    ConsumerReservationState.EXPIRED: set(),
+    ConsumerReservationState.EXPIRED: {ConsumerReservationState.CANCELLED},
 }
 
 _ACTIVE_STATES = {
@@ -70,6 +71,16 @@ _WRITER_OWNED_STATES = {
     ConsumerReservationState.CANCEL_PENDING,
     ConsumerReservationState.EXPIRE_PENDING,
 }
+
+
+@dataclass(frozen=True, slots=True)
+class ReservationEvent:
+    """Terminal or readiness notice emitted by ConsumerReservationManager."""
+
+    transfer_id: str
+    ready: bool
+    mm_hash: str = ""
+    error: str = ""
 
 
 @dataclass(slots=True)
@@ -110,7 +121,7 @@ class ConsumerReservationManager:
         self._tombstones: OrderedDict[str, None] = OrderedDict()
         self._writers: dict[str, ConsumerReservation] = {}
         self._followers: dict[str, dict[str, None]] = {}
-        self._ready: list[str] = []
+        self._events: list[ReservationEvent] = []
         self._condition = threading.Condition(memory.lock)
         self._shutting_down = False
 
@@ -157,7 +168,10 @@ class ConsumerReservationManager:
                         f"Cannot reserve transfer {transfer_id!r} in "
                         f"{existing.state.name}"
                     )
-                if existing.state is ConsumerReservationState.WRITING:
+                if existing.state in {
+                    ConsumerReservationState.WRITING,
+                    ConsumerReservationState.READY,
+                }:
                     existing.expires_at = time.monotonic() + self._lease_ttl
                 return existing, False
 
@@ -271,12 +285,18 @@ class ConsumerReservationManager:
                 record.writer_id = ""
                 self._transition(record, ConsumerReservationState.READY)
                 record.expires_at = time.monotonic() + self._lease_ttl
-                self._ready.append(record.transfer_id)
+                self._events.append(
+                    ReservationEvent(
+                        transfer_id=record.transfer_id,
+                        ready=True,
+                        mm_hash=record.mm_hash,
+                    )
+                )
 
-    def drain_ready(self) -> list[str]:
+    def drain_events(self) -> list[ReservationEvent]:
         with self._memory.lock:
-            ready, self._ready = self._ready, []
-            return ready
+            events, self._events = self._events, []
+            return events
 
     def begin_shutdown(self) -> None:
         """Stop new reservations and cancel everything without a remote writer."""
@@ -329,33 +349,50 @@ class ConsumerReservationManager:
                 self._insert(record)
                 self._set_tombstone_deadline(record)
                 self._reap_tombstones(time.monotonic())
+                if abandon and not refresh and not self._shutting_down:
+                    self._events.append(
+                        ReservationEvent(
+                            transfer_id=transfer_id,
+                            ready=False,
+                            error="EC producer abandoned push",
+                        )
+                    )
                 return True
             if record.state is ConsumerReservationState.CANCELLED:
                 self._set_tombstone_deadline(record)
                 self._reap_tombstones(time.monotonic())
                 return True
             if refresh:
-                if not abandon or record.state not in {
-                    ConsumerReservationState.WRITING,
-                    ConsumerReservationState.EXPIRE_PENDING,
-                }:
+                if abandon and record.state is ConsumerReservationState.EXPIRED:
+                    return True
+                if not abandon or record.state not in _WRITER_OWNED_STATES:
                     return False
-                if record.state is ConsumerReservationState.WRITING:
+                terminal = ConsumerReservationState.EXPIRED
+                if record.state is ConsumerReservationState.CANCEL_PENDING:
+                    terminal = ConsumerReservationState.CANCELLED
+                elif record.state is ConsumerReservationState.WRITING:
                     self._transition(record, ConsumerReservationState.EXPIRE_PENDING)
-                self._terminate(record, ConsumerReservationState.EXPIRED)
+                self._terminate(record, terminal)
                 self._condition.notify_all()
                 self._reap_tombstones(time.monotonic())
                 return True
-            if record.writer_id:
-                self._terminate(record, ConsumerReservationState.CANCELLED)
+            if abandon and not self._shutting_down:
+                self._events.append(
+                    ReservationEvent(
+                        transfer_id=record.transfer_id,
+                        ready=False,
+                        mm_hash=record.mm_hash,
+                        error="EC producer abandoned push",
+                    )
+                )
+            if (
+                not abandon
+                and not record.writer_id
+                and record.state in _WRITER_OWNED_STATES
+            ):
+                if record.state is not ConsumerReservationState.CANCEL_PENDING:
+                    self._defer(record, ConsumerReservationState.CANCEL_PENDING)
                 return True
-            if record.state in _DEFERRED_STATES and not abandon:
-                return True
-            if record.state is ConsumerReservationState.WRITING and not abandon:
-                self._defer(record, ConsumerReservationState.CANCEL_PENDING)
-                return True
-            if record.state not in _ACTIVE_STATES:
-                return False
             self._terminate(record, ConsumerReservationState.CANCELLED)
             if self._shutting_down:
                 self._condition.notify_all()
@@ -434,14 +471,23 @@ class ConsumerReservationManager:
         if record.writer_id:
             followers = self._followers.get(record.writer_id, {})
             followers.pop(record.transfer_id, None)
+            record.writer_id = ""
             record.allocation = None
             return
         if self._writers.get(record.mm_hash) is record:
             self._writers.pop(record.mm_hash)
         for transfer_id in list(self._followers.pop(record.transfer_id, {})):
-            self._terminate(
-                self._records[transfer_id], ConsumerReservationState.CANCELLED
-            )
+            follower = self._records[transfer_id]
+            if not self._shutting_down:
+                self._events.append(
+                    ReservationEvent(
+                        transfer_id=follower.transfer_id,
+                        ready=False,
+                        mm_hash=follower.mm_hash,
+                        error="EC push writer did not complete",
+                    )
+                )
+            self._terminate(follower, ConsumerReservationState.CANCELLED)
         allocation = record.allocation
         if allocation is None:
             return
