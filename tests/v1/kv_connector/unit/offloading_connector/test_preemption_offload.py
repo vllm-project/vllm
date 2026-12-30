@@ -28,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
@@ -1133,7 +1134,14 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             [_attention(20), _sliding(8, 4)], 1, 20, (20,), 2, 16, 16, id="zero_floor"
         ),
         pytest.param(
-            [_attention(8), _sliding(12, 12)], 1, 44, (44,), 6, 36, 36, id="dense_mask"
+            [_attention(12), _sliding(16, 12)],
+            1,
+            44,
+            (44,),
+            4,
+            32,
+            32,
+            id="unaligned_without_mask",
         ),
         pytest.param(
             [_attention(20), _sliding(8, 4), _sliding(4, 20)],
@@ -1144,6 +1152,19 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             16,
             16,
             id="wide_window",
+        ),
+        # The 4-token group's block size divides alignment_tokens (28), so it
+        # masks the anchor at 24 and rounds it down to 0. An empty anchor must
+        # not scan from chunk 0 and crowd out the hit at 28 on the second spill.
+        pytest.param(
+            [_attention(28), _sliding(8, 4), _sliding(4, 4)],
+            1,
+            28,
+            (28, 33),
+            5,
+            28,
+            28,
+            id="masked_below_alignment",
         ),
         pytest.param(
             [
@@ -1159,6 +1180,25 @@ def _preempt_victim(sched, num_computed_tokens: int) -> None:
             24,
             24,
             id="chunked_local",
+        ),
+        # A 24-token hit reads no chunks of the DFlash group (its window starts
+        # at chunk 7 for a 33-token request), so the anchor must not pull the
+        # DFlash spill back to chunk 6 and displace the full-attention block.
+        pytest.param(
+            [
+                _attention(32),
+                _sliding(24, 4),
+                DFlashSlidingWindowManager.layer_config(
+                    _attention(4), sliding_window=5
+                ),
+            ],
+            1,
+            32,
+            (32,),
+            2,
+            24,
+            24,
+            id="empty_anchor_window",
         ),
         # The first spill has no full-attention chunk. If it also stored the
         # block ending at 8, the second spill would evict the one ending at 16.

@@ -404,7 +404,9 @@ def window_is_masked(
     step = config.blocks_per_chunk
     if step == 1:
         return not all(mask)
-    return any(not any(mask[i : i + step]) for i in range(0, len(mask), step))
+    return any(
+        not any(mask[i + b] for b in range(step)) for i in range(0, len(mask), step)
+    )
 
 
 def iter_store_chunks(

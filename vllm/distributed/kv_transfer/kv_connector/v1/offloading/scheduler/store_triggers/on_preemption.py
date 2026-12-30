@@ -146,17 +146,15 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
 
         groups = self._config.kv_group_configs
         storable_chunks = [
-            (i, req_status.storable_chunks(group, state, num_offloadable))
+            (i, count)
             for i, (group, state) in enumerate(zip(groups, req_status.group_states))
             if not group.requires_cow_source
+            and (count := req_status.storable_chunks(group, state, num_offloadable)) > 0
         ]
+        if not storable_chunks:
+            return
         window_anchor = min(
-            (
-                count * groups[i].tokens_per_chunk
-                for i, count in storable_chunks
-                if count > 0
-            ),
-            default=0,
+            count * groups[i].tokens_per_chunk for i, count in storable_chunks
         )
         boundaries = store_boundaries(
             self._config, req_status.req, resume_tokens=num_offloadable
@@ -170,11 +168,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         # capacity.
         num_tokens = req_status.req.num_tokens
         alignment = self._config.alignment_tokens
-        if (
-            alignment is not None
-            and window_anchor > alignment
-            and window_anchor % alignment
-        ):
+        if alignment is not None and window_anchor % alignment:
             for i, count in storable_chunks:
                 if window_is_masked(
                     self._config,
@@ -191,8 +185,6 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         positions: list[int] = []
         key_chunks: list[KeyChunk] = []
         for group_idx, num_chunks in storable_chunks:
-            if num_chunks <= 0:
-                continue
             group_config = groups[group_idx]
             group_state = req_status.group_states[group_idx]
             tokens_per_chunk = group_config.tokens_per_chunk
@@ -209,8 +201,10 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 group_config.load_start_chunk(
                     num_chunks * tokens_per_chunk, num_tokens
                 ),
-                group_config.load_start_chunk(window_anchor, num_tokens),
             )
+            anchor_start = group_config.load_start_chunk(window_anchor, num_tokens)
+            if anchor_start < cdiv(window_anchor, tokens_per_chunk):
+                start_chunk = min(start_chunk, anchor_start)
             for chunk_idx in iter_store_chunks(
                 self._config,
                 group_config,
