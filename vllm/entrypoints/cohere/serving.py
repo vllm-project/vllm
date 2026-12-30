@@ -1738,6 +1738,7 @@ class CohereServingChatV2(OpenAIServingChat):
         models, and drops citations whose sources didn't resolve --
         the shared `_to_wire_citation` handles all three.
         """
+        state.clear_logprobs()
         events: list[str] = []
         for c in citations:
             citation = self._to_wire_citation(c)
@@ -1905,6 +1906,14 @@ class _StreamState:
             None,
         )
 
+    def _active_markers(
+        self, markers: tuple[str, ...], visible_text: str
+    ) -> tuple[str, ...]:
+        if not markers or not self.pending_token_texts:
+            return ()
+        joined = "".join(self.pending_token_texts)
+        return tuple(m for m in markers if joined.count(m) > visible_text.count(m))
+
     def take_mixed_logprobs(
         self,
         current_chunk_start: int,
@@ -1916,27 +1925,35 @@ class _StreamState:
         n = len(self.pending_token_ids)
         reasoning: LogprobItem | None = None
         content: LogprobItem | None = None
+        visible_text = (reasoning_text or "") + (content_text or "")
+        action_markers = self._active_markers(("<|START_ACTION|>",), visible_text)
+        stale_action = self._find_boundary(action_markers)
+        base_start = (
+            current_chunk_start
+            if stale_action is not None and stale_action < current_chunk_start
+            else 0
+        )
 
         if reasoning_text:
             if content_text:
-                markers = ("<|END_THINKING|>", "</think>")
+                raw_markers = ("<|END_THINKING|>", "</think>")
             elif has_tool_calls:
-                markers = ("<|END_THINKING|>", "</think>", "<|START_ACTION|>")
+                raw_markers = ("<|END_THINKING|>", "</think>", "<|START_ACTION|>")
             else:
-                markers = ("<|START_ACTION|>",)
-            # A marker spelled out inside the reasoning text is not a boundary.
-            markers = tuple(m for m in markers if m not in reasoning_text)
-            thinking_end = self._find_boundary(markers)
+                raw_markers = ("<|START_ACTION|>",)
+            # A marker spelled out inside visible delta text is not a boundary.
+            markers = self._active_markers(raw_markers, visible_text)
+            thinking_end = self._find_boundary(markers, start=base_start)
             if thinking_end is None:
                 # No boundary marker. With content, the current chunk's tokens
                 # belong to the content; otherwise (reasoning + tool calls)
                 # everything buffered is attributed to the thinking event.
                 thinking_end = current_chunk_start if content_text else n
-            reasoning = self._take_logprobs_range(0, thinking_end, reasoning_text)
+            reasoning = self._take_logprobs_range(
+                base_start, thinking_end, reasoning_text
+            )
             if content_text:
-                action_start = self._find_boundary(
-                    ("<|START_ACTION|>",), start=thinking_end
-                )
+                action_start = self._find_boundary(action_markers, start=thinking_end)
                 if action_start is None:
                     action_start = (
                         max(thinking_end, current_chunk_start) if has_tool_calls else n
@@ -1947,10 +1964,10 @@ class _StreamState:
         elif content_text:
             # Tokens from <|START_ACTION|> on belong to a tool call (possibly
             # not parsed yet), never to the text delta.
-            action_start = self._find_boundary(("<|START_ACTION|>",))
+            action_start = self._find_boundary(action_markers, start=base_start)
             if action_start is None:
                 action_start = current_chunk_start if has_tool_calls else n
-            content = self._take_logprobs_range(0, action_start, content_text)
+            content = self._take_logprobs_range(base_start, action_start, content_text)
 
         self.clear_logprobs()
         return reasoning, content
@@ -1958,7 +1975,7 @@ class _StreamState:
     def _take_logprobs_range(
         self, start: int, end: int, text: str
     ) -> LogprobItem | None:
-        if start == end:
+        if start >= end:
             return None
         return LogprobItem(
             text=text,

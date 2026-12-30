@@ -1315,7 +1315,8 @@ class TestChatCompletionStreamToV2:
     @pytest.mark.asyncio
     async def test_logprobs_stale_action_tokens_do_not_leak_into_later_text(self):
         # <|START_ACTION|> tokens that never become a tool call (e.g.
-        # tool_choice=none) must not be attached to this or later text deltas.
+        # tool_choice=none) must neither leak into nor drop logprobs of later
+        # text deltas, both when buffered in the same chunk and across chunks.
         serving = _serving(is_reasoning_model=True)
         items = [
             _make_chunk(role="assistant"),
@@ -1323,6 +1324,10 @@ class TestChatCompletionStreamToV2:
                 content="hi",
                 logprobs=[("hi", -0.1), ("<|START_ACTION|>", -0.2), ("foo", -0.3)],
                 token_ids=[1, 2, 3],
+            ),
+            _make_chunk(
+                logprobs=[("<|START_ACTION|>", -0.2), ("bar", -0.3)],
+                token_ids=[6, 7],
             ),
             _make_chunk(content=" bye", logprobs=[(" bye", -0.5)], token_ids=[5]),
             _make_chunk(omit_choices=True),
@@ -1335,6 +1340,70 @@ class TestChatCompletionStreamToV2:
             if ev["type"] == "content-delta"
         ]
         assert [d["logprobs"]["token_ids"] for d in deltas] == [[1], [5]]
+
+    @pytest.mark.asyncio
+    async def test_logprobs_discarded_for_citation_only_chunk(self):
+        serving = _serving()
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(content="Paris", logprobs=[("Paris", -0.1)], token_ids=[100]),
+            _make_chunk(logprobs=[("</co:", -0.05)], token_ids=[500]),
+            _make_chunk(
+                citations=[
+                    {
+                        "start": 0,
+                        "end": 5,
+                        "text": "Paris",
+                        "sources": [
+                            {
+                                "type": "document",
+                                "id": "d1",
+                                "document": {"id": "d1", "text": "cited"},
+                            }
+                        ],
+                        "type": "TEXT_CONTENT",
+                    }
+                ],
+                logprobs=[(" 0:[1]>", -0.05)],
+                token_ids=[501],
+            ),
+            _make_chunk(content=".", logprobs=[(".", -0.2)], token_ids=[200]),
+            _make_chunk(omit_choices=True),
+        ]
+
+        frames = await _drain(serving, items)
+        deltas = [
+            ev
+            for ev in (_parse_event(f) for f in frames[:-1])
+            if ev["type"] == "content-delta"
+        ]
+        assert [d["logprobs"]["token_ids"] for d in deltas] == [[100], [200]]
+
+    @pytest.mark.asyncio
+    async def test_logprobs_literal_start_action_in_content_keeps_all_tokens(self):
+        serving = _serving(is_reasoning_model=True)
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(
+                content="the marker is <|START_ACTION|> ok",
+                logprobs=[
+                    ("the marker is ", -0.1),
+                    ("<|START_ACTION|>", -0.2),
+                    (" ok", -0.3),
+                ],
+                token_ids=[1, 2, 3],
+            ),
+            _make_chunk(omit_choices=True),
+        ]
+
+        frames = await _drain(serving, items)
+        deltas = [
+            ev
+            for ev in (_parse_event(f) for f in frames[:-1])
+            if ev["type"] == "content-delta"
+        ]
+        assert len(deltas) == 1
+        assert deltas[0]["logprobs"]["token_ids"] == [1, 2, 3]
 
     @pytest.mark.asyncio
     async def test_logprobs_split_on_think_tag_in_mixed_chunk(self):
