@@ -11,10 +11,12 @@ from pydantic import Field, field_validator, model_validator
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.logger import init_logger
+from vllm.utils.cpu_resource_utils import parse_id_list
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
 )
 from vllm.v1.kv_cache_interface import (
+    DS_MLA_STATE_CONTENT_BYTES,
     KVQuantMode,
     is_quantized_kv_cache,
     kv_cache_uses_per_token_head_scales,
@@ -276,6 +278,8 @@ class CacheConfig:
     scales per 16 values by minimizing squared reconstruction error.
     "nvfp4_swa_fp8" and "nvfp4_4over6_swa_fp8" store full-attention layers in
     "nvfp4" / "nvfp4_4over6" and sliding-window layers in "fp8".
+    On dense MLA models, "nvfp4" stores the latent as NVFP4 and the RoPE dims as
+    fp8 (FLASHINFER_MLA on SM100/SM103).
     """
     is_attention_free: bool = False
     """Whether the model is attention-free. This is primarily set in
@@ -319,6 +323,14 @@ class CacheConfig:
     """KV cache dtype of sliding-window layers; `None` follows `cache_dtype`.
     Set only by the `KV_CACHE_DTYPE_RECIPES` recipes. Layers in
     `kv_cache_dtype_skip_layers` keep the model dtype regardless."""
+    kv_cache_dtype_per_layer: dict[CacheDType, str] = field(default_factory=dict)
+    """Per-layer KV cache dtype overrides for MLA models, mapping a dtype to the
+    layer indices or ranges that use it (e.g., '{"fp8_ds_mla": "0-2,59"}'). Only
+    packed DS-MLA formats are supported; layers not listed use `cache_dtype`."""
+    resolved_kv_cache_dtype_per_layer: dict[int, CacheDType] = field(
+        default_factory=dict, init=False
+    )
+    """Expanded KV cache dtype overrides keyed by layer index."""
     mamba_page_size_padded: int | None = None
     """ Optional override for mamba page size; used by hybrid mamba/attention
     models to ensure exact alignment with attention page size."""
@@ -430,6 +442,18 @@ class CacheConfig:
     allocation; connectors declare this by overriding
     `KVConnectorBase_V1.kv_cache_access`."""
 
+    kv_cache_host_pinned: bool = False
+    """Back the KV cache with host-pinned memory instead of device memory.
+    Integrated (unified-memory) GPUs only, such as GB10 / DGX Spark or Thor, and
+    refused elsewhere: on those parts device allocations cannot be registered
+    for RDMA (no GPUDirect RDMA, no dma-buf) while host-pinned memory can. With
+    the NIXL connector the KV cache is then registered as DRAM and transferred
+    zero-copy, without the staging copy through a host bounce buffer.
+    The memory is THP-backed and registered with cudaHostRegister, which the
+    GPU caches in L2 on parts with sysmem full coherency, so prefill attention
+    and decode over shared prefixes run at device speed. Not supported with
+    sleep mode."""
+
     kv_offloading_size: float | None = None
     """Size of the KV cache offloading buffer in GiB. When TP > 1, this is
     the total buffer size summed across all TP ranks. By default, this is set
@@ -466,6 +490,7 @@ class CacheConfig:
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",
+            "resolved_kv_cache_dtype_per_layer",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",
             # Post-init/derived counters
@@ -570,6 +595,26 @@ class CacheConfig:
                 str(cache_dtype),
             )
         return cache_dtype
+
+    def __post_init__(self) -> None:
+        for dtype, indices in self.kv_cache_dtype_per_layer.items():
+            if dtype not in DS_MLA_STATE_CONTENT_BYTES:
+                raise ValueError(
+                    "kv_cache_dtype_per_layer only supports "
+                    f"{sorted(DS_MLA_STATE_CONTENT_BYTES)}, got {dtype!r}."
+                )
+            for layer in parse_id_list(indices):
+                if layer in self.resolved_kv_cache_dtype_per_layer:
+                    raise ValueError(
+                        f"kv_cache_dtype_per_layer assigns layer {layer} "
+                        "to more than one dtype."
+                    )
+                if str(layer) in self.kv_cache_dtype_skip_layers:
+                    raise ValueError(
+                        f"Layer {layer} is in both kv_cache_dtype_per_layer and "
+                        "kv_cache_dtype_skip_layers."
+                    )
+                self.resolved_kv_cache_dtype_per_layer[layer] = dtype
 
     def get_resolved_kv_cache_layout(self) -> KVCacheLayout:
         if self.kv_cache_layout is None:

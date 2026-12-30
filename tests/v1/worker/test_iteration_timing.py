@@ -145,8 +145,8 @@ def test_record_carries_the_scheduled_workload(gpu):
 
 def test_delayed_records_carry_their_own_cudagraph_stats(gpu, caplog_vllm):
     worker = FakeWorker()
-    full = CUDAGraphStat(3, 4, 1, "FULL")
-    piecewise = CUDAGraphStat(5, 8, 3, "PIECEWISE")
+    full = CUDAGraphStat(3, 4, 1, "FULL", True)
+    piecewise = CUDAGraphStat(5, 8, 3, "PIECEWISE", True)
 
     worker.cudagraph_stats = full
     assert worker.step(num_tokens=3) == []
@@ -156,7 +156,7 @@ def test_delayed_records_carry_their_own_cudagraph_stats(gpu, caplog_vllm):
     gpu.run()
 
     # The following output carries timings for two earlier, different graphs.
-    worker.cudagraph_stats = CUDAGraphStat(1, 1, 0, "NONE")
+    worker.cudagraph_stats = CUDAGraphStat(1, 1, 0, "NONE", True)
     first, second, dummy = worker.step()
     assert first.cudagraph_stats == full
     assert second.cudagraph_stats == piecewise

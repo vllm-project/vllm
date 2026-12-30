@@ -9,6 +9,7 @@ from starlette.datastructures import State
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import (
     resolve_default_chat_template_kwargs,
+    resolve_keep_alive_on_engine_death,
     resolve_skip_model_name_validation,
 )
 from vllm.entrypoints.mcp.tool_server import init_tool_server
@@ -67,6 +68,9 @@ async def init_app_state(
 
     state.engine_client = engine_client
     state.log_stats = not args.disable_log_stats
+    state.keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(
+        getattr(args, "keep_alive_on_engine_death", False)
+    )
     state.vllm_config = vllm_config
     state.args = args
     resolved_chat_template = load_chat_template(args.chat_template)
@@ -127,16 +131,8 @@ async def init_app_state(
     state.online_renderer.warmup()
 
     state.online_derenderer = OnlineDerenderer(
-        model_config=engine_client.model_config,
-        renderer=engine_client.renderer,
-        request_logger=request_logger,
+        online_renderer=state.online_renderer,
         response_role=args.response_role,
-        enable_auto_tools=args.enable_auto_tool_choice,
-        exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
-        tool_parser=args.tool_call_parser,
-        tool_strict_level=args.tool_strict_level,
-        reasoning_parser=args.structured_outputs_config.reasoning_parser,
-        log_error_stack=args.log_error_stack,
         return_tokens_as_token_ids=args.return_tokens_as_token_ids,
     )
 

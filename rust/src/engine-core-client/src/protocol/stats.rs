@@ -73,6 +73,21 @@ pub struct SchedulerIterationDetails {
     pub cudagraph_stats: Option<CudagraphStats>,
 }
 
+/// Requests in an engine's waiting queues when its scheduler stats were made,
+/// sent with `--enable-logging-iteration-details`.
+///
+/// Only the queued prefill tokens are decoded: the frontend reports them in
+/// load reports, and Python hands the rest only to custom stat loggers.
+///
+/// Original Python definition:
+/// <https://github.com/vllm-project/vllm/blob/6b5f9435bee7b3a2ec187fb79251f28711980432/vllm/v1/metrics/iteration_workload.py#L35-L54>
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedWorkload {
+    /// All tokens of the requests queued for prefill. Preempted requests and
+    /// requests waiting for remote KV count as queued decode work instead.
+    pub sum_prefill_tokens: u64,
+}
+
 /// Stats associated with the scheduler.
 ///
 /// Original Python definition:
@@ -116,7 +131,10 @@ pub struct SchedulerStats {
     /// the GPU by the output worker, or untimed from EngineCore.
     #[serde(default)]
     pub iteration_records: Vec<SchedulerIterationDetails>,
-    /// CUDA graph runtime stats when graph metrics are enabled.
+    /// The waiting queues, with `--enable-logging-iteration-details`.
+    #[serde(default)]
+    pub queued_workload: Option<QueuedWorkload>,
+    /// CUDA graph mode and padding of the step's forward, when it ran one.
     pub cudagraph_stats: Option<CudagraphStats>,
     /// Estimated MFU/performance stats, when enabled.
     pub perf_stats: Option<PerfStats>,
@@ -124,7 +142,11 @@ pub struct SchedulerStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{CudagraphStats, KvFetchReqsByStage, SchedulerIterationDetails, SchedulerStats};
+    use super::{
+        CudagraphStats, KvFetchReqsByStage, QueuedWorkload, SchedulerIterationDetails,
+        SchedulerStats,
+    };
+
 
     #[test]
     fn scheduler_stats_kv_fetch_reqs_by_stage_defaults_and_decodes() {
@@ -154,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_stats_decodes_iteration_records() {
+    fn scheduler_stats_decodes_iteration_records_and_queued_workload() {
         let payload = serde_json::json!({
             "num_running_reqs": 1, "num_waiting_reqs": 0,
             "step_counter": 0, "current_wave": 0, "kv_cache_usage": 0.25,
@@ -183,7 +205,11 @@ mod tests {
                     "scheduled_workload": null
                 }
             ],
-            "queued_workload": {"num_waiting_tokens": 3}
+            "queued_workload": {
+                "num_prefill_requests": 2, "sum_prefill_tokens": 300,
+                "var_prefill_length": 2500.0, "num_decode_requests": 1,
+                "sum_decode_kv_tokens": 40, "var_decode_kv_tokens": 0.0
+            }
         });
 
         let wire = rmp_serde::to_vec_named(&payload).unwrap();
@@ -214,6 +240,12 @@ mod tests {
                     ..Default::default()
                 },
             ]
+        );
+        assert_eq!(
+            stats.queued_workload,
+            Some(QueuedWorkload {
+                sum_prefill_tokens: 300
+            })
         );
     }
 }
