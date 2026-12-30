@@ -173,13 +173,14 @@ def test_store_events_need_the_global_and_tier_flags(
     [
         ("gds", KVCacheAccess.IN_PROCESS),
         ("hipfile", KVCacheAccess.REGISTERS),
-        ("nixl", KVCacheAccess.REGISTERS),
+        ("nixl", KVCacheAccess.REGISTERS_PINNED),
     ],
 )
 def test_backend_declares_its_kv_cache_access(tmp_path, fs_backend, access):
     """The hipFile and NIXL backends register the KV cache, so they declare,
     through the connector, the access that keeps each segment one physical
-    allocation (and turns the extensible KV cache off on ROCm)."""
+    allocation (and turns the extensible KV cache off on ROCm, or for NIXL, which
+    keeps the KV cache registered)."""
     config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",

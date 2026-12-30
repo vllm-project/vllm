@@ -221,7 +221,7 @@ class ECCPUScheduler:
             from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
                 NixlDataTransport,
             )
-            from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
+            from vllm.utils.nixl import NixlWrapper, nixl_agent_config
 
             if NixlWrapper is None or nixl_agent_config is None:
                 raise RuntimeError(

@@ -17,8 +17,8 @@ from collections.abc import Callable, Iterator
 import pytest
 import torch
 
-from vllm.distributed import nixl_utils
 from vllm.platforms import current_platform
+from vllm.utils import nixl as nixl_utils
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -427,17 +427,16 @@ def test_init_failure_raises_and_releases_everything(
 
 
 def test_hung_probe_fails_init_and_keeps_what_it_uses(
-    nixl, mapper, kv_caches, tmp_path, monkeypatch, kept_alive
+    nixl, mapper, kv_caches, tmp_path, kept_alive
 ):
     """A probe transfer that never finishes is abandoned and fails init
     instead of hanging it. The agent and the KV cache stay alive, and the
     KV cache stays registered, because the transfer may still use them."""
-    monkeypatch.setattr(nixl_worker, "_STUCK_S", 0.1)
     nixl.hold = True
 
     try:
         with pytest.raises(RuntimeError, match="not done after"):
-            _make_worker(mapper, kv_caches, tmp_path)
+            _make_worker(mapper, kv_caches, tmp_path, nixl_xfer_timeout_s=0.1)
         _wait_until(lambda: not _dispatcher_alive())
         assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"]
         assert len(kept_alive) == 1
@@ -734,13 +733,12 @@ def test_unreleasable_transfer_is_abandoned_and_keeps_the_kv_cache(
 
 @pytest.mark.parametrize("how", ["unpollable", "stuck"])
 def test_unpollable_or_stuck_store_is_abandoned_without_its_temp_files(
-    nixl, make_worker, kv_caches, tmp_path, monkeypatch, how
+    nixl, make_worker, kv_caches, tmp_path, how
 ):
     """A store whose state cannot be read, or that does not finish in time,
     may still be in flight: its job is abandoned (fatal), the KV cache stays
     registered, and its temp files are removed."""
-    monkeypatch.setattr(nixl_worker, "_STUCK_S", 0.1)
-    w = make_worker(kv_caches)
+    w = make_worker(kv_caches, nixl_xfer_timeout_s=0.1)
     nixl.hold = True
     ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
     (store,) = _submit(w, [(str(tmp_path / "a.bin"), ops)], True)
@@ -795,12 +793,13 @@ def test_failed_deregistration_stops_posting_without_pinning_the_kv_cache(
     assert kept_alive == []
 
 
+@pytest.mark.parametrize("access_mode", ["readwrite", "read"])
 def test_short_file_is_removed_even_if_the_release_fails(
-    nixl, make_worker, kv_caches, tmp_path
+    nixl, make_worker, kv_caches, tmp_path, access_mode
 ):
     """A failed release must not leave the short file of a failed load, which
-    stores would skip forever."""
-    w = make_worker(kv_caches)
+    stores would skip forever, also for an instance that only reads."""
+    w = make_worker(kv_caches, access_mode=access_mode)
     short = tmp_path / "short.bin"
     short.write_bytes(bytes(_PAGE_SIZE))
     ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, _PAGE_SIZE)]
@@ -813,18 +812,77 @@ def test_short_file_is_removed_even_if_the_release_fails(
     assert not short.exists()
 
 
+def test_stuck_load_removes_its_short_file(nixl, make_worker, kv_caches, tmp_path):
+    """A load given up as stuck must not leave its short file either."""
+    w = make_worker(kv_caches, nixl_xfer_timeout_s=0.1)
+    nixl.hold = True
+    short = tmp_path / "short.bin"
+    short.write_bytes(bytes(_PAGE_SIZE))
+    ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, _PAGE_SIZE)]
+
+    (load,) = _submit(w, [(str(short), ops)], False)
+
+    with pytest.raises(AbandonedIOError, match="not done after"):
+        load.result(timeout=_TIMEOUT_S)
+    assert not short.exists()
+
+
+def test_stopped_worker_refuses_new_jobs(nixl, make_worker, kv_caches, tmp_path):
+    """After a transfer is abandoned, jobs are refused instead of failing as
+    I/O errors, so a refused load is recomputed."""
+    w = make_worker(kv_caches)
+    path = str(tmp_path / "a.bin")
+    ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
+    (store,) = _submit(w, [(path, ops)], True)
+    assert store.result(timeout=_TIMEOUT_S) is None
+    assert w.submit_load(1, FSLoadStoreSpec(_keys(1)), _ptrs(kv_caches, [1]))
+    nixl.fail = "release"
+    (load,) = _submit(w, [(path, ops)], False)
+    with pytest.raises(AbandonedIOError):
+        load.result(timeout=_TIMEOUT_S)
+
+    assert not w.submit_load(2, FSLoadStoreSpec(_keys(1)), _ptrs(kv_caches, [1]))
+    assert not w.submit_store(3, _ptrs(kv_caches, [1]), FSLoadStoreSpec(_keys(1)))
+
+
+def test_abandoned_transfer_is_released_once_nixl_finishes_it(
+    nixl, make_worker, kv_caches, tmp_path, monkeypatch, kept_alive
+):
+    """What an abandoned transfer uses is kept only until NIXL reports it
+    finished: then its handle, files and the KV cache registration go."""
+    monkeypatch.setattr(nixl_worker, "_REAPER_POLL_S", 0.01)
+    w = make_worker(kv_caches, nixl_xfer_timeout_s=0.1)
+    nixl.hold = True
+    ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
+    (store,) = _submit(w, [(str(tmp_path / "a.bin"), ops)], True)
+    with pytest.raises(AbandonedIOError, match="not done after"):
+        store.result(timeout=_TIMEOUT_S)
+    w.shutdown()
+    (xfer,) = nixl.posted
+    assert len(kept_alive) == 1 and xfer.releases == 0
+
+    nixl.complete()
+
+    _wait_until(lambda: kept_alive == [])
+    assert xfer.releases == 1 and nixl.regs == [] and nixl.violations == []
+
+
+def test_nonpositive_xfer_timeout_raises(nixl, mapper, kv_caches, tmp_path):
+    with pytest.raises(ValueError, match="nixl_xfer_timeout_s"):
+        _make_worker(mapper, kv_caches, tmp_path, nixl_xfer_timeout_s=0)
+
+
 class _DispatcherBug(BaseException):
     pass
 
 
 def test_dispatcher_failure_abandons_stuck_transfers(
-    nixl, make_worker, kv_caches, tmp_path, monkeypatch
+    nixl, make_worker, kv_caches, tmp_path
 ):
     """If the dispatcher dies with a transfer that never finishes, the transfer
     is abandoned after a bound (its job is fatal), and shutdown returns while
     keeping the KV cache registered."""
-    w = make_worker(kv_caches)
-    monkeypatch.setattr(nixl_worker, "_STUCK_S", 0.1)
+    w = make_worker(kv_caches, nixl_xfer_timeout_s=0.1)
     nixl.hold = True
     ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
     (stuck,) = _submit(w, [(str(tmp_path / "a.bin"), ops)], True)

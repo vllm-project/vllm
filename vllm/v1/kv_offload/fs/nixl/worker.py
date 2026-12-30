@@ -18,15 +18,16 @@ from typing import Any
 import torch
 from packaging.version import Version
 
-# Only the NIXL package loader: this worker uses no distributed runtime state.
-from vllm.distributed import nixl_utils
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils import nixl as nixl_utils
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    DevicePointers,
     IOCompletion,
     KVCacheAccess,
+    LoadStoreSpec,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -48,23 +49,12 @@ _FILES_PER_XFER = 32
 # Sleep between polls of in-flight transfers, doubled while none finishes.
 _MIN_POLL_S = 20e-6
 _MAX_POLL_S = 200e-6
-# In-flight transfers not finished after this are given up as stuck.
+# Default time after which an in-flight transfer is given up as stuck.
 _STUCK_S = 60
+# Sleep between polls of abandoned transfers for their release.
+_REAPER_POLL_S = 1.0
 # NIXL states of a transfer that may still read or write its memory.
 _IN_FLIGHT = ("PROC", "PEND")
-
-
-@dataclass(slots=True)
-class _KeptResources:
-    """What abandoned transfers may still use: it outlives the worker, which
-    init failure or shutdown drops."""
-
-    agent: Any
-    kv_tensors: list[torch.Tensor]
-    vram_reg: Any
-
-
-_KEPT_ALIVE: list[_KeptResources] = []
 
 
 class _Xfer:
@@ -111,6 +101,66 @@ class _Xfer:
             return True
 
 
+@dataclass(slots=True)
+class _KeptResources:
+    """What abandoned transfers may still use. It outlives the worker, and is
+    released once NIXL reports all of its transfers finished."""
+
+    agent: Any
+    kv_tensors: list[torch.Tensor]
+    vram_reg: Any
+    xfers: list[_Xfer]
+
+
+_KEPT_ALIVE: list[_KeptResources] = []
+_KEPT_LOCK = threading.Lock()
+
+
+def _keep_alive(kept: _KeptResources) -> None:
+    with _KEPT_LOCK:
+        _KEPT_ALIVE.append(kept)
+        if len(_KEPT_ALIVE) == 1:
+            threading.Thread(target=_reap, name="nixl-fs-reaper", daemon=True).start()
+
+
+def _release_if_finished(agent: Any, x: _Xfer) -> bool:
+    try:
+        if x.handle is not None:
+            if agent.check_xfer_state(x.handle) in _IN_FLIGHT:
+                return False
+            agent.release_xfer_handle(x.handle)
+            x.handle = None
+        if x.reg is not None:
+            agent.deregister_memory(x.reg)
+            x.reg = None
+    except Exception as e:
+        logger.warning("Cannot release an abandoned NIXL transfer yet: %s", e)
+        return False
+    return True
+
+
+def _reap() -> None:
+    """Release the kept resources of finished transfers; ends when none are
+    left."""
+    while True:
+        time.sleep(_REAPER_POLL_S)
+        with _KEPT_LOCK:
+            for kept in list(_KEPT_ALIVE):
+                kept.xfers = [
+                    x for x in kept.xfers if not _release_if_finished(kept.agent, x)
+                ]
+                if kept.xfers:
+                    continue
+                try:
+                    kept.agent.deregister_memory(kept.vram_reg)
+                except Exception as e:
+                    logger.warning("Failed to deregister KV cache memory: %s", e)
+                _KEPT_ALIVE.remove(kept)
+                logger.info("Released the NIXL resources of abandoned transfers")
+            if not _KEPT_ALIVE:
+                return
+
+
 def _check_gds_batch_supported() -> None:
     # NIXL's GDS (batch) backend before 1.6 reports failed and short I/O as
     # successful. Fail closed if the installed version is unknown.
@@ -136,7 +186,12 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
     """
 
     extra_config_keys = frozenset(
-        {"nixl_backend", "nixl_backend_params", "nixl_max_inflight_files"}
+        {
+            "nixl_backend",
+            "nixl_backend_params",
+            "nixl_max_inflight_files",
+            "nixl_xfer_timeout_s",
+        }
     )
 
     @classmethod
@@ -147,8 +202,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
     @classmethod
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
         # NIXL registers the KV cache with cuFile, which needs each segment
-        # backed by one physical allocation.
-        return KVCacheAccess.REGISTERS
+        # backed by one physical allocation, and keeps it registered.
+        return KVCacheAccess.REGISTERS_PINNED
 
     def __init__(
         self,
@@ -185,6 +240,9 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             raise ValueError(
                 f"nixl_max_inflight_files must be at least {_FILES_PER_XFER}"
             )
+        self._stuck_s = float(extra_config.get("nixl_xfer_timeout_s", _STUCK_S))
+        if self._stuck_s <= 0:
+            raise ValueError("nixl_xfer_timeout_s must be positive")
         self._device = device
         self._can_write = OffloadAccessMode.from_config(
             extra_config.get("access_mode")
@@ -203,6 +261,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         self._kv_tensors = [t.tensor for t in kv_caches.tensors]
         # A transfer was given up while it may still use the KV cache and NIXL.
         self._abandoned = False
+        self._abandoned_xfers: list[_Xfer] = []
         # A transfer's files could not be released: post no more transfers.
         self._stopped = False
         self._name = f"vllm-fs-{uuid.uuid4().hex}"
@@ -221,8 +280,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                     f"Cannot create NIXL backend {backend!r} (plugins: {plugins}): {e}"
                 ) from e
             # Register each allocation once, from its first to its last block:
-            # transfers use interior pointers, and under the extensible KV cache
-            # a storage also spans uncommitted addresses.
+            # transfers use interior pointers.
             regions: dict[int, tuple[int, int]] = {}
             for t in kv_caches.tensors:
                 base = t.tensor.untyped_storage().data_ptr()
@@ -276,6 +334,25 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             ) from e
         finally:
             cleanup()
+
+    def _accepting(self) -> bool:
+        return not (self._abandoned or self._stopped)
+
+    def submit_store(
+        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+    ) -> bool:
+        return self._accepting() and super().submit_store(job_id, device_ptrs, dst_spec)
+
+    def submit_load(
+        self,
+        job_id: int,
+        src_spec: LoadStoreSpec,
+        device_ptrs: DevicePointers,
+        expedited: bool = False,
+    ) -> bool:
+        return self._accepting() and super().submit_load(
+            job_id, src_spec, device_ptrs, expedited
+        )
 
     def submit_io(
         self,
@@ -420,8 +497,10 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         except Exception as e:
             return self._abandon(x, f"NIXL transfer state unknown: {e}", e)
         if state in _IN_FLIGHT:
-            if time.monotonic() - x.posted_at > _STUCK_S:
-                return self._abandon(x, f"NIXL transfer not done after {_STUCK_S} s")
+            if time.monotonic() - x.posted_at > self._stuck_s:
+                return self._abandon(
+                    x, f"NIXL transfer not done after {self._stuck_s:g} s"
+                )
             return False
         if state != "DONE":
             x.error = RuntimeError(f"NIXL transfer state {state}")
@@ -430,8 +509,12 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
 
     def _abandon(self, x: _Xfer, msg: str, cause: Exception | None = None) -> bool:
         """Fail the future of a transfer that may still be in flight and stop
-        the worker; the agent and registrations stay alive in `_KEPT_ALIVE`."""
+        the worker. The transfer, the agent and the registrations stay alive in
+        `_KEPT_ALIVE` until NIXL reports the transfer finished."""
+        logger.error("NIXL offloading stopped, refusing new jobs: %s", msg)
         self._abandoned = True
+        self._abandoned_xfers.append(x)
+        self._remove_short_files(x)
         for tmp_path, _ in x.publish:
             remove_temp_file(tmp_path)
         failure = AbandonedIOError(msg)
@@ -439,14 +522,20 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         x.future.set_exception(failure)
         return True
 
+    @staticmethod
+    def _remove_short_files(x: _Xfer) -> None:
+        """Drop the short files of a failed load, which later stores skip."""
+        if not x.is_store:
+            for path, ops in x.file_ops:
+                if ops:
+                    remove_if_short(path, ops)
+
     def _finish(self, x: _Xfer) -> None:
         """Release a transfer that is not in flight, publish or drop its
         files, and complete its future."""
         error = x.error
-        if error is not None and not x.is_store and self._can_write:
-            for path, ops in x.file_ops:
-                if ops:
-                    remove_if_short(path, ops)
+        if error is not None:
+            self._remove_short_files(x)
         try:
             if x.handle is not None:
                 self._agent.release_xfer_handle(x.handle)
@@ -464,6 +553,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             if in_flight:
                 self._abandon(x, msg, e)
             else:
+                logger.error("NIXL offloading stopped, refusing new jobs: %s", msg)
                 self._stopped = True
                 for tmp_path, _ in x.publish:
                     remove_temp_file(tmp_path)
@@ -496,8 +586,13 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         if self._abandoned:
             if self._agent is not None:
                 logger.warning("Keeping NIXL resources that abandoned transfers use")
-                _KEPT_ALIVE.append(
-                    _KeptResources(self._agent, self._kv_tensors, self._vram_reg)
+                _keep_alive(
+                    _KeptResources(
+                        self._agent,
+                        self._kv_tensors,
+                        self._vram_reg,
+                        self._abandoned_xfers,
+                    )
                 )
                 self._agent = None
             return

@@ -69,6 +69,12 @@ class KVCacheAccess(enum.IntFlag):
     LEGACY_IPC = enum.auto()
     """Shares it through legacy CUDA IPC: the extensible KV cache is unsupported."""
 
+    PINNED = enum.auto()
+    """Keeps it registered until shutdown, so a remap would leave the registration
+    on freed pages: the extensible KV cache is unsupported."""
+
+    REGISTERS_PINNED = REGISTERS | PINNED
+
     def needs_single_chunk(self) -> bool:
         """Whether each segment must be backed by one physical allocation."""
         exports = KVCacheAccess.EXPORTS_FD | KVCacheAccess.EXPORTS_FABRIC

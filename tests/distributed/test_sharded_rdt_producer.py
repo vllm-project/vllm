@@ -18,7 +18,6 @@ import torch
 
 import vllm.distributed.weight_transfer.sharded_trainer as shared_mod
 from tests.distributed.sharded_rdt_utils import make_server, patch_for_cpu
-from vllm.distributed.nixl_utils import alias_nixl_for_ray
 from vllm.distributed.weight_transfer.sharded_common import flat_view
 from vllm.distributed.weight_transfer.sharded_rdt_engine import register_nixl_memory
 from vllm.distributed.weight_transfer.sharded_rdt_trainer import (
@@ -26,6 +25,7 @@ from vllm.distributed.weight_transfer.sharded_rdt_trainer import (
     ShardedRDTTrainerWeightTransferEngine,
     _RDTProducerServer,
 )
+from vllm.utils.nixl import alias_nixl_for_ray
 
 
 @pytest.fixture
@@ -34,8 +34,8 @@ def ray_nixl_transport(monkeypatch):
     from ray.experimental.rdt import util
     from ray.experimental.rdt.nixl_tensor_transport import NixlTensorTransport
 
-    from vllm.distributed import nixl_utils
     from vllm.platforms import current_platform
+    from vllm.utils import nixl as nixl_utils
 
     transport = NixlTensorTransport()
     package = ModuleType("nixl_rocm")
@@ -123,7 +123,7 @@ def test_ray_nixl_preserves_non_rocm_or_existing_imports(
 
 
 def test_ray_nixl_alias_reports_missing_rocm_package(monkeypatch, ray_nixl_transport):
-    from vllm.distributed import nixl_utils
+    from vllm.utils import nixl as nixl_utils
 
     transport, api, importer, _ = ray_nixl_transport
     monkeypatch.setattr(nixl_utils, "is_nixl_available", lambda: False)

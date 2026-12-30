@@ -6,15 +6,15 @@ from pathlib import Path
 import pytest
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
-import vllm.distributed.nixl_utils as nixl_utils
+import vllm.utils.nixl as nixl_utils
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config.ec_transfer import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
-from vllm.distributed.nixl_utils import NixlWrapper
 from vllm.utils.network_utils import get_open_port
+from vllm.utils.nixl import NixlWrapper
 
 _N = 16
 _BS = 64

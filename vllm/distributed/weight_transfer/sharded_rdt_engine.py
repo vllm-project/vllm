@@ -53,7 +53,7 @@ def check_ray_rdt_version() -> None:
 
 
 def _ray_experimental() -> Any:
-    from vllm.distributed.nixl_utils import alias_nixl_for_ray
+    from vllm.utils.nixl import alias_nixl_for_ray
 
     alias_nixl_for_ray()
     import ray.experimental

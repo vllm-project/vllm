@@ -67,6 +67,10 @@ class KVCacheAccess(Enum):
     REGISTERS = auto()
     """Registers it with an I/O library: one physical allocation per segment."""
 
+    REGISTERS_PINNED = auto()
+    """`REGISTERS`, and keeps it registered until shutdown, which rules out a
+    KV cache that is remapped (the extensible KV cache)."""
+
 
 class Locality(Enum):
     """Locality of a tier's storage relative to the publishing instance."""

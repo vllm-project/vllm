@@ -16,7 +16,6 @@ import pytest
 import torch
 
 from vllm.config.weight_transfer import WeightTransferConfig
-from vllm.distributed import nixl_utils
 from vllm.distributed.weight_transfer import (
     WeightTransferEngineFactory,
     WeightTransferTrainerFactory,
@@ -38,6 +37,7 @@ from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
     _NIXLTrainerServer,
 )
 from vllm.platforms import current_platform
+from vllm.utils import nixl as nixl_utils
 
 WAIT_S = 20.0
 

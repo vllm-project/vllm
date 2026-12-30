@@ -21,7 +21,6 @@ import pybase64 as base64
 import torch
 
 from vllm.config.weight_transfer import WeightTransferConfig
-from vllm.distributed import nixl_utils
 from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_STALL_TIMEOUT_S,
     WireBucket,
@@ -34,6 +33,7 @@ from vllm.distributed.weight_transfer.sharded_engine import (
     _Bucket,
 )
 from vllm.logger import init_logger
+from vllm.utils import nixl as nixl_utils
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
