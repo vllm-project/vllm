@@ -74,6 +74,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.session import (
 # Shared PYTHONHASHSEED used by the session under test and the fake peer's
 # ConnectMsg so the handshake succeeds unless a test overrides one side.
 _DEFAULT_HASH_SEED = "0"
+_DEFAULT_REFERENCE_HASH = b"reference"
 
 
 class FakeDataTransport:
@@ -381,6 +382,7 @@ def _make_session(
     peer_id: str = "peer:8000",
     local_id: str = "local:9000",
     local_hash_seed: str = _DEFAULT_HASH_SEED,
+    local_reference_hash: bytes = _DEFAULT_REFERENCE_HASH,
 ) -> tuple[P2PSession, FakeConnection, FakeDataTransport]:
     if conn is None:
         conn = FakeConnection(peer_id=peer_id)
@@ -392,6 +394,7 @@ def _make_session(
         transport=transport,
         local_block_len=transport.block_len,
         local_hash_seed=local_hash_seed,
+        local_reference_hash=local_reference_hash,
         conn=conn,
     )
     return session, conn, transport
@@ -647,6 +650,48 @@ class TestConnectHandshake:
         """Session advertises its own PYTHONHASHSEED in the ConnectMsg."""
         _, conn, _ = _make_session(local_hash_seed="777")
         assert conn._sent[0][ConnectMsg.HASH_SEED] == "777"
+
+    def test_reference_hash_mismatch_marks_dead(self):
+        """Peers that hash one block differently never find each other's blocks.
+
+        The seeds differ too: the error must still name the algorithm option.
+        """
+        _, peer_conn, _ = _make_session(
+            local_hash_seed="other", local_reference_hash=b"other"
+        )
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "--prefix-caching-hash-algo" in (session.death_reason or "")
+
+    def test_seed_mismatch_rejected_when_reference_hash_matches(self):
+        """The reference hash does not cover the seed."""
+        _, peer_conn, _ = _make_session(local_hash_seed="other")
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "PYTHONHASHSEED" in (session.death_reason or "")
+
+    def test_reference_hash_match_succeeds(self, caplog):
+        """Matching reference hashes register the peer without a warning."""
+        _, peer_conn, _ = _make_session()
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        with caplog.at_level(logging.WARNING):
+            session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert "--prefix-caching-hash-algo" not in caplog.text
+
+    def test_missing_reference_hash_allowed_with_warning(self, caplog):
+        """A peer that predates the field connects, and the log says so."""
+        session, conn, transport = _make_session()
+        conn.enqueue(_peer_connect_msg())  # no reference hash
+        with caplog.at_level(logging.WARNING):
+            session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert "--prefix-caching-hash-algo" in caplog.text
 
     def test_ucx_mode_advertised_in_connect_msg(self):
         """Session advertises the transport's UCX error handling mode."""
@@ -2906,6 +2951,89 @@ class TestServerFlows:
         assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
         assert session.poll().stores == []
 
+    def _start_partial_abort(
+        self,
+        monkeypatch,
+        *,
+        retry_interval: float = 0.0,
+        add_unwritten: bool = False,
+    ):
+        """Set up an aborted round with tid1 stopped and tid2 still inflight."""
+        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", retry_interval)
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        _fetch(conn, "req-1", [OffloadKey(b"k1"), OffloadKey(b"k2")], [0, 1])
+        session.poll()
+        if add_unwritten:
+            session.add_stored_blocks("req-1", [OffloadKey(b"k3")], [9], job_id=10)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [10], job_id=11)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k2")], [11], job_id=12)
+        tid1, tid2 = list(session._server._inflight)
+        transport._cancel_still_inflight.add(tid2)
+        conn.enqueue(
+            {
+                TYPE_KEY: AbortFetchMsg.TYPE,
+                AbortFetchMsg.KV_REQUEST_ID: "req-1",
+                AbortFetchMsg.ROUND_SEQ: 0,
+            }
+        )
+        return session, conn, transport, tid1, tid2
+
+    def test_abort_releases_pins_for_stopped_transfers_while_others_drain(
+        self, monkeypatch
+    ):
+        """Wait-cancel settles stopped transfers immediately while others drain."""
+        session, conn, transport, tid1, tid2 = self._start_partial_abort(
+            monkeypatch, add_unwritten=True
+        )
+        assert session.poll().stores == [
+            StoreResult(job_id=10, success=False),
+            StoreResult(job_id=11, success=False),
+        ]
+        assert {10, 11}.isdisjoint(session._server._store_jobs)
+        assert 12 in session._server._store_jobs
+        assert tid1 not in session._server._inflight
+        assert tid2 in session._server._inflight
+        assert not any(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent)
+
+        transport._cancel_still_inflight.clear()
+        assert session.poll().stores == [StoreResult(job_id=12, success=False)]
+        assert 12 not in session._server._store_jobs
+        assert sum(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent) == 1
+        assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
+        assert session.poll().stores == []
+
+    def test_abort_partial_stop_then_late_poll_completion_settles_remaining_job(
+        self, monkeypatch
+    ):
+        """Late transport.poll() completion settles only the remaining job."""
+        session, conn, transport, _, tid2 = self._start_partial_abort(
+            monkeypatch, retry_interval=1.0
+        )
+        assert session.poll().stores == [StoreResult(job_id=11, success=False)]
+        assert session.poll().stores == []
+        assert not any(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent)
+
+        transport._poll_done.append(tid2)
+        assert session.poll().stores == [StoreResult(job_id=12, success=False)]
+        assert 12 not in session._server._store_jobs
+        assert sum(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent) == 1
+        assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
+        assert session.poll().stores == []
+
+    def test_abort_partial_stop_then_close_retains_only_remaining_transfer(
+        self, monkeypatch
+    ):
+        """close() retains only the still-inflight transfer after partial stop."""
+        session, _, _, _, tid2 = self._start_partial_abort(
+            monkeypatch, retry_interval=1.0
+        )
+        assert session.poll().stores == [StoreResult(job_id=11, success=False)]
+
+        close_result = session.close()
+        assert close_result.retained == {tid2: frozenset({12})}
+        assert close_result.stores == []
+
     @pytest.mark.parametrize("success", [True, False])
     def test_abort_acks_after_late_terminal_without_transfer_done(
         self, success, monkeypatch
@@ -3506,6 +3634,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -3526,6 +3655,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         conn = FakeConnection(peer_id="peer:8000")
@@ -3548,6 +3678,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -3681,7 +3812,9 @@ class TestDisconnect:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(7, "req-7", [OffloadKey(b"old")], [0])
-        session._client.on_transfer_done("req-7", success=False, round_seq=0)
+        session._client.on_transfer_done(
+            "req-7", success=False, round_seq=0, successful_prefix_len=0
+        )
         session.finish_request("req-7")
         session.request_blocks(8, "req-7", [OffloadKey(b"new")], [1])
         loads = session.poll().loads
@@ -4050,6 +4183,44 @@ class TestDispatchErrorHandling:
         assert not session.alive
         assert session.close().failed_jobs == [7]
 
+    @pytest.mark.parametrize(
+        ("success", "length"),
+        [(True, 1), (True, 0), (False, -1), (False, 2), (False, 3)],
+    )
+    def test_invalid_fetch_prefix_fails_the_load(self, success, length):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.request_blocks(7, "req-7", [OffloadKey(b"a"), OffloadKey(b"b")], [0, 1])
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-7",
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.SUCCESS: success,
+                TransferDoneMsg.SUCCESSFUL_PREFIX_LEN: length,
+            }
+        )
+        assert session.poll().loads == []
+        assert not session.alive
+        assert session.close().failed_jobs == [7]
+
+    def test_zero_fetch_prefix_is_a_full_failure(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.request_blocks(7, "req-7", [OffloadKey(b"a"), OffloadKey(b"b")], [0, 1])
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-7",
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.SUCCESS: False,
+                TransferDoneMsg.SUCCESSFUL_PREFIX_LEN: 0,
+            }
+        )
+        (load,) = session.poll().loads
+        assert (load.job_id, load.success, load.successful_keys) == (7, False, None)
+        assert session.alive
+
     def test_internal_error_does_not_disconnect_once(self, monkeypatch):
         """A non-ValueError raised by a handler is treated as an internal
         bug: counter increments, session stays alive on a single hit."""
@@ -4310,6 +4481,12 @@ class TestConnectMsgValidation:
         with pytest.raises(ValueError, match="hash_seed"):
             ConnectMsg.validate(msg)
 
+    def test_reference_hash_wrong_type(self):
+        msg = self._valid_msg()
+        msg[ConnectMsg.REFERENCE_HASH] = "not bytes"
+        with pytest.raises(ValueError, match="reference_hash"):
+            ConnectMsg.validate(msg)
+
 
 class TestFetchMsgValidation:
     def _valid_msg(self) -> dict:
@@ -4381,6 +4558,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
 
@@ -4408,6 +4586,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
 
@@ -4448,6 +4627,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
         session._connected_at = time.monotonic() - 5
@@ -4477,6 +4657,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
         before = session._last_activity_at
