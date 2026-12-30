@@ -1465,6 +1465,7 @@ class TieringOffloadingManager(OffloadingManager):
         if num_promotions + bound <= self._available_promotion_slots():
             return bound
         pending_residents: set[OffloadKey] = set().union(*plans)
+        pending_residents -= self._unallocated_promotion_keys
         return sum(
             bool(self.primary_tier.is_evictable(key)) for key in pending_residents
         )
