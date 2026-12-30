@@ -68,6 +68,49 @@ def test_qwen_gdn_prefill_warmup_kernels_compile_on_gpu() -> None:
     torch.accelerator.synchronize(device)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA GDN layout")
+@pytest.mark.parametrize("hv", [4, 6])
+def test_post_conv_warmup_covers_packed_prefill_after_decode(hv: int) -> None:
+    """Serving packed BA must not compile a new kernel after warmup."""
+    from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import (  # noqa: E501
+        _fused_post_conv_kernel,
+        fused_post_conv_prep,
+    )
+
+    device = torch.device("cuda")
+    config = replace(
+        _cuda_gdn_config(),
+        hv=hv,
+        k=128,
+        v=128,
+        a_log=torch.zeros(hv, device=device),
+        dt_bias=torch.zeros(hv, dtype=torch.bfloat16, device=device),
+    )
+    caches = _fused_post_conv_kernel.device_caches
+    caches.clear()
+    _warm_fused_post_conv_kernel(device, config)
+    warmed = sum(len(cache[0]) for cache in caches.values())
+    assert warmed > 0
+    for n in (1, 5, 32):
+        conv = torch.zeros(n, config.conv_dim, device=device, dtype=config.conv_dtype)
+        b, a = conv.new_zeros((n + 1, 2 * hv)).chunk(2, dim=-1)
+        for offset in (0, 1):
+            fused_post_conv_prep(
+                conv,
+                a[offset : offset + n],
+                b[offset : offset + n],
+                config.a_log,
+                config.dt_bias,
+                config.h,
+                config.k,
+                config.v,
+                apply_l2norm=True,
+                output_g_exp=config.post_conv_g_exp,
+            )
+    torch.accelerator.synchronize(device)
+    assert sum(len(cache[0]) for cache in caches.values()) == warmed
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only Triton kernel")
 @pytest.mark.parametrize("max_num_reqs", [1, 1024])
 def test_qwen_gdn_fused_mtp_warmup_covers_reachable_tile_sizes(
