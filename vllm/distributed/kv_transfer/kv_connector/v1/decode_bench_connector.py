@@ -276,7 +276,7 @@ class DecodeBenchConnectorScheduler:
             for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
             if not group.enable_kv_transfer
         }
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.group_block_sizes = tuple(
             resolve_dcp_kv_block_size(group, dcp_world_size)
@@ -357,7 +357,7 @@ class DecodeBenchConnectorScheduler:
         ) in enumerate(
             zip(
                 self.kv_cache_groups,
-                blocks.blocks,
+                blocks.get_block_ids(),
                 self.group_block_sizes,
                 strict=True,
             )
@@ -386,9 +386,7 @@ class DecodeBenchConnectorScheduler:
             else:
                 selected_blocks = group_blocks
 
-            block_ids = [
-                block.block_id for block in selected_blocks if not block.is_null
-            ]
+            block_ids = [bid for bid in selected_blocks if bid != 0]
             if not block_ids:
                 logger.warning(
                     "DecodeBenchConnector: No blocks selected for KV cache group "
@@ -414,7 +412,7 @@ class DecodeBenchConnectorScheduler:
             "DecodeBenchConnector: Selected %d total blocks across %d KV cache "
             "groups for request %s (per-group counts: %s)",
             sum(block_counts),
-            len(blocks.blocks),
+            len(block_counts),
             req_id,
             ", ".join(map(str, block_counts)),
         )

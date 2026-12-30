@@ -6,15 +6,15 @@ the model's real tensors as `begin_direct_reload` left them, and record each
 
 A trace has no data, so nothing it feeds reaches memory: its `copy_` is
 recorded, and any other op on it runs on meta copies of its arguments. Ops on
-real tensors alone run for real: `_TargetGuard` makes a loader that reads a
-checkpoint tensor a fallback, and constant writes into one (`fill_`,
-`zero_`) happen, mid-update, and stay out of the plan: replays don't redo
-them. `begin` zero-fills params flagged `fill_on_reload` (padded
+real tensors alone run for real, except writes into a checkpoint tensor:
+`_TargetGuard` makes a loader that reads one a fallback, and skips every
+write into one, so constant writes (`fill_`, `zero_`) never happen and stay
+out of the plan. `begin` zero-fills params flagged `fill_on_reload` (padded
 `RoutedExperts` params, `MergedColumnParallelLinear` output padding), so
-padding a loader fills in those stays 0 on replays, e.g. block scales under
+padding a loader fills in those stays 0, e.g. block scales under
 `tp_shard_with_padding` (1 at cold start). Padding a loader fills in
-unflagged params, such as vocab rows, keeps its bytes. Outputs are
-unaffected: the padded weights are 0."""
+unflagged params, such as vocab rows, keeps its bytes (random after a dummy
+start), so padding a kernel reads must be flagged."""
 
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -207,14 +207,19 @@ class _PlanSink:
         return pytree.tree_map(wrap, out)
 
 
+def _written(func: Any, args: tuple, kwargs: dict) -> dict[str, Any]:
+    """The arguments `func` writes (in place or through `out=`), by alias."""
+    written = {}
+    for i, arg in enumerate(func._schema.arguments):
+        if arg.alias_info is not None and arg.alias_info.is_write:
+            value = args[i] if i < len(args) else kwargs.get(arg.name)
+            written[next(iter(arg.alias_info.before_set), arg.name)] = value
+    return written
+
+
 def _writes_a_real_tensor(func: Any, args: tuple, kwargs: dict) -> bool:
-    """Whether `func` writes an argument that is not a trace (in place or
-    through `out=`)."""
-    schema = getattr(func, "_schema", None)
-    for i, arg in enumerate(getattr(schema, "arguments", ())):
-        if arg.alias_info is None or not arg.alias_info.is_write:
-            continue
-        value = args[i] if i < len(args) else kwargs.get(arg.name)
+    """Whether `func` writes an argument that is not a trace."""
+    for value in _written(func, args, kwargs).values():
         leaves = pytree.tree_leaves(value)
         if any(isinstance(t, torch.Tensor) for t in leaves) and not any(
             isinstance(t, TraceTensor) for t in leaves
@@ -236,8 +241,7 @@ _METADATA_OPS = {
     torch.ops.aten.new_full,
 }
 # Writes into a target that do not read it: constants, or copies of tensors
-# that are not checkpoint tensors. They run, and stay out of the plan (see
-# the module docstring for the padding replays don't reset).
+# that are not checkpoint tensors.
 _CONSTANT_WRITES = {
     torch.ops.aten.copy_,
     torch.ops.aten.fill_,
@@ -247,7 +251,8 @@ _CONSTANT_WRITES = {
 
 
 class _TargetGuard(TorchDispatchMode):
-    """Ops on real tensors alone run for real. One that reads a checkpoint
+    """Ops on real tensors alone run for real, except writes into a checkpoint
+    tensor, which are skipped. One that reads a checkpoint
     tensor (not a view, not only its metadata) makes the last name written
     into that storage (or the name being loaded) a fallback: the direct path
     would skip it. For example `param.copy_(fn(param))`, a check such as
@@ -273,6 +278,21 @@ class _TargetGuard(TorchDispatchMode):
             # copy_(target, x) and friends write the target but read only x
             read = args[1:] if packet in _CONSTANT_WRITES else args
             self._check_reads(packet, pytree.arg_tree_leaves(*read, **kwargs))
+            # Skip writes into checkpoint tensors: an in_place plan traces
+            # live weights, and no plan replays a loader's constant writes.
+            written = _written(func, args, kwargs)
+            if torch.Tag.inplace_view not in func.tags and any(
+                isinstance(t, torch.Tensor)
+                and _storage_key(t) in self.sink.targets.by_storage
+                for t in pytree.tree_leaves(list(written.values()))
+            ):
+                aliases = [
+                    r.alias_info and next(iter(r.alias_info.before_set), None)
+                    for r in func._schema.returns
+                ]
+                if all(a in written for a in aliases):  # else returns a new tensor
+                    outs = tuple(written[a] for a in aliases if a is not None)
+                    return outs[0] if len(outs) == 1 else outs or None
         return func(*args, **kwargs)
 
     def _check_reads(self, packet: Any, leaves: list) -> None:

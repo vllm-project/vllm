@@ -500,13 +500,10 @@ def fused_moe_kernel(
         # PDL: this grid may start before the preceding kernel has finished;
         # wait for it before the first load.
         tl.extra.cuda.gdc_wait()
-    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
-    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
-        # Early exit after gdc_wait(). The dependent grid is released by the
-        # implicit trigger at grid completion; if an explicit
-        # gdc_launch_dependents() is ever added, it must also run on this path.
-        return
     if not naive_block_assignment:
+        num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+        if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+            return
         offs_token_id = pid_m * BLOCK_SIZE_M + offs
         offs_token = tl.load(sorted_token_ids_ptr + offs_token_id)
     else:
@@ -1033,7 +1030,7 @@ def invoke_fused_moe_triton_kernel(
     topk_weights: torch.Tensor | None,
     sorted_token_ids: torch.Tensor | None,
     expert_ids: torch.Tensor,
-    num_tokens_post_padded: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor | None,
     mul_routed_weight: bool,
     top_k: int,
     config: dict[str, Any],
@@ -1242,7 +1239,7 @@ def dispatch_fused_moe_kernel(
     topk_weights: torch.Tensor | None,
     sorted_token_ids: torch.Tensor | None,
     expert_ids: torch.Tensor,
-    num_tokens_post_padded: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor | None,
     mul_routed_weight: bool,
     top_k: int,
     config: dict[str, Any],
@@ -1922,7 +1919,7 @@ def _prepare_expert_assignment(
     block_shape: list[int] | None = None,
     ignore_invalid_experts: bool = False,
     weights_host_resident: bool = False,
-) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
     """Prepare expert assignments for the aligned and low-latency Triton paths."""
     # SPARSITY_FACTOR is a heuristic margin ensuring tokens_in_chunk * top_k
     # activates only a small fraction of total experts
@@ -1948,16 +1945,7 @@ def _prepare_expert_assignment(
     )
 
     if naive_block_assignment:
-        return (
-            None,
-            topk_ids.view(-1),
-            torch.full(
-                (1,),
-                topk_ids.numel() * config["BLOCK_SIZE_M"],
-                dtype=torch.int32,
-                device=topk_ids.device,
-            ),
-        )
+        return None, topk_ids.view(-1), None
 
     return moe_align_block_size(
         topk_ids,
