@@ -536,6 +536,13 @@ class Scheduler(SchedulerInterface):
         self._parked_reservations: dict[Request, int] = {}
         self._parked_reserved_blocks = 0
 
+        # Set when the waiting loop is refused by the KV pool: (free blocks,
+        # refused request). While it persists, queued requests that hold no KV
+        # are not reserved step budget, so running prefills can finish and
+        # release blocks instead of the budget being spent on admissions that
+        # cannot happen.
+        self._waiting_kv_blocked: tuple[int, Request] | None = None
+
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
         self._kv_fetch_stages: dict[Request, str] | None = (
@@ -893,7 +900,20 @@ class Scheduler(SchedulerInterface):
             for request in itertools.chain(*reservation_queues)
             if self._is_reservable_waiting_request(request, running_loras)
         ]
-        if reservable_reqs and num_active_reqs < self.max_num_active_reqs:
+        # Whether the waiting budget reservation is active this step. Its
+        # waiting admissions must also account for the blocks in-flight
+        # prefills still need; otherwise they can over-admit and trigger
+        # preemptions.
+        reserve_for_waiting = (
+            bool(reservable_reqs) and num_active_reqs < self.max_num_active_reqs
+        )
+        if self._get_kv_blocked_head() is not None:
+            # The head was refused for lack of KV blocks. Don't reserve for
+            # queued requests that hold no KV until capacity or the head moves.
+            reservable_reqs = [
+                request for request in reservable_reqs if self._holds_kv_blocks(request)
+            ]
+        if reserve_for_waiting and reservable_reqs:
             fair_share = input_budget // (num_running + len(reservable_reqs))
             for request in reservable_reqs:
                 remaining = max(
@@ -1698,6 +1718,14 @@ class Scheduler(SchedulerInterface):
                         self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
                     )
+                elif reserve_for_waiting:
+                    # A mid-prefill waiting admission must leave room for
+                    # in-flight prefills to finish. A request resumed from a
+                    # parked async load must not count its own reservation.
+                    reserved_blocks = (
+                        self._inflight_prefill_reserved_blocks(exclude=request)
+                        + num_recyclable_hit_blocks
+                    )
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -1732,6 +1760,10 @@ class Scheduler(SchedulerInterface):
                     # manager. Encoder-decoder models allocate only after scheduling.
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
+                    self._waiting_kv_blocked = (
+                        self.kv_cache_manager.get_num_free_blocks(),
+                        request,
+                    )
                     stopped_on_kv = True
                     break
 
@@ -3268,6 +3300,31 @@ class Scheduler(SchedulerInterface):
             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         )
 
+    def _get_kv_blocked_head(self) -> Request | None:
+        """Request still stuck at the queue head for lack of KV blocks, if any.
+
+        Clears the blockage once free blocks increase or the head leaves the
+        front of its queue.
+        """
+        blocked = self._waiting_kv_blocked
+        if blocked is None:
+            return None
+        free_blocks, head = blocked
+        if self.kv_cache_manager.get_num_free_blocks() > free_blocks:
+            self._waiting_kv_blocked = None
+            return None
+        if not any(
+            queue and queue.peek_request() is head
+            for queue in (
+                self.kv_holding_waiting,
+                self.waiting,
+                self.async_kv_waiting,
+            )
+        ):
+            self._waiting_kv_blocked = None
+            return None
+        return head
+
     def _refresh_queued_workload(self, request: Request) -> None:
         """Recount a request whose status or token counts changed while it may
         be in a waiting queue. The queues count what enters and leaves them."""
@@ -4119,10 +4176,15 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
+    def _inflight_prefill_reserved_blocks(self, exclude: Request | None = None) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
-        return self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+        parked = self._parked_reserved_blocks
+        if exclude is not None:
+            parked -= self._parked_reservations.get(exclude, 0)
+        return parked + sum(
+            self._request_remaining_blocks(req)
+            for req in self._inflight_prefills
+            if req is not exclude
         )
 
     def _reserve_parked(self, request: Request) -> None:

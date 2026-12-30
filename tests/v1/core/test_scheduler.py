@@ -2638,6 +2638,117 @@ def test_async_kv_admission_queue_request_reserves_budget():
     assert output.num_scheduled_tokens == {"prefill": 246, "queued": 10}
 
 
+def _step_with_sample(scheduler) -> dict[str, int]:
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=list(output.num_scheduled_tokens),
+            sampled_token_ids=[
+                [7]
+                if scheduler.requests[rid].num_computed_tokens
+                >= scheduler.requests[rid].num_tokens
+                else []
+                for rid in output.num_scheduled_tokens
+            ],
+        ),
+    )
+    return output.num_scheduled_tokens
+
+
+def test_mid_prefill_admission_reserves_blocks_for_inflight_prefill():
+    """A mid-prefill admission must leave room for in-flight prefills to finish.
+
+    Admitting a cold request into blocks an in-flight prefill still needs
+    overcommits the pool and triggers preemption when that prefill grows.
+    A refused admission must also release its step reservation so the running
+    prefill can make progress.
+    """
+    scheduler = create_scheduler(
+        max_num_batched_tokens=256,
+        max_model_len=2048,
+        block_size=16,
+        num_blocks=68,
+        enable_prefix_caching=True,
+    )
+    long_req = create_requests(
+        num_requests=1,
+        num_tokens=1024,
+        max_tokens=2,
+        ignore_eos=True,
+        req_ids=["long"],
+    )[0]
+    scheduler.add_request(long_req)
+    assert _step_with_sample(scheduler) == {"long": 256}
+
+    cold_req = create_requests(
+        num_requests=1,
+        num_tokens=512,
+        max_tokens=2,
+        ignore_eos=True,
+        req_ids=["cold"],
+    )[0]
+    scheduler.add_request(cold_req)
+
+    # `cold` does not fit beside `long`'s remaining blocks, so it is refused
+    # despite having a fair share of the step budget reserved.
+    assert _step_with_sample(scheduler) == {"long": 128}
+    # Refused for lack of KV, `cold` stops reserving budget and `long` takes
+    # the whole step to finish and release its blocks.
+    assert _step_with_sample(scheduler) == {"long": 256}
+
+    for _ in range(10):
+        if not scheduler.has_unfinished_requests():
+            break
+        _step_with_sample(scheduler)
+    assert not scheduler.has_unfinished_requests()
+    assert long_req.num_preemptions == 0
+    assert cold_req.num_preemptions == 0
+
+
+def test_kv_blocked_waiting_resumes_reservation_when_head_moves():
+    """A refusal for lack of KV blocks stops reserving for queued cold requests
+    only until the blocked head leaves the queue."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=256,
+        max_model_len=2048,
+        block_size=16,
+        num_blocks=68,
+        enable_prefix_caching=True,
+    )
+    long_req = create_requests(
+        num_requests=1,
+        num_tokens=1024,
+        max_tokens=2,
+        ignore_eos=True,
+        req_ids=["long"],
+    )[0]
+    scheduler.add_request(long_req)
+    assert _step_with_sample(scheduler) == {"long": 256}
+
+    cold_req = create_requests(
+        num_requests=1,
+        num_tokens=512,
+        max_tokens=2,
+        ignore_eos=True,
+        req_ids=["cold"],
+    )[0]
+    scheduler.add_request(cold_req)
+    assert _step_with_sample(scheduler) == {"long": 128}
+
+    scheduler.finish_requests(cold_req.request_id, RequestStatus.FINISHED_ABORTED)
+    small_req = create_requests(
+        num_requests=1,
+        num_tokens=16,
+        max_tokens=1,
+        ignore_eos=True,
+        req_ids=["small"],
+    )[0]
+    scheduler.add_request(small_req)
+    # The blocked head is gone, so its replacement reserves and is admitted.
+    assert _step_with_sample(scheduler) == {"long": 240, "small": 16}
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_prefill_progress_reports_each_partial_chunk(enabled: bool):
     """Each chunk that samples nothing reports the remaining prefill work."""
