@@ -469,6 +469,7 @@ booleans, negatives, strings, and floats, are ignored with a warning.
 
 With lookup enabled and a static Master, call `Control.GetKvEventSources` with
 `include_mooncake_store_layouts=true`. No KV event publisher is required.
+`MultiConnector` returns a layout only when exactly one child reports one.
 Restrict gRPC access to trusted clients. Any client on that port can request the
 Master address, tenant ID and object key prefixes.
 

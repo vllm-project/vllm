@@ -83,6 +83,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiConnector,
+    MultiKVConnectorHandshakeMetadata,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -3084,10 +3088,11 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
     def connector(
         role=KVConnectorRole.WORKER, cls=store_connector.MooncakeStoreConnector, **extra
     ):
+        name = "MultiConnector" if cls is MultiConnector else "MooncakeStoreConnector"
         engine = create_test_vllm_config(
             cache_config=CacheConfig(prefix_match_unit=400),
             kv_transfer_config=KVTransferConfig(
-                kv_connector="MooncakeStoreConnector",
+                kv_connector=name,
                 kv_role="kv_both",
                 kv_connector_extra_config=extra,
             ),
@@ -3108,11 +3113,10 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
     metadata = owner.get_handshake_metadata()
     assert isinstance(metadata, worker._StoreLookup)
     scheduler = connector(KVConnectorRole.SCHEDULER)
-    scheduler.bind_kv_cache_manager(
-        KVCacheManager(
-            kv_config, max_model_len=3200, scheduler_block_size=800, hash_block_size=400
-        )
+    manager = KVCacheManager(
+        kv_config, max_model_len=3200, scheduler_block_size=800, hash_block_size=400
     )
+    scheduler.bind_kv_cache_manager(manager)
     for mismatch in (
         replace(metadata, hash_block_size=16),
         replace(metadata, partial_hash_hits=False),
@@ -3141,6 +3145,21 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
     ]
     scheduler.set_xfer_handshake_metadata_pp_aware({(1, 0): metadata})
     assert scheduler.kv_connector_layout is None
+
+    child = {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"}
+    multi = connector(
+        KVConnectorRole.SCHEDULER, MultiConnector, connectors=[child, child]
+    )
+    multi.bind_kv_cache_manager(manager)
+    for children, expected in (
+        ((None, metadata), lookup),
+        ((metadata, metadata), None),
+        ((metadata, None), lookup),
+        ((None, None), None),
+    ):
+        handshake = MultiKVConnectorHandshakeMetadata(metadata=children)
+        multi.set_xfer_handshake_metadata_pp_aware({(0, 0): handshake})
+        assert multi.kv_connector_layout == expected
 
     class CustomStore(store_connector.MooncakeStoreConnector):
         def set_xfer_handshake_metadata(self, metadata):
