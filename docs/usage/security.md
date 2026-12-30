@@ -153,10 +153,13 @@ lookup.
   ColQwen3, ColQwen3.5, Alpamayo2-Super, and D3. Configure the count with
   `--limit-mm-per-prompt.video`. Frame, size, and embedding options alone do
   not change the default count.
-- Gemma 4 and EmbeddingGemma2 reserve video patch tensor bytes before each
-  clip is processed and account for the concatenated output while the
-  individual tensors are live. EmbeddingGemma2 counts the frames the processor
-  will keep when processor-side sampling is enabled.
+- Gemma 4 and EmbeddingGemma2 share one pixel tensor budget across images
+  and videos in a prompt. It covers prepared image copies, one transformed
+  image, padded patches, stacking, model dtype conversion, video patches and
+  the concatenated video output. Gemma 4 Unified also counts unmerged patches.
+  The estimate excludes temporary buffers internal to image conversion and
+  resize libraries. EmbeddingGemma2 counts the frames the processor will keep
+  when processor-side sampling is enabled.
 
 ## Security and Firewalls: Protecting Exposed vLLM Systems
 

@@ -766,13 +766,13 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
 
         processor = self.info.get_hf_processor()
         video_outputs: dict[str, Any] = {}
+        video_tensor_bytes = 0
 
         if videos := hf_data.pop("videos", []):
             assert isinstance(videos, list)
 
             all_video_pixel_values: list[torch.Tensor] = []
             all_video_position_ids: list[torch.Tensor] = []
-            video_tensor_bytes = 0
             video_num_soft_tokens_per_video: list[list[int]] = []
             video_timestamps_per_video: list[list[float]] = []
             video_frame_counts: list[int] = []
@@ -949,10 +949,10 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
 
             call_kwargs = dict(hf_kwargs)
             call_kwargs.pop("num_frames", None)
-            processed_data = self.info.ctx.call_hf_processor(
-                self.info.get_hf_processor(**call_kwargs),
+            processed_data = self._call_hf_processor(
                 dict(text=remaining_prompt_text, **hf_data),
                 call_kwargs,
+                video_tensor_bytes=video_tensor_bytes,
             )
         else:
             processed_data = BatchFeature()

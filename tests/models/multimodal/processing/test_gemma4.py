@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Mapping
+from io import BytesIO
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,6 +11,7 @@ import torch
 from PIL import Image as PILImage
 from transformers.models.gemma4 import Gemma4AudioFeatureExtractor
 
+from vllm import SamplingParams, envs
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import (
@@ -32,6 +34,7 @@ from vllm.model_executor.models.interfaces import supports_multimodal
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.inputs import MultiModalFieldConfig
+from vllm.multimodal.media import ImageMediaIO
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.worker.encoder_cudagraph_defs import ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG
@@ -831,6 +834,211 @@ def test_image_placeholder_count(model_id, size, kwargs, expected):
         hf_processor_mm_kwargs=kwargs,
     )
     assert result["mm_placeholders"]["image"][0].get_num_embeds() == expected
+
+
+def test_generate_gemma4_image_preprocessing_budget(vllm_runner, monkeypatch):
+    budget = 70 * 3**2 * 16**2 * 3 * 3
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget)
+    tiny = dict(
+        num_hidden_layers=1,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=64,
+    )
+    with vllm_runner(
+        GEMMA4_MODEL_ID,
+        hf_overrides={
+            "audio_config": None,
+            "vision_config": tiny,
+            "text_config": dict(
+                tiny,
+                layer_types=["full_attention"],
+                num_kv_shared_layers=0,
+                hidden_size_per_layer_input=0,
+            ),
+        },
+        enforce_eager=True,
+        load_format="dummy",
+        kv_cache_memory_bytes=16 * 1024**2,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"audio": 0, "video": 0, "image": 2},
+        mm_processor_kwargs={"max_soft_tokens": 70},
+        mm_processor_cache_gb=0,
+        mm_device_do_normalize=True,
+    ) as runner:
+        image = PILImage.new("RGB", (480, 336))
+        params = SamplingParams(temperature=0, max_tokens=1)
+
+        def generate(count):
+            return runner.llm.generate(
+                {
+                    "prompt": "<|image|>" * count,
+                    "multi_modal_data": {"image": [image] * count},
+                },
+                params,
+            )
+
+        with pytest.raises(
+            VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"
+        ):
+            generate(2)
+        assert len(generate(1)[0].outputs[0].token_ids) == 1
+
+
+@pytest.mark.parametrize(
+    "dtypes,shape,options,model_dtype,element_bytes",
+    [
+        ((torch.float64,), (3, 336, 480), {}, "auto", 3 * 8),
+        ((torch.float16,), (3, 336, 480), {}, "float16", 3 * 2),
+        (
+            (torch.float32,),
+            (3, 1344, 1920),
+            {"resample": 0, "do_rescale": False},
+            "auto",
+            3 * 4,
+        ),
+        (
+            (torch.float16,),
+            (3, 336, 480),
+            {"do_rescale": False, "do_normalize": None},
+            "float32",
+            2 + 4,
+        ),
+        ((torch.float16,), (3, 336, 480), {"use_fast": False}, "auto", 3 * 4),
+        (
+            (torch.float64,),
+            (3, 168, 240),
+            {"use_fast": False, "do_rescale": False},
+            "auto",
+            3 * 4,
+        ),
+        (
+            (torch.float16,),
+            (3, 336, 480),
+            {"use_fast": False, "do_rescale": False},
+            "float16",
+            2 * 2,
+        ),
+        (
+            (torch.float32,),
+            (1, 336, 480),
+            {"do_convert_rgb": False, "do_normalize": True},
+            "auto",
+            3 * 4,
+        ),
+        (
+            (torch.float16, torch.bfloat16),
+            (3, 336, 480),
+            {"do_rescale": False},
+            "auto",
+            2 + 2 + 2 * 4,
+        ),
+        ((torch.uint8,), (3, 280, 4), {"do_rescale": False}, "auto", 3),
+    ],
+    ids=[
+        "float64",
+        "float16",
+        "nearest",
+        "upcast",
+        "pil",
+        "pil-resize",
+        "pil-no-resize",
+        "broadcast",
+        "promoted-stack",
+        "narrow-chw",
+    ],
+)
+def test_image_budget_counts_padded_patches_and_stack(
+    monkeypatch, dtypes, shape, options, model_dtype, element_bytes
+):
+    images = [torch.full(shape, 0.5, dtype=dtype) for dtype in dtypes]
+    budget = 70 * 3**2 * 16**2 * 3 * element_bytes
+    _check_image_budget(
+        monkeypatch, GEMMA4_MODEL_ID, images, options, budget, model_dtype
+    )
+
+
+@pytest.mark.parametrize(
+    "sizes,factor",
+    [
+        ([(480, 336)], 1 + 1 + 2),
+        ([(480, 336), (960, 672)], 1 + 4 + 2 + 2 * 2),
+    ],
+    ids=["unmerged", "mixed-sizes"],
+)
+def test_unified_image_budget(monkeypatch, sizes, factor):
+    # Prepared inputs, a resized image (if needed), unmerged patches,
+    # and both the individual and stacked merged patches.
+    images = [PILImage.new("RGB", size) for size in sizes]
+    budget = 70 * 3**2 * 16**2 * 3 * factor
+    _check_image_budget(
+        monkeypatch, GEMMA4_UNIFIED_MODEL_ID, images, {}, budget, device_normalize=True
+    )
+
+
+def test_image_budget_preserves_pil_dtype(monkeypatch):
+    data = BytesIO()
+    PILImage.new("F", (960, 672)).save(data, format="TIFF")
+    image = ImageMediaIO(image_mode=None).load_bytes(data.getvalue())
+    options = {"do_convert_rgb": False, "do_normalize": True, "resample": 0}
+    # One full-resolution float channel, then three normalized RGB tensors.
+    budget = 960 * 672 * 4 + 70 * 3**2 * 16**2 * 3 * 3 * 4
+    _check_image_budget(monkeypatch, GEMMA4_MODEL_ID, [image], options, budget)
+
+
+@pytest.mark.parametrize(
+    "dtype,options",
+    [
+        (np.longlong, {}),
+        (np.longdouble, {"use_fast": False}),
+    ],
+    ids=["longlong", "longdouble"],
+)
+def test_image_budget_numpy_dtype(monkeypatch, dtype, options):
+    image = np.zeros((3, 336, 480), dtype=dtype)
+    _check_image_budget(
+        monkeypatch, GEMMA4_MODEL_ID, [image], options, image.size * 3 * 4
+    )
+
+
+def test_image_budget_strided_tensor(monkeypatch):
+    image = torch.zeros(336, 480, 3, dtype=torch.uint8).permute(2, 0, 1)
+    ctx = build_model_context(GEMMA4_MODEL_ID)
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    backend = processor.info.get_hf_processor().image_processor
+    prepared = backend.process_image(image)
+    copies = int(prepared.data_ptr() != image.data_ptr())
+    _check_image_budget(
+        monkeypatch,
+        GEMMA4_MODEL_ID,
+        [image],
+        {"do_rescale": False},
+        image.numel() * (2 + copies),
+    )
+
+
+def _check_image_budget(
+    monkeypatch, model, images, options, budget, dtype="auto", *, device_normalize=False
+):
+    ctx = build_model_context(
+        model,
+        dtype=dtype,
+        model_config_kwargs={"mm_device_do_normalize": device_normalize},
+        limit_mm_per_prompt={"image": len(images)},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    items = processor.info.parse_mm_data({"image": images})
+    prompt = processor.info.get_hf_processor().image_token * len(images)
+    kwargs = {"max_soft_tokens": 70, **options}
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget - 1)
+    with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
+        processor(prompt, mm_items=items, hf_processor_mm_kwargs=kwargs)
+
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget)
+    result = processor(prompt, mm_items=items, hf_processor_mm_kwargs=kwargs)
+    assert len(result["mm_kwargs"]["image"]) == len(images)
 
 
 @pytest.mark.parametrize(

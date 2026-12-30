@@ -22,9 +22,13 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
 
 import numpy as np
 import torch
+import transformers
+from packaging.version import Version
 from PIL import Image as PILImage
+from PIL import ImageMode
 from torch import nn
 from transformers import AutoModel, BatchFeature
+from transformers.image_utils import ChannelDimension, infer_channel_dimension_format
 from transformers.models.gemma4 import (
     Gemma4Config,
     Gemma4Processor,
@@ -47,9 +51,12 @@ from transformers.models.gemma4.modeling_gemma4 import (
 from transformers.models.gemma4.modeling_gemma4 import (
     apply_multidimensional_rope as hf_apply_multidimensional_rope,
 )
+from transformers.models.gemma4_unified.image_processing_gemma4_unified import (
+    Gemma4UnifiedImageProcessor,
+)
 
 from vllm import envs, ir
-from vllm.config import VllmConfig, get_cached_compilation_config
+from vllm.config import ModelConfig, VllmConfig, get_cached_compilation_config
 from vllm.config.model import get_served_model_name
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.distributed import (
@@ -69,6 +76,7 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.transformers.utils import recursive_replace_linear
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
+    HfImageItem,
     MultiModalFieldConfig,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
@@ -84,6 +92,8 @@ from vllm.multimodal.processing import BaseDummyInputsBuilder
 from vllm.multimodal.processing.context import (
     estimate_video_pixel_element_size,
     get_video_frame_dimensions,
+    is_profiling_media,
+    validate_media_preprocessing_budget,
     validate_video_preprocessing_budget,
 )
 from vllm.multimodal.processing.processor import (
@@ -98,7 +108,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import TORCH_DTYPE_TO_NUMPY_DTYPE, async_tensor_h2d
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -159,6 +169,18 @@ _VIDEO_MAX_SOFT_TOKENS = 70  # soft tokens per video frame (vs 280 for images)
 _VIDEO_MAX_FRAMES = 32  # max sampled frames per video
 
 
+def _patch_geometry(processor: Any, kwargs: Mapping[str, Any]) -> tuple[int, int, int]:
+    patch_size = kwargs.get("patch_size", processor.patch_size)
+    pooling_kernel_size = kwargs.get(
+        "pooling_kernel_size", processor.pooling_kernel_size
+    )
+    max_soft_tokens = kwargs.get("max_soft_tokens", processor.max_soft_tokens)
+    if min(patch_size, pooling_kernel_size, max_soft_tokens) <= 0:
+        raise ValueError("Patch, pooling, and soft token limits must be positive.")
+
+    return patch_size, pooling_kernel_size, max_soft_tokens * pooling_kernel_size**2
+
+
 def _video_patch_bytes(
     video: Any,
     frame_count: int,
@@ -166,20 +188,9 @@ def _video_patch_bytes(
     kwargs: Mapping[str, Any],
 ) -> int:
     height, width, channels = get_video_frame_dimensions(video)
-    patch_size = kwargs.get("patch_size", processor.patch_size)
-    pooling_kernel_size = kwargs.get(
-        "pooling_kernel_size", processor.pooling_kernel_size
-    )
-    max_soft_tokens = kwargs.get("max_soft_tokens", processor.max_soft_tokens)
-    if min(patch_size, pooling_kernel_size, max_soft_tokens) <= 0:
-        raise ValueError(
-            "Video patch, pooling, and soft token limits must be positive."
-        )
-
-    patch_count = max_soft_tokens * pooling_kernel_size**2
+    patch_size, _, patch_count = _patch_geometry(processor, kwargs)
     if not kwargs.get("do_resize", processor.do_resize):
         patch_count = max(patch_count, (height // patch_size) * (width // patch_size))
-
     return (
         frame_count
         * patch_count
@@ -187,6 +198,159 @@ def _video_patch_bytes(
         * channels
         * estimate_video_pixel_element_size(video, processor, kwargs)
     )
+
+
+_NUMPY_TO_TORCH_DTYPE = {np.dtype(v): k for k, v in TORCH_DTYPE_TO_NUMPY_DTYPE.items()}
+_LEGACY_IMAGE_PREPARATION = Version(transformers.__version__).release < (5, 21)
+
+
+def _image_metadata(
+    image: HfImageItem | None,
+    input_data_format: str | None,
+    do_convert_rgb: bool,
+    pil_backend: bool,
+) -> tuple[int, int, int, torch.dtype | np.dtype, bool]:
+    if image is None:
+        raise ValueError("Missing image data for preprocessing.")
+    if isinstance(image, PILImage.Image):
+        if do_convert_rgb:
+            return image.height, image.width, 3, torch.uint8, True
+        mode = ImageMode.getmode(image.mode)
+        return image.height, image.width, len(mode.bands), np.dtype(mode.typestr), True
+
+    layout = input_data_format or infer_channel_dimension_format(
+        image, num_channels=(1, 3) if _LEGACY_IMAGE_PREPARATION else (1, 3, 4)
+    )
+    # Before Transformers 5.21, only NumPy inputs and permuted tensors
+    # are made contiguous. RGB conversion applies only to PIL images.
+    numpy_copy = isinstance(image, np.ndarray) and not image.flags.c_contiguous
+    if layout == ChannelDimension.LAST:
+        image = (
+            image.transpose(2, 0, 1)
+            if isinstance(image, np.ndarray)
+            else image.permute(2, 0, 1)
+        )
+    channels, height, width = image.shape
+    contiguous = (
+        image.flags.c_contiguous
+        if isinstance(image, np.ndarray)
+        else image.is_contiguous()
+    )
+    if _LEGACY_IMAGE_PREPARATION:
+        copy = numpy_copy or (layout == ChannelDimension.LAST and not contiguous)
+    elif do_convert_rgb and channels != 3:
+        return height, width, 3, image.dtype, True
+    else:
+        copy = not contiguous
+    return height, width, channels, image.dtype, copy and not pil_backend
+
+
+def _image_patch_bytes(
+    images: Sequence[HfImageItem | None],
+    processor: Any,
+    kwargs: Mapping[str, Any],
+    model_config: ModelConfig,
+) -> int:
+    """Estimate retained pixel tensors at patch stacking and model conversion."""
+    pil_backend = processor.backend == "pil"
+    unified = isinstance(processor, Gemma4UnifiedImageProcessor)
+    patch_size, pooling_kernel_size, max_patches = _patch_geometry(processor, kwargs)
+    do_rescale = kwargs.get("do_rescale", processor.do_rescale)
+    do_normalize = kwargs.get("do_normalize", processor.do_normalize)
+    do_convert_rgb = kwargs.get("do_convert_rgb", processor.do_convert_rgb)
+    do_resize = kwargs.get("do_resize", processor.do_resize)
+    layout = kwargs.get(
+        "input_data_format", getattr(processor, "input_data_format", None)
+    )
+    device = kwargs.get("device", getattr(processor, "device", None))
+    target_device = (
+        torch.device(device) if device is not None and not pil_backend else None
+    )
+    if target_device == torch.device("cuda") and torch.cuda.is_initialized():
+        target_device = torch.device("cuda", torch.accelerator.current_device_index())
+    norm_channels = 0
+    if do_normalize and not pil_backend:
+        # Torchvision can broadcast a grayscale image to the channel statistics.
+        for key in ("image_mean", "image_std"):
+            stats = kwargs.get(key, getattr(processor, key))
+            if isinstance(stats, (list, tuple)):
+                norm_channels = max(norm_channels, len(stats))
+    prepared_bytes = 0
+    on_device = False
+    patch_bytes = stack_elements = scratch_bytes = 0
+    stack_dtype = None
+    for image in images:
+        height, width, channels, dtype, needs_copy = _image_metadata(
+            image, layout, do_convert_rgb, pil_backend
+        )
+        if min(height, width, channels) <= 0:
+            raise ValueError("Image dimensions must be positive.")
+        source = (
+            image.device if isinstance(image, torch.Tensor) else torch.device("cpu")
+        )
+        on_device |= not pil_backend and (target_device or source).type != "cpu"
+        # HF retains all prepared images until the batch has been stacked.
+        if needs_copy or (target_device is not None and target_device != source):
+            prepared_bytes += height * width * channels * dtype.itemsize
+
+        target = (height, width)
+        if do_resize:
+            target = get_aspect_ratio_preserving_size(
+                height, width, patch_size, max_patches, pooling_kernel_size
+            )
+        resized = target != (height, width)
+        pixels = target[0] * target[1]
+        floating = (
+            dtype.kind == "f"
+            if isinstance(dtype, np.dtype)
+            else dtype.is_floating_point
+        )
+        if pil_backend:
+            # PIL resizes through uint8 and restores fractional inputs as float32.
+            if do_rescale or (do_normalize and not floating):
+                dtype = torch.float32
+            elif resized:
+                dtype = torch.float32 if floating else torch.uint8
+        elif do_normalize:
+            dtype = torch.float32
+        elif do_rescale and not floating:
+            dtype = torch.get_default_dtype()
+        if isinstance(dtype, np.dtype):
+            dtype = _NUMPY_TO_TORCH_DTYPE[dtype.newbyteorder("=")]
+
+        # HF processes one image at a time. Unified also retains unmerged patches.
+        channels = max(channels, norm_channels)
+        transformed = bool(resized or do_rescale or do_normalize)
+        scratch = pixels * channels * dtype.itemsize * (int(transformed) + int(unified))
+        scratch_bytes = max(scratch_bytes, scratch)
+
+        # All padded patches remain live while HF stacks them into a common dtype.
+        elements = max(pixels, max_patches * patch_size**2) * channels
+        patch_bytes += elements * dtype.itemsize
+        stack_elements += elements
+        if stack_dtype is None or stack_dtype == dtype:
+            stack_dtype = dtype
+        elif pil_backend:
+            promoted = np.promote_types(
+                TORCH_DTYPE_TO_NUMPY_DTYPE[stack_dtype],
+                TORCH_DTYPE_TO_NUMPY_DTYPE[dtype],
+            )
+            stack_dtype = _NUMPY_TO_TORCH_DTYPE[promoted]
+        else:
+            stack_dtype = torch.promote_types(stack_dtype, dtype)
+
+    if stack_dtype is None:
+        return 0
+    stack_bytes = stack_elements * stack_dtype.itemsize
+    peak = prepared_bytes + patch_bytes + scratch_bytes + stack_bytes
+    # The model dtype conversion happens after HF releases the individual images.
+    model_dtype = cast(torch.dtype, model_config.dtype)
+    output_dtype = model_dtype if stack_dtype.is_floating_point else stack_dtype
+    output_bytes = stack_elements * output_dtype.itemsize
+    conversion = output_bytes if output_dtype != stack_dtype else 0
+    if on_device and model_config.get_multimodal_config().mm_tensor_ipc != "torch_shm":
+        conversion += output_bytes
+    return max(peak, stack_bytes + conversion)
 
 
 def _get_max_soft_tokens(
@@ -746,6 +910,38 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+        *,
+        video_tensor_bytes: int = 0,
+    ) -> BatchFeature:
+        processor = self.info.get_hf_processor(**hf_kwargs)
+        if (
+            "images" in hf_data
+            and envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES > 0
+            and not is_profiling_media()
+        ):
+            images = hf_data["images"]
+            assert isinstance(images, list)
+            image_kwargs = self.info.ctx.get_hf_processor_kwargs(
+                processor, hf_kwargs, scope="images_kwargs"
+            )
+            try:
+                image_bytes = _image_patch_bytes(
+                    images,
+                    processor.image_processor,
+                    image_kwargs,
+                    self.info.ctx.model_config,
+                )
+            except (KeyError, RuntimeError, TypeError, OverflowError) as exc:
+                raise ValueError("Invalid image processor options.") from exc
+            validate_media_preprocessing_budget(
+                video_tensor_bytes + image_bytes, "image"
+            )
+        return self.info.ctx.call_hf_processor(processor, hf_data, hf_kwargs)
+
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
@@ -790,6 +986,7 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
         # Each frame is processed with max_soft_tokens=70 through the
         # same vision tower, matching transformers processing_gemma4.py.
         video_outputs: dict[str, Any] = {}
+        video_tensor_bytes = 0
         if videos := hf_data.pop("videos", []):
             assert isinstance(videos, list)
             # Video frames go through the image processor with a video token cap.
@@ -808,7 +1005,6 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
 
             all_video_pixel_values: list[torch.Tensor] = []
             all_video_position_ids: list[torch.Tensor] = []
-            video_tensor_bytes = 0
             video_num_soft_tokens_per_video: list[list[int]] = []
             video_timestamps_per_video: list[list[float]] = []
             video_frame_counts: list[int] = []
@@ -928,10 +1124,10 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
             patched_mm_kwargs["max_soft_tokens"] = val
 
         if hf_data:
-            processed_data = self.info.ctx.call_hf_processor(
-                self.info.get_hf_processor(**patched_mm_kwargs),
+            processed_data = self._call_hf_processor(
                 dict(text=prompt_text, **hf_data),
                 patched_mm_kwargs,
+                video_tensor_bytes=video_tensor_bytes,
             )
         else:
             processed_data = BatchFeature()

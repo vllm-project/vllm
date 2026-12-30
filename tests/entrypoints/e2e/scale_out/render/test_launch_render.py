@@ -10,12 +10,13 @@ import httpx
 import numpy as np
 import pytest
 import pytest_asyncio
+from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import LlamaConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
-from vllm.multimodal.utils import encode_audio_url, encode_video_url
+from vllm.multimodal.utils import encode_audio_url, encode_image_url, encode_video_url
 
 pytestmark = pytest.mark.skip_rust_frontend(
     "`vllm launch render` does not start the Rust frontend yet"
@@ -267,6 +268,48 @@ def test_chat_render_llava_video_budget_uses_effective_options():
             if not videos_kwargs:
                 error = response.json()["error"]["message"]
                 assert "VLLM_MAX_MEDIA_PREPROCESSING_BYTES" in error
+
+
+def test_chat_render_gemma4_image_preprocessing_budget():
+    model = "google/gemma-4-E2B-it"
+    image_url = encode_image_url(Image.new("RGB", (960, 672)))
+    video_url = encode_video_url(np.zeros((2, 96, 96, 3), dtype=np.uint8))
+    image = {"type": "image_url", "image_url": {"url": image_url}}
+    video = {"type": "video_url", "video_url": {"url": video_url}}
+    # One prepared RGB image, its padded patches and the stack fit exactly.
+    budget = 960 * 672 * 3 * 3
+    with RemoteLaunchRenderServer(
+        model,
+        [
+            "--mm-device-do-normalize",
+            "--mm-processor-cache-gb",
+            "0",
+            "--trust-request-mm-kwargs",
+        ],
+        env_dict={"VLLM_MAX_MEDIA_PREPROCESSING_BYTES": str(budget)},
+    ) as server:
+        url = server.url_for("v1/chat/completions/render")
+        for content, options, status in (
+            ([image, image], {}, 400),
+            ([image, video], {}, 400),
+            ([image], {"device": "invalid"}, 400),
+            ([image], {"max_soft_tokens": 70, "resample": 6}, 400),
+            ([image], {}, 200),
+            ([video], {}, 200),
+        ):
+            response = httpx.post(
+                url,
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}],
+                    "mm_processor_kwargs": {"images_kwargs": options},
+                },
+                timeout=30,
+            )
+            assert response.status_code == status, response.text[:1000]
+            if status == 400 and not options:
+                error = response.json()["error"]
+                assert "VLLM_MAX_MEDIA_PREPROCESSING_BYTES" in error["message"]
 
 
 def test_chat_render_gemma4_video_budget_uses_image_processor_options():
