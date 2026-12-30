@@ -154,11 +154,12 @@ Other models may also work, but these have been explicitly validated. If you enc
 
 ### Token budget for GatedDeltaNet models
 
-With prefix caching disabled and at most two tokens of prefill lookahead,
-the aligned prefill check uses `max_num_active_seqs` (defaulting to `max_num_seqs`).
-For example, with 64-token alignment and two active requests, a budget of
-66 tokens fits a final 65-token prefill chunk alongside one decode token.
-With prefix caching or longer lookahead, this check still uses `max_num_seqs`.
+When sizing `max_num_batched_tokens`, leave room for both the final aligned
+prefill chunk and concurrent decodes. For example, with prefix caching disabled,
+no speculative decoding, 64-token alignment and `max_num_active_seqs=2`, a
+577-token prompt can finish with a 65-token chunk while another request decodes
+one token. This requires a budget of at least 66 tokens, even with 16 runner
+slots (`max_num_seqs=16`).
 
 ## Implementation Details
 

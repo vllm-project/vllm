@@ -609,9 +609,9 @@ class Scheduler(SchedulerInterface):
         """Reject configs under which an aligned prefill could never advance."""
         alignment = self.prefill_chunk_alignment
         config = self.scheduler_config
-        # One aligned chunk plus its trailing token must fit alongside a
-        # decode per other active request. Keep the conservative bound when
-        # cache boundaries or a longer lookahead can force an earlier split.
+        # One aligned chunk and its trailing token share the budget with
+        # one decode per other active request. Keep the existing minimum
+        # when cache boundaries or longer lookahead can force an earlier split.
         if self.need_mamba_block_aligned_split or self.num_prefill_lookahead > 2:
             min_budget = alignment + self.max_num_running_reqs
         else:
@@ -621,7 +621,7 @@ class Scheduler(SchedulerInterface):
                 f"Prefill chunks aligned to {alignment} tokens need "
                 f"max_num_batched_tokens >= {min_budget} with "
                 f"max_num_seqs={self.max_num_running_reqs} and "
-                f"max_num_active_seqs={config.max_num_active_seqs}."
+                f"max_num_active_seqs={self.max_num_active_reqs}."
             )
         if 0 < config.long_prefill_token_threshold <= alignment:
             raise ValueError(

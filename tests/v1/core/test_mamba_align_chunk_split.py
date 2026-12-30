@@ -1112,10 +1112,13 @@ def test_encoder_cap_keeps_the_alignment():
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
-        ({"max_num_batched_tokens": 79}, "max_num_batched_tokens >= 80"),
+        (
+            {"max_num_batched_tokens": 79},
+            "max_num_batched_tokens >= 80.*max_num_active_seqs=16",
+        ),
         (
             {"max_num_batched_tokens": 65, "max_num_active_seqs": 2},
-            "max_num_batched_tokens >= 66",
+            "max_num_batched_tokens >= 66.*max_num_active_seqs=2",
         ),
         (
             {
