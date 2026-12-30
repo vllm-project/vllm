@@ -41,3 +41,27 @@ def test_torchtpu_usage(monkeypatch, tmp_path, missing):
     assert data["gpu_type"] == ("TPU" if missing == "name" else "TPU v6e")
     assert data["gpu_count"] == (None if missing == "count" else 4)
     assert data["cuda_runtime"] == "vllm_torchtpu"
+
+
+def test_one_usage_report_per_engine(monkeypatch):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import ParallelConfig
+    from vllm.v1.utils import report_usage_stats
+
+    parallel = ParallelConfig(
+        tensor_parallel_size=2,
+        pipeline_parallel_size=2,
+        distributed_executor_backend="mp",
+    )
+    config = create_test_vllm_config(parallel_config=parallel)
+    monkeypatch.setattr(usage_lib, "_USAGE_STATS_ENABLED", True)
+    with patch("vllm.usage.usage_lib.Thread") as reporter:
+        for rank in range(parallel.world_size):
+            config.parallel_config.rank = rank
+            report_usage_stats(config)
+            assert reporter.call_count == 1
+
+    # The one reporting worker still describes the full engine.
+    _, _, fields = reporter.call_args.kwargs["args"]
+    assert fields["tensor_parallel_size"] == 2
+    assert fields["pipeline_parallel_size"] == 2

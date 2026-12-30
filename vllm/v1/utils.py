@@ -823,8 +823,8 @@ def _shutdown_processes_and_cleanup_listeners(
 def report_usage_stats(
     vllm_config, usage_context: UsageContext = UsageContext.ENGINE_CONTEXT
 ) -> None:
-    """Report usage statistics if enabled."""
-    if not is_usage_stats_enabled():
+    """Only rank zero reports the parallel configuration of each engine."""
+    if not is_usage_stats_enabled() or vllm_config.parallel_config.rank != 0:
         return
 
     from vllm.model_executor.model_loader import get_architecture_class_name

@@ -20,6 +20,7 @@ steps:
   - vllm/triton_utils/
   - vllm/usage/
   - vllm/utils/
+  - vllm/v1/utils.py
   - tests/engine
   - tests/test_sequence
   - tests/test_config
