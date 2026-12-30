@@ -12,6 +12,12 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+## Prefix cache reset events
+
+To receive KV cache events from `vllm serve`, enable `enable_kv_cache_events` in `--kv-events-config` and configure the event publisher. KV cache events are disabled by default.
+
+A successful local prefix cache reset queues an `AllBlocksCleared` event for publication during the reset, even when the engine is idle. If [`POST /reset_prefix_cache`](../serving/online_serving/README.md#cache-management-apis) also requests an external cache reset, a connector failure still lets the successful local reset publish its clear event. The API reports the combined result or the reset error.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
