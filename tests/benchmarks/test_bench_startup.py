@@ -72,10 +72,13 @@ def test_engine_startup_reports_large_child_error(monkeypatch, tmp_path):
     assert str(exc_info.value) == "Subprocess failed: " + "startup error " * 40_000
 
 
+_RELEASE_DEADLINE_S = 20
+
+
 def _exit_with_forked_worker(_engine_args, _result, *, release, exiting):
     # The forked worker retains any IPC descriptors inherited from the child.
     if os.fork() == 0:
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + _RELEASE_DEADLINE_S
         while not release.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         os._exit(0)
@@ -97,7 +100,7 @@ def test_engine_startup_reports_exit_with_forked_worker(monkeypatch, tmp_path):
             RuntimeError, match="Subprocess did not return a result"
         ) as exc:
             startup._run_engine_startup_iteration(EngineArgs(model=str(tmp_path)))
-        assert time.monotonic() - float(exiting.read_text()) < 10
+        assert time.monotonic() - float(exiting.read_text()) < _RELEASE_DEADLINE_S / 2
         assert "exit code 9" in str(exc.value)
     finally:
         release.touch()
