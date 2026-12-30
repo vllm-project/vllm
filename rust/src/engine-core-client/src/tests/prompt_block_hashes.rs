@@ -40,6 +40,7 @@ fn lora_request(lora_name: &str, lora_path: &str) -> LoraRequest {
         base_model_name: None,
         load_inplace: false,
         is_3d_lora_weight: false,
+        lora_version: None,
     }
 }
 
@@ -70,6 +71,7 @@ struct VectorCase {
 struct VectorLora {
     name: String,
     path: String,
+    version: Option<String>,
 }
 
 /// Plain, LoRA, cache-salt and lookahead requests at several block sizes,
@@ -84,7 +86,10 @@ fn prompt_block_hashes_match_python_engine() {
     assert!(!vectors.cases.is_empty());
     for case in vectors.cases {
         let request = EngineCoreRequest {
-            lora_request: case.lora.map(|lora| lora_request(&lora.name, &lora.path)),
+            lora_request: case.lora.map(|lora| LoraRequest {
+                lora_version: lora.version,
+                ..lora_request(&lora.name, &lora.path)
+            }),
             cache_salt: case.cache_salt,
             ..request(case.prompt_token_ids)
         };
