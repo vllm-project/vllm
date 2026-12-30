@@ -18,7 +18,7 @@ from vllm.benchmarks.forward.kv_init import touched_kv_views, zero_kv_blocks
 from vllm.benchmarks.forward.main import run_case
 from vllm.benchmarks.forward.profile import summarize
 from vllm.benchmarks.forward.routing import RoutingFixture, zipf_topk_ids
-from vllm.benchmarks.forward.shapes import jitter_kv_lens, parse_case
+from vllm.benchmarks.forward.shapes import jitter_kv_lens, load_cases, parse_case
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.mla.cpu_mla import CPUMLABackend
@@ -558,6 +558,63 @@ def test_build_batch_layout():
     )
     assert with_drafts.group_block_ranges == [[(1, 12)], [(12, 53)]]
     assert with_drafts.expected == batch.expected
+
+
+def test_zero_count_in_mixed_case(tmp_path):
+    """Reject a zero multiplier before loading a model or dropping the group."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.cli.main",
+            "bench",
+            "forward",
+            "--model",
+            str(tmp_path),
+            "--case",
+            "mix=8,0*4@64:3",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode != 0
+    assert "Case 'mix': request count must be a positive integer, got 0" in (
+        result.stdout + result.stderr
+    )
+
+
+@pytest.mark.parametrize("count", [-1, 0, False, True, 1.5, "2", None])
+def test_invalid_shape_count(tmp_path, count):
+    path = tmp_path / "cases.json"
+    req = {"query_len": 4, "kv_len": 64}
+    case = {"name": "mix", "requests": [req, {**req, "count": count}]}
+    path.write_text(json.dumps({"cases": [case]}))
+    with pytest.raises(
+        ValueError, match="Case 'mix': request count must be a positive integer"
+    ):
+        load_cases(str(path))
+
+
+def test_empty_shape(tmp_path):
+    path = tmp_path / "cases.yaml"
+    path.write_text("cases: [{name: empty, requests: []}]")
+    with pytest.raises(ValueError, match="Case 'empty' needs at least one request"):
+        load_cases(str(path))
+
+
+def test_shape_counts_match_cli(tmp_path):
+    path = tmp_path / "cases.yaml"
+    path.write_text(
+        "cases:\n"
+        "  - name: mix\n"
+        "    requests:\n"
+        "      - {query_len: 8, kv_len: 8}\n"
+        "      - {query_len: 1, kv_len: 64, count: 2}\n"
+    )
+    (case,) = load_cases(str(path))
+    assert [r.query_len for r in case.requests] == [8, 1, 1]
+    assert case == parse_case("mix=8,2*1@64")
 
 
 def test_jitter_kv_lens():

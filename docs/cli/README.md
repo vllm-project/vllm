@@ -151,6 +151,11 @@ states and the attention blocks it can overwrite, including packed KV layouts.
 The snapshots consume extra GPU memory, but their restoration is outside the
 measured forward interval.
 
+Each case must contain at least one request. Use a positive integer for
+`N` in `--case` or `count` in a JSON or YAML `--shapes` file. Omitting the
+count creates one request. To skip a request group, omit the group instead
+of setting its count to zero.
+
 PCP uses `--prefill-context-parallel-size` with the model runner's supported
 MLA models. Cases describe the global batch per DP rank, before PCP splits it;
 `num_local_tokens`, `num_tokens_after_padding`, and `batch_order` in each rank's
