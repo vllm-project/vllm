@@ -19,7 +19,7 @@ def _rows(unit):
 
 
 class _Tower:
-    """What ``_forward_in_slices`` reads from the tower."""
+    """What `_forward_in_slices` reads from the tower."""
 
     def __init__(self):
         self.patch_embed = SimpleNamespace(temporal_patch_size=T)

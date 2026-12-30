@@ -606,11 +606,11 @@ class Glm5NextVisionTransformer(nn.Module):
         grid_thw: torch.Tensor | list[list[int]],
         max_patches: int,
     ) -> torch.Tensor:
-        """Run the groups of an item in slices of at most ``max_patches`` rows.
+        """Run the groups of an item in slices of at most `max_patches` rows.
 
-        The unit is one temporal group of an item: the ``t`` temporal groups of
-        an item (t, h, w) are ``t`` sequences of h x w patch rows in the
-        attention (``cu_seqlens``), and the merger joins the patches of one
+        The unit is one temporal group of an item: the `t` temporal groups of
+        an item (t, h, w) are `t` sequences of h x w patch rows in the
+        attention (`cu_seqlens`), and the merger joins the patches of one
         frame. So an item is cut between its temporal groups and never inside
         one. A temporal group alone over the limit runs in one forward.
         """
