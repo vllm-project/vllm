@@ -19,6 +19,14 @@ _MAX_POS_EMBED_CACHE_BYTES = 16 * 1024 * 1024  # 16 MiB per module instance
 _POS_EMBED_CACHE_ALIGN_BYTES = 256
 
 
+def _weight_id(weight: torch.Tensor) -> tuple[int, int, torch.dtype]:
+    """Cache key of a weight. Inference tensors have no version counter; an
+    in-place update of one is only seen after `refresh`, which every load and
+    reload path calls."""
+    version = -1 if weight.is_inference() else weight._version
+    return (weight.data_ptr(), version, weight.dtype)
+
+
 @PluggableLayer.register("interpolated_pos_embed")
 class InterpolatedPosEmbed(PluggableLayer):
     """Parameter-free layer for cached 2-D positional embedding interpolation."""
@@ -125,7 +133,7 @@ class InterpolatedPosEmbed(PluggableLayer):
             else (1, tgt[0] * tgt[1] + self.num_prefix_tokens, weight.size(-1))
         )
         if self._buffer.device == weight.device:
-            weight_id = (weight.data_ptr(), weight._version, weight.dtype)
+            weight_id = _weight_id(weight)
             if (
                 self._weight_id == weight_id
                 and (cached := self._entries.get(tgt)) is not None
@@ -179,7 +187,7 @@ class InterpolatedPosEmbed(PluggableLayer):
                 continue
             self._compute(cached, weight, tgt, src)
         if self._entries:
-            self._weight_id = (weight.data_ptr(), weight._version, weight.dtype)
+            self._weight_id = _weight_id(weight)
         else:
             self._offset = 0
             self._weight_id = None
