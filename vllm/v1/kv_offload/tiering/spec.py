@@ -262,8 +262,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     "Number of requests with a failed promotion, labeled by "
                     "reason: no_space if the primary tier had no space for it, "
                     "transfer_error if its transfer failed. A request counts "
-                    "once per reason, and so does each lookup or fetch of a "
-                    "P2P peer."
+                    "once per reason, and so does each fetch of a P2P peer."
                 ),
                 labelnames=("reason",),
             )

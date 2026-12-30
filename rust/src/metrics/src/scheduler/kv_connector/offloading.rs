@@ -372,7 +372,7 @@ const DEFINITIONS: &[Definition] = &[
         name: "vllm:kv_offload_tiering_promotion_failed_requests",
         help: "Number of requests with a failed promotion, labeled by reason: no_space if the \
                primary tier had no space for it, transfer_error if its transfer failed. A request \
-               counts once per reason, and so does each lookup or fetch of a P2P peer",
+               counts once per reason, and so does each fetch of a P2P peer",
         labels: &["reason"],
         kind: Kind::Counter,
     },

@@ -174,13 +174,8 @@ class TieringMetricsTracker:
             assert state.active_cascade_count > 0
             state.active_cascade_count -= 1
 
-        if (
-            transfer_job.is_promotion
-            and not result.success
-            and (transfer_job.is_materialized() or transfer_job.is_pending_alloc)
-        ):
-            # Neither cancelled nor short of space, which counted already.
-            self._count_promotion_failure(transfer_job.req_context, TRANSFER_ERROR)
+        if transfer_job.is_promotion and not result.success:
+            self.on_promotion_transfer_failure(transfer_job)
 
         if not transfer_job.is_materialized():
             # Job not materialized. No further stats to update
@@ -228,6 +223,12 @@ class TieringMetricsTracker:
             TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES
         )
         self.on_promotion_without_space(req_context)
+
+    def on_promotion_transfer_failure(self, transfer_job: TieringTransferJob) -> None:
+        """Count a promotion that failed, unless it was cancelled or had no
+        space, which counted already."""
+        if transfer_job.is_materialized() or transfer_job.is_pending_alloc:
+            self._count_promotion_failure(transfer_job.req_context, TRANSFER_ERROR)
 
     def _count_promotion_failure(self, req_context: ReqContext, reason: str) -> None:
         """Count the request once per reason. A caller may ask again for fewer

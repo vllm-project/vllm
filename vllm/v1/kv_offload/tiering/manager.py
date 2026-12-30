@@ -1710,6 +1710,7 @@ class TieringOffloadingManager(OffloadingManager):
                     )
                 if popped is not None:
                     self._metrics.on_job_unregistered(popped)
+                    self._metrics.on_promotion_transfer_failure(job_metadata)
                     self._maybe_update_plan_sources(popped, job_metadata.requested_keys)
                 # Drop this batch: its keys are no longer in flight, so the
                 # request reports them missing and recomputes instead of
