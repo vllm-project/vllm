@@ -1,10 +1,10 @@
 # DeepSeek-V4.1 specialized decode (NVIDIA)
 
-A decode executor for small decode batches of DeepSeek-V4.1 on GB300, enabled
-with `--additional-config '{"decode_backend": "latency_specialized"}'` (the
-default, `auto`, keeps the stock decode). With it off, the model runs exactly as
-without this package. One executor runs the target model and another the
-DSpark draft model, on the target's kernels and streams.
+A decode executor for small decode batches of DeepSeek-V4.1 on B200 and GB300,
+enabled with `--additional-config '{"decode_backend": "latency_specialized"}'`
+(the default, `auto`, keeps the stock decode). With it off, the model runs
+exactly as without this package. One executor runs the target model and another
+the DSpark draft model, on the target's kernels and streams.
 
 ## Scope
 
@@ -12,7 +12,7 @@ DSpark draft model, on the target's kernels and streams.
 target model is built. Any deployment other than the one below raises at
 startup on every TP rank with the missing requirements:
 
-- GPU: GB300 (SM103).
+- GPU: B200 or GB300 (SM100 or SM103).
 - Parallelism: TP=4; no pipeline, data, expert or context parallelism, no
   micro-batching.
 - Speculative decoding: DSpark, without adaptive verification.
@@ -112,9 +112,9 @@ graph.
 | The whole Markov chain in one cooperative kernel per rank, the Markov head sharded by vocabulary over the TP ranks (`sampling/sharded_markov.py`) | the same, at up to 8 request rows (4 at 8 ranks) |
 | Aux hidden-state means on the mHC side stream | all executor steps |
 | Routed experts on CuTe DSL routing and `tcgen05` GEMM kernels (`moe/routed_expert_gemm.py`); the persistent GEMMs leave `RESERVED_SMS` SMs to the shared expert, and GEMM1 lets GEMM2 launch after `GEMM1_TRIGGER_K_TILE` k tiles | 1-192 rows; the DSpark draft's, with a finalize kernel, 1-8 rows |
-| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's low-latency CuTe DSL MXFP8 GEMM with pinned tactics | 1-8 rows |
-| `fused_wqa_wkv`, `wq_b` and `wo_b` on the low-latency GEMM with a 16-, 32- or 48-row activation tile where its shape has a wide tactic, else on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics | 9-48 rows |
-| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics instead of per-start autotuning | 49-384 rows |
+| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's low-latency CuTe DSL MXFP8 GEMM with pinned tactics | 1-8 rows; the tactics pinned on SM103 only |
+| `fused_wqa_wkv`, `wq_b` and `wo_b` on the low-latency GEMM with a 16-, 32- or 48-row activation tile where its shape has a wide tactic, else on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics | 9-48 rows on SM103; elsewhere the stock layer |
+| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics instead of per-start autotuning | 49-384 rows on SM103; elsewhere the stock layer |
 | Compressor, indexer-weight and indexer `wk` projections on a low-batch BF16 GEMM; the index key store reads `wk`'s FP32 output | 1-8 rows |
 | `wo_b` stores its output into the fused kernel's mailbox, which then only collects | 1-8 rows |
 | The decode Q/KV norm and the fused `wo_a` trigger their PDL dependents (`wq_b`, `wo_b`) early, as those load their weights before their own wait | 1-48 rows |
