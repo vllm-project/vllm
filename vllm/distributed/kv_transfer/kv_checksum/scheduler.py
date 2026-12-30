@@ -13,7 +13,7 @@ send them in their own messages. A consumer uses the checksums in its
 request's kv_transfer_params, or those its connector received with the load.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -46,7 +46,6 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
@@ -405,21 +404,18 @@ class KVChecksumScheduler:
         running-state slot, the one connectors transfer, at position 0.
         """
         groups: dict[int, tuple[int, list[int]]] = {}
+        ids = blocks.get_block_ids()
         for group_id, (group, block_size) in self._groups.items():
             params = group.manager_config.params
             if isinstance(params, MambaManager.Params):
-                block_ids = [
-                    b.block_id for b in blocks.blocks[group_id] if not b.is_null
-                ]
+                block_ids = [bid for bid in ids[group_id] if bid != 0]
                 if state := clip_ssm_state_blocks(
                     block_ids, params.num_speculative_blocks
                 ):
                     groups[group_id] = (0, state)
                 continue
             first = start_token // block_size
-            run = _non_null_run(
-                blocks.blocks[group_id], first, cdiv(end_token, block_size)
-            )
+            run = _non_null_run(ids[group_id], first, cdiv(end_token, block_size))
             if run is None:
                 continue
             start, block_ids = run
@@ -613,17 +609,14 @@ class KVChecksumScheduler:
 
 
 def _non_null_run(
-    blocks: Sequence["KVCacheBlock"], first: int, end: int
+    blocks: list[int], first: int, end: int
 ) -> tuple[int, list[int]] | None:
     """The position and ids of the non-null blocks in `blocks[first:end]`,
     if they are consecutive and any."""
-    block_ids = [block.block_id for block in blocks[first:end]]
-    nulls = [block.is_null for block in blocks[first:end]]
-    try:
-        offset = nulls.index(False)
-    except ValueError:
-        return None
-    return None if any(nulls[offset:]) else (first + offset, block_ids[offset:])
+    while first < end and first < len(blocks) and blocks[first] == 0:
+        first += 1
+    ids = blocks[first:end]
+    return (first, ids) if ids and 0 not in ids else None
 
 
 def _chunk_sums(
