@@ -84,8 +84,10 @@ from vllm.model_executor.models.whisper import ISO639_1_SUPPORTED_LANGS
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     AudioItem,
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
+    MultiModalFlatField,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
@@ -437,6 +439,90 @@ class Qwen3ASRMultiModalProcessor(
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
         return _qwen3asr_field_config(hf_inputs)
+
+    def validate_preprocessed_item(
+        self,
+        modality: str,
+        item: MultiModalKwargsItem,
+        *,
+        placeholder_length: int,
+        metadata_only: bool,
+        allow_metadata_only: bool,
+    ) -> None:
+        super().validate_preprocessed_item(
+            modality,
+            item,
+            placeholder_length=placeholder_length,
+            metadata_only=metadata_only,
+            allow_metadata_only=allow_metadata_only,
+        )
+        if modality != "audio":
+            return
+
+        if metadata_only and allow_metadata_only and "input_audio_features" not in item:
+            return
+
+        features_elem = item.get("input_audio_features")
+        lengths_elem = item.get("audio_feature_lengths")
+        if features_elem is None or lengths_elem is None:
+            raise ValueError(
+                "Audio features require input_audio_features and audio_feature_lengths"
+            )
+
+        if (
+            not isinstance(lengths_elem.field, MultiModalBatchedField)
+            or not isinstance(lengths := lengths_elem.data, torch.Tensor)
+            or lengths.shape != ()
+            or lengths.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError(
+                "audio_feature_lengths must be a batched scalar integer tensor"
+            )
+
+        feature_length = int(lengths.item())
+        if feature_length <= 0:
+            raise ValueError("audio_feature_lengths must be positive")
+
+        expected_embeds = int(
+            _get_feat_extract_output_lengths(
+                torch.tensor(feature_length, dtype=torch.int64)
+            ).item()
+        )
+        if placeholder_length != expected_embeds:
+            raise ValueError(
+                "audio_feature_lengths does not match the audio placeholder length"
+            )
+
+        if (
+            not isinstance(features := features_elem.data, torch.Tensor)
+            or features.ndim != 2
+            or not torch.is_floating_point(features)
+        ):
+            raise ValueError("input_audio_features must be a 2D floating-point tensor")
+
+        expected_mel_bins = self.info.get_hf_config().audio_config.num_mel_bins
+        if features.shape[0] != expected_mel_bins:
+            raise ValueError(
+                f"input_audio_features must have {expected_mel_bins} mel bins"
+            )
+
+        if isinstance(features_elem.field, MultiModalFlatField):
+            if features_elem.field.dim != 1:
+                raise ValueError("Flat input_audio_features must use dim=1")
+            if features.shape[1] != feature_length:
+                raise ValueError(
+                    "input_audio_features length must match audio_feature_lengths"
+                )
+        elif isinstance(features_elem.field, MultiModalBatchedField):
+            if features.shape[1] < feature_length:
+                raise ValueError(
+                    "input_audio_features padded length must cover "
+                    "audio_feature_lengths"
+                )
+        else:
+            raise ValueError(
+                "input_audio_features must use a flat (dim=1) or batched field"
+            )
 
     def _get_prompt_updates(
         self,
