@@ -70,6 +70,7 @@ from .ops.qsa_flashinfer import (
 )
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_nvfp4 import (
+    has_flashinfer_cake_qsa_nvfp4,
     qsa_nvfp4_paged_attention,
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
@@ -247,8 +248,12 @@ class Qwen4ExpQSAImpl(
 
     @property
     def use_nvfp4_triton(self) -> bool:
-        """NVFP4 attends with Triton on SM11x-12x."""
-        return self.is_nvfp4 and current_platform.has_device_capability(110)
+        """NVFP4 attends with Triton on SM11x-12x unless FlashInfer cake_qsa_nvfp4 supports this GPU."""
+        return (
+            self.is_nvfp4
+            and current_platform.has_device_capability(110)
+            and not has_flashinfer_cake_qsa_nvfp4()
+        )
 
     def max_splitk_partial_rows(
         self, max_rows: int, block_topk: int, compress_ratio: int

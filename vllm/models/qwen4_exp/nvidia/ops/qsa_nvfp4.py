@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+import os
+
 import torch
 
 from vllm.logger import init_logger
@@ -453,6 +455,24 @@ def expand_qsa_block_indices(
     )
 
 
+@lru_cache(maxsize=1)
+def has_flashinfer_cake_qsa_nvfp4() -> bool:
+    """Return True when FlashInfer's cake_qsa_nvfp4 backend supports this SM12x GPU."""
+    override = os.environ.get("VLLM_QWEN4_NVFP4_BACKEND", "auto").lower()
+    if override == "triton":
+        return False
+    cap = current_platform.get_device_capability()
+    if cap is None or cap.major != 12:
+        return False
+    try:
+        from flashinfer.experimental.cake_qsa_nvfp4.cake_jit import (
+            arch_for_capability,
+        )
+    except ImportError:
+        return False
+    return arch_for_capability((cap.major, cap.minor)) is not None
+
+
 def qsa_nvfp4_paged_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -495,7 +515,7 @@ def qsa_nvfp4_paged_attention(
         output_gate=gate.reshape_as(q).contiguous(),
         k_sf=k[..., data_dim:].view(torch.float8_e4m3fn),
         v_sf=v[..., data_dim:].view(torch.float8_e4m3fn),
-        backend="default",
+        backend="cake" if has_flashinfer_cake_qsa_nvfp4() else "default",
     )
 
 
@@ -648,6 +668,7 @@ __all__ = [
     "QSAPrimTSMetadata",
     "build_qsa_nvfp4_primts_metadata",
     "qsa_nvfp4_max_workspace_size",
+    "has_flashinfer_cake_qsa_nvfp4",
     "qsa_nvfp4_paged_attention",
     "qsa_nvfp4_primts_attention",
     "qsa_nvfp4_workspace_size",
