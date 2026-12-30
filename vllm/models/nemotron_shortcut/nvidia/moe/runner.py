@@ -173,6 +173,9 @@ class NemotronShortcutMoERunner(MoERunner):
         if self.moe_config.is_sequence_parallel:
             raise NotImplementedError("staged MoE does not support sequence parallel")
         self.early_experts = False
+        # Join before the mixer op in full graphs too: NVFP4 KV compaction
+        # races with concurrent kernels before FlashInfer#11237.
+        self.joins_in_full_graph = False
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
@@ -243,7 +246,8 @@ class NemotronShortcutMoERunner(MoERunner):
     def receive_staged(
         self, dispatch: StagedDispatch, projections: Sequence[torch.Tensor]
     ) -> StagedDispatch:
-        """Wait for the dispatch unless a full CUDA graph is being captured.
+        """Wait for the dispatch unless a full CUDA graph is being captured
+        (and `joins_in_full_graph` is off).
 
         Callers place this after `projections` and before the op that ends a
         piecewise graph piece (an attention or GDP op), so the dispatch still
@@ -441,7 +445,9 @@ class NemotronShortcutMoERunner(MoERunner):
         routed = self._routed[self._slot]
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
-        if routed.dispatch_pending and not _capturing_full_graph():
+        if routed.dispatch_pending and (
+            self.joins_in_full_graph or not _capturing_full_graph()
+        ):
             current_stream().wait_event(self._dispatch_done)
             routed.dispatch_pending = False
 
