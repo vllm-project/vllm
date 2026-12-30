@@ -5055,6 +5055,39 @@ def test_concurrent_promotions_keep_resident_prefix(
     assert primary.lookup([resident[0], second], b) == [LookupResult.HIT] * 2
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_promotion_evicts_pending_resident_when_no_other_chunk_is_idle(
+    manager_lock, policy, request
+):
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=4, mmap_region=None, cache_policy=policy
+    )
+    tier = ExampleSecondaryTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="example",
+    )
+    mgr = TieringOffloadingManager(manager_lock, primary, [tier])
+    request.addfinalizer(mgr.shutdown)
+    first, second = to_keys([4, 5])
+    tier.chunks.update({first: True, second: True})
+
+    a, b, c = ReqContext("a"), ReqContext("b"), ReqContext("c")
+    for ctx in (a, b, c):
+        mgr.on_new_request(ctx)
+    resident = to_keys(range(4))
+    assert primary.prepare_write(resident, {}, a) is not None
+    primary.complete_write(resident, {}, a)
+    assert mgr.commit_hits([first], [16], a) is not None
+    assert mgr.commit_hits([resident[0], second], [16, 32], b) is not None
+    assert mgr.commit_hits(resident[1:], [16, 32, 48], c) is not None
+    mgr.prepare_load(resident[1:], [16, 32, 48], c)
+    for _ in range(2):
+        mgr.on_schedule_end(ScheduleEndContext((), (), ()))
+
+    assert primary.lookup([first], a) == [LookupResult.HIT]
+
+
 def test_promotion_preserves_prefix_under_pressure():
     """A promotion must rank the tail for eviction before the head."""
     mgr, sec = _make_hint_tiering(2)
