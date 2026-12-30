@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
     ReqContext,
+    StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -154,6 +155,8 @@ def benchmark(
                 manager.on_new_request(ctx)
                 elapsed = _measure(manager, scenario, keys, positions, ctx)
                 manager.on_request_finished(ctx)
+                # Drain per-key metrics outside the timed region on every iteration.
+                manager.on_step_end(StepEndContext())
             if i >= warmup:
                 samples.append(elapsed / 1000)
     finally:
@@ -185,13 +188,13 @@ def main() -> None:
     scenarios = args.scenarios or supported
     if not set(scenarios).issubset(supported):
         parser.error("secondary and mixed hits require --manager tiering")
+    if 1 in args.num_keys and any(s.endswith("-mixed") for s in args.scenarios or ()):
+        parser.error("mixed scenarios require at least two keys")
 
     rows = []
     for scenario in scenarios:
         for n in args.num_keys:
             if n == 1 and scenario.endswith("-mixed"):
-                if args.scenarios:
-                    parser.error("mixed scenarios require at least two keys")
                 continue
             median, p95 = benchmark(
                 args.manager, scenario, n, args.warmup, args.num_iterations
