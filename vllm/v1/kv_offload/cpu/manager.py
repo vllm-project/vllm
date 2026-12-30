@@ -596,50 +596,21 @@ class CPUOffloadingManager(OffloadingManager):
         drain: bool = False,
         request_level: bool = False,
     ) -> PrepareStoreOutput | None:
+        """`request_level` is not part of the base contract. The tiering
+        manager sets it when a tier needs every chunk of the request, so the
+        offer passes the store threshold. A preemption spill passes it too:
+        the request loads its own KV on resume.
+        """
         return self._prepare_store(
             keys,
             key_positions(keys, positions),
             req_context,
-            declined_keys=self._decline_stores(
-                keys, req_context, trigger, request_level
-            ),
             allow_partial=True,
             record_stored=True,
             drain=drain,
+            apply_threshold=trigger is not StoreTrigger.ON_PREEMPTION
+            and not request_level,
         )
-
-    def _decline_stores(
-        self,
-        keys: Sequence[OffloadKey],
-        req_context: ReqContext,
-        trigger: StoreTrigger,
-        request_level: bool,
-    ) -> Collection[OffloadKey]:
-        """The offered keys that may not be stored.
-
-        A resident chunk is a request reuse even if its tracker entry was aged
-        out, so the threshold applies only to new store candidates. A
-        preemption spill passes it: the request loads its own KV on resume. A
-        request-level store passes it: its tier needs every chunk.
-        """
-        if self.counts is None:
-            return ()
-        state = self._get_request_cache_access(req_context)
-        self._record_accesses(keys, state.counted_keys)
-        declined_keys: set[OffloadKey] = set()
-        for key in keys:
-            if (
-                trigger is StoreTrigger.ON_PREEMPTION
-                or request_level
-                or self.counts.get(key, 0) >= self.store_threshold
-                or self._policy.get(key) is not None
-            ):
-                continue
-            declined_keys.add(key)
-            if key not in state.counted_keys:
-                self.stores_skipped_in_current_batch += 1
-        state.counted_keys.update(keys)
-        return declined_keys
 
     def _prepare_store(
         self,
@@ -647,11 +618,11 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
         *,
-        declined_keys: Collection[OffloadKey],
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
         extra_protected: Iterable[OffloadKey] = (),
+        apply_threshold: bool = False,
     ) -> PrepareStoreOutput | None:
         if not isinstance(keys, list):
             keys = list(keys)
@@ -660,6 +631,11 @@ class CPUOffloadingManager(OffloadingManager):
         if self._retention.has_leases:
             self._retention.sweep_expired()
         state = self._get_request_cache_access(req_context)
+        if apply_threshold and self.counts is not None:
+            self._record_accesses(keys, state.counted_keys)
+        # Partition the original offer before admission filtering. Ready
+        # resident chunks are request reuses even if their tracker entry was
+        # aged out; the threshold applies only to new store candidates.
         policy_get = self._policy.get
         keys_to_store: list[OffloadKey] = []
         ready_existing_keys: list[OffloadKey] = []
@@ -670,8 +646,7 @@ class CPUOffloadingManager(OffloadingManager):
         for key in keys:
             chunk = policy_get(key)
             if chunk is None:
-                if key not in declined_keys:
-                    keys_to_store.append(key)
+                keys_to_store.append(key)
             elif chunk.invalidated:
                 has_invalidated = True
                 continue
@@ -686,6 +661,16 @@ class CPUOffloadingManager(OffloadingManager):
                         evictable_existing_slots += chunk.num_slots
             else:
                 pending_existing_keys.append(key)
+
+        if apply_threshold and self.counts is not None:
+            admitted_keys: list[OffloadKey] = []
+            for key in keys_to_store:
+                if self.counts.get(key, 0) >= self.store_threshold:
+                    admitted_keys.append(key)
+                elif key not in state.counted_keys:
+                    self.stores_skipped_in_current_batch += 1
+            keys_to_store = admitted_keys
+            state.counted_keys.update(keys)
 
         policy = self._policy
         if keys_to_store:

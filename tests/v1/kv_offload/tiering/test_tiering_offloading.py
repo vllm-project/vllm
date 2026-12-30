@@ -5478,6 +5478,24 @@ def test_store_threshold_admits_a_request_level_store(monkeypatch, trigger):
     assert [list(job.keys) for job in sec.submitted_stores] == [keys[:1], keys[1:]]
 
 
+def test_store_threshold_declines_when_no_request_level_tier_takes_stores(
+    monkeypatch,
+):
+    mgr, sec = _make_hint_tiering(2, store_threshold=2)
+    monkeypatch.setattr(
+        sec,
+        "on_new_request",
+        lambda req_context: SecondaryTierRequestContext(
+            policy=OffloadPolicy.REQUEST_LEVEL, receives_stores=False
+        ),
+    )
+    ctx = ReqContext("producer")
+    assert mgr.on_new_request(ctx).policy is OffloadPolicy.CHUNK_LEVEL
+    output = mgr.prepare_store(to_keys([1]), [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert output is not None
+    assert output.keys_to_store == []
+
+
 def test_shrinking_plan_drops_cancelled_promotion_positions():
     mgr, sec = _make_hint_tiering(2)
     head, tail = to_keys([1, 2])

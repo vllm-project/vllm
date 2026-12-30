@@ -309,11 +309,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         keys in `extra_protected`, unless the write would fail without them.
         """
         return self._prepare_store(
-            keys,
-            positions,
-            req_context,
-            declined_keys=(),
-            extra_protected=extra_protected,
+            keys, positions, req_context, extra_protected=extra_protected
         )
 
     def complete_write(
@@ -1891,17 +1887,13 @@ class TieringOffloadingManager(OffloadingManager):
                 and tier.access_mode.can_write
                 for tier_idx, tier in enumerate(self.secondary_tiers)
             )
-        request_level_tiers = state.request_level_tiers
         primary_result = self.primary_tier.prepare_store(
             keys,
             positions,
             req_context,
             trigger=trigger,
             drain=drain,
-            request_level=any(
-                self.secondary_tiers[tier_idx].access_mode.can_write
-                for tier_idx in request_level_tiers or ()
-            ),
+            request_level=bool(state.request_level_tiers),
         )
 
         if primary_result is None:
@@ -1916,6 +1908,7 @@ class TieringOffloadingManager(OffloadingManager):
             )
 
         # Step 3: For request-level tiers, cascade chunks already in primary
+        request_level_tiers = state.request_level_tiers
         if request_level_tiers:
             # Keys to store cascade once stored, and keys to retry when offered
             # again.
@@ -2160,8 +2153,9 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> RequestOffloadingContext:
         """Query each secondary tier for its offload policy preference.
 
-        Returns REQUEST_LEVEL if ANY secondary tier wants request-level.
-        Record request-level and cascade opt-out decisions separately.
+        Returns REQUEST_LEVEL if ANY secondary tier that takes stores wants
+        request-level. Record request-level and cascade opt-out decisions
+        separately.
         """
         state = RequestState(req_context=req_context)
         self._metrics.on_new_request(req_context)
@@ -2173,7 +2167,10 @@ class TieringOffloadingManager(OffloadingManager):
                 if state.skip_cascade_tiers is None:
                     state.skip_cascade_tiers = set()
                 state.skip_cascade_tiers.add(tier_idx)
-            if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
+            elif (
+                tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL
+                and tier.access_mode.can_write
+            ):
                 if state.request_level_tiers is None:
                     state.request_level_tiers = set()
                 state.request_level_tiers.add(tier_idx)
