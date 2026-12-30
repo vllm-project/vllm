@@ -971,7 +971,7 @@ def prefix_cache(monkeypatch):
     monkeypatch.setattr(ptc, "VERIFY_FIRST", 0)  # the test compares every prompt
 
     def make(tokenizer):
-        cache = ptc.PrefixTokenCache.maybe_create(tokenizer)
+        cache = ptc.PrefixTokenCache.maybe_create(tokenizer, 32 << 20)
         assert cache is not None
         return cache
 
@@ -998,13 +998,13 @@ def test_prefix_token_cache_ids_equal_whole_encode(prefix_cache, normalized, thi
     tokenizer = get_deepseek_v41_tokenizer(base)
     cache = prefix_cache(tokenizer)
     encoded: list[int] = []
-    real = cache._backend.encode_batch
+    real = cache._backend.encode_batch_fast
 
     def counting(pieces, **kw):
         encoded.append(sum(len(p) for p in pieces))
         return real(pieces, **kw)
 
-    cache._backend.encode_batch = counting
+    cache._backend.encode_batch_fast = counting
     prompts = []
     for messages in _conversation(5):
         whole = tokenizer.apply_chat_template(messages, thinking=thinking)

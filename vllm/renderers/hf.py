@@ -1249,7 +1249,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         )
 
         if self.tokenizer is not None:
-            self._prefix_token_cache = PrefixTokenCache.maybe_create(self.tokenizer)
+            self._prefix_token_cache = PrefixTokenCache.maybe_create(
+                self.tokenizer, self.model_config.renderer_prefix_token_cache_tokens
+            )
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         # Skip for mock configs

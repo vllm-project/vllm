@@ -8,13 +8,16 @@ import pytest
 from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers
 from transformers import TokenizersBackend
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.renderers import ChatParams
 from vllm.renderers import prefix_token_cache as ptc
 from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.hf import HfRenderer, safe_apply_chat_template
+from vllm.tokenizers import get_tokenizer
 
 SPECIALS = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+CAP = 32 << 20  # the --renderer-prefix-token-cache-tokens default
 
 
 def _tokenizer(rstrip: bool = False) -> TokenizersBackend:
@@ -46,16 +49,16 @@ def _small(monkeypatch):
 
 def test_ids_equal_whole_encode_and_reuse():
     tok = _tokenizer()
-    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    cache = ptc.PrefixTokenCache.maybe_create(tok, CAP)
     assert cache is not None
     encoded = []
-    real = cache._backend.encode_batch
+    real = cache._backend.encode_batch_fast
 
     def counting(pieces, **kw):
         encoded.append(sum(len(p) for p in pieces))
         return real(pieces, **kw)
 
-    cache._backend.encode_batch = counting
+    cache._backend.encode_batch_fast = counting
     texts = _turns(6)
     for text in texts:
         assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
@@ -65,14 +68,25 @@ def test_ids_equal_whole_encode_and_reuse():
         assert n <= len(text) - len(prev) + len("and then</think>answer 0<|im_end|>")
 
 
+def test_cap_zero_turns_the_cache_off():
+    config = create_test_vllm_config(
+        model_config_kwargs={"renderer_prefix_token_cache_tokens": 0},
+        device_config=DeviceConfig(device="cpu"),
+    )
+    renderer = HfRenderer(config, _tokenizer())
+    try:
+        assert renderer._prefix_token_cache is None
+    finally:
+        renderer.shutdown()
+
+
 def test_not_created_for_stripping_added_tokens():
-    assert ptc.PrefixTokenCache.maybe_create(_tokenizer(rstrip=True)) is None
+    assert ptc.PrefixTokenCache.maybe_create(_tokenizer(rstrip=True), CAP) is None
 
 
-def test_eviction_keeps_ids_exact(monkeypatch):
-    monkeypatch.setattr(ptc, "MAX_TOKENS", 2000)
+def test_eviction_keeps_ids_exact():
     tok = _tokenizer()
-    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    cache = ptc.PrefixTokenCache.maybe_create(tok, 2000)
     assert cache is not None
     for text in _turns(8) + _turns(3):
         assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
@@ -81,7 +95,7 @@ def test_eviction_keeps_ids_exact(monkeypatch):
 
 def test_superseded_turn_is_dropped():
     tok = _tokenizer()
-    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    cache = ptc.PrefixTokenCache.maybe_create(tok, CAP)
     assert cache is not None
     a, b = _turns(5), [t.replace("user the", "user an") for t in _turns(5)]
     for x, y in zip(a, b):  # two interleaved conversations
@@ -114,7 +128,7 @@ def _normalized_tokenizer(normalizer=None, specials=SPECIALS) -> TokenizersBacke
 )
 def test_normalized_added_tokens_under_identity_normalizer(normalizer):
     tok = _normalized_tokenizer(normalizer)
-    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    cache = ptc.PrefixTokenCache.maybe_create(tok, CAP)
     assert cache is not None
     for text in _turns(6):
         assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
@@ -123,7 +137,7 @@ def test_normalized_added_tokens_under_identity_normalizer(normalizer):
 
 def test_not_created_for_normalized_tokens_under_a_real_normalizer():
     tok = _normalized_tokenizer(normalizers.Lowercase())
-    assert ptc.PrefixTokenCache.maybe_create(tok) is None
+    assert ptc.PrefixTokenCache.maybe_create(tok, CAP) is None
 
 
 @pytest.mark.parametrize(
@@ -133,7 +147,7 @@ def test_not_created_for_normalized_tokens_under_a_real_normalizer():
 )
 def test_not_created_for_overlapping_normalized_tokens(specials):
     tok = _normalized_tokenizer(specials=specials)
-    assert ptc.PrefixTokenCache.maybe_create(tok) is None
+    assert ptc.PrefixTokenCache.maybe_create(tok, CAP) is None
 
 
 def test_overlap_check():
@@ -169,7 +183,7 @@ def test_metaspace_prepend_scheme(pre_tokenizer, cached):
     "</s>▁foo"), so such a tokenizer gets no cache. "always" treats every
     piece alike."""
     tok = _metaspace_tokenizer(pre_tokenizer)
-    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    cache = ptc.PrefixTokenCache.maybe_create(tok, CAP)
     assert (cache is not None) == cached
     if cache is not None:
         for text in _turns(6):
@@ -260,7 +274,7 @@ def test_hf_chat_template_encode_kwargs_bypass_cache(
     chat skip the cache."""
     tok = _tokenizer()
     tok.sanitize_control_tokens = sanitize_default
-    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    cache = ptc.PrefixTokenCache.maybe_create(tok, CAP)
     assert cache is not None
     for conversation in _conversations(3):
         got = safe_apply_chat_template(
@@ -278,3 +292,69 @@ def test_hf_chat_template_encode_kwargs_bypass_cache(
         )
         assert got == expected
     assert not cache._entries
+
+
+QWEN = "Qwen/Qwen3-0.6B"
+
+
+def _qwen_user(i: int) -> str:
+    # Leading and trailing whitespace, a tab, newlines, digits, CJK and emoji:
+    # pieces a byte-level BPE merges differently when they meet other text.
+    return (
+        f"\n\n  turn {i}:\tdef f(x):\n    return x + {i}   \n\n\n"
+        f"你好，世界 🙂 café {'the and ' * 60}{i}{i}{i}\n"
+    )
+
+
+def test_real_hf_renderer_ids_equal_without_cache(monkeypatch):
+    """A generic `hf`-mode model (Qwen3, its tokenizer and chat template):
+    every turn of a growing conversation renders to the same ids with the cache
+    (reusing the previous turn's) as with it off. Each turn's prompt extends the
+    previous one past its generation prompt ("<|im_start|>assistant\n"), so the
+    cache reuses ids only up to an added token and encodes the rest."""
+    monkeypatch.setattr(ptc, "MIN_CHARS", 1)
+    monkeypatch.setattr(ptc, "VERIFY_FIRST", 0)  # compare the cache path itself
+    tok = get_tokenizer(QWEN)
+    renderers = [
+        HfRenderer(
+            VllmConfig(
+                model_config=ModelConfig(QWEN, renderer_prefix_token_cache_tokens=cap),
+                device_config=DeviceConfig(device="cpu"),
+            ),
+            tok,
+        )
+        for cap in (CAP, 0)
+    ]
+    cache = renderers[0]._prefix_token_cache
+    assert cache is not None and renderers[1]._prefix_token_cache is None
+    encoded: list[int] = []
+    real = cache._backend.encode_batch_fast
+
+    def counting(pieces, **kw):
+        encoded.append(sum(len(p) for p in pieces))
+        return real(pieces, **kw)
+
+    cache._backend.encode_batch_fast = counting
+    params = ChatParams(chat_template_kwargs={"add_generation_prompt": True})
+    try:
+        messages: list[ConversationMessage] = []
+        for i in range(6):
+            messages.append({"role": "user", "content": _qwen_user(i)})
+            cached, plain = (
+                r.render_messages(list(messages), params)[1].get("prompt_token_ids")
+                for r in renderers
+            )
+            assert cached == plain, f"turn {i}"
+            messages.append(
+                {"role": "assistant", "content": f"<think>\nx {i}\n</think>\n\nok {i}"}
+            )
+        assert cache.enabled and len(encoded) == 6
+        # Without reuse the sixth turn would encode about six turns of text.
+        assert encoded[-1] < 2 * encoded[0]
+        # a cached text whose last piece the next text extends mid-word
+        base = "hello wor<|im_end|>\n\n  x"
+        for text in [base, base + "yz world\n\n\n", base + "<|im_end|>abc"]:
+            assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+    finally:
+        for r in renderers:
+            r.shutdown()

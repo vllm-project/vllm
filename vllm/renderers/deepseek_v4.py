@@ -122,7 +122,9 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         super().__init__(config, tokenizer)
         # The next turn of a long conversation reuses this turn's ids.
         if self.tokenizer is not None:
-            self._prefix_token_cache = PrefixTokenCache.maybe_create(self.tokenizer)
+            self._prefix_token_cache = PrefixTokenCache.maybe_create(
+                self.tokenizer, self.model_config.renderer_prefix_token_cache_tokens
+            )
 
     def continues_chat_message(
         self, messages: list[ChatCompletionMessageParam], params: ChatParams

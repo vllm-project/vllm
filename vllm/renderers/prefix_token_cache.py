@@ -21,7 +21,8 @@ added tokens can overlap in a text) and the pre-tokenizer treats every piece the
 same (no Metaspace with `prepend_scheme="first"`), for prompts of at least
 `MIN_CHARS` encoded without special tokens and without offsets. The first
 `VERIFY_FIRST` prompts it serves are also encoded whole and compared; a mismatch
-turns it off for the process.
+turns it off for the process. It keeps at most `--renderer-prefix-token-cache-tokens`
+ids, evicting the least recently used prompts; 0 turns it off.
 """
 
 import array
@@ -37,7 +38,6 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 MIN_CHARS = 16384  # shorter prompts encode in a few ms
-MAX_TOKENS = 32 << 20  # cached ids, 4 bytes each (128 MiB)
 VERIFY_FIRST = 8
 SUPERSEDE_FRACTION = 0.9  # see `encode`: a hit entry reused this much is dropped
 
@@ -83,9 +83,10 @@ def _may_overlap(contents: list[str]) -> bool:
 
 
 class PrefixTokenCache:
-    def __init__(self, backend, pattern: re.Pattern) -> None:
+    def __init__(self, backend, pattern: re.Pattern, max_tokens: int) -> None:
         self._backend = backend  # a private tokenizers.Tokenizer, no truncation
         self._pattern = pattern
+        self._max_tokens = max_tokens  # cached ids, 4 bytes each
         self._lock = threading.Lock()
         self._entries: OrderedDict[int, tuple[array.array, list[bytes]]] = OrderedDict()
         self._by_digest: dict[bytes, tuple[int, int]] = {}
@@ -95,9 +96,11 @@ class PrefixTokenCache:
         self.enabled = True
 
     @classmethod
-    def maybe_create(cls, tokenizer) -> "PrefixTokenCache | None":
-        """A cache for an HF fast tokenizer whose added tokens match the raw
-        text, else None."""
+    def maybe_create(cls, tokenizer, max_tokens: int) -> "PrefixTokenCache | None":
+        """A cache of up to `max_tokens` ids for an HF fast tokenizer whose
+        added tokens match the raw text, else None (also for `max_tokens` 0)."""
+        if max_tokens <= 0:
+            return None
         try:
             from tokenizers import Tokenizer
         except ImportError:
@@ -129,11 +132,13 @@ class PrefixTokenCache:
         own.no_padding()
         pattern = re.compile("|".join(re.escape(c) for c in contents))
         logger.info(
-            "Prefix token cache on for prompts of %d+ characters (%d added tokens)",
+            "Prefix token cache on for prompts of %d+ characters (%d added tokens, "
+            "up to %d cached ids)",
             MIN_CHARS,
             len(contents),
+            max_tokens,
         )
-        return cls(own, pattern)
+        return cls(own, pattern, max_tokens)
 
     def applies(self, text: str) -> bool:
         return self.enabled and len(text) >= MIN_CHARS
@@ -170,7 +175,7 @@ class PrefixTokenCache:
         k = best + 1
         if pieces:
             for enc, end in zip(
-                self._backend.encode_batch(pieces, add_special_tokens=False), ends
+                self._backend.encode_batch_fast(pieces, add_special_tokens=False), ends
             ):
                 ids.extend(enc.ids)
                 while k < len(cuts) and cuts[k] <= end:
@@ -215,7 +220,7 @@ class PrefixTokenCache:
                         del self._by_digest[d]
                 del self._entries[hit_id]
                 self._tokens -= len(old_entry[0])
-            while self._tokens > MAX_TOKENS and len(self._entries) > 1:
+            while self._tokens > self._max_tokens and len(self._entries) > 1:
                 old_id, (old_ids, old_digests) = self._entries.popitem(last=False)
                 self._tokens -= len(old_ids)
                 for d in old_digests:
