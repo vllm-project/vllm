@@ -236,17 +236,19 @@ class SchedulerTransferTable:
         self._loads_to_dispatch.clear()
         return records
 
-    def complete_load(self, mm_hash: str) -> bool:
-        record = self.first_for_hash(mm_hash, (SchedulerTransferState.LOADING,))
-        if record is None:
-            return self.has_state(mm_hash, (SchedulerTransferState.READY,))
+    def complete_load(self, transfer_id: str) -> bool:
+        # Determined by load attempt, not hash, so a late report cannot settle
+        # a newer load of the same image.
+        record = self._records.get(transfer_id)
+        if record is None or record.state is not SchedulerTransferState.LOADING:
+            return False
         self._transition(record, SchedulerTransferState.READY)
         return True
 
-    def fail_load(self, mm_hash: str, now: float) -> bool:
-        record = self.first_for_hash(mm_hash, (SchedulerTransferState.LOADING,))
-        if record is None:
-            return self.has_state(mm_hash, (SchedulerTransferState.FAILED,))
+    def fail_load(self, transfer_id: str, now: float) -> bool:
+        record = self._records.get(transfer_id)
+        if record is None or record.state is not SchedulerTransferState.LOADING:
+            return False
         self._transition(record, SchedulerTransferState.FAILED, now=now)
         return True
 
@@ -298,6 +300,15 @@ class SchedulerTransferTable:
                 record.spec = None
             else:
                 self._transition(record, SchedulerTransferState.EXPIRED, now=now)
+
+    def expire_loaded(self, mm_hash: str, now: float) -> None:
+        """The worker is dropping this hash; no request may count on it."""
+        for record in self.records_for_hash(
+            mm_hash,
+            (SchedulerTransferState.READY, SchedulerTransferState.LOADING),
+        ):
+            self._loads_to_dispatch.pop(record.transfer_id, None)
+            self._transition(record, SchedulerTransferState.EXPIRED, now=now)
 
     def mark_unavailable(self, transfer_id: str, now: float) -> None:
         record = self._records[transfer_id]

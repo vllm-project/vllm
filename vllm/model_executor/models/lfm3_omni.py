@@ -46,6 +46,7 @@ from .lfm3_audio import (
 from .lfm3_vl import (
     Lfm3VlDummyInputsBuilder,
     Lfm3VlForConditionalGeneration,
+    Lfm3VlMultiModalProcessor,
     Lfm3VlProcessingInfo,
 )
 from .qwen2_5_omni_thinker import (
@@ -53,7 +54,7 @@ from .qwen2_5_omni_thinker import (
     may_interleave_audio_video,
     merge_interleaved_embeddings,
 )
-from .qwen3_vl import Qwen3VLMultiModalDataParser, Qwen3VLMultiModalProcessor
+from .qwen3_vl import Qwen3VLMultiModalDataParser
 from .utils import maybe_prefix
 
 
@@ -120,7 +121,7 @@ class _VideoGroups(PromptUpdateDetails):
     group_starts: list[float] = field(default_factory=list)
 
 
-class Lfm3OmniMultiModalProcessor(Qwen3VLMultiModalProcessor):
+class Lfm3OmniMultiModalProcessor(Lfm3VlMultiModalProcessor):
     info: Lfm3OmniProcessingInfo
 
     def _get_mm_fields_config(

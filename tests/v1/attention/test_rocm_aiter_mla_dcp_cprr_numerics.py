@@ -186,11 +186,10 @@ def _restore_parallel_groups():
 
 
 class _PrefillBackendStub:
-    """The base builder does `attention_layer.prefill_backend.clone()`.
+    """Only metadata builder initialization uses this backend in decode tests."""
 
-    prefill_backend is consulted only from the chunked-context prefill path,
-    which a decode-only test never enters.
-    """
+    def get_name(self):
+        return "ROCM_AITER_FA"
 
     def clone(self):
         return self
@@ -199,8 +198,8 @@ class _PrefillBackendStub:
 def _make_ctx_layer(vllm_config, monkeypatch: pytest.MonkeyPatch):
     """Stand-in for the registered attention layer in static_forward_context.
 
-    `MLACommonMetadataBuilder.__init__` reads the MLA dims, `dcp_manager`
-    and `prefill_backend` off this object. `dcp_manager` is the Direct-DCP
+    `MLACommonMetadataBuilder.__init__` reads the MLA dims, `kv_cache_dtype`,
+    `dcp_manager` and `prefill_backend` off this object. `dcp_manager` is the Direct-DCP
     symmetric-memory workspace, used ONLY by the chunked-prefill KV all-gather;
     it is constructed without running __init__ so no peer pointers are exchanged
     and no collective is issued. That is what keeps this test single-process.
@@ -218,6 +217,7 @@ def _make_ctx_layer(vllm_config, monkeypatch: pytest.MonkeyPatch):
         qk_rope_head_dim=QK_ROPE_HEAD_DIM,
         v_head_dim=QK_NOPE_HEAD_DIM,
         dcp_manager=mgr,
+        kv_cache_dtype=vllm_config.cache_config.cache_dtype,
         prefill_backend=_PrefillBackendStub(),
     )
 

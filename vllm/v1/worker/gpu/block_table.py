@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import torch
 
@@ -32,7 +32,7 @@ def make_slot_mappings(
 
 
 class BlockTables:
-    # Set by the elastic EP warmup so KV writes land in the null block.
+    # Set by warmups so their KV writes land in the null block.
     redirect_writes_to_null_block = False
 
     def __init__(
@@ -138,7 +138,7 @@ class BlockTables:
     def append_block_ids(
         self,
         req_index: int,
-        new_block_ids: tuple[list[int], ...],
+        new_block_ids: tuple[Sequence[int], ...],
         overwrite: bool,
     ) -> None:
         for i in range(self.num_kv_cache_groups):
@@ -219,7 +219,7 @@ class BlockTables:
             self.sliding_window_reach,
             self.block_sizes_tensor,
             MASK_SLIDING_WINDOW=mask_sliding_window,
-            BLOCK_SIZE=1024,  # type: ignore
+            BLOCK_SIZE=1024,
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
 
@@ -238,11 +238,6 @@ class BlockTables:
         # Profiling may populate the returned rows with valid block IDs.
         self._num_dirty_rows = num_reqs
         return tuple(block_table[:num_reqs] for block_table in self.input_block_tables)
-
-    def clear_input_block_tables(self) -> None:
-        for block_table in self.input_block_tables:
-            block_table.zero_()
-        self._num_dirty_rows = 0
 
     def compute_slot_mappings(
         self,
@@ -273,7 +268,7 @@ class BlockTables:
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
-            TRITON_BLOCK_SIZE=1024,  # type: ignore
+            TRITON_BLOCK_SIZE=1024,
         )
         return slot_mappings[:, :num_tokens_padded]
 

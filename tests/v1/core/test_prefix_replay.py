@@ -54,6 +54,8 @@ def _replay_scheduler(
     kv_cache_config = KVCacheConfig(
         num_blocks=10000,
         kv_cache_tensors=[],
+        # The float32 and bfloat16 caches make planning require zeroing.
+        needs_kv_cache_zeroing=True,
         kv_cache_groups=[
             new_kv_cache_group(
                 ["full"],
@@ -412,6 +414,24 @@ def test_hit_no_longer_than_window_is_ignored(via_connector):
     assert new_req.num_computed_tokens == 0
     assert new_req.replay_start == 0
     assert out.num_scheduled_tokens[request.request_id] == NUM_PROMPT_TOKENS
+
+
+@pytest.mark.parametrize("num_tokens", [WINDOW + 8, NUM_PROMPT_TOKENS, HIT_TOKENS + 1])
+def test_waiting_prefill_estimate_counts_replay(num_tokens: int):
+    """The backlog estimate of a waiting request with a prefix hit matches what
+    the scheduler then runs: a hit no longer than the window is ignored, a
+    longer one replays its last window, even when only one token is uncached."""
+    scheduler = _replay_scheduler()
+    first, request = create_requests(
+        num_requests=2, num_tokens=num_tokens, same_prompt=True, block_size=BLOCK_SIZE
+    )
+    _prefill(scheduler, first)
+    scheduler.add_request(request)
+
+    estimate = scheduler.prefill_estimator.num_prefill_tokens(request)
+    out = scheduler.schedule()
+    assert estimate == out.num_scheduled_tokens[request.request_id]
+    assert estimate > num_tokens % BLOCK_SIZE
 
 
 @pytest.mark.parametrize("is_async", [True, False])

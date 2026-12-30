@@ -81,6 +81,26 @@ class TestAsyncLookupManager:
         assert mgr.lookup(_key(3), healthy_ctx) is True
         assert mgr.lookup(_key(4), later_ctx) is True
 
+    @pytest.mark.parametrize("num_results", [0, 1, 3])
+    def test_wrong_result_count_raises_on_scheduler_thread(
+        self, num_results: int, monkeypatch: pytest.MonkeyPatch
+    ):
+        mgr = InMemoryLookupManager()
+        monkeypatch.setattr(
+            mgr, "batch_lookup", lambda keys, req_context: iter([True] * num_results)
+        )
+        try:
+            assert mgr.lookup(_key(1), _ctx()) is None
+            assert mgr.lookup(_key(2), _ctx()) is None
+            mgr.flush()
+            assert mgr._results_ready.wait(timeout=5)
+            with pytest.raises(
+                AssertionError, match=f"returned {num_results} results for 2 keys"
+            ):
+                mgr.lookup(_key(1), _ctx())
+        finally:
+            mgr.shutdown()
+
     def test_new_key_returns_none(self):
         mgr = InMemoryLookupManager()
         assert mgr.lookup(_key(1), _ctx()) is None
@@ -199,10 +219,13 @@ class TestAsyncLookupManager:
 
             release_iterator.set()
             group_results = mgr._pending_results.get(timeout=5)
-            assert group_results == [
-                (key_a, mgr._lookup_state[key_a].generation, True),
-                (key_b, mgr._lookup_state[key_b].generation, False),
-            ]
+            assert group_results == (
+                [
+                    (key_a, mgr._lookup_state[key_a].generation),
+                    (key_b, mgr._lookup_state[key_b].generation),
+                ],
+                [True, False],
+            )
             mgr._pending_results.put(group_results)
             mgr.drain_results()
             assert mgr.lookup(key_a, ctx) is True
@@ -241,42 +264,54 @@ class TestAsyncLookupManager:
         assert _key(1) not in mgr._lookup_state
         mgr.shutdown()
 
-    def test_cleanup_reuses_in_flight_probe(self, monkeypatch: pytest.MonkeyPatch):
-        """A replacement request shares the in-flight probe and its verdict."""
+    @pytest.mark.parametrize("reset, expected_hit", [(False, True), (True, False)])
+    def test_in_flight_probe_reuse_after_cleanup(self, reset: bool, expected_hit: bool):
+        """A replacement request shares an orphaned probe only until reset."""
         key = _key(1)
-        mgr = InMemoryLookupManager(existing_keys={key})
+        existing = {key}
         ctx_b = _ctx("req_b")
         probe_started = threading.Event()
         release_probe = threading.Event()
-        batch_lookup = mgr.batch_lookup
 
-        def blocking_lookup(keys, req_context):
-            probe_started.set()
-            if not release_probe.wait(timeout=5):
-                raise TimeoutError("Test did not release the backend probe")
-            return batch_lookup(keys, req_context)
+        class PausedLookup(InMemoryLookupManager):
+            def batch_lookup(
+                self, keys: list[OffloadKey], req_context: ReqContext
+            ) -> list[bool]:
+                hits = list(super().batch_lookup(keys, req_context))
+                probe_started.set()
+                if not release_probe.wait(timeout=5):
+                    raise TimeoutError("Test did not release the backend probe")
+                return hits
 
-        monkeypatch.setattr(mgr, "batch_lookup", blocking_lookup)
+        mgr = PausedLookup(existing)
         try:
             assert mgr.lookup(key, _ctx("req_a")) is None
             mgr.flush()
             assert probe_started.wait(timeout=5)
             assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
             mgr.cleanup("req_a")
+            existing.clear()
+            if reset:
+                # Reset must drop this queued batch before the worker probes it.
+                assert mgr.lookup(_key(2), ctx_b) is None
+                mgr.flush()
+                mgr.reset()
             assert mgr.lookup(key, ctx_b) is None
-            assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
             mgr.flush()
+            assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
 
+            # Release the old result only after the replacement has been flushed.
             release_probe.set()
-            batch = mgr._pending_results.get(timeout=5)
-            mgr._pending_results.put(batch)
-            replacement_result = mgr.lookup(key, ctx_b)
+            while (result := mgr.lookup(key, ctx_b)) is None:
+                assert mgr._results_ready.wait(timeout=5)
+                mgr._results_ready.clear()
+                mgr.drain_results()
+            assert result is expected_hit
         finally:
             release_probe.set()
             mgr.shutdown()
 
-        assert mgr.batch_lookup_calls == 1
-        assert replacement_result is True
+        assert mgr.batch_lookup_calls == (2 if reset else 1)
 
     @pytest.mark.parametrize(
         "reclaim_at_shutdown", [False, True], ids=["flush", "shutdown"]
@@ -320,7 +355,7 @@ class TestAsyncLookupManager:
         mgr._results_ready.wait()
         mgr._results_ready.clear()
         current_result = mgr._pending_results.get(timeout=5)
-        mgr._pending_results.put([(key, stale_generation, True)])
+        mgr._pending_results.put(([(key, stale_generation)], [True]))
         mgr._pending_results.put(current_result)
         mgr.drain_results()
         assert mgr.lookup(key, ctx_b) is False
@@ -488,7 +523,7 @@ class TestAsyncLookupManager:
         # (b) A stray/duplicate result for the now-decided key violates the
         # enqueue-once invariant and must trip the assert.
         generation = mgr._lookup_state[_key(1)].generation
-        mgr._pending_results.put([(_key(1), generation, True)])
+        mgr._pending_results.put(([(_key(1), generation)], [True]))
         with pytest.raises(AssertionError):
             mgr.drain_results()
         mgr.shutdown()

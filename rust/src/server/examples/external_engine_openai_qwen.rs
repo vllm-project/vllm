@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -21,8 +21,8 @@ use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_server::{
     AccessLogConfig, ApiServerOptions, ChatTemplateContentFormatOption, CoordinatorMode,
-    CorsConfig, EngineCoreConfig, HttpListenerMode, LlmSource, ParserSelection, RendererSelection,
-    Server, ServerConfig,
+    CorsConfig, EngineCoreConfig, HttpListenerMode, LlmSource, ModelRegistry, ParserSelection,
+    RendererSelection, Server, ServerConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -82,6 +82,8 @@ async fn main() -> Result<()> {
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
+        media_access: Default::default(),
+        media_concurrency: NonZeroUsize::new(4).unwrap(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions::default(),
@@ -102,7 +104,7 @@ async fn main() -> Result<()> {
             engine_start_index: 0,
             engine_count: args.engine_count,
             data_parallel_size: args.engine_count,
-            ready_timeout: Duration::from_secs(args.ready_timeout_secs),
+            ready_timeout: Some(Duration::from_secs(args.ready_timeout_secs)),
             local_input_address: None,
             local_output_address: None,
         },
@@ -123,8 +125,10 @@ async fn main() -> Result<()> {
     let shutdown = CancellationToken::new();
     let server_config = config.clone();
     let server_shutdown = shutdown.clone();
+    let mut registry = ModelRegistry::new();
+    registry.register(vllm_chat::register_builtin_models);
     let server_task = tokio::spawn(async move {
-        Server::new(server_config, LlmSource::EngineCore(engine_core))
+        Server::new(server_config, LlmSource::EngineCore(engine_core), registry)
             .serve(server_shutdown)
             .await
     });

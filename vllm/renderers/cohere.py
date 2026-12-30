@@ -91,7 +91,6 @@ from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -105,9 +104,6 @@ from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
-
-logger = init_logger(__name__)
-
 
 _DEFAULT_FORMAT = "cmd4"
 _VALID_FORMATS = ("cmd3", "cmd4")
@@ -234,7 +230,7 @@ _RENDERER_CONSUMED_KEYS = frozenset(
 
 def _try_import_melody():
     try:
-        import cohere_melody  # type: ignore
+        import cohere_melody
 
         return cohere_melody
     except ImportError as e:  # pragma: no cover - exercised at runtime

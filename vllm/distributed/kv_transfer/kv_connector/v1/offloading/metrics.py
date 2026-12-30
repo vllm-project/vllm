@@ -53,6 +53,8 @@ class _ConnectorMetricName:
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_lookup_sync_delay_seconds"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
+    DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
+    READY = "vllm:kv_offload_ready"
 
 
 class _TransferType:
@@ -138,9 +140,21 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 10,
             ),
         ),
+        _ConnectorMetricName.READY: OffloadingGaugeMetadata(
+            documentation=(
+                "1 once the connector looks up and stores KV, else 0. Under "
+                "async_init it reads 0 until every worker has finished its setup."
+            ),
+        ),
         _ConnectorMetricName.ALLOCATION_FAILURE: OffloadingCounterMetadata(
             documentation=(
                 "Number of KV offload store allocation attempts that failed."
+            ),
+        ),
+        _ConnectorMetricName.DROPPED_CHUNKS: OffloadingCounterMetadata(
+            documentation=(
+                "Number of KV offload chunks dropped because a source block "
+                "was reused before the chunk could be stored."
             ),
         ),
     }
@@ -604,7 +618,9 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
             type_str = metric_types.get(key)
             if type_str is None:
                 raise AssertionError(f"Unknown offloading stats key: {key}")
-            assert key in self._offloading_metric_defs
+            if key not in self._offloading_metric_defs:
+                logger.warning_once("Skipping unregistered KV offload metric %r.", key)
+                continue
             for labelvalues, value in label_value_map.items():
                 if type_str == _MetricType.COUNTER:
                     assert isinstance(value, int | float)

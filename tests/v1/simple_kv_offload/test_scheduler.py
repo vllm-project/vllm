@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+from array import array
 from dataclasses import dataclass
 
 import pytest
@@ -12,7 +13,11 @@ import torch
 
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import create_scheduler, set_mtp_config
+from tests.v1.kv_connector.unit.utils import (
+    as_single_stage,
+    create_scheduler,
+    set_mtp_config,
+)
 from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
@@ -29,7 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_request_block_hasher,
@@ -61,7 +66,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
@@ -94,6 +99,7 @@ init_none_hash(sha256)
 def _make_kv_cache_config(
     num_blocks: int,
     num_groups: int = 1,
+    extra_retained_tokens: int = 0,
 ) -> KVCacheConfig:
     """Build a KVCacheConfig with non-empty kv_cache_tensors."""
     groups = []
@@ -115,7 +121,10 @@ def _make_kv_cache_config(
                 layer_names,
                 spec,
                 SlidingWindowManager,
-                SlidingWindowManager.config(sliding_window=BLOCK_SIZE * 4),
+                SlidingWindowManager.config(
+                    sliding_window=BLOCK_SIZE * 4,
+                    extra_retained_tokens=extra_retained_tokens,
+                ),
             )
         )
         tensors.append(
@@ -128,11 +137,12 @@ def _make_kv_cache_config(
             )
         )
         byte_offset += _BYTES_PER_BLOCK * num_blocks
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_scratch_kv_cache_config(
@@ -159,7 +169,7 @@ def _make_scratch_kv_cache_config(
     )
     assert not scratch_group.prefix_cacheable
     scratch_bytes = scratch_spec.page_size_bytes * num_blocks
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=fa_config.kv_cache_tensors
         + [
@@ -172,6 +182,7 @@ def _make_scratch_kv_cache_config(
         ],
         kv_cache_groups=fa_config.kv_cache_groups + [scratch_group],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_vllm_config(block_size: int = BLOCK_SIZE) -> VllmConfig:
@@ -373,6 +384,56 @@ def test_lookahead_mamba_partial_tail_survives_finish(
     assert sched.get_num_new_matched_tokens(divergent, 0)[0] < boundary
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("retention_interval", [None, 0])
+def test_mtp_swa_hit_loads_every_allocated_block(
+    retention_interval: int | None,
+) -> None:
+    """A CPU hit must load the SWA blocks that multi-module MTP retains below
+    the window: the GPU allocates them and counts them computed."""
+    config = _make_lookahead_config(3)
+    config.scheduler_config.async_scheduling = False
+    config.scheduler_config.max_num_batched_tokens = 256
+    config.cache_config.prefix_cache_retention_interval = retention_interval
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": 32}
+    kv_config = _make_kv_cache_config(
+        32, num_groups=2, extra_retained_tokens=config.num_reprefillable_tokens
+    )
+    kv_config.prefix_cache_retention_interval = retention_interval
+    engine = create_scheduler(config, num_blocks=32, kv_cache_config=kv_config)
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert sched is not None
+    prompt = list(range(8 * BLOCK_SIZE + config.num_hash_lookahead_tokens + 1))
+    block_hasher = get_request_block_hasher(
+        BLOCK_SIZE, sha256, config.num_hash_lookahead_tokens
+    )
+    source, reload = (
+        Request(
+            rid, prompt, SamplingParams(max_tokens=1), None, block_hasher=block_hasher
+        )
+        for rid in ("source", "reload")
+    )
+    # Prefill the source in one step, store it on CPU, then drop it from GPU.
+    engine.add_request(source)
+    engine.update_from_output(
+        engine.schedule(), ModelRunnerOutput(["source"], sampled_token_ids=[[99]])
+    )
+    meta = engine.schedule().kv_connector_metadata
+    assert isinstance(meta, SimpleCPUOffloadMetadata)
+    simulate_store_completion(sched, meta.store_event)
+    assert engine.kv_cache_manager.reset_prefix_cache()
+
+    engine.add_request(reload)
+    meta = engine.schedule().kv_connector_metadata
+    assert isinstance(meta, SimpleCPUOffloadMetadata)
+    assert reload.num_computed_tokens == 8 * BLOCK_SIZE
+    swa_blocks = engine.kv_cache_manager.get_blocks("reload").blocks[1][:8]
+    allocated = [b.block_id for b in swa_blocks if not b.is_null]
+    assert set(allocated) <= set(meta.load_gpu_blocks)
+
+
 @pytest.mark.parametrize(
     ("backend", "source"),
     [("cpu", CacheHitSource.HOST), ("disk", CacheHitSource.DISK)],
@@ -400,8 +461,8 @@ def test_connector_reports_configured_cache_source(
         kv_cache_config,
     )
 
-    assert connector.get_external_cache_hit_sources(None, 32) == {source: 32}  # type: ignore[arg-type]
-    assert connector.get_external_cache_hit_sources(None, 0) == {}  # type: ignore[arg-type]
+    assert connector.get_external_cache_hit_sources(None, 32) == {source: 32}
+    assert connector.get_external_cache_hit_sources(None, 0) == {}
 
 
 @pytest.mark.parametrize("num_layers", [1, 2])
@@ -454,6 +515,24 @@ def test_connector_rejects_invalid_explicit_cpu_blocks(count, capacity_bytes):
         SimpleCPUOffloadConnector(vllm_config, KVConnectorRole.SCHEDULER, config)
 
 
+def _make_gpu_kv_cache_manager(
+    kv_cache_config: KVCacheConfig,
+    *,
+    vllm_config: VllmConfig,
+    scheduler_block_size: int,
+    hash_block_size: int,
+) -> KVCacheManager:
+    return KVCacheManager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=vllm_config.model_config.max_model_len,
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+        enable_caching=True,
+        dcp_world_size=vllm_config.parallel_config.decode_context_parallel_size,
+        num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
+    )
+
+
 def make_scheduler(
     num_cpu_blocks: int = 8,
     num_gpu_blocks: int = 16,
@@ -472,21 +551,22 @@ def make_scheduler(
 
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
         lazy_offload=lazy,
     )
 
-    # Build a real GPU block pool and bind it
-    gpu_block_pool = BlockPool(
-        num_gpu_blocks=num_gpu_blocks,
-        enable_caching=True,
+    # Build a real GPU KVCacheManager and bind it
+    gpu_kv_cache_manager = _make_gpu_kv_cache_manager(
+        kv_cache_config,
+        vllm_config=vllm_config,
+        scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
-        num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    gpu_block_pool = gpu_kv_cache_manager.block_pool
+    sched.bind_kv_cache_manager(gpu_kv_cache_manager)
 
     return SchedulerFixture(
         scheduler=sched,
@@ -554,7 +634,7 @@ def make_scheduler_output(
                     mm_features=[],
                     sampling_params=None,
                     pooling_params=None,
-                    block_ids=block_ids,
+                    packed_block_ids=tuple(array("i", g) for g in block_ids),
                     num_computed_tokens=0,
                     lora_request=None,
                     prefill_token_ids=[],
@@ -1360,6 +1440,36 @@ def test_lazy_store_returns_blocks_to_eviction_end() -> None:
     gpu_pool.free_blocks(fillers + evicted)
 
 
+def test_lazy_store_preserves_leading_uncached_blocks() -> None:
+    """Lazy: offloaded cached blocks sit behind uncached empty blocks and before
+    newer cached blocks."""
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    target = sched._target_free
+
+    for _ in range(2):
+        req = make_request(num_blocks=target)
+        gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
+    fillers = _flush_old_blocks_to_lru_head(
+        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
+    )
+
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert len(meta.store_gpu_blocks) == target
+    # An uncached block becomes free while the lazy store is in flight.
+    uncached = fillers.pop()
+    gpu_pool.free_blocks([uncached])
+    simulate_store_completion(sched, meta.store_event)
+
+    first = gpu_pool.get_new_blocks(1)[0]
+    assert first.block_id == uncached.block_id
+    assert first.block_hash is None
+    evicted = gpu_pool.get_new_blocks(target)
+    assert [b.block_id for b in evicted] == list(meta.store_gpu_blocks)
+    gpu_pool.free_blocks(fillers + [first] + evicted)
+
+
 # ---------------------------------------------------------------------------
 # Test 2f: Lazy walk stays at the eviction end
 # ---------------------------------------------------------------------------
@@ -1386,8 +1496,9 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
 # ---------------------------------------------------------------------------
 # Test 3: LRU eviction order
 # ---------------------------------------------------------------------------
+@pytest.mark.cpu_test
 def test_lru_eviction_order() -> None:
-    """With limited CPU space, oldest blocks should be evicted first.
+    """Evict the oldest blocks and keep them evicted when their request finishes.
 
     CPU block pool: num_cpu_blocks=5 -> 4 free usable blocks (1 taken by null_block).
     After storing 4 blocks (2 req_a + 2 req_b), all free slots are occupied by
@@ -1461,6 +1572,10 @@ def test_lru_eviction_order() -> None:
         cache_map = sched.cpu_block_pool.cached_block_hash_to_block
         cached = cache_map.get_one_block(bhash_with_group)
         assert cached is None, f"req_a block {i} should have been evicted"
+
+    req_a.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    sched.request_finished_all_groups(req_a, ids_a)
+    assert not sched.build_connector_meta(make_scheduler_output({})).store_gpu_blocks
 
     # req_b and req_c hashes should be present
     for i, bhash in enumerate(req_b.block_hashes[:2]):
@@ -2600,12 +2715,14 @@ def _make_cp_scheduler(
         lazy_offload=lazy,
     )
 
-    gpu_block_pool = BlockPool(
-        num_gpu_blocks=num_gpu_blocks,
-        enable_caching=True,
+    gpu_kv_cache_manager = _make_gpu_kv_cache_manager(
+        kv_cache_config,
+        vllm_config=vllm_config,
+        scheduler_block_size=virtual_block_size,
         hash_block_size=virtual_block_size,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    gpu_block_pool = gpu_kv_cache_manager.block_pool
+    sched.bind_kv_cache_manager(gpu_kv_cache_manager)
 
     return SchedulerFixture(
         scheduler=sched,
@@ -2870,14 +2987,14 @@ def test_cp_lazy_target_blocks_scaling(cp_world_size: int) -> None:
 # Test 18: PP / spec-decode sizing alignment
 # ---------------------------------------------------------------------------
 def test_scheduler_sizes_by_the_largest_pipeline_stage() -> None:
-    """The scheduler holds stage 0's config, but sizes the pool by the stage
-    whose blocks are largest, as every worker does."""
+    """The scheduler sizes the pool by the stage whose blocks are largest, as
+    every worker does."""
     num_gpu_blocks = 16
     cpu_capacity = 4 * _BYTES_PER_BLOCK
     light = _make_kv_cache_config(num_gpu_blocks, num_groups=1)
-    light.pipeline_stages = (
-        KVCacheStage(_BYTES_PER_BLOCK),
-        KVCacheStage(3 * _BYTES_PER_BLOCK),
+    light.pipeline_stages = tuple(
+        KVCacheStage(bytes_per_block, frozenset())
+        for bytes_per_block in (_BYTES_PER_BLOCK, 3 * _BYTES_PER_BLOCK)
     )
 
     sched = SimpleCPUOffloadScheduler(
@@ -2974,24 +3091,25 @@ def _make_two_group_scheduler(
     vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     if enable_kv_cache_events:
         vllm_config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
-    # _derive_cpu_config() scales the requested capacity against
-    # kv_cache_tensors[0].size, so express it as a multiple of that tensor's
-    # per-block size to get exactly num_cpu_blocks.
+    # _derive_cpu_config() divides the capacity by the stage's bytes per block,
+    # which `as_single_stage` takes from the tensor: exactly num_cpu_blocks.
     cpu_capacity_bytes = tensors[0].size // num_gpu_blocks * num_cpu_blocks
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         lazy_offload=lazy,
     )
-    gpu_block_pool = BlockPool(
-        num_gpu_blocks=num_gpu_blocks,
-        enable_caching=True,
+    gpu_kv_cache_manager = _make_gpu_kv_cache_manager(
+        kv_cache_config,
+        vllm_config=vllm_config,
+        scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    gpu_block_pool = gpu_kv_cache_manager.block_pool
+    sched.bind_kv_cache_manager(gpu_kv_cache_manager)
     return SchedulerFixture(
         scheduler=sched,
         gpu_block_pool=gpu_block_pool,
@@ -3077,7 +3195,9 @@ def _make_dcp_hybrid_engine(
     )
 
 
-def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -> int:
+def _run_engine_request(
+    engine: Scheduler | AsyncScheduler, prompt: list[int], max_tokens: int = 1
+) -> int:
     """Run a request to completion; return the prefix-cache hit it started with.
 
     Stores and loads complete one step after they are issued.
@@ -3088,7 +3208,7 @@ def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -
     request = Request(
         f"req-engine-{len(prompt)}",
         prompt,
-        SamplingParams(max_tokens=1),
+        SamplingParams(max_tokens=max_tokens),
         None,
         block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
     )
@@ -3116,6 +3236,44 @@ def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -
         loaded = {request.request_id} if meta.load_event >= 0 else set()
     assert hit_tokens is not None
     return hit_tokens
+
+
+@pytest.mark.cpu_test
+def test_finished_mamba_decode_checkpoint_reaches_cpu() -> None:
+    """A replay reloads the retained decode state after GPU cache eviction."""
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+    prompt = list(range(52))
+    assert _run_engine_request(engine, prompt, max_tokens=77) == 0
+    assert engine.reset_prefix_cache(reset_connector=False)
+    replay = prompt + [99] * 77 + list(range(1000, 1010))
+    assert _run_engine_request(engine, replay) == 128
+
+
+@pytest.mark.cpu_test
+def test_abort_during_cpu_load_does_not_publish_decode_checkpoint() -> None:
+    """An aborted async load does not publish its checkpoint before recv completes."""
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+    prompt = list(range(52))
+    _run_engine_request(engine, prompt, max_tokens=77)
+    assert engine.reset_prefix_cache(reset_connector=False)
+    request = Request(
+        "aborted-decode-replay",
+        prompt,
+        SamplingParams(max_tokens=78),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+    )
+    request.append_output_token_ids([99] * 77)
+    request.status = RequestStatus.PREEMPTED
+    request.num_preemptions = 1
+    engine.add_request(request)
+    engine.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    boundary_hash = request.block_hashes[128 // (BLOCK_SIZE // 4) - 1]
+    engine.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert (
+        engine.kv_cache_manager.block_pool.get_cached_block(boundary_hash, [0]) is None
+    )
 
 
 def test_hybrid_store_uses_resolved_group_block_sizes() -> None:
@@ -3461,6 +3619,43 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
     assert len(stored) == len(set(stored))
     assert len(finish_meta.store_cpu_blocks) == len(stored)
 
+    # A new prompt-tail alias on the already-cached block behind the cursor
+    # still triggers a finish copy so CPU registers the alias.
+    simulate_store_completion(sched, finish_meta.store_event)
+    alias_tokens = 3 * hash_block_size
+    assert producer.prompt_token_ids is not None
+    follow = Request(
+        request_id="req-missing-alias",
+        prompt_token_ids=producer.prompt_token_ids[: alias_tokens + 1],
+        sampling_params=producer.sampling_params,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=producer._block_hasher,
+    )
+    follow.append_output_token_ids(
+        list(range(1000, 1000 + sched.fa_block_size - len(follow.prompt_token_ids)))
+    )
+    follow.num_computed_tokens = sched.fa_block_size
+    sched.update_state_after_alloc(follow, producer_blocks, num_external_tokens=0)
+    step_meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {follow.request_id: 1},
+            new_reqs={follow.request_id: producer_blocks.get_block_ids()},
+        )
+    )
+    assert not step_meta.store_gpu_blocks
+    alias = gpu_pool.cache_partial_block(
+        follow, attention_blocks[0], alias_tokens, 0, scheduler_block_size
+    )
+    assert alias is not None
+    sched.request_finished_all_groups(follow, producer_blocks.get_block_ids())
+    alias_meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert attention_blocks[0].block_id in alias_meta.store_gpu_blocks
+    simulate_store_completion(sched, alias_meta.store_event)
+    assert (
+        sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias) is not None
+    )
+
 
 def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group() -> None:
     """A fine-grained CPU hit needs the prompt tail of every attention group:
@@ -3530,24 +3725,6 @@ def test_external_lookup_rejects_misaligned_local_prefix(caplog_vllm) -> None:
 
     assert (hit_tokens, is_async) == (0, False)
     assert "requires scheduler-block-aligned local tokens" in caplog_vllm.text
-
-
-def test_fine_grained_external_hits_require_eager_offload() -> None:
-    hash_block_size = BLOCK_SIZE
-    scheduler_block_size = 4 * BLOCK_SIZE
-
-    eager = _make_hybrid_attention_mamba_scheduler(
-        block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-    )
-    lazy = _make_hybrid_attention_mamba_scheduler(
-        block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-        lazy=True,
-    )
-
-    assert eager.scheduler.cpu_coordinator.enable_partial_hash_hits
-    assert not lazy.scheduler.cpu_coordinator.enable_partial_hash_hits
 
 
 def test_eager_store_does_not_scan_mamba_blocks_positionally() -> None:
@@ -3802,29 +3979,35 @@ def _make_qsa_hybrid_kv_cache_config(num_blocks: int) -> KVCacheConfig:
         )
         for group in groups
     ]
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_qsa_scheduler(
     lazy: bool = False,
 ) -> tuple[SimpleCPUOffloadScheduler, BlockPool]:
     kv_cache_config = _make_qsa_hybrid_kv_cache_config(num_blocks=16)
+    vllm_config = _make_vllm_config()
     sched = SimpleCPUOffloadScheduler(
-        vllm_config=_make_vllm_config(),
+        vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         cpu_capacity_bytes=_BYTES_PER_BLOCK * 8 * 2,
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
         lazy_offload=lazy,
     )
-    gpu_pool = BlockPool(
-        num_gpu_blocks=16, enable_caching=True, hash_block_size=BLOCK_SIZE
+    gpu_kv_cache_manager = _make_gpu_kv_cache_manager(
+        kv_cache_config,
+        vllm_config=vllm_config,
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
     )
-    sched.bind_gpu_block_pool(gpu_pool)
+    gpu_pool = gpu_kv_cache_manager.block_pool
+    sched.bind_kv_cache_manager(gpu_kv_cache_manager)
     return sched, gpu_pool
 
 
@@ -3888,3 +4071,80 @@ def test_lazy_target_blocks_ignore_non_prefix_cacheable_groups() -> None:
         without_ring, max_batched
     )
     assert target_with == target_without
+
+
+@pytest.mark.cpu_test
+def test_cpu_shared_prefix_hit_pins_junction() -> None:
+    """A fork sharing a CPU-only prefix past the last Mamba state heals."""
+    config = _make_vllm_config()
+    config.scheduler_config.async_scheduling = False
+    config.cache_config.prefix_match_unit = 4
+    config.cache_config.prefix_cache_retention_interval = 0
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": 64}
+    kv_config = _make_kv_cache_config(64)
+    mamba = MambaSpec(block_size=BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,))
+    kv_config.kv_cache_groups.append(
+        make_kv_cache_group(
+            ["mamba"],
+            mamba,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        )
+    )
+    kv_config.kv_cache_tensors.append(
+        KVCacheTensor(
+            size=mamba.page_size_bytes * 64,
+            layers=["mamba"],
+            layer_stride=mamba.page_size_bytes * 64,
+            block_stride=mamba.page_size_bytes,
+        )
+    )
+    kv_config.cache_hit_alignment_tokens = 4
+    kv_config.prefix_cache_retention_interval = 0
+    engine = create_scheduler(
+        config, num_blocks=64, kv_cache_config=kv_config, hash_block_size=4
+    )
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert isinstance(sched, SimpleCPUOffloadScheduler)
+    hasher = get_request_block_hasher(4, sha256)
+
+    def make(name: str, tokens: list[int]) -> Request:
+        return Request(
+            name, tokens, SamplingParams(max_tokens=1), None, block_hasher=hasher
+        )
+
+    def run_and_evict(req: Request) -> None:
+        engine.add_request(req)
+        while not req.is_finished():
+            step = engine.schedule()
+            is_final = req.num_computed_tokens == req.num_tokens
+            engine.update_from_output(
+                step,
+                ModelRunnerOutput(
+                    req_ids=[req.request_id],
+                    sampled_token_ids=[[99] if is_final else []],
+                ),
+            )
+            meta = step.kv_connector_metadata
+            assert isinstance(meta, SimpleCPUOffloadMetadata)
+            if meta.store_event >= 0:
+                simulate_store_completion(sched, meta.store_event)
+        final = engine.schedule().kv_connector_metadata
+        assert isinstance(final, SimpleCPUOffloadMetadata)
+        if final.store_event >= 0:
+            simulate_store_completion(sched, final.store_event)
+        assert engine.kv_cache_manager.reset_prefix_cache()
+
+    prompt = list(range(100))
+    run_and_evict(make("turn-a", prompt))
+
+    def fork(name: str, first: int) -> Request:
+        return make(name, prompt[:48] + list(range(first, first + 40)))
+
+    fork_1 = fork("fork-1", 1000)
+    assert sched.get_num_new_matched_tokens(fork_1, 0) == (0, False)
+    assert fork_1.shared_prefix_boundary == 48
+
+    run_and_evict(fork_1)
+    assert sched.get_num_new_matched_tokens(fork("fork-2", 2000), 0) == (48, True)

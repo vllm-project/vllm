@@ -33,10 +33,7 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
-from vllm.models.hy_v4.dfly_config import (
-    HYV4DFlySpeculatorConfig,
-    verify_rocm_dfly_kv_cache_dtype,
-)
+from vllm.models.hy_v4.dfly_config import HYV4DFlySpeculatorConfig
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.math_utils import round_up
@@ -46,6 +43,7 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
 )
 
+from ..common.dfly_target_reuse import target_kv_layer_names
 from ..common.mrope import set_token_rope
 from ..nvidia.moe import HYV4FeedForward
 from .aiter_mla_sparse import HYV4AiterMLASparseBackend
@@ -199,7 +197,7 @@ class HYV4DFlyAttention(HYV4MLAAttention):
         self, kv_cache_dtype: str
     ) -> type[AttentionBackend] | None:
         backend = super()._resolve_sink_backend(kv_cache_dtype)
-        if backend is not ROCMAiterMLASparseBackend:
+        if backend is None or not issubclass(backend, ROCMAiterMLASparseBackend):
             name = backend.get_name() if backend is not None else None
             raise NotImplementedError(
                 "HYV4 DFly on ROCm requires the ROCM_AITER_MLA_SPARSE draft "
@@ -270,6 +268,7 @@ class HYV4DFlyModel(nn.Module):
             ),
             persistent=False,
         )
+        kv_targets = target_kv_layer_names(vllm_config, config.target_kv_layers)
         self.layers = nn.ModuleList(
             [
                 HYV4DFlyDecoderLayer(
@@ -279,6 +278,7 @@ class HYV4DFlyModel(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.layers.{i}",
                     topk_indices_buffer=self.topk_indices[i],
+                    kv_sharing_target_layer_name=kv_targets[i],
                 )
                 for i in range(config.num_hidden_layers)
             ]
@@ -374,9 +374,6 @@ class HYV4DFlyForCausalLM(nn.Module):
         super().__init__()
         if not current_platform.is_rocm():
             raise NotImplementedError("The HYV4 DFly AMD implementation requires ROCm")
-        # Covers a cache dtype inherited from the target, which the speculative
-        # config cannot see.
-        verify_rocm_dfly_kv_cache_dtype(vllm_config.cache_config.cache_dtype)
         self.model = HYV4DFlyModel(vllm_config, maybe_prefix(prefix, "model"))
         self.config = self.model.config
         self.has_own_embed_tokens = False

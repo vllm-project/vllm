@@ -19,16 +19,6 @@ def _on_gfx950() -> bool:
 # The MXFP4 indexer kernels use gfx950-only scaled MFMA instructions.
 pytestmark = pytest.mark.skipif(not _on_gfx950(), reason="needs gfx950 (MI350/MI355)")
 
-# TODO: drop once AITER's row-group FP4 MQA logits kernel accepts physical page
-# strides. score_paged reads the index cache in place, whose pages pitch 4352
-# bytes (payload + scales), but flydsl_pa_mqa_logits_fp4_rowgroup asserts
-# contiguous pages in every AITER release so far (v0.1.29 included).
-_needs_strided_rowgroup = pytest.mark.xfail(
-    raises=AssertionError,
-    strict=True,
-    reason="AITER row-group FP4 MQA logits needs contiguous pages",
-)
-
 
 def test_cache_write_preserves_neighboring_packed_layers():
     from vllm.models.kimi_k3.amd.ops.fp4_indexer import store_keys
@@ -50,7 +40,6 @@ def test_cache_write_preserves_neighboring_packed_layers():
     torch.testing.assert_close(storage, expected, rtol=0, atol=0)
 
 
-@_needs_strided_rowgroup
 @pytest.mark.parametrize("return_scores", [False, True])
 def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
     """Replay the registered op across decode, mixed and prefill batches."""
@@ -232,7 +221,6 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
     torch.cuda.current_stream().wait_stream(stream)
 
 
-@_needs_strided_rowgroup
 @pytest.mark.parametrize("return_scores", [False, True])
 def test_decode_graph_does_not_select_poisoned_logits_tail(return_scores):
     from vllm.models.kimi_k3.amd.dsa import _select
@@ -375,6 +363,78 @@ def test_prefill_geometry_reuse_keeps_layer_values_and_request_bounds_fresh():
             prefill_indexer(q, weights, cache, rebuilt, chunk, 1, 1)
             torch.testing.assert_close(reused, rebuilt, rtol=0, atol=0)
             assert bool((reused < chunk.cu_seqlen_ke[:, None]).all())
+
+
+def test_prefill_shardq_rows_match_replicated(monkeypatch):
+    """Each ShardQ row selects what the replicated indexer selects for its
+    token. TP rank 1 owns the middle half of the prompt, so half its rows see
+    more keys than the top-k and depend on their own query."""
+    from types import SimpleNamespace
+
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_vllm_config,
+    )
+    from vllm.forward_context import set_forward_context
+    from vllm.models.kimi_k3.amd import dsa  # noqa: F401
+    from vllm.models.kimi_k3.amd.ops.fp4_indexer_prefill import prepare_prefill_metadata
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder,
+    )
+    from vllm.v1.attention.ops import shardq
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    torch.manual_seed(7)
+    length, heads, topk = 4096, 32, 2048
+    config = create_vllm_config(max_model_len=length)
+    config.model_config.hf_text_config.index_topk = topk
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1024
+    config.attention_config.sparse_mla_shard_q_min_avg_context = None
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=1)
+    )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[length], query_lens=[length]),
+        64,
+        torch.device("cuda"),
+        arange_block_indices=True,
+    )
+    q = torch.randn((length, heads, 128), device="cuda", dtype=torch.bfloat16)
+    keys = torch.randn((length, 128), device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand((length, heads), device="cuda", dtype=torch.bfloat16)
+    cache = torch.empty((length // 64, 64, 68), device="cuda", dtype=torch.uint8)
+    outputs = []
+    for use_shardq in (False, True):
+        config.compilation_config.static_forward_context = {
+            "indexer": SimpleNamespace(use_shardq=use_shardq)
+        }
+        metadata = DeepseekV32IndexerMetadataBuilder(
+            kv_cache_spec=MLAAttentionSpec(
+                block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+            ),
+            layer_names=["indexer"],
+            vllm_config=config,
+            device=torch.device("cuda"),
+            block_table_width=length // 64,
+        ).build(0, common)
+        assert metadata.prefill is not None
+        indices = metadata.prefill.shardq_gather_indices
+        metadata.prefill = prepare_prefill_metadata(metadata.prefill, 1, 0, 1)
+        out = torch.empty((length, topk), device="cuda", dtype=torch.int32)
+        with set_forward_context({"indexer": metadata}, config):
+            torch.ops.vllm.kimi_fp4_indexer(
+                q, keys, weights, cache, out, "indexer", length
+            )
+        outputs.append(out)
+    assert indices is not None
+    replicated, local = outputs
+    torch.testing.assert_close(
+        local[: indices.numel()].sort(dim=1).values,
+        replicated[indices.long()].sort(dim=1).values,
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize("world,interleave", [(1, 1), (8, 1), (8, 64)])

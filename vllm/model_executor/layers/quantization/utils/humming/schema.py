@@ -218,6 +218,15 @@ def input_schema_to_quant_key(
     return QuantKey(dtype=dtype, scale=scale, scale2=scale2, symmetric=True)
 
 
+def humming_moe_input_schema(
+    activation_key: QuantKey | None,
+) -> "HummingInputSchema | None":
+    """Humming input schema for an already-resolved activation key."""
+    if activation_key is None or envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
+        return None
+    return quant_key_to_input_schema(activation_key)
+
+
 def quant_key_to_input_schema(key: QuantKey | None) -> "HummingInputSchema":
     from vllm.utils.humming import HummingInputSchema, InputQuantizationMode
     from vllm.utils.humming import dtypes as humming_dtypes

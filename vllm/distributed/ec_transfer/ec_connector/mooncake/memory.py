@@ -558,6 +558,11 @@ class ConsumerMemoryPool:
             self._reclaimed.clear()
             self._poll_frees_locked()
 
+    def resident_tensor(self, mm_hash: str) -> torch.Tensor | None:
+        with self.lock:
+            allocation = self._residents.get(mm_hash)
+            return allocation.tensor if allocation is not None else None
+
     def retire_stale(
         self,
         encoder_cache: dict[str, torch.Tensor],
