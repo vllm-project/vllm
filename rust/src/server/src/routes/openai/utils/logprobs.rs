@@ -286,7 +286,7 @@ fn chat_top_logprob_entries(
         .entries
         .iter()
         .unique_by(|entry| entry.token_id)
-        .filter(move |entry| ranked(entry.token_id))
+        .filter(move |entry| entry.rank <= max_rank || ranked(entry.token_id))
         .take(limit)
 }
 
