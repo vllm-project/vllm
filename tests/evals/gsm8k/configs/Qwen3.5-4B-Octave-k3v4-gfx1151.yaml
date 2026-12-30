@@ -1,0 +1,6 @@
+model_name: "Qwen/Qwen3.5-4B"
+accuracy_threshold: 0.78
+num_questions: 1319
+num_fewshot: 5
+rocm_request_timeout_seconds: 1800
+server_args: "--kv-cache-dtype octave_k3v4 --max-model-len 4096 --gpu-memory-utilization 0.6"

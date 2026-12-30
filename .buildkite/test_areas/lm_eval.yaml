@@ -1740,6 +1740,25 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1151-spec-decode.txt
 
+- label: ":amd: (Strix Halo) [Nightly] GSM8K Eval (Octave KV Cache)"
+  key: amd-gsm8k-eval-octave-strix-halo
+  automatic_shard: true
+  dind: false
+  device: gfx1151
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 60
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/v1/attention/backends/rocm_octave_attn.py
+  - vllm/v1/attention/ops/rocm_octave.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1151-octave.txt
+
 - label: ":amd: (R9700) [Nightly] GPQA Eval (GPT-OSS)"
   key: amd-gpqa-eval-gpt-oss-r9700
   automatic_shard: true
