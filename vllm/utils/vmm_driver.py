@@ -1,24 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ctypes bindings for the CUDA (`cuMem*`) and HIP (`hipMem*`) virtual memory
-management APIs, used by :class:`vllm.utils.extensible_tensor.ExtensibleTensor`.
+management APIs, and the XPU equivalents from vllm-xpu-kernels, used by
+`vllm.utils.extensible_tensor.ExtensibleTensor`.
 """
 
 from __future__ import annotations
 
 import ctypes
+import glob
 import os
 from collections.abc import Iterable
+from contextlib import suppress
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 _SUCCESS = 0
+_ERROR_NOT_PERMITTED = 800
+_ERROR_NOT_SUPPORTED = 801
 _MEM_ALLOCATION_TYPE_PINNED = 1
 _MEM_LOCATION_TYPE_DEVICE = 1
 _MEM_ALLOC_GRANULARITY_MINIMUM = 0
 _MEM_ACCESS_FLAGS_PROT_READWRITE = 3
 _MEM_ALLOCATION_COMP_NONE = 0
+MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR = 1
 _DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED = 110
+_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED = 128
+MEM_HANDLE_TYPE_FABRIC = 0x8
+_IMEX_CHANNELS = "/dev/nvidia-caps-imex-channels/channel*"
 
 DevicePtr = ctypes.c_ulonglong
 MemHandle = ctypes.c_ulonglong
@@ -53,6 +69,16 @@ class _MemAllocationProp(ctypes.Structure):
 
 class _MemAccessDesc(ctypes.Structure):
     _fields_ = [("location", _MemLocation), ("flags", ctypes.c_int)]
+
+
+def imex_channel_available() -> bool:
+    """Whether this process can open an IMEX channel, which FABRIC handles take.
+    The file alone does not tell: a container's device cgroup can still deny it."""
+    for path in glob.glob(_IMEX_CHANNELS):
+        with suppress(OSError):
+            os.close(os.open(path, os.O_RDONLY))
+            return True
+    return False
 
 
 def _find_loaded_library(
@@ -149,6 +175,17 @@ class VmmDriver:
         fns["unmap"].argtypes = [DevicePtr, ctypes.c_size_t]
         fns["release"].argtypes = [MemHandle]
         fns["address_free"].argtypes = [DevicePtr, ctypes.c_size_t]
+        fns["export"].argtypes = [
+            ctypes.c_void_p,
+            MemHandle,
+            ctypes.c_int,
+            ctypes.c_ulonglong,
+        ]
+        fns["import"].argtypes = [
+            pointer(MemHandle),
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
         for fn in fns.values():
             fn.restype = ctypes.c_int
 
@@ -163,21 +200,32 @@ class VmmDriver:
         """Make sure a driver context for `device_index` is current."""
         raise NotImplementedError
 
+    def uint8_tensor(
+        self, ptr: int, num_bytes: int, device_index: int
+    ) -> torch.Tensor | None:
+        """Uint8 tensor over mapped memory, or None to wrap it through DLPack."""
+        return None
+
     def _check(self, result: int) -> None:
         if result == _SUCCESS:
             return
         raise RuntimeError(f"GPU driver error {result}: {self.error_string(result)}")
 
-    def _make_alloc_prop(self, device_index: int) -> _MemAllocationProp:
+    def _make_alloc_prop(
+        self, device_index: int, export_handle_types: int = 0
+    ) -> _MemAllocationProp:
         prop = _MemAllocationProp()
         prop.type = _MEM_ALLOCATION_TYPE_PINNED
         prop.location.type = _MEM_LOCATION_TYPE_DEVICE
         prop.location.id = device_index
         prop.allocFlags.compressionType = _MEM_ALLOCATION_COMP_NONE
+        prop.requestedHandleTypes = (
+            export_handle_types & MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+        )
         return prop
 
-    def granularity(self, device_index: int) -> int:
-        prop = self._make_alloc_prop(device_index)
+    def granularity(self, device_index: int, export_handle_types: int = 0) -> int:
+        prop = self._make_alloc_prop(device_index, export_handle_types)
         granularity = ctypes.c_size_t()
         self._check(
             self._fns["get_granularity"](
@@ -197,9 +245,18 @@ class VmmDriver:
     def free_reserved(self, ptr: int, size: int) -> None:
         self._check(self._fns["address_free"](ptr, size))
 
-    def create(self, size: int, device_index: int) -> int:
-        """Create a physical memory handle of `size` bytes."""
-        prop = self._make_alloc_prop(device_index)
+    def create(self, size: int, device_index: int, export_handle_types: int = 0) -> int:
+        """Create a physical memory handle of `size` bytes.
+
+        Args:
+            size: Bytes to allocate.
+            device_index: Device to allocate on.
+            export_handle_types: Handle types other processes import the memory
+                through: POSIX file descriptors and/or FABRIC. Both together
+                get a FABRIC handle only, where FABRIC is available.
+
+        """
+        prop = self._make_alloc_prop(device_index, export_handle_types)
         handle = MemHandle()
         self._check(
             self._fns["create"](ctypes.byref(handle), size, ctypes.byref(prop), 0)
@@ -222,6 +279,33 @@ class VmmDriver:
     def release(self, handle: int) -> None:
         self._check(self._fns["release"](handle))
 
+    def export_fd(self, handle: int) -> int:
+        """Export an allocation as an owned, non-inheritable POSIX descriptor."""
+        fd = ctypes.c_int(-1)
+        self._check(
+            self._fns["export"](
+                ctypes.byref(fd), handle, MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0
+            )
+        )
+        try:
+            os.set_inheritable(fd.value, False)
+        except BaseException:
+            os.close(fd.value)
+            raise
+        return fd.value
+
+    def import_fd(self, fd: int) -> int:
+        """Import a POSIX descriptor; the caller still owns and must close it."""
+        handle = MemHandle()
+        self._check(
+            self._fns["import"](
+                ctypes.byref(handle),
+                ctypes.c_void_p(fd),
+                MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+            )
+        )
+        return handle.value
+
 
 class CudaVmmDriver(VmmDriver):
     dlpack_device_type = 2  # kDLCUDA
@@ -236,6 +320,8 @@ class CudaVmmDriver(VmmDriver):
         "unmap": "cuMemUnmap",
         "release": "cuMemRelease",
         "address_free": "cuMemAddressFree",
+        "export": "cuMemExportToShareableHandle",
+        "import": "cuMemImportFromShareableHandle",
     }
 
     def __init__(self) -> None:
@@ -266,23 +352,78 @@ class CudaVmmDriver(VmmDriver):
         ]
         lib.cuDeviceGetAttribute.restype = ctypes.c_int
         self._rdma_capable: dict[int, bool] = {}
+        self._fabric_capable: dict[int, bool] = {}
 
-    def _make_alloc_prop(self, device_index: int) -> _MemAllocationProp:
+    def _device_attribute(self, attribute: int, device_index: int) -> bool:
+        flag = ctypes.c_int()
+        result = self._lib.cuDeviceGetAttribute(
+            ctypes.byref(flag), attribute, device_index
+        )
+        return result == _SUCCESS and bool(flag.value)
+
+    def supports_gpudirect_rdma_with_vmm(self, device_index: int) -> bool:
+        """Return whether the device supports GPUDirect RDMA on VMM allocations."""
+        if (capable := self._rdma_capable.get(device_index)) is None:
+            capable = self._device_attribute(
+                _DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, device_index
+            )
+            self._rdma_capable[device_index] = capable
+        return capable
+
+    def _make_alloc_prop(
+        self, device_index: int, export_handle_types: int = 0
+    ) -> _MemAllocationProp:
         # Request GPUDirect RDMA support where available, as the sleep-mode
         # allocator does: without it, KV connectors cannot register the
         # memory with RDMA NICs (ibv_reg_mr fails with EFAULT).
-        prop = super()._make_alloc_prop(device_index)
-        if (capable := self._rdma_capable.get(device_index)) is None:
-            flag = ctypes.c_int()
-            result = self._lib.cuDeviceGetAttribute(
-                ctypes.byref(flag),
-                _DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED,
-                device_index,
+        prop = super()._make_alloc_prop(device_index, export_handle_types)
+        prop.allocFlags.gpuDirectRDMACapable = int(
+            self.supports_gpudirect_rdma_with_vmm(device_index)
+        )
+        # UCX's cuda_ipc can only map driver-mapped memory through a FABRIC handle.
+        if (fabric := self._fabric_capable.get(device_index)) is None:
+            fabric = (
+                self._device_attribute(
+                    _DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device_index
+                )
+                and imex_channel_available()
             )
-            capable = result == _SUCCESS and bool(flag.value)
-            self._rdma_capable[device_index] = capable
-        prop.allocFlags.gpuDirectRDMACapable = int(capable)
+            self._fabric_capable[device_index] = fabric
+        # POSIX file descriptors with FABRIC are unverified, so they are only
+        # requested alone: importers that take fds (LMCache) also take FABRIC.
+        if fabric and export_handle_types != MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR:
+            if export_handle_types & MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR:
+                logger.warning_once(
+                    "KV connectors import the KV cache through both POSIX file "
+                    "descriptors (e.g. LMCacheMPConnector with "
+                    "lmcache.mp.use_vmm_api) and FABRIC handles (e.g. NIXL). It "
+                    "gets a FABRIC handle only, which the LMCache server then "
+                    "imports instead: not verified yet, and it needs an IMEX "
+                    "channel in the server's process."
+                )
+            prop.requestedHandleTypes = MEM_HANDLE_TYPE_FABRIC
         return prop
+
+    def create(self, size: int, device_index: int, export_handle_types: int = 0) -> int:
+        prop = self._make_alloc_prop(device_index, export_handle_types)
+        handle = MemHandle()
+        result = self._fns["create"](ctypes.byref(handle), size, ctypes.byref(prop), 0)
+        # Device support and an open channel do not guarantee a FABRIC allocation.
+        if prop.requestedHandleTypes == MEM_HANDLE_TYPE_FABRIC and result in (
+            _ERROR_NOT_PERMITTED,
+            _ERROR_NOT_SUPPORTED,
+        ):
+            logger.warning(
+                "Device %d cannot allocate with a FABRIC handle (%s); allocating "
+                "without one. With the extensible KV cache, NIXL then loses NVLink "
+                "and falls back to RDMA or TCP.",
+                device_index,
+                self.error_string(result),
+            )
+            self._fabric_capable[device_index] = False
+            return super().create(size, device_index, export_handle_types)
+        self._check(result)
+        return handle.value
 
     def error_string(self, code: int) -> str:
         msg = ctypes.c_char_p()
@@ -325,6 +466,8 @@ class HipVmmDriver(VmmDriver):
         "unmap": "hipMemUnmap",
         "release": "hipMemRelease",
         "address_free": "hipMemAddressFree",
+        "export": "hipMemExportToShareableHandle",
+        "import": "hipMemImportFromShareableHandle",
     }
 
     def __init__(self) -> None:
@@ -378,6 +521,55 @@ class HipVmmDriver(VmmDriver):
             self._check(self._lib.hipSetDevice(device_index))
 
 
+class XpuVmmDriver(VmmDriver):
+    """Intel XPU VMM on PyTorch's SYCL context, through vllm-xpu-kernels ops."""
+
+    def __init__(self) -> None:
+        import torch
+        import vllm_xpu_kernels._C  # noqa
+        import vllm_xpu_kernels._xpu_C  # noqa
+
+        self._ops = torch.ops._xpu_C
+
+    def ensure_context(self, device_index: int) -> None:
+        # Every device shares PyTorch's SYCL context, which the ops use.
+        pass
+
+    def granularity(self, device_index: int, export_handle_types: int = 0) -> int:
+        if export_handle_types:
+            raise RuntimeError("XPU VMM does not support exportable handle types.")
+        return self._ops.vmm_granularity(device_index)
+
+    def reserve(self, size: int) -> int:
+        return self._ops.vmm_reserve(size)
+
+    def free_reserved(self, ptr: int, size: int) -> None:
+        self._ops.vmm_free_reserved(ptr, size)
+
+    def create(self, size: int, device_index: int, export_handle_types: int = 0) -> int:
+        if export_handle_types:
+            raise RuntimeError("XPU VMM does not support exportable handle types.")
+        return self._ops.vmm_create(size, device_index)
+
+    def map(self, ptr: int, size: int, handle: int) -> None:
+        self._ops.vmm_map(ptr, size, handle)
+
+    def set_access(self, ptr: int, size: int, device_index: int) -> None:
+        self._ops.vmm_set_access(ptr, size, device_index)
+
+    def unmap(self, ptr: int, size: int) -> None:
+        self._ops.vmm_unmap(ptr, size)
+
+    def release(self, handle: int) -> None:
+        self._ops.vmm_release(handle)
+
+    def uint8_tensor(self, ptr: int, num_bytes: int, device_index: int) -> torch.Tensor:
+        # DLPack cannot be used on XPU: for XPU tensors (DLPack device
+        # type kDLOneAPI), torch.from_dlpack infers the device by querying SYCL
+        # USM pointer metadata, which rejects VMM virtual addresses.
+        return self._ops.vmm_tensor_from_ptr(ptr, num_bytes, device_index)
+
+
 def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -> bool:
     """Whether set-access rejects one of two allocations mapped side by side in
     a reservation, as HIP runtimes before ROCm/rocm-systems#2451 do.
@@ -419,24 +611,29 @@ def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -
 def get_vmm_driver() -> VmmDriver:
     import torch
 
+    from vllm.platforms import current_platform
+
+    if current_platform.is_xpu():
+        return XpuVmmDriver()
     if torch.version.hip is not None:
         return HipVmmDriver()
     return CudaVmmDriver()
 
 
 @cache
-def vmm_unavailable_reason() -> str | None:
+def vmm_unavailable_reason(export_handle_types: int = 0) -> str | None:
     """Why VMM cannot be used on the current device, or None if it can.
 
     Checks library load, entry points, known runtime defects (by probing), and
     one reserve/create/map/set-access/unmap/release round trip of a single
-    granule. Covers WSL2 and non-CUDA/ROCm builds.
+    granule, created with `export_handle_types` (see `VmmDriver.create`).
+    Covers WSL2 and non-CUDA/ROCm/XPU builds.
     """
     try:
         import torch
 
         if not torch.accelerator.is_available():
-            return "no CUDA/ROCm device is available"
+            return "no CUDA/ROCm/XPU device is available"
         driver = get_vmm_driver()
         device_index = torch.accelerator.current_device_index()
         driver.ensure_context(device_index)
@@ -445,7 +642,7 @@ def vmm_unavailable_reason() -> str | None:
         granularity = driver.granularity(device_index)
         ptr = driver.reserve(granularity)
         try:
-            handle = driver.create(granularity, device_index)
+            handle = driver.create(granularity, device_index, export_handle_types)
             try:
                 driver.map(ptr, granularity, handle)
                 try:

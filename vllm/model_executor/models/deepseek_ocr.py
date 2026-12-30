@@ -13,6 +13,10 @@ from transformers import BatchFeature, CLIPVisionConfig
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsEncoderCudaGraph,
@@ -150,9 +154,11 @@ class DeepseekOCRProcessingInfo(BaseProcessingInfo):
         return global_views_tokens + local_views_tokens + 1
 
     def get_image_size_with_most_features(self) -> ImageSize:
-        if IMAGE_SIZE == 1024 and BASE_SIZE == 1280:
-            return ImageSize(width=1024 * 2, height=1024 * 2)
-        return ImageSize(width=640 * 2, height=640 * 2)
+        processor = self.get_hf_processor()
+        return ImageSize(
+            width=processor.image_size,
+            height=processor.image_size * max(processor.max_crops, 1),
+        )
 
 
 class DeepseekOCRDummyInputsBuilder(BaseDummyInputsBuilder[DeepseekOCRProcessingInfo]):
@@ -208,6 +214,7 @@ class DeepseekOCRMultiModalProcessor(
         patches_per_image = torch.where(is_tiled, images_spatial_crop.prod(dim=-1), 0)
         return dict(
             pixel_values=MultiModalFieldConfig.batched("image"),
+            num_image_tokens=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
             images_spatial_crop=MultiModalFieldConfig.batched(
                 "image", keep_on_cpu=True
             ),
@@ -235,14 +242,9 @@ class DeepseekOCRMultiModalProcessor(
             if isinstance(images, ImageEmbeddingItems):
                 num_image_tokens = images.get_feature_size(item_idx)
             else:
-                assert isinstance(images, ImageProcessorItems)
-                size = images.get_image_size(item_idx)
-
-                num_image_tokens = self.info.get_num_image_tokens(
-                    image_width=size.width,
-                    image_height=size.height,
-                    cropping=CROP_MODE,
-                )
+                token_count = out_mm_kwargs["image"][item_idx]["num_image_tokens"].data
+                assert isinstance(token_count, torch.Tensor)
+                num_image_tokens = int(token_count.item())
             return [image_token_id] * num_image_tokens
 
         return [
@@ -262,6 +264,8 @@ class DeepseekOCRMultiModalProcessor(
 class DeepseekOCRForCausalLM(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsEncoderCudaGraph
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             # map prefix for language backbone
@@ -287,6 +291,7 @@ class DeepseekOCRForCausalLM(
         config: DeepseekVLV2Config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
+        assert multimodal_config is not None
 
         self.config = config
         self.model_config = vllm_config.model_config
@@ -301,6 +306,16 @@ class DeepseekOCRForCausalLM(
         self.image_token_id = tokenizer.vocab[_IMAGE_TOKEN]
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = (
+                FusedMMInputNorm(
+                    image_mean=[0.5] * 3,
+                    image_std=[0.5] * 3,
+                    rescale_factor=1 / 255,
+                    layout="bchw",
+                )
+                if multimodal_config.mm_device_do_normalize
+                else IdentityInputNorm()
+            )
             self.sam_model = build_sam_vit_b()
             clip_vision_config = CLIPVisionConfig(
                 hidden_size=1024,
@@ -377,6 +392,7 @@ class DeepseekOCRForCausalLM(
         )
 
     def _encode_global_features(self, image_tensor: torch.Tensor) -> torch.Tensor:
+        image_tensor = self.input_norm(image_tensor, self.model_config.dtype)
         global_features_1 = self.sam_model(image_tensor)
         global_features_2 = self.vision_model(image_tensor, global_features_1)
         features = torch.cat(
@@ -402,6 +418,7 @@ class DeepseekOCRForCausalLM(
         if patches.numel() == 0:
             return None
 
+        patches = self.input_norm(patches, self.model_config.dtype)
         local_features_1 = self.sam_model(patches)
         local_features_2 = self.vision_model(patches, local_features_1)
         features = torch.cat(
@@ -556,7 +573,7 @@ class DeepseekOCRForCausalLM(
     ) -> tuple[int, int, int, int]:
         """Return (num_input_tokens, num_output_tokens, global_output_token,
         local_output_token) for a single image described by
-        ``image_spatial_crop``.
+        `image_spatial_crop`.
         """
         is_tiled = False
         if image_spatial_crop is not None:
@@ -688,24 +705,24 @@ class DeepseekOCRForCausalLM(
         if path == "global":
             max_num_images = token_budget // self.global_image_output_token
             max_batch_size = min(max_batch_size, max_num_images)
-            dummy_pixel_values = torch.randn(
+            dummy_pixel_values = torch.zeros(
                 max_batch_size,
                 3,
                 BASE_SIZE,
                 BASE_SIZE,
                 device=device,
-                dtype=dtype,
+                dtype=self.input_norm.input_dtype or dtype,
             )
             values = {"pixel_values": dummy_pixel_values}
         else:
             max_num_patches = token_budget // self.single_patch_output_token
-            dummy_images_crop = torch.randn(
+            dummy_images_crop = torch.zeros(
                 max_num_patches,
                 3,
                 IMAGE_SIZE,
                 IMAGE_SIZE,
                 device=device,
-                dtype=dtype,
+                dtype=self.input_norm.input_dtype or dtype,
             )
             values = {"images_crop": dummy_images_crop}
 
@@ -732,9 +749,10 @@ class DeepseekOCRForCausalLM(
         pixel_values: torch.Tensor,
     ) -> torch.Tensor:
         """Encode batched global images with newline tokens inserted.
-        Output shape: ``[B * 272, n_embed]``.
+        Output shape: `[B * 272, n_embed]`.
         """
         bsz = pixel_values.shape[0]
+        pixel_values = self.input_norm(pixel_values, self.model_config.dtype)
         global_features_1 = self.sam_model(pixel_values)
         global_features_2 = self.vision_model(pixel_values, global_features_1)
         features = torch.cat(
@@ -757,9 +775,10 @@ class DeepseekOCRForCausalLM(
         images_crop: torch.Tensor,
     ) -> torch.Tensor:
         """Encode local patches without newline insertion (newlines are added later
-        in ``postprocess_encoder_output`` via ``_assemble_patch_grid``).
-        Output shape: ``[P * 100, n_embed]``.
+        in `postprocess_encoder_output` via `_assemble_patch_grid`).
+        Output shape: `[P * 100, n_embed]`.
         """
+        images_crop = self.input_norm(images_crop, self.model_config.dtype)
         features_1 = self.sam_model(images_crop)
         features_2 = self.vision_model(images_crop, features_1)
         features = torch.cat(
@@ -793,9 +812,9 @@ class DeepseekOCRForCausalLM(
     ) -> torch.Tensor:
         """Eager encoder forward with optional per-path execution.
 
-        ``path="default"``: full forward (global + local + assembly).
-        ``path="global"``: global-only batched forward with newlines.
-        ``path="local"``: local-only batched forward without newlines.
+        `path="default"`: full forward (global + local + assembly).
+        `path="global"`: global-only batched forward with newlines.
+        `path="local"`: local-only batched forward without newlines.
         """
         if path == "default":
             # Original eager implementation: process each image one by one
@@ -828,20 +847,20 @@ class DeepseekOCRForCausalLM(
     ) -> None:
         """Assemble per-image embeddings from global and local encoder outputs.
 
-        ``output['global']`` contains global-image features with newlines already
+        `output['global']` contains global-image features with newlines already
         inserted (from CUDA graph replay or eager fallback):
-        ``[B * 272, n_embed]``.
+        `[B * 272, n_embed]`.
 
-        ``output['local']`` contains local-patch features without
+        `output['local']` contains local-patch features without
         newlines (from CUDA graph replay or eager fallback):
-        ``[P * 100, n_embed]``. May be ``None`` if no patches in batch.
+        `[P * 100, n_embed]`. May be `None` if no patches in batch.
 
         This method:
-        1. Splits ``output['global']`` into per-image global portions.
-        2. Splits ``output['local']`` into per-image patch groups.
+        1. Splits `output['global']` into per-image global portions.
+        2. Splits `output['local']` into per-image patch groups.
         3. For each image: assembles patch grid with newlines via
-           ``_assemble_patch_grid``, then concatenates
-           ``[local_tiled, global, view_seperator]``.
+           `_assemble_patch_grid`, then concatenates
+           `[local_tiled, global, view_seperator]`.
         """
         output = outputs["global"]
         local_output = outputs.get("local")

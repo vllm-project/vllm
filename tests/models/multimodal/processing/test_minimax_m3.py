@@ -3,18 +3,34 @@
 """Unit tests for MiniMax-M3 VL preprocessing (sglang-aligned size spec).
 
 These exercise the vendored processor directly (no checkpoint / GPU needed) and
-pin the ``compute_aligned_size`` / ``resolve_max_long_side_pixel`` contract
+pin the `compute_aligned_size` / `resolve_max_long_side_pixel` contract
 against the sglang reference algorithm
-(``python/sglang/srt/multimodal/processors/minimax_m3_vl.py``).
+(`python/sglang/srt/multimodal/processors/minimax_m3_vl.py`).
+
+The processor-level tests at the end build a checkpoint-free model directory so
+they can go through the full multimodal processor, including the processor
+cache.
 """
 
+import numpy as np
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+from tokenizers.models import BPE
+from tokenizers.pre_tokenizers import ByteLevel
+from tokenizers.trainers import BpeTrainer
+from transformers import MiniMaxM3VLConfig, TokenizersBackend
+from transformers.video_utils import VideoMetadata
 
+from vllm.config import ModelConfig
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache.base import MultiModalProcessorOnlyCache
 from vllm.transformers_utils.processors.minimax_m3 import (
     MIN_SHORT_SIDE_PIXEL,
     MiniMaxM3VLImageProcessor,
     MiniMaxM3VLVideoProcessor,
+    MiniMaxVLProcessor,
     compute_aligned_size,
     resolve_max_long_side_pixel,
 )
@@ -158,3 +174,102 @@ def test_video_volume_cap_raises_by_default():
     video = torch.randint(0, 255, (700, 3, 672, 672), dtype=torch.uint8)
     with pytest.raises(ValueError, match="max_total_pixels"):
         proc.preprocess(videos=[video], return_tensors="pt")
+
+
+# --------------------------------------------------------------------------- #
+# Full processor: timestamps and the processor cache
+# --------------------------------------------------------------------------- #
+def _metadata(fps, frames_indices):
+    return {
+        "fps": fps,
+        "frames_indices": frames_indices,
+        "total_num_frames": 12,
+    }
+
+
+@pytest.fixture(scope="module")
+def tokenizer():
+    special_tokens = [
+        "<unk>",
+        "]<]image[>[",
+        "]<]video[>[",
+        "]<]start of image[>[",
+        "]<]end of image[>[",
+    ]
+    backend = Tokenizer(BPE(unk_token="<unk>"))
+    backend.pre_tokenizer = ByteLevel(add_prefix_space=False, use_regex=False)
+    backend.decoder = ByteLevelDecoder()
+    backend.train_from_iterator(
+        ["]<]video[>[Describe this video.", "A short clip."],
+        BpeTrainer(
+            vocab_size=512,
+            special_tokens=special_tokens,
+            initial_alphabet=ByteLevel.alphabet(),
+        ),
+    )
+    return TokenizersBackend(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        additional_special_tokens=special_tokens[1:],
+    )
+
+
+@pytest.fixture(scope="module")
+def hf_processor(tokenizer):
+    return MiniMaxVLProcessor(
+        image_processor=MiniMaxM3VLImageProcessor(),
+        tokenizer=tokenizer,
+        video_processor=MiniMaxM3VLVideoProcessor(),
+    )
+
+
+@pytest.fixture(scope="module")
+def mm_processor(tmp_path_factory, tokenizer, hf_processor):
+    tmp_path = tmp_path_factory.mktemp("minimax_m3_processor")
+    hf_processor.save_pretrained(tmp_path)
+    MiniMaxM3VLConfig(
+        architectures=["MiniMaxM3SparseForConditionalGeneration"],
+        text_config={"vocab_size": len(tokenizer), "hidden_size": 8},
+        vision_config={"hidden_size": 8},
+    ).save_pretrained(tmp_path)
+
+    return MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(
+            str(tmp_path),
+            max_model_len=4096,
+            limit_mm_per_prompt={"image": 1, "video": 1},
+        )
+    )
+
+
+def _process(mm_processor, metadata, cache=None):
+    frames = np.zeros((4, 28, 28, 3), dtype=np.uint8)
+    return mm_processor(
+        "]<]video[>[",
+        mm_items=mm_processor.info.parse_mm_data({"video": [(frames, metadata)]}),
+        cache=cache,
+    )
+
+
+@pytest.mark.parametrize("fps", [0.0, 2.0])
+def test_video_cache_miss_preserves_metadata(
+    mm_processor, hf_processor, tokenizer, fps
+):
+    metadata = _metadata(fps, [0, 3, 6, 9])
+    reference = _process(mm_processor, metadata)
+    cache = MultiModalProcessorOnlyCache(mm_processor.info.ctx.model_config)
+    cached = _process(mm_processor, metadata, cache)
+    assert cached["prompt_token_ids"] == reference["prompt_token_ids"]
+
+    expected_timestamps = fps > 0
+    text = tokenizer.decode(reference["prompt_token_ids"])
+    assert ("seconds" in text) is expected_timestamps
+
+    out = hf_processor(
+        text="]<]video[>[",
+        videos=[np.zeros((4, 28, 28, 3), dtype=np.uint8)],
+        video_metadata=[VideoMetadata(**metadata)],
+        return_tensors="pt",
+    )
+    text = tokenizer.decode(out["input_ids"][0])
+    assert ("seconds" in text) is expected_timestamps

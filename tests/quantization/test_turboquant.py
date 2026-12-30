@@ -248,7 +248,7 @@ class TestHybridAttentionIndices:
         mc = self._fake_model_config(text_cfg=cfg)
         assert _get_full_attention_layer_indices(mc) == [2, 4, 5]
 
-    def test_layers_block_type_jamba(self):
+    def test_layers_block_type_zamba2(self):
         from vllm.model_executor.layers.quantization.turboquant.config import (
             _get_full_attention_layer_indices,
         )
@@ -284,7 +284,7 @@ class TestTurboQuantKVCacheSpec:
         from vllm.v1.attention.backends.turboquant_attn import (
             TurboQuantAttentionBackend,
         )
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm.v1.kv_cache_interface import AttentionSpec
 
         layer = SimpleNamespace(
             attn_type="decoder",
@@ -300,8 +300,10 @@ class TestTurboQuantKVCacheSpec:
 
         # The layer builds an unpacked spec; the worker's spec-collection
         # loop applies TQ slot packing via the backend's customize_spec hook.
-        spec = Attention.get_kv_cache_spec(layer, vllm_config)
-        assert isinstance(spec, FullAttentionSpec)
+        layer_config = Attention.get_kv_cache_config(layer, vllm_config)
+        assert layer_config is not None
+        spec = layer_config.spec
+        assert isinstance(spec, AttentionSpec)
         assert spec.kv_quant_mode.is_turboquant
         assert spec.state_content_bytes is None
 
@@ -343,9 +345,9 @@ class TestTurboQuantWorkspaceReservation:
 
     @staticmethod
     def _fake_kv_cache_spec():
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm.v1.kv_cache_interface import AttentionSpec
 
-        return FullAttentionSpec(
+        return AttentionSpec(
             block_size=32,
             num_kv_heads=4,
             head_size=128,
@@ -780,3 +782,35 @@ class TestStoreDecodeRoundTrip:
             assert cos_sim > threshold, (
                 f"Preset {preset} head {h}: cosine_sim={cos_sim:.4f} < {threshold}"
             )
+
+    @pytest.mark.parametrize("preset", ["turboquant_k8v4", "turboquant_4bit_nc"])
+    def test_soa_store_into_padded_pages(self, preset):
+        """Slot 16 writes block 1 and leaves block 0 and the padding row zero."""
+        from vllm.v1.attention.ops.turboquant_soa import triton_turboquant_store as soa
+
+        cfg = TurboQuantConfig.from_cache_dtype(preset, head_dim=128)
+        device = DEVICE_TYPE
+        storage = torch.zeros(
+            2, 17, 1, cfg.slot_size_aligned, device=device, dtype=torch.uint8
+        )
+        centroids = get_centroids(128, cfg.centroid_bits).to(device)
+        token = torch.arange(128, device=device, dtype=torch.float16).view(1, 1, -1)
+
+        soa.triton_turboquant_store(
+            key=token,
+            value=token,
+            kv_cache=storage[:, :16],
+            slot_mapping=torch.tensor([16], device=device, dtype=torch.int32),
+            PiT=_build_hadamard(128, device),
+            midpoints=(centroids[:-1] + centroids[1:]) / 2,
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            key_fp8=cfg.key_fp8,
+            centroids=centroids,
+            norm_correction=cfg.norm_correction,
+        )
+
+        assert not storage[0].any()
+        assert storage[1, 0].any()
+        assert not storage[1, 16].any()

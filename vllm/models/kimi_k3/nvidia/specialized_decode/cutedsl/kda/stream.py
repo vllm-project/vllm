@@ -56,9 +56,9 @@ def load_shared_bf16x4(pointer):
 
 
 class KdaStream(KdaWide):
-    """KdaWide's operands and semantics; ``ctas`` persistent CTAs (two per SM),
-    ``conv_dim_first`` the convolution cache layout ([channel, window] when true,
-    else [window, channel] per slot) and ``window`` its length."""
+    """KdaWide's operands and semantics; `ctas` persistent CTAs (two per SM),
+    `conv_dim_first` the convolution cache layout ([channel, window] when true,
+    else [window, channel] per slot) and `window` its length."""
 
     def __init__(
         self,
@@ -76,7 +76,15 @@ class KdaStream(KdaWide):
 
     @cute.jit
     def __call__(self, *args):
-        launch(self.kernel, args, self.ctas, THREADS, min_blocks_per_mp=CTAS_PER_SM)
+        *args, pdl = args
+        launch(
+            self.kernel,
+            args,
+            self.ctas,
+            THREADS,
+            pdl=pdl,
+            min_blocks_per_mp=CTAS_PER_SM,
+        )
 
     @cute.jit
     def item_slots(self, args, item):

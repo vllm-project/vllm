@@ -2,24 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit test for the batched kpool decode-update kernel.
 
-Validates ``kpool_decode_update_and_maybe_write_cache_batched`` against an
+Validates `kpool_decode_update_and_maybe_write_cache_batched` against an
 independent pure-torch reference that replicates the per-request, in-position
 order semantics: stash each token into a paged tail ring; on pool completion
-(``pos % pool_size == pool_size-1``) softmax(gate+ape)-weighted sum + Hadamard-128
+(`pos % pool_size == pool_size-1`) softmax(gate+ape)-weighted sum + Hadamard-128
 + per-vector fp8 absmax quant + write to the indexer K cache. Covers
 no-completion, completion-at-end, completion-mid-batch, non-uniform padding,
 plain decode, plus a randomized fuzz pass.
 
-The kernel iterates each request's ``next_n`` tokens in position order inside
+The kernel iterates each request's `next_n` tokens in position order inside
 one program (grid = num_requests) to preserve the pool-completion
 read-after-stash dependency; the reference mirrors that ordering.
 
-``test_decode_writer_matches_prefill_writer`` is deliberately NOT
+`test_decode_writer_matches_prefill_writer` is deliberately NOT
 reference-based: it checks the decode writer against the *prefill* writer
-(``kpool_compress_and_write_cache``), the invariant that actually matters in
+(`kpool_compress_and_write_cache`), the invariant that actually matters in
 production. A hand-written reference can drift to match a buggy kernel -- that
 is exactly how the stash-gating bug (intra-pool tokens never entering the tail
-ring, because the stash was gated on the pool-granular ``slot_mapping``) stayed
+ring, because the stash was gated on the pool-granular `slot_mapping`) stayed
 green here.
 """
 
@@ -61,159 +61,6 @@ def _make_caches():
         NUM_BLOCKS, 2, POOL_SIZE, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
     )
     return kv, tail
-
-
-@pytest.mark.parametrize("start_remainder", range(4))
-@pytest.mark.parametrize("chunk_size", [1, 3, 12])
-@pytest.mark.parametrize("preceding_request", [False, True])
-@pytest.mark.parametrize("ring_size,padding", [(4, 0), (16, 64)])
-def test_chunked_prefill_uses_its_own_pool_history(
-    start_remainder: int,
-    chunk_size: int,
-    preceding_request: bool,
-    ring_size: int,
-    padding: int,
-):
-    """Chunk boundaries must not drop pools or mix different requests' keys."""
-    from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm.forward_context import set_forward_context
-    from vllm.v1.attention.backends.mla.indexer import (
-        DeepseekV32IndexerMetadata,
-        DeepseekV32IndexerPrefillMetadata,
-    )
-    from vllm.v1.worker.workspace import init_workspace_manager
-
-    if current_platform.is_rocm():
-        from vllm.models.glm5next.amd.sparse_indexer import (
-            sparse_attn_indexer_kpool,
-        )
-    else:
-        from vllm.models.glm5next.nvidia.sparse_indexer import (
-            sparse_attn_indexer_kpool,
-        )
-
-    torch.manual_seed(0)
-    pool = 4
-    start = 32 + start_remainder
-    end = start + chunk_size
-    key = torch.randn(48, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    score = torch.randn_like(key)
-    ape = torch.randn(pool, HEAD_DIM, dtype=torch.float32, device="cuda")
-    kv, tail = _make_caches()
-    tail = torch.empty_strided(
-        (NUM_BLOCKS, 2, ring_size, HEAD_DIM),
-        (2 * ring_size * HEAD_DIM + padding, ring_size * HEAD_DIM, HEAD_DIM, 1),
-        dtype=tail.dtype,
-        device=tail.device,
-    ).zero_()
-    expected = kv.clone()
-    prior_pos = torch.arange(start, device="cuda")
-    kpool_seed_tail_cache(
-        tail,
-        key[:start],
-        score[:start],
-        ring_size + prior_pos % ring_size,
-        pool,
-        HEAD_DIM,
-    )
-
-    positions = torch.arange(start, end, device="cuda")
-    slots = torch.where(positions % pool == pool - 1, positions // pool, -1)
-    tail_slots = ring_size + positions % ring_size
-    batch_key, batch_score = key[start:end], score[start:end]
-    first_pool, last_pool = start // pool, end // pool
-    if last_pool > first_pool:
-        kpool_compress_and_write_cache(
-            expected,
-            key[first_pool * pool : last_pool * pool].reshape(-1, pool, HEAD_DIM),
-            score[first_pool * pool : last_pool * pool].reshape(-1, pool, HEAD_DIM),
-            ape,
-            torch.arange(first_pool, last_pool, device="cuda"),
-            pool,
-            HEAD_DIM,
-        )
-
-    if preceding_request:
-        prior_key = torch.randn(12, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-        prior_score = torch.randn_like(prior_key)
-        prior_positions = torch.arange(12, device="cuda")
-        prior_slots = torch.where(
-            prior_positions % pool == pool - 1, 64 + prior_positions // pool, -1
-        )
-        kpool_compress_and_write_cache(
-            expected,
-            prior_key.reshape(-1, pool, HEAD_DIM),
-            prior_score.reshape(-1, pool, HEAD_DIM),
-            ape,
-            torch.arange(64, 67, device="cuda"),
-            pool,
-            HEAD_DIM,
-        )
-        positions = torch.cat((prior_positions, positions))
-        slots = torch.cat((prior_slots, slots))
-        tail_slots = torch.cat(
-            (2 * ring_size + prior_positions % ring_size, tail_slots)
-        )
-        batch_key = torch.cat((prior_key, batch_key))
-        batch_score = torch.cat((prior_score, batch_score))
-
-    n = len(positions)
-    metadata = DeepseekV32IndexerMetadata(
-        seq_lens=torch.tensor(
-            [12, end] if preceding_request else [end],
-            device="cuda",
-            dtype=torch.int32,
-        ),
-        max_seq_len=end,
-        slot_mapping=slots,
-        num_decodes=0,
-        num_decode_tokens=0,
-        num_prefills=1 + preceding_request,
-        num_prefill_tokens=n,
-        prefill=DeepseekV32IndexerPrefillMetadata([], max_prefill_seq_len=end),
-    )
-    tail_metadata = DeepseekV32IndexerMetadata(
-        seq_lens=metadata.seq_lens,
-        max_seq_len=end,
-        slot_mapping=tail_slots,
-        num_decodes=0,
-        num_decode_tokens=0,
-        num_prefills=metadata.num_prefills,
-        num_prefill_tokens=n,
-    )
-    config = VllmConfig()
-    init_workspace_manager(torch.device("cuda"))
-    topk = torch.empty(n, 128, dtype=torch.int32, device="cuda")
-    with (
-        set_current_vllm_config(config),
-        set_forward_context({"indexer": metadata, "tail": tail_metadata}, config),
-    ):
-        sparse_attn_indexer_kpool(
-            hidden_states=batch_key,
-            k_cache_prefix="indexer",
-            kv_cache=kv,
-            q_quant=batch_key,
-            q_scale=None,
-            k=batch_key,
-            weights=torch.ones(n, 1, device="cuda"),
-            quant_block_size=HEAD_DIM,
-            scale_fmt="ue8m0",
-            topk_tokens=128,
-            head_dim=HEAD_DIM,
-            max_pool_len=32,
-            total_seq_lens=48,
-            topk_indices_buffer=topk,
-            skip_k_cache_insert=False,
-            gate_score=batch_score,
-            compress_ape=ape,
-            index_kpool=pool,
-            positions=positions,
-            tail_kv_cache=tail,
-            tail_prefix="tail",
-        )
-    assert torch.equal(kv, expected), (
-        "Chunked prefill must write the same pool bytes as an unbroken prefill"
-    )
 
 
 def _tail_slot_for(blocks, pos):
@@ -649,10 +496,45 @@ def test_leading_invalid_tail_slot():
     _assert_eq(r_ref, r_kern)
 
 
+@pytest.mark.parametrize("ring", [4, 8])
+def test_prefill_completes_pools_across_chunks(ring):
+    """One token finishes request A's pool, then three finish request B's."""
+    torch.manual_seed(0)
+    pool = 4
+    kv, _ = _make_caches()
+    expected = torch.zeros_like(kv)
+    keys = torch.randn(2, pool, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    scores = torch.randn_like(keys)
+    ape = torch.randn(pool, HEAD_DIM, device="cuda")
+    kpool_compress_and_write_cache(
+        expected, keys, scores, ape, torch.arange(2, device="cuda"), pool
+    )
+
+    # Use the last pool of each ring and pad the physical tail strides.
+    tail = torch.zeros(3, 2, ring + 1, HEAD_DIM, dtype=keys.dtype, device="cuda")[
+        :, :, :ring
+    ]
+    tail[1, :, -4:-1] = torch.stack((keys[0, :3], scores[0, :3]))
+    tail[2, :, -4] = torch.stack((keys[1, 0], scores[1, 0]))
+    kpool_compress_and_write_cache(
+        kv,
+        torch.cat((keys[0, 3:], keys[1, 1:])),
+        torch.cat((scores[0, 3:], scores[1, 1:])),
+        ape,
+        torch.tensor([0, -1, -1, 1], device="cuda"),
+        pool,
+        tail_kv_cache=tail,
+        tail_slot_mapping=torch.tensor(
+            [2 * ring - 1, 3 * ring - 3, 3 * ring - 2, 3 * ring - 1], device="cuda"
+        ),
+    )
+    assert torch.equal(kv, expected)
+
+
 def test_prefill_seed_honors_padded_tail_block_stride():
     """The tail shares a padded indexer allocation in production.
 
-    ``get_kv_cache_config_from_groups`` aliases each tail tensor onto its
+    `get_kv_cache_config_from_groups` aliases each tail tensor onto its
     indexer tensor with the indexer's block stride (38016 B for GLM-5.3-Flash
     vs a dense 2048 B tail block), so a seed kernel that addresses blocks
     densely writes into an unrelated indexer block and leaves the request's
@@ -694,6 +576,70 @@ def test_prefill_seed_honors_padded_tail_block_stride():
     assert torch.all(backing[compact_offset : compact_offset + HEAD_DIM] == sentinel)
 
 
+def _guarded_tail(num_blocks, ring, num_guard_blocks, sentinel):
+    """A `num_blocks`-row tail cache followed by sentinel-filled guard rows, so
+    an out-of-range store lands in memory the test can inspect."""
+    backing = torch.full(
+        (num_blocks + num_guard_blocks, 2, ring, HEAD_DIM),
+        sentinel,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    return backing, backing[:num_blocks]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AMD kpool ops")
+def test_prefill_seed_skips_out_of_range_tail_block():
+    """A tail slot past the tail cache must not be stored."""
+    kpool, num_blocks, sentinel = 4, 3, -123.0
+    backing, tail = _guarded_tail(num_blocks, kpool, 4, sentinel)
+    blocks = [1, num_blocks, num_blocks + 2]
+    key = torch.randn(len(blocks), HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    score = torch.randn_like(key)
+    tail_slot = torch.tensor(
+        [b * kpool + 1 for b in blocks], dtype=torch.int64, device="cuda"
+    )
+
+    kpool_seed_tail_cache(tail, key, score, tail_slot, kpool, HEAD_DIM)
+    torch.accelerator.synchronize()
+
+    assert torch.equal(tail[1, 0, 1], key[0])
+    assert torch.equal(tail[1, 1, 1], score[0])
+    assert torch.all(backing[num_blocks:] == sentinel)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AMD kpool ops")
+@pytest.mark.parametrize("completes", [False, True])
+def test_decode_update_skips_out_of_range_tail_block(completes):
+    """A decode tail slot past the tail cache must not be stashed, whether or
+    not its token also completes a pool."""
+    kpool, num_blocks, sentinel = 4, 3, -123.0
+    backing, tail = _guarded_tail(num_blocks, kpool, 4, sentinel)
+    kv = torch.zeros(4, PAGE_SIZE, HEAD_DIM + 4, dtype=torch.uint8, device="cuda")
+    blocks = [1, num_blocks + 1]
+    pos_value = kpool - 1 if completes else 1
+    pos = torch.full((2, 1), pos_value, dtype=torch.int32, device="cuda")
+    tail_slot = torch.tensor(
+        [[b * kpool + pos_value] for b in blocks], dtype=torch.int32, device="cuda"
+    )
+    slot_map = torch.full(
+        (2, 1), 0 if completes else -1, dtype=torch.int32, device="cuda"
+    )
+    slot_map[1, 0] = 1 if completes else -1
+    key = torch.randn(2, 1, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    score = torch.randn_like(key)
+    ape = torch.zeros(kpool, HEAD_DIM, dtype=torch.float32, device="cuda")
+
+    kpool_decode_update_and_maybe_write_cache_batched(
+        kv, tail, tail_slot, key, score, ape, slot_map, pos, kpool, HEAD_DIM
+    )
+    torch.accelerator.synchronize()
+
+    assert torch.equal(tail[1, 0, pos_value], key[0, 0])
+    assert torch.equal(tail[1, 1, pos_value], score[0, 0])
+    assert torch.all(backing[num_blocks:] == sentinel)
+
+
 @pytest.mark.parametrize(
     "case_id",
     [
@@ -704,7 +650,20 @@ def test_prefill_seed_honors_padded_tail_block_stride():
         "plain_decode",
     ],
 )
-def test_batched_matches_reference(case_id):
+@pytest.mark.parametrize(
+    "pos_dtype",
+    [
+        torch.int32,
+        pytest.param(
+            torch.int64,
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(),
+                reason="the AMD indexer passes int64 positions",
+            ),
+        ),
+    ],
+)
+def test_batched_matches_reference(case_id, pos_dtype):
     torch.manual_seed(0)
     if case_id == "no_completion":
         B, next_n, blocks = 3, 4, [0, 1, 2]
@@ -761,7 +720,9 @@ def test_batched_matches_reference(case_id):
     kv, tail = _make_caches()
     _seed_prior(tail, blocks, n_prior)
     r_ref = _torch_reference(kv, tail, tail_slot, key, score, ape, slot_map, pos)
-    r_kern = _run_kernel(kv, tail, tail_slot, key, score, ape, slot_map, pos)
+    r_kern = _run_kernel(
+        kv, tail, tail_slot, key, score, ape, slot_map, pos.to(pos_dtype)
+    )
     _assert_eq(r_ref, r_kern)
 
 
@@ -821,3 +782,79 @@ def test_batched_matches_reference_fuzz(seed):
     # Random inputs can land the pooled value on a bf16 rounding midpoint,
     # where the kernel and the CPU reference may round apart by one fp8 step.
     _assert_eq(r_ref, r_kern, k_byte_tol=1)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AMD kpool ops")
+@pytest.mark.parametrize("row_start", [0, 5])
+@pytest.mark.parametrize("rows", [1, 16, 64])
+def test_expand_pools_and_append_tail_in_place(rows, row_start):
+    """The fused in-place call the AMD indexer makes (int32 pool ids, int64
+    positions, `seq_len_offset=1`, `out=` a wide buffer row slice) matches
+    `expand_pools_to_tokens` + `append_tail_to_topk`. `row_start` > 0 is the
+    prefill-chunk call, where `out` and `positions` are offset views."""
+    from vllm.models.glm5next.amd.ops.kpool_compress import (
+        append_tail_to_topk,
+        expand_pools_and_append_tail,
+        expand_pools_to_tokens,
+    )
+
+    pool_size, n_groups = 4, 512
+    topk = n_groups * pool_size
+    width = topk + 128  # topk_indices_buffer rows are wider than the result
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    positions_full = torch.randint(
+        0, 60000, (row_start + rows,), dtype=torch.int64, device="cuda", generator=g
+    )
+    positions = positions_full[row_start : row_start + rows]
+    # A request's first decode steps: no complete pool, then exactly one.
+    first = torch.arange(min(rows, 5), device="cuda")
+    positions[: first.shape[0]] = first
+    seq_lens = (positions + 1).to(torch.int32)
+    pool_lens = seq_lens // pool_size
+    rand = torch.rand(rows, n_groups, device="cuda", generator=g)
+    pool_ids = (rand * pool_lens.clamp(min=1)[:, None]).to(torch.int32)
+    pool_ids[rand < 0.15] = -1  # unused top-k slots
+    pool_ids[pool_lens == 0] = -1  # no complete pool to select yet
+
+    expanded = expand_pools_to_tokens(
+        pool_ids.to(torch.int64), pool_ids >= 0, topk, pool_size
+    )
+    ref_rows = append_tail_to_topk(expanded, seq_lens, pool_lens, pool_size)
+    ref = torch.full((rows, width), -1, dtype=torch.int32, device="cuda")
+    ref[:, : ref_rows.shape[1]] = ref_rows
+
+    end = row_start + rows
+    buf = torch.full((end + 3, width), 7, dtype=torch.int32, device="cuda")
+    expand_pools_and_append_tail(
+        pool_ids, positions, pool_size, seq_len_offset=1, out=buf[row_start:end]
+    )
+
+    torch.testing.assert_close(buf[row_start:end], ref, rtol=0, atol=0)
+    # Rows outside the slice are untouched.
+    assert (buf[:row_start] == 7).all() and (buf[end:] == 7).all()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AMD kpool ops")
+def test_expand_pools_and_append_tail_compiles_once_for_offset_positions():
+    """A prefill chunk's `positions[token_start:]` view is 16-byte aligned only
+    for an even token_start; both must share one compiled kernel."""
+    from vllm.models.glm5next.amd.ops.kpool_compress import (
+        _expand_pools_and_append_tail_kernel,
+        expand_pools_and_append_tail,
+    )
+
+    pool_size, n_groups, rows = 4, 512, 8
+    kernel_cache = _expand_pools_and_append_tail_kernel.device_caches[
+        torch.accelerator.current_device_index()
+    ][0]
+    kernel_cache.clear()
+    positions = torch.arange(4096, 4096 + rows + 3, dtype=torch.int64, device="cuda")
+    pool_ids = torch.zeros(rows, n_groups, dtype=torch.int32, device="cuda")
+    for token_start in (0, 1, 2, 3):
+        expand_pools_and_append_tail(
+            pool_ids,
+            positions[token_start : token_start + rows],
+            pool_size,
+            seq_len_offset=1,
+        )
+        assert len(kernel_cache) == 1, f"recompiled at token_start={token_start}"
