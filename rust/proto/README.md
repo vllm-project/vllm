@@ -77,14 +77,14 @@ embeddings leave `token_ids` and `is_token_ids` empty. Mixed prompts set both
 to `num_tokens` entries, where `is_token_ids[i]` true means row `i` is a token
 lookup of `token_ids[i]`.
 
-The feature is opt-in on the engine: start vLLM with `--enable-prompt-embeds`
-(for example `vllm-rs serve <model> -- --enable-prompt-embeds`). The frontend
+Enable prompt embeddings on a BF16 engine with a gRPC listener, for example
+`vllm-rs serve <model> --grpc-port 50051 -- --enable-prompt-embeds --dtype bfloat16`. The frontend
 reads the embedding width from the engine's ready response and rejects the
 request with `INVALID_ARGUMENT` when the feature is off, the widths disagree,
 or the request is malformed. Older servers do not know oneof member 22 and
 reject the request, rather than silently ignoring the embeddings.
 
-Limits and scope of the prototype:
+Limits:
 
 - Rows are BF16 only. `bf16_le` must be exactly `num_tokens * hidden_size * 2`
   bytes and at most 16 MiB, which is subject to the gRPC message limits too.

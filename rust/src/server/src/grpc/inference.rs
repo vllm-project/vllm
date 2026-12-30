@@ -94,7 +94,6 @@ impl InferenceServiceImpl {
                         embeds,
                         &ready,
                         proto_request.response.as_ref(),
-                        proto_request.truncate_prompt_tokens,
                         !proto_request.media.is_empty(),
                     )?;
                     proto_request.prompt =

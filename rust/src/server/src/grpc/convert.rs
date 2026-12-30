@@ -183,13 +183,9 @@ pub(super) fn prompt_embeds_from_proto(
     embeds: pb::PromptEmbeds,
     ready: &[&EngineCoreReadyResponse],
     response: Option<&pb::ResponseOptions>,
-    truncate_prompt_tokens: u32,
     has_media: bool,
 ) -> Result<(Vec<u32>, PromptEmbeds), Status> {
     let invalid = |message: &str| Status::invalid_argument(format!("prompt_embeds: {message}"));
-    if truncate_prompt_tokens != 0 {
-        return Err(invalid("truncate_prompt_tokens is not supported"));
-    }
     if has_media {
         return Err(invalid("media is not supported"));
     }
@@ -751,13 +747,13 @@ impl ResponseOpts {
 mod tests {
     use std::assert_matches;
 
-    use super::prompt_embeds_from_proto;
     use prost::Message as _;
-    use vllm_engine_core_client::protocol::dtype::ModelDtype;
+    use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
     use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
     use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
     use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
+    use vllm_engine_core_client::protocol::tensor::WireArrayData;
     use vllm_text::{
         FinishReason, Finished, Prompt, SamplingHints, SamplingLimits, lower_sampling_params,
     };
@@ -765,7 +761,8 @@ mod tests {
 
     use super::pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
     use super::{
-        ResponseOpts, json_to_proto_struct, pb, to_finish_info, to_sequence_output, to_text_request,
+        ResponseOpts, json_to_proto_struct, pb, prompt_embeds_from_proto, to_finish_info,
+        to_sequence_output, to_text_request,
     };
     use crate::model_names::ServedModelNames;
 
@@ -1639,10 +1636,9 @@ mod tests {
         ready: &EngineCoreReadyResponse,
         proto: pb::PromptEmbeds,
         response: Option<&pb::ResponseOptions>,
-        truncate_prompt_tokens: u32,
         has_media: bool,
     ) -> String {
-        prompt_embeds_from_proto(proto, &[ready], response, truncate_prompt_tokens, has_media)
+        prompt_embeds_from_proto(proto, &[ready], response, has_media)
             .unwrap_err()
             .message()
             .to_string()
@@ -1655,7 +1651,6 @@ mod tests {
             embeds_proto(2, 4, payload.clone()),
             &[&prompt_embeds_ready(Some(4))],
             None,
-            0,
             false,
         )
         .unwrap();
@@ -1663,13 +1658,8 @@ mod tests {
         assert_eq!(ids, vec![0, 0]);
         assert_eq!(embeds.is_token_ids, None);
         assert_eq!(embeds.tensor.shape, vec![2, 4]);
-        assert!(matches!(
-            embeds.tensor.dtype,
-            vllm_engine_core_client::protocol::dtype::TensorDtype::Bf16
-        ));
-        let vllm_engine_core_client::protocol::tensor::WireArrayData::RawView(bytes) =
-            &embeds.tensor.data
-        else {
+        assert!(matches!(embeds.tensor.dtype, TensorDtype::Bf16));
+        let WireArrayData::RawView(bytes) = &embeds.tensor.data else {
             panic!("expected inline raw bytes");
         };
         assert_eq!(bytes.as_ref(), payload.as_slice());
@@ -1682,8 +1672,7 @@ mod tests {
         proto.is_token_ids = vec![true, false];
 
         let (ids, embeds) =
-            prompt_embeds_from_proto(proto, &[&prompt_embeds_ready(Some(4))], None, 0, false)
-                .unwrap();
+            prompt_embeds_from_proto(proto, &[&prompt_embeds_ready(Some(4))], None, false).unwrap();
 
         assert_eq!(ids, vec![11, 0]);
         assert_eq!(embeds.is_token_ids, Some(vec![true, false]));
@@ -1709,7 +1698,6 @@ mod tests {
                     &prompt_embeds_ready(None),
                     embeds_proto(2, 4, vec![0; 16]),
                     None,
-                    0,
                     false,
                 ),
                 "--enable-prompt-embeds",
@@ -1722,21 +1710,20 @@ mod tests {
                     },
                     embeds_proto(2, 4, vec![0; 16]),
                     None,
-                    0,
                     false,
                 ),
                 "bfloat16",
             ),
             (
-                embeds_error(&ready, embeds_proto(2, 8, vec![0; 32]), None, 0, false),
+                embeds_error(&ready, embeds_proto(2, 8, vec![0; 32]), None, false),
                 "does not match",
             ),
             (
-                embeds_error(&ready, embeds_proto(0, 4, Vec::new()), None, 0, false),
+                embeds_error(&ready, embeds_proto(0, 4, Vec::new()), None, false),
                 "nonzero",
             ),
             (
-                embeds_error(&ready, embeds_proto(2, 4, vec![0; 15]), None, 0, false),
+                embeds_error(&ready, embeds_proto(2, 4, vec![0; 15]), None, false),
                 "bytes",
             ),
             (
@@ -1744,33 +1731,27 @@ mod tests {
                     &prompt_embeds_ready(Some(4)),
                     embeds_proto(32, 4, vec![0; 256]),
                     None,
-                    0,
                     false,
                 ),
                 "exceed the model context",
             ),
             (
-                embeds_error(&ready, mask_len, None, 0, false),
+                embeds_error(&ready, mask_len, None, false),
                 "must both have",
             ),
             (
-                embeds_error(&ready, all_tokens, None, 0, false),
+                embeds_error(&ready, all_tokens, None, false),
                 "at least one embedding row",
             ),
             (
-                embeds_error(&ready, embeds_proto(2, 4, vec![0; 16]), None, 0, true),
+                embeds_error(&ready, embeds_proto(2, 4, vec![0; 16]), None, true),
                 "media",
-            ),
-            (
-                embeds_error(&ready, embeds_proto(2, 4, vec![0; 16]), None, 3, false),
-                "truncate_prompt_tokens",
             ),
             (
                 embeds_error(
                     &ready,
                     embeds_proto(2, 4, vec![0; 16]),
                     Some(&prompt_logprobs),
-                    0,
                     false,
                 ),
                 "prompt logprobs",

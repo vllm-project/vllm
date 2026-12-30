@@ -4722,7 +4722,7 @@ async fn prompt_embeds_mixed_prompt_sends_zeroed_ids_and_mask() {
 }
 
 #[tokio::test]
-async fn prompt_embeds_reject_kv_transfer_before_engine() {
+async fn prompt_embeds_reject_truncation_and_kv_transfer_before_engine() {
     let (inference_service, control_service, engine_health, engine_task) =
         setup_grpc_service_with_ready(
             b"engine-grpc-prompt-embeds-kv",
@@ -4750,11 +4750,24 @@ async fn prompt_embeds_reject_kv_transfer_before_engine() {
                 is_token_ids: Vec::new(),
             },
         )),
-        extra_args_json: Some(r#"{"kv_transfer_params": {"do_remote_decode": true}}"#.into()),
         ..Default::default()
     };
+    let truncated = pb::GenerateRequest {
+        truncate_prompt_tokens: 1,
+        ..request.clone()
+    };
+    let status = client.generate(truncated).await.expect_err("truncation must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status.message().contains("truncate_prompt_tokens"),
+        "{status}"
+    );
+    let transfer = pb::GenerateRequest {
+        extra_args_json: Some(r#"{"kv_transfer_params": {"do_remote_decode": true}}"#.into()),
+        ..request
+    };
     let status = client
-        .generate(request)
+        .generate(transfer)
         .await
         .expect_err("KV transfer parameters must be rejected");
     assert_eq!(status.code(), Code::InvalidArgument);
