@@ -9,6 +9,7 @@ import pytest
 
 from tests.v1.kv_offload.conftest import flatten_stats, positions_for
 from tests.v1.kv_offload.cpu.helpers import slot_layouts
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LoadStoreSpec,
@@ -144,7 +145,11 @@ def verify_load_output(
 
 
 def check_split_usage_stats(
-    manager: CPUOffloadingManager, write: float, read: float, total: float
+    manager: CPUOffloadingManager,
+    write: float,
+    read: float,
+    total: float,
+    resident: float | None = None,
 ):
     stats = manager.get_stats()
     assert stats is not None
@@ -156,6 +161,10 @@ def check_split_usage_stats(
         read
     )
     assert reduced[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == pytest.approx(total)
+    if resident is not None:
+        assert reduced[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == pytest.approx(
+            resident
+        )
 
 
 def verify_events(
@@ -332,6 +341,176 @@ def test_reset_cache_keeps_quarantined_chunks_out_of_the_pool():
     assert len(chunk_ids) == 3
     assert quarantined_chunk_id not in chunk_ids
     assert manager._get_num_free_chunks() == 0
+
+
+def test_reset_cache_holds_flushed_chunks_until_flushed():
+    manager = make_cpu_manager(num_chunks=4)
+    trigger = StoreTrigger.ON_COMPUTE
+    loaded, idle, storing = to_keys([1]), to_keys([2]), to_keys([3])
+    initial = manager.prepare_store(
+        loaded + idle + storing, [16, 32, 48], _EMPTY_REQ_CTX, trigger=trigger
+    )
+    assert initial is not None and isinstance(initial.store_spec, CPULoadStoreSpec)
+    held_ids = {
+        int(initial.store_spec.chunk_ids[0]),
+        int(initial.store_spec.chunk_ids[2]),
+    }
+    manager.complete_store(loaded + idle, [16, 32], _EMPTY_REQ_CTX, trigger=trigger)
+    manager.prepare_load(loaded, [16], _EMPTY_REQ_CTX)
+
+    manager.reset_cache(loaded + storing, reset_id=1)
+    assert all(
+        r is LookupResult.MISS
+        for r in manager.lookup(loaded + idle + storing, _EMPTY_REQ_CTX)
+    )
+    assert manager.get_num_available_chunks() == 2
+    check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0, resident=0.0)
+
+    # New stores may allocate the 2 unheld chunks, but never the held ones.
+    after_keys = to_keys([10, 11, 12])
+    out = manager.prepare_store(
+        after_keys, [16, 32, 48], _EMPTY_REQ_CTX, trigger=trigger
+    )
+    assert out is not None and isinstance(out.store_spec, CPULoadStoreSpec)
+    assert out.keys_to_store == after_keys[:2]
+    assert out.keys_to_retry == after_keys[2:]
+    assert set(out.store_spec.chunk_ids.tolist()).isdisjoint(held_ids)
+    check_split_usage_stats(manager, write=0.5, read=0.0, total=0.5, resident=0.5)
+
+    # A second reset accumulates newly flushed chunks under its own reset_id.
+    manager.reset_cache(out.keys_to_store, reset_id=2)
+    assert manager.get_num_available_chunks() == 0
+
+    # Once workers report each reset, its held chunks return (idempotently).
+    manager.on_reset_flushed(reset_id=1)
+    manager.on_reset_flushed(reset_id=1)
+    assert manager.get_num_available_chunks() == 2
+    manager.on_reset_flushed(reset_id=2)
+    assert manager.get_num_available_chunks() == 4
+    all_keys = to_keys([20, 21, 22, 23])
+    refill = manager.prepare_store(
+        all_keys, [16, 32, 48, 64], _EMPTY_REQ_CTX, trigger=trigger
+    )
+    assert refill is not None and isinstance(refill.store_spec, CPULoadStoreSpec)
+    assert set(refill.store_spec.chunk_ids.tolist()) == {0, 1, 2, 3}
+
+
+def test_reset_cache_fatal_flush_quarantines_only_fatal_keys():
+    manager = make_cpu_manager(num_chunks=5)
+    trigger = StoreTrigger.ON_COMPUTE
+    pre_fatal, fatal_keys, loaded = to_keys([1]), to_keys([2]), to_keys([3])
+    first = manager.prepare_store(
+        pre_fatal + fatal_keys + loaded, [16, 32, 48], _EMPTY_REQ_CTX, trigger=trigger
+    )
+    assert first is not None and isinstance(first.store_spec, CPULoadStoreSpec)
+    quarantined_ids = set(first.store_spec.chunk_ids[:2].tolist())
+    loaded_id = int(first.store_spec.chunk_ids[2])
+    manager.quarantine_store(pre_fatal)
+    manager.complete_store(loaded, [48], _EMPTY_REQ_CTX, trigger=trigger)
+    manager.prepare_load(loaded, [48], _EMPTY_REQ_CTX)
+
+    manager.reset_cache(fatal_keys + loaded, reset_id=1)
+    # An overlapping reset re-stores the same fatal key into a fresh chunk.
+    re_store = manager.prepare_store(fatal_keys, [16], _EMPTY_REQ_CTX, trigger=trigger)
+    assert re_store is not None and isinstance(re_store.store_spec, CPULoadStoreSpec)
+    re_store_id = int(re_store.store_spec.chunk_ids[0])
+    assert re_store_id not in quarantined_ids
+    manager.reset_cache(fatal_keys, reset_id=2)
+
+    # Flushing reset 1 quarantines only reset 1's fatal chunk; loaded returns
+    # immediately while reset 2's same-key chunk stays reserved until reset 2.
+    manager.on_reset_flushed(fatal_keys, reset_id=1)
+    assert manager.get_num_available_chunks() == 2
+    assert manager._quarantined_chunk_ids == quarantined_ids
+    check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0, resident=0.0)
+
+    manager.on_reset_flushed(reset_id=2)
+    assert manager.get_num_available_chunks() == 3
+    assert manager._quarantined_chunk_ids == quarantined_ids
+
+    # A later independent reset on the 3 healthy chunks returns all 3,
+    # including the returned loaded and re-stored chunks.
+    healthy = to_keys([5, 6, 7])
+    out = manager.prepare_store(healthy, [16, 32, 48], _EMPTY_REQ_CTX, trigger=trigger)
+    assert out is not None and isinstance(out.store_spec, CPULoadStoreSpec)
+    healthy_ids = set(out.store_spec.chunk_ids.tolist())
+    assert healthy_ids.isdisjoint(quarantined_ids)
+    assert {loaded_id, re_store_id} <= healthy_ids
+
+    manager.reset_cache(healthy)
+    assert manager.get_num_available_chunks() == 0
+    manager.on_reset_flushed()
+    assert manager.get_num_available_chunks() == 3
+
+    reused = manager.prepare_store(
+        to_keys([8, 9, 10]), [16, 32, 48], _EMPTY_REQ_CTX, trigger=trigger
+    )
+    assert reused is not None and isinstance(reused.store_spec, CPULoadStoreSpec)
+    assert set(reused.store_spec.chunk_ids.tolist()) == healthy_ids
+
+
+def test_reset_cache_holds_invalidated_in_flight_chunks():
+    manager = make_cpu_manager(num_chunks=2)
+    trigger = StoreTrigger.ON_COMPUTE
+    ctx = ReqContext(
+        req_id="invalidate-me",
+        kv_hints=KvHintsEnvelope(
+            protocol_version="0.1",
+            message_id="m1",
+            actions=[KvHintAction("a1", "cpu.invalidate", "1.0", {"scope": "request"})],
+        ),
+    )
+    key = to_keys([1])
+    manager.on_new_request(ctx)
+    first = manager.prepare_store(key, [16], ctx, trigger=trigger)
+    assert first is not None and isinstance(first.store_spec, CPULoadStoreSpec)
+    held_id = int(first.store_spec.chunk_ids[0])
+    # Finishing while the store is in flight marks the chunk invalidated.
+    manager.on_request_finished(ctx)
+    assert manager.is_invalidated(key[0])
+
+    manager.reset_cache(key)
+    assert manager.get_num_available_chunks() == 1
+    other = manager.prepare_store(to_keys([2]), [16], _EMPTY_REQ_CTX, trigger=trigger)
+    assert other is not None and isinstance(other.store_spec, CPULoadStoreSpec)
+    assert int(other.store_spec.chunk_ids[0]) != held_id
+
+    manager.on_reset_flushed()
+    assert manager.get_num_available_chunks() == 1
+
+
+def test_reset_cache_holds_and_quarantines_multi_slot_chunks():
+    manager = CPUOffloadingManager(
+        4, "lru", group_slot_layouts=slot_layouts({0: 1, 1: 2})
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    healthy_split = make_offload_key(b"healthy-split", 1)
+    fatal_split = make_offload_key(b"fatal-split", 1)
+    out = manager.prepare_store(
+        [healthy_split, fatal_split], [16, 32], _EMPTY_REQ_CTX, trigger=trigger
+    )
+    assert out is not None and isinstance(out.store_spec, CPULoadStoreSpec)
+    assert out.store_spec.rank_chunk_ids is not None
+    healthy_slots = set(out.store_spec.rank_chunk_ids[:, 0].tolist())
+    fatal_slots = set(out.store_spec.rank_chunk_ids[:, 1].tolist())
+    assert len(healthy_slots) == 2 and len(fatal_slots) == 2
+    assert healthy_slots.isdisjoint(fatal_slots)
+
+    manager.reset_cache([healthy_split, fatal_split], reset_id=1)
+    assert manager.get_num_available_chunks() == 0
+    check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0, resident=0.0)
+
+    manager.on_reset_flushed([fatal_split], reset_id=1)
+    assert manager.get_num_available_chunks() == 2
+    assert manager._quarantined_chunk_ids == fatal_slots
+    check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0, resident=0.0)
+
+    reused = manager.prepare_store(
+        [make_offload_key(b"after-reset", 1)], [16], _EMPTY_REQ_CTX, trigger=trigger
+    )
+    assert reused is not None and isinstance(reused.store_spec, CPULoadStoreSpec)
+    assert reused.store_spec.rank_chunk_ids is not None
+    assert set(reused.store_spec.rank_chunk_ids[:, 0].tolist()) == healthy_slots
 
 
 def test_on_step_end_completes_loads_and_failed_stores():
