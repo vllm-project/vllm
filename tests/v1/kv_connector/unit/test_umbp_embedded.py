@@ -954,7 +954,7 @@ def test_object_evicted_after_lookup_follows_failure_policy(
 
     request = same_prompt()
     scheduler.add_request(request)
-    free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    free_blocks = scheduler.kv_cache_manager.get_num_free_blocks()
 
     def evict_after_lookup():
         assert request.prefill_stats.num_external_cached_tokens == num_hit_tokens
@@ -964,9 +964,7 @@ def test_object_evicted_after_lookup_follows_failure_policy(
     if policy == "fail":
         assert request.status == RequestStatus.FINISHED_ERROR
         _run_to_completion(scheduler, worker)
-        assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == (
-            free_blocks
-        )
+        assert scheduler.kv_cache_manager.get_num_free_blocks() == free_blocks
     else:
         scheduled = _run_to_completion(scheduler, worker)
         assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
