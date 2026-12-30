@@ -5259,6 +5259,12 @@ def test_block_pool_change_counter_tracks_lookup_mutations():
     assert pool.reset_prefix_cache()
     assert pool.change_counter > after_eviction
 
+    held = pool.get_new_blocks(1)
+    after_reset = pool.change_counter
+    assert not pool.reset_prefix_cache()
+    assert pool.change_counter == after_reset
+    pool.free_blocks(held)
+
 
 @pytest.mark.parametrize(
     ("lookahead", "num_prompt_tokens", "expected_blocks"),
