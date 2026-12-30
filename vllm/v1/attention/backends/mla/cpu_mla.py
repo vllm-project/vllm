@@ -42,6 +42,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     MultipleOf,
 )
+from vllm.v1.kv_cache_interface import KVCacheLayout
 
 
 class CPUMLABackend(MLACommonBackend):
@@ -67,6 +68,11 @@ class CPUMLABackend(MLACommonBackend):
     @classmethod
     def supports_block_size(cls, block_size: int | None) -> bool:
         return block_size is None or block_size == 16
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # kv_cache.view(-1, ...) requires contiguous layer-outermost storage.
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     @staticmethod
     def get_name() -> str:

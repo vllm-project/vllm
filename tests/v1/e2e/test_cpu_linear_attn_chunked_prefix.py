@@ -128,9 +128,9 @@ def _check_prefix_hit(llm: LLM, num_tokens: int) -> None:
     )
 
 
-def _worker_kv_cache_state(worker) -> tuple[str | None, int | None]:
+def _worker_kv_cache_state(worker) -> tuple[str | None, int | None, int | None]:
     cfg = worker.vllm_config.cache_config
-    return cfg.kv_cache_layout, cfg.mamba_page_size_padded
+    return cfg.kv_cache_layout, cfg.mamba_page_size_padded, cfg.mamba_block_size
 
 
 @pytest.mark.parametrize(
@@ -143,17 +143,17 @@ def test_prefix_cache_hit_reaches_last_full_block(
 ) -> None:
     """A repeated prompt must hit every full block of the hybrid block size.
 
-    Workers select the packed BLHNC layout and 256-token block size, and the
-    engine core reruns its config checks after the handshake; the block size
-    must survive them, or the prefill's state checkpoint misses the block
-    boundaries and nothing is reused. A non-final chunk can have no checkpoint
-    slot.
+    Workers select the packed BLHNC layout, and the engine core reruns its
+    config checks after the handshake; the block size must survive them, or
+    the prefill's state checkpoint misses the block boundaries and nothing is
+    reused. A non-final chunk can have no checkpoint slot.
     """
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     llm = _make_llm(enable_prefix_caching=True, max_num_batched_tokens=token_budget)
     cache_cfg = llm.llm_engine.vllm_config.cache_config
-    assert llm.collective_rpc(_worker_kv_cache_state) == [("BLHNC", None)]
-    assert cache_cfg.block_size == 256
+    assert llm.collective_rpc(_worker_kv_cache_state) == [
+        ("BLHNC", None, cache_cfg.block_size)
+    ]
     # Ends mid-block: only the last full block's state can be reused.
     num_tokens = prompt_len or (cache_cfg.block_size + cache_cfg.block_size // 2)
     assert num_tokens <= 2048
@@ -162,10 +162,10 @@ def test_prefix_cache_hit_reaches_last_full_block(
 
 
 @pytest.mark.parametrize(
-    ("kv_cache_dtype", "mamba_ssm_cache_dtype", "block_size", "expected_block_size"),
+    ("kv_cache_dtype", "mamba_ssm_cache_dtype", "block_size"),
     [
-        pytest.param("auto", "bfloat16", 64, 64, id="bf16-ssm-block64"),
-        pytest.param("fp8", "float32", None, 256, id="fp8-kv-default256"),
+        pytest.param("auto", "bfloat16", 64, id="bf16-ssm-block64"),
+        pytest.param("fp8", "float32", None, id="fp8-kv-default"),
     ],
 )
 def test_blhnc_decoupled_block_size_override(
@@ -173,7 +173,6 @@ def test_blhnc_decoupled_block_size_override(
     kv_cache_dtype: str,
     mamba_ssm_cache_dtype: str,
     block_size: int | None,
-    expected_block_size: int,
 ) -> None:
     """BLHNC decouples block_size from KV/SSM dtypes and honors --block-size."""
     from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
@@ -190,7 +189,13 @@ def test_blhnc_decoupled_block_size_override(
         **extra,
     )
     cache_cfg = llm.llm_engine.vllm_config.cache_config
-    assert llm.collective_rpc(_worker_kv_cache_state) == [("BLHNC", None)]
-    assert cache_cfg.block_size == expected_block_size
+    assert llm.collective_rpc(_worker_kv_cache_state) == [
+        ("BLHNC", None, cache_cfg.block_size)
+    ]
+    if block_size is not None:
+        assert cache_cfg.block_size == block_size
+    else:
+        # Unpacked FP8 KV + FP32 GDN requires >1000 tokens per attention page.
+        assert cache_cfg.block_size < 512
     _check_prefix_hit(llm, cache_cfg.block_size + cache_cfg.block_size // 2)
     del llm

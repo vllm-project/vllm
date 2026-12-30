@@ -364,6 +364,34 @@ def record_kv_cache_layout(cache_config: CacheConfig, layout_name: str) -> None:
     cache_config.kv_cache_layout = layout.name
 
 
+def select_kv_cache_layout(
+    vllm_config: VllmConfig,
+    candidates: Sequence[KVCacheLayout],
+) -> KVCacheLayout:
+    """Pick a KV cache layout from `candidates` without mutating `vllm_config`."""
+    if vllm_config.cache_config.kv_cache_layout is not None:
+        return vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if (requested := envs.VLLM_KV_CACHE_LAYOUT) is not None:
+        layout = _layout_from_name(requested)
+        if layout not in candidates:
+            raise ValueError(
+                f"VLLM_KV_CACHE_LAYOUT={requested} does not satisfy every "
+                f"supported set; valid layouts: {_layout_names(candidates)}."
+            )
+        return layout
+    if (connector := get_kv_connector_cache_layout(vllm_config)) is not None:
+        layout = _layout_from_name(connector)
+        if layout not in candidates:
+            logger.warning_once(
+                f"KV connector cache layout {connector} does not satisfy every "
+                f"supported set; valid layouts: {_layout_names(candidates)}. "
+                f"Using {candidates[0].name} instead."
+            )
+            return candidates[0]
+        return layout
+    return candidates[0]
+
+
 def resolve_kv_cache_layout(
     vllm_config: VllmConfig,
     supported_layouts: list[list[str]],
@@ -426,25 +454,7 @@ def resolve_kv_cache_layout(
                 f"layout, but none is in every supported set: {supported_layouts}."
             )
 
-    if (requested := envs.VLLM_KV_CACHE_LAYOUT) is not None:
-        layout = _layout_from_name(requested)
-        if layout not in candidates:
-            raise ValueError(
-                f"VLLM_KV_CACHE_LAYOUT={requested} does not satisfy every "
-                f"supported set; valid layouts: {_layout_names(candidates)}."
-            )
-    elif (connector := get_kv_connector_cache_layout(vllm_config)) is not None:
-        layout = _layout_from_name(connector)
-        if layout not in candidates:
-            logger.warning_once(
-                f"KV connector cache layout {connector} does not satisfy every "
-                f"supported set; valid layouts: {_layout_names(candidates)}. "
-                f"Using {candidates[0].name} instead."
-            )
-            layout = candidates[0]
-    else:
-        layout = candidates[0]
-
+    layout = select_kv_cache_layout(vllm_config, candidates)
     logger.info_once("Using %s KV cache layout.", layout.name)
     cache_config.kv_cache_layout = layout.name
     return layout
