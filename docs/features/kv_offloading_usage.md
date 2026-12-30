@@ -26,9 +26,11 @@ flowchart LR
 ## Loading a prefix from CPU and another connector
 
 `OffloadingConnector` can share a load with another range-capable connector
-when it covers all KV cache groups, has at least one `FullAttentionManager`
-group, and every other group uses `SlidingWindowManager` or `MambaManager`.
-This includes both `CPUOffloadingSpec` and `TieringOffloadingSpec`. On hybrid
+when it covers all full-attention KV cache groups (at least one
+`FullAttentionManager`) and every other offloaded group uses
+`SlidingWindowManager` or `MambaManager`. This includes both
+`CPUOffloadingSpec` and `TieringOffloadingSpec`, as well as hybrid models
+whose sliding-window groups are replayed rather than offloaded. On hybrid
 models, `MultiConnector` assigns full-attention token ranges across connectors
 and delegates each sliding-window or Mamba group at the prefix end to one
 connector that holds it. Enable

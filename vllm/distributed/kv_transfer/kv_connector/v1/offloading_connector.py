@@ -240,13 +240,17 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is None:
             return False
         groups = self.scheduler.config.kv_group_configs
+        offloaded = {g.group_idx for g in groups}
         return (
-            len(groups) == len(self._kv_cache_config.kv_cache_groups)
-            and any(g.manager_cls is FullAttentionManager for g in groups)
+            any(g.manager_cls is FullAttentionManager for g in groups)
             and all(
                 g.manager_cls
                 in (FullAttentionManager, SlidingWindowManager, MambaManager)
                 for g in groups
+            )
+            and all(
+                i in offloaded or not issubclass(g.manager_cls, FullAttentionManager)
+                for i, g in enumerate(self._kv_cache_config.kv_cache_groups)
             )
         )
 

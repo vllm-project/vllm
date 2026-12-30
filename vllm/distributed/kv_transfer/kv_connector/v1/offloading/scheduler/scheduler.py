@@ -2177,7 +2177,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status = self._req_status[request.request_id]
         local = req_status.num_locally_computed_tokens
         window_group_ids = load_range.window_group_ids if load_range is not None else ()
-        if num_external_tokens == 0 and not window_group_ids:
+        if load_range is not None or num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
             group_ids = self._groups_sharing_offload_pool
             for group_idx, group_blocks in zip(
@@ -2187,6 +2187,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._current_batch_write_candidate_block_ids.update(
                     bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                 )
+        if num_external_tokens == 0 and not window_group_ids:
             self._release_plan(req_status)
             return
 
@@ -2231,11 +2232,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         ):
             group_blocks = block_ids[group_config.group_idx]
             if load_range is not None:
-                # A sibling may write before or after our range.
-                prefix = self._num_prefix_blocks(group_config.group_idx, local)
-                self._current_batch_write_candidate_block_ids.update(
-                    bid for bid in group_blocks[prefix:] if bid != 0
-                )
                 if group_config.sliding_window_size_in_chunks is not None:
                     if group_config.group_idx not in window_group_ids:
                         group_sizes.append(0)

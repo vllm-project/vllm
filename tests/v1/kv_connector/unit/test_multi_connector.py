@@ -1188,9 +1188,9 @@ def test_cpu_offload_hybrid_partial_tail_truncated_range():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("kind", ["swa", "mamba"])
+@pytest.mark.parametrize("kind", ["swa", "mamba", "bounded"])
 def test_cpu_offload_hybrid_split_load_scheduler_and_fence(kind):
-    # Sized so only the skipped window/Mamba group reuses pending-store blocks.
+    # Sized so only the skipped/unoffloaded window group reuses pending-store blocks.
     num_blocks = 10 if kind == "swa" else 9
     peer = {
         "lookup_responses": [0, 0, 64],
@@ -1232,7 +1232,7 @@ def test_cpu_offload_hybrid_split_load_scheduler_and_fence(kind):
         assert cpu.jobs_to_flush and set(pending) & cpu.jobs_to_flush
         ((load_id, load),) = cpu.load_jobs.items()
         assert isinstance(load.dst_spec, GPULoadStoreSpec)
-        assert load.dst_spec.group_sizes == [2, 0]
+        assert load.dst_spec.group_sizes == ([2] if kind == "bounded" else [2, 0])
         report = OffloadingWorkerMetadata(completed_jobs=dict.fromkeys(pending, 1))
         report.mark_completed(load_id)
         _finish_range_load(scheduler, req, output, report)
