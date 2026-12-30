@@ -2178,6 +2178,10 @@ class TieringOffloadingManager(OffloadingManager):
             tier.on_request_keys(keys, positions, req_context)
 
     @override
+    def demote(self, keys: Sequence[OffloadKey]) -> None:
+        self.primary_tier.demote(keys)
+
+    @override
     def on_request_finished(
         self,
         req_context: ReqContext,

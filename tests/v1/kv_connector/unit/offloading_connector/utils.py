@@ -255,11 +255,17 @@ class MockOffloadingSpec(OffloadingSpec):
         StoreTrigger.ON_COMPUTE,
         StoreTrigger.ON_PREEMPTION,
     )
-    extra_config_keys = OffloadingSpec.extra_config_keys | {"async_init"}
+    extra_config_keys = OffloadingSpec.extra_config_keys | {
+        "async_init",
+        "retain_prompt_ends_only",
+    }
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.async_init = bool(self.extra_config.get("async_init", False))
+        self.retain_prompt_ends_only = bool(
+            self.extra_config.get("retain_prompt_ends_only", False)
+        )
 
         self.manager = MagicMock(spec=OffloadingManager)
         self.manager.prepare_load = lambda keys, positions, req_context: (

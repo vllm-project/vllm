@@ -113,6 +113,8 @@ class CPUOffloadingManager(OffloadingManager):
             cache_policy, cache_policy_module_path
         )
         self._policy: CachePolicy = policy_cls(cache_capacity=num_chunks)
+        # Chunks to evict before the policy picks any, in the order of demotion.
+        self._demoted: OrderedDict[OffloadKey, None] = OrderedDict()
         # Track the number of chunks in the cache that are evictable. i.e. ref_cnt 0.
         self._num_evictable_cache_chunks: int = 0
         # Track chunks with an in-flight store (ref_cnt -1, not yet completed).
@@ -203,7 +205,27 @@ class CPUOffloadingManager(OffloadingManager):
         layout = self._group_slot_layouts.get(get_offload_group_idx(key))
         return layout.num_slots if layout else 1
 
+    def _get_demoted(
+        self, num_slots: int, protected: set[OffloadKey]
+    ) -> dict[OffloadKey, ChunkStatus]:
+        """Demoted chunks that can be evicted now, until they free `num_slots`."""
+        chunks: dict[OffloadKey, ChunkStatus] = {}
+        for key in self._demoted:
+            if num_slots <= 0:
+                break
+            chunk = self._policy.get(key)
+            if (
+                chunk is not None
+                and chunk.ref_cnt == 0
+                and not chunk.retained
+                and key not in protected
+            ):
+                chunks[key] = chunk
+                num_slots -= chunk.num_slots
+        return chunks
+
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+        self._demoted.pop(key, None)
         if self._retention.has_retained:
             self._retention.on_chunk_evicted(key)
         if chunk.num_slots > 1:
@@ -376,6 +398,9 @@ class CPUOffloadingManager(OffloadingManager):
                 state_positions[key] = position
             new_keys.append(key)
         if new_keys:
+            if self._demoted:
+                for key in new_keys:
+                    self._demoted.pop(key, None)
             self._policy.on_request_access(new_keys, positions, req_context)
         if inserted_keys:
             state.inserted_keys.update(inserted_keys)
@@ -777,9 +802,17 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
-            evicted = self._policy.evict(num_chunks_to_evict, protected)
+            demoted = self._get_demoted(num_chunks_to_evict, protected)
+            num_demoted_slots = sum(chunk.num_slots for chunk in demoted.values())
+            evicted = self._policy.evict(
+                max(0, num_chunks_to_evict - num_demoted_slots),
+                protected.union(demoted) if demoted else protected,
+            )
             if evicted is None:
                 return None
+            for key in demoted:
+                self._policy.remove(key)
+            evicted = [*demoted.items(), *evicted]
 
             # cache-policy removes only idle chunks.
             self._num_evictable_cache_chunks -= sum(c.num_slots for _, c in evicted)
@@ -942,6 +975,13 @@ class CPUOffloadingManager(OffloadingManager):
             self._retention.sweep_expired()
             self._invalidate(stored_chunks.items())
 
+    @override
+    def demote(self, keys: Sequence[OffloadKey]) -> None:
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is not None and not chunk.retained:
+                self._demoted[key] = None
+
     def _finalize_request_access(
         self, req_context: ReqContext
     ) -> _RequestCacheAccess | None:
@@ -992,6 +1032,7 @@ class CPUOffloadingManager(OffloadingManager):
         # flushes in-flight load job IDs to the workers before any new stores
         # can begin, preventing a cross-direction data race on reused offload chunk IDs.
         self._policy.clear()
+        self._demoted.clear()
         self._request_accesses = {
             req_id: _RequestCacheAccess(
                 stored_chunks={} if state.stored_chunks is not None else None,
