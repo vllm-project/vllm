@@ -266,7 +266,7 @@ response = client.chat.completions.create(
 )
 ```
 
-Chat Completions requests also accept the DeepSeek API's top-level `thinking` object. `{"type": "enabled"}` or `{"type": "disabled"}` sets both `thinking` and `enable_thinking` in the chat template kwargs, overriding the same keys in `chat_template_kwargs`:
+Chat Completions requests (Chat Completions only, not the Responses API) also accept the DeepSeek API's top-level `thinking` object. `{"type": "enabled"}` or `{"type": "disabled"}` sets both `thinking` and `enable_thinking` in the chat template kwargs, overriding the same keys in `chat_template_kwargs` (an empty object `{}` preserves default behavior):
 
 ```python
 response = client.chat.completions.create(
@@ -275,6 +275,13 @@ response = client.chat.completions.create(
     extra_body={"thinking": {"type": "disabled"}},
 )
 ```
+
+Notes and limitations:
+
+- **Template support:** This only affects models whose tokenizer or chat template reads `thinking` or `enable_thinking`; templates that do not declare those keys ignore them.
+- **Precedence with `reasoning_effort`:** `{"type": "disabled"}` clears `reasoning_effort` so thinking stays disabled even if an effort value is passed; `{"type": "enabled"}` overrides `reasoning_effort="none"`.
+- **Frontend scope:** In the Python frontend (`VLLM_USE_RUST_FRONTEND=0`), only the `type` mode switch is supported (other keys such as `effort` or `keep` are ignored).
+- **Interaction with `thinking_token_budget`:** Passing `thinking_token_budget` still requires `--reasoning-parser` even when `thinking={"type": "disabled"}`, and the budget has no effect when thinking is disabled.
 
 ## Thinking Budget Control
 
