@@ -12,7 +12,7 @@ use crate::EffortValue;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
-    GenerationPromptMode, ResolvedToolContext,
+    GenerationPromptMode, OperatorRole, ResolvedToolContext,
 };
 
 /// Options for constructing a [`ChatRequest`] from a fixture file.
@@ -211,9 +211,13 @@ impl FixtureRequest {
 fn fixture_message_to_chat_message(index: usize, message: FixtureMessage) -> ChatMessage {
     match message {
         FixtureMessage::System { content } => ChatMessage::system(to_chat_content(content)),
-        FixtureMessage::Developer { content, tools } => ChatMessage::developer(
+        FixtureMessage::Developer { content, tools } if tools.is_empty() => {
+            ChatMessage::developer(to_chat_content(content))
+        }
+        FixtureMessage::Developer { content, tools } => ChatMessage::tool_declaration_with_text(
+            to_chat_tools(&tools),
+            OperatorRole::Developer,
             to_chat_content(content),
-            (!tools.is_empty()).then(|| to_chat_tools(&tools)),
         ),
         FixtureMessage::User { content } => ChatMessage::user(to_chat_content(content)),
         FixtureMessage::Assistant {
@@ -230,13 +234,15 @@ fn fixture_message_to_chat_message(index: usize, message: FixtureMessage) -> Cha
             match content {
                 FixtureContent::Text(text) => {
                     if !text.is_empty() {
-                        blocks.push(AssistantContentBlock::Text { text });
+                        blocks.push(AssistantContentBlock::Text { text, phase: None });
                     }
                 }
                 // One text block per part, as the server lowers them.
                 FixtureContent::Parts(parts) => {
                     blocks.extend(parts.into_iter().map(|part| match part {
-                        FixtureContentPart::Text { text } => AssistantContentBlock::Text { text },
+                        FixtureContentPart::Text { text } => {
+                            AssistantContentBlock::Text { text, phase: None }
+                        }
                         _ => panic!("assistant fixture content parts must be text"),
                     }))
                 }
@@ -431,4 +437,58 @@ pub(crate) fn assert_tool_search_keeps_prompt_prefix(
         "prompt before the search:\n{before}\nafter:\n{after}"
     );
     after
+}
+
+/// Render a conversation with a tool declaration that has text, and check
+/// that the prompt is the one for the text as a message of its role with the
+/// declared tool on the request, for each role and wherever the declaration
+/// stands: the renderer lists the tool up front and writes only the text.
+pub(crate) fn assert_tool_declaration_lists_tools_up_front<T: PartialEq + std::fmt::Debug>(
+    render: impl Fn(&ChatRequest) -> T,
+) {
+    let tools = vec![tool("lookup", "Look up", json!({"type": "object"}), false)];
+    let request = |position: usize, message: ChatMessage, request_tools: &[ChatTool]| {
+        let mut messages = vec![
+            ChatMessage::user("question"),
+            ChatMessage::assistant_text("answer"),
+            ChatMessage::user("next"),
+        ];
+        messages.insert(position, message);
+        ChatRequest {
+            tool_context: ResolvedToolContext::new(&messages, request_tools.to_vec(), None, true)
+                .unwrap(),
+            messages,
+            ..ChatRequest::for_test()
+        }
+    };
+    for role in [OperatorRole::System, OperatorRole::Developer] {
+        for position in [0, 2] {
+            let declared = ChatMessage::tool_declaration_with_text(tools.clone(), role, "policy");
+            let listed = match role {
+                OperatorRole::System => ChatMessage::system("policy"),
+                OperatorRole::Developer => ChatMessage::developer("policy"),
+            };
+            assert_eq!(
+                render(&request(position, declared, &[])),
+                render(&request(position, listed, &tools)),
+                "{role:?} text at {position}"
+            );
+        }
+    }
+}
+
+/// A user turn followed by a tool declaration for `lookup`, with `policy` as
+/// its text of `role` if any.
+pub(crate) fn tool_declaration_request(role: Option<OperatorRole>) -> ChatRequest {
+    let tools = vec![tool("lookup", "Look up", json!({"type": "object"}), false)];
+    let declaration = match role {
+        Some(role) => ChatMessage::tool_declaration_with_text(tools, role, "policy"),
+        None => ChatMessage::tool_declaration(tools),
+    };
+    let messages = vec![ChatMessage::user("question"), declaration];
+    ChatRequest {
+        tool_context: ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap(),
+        messages,
+        ..ChatRequest::for_test()
+    }
 }

@@ -58,6 +58,7 @@ impl Drop for ParserRecursionGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use winnow::error::ErrMode;
@@ -75,12 +76,12 @@ mod tests {
 
     #[test]
     fn enforces_limit_and_restores_depth() {
-        assert!(enter_recursively(MAX_PARSER_RECURSION_DEPTH).is_ok());
-        assert!(matches!(
+        enter_recursively(MAX_PARSER_RECURSION_DEPTH).unwrap();
+        assert_matches!(
             enter_recursively(MAX_PARSER_RECURSION_DEPTH + 1),
             Err(ErrMode::Cut(_))
-        ));
-        assert!(enter_recursively(MAX_PARSER_RECURSION_DEPTH).is_ok());
+        );
+        enter_recursively(MAX_PARSER_RECURSION_DEPTH).unwrap();
     }
 
     #[test]
@@ -91,6 +92,6 @@ mod tests {
         }));
 
         assert!(result.is_err());
-        assert!(enter_recursively(MAX_PARSER_RECURSION_DEPTH).is_ok());
+        enter_recursively(MAX_PARSER_RECURSION_DEPTH).unwrap();
     }
 }

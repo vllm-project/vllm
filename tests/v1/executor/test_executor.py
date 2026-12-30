@@ -354,7 +354,12 @@ def _make_failed_step_executor(enable_ft: bool) -> MultiprocExecutor:
                 (
                     1,
                     WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT,
-                    KVConnectorOutput(finished_recving={"req1"}, invalid_block_ids={7}),
+                    (
+                        "worker failed",
+                        KVConnectorOutput(
+                            finished_recving={"req1"}, invalid_block_ids={7}
+                        ),
+                    ),
                 )
             ]
         ),
@@ -378,6 +383,30 @@ def _make_failed_step_executor(enable_ft: bool) -> MultiprocExecutor:
     return executor
 
 
+def test_poll_undecodable_reply_preserves_next_rpc():
+    """A decode error belongs to the first Future even with another in flight."""
+    success = WorkerProc.ResponseStatus.SUCCESS
+
+    class DecodeErrorMQ(_FakeResponseMQ):
+        def dequeue(self, timeout: float | None = None):
+            reply = super().dequeue(timeout)
+            if reply[0] == 1:
+                raise ValueError("undecodable reply")
+            return reply
+
+    executor = _make_failed_step_executor(enable_ft=False)
+    executor.response_mqs = [
+        DecodeErrorMQ([(1, success, None), (2, success, "new0")]),
+        _FakeResponseMQ([(1, success, "old"), (2, success, "new1")]),
+    ]
+    first = executor.collective_rpc("first", non_block=True)
+    second = executor.collective_rpc("second", non_block=True)
+    assert second.poll()
+    with pytest.raises(ValueError, match="undecodable reply"):
+        first.result()
+    assert second.result() == ["new0", "new1"]
+
+
 @pytest.mark.parametrize("enable_ft", [True, False])
 def test_collective_rpc_worker_failure_merges_kv_output(enable_ft):
     """A worker failing with KV output must not lose KV progress (FT only)."""
@@ -387,7 +416,12 @@ def test_collective_rpc_worker_failure_merges_kv_output(enable_ft):
     future = executor.collective_rpc(
         "sample_tokens", non_block=True, kv_output_aggregator=aggregator
     )
-    with pytest.raises(RuntimeError, match="[Ww]orker"):
+    expected_error = (
+        "One or more workers failed: Worker 0: worker failed"
+        if enable_ft
+        else "Worker 0 failed with error 'worker failed'"
+    )
+    with pytest.raises(RuntimeError, match=expected_error):
         future.result()
 
     if enable_ft:
@@ -433,10 +467,18 @@ def test_ft_rpc_failure_keeps_next_rpc_responses_aligned(
     elif connector == "kv":
         kwargs["kv_output_aggregator"] = KVOutputAggregator(expected_finished_count=2)
 
-    with pytest.raises(RuntimeError, match="[Ww]orker"):
+    expected_error = (
+        "Worker 0: device error"
+        if enable_ft
+        else "Worker 0 failed with error 'device error'"
+    )
+    with pytest.raises(RuntimeError, match=expected_error) as exc_info:
         ret = executor.collective_rpc("check_health", non_block=non_block, **kwargs)
         if non_block:
             ret.result()
+
+    if enable_ft and second_fails:
+        assert "Worker 1: previous step" in str(exc_info.value)
 
     assert executor.collective_rpc("handle_ft_command") == [
         "recovered0",
