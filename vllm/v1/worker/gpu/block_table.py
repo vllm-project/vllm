@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
+import numpy as np
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -90,6 +91,14 @@ class BlockTables:
             (self.num_kv_cache_groups, self.max_num_reqs), dtype=torch.int32
         )
         self._num_blocks_dirty = False
+        # Per-(group, req) skipped unpopulated prefix token count for sparse KV
+        # connectors (0 for all standard requests / populated groups).
+        self.kv_pos_skip = UvaBackedTensor(
+            (self.num_kv_cache_groups, self.max_num_reqs), dtype=torch.int32
+        )
+        self.has_sparse_kv_skips: bool = False
+        self._kv_pos_skip_dirty: bool = False
+        self._group_seq_lens_buf: torch.Tensor | None = None
         self.fused_writer: FusedStagedWriter | None = None
         if self.num_kv_cache_groups > 1:
             # Only the multi-group path uses the fused writer.
@@ -136,6 +145,74 @@ class BlockTables:
         )
         self.input_block_table_ptrs = self._make_ptr_tensor(self.input_block_tables)
 
+    def set_kv_pos_skip(
+        self,
+        req_index: int,
+        group_skips: Mapping[int, int] | None,
+    ) -> None:
+        if not group_skips and not self.has_sparse_kv_skips:
+            return
+        self.kv_pos_skip.np[:, req_index] = 0
+        if group_skips:
+            for group_id, skip in group_skips.items():
+                if 0 <= group_id < self.num_kv_cache_groups and skip > 0:
+                    self.kv_pos_skip.np[group_id, req_index] = skip
+        self.has_sparse_kv_skips = bool(self.kv_pos_skip.np.any())
+        self._kv_pos_skip_dirty = True
+
+    def compute_group_seq_lens(
+        self,
+        idx_mapping_np: np.ndarray,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu_upper_bound: torch.Tensor | None,
+        num_reqs: int,
+        for_capture: bool = False,
+    ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None, int]] | None:
+        """Compute per-group adjusted seq_lens for groups with non-zero sparse
+        KV prefix skips. Returns None (zero overhead) when no skips are active."""
+        if not self.has_sparse_kv_skips or for_capture or num_reqs <= 0:
+            return None
+        idx_batch = idx_mapping_np[:num_reqs]
+        valid = idx_batch >= 0
+        safe_idx = np.where(valid, idx_batch, 0)
+        buf_cols = max(self.max_num_reqs, num_reqs)
+        if (
+            self._group_seq_lens_buf is None
+            or self._group_seq_lens_buf.device != seq_lens.device
+            or self._group_seq_lens_buf.dtype != seq_lens.dtype
+            or self._group_seq_lens_buf.shape[1] < buf_cols
+        ):
+            self._group_seq_lens_buf = torch.zeros(
+                (self.num_kv_cache_groups, buf_cols),
+                dtype=seq_lens.dtype,
+                device=seq_lens.device,
+            )
+        result: dict[int, tuple[torch.Tensor, torch.Tensor | None, int]] = {}
+        for g in range(self.num_kv_cache_groups):
+            skips_np = np.where(valid, self.kv_pos_skip.np[g, safe_idx], 0)
+            if not skips_np.any():
+                continue
+            skips_cpu = torch.from_numpy(skips_np)
+            g_seq_lens = self._group_seq_lens_buf[g, :num_reqs]
+            torch.sub(
+                seq_lens[:num_reqs],
+                skips_cpu.to(seq_lens.device, dtype=seq_lens.dtype),
+                out=g_seq_lens,
+            )
+            g_seq_lens.clamp_(min=0)
+            g_cpu_ub: torch.Tensor | None = None
+            if seq_lens_cpu_upper_bound is not None:
+                g_cpu_ub = torch.clamp(
+                    seq_lens_cpu_upper_bound[:num_reqs]
+                    - skips_cpu.to(dtype=seq_lens_cpu_upper_bound.dtype),
+                    min=0,
+                )
+                g_max = int(g_cpu_ub.max().item())
+            else:
+                g_max = int(g_seq_lens.max().item())
+            result[g] = (g_seq_lens, g_cpu_ub, g_max)
+        return result or None
+
     def append_block_ids(
         self,
         req_index: int,
@@ -173,6 +250,9 @@ class BlockTables:
         if self._num_blocks_dirty:
             self.num_blocks.copy_to_uva()
             self._num_blocks_dirty = False
+        if self._kv_pos_skip_dirty:
+            self.kv_pos_skip.copy_to_uva()
+            self._kv_pos_skip_dirty = False
 
     def gather_block_tables(
         self,
@@ -222,7 +302,10 @@ class BlockTables:
             num_computed_tokens,
             self.sliding_window_reach,
             self.block_sizes_tensor,
+            self.kv_pos_skip.gpu,
+            self.kv_pos_skip.gpu.stride(0),
             MASK_SLIDING_WINDOW=mask_sliding_window,
+            HAS_KV_POS_SKIP=self.has_sparse_kv_skips,
             BLOCK_SIZE=1024,
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
@@ -268,10 +351,13 @@ class BlockTables:
             self.dcp_sharded,
             slot_mappings,
             slot_mappings.stride(0),
+            self.kv_pos_skip.gpu,
+            self.kv_pos_skip.gpu.stride(0),
             self.cp_rank,
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
+            HAS_KV_POS_SKIP=self.has_sparse_kv_skips,
             TRITON_BLOCK_SIZE=1024,
         )
         return slot_mappings[:, :num_tokens_padded]
@@ -300,7 +386,10 @@ def _gather_block_tables_kernel(
     num_computed_tokens_ptr,  # [max_num_reqs]
     sliding_window_reach_ptr,  # [num_kv_cache_groups]
     block_sizes_ptr,  # [num_kv_cache_groups]
+    kv_pos_skip_ptr,  # [num_kv_cache_groups, max_num_reqs]
+    kv_pos_skip_stride,
     MASK_SLIDING_WINDOW: tl.constexpr,
+    HAS_KV_POS_SKIP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     # kv cache group id
@@ -332,6 +421,9 @@ def _gather_block_tables_kernel(
     if MASK_SLIDING_WINDOW:
         reach = tl.load(sliding_window_reach_ptr + group_id)
         first_pos = tl.load(num_computed_tokens_ptr + req_idx)
+        if HAS_KV_POS_SKIP:
+            skip = tl.load(kv_pos_skip_ptr + group_id * kv_pos_skip_stride + req_idx)
+            first_pos = tl.maximum(first_pos - skip, 0)
         block_size = tl.load(block_sizes_ptr + group_id)
         num_null = tl.where(
             reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0
@@ -360,10 +452,13 @@ def _compute_slot_mappings_kernel(
     dcp_sharded,  # [num_kv_cache_groups]
     slot_mappings_ptr,  # [num_kv_cache_groups, max_num_tokens]
     slot_mappings_stride,
+    kv_pos_skip_ptr,  # [num_kv_cache_groups, max_num_reqs]
+    kv_pos_skip_stride,
     cp_rank,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
     PAD_ID: tl.constexpr,
+    HAS_KV_POS_SKIP: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
     # kv cache group id
@@ -398,6 +493,13 @@ def _compute_slot_mappings_kernel(
     for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
         positions = tl.load(pos + offset, mask=offset < end_idx, other=0)
+        if HAS_KV_POS_SKIP:
+            skip = tl.load(
+                kv_pos_skip_ptr + group_id * kv_pos_skip_stride + req_state_idx,
+                mask=is_real_req,
+                other=0,
+            )
+            positions = tl.maximum(positions - skip, 0)
 
         if CP_SIZE == 1:
             # Common case: Context parallelism is not used.

@@ -1374,6 +1374,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+        self.block_tables.set_kv_pos_skip(req_idx, None)
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -1458,6 +1459,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             self.block_tables.append_block_ids(
                 req_index, new_req_data.packed_block_ids, overwrite=True
+            )
+            self.block_tables.set_kv_pos_skip(
+                req_index, new_req_data.sparse_kv_group_skips
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
@@ -2049,6 +2053,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # Sparse KV connectors that compact unpopulated prefix groups supply
+        # per-group adjusted seq_lens. Force eager (non-FULL-cudagraph) and
+        # single-ubatch execution while active so FULL graph replay cannot read
+        # unshifted capture-time seq_lens against compacted SWA block tables.
+        has_sparse_kv_skips = self.block_tables.has_sparse_kv_skips and not dummy_run
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2057,11 +2067,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or has_sparse_kv_skips,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
+                and not has_sparse_kv_skips
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
@@ -2235,6 +2247,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
+            for_capture = dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL
+            if has_sparse_kv_skips:
+                assert batch_desc.cg_mode != CUDAGraphMode.FULL, (
+                    "FULL cudagraph replay is unsupported with sparse_kv_group_skips"
+                )
+                assert batch_desc.num_ubatches == 1, (
+                    "Microbatching (num_ubatches > 1) is unsupported with "
+                    "sparse_kv_group_skips"
+                )
+                input_batch.group_seq_lens = self.block_tables.compute_group_seq_lens(
+                    input_batch.idx_mapping_np,
+                    input_batch.seq_lens,
+                    input_batch.seq_lens_cpu_upper_bound,
+                    input_batch.num_reqs,
+                    for_capture=for_capture,
+                )
             attn_metadata = self.model_state.prepare_attn(
                 input_batch,
                 batch_desc.cg_mode,
@@ -2245,7 +2273,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # FULL replay reads capture-time metadata buffers. Re-stage them
                 # from the zeroed dummy block tables instead of retaining state
                 # indices from the previous real batch.
-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                for_capture=for_capture,
             )
 
         input_ids = input_batch.input_ids

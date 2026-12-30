@@ -372,6 +372,7 @@ class MambaHybridModelState(DefaultModelState):
             rswa_prefix_lens=input_batch.prompt_lens,
             spec_tree_parents=input_batch.spec_tree_parents,
             pcp_partitioned=input_batch.pcp is not None,
+            group_seq_lens=input_batch.group_seq_lens,
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None

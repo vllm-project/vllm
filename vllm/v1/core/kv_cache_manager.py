@@ -318,11 +318,24 @@ class KVCacheManager:
         """Effective block size of each KV cache group."""
         return self.coordinator.group_block_sizes
 
+    def _sync_sparse_kv_group_skips(self, request: Request) -> None:
+        skips = request.sparse_kv_group_skips
+        if skips:
+            for gid, mgr in enumerate(self.coordinator.single_type_managers):
+                skip = skips.get(gid, 0)
+                if skip > 0 or mgr._req_kv_pos_skip:
+                    mgr.set_kv_pos_skip(request.request_id, skip)
+        else:
+            for mgr in self.coordinator.single_type_managers:
+                if mgr._req_kv_pos_skip:
+                    mgr.set_kv_pos_skip(request.request_id, 0)
+
     def get_request_remaining_blocks(
         self, request: Request, num_extra_tokens: int = 0
     ) -> int:
         """Return blocks `request` still needs to hold its full sequence plus
         `num_extra_tokens`, within max_model_len."""
+        self._sync_sparse_kv_group_skips(request)
         full_num_tokens = min(request.num_tokens, self.max_model_len)
         return self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
@@ -708,6 +721,8 @@ class KVCacheManager:
                 "num_new_tokens must be greater than 0 when there are no "
                 "computed tokens to adopt"
             )
+
+        self._sync_sparse_kv_group_skips(request)
 
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks

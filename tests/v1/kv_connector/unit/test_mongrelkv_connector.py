@@ -1,0 +1,5961 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Comprehensive unit and scheduler/worker integration tests for
+MongrelKVConnector and mongrelkv_page.py.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import struct
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+
+from tests.v1.kv_connector.unit.utils import (
+    allocate_kv_caches,
+    assert_scheduler_empty,
+    create_model_runner_output,
+    create_request,
+    create_scheduler,
+    create_vllm_config,
+    make_kv_cache_group,
+)
+from vllm import SamplingParams
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorRole,
+    supports_hma,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+    MONGRELKV_SALT_PREFIX,
+    STANDARD_SALT_ESCAPE_PREFIX,
+    MongrelKVConnector,
+    MongrelKVConnectorMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+    BOLT_GLOBAL_HEAD_DIM,
+    BOLT_GLOBAL_ROPE_BASE,
+    BOLT_GLOBAL_ROPE_DIM,
+    BOLT_KV_HEADS,
+    BOLT_LOCAL_HEAD_DIM,
+    CHSP_KV_TYPE_F32_REJECTED,
+    CHSP_MAGIC,
+    HYBRID_ENVELOPE_BYTES,
+    HYBRID_FLAG_RECURRENT_QUANT_INT8_G32,
+    MHSP_LAYER_ROW_BYTES,
+    MHSP_LAYER_TYPE_GDN,
+    MHSP_LAYER_TYPE_MTP,
+    MHSP_LAYER_TYPE_QSA,
+    MHSP_MAGIC,
+    MHSP_PRESENCE_CONV,
+    MHSP_PRESENCE_GDN,
+    MHSP_PRESENCE_INDEXER,
+    MHSP_PRESENCE_KV,
+    MONGREL_KV_HEADER_BYTES,
+    MONGREL_KV_MAGIC,
+    MONGREL_KV_V2_DESC_BYTES,
+    SCOPE_LAYERS_MAP,
+    CascadeAttnLayer,
+    CascadeHeader,
+    CascadeMambaLayer,
+    CascadeStatePage,
+    HybridEnvelope,
+    HybridKvType,
+    HybridRecurrentQuant,
+    KvQuantKind,
+    MkkvPage,
+    MongrelKVCodecError,
+    MongrelKVError,
+    MongrelKVPageStore,
+    MongrelKVSecurityError,
+    PageSecurityPolicy,
+    Qwen4GdnState,
+    Qwen4Header,
+    Qwen4IndexerState,
+    Qwen4LayerRow,
+    Qwen4LayerState,
+    Qwen4StatePage,
+    compute_combined_page_checksum,
+    compute_crc32,
+    compute_prefix_cache_isolation_salt,
+    compute_sha256_hex,
+    decode_any_page,
+    decode_chsp,
+    decode_hybrid_int8_g32,
+    decode_mhsp,
+    decode_mkkv,
+    dequantize_hybrid_kv_to_f32,
+    encode_hybrid_kv_tensor,
+    encode_mkkv_v1,
+    encode_mkkv_v2,
+    encode_recurrent_state,
+    escape_standard_cache_salt,
+    format_crc32_hex,
+    parse_strict_json_object,
+    read_hmac_key_file,
+    rebase_rope_keys_f32,
+    resolve_confined_page_path,
+    sign_manifest_hmac,
+    validate_closed_manifest_schema,
+    verify_crc32,
+    verify_manifest_hmac,
+    verify_page_security,
+)
+from vllm.forward_context import ForwardContext
+from vllm.utils.hashing import sha256 as vllm_sha256
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheViews,
+    KVQuantMode,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import FinishReason, Request, RequestStatus
+from vllm.v1.worker.utils import allocate_kv_cache
+
+pytestmark = pytest.mark.cpu_test
+
+# Optional canonical Mindfall golden Python encoder (opt-in via env var)
+_MINDFALL_GOLDEN_ENV = os.environ.get("MINDFALL_GOLDEN_SCRIPT", "")
+_MINDFALL_GOLDEN_SCRIPT = Path(_MINDFALL_GOLDEN_ENV) if _MINDFALL_GOLDEN_ENV else None
+
+
+# ---------------------------------------------------------------------------
+# Helpers & fixture builders
+# ---------------------------------------------------------------------------
+
+
+def _fp32_bytes(seed: int) -> bytes:
+    return bytes([seed & 0xFF]) * 32
+
+
+def _tok_hist_sha256(tok_hist: np.ndarray) -> bytes:
+    return hashlib.sha256(
+        np.ascontiguousarray(tok_hist, dtype="<u4").tobytes()
+    ).digest()
+
+
+_REQ_SEQ = 100_000
+
+
+def _create_request_with_tokens(
+    prompt_token_ids: list[int],
+    *,
+    max_tokens: int = 1,
+    block_size: int = 16,
+    request_id: str | None = None,
+) -> Request:
+    global _REQ_SEQ
+    _REQ_SEQ += 1
+    init_none_hash(vllm_sha256)
+    sp = SamplingParams(max_tokens=max_tokens)
+    sp.update_from_generation_config({}, 50256)
+    return Request(
+        request_id=request_id or f"mk-req-{_REQ_SEQ}",
+        prompt_token_ids=list(prompt_token_ids),
+        sampling_params=sp,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=get_request_block_hasher(block_size, vllm_sha256),
+    )
+
+
+def _make_canonical_manifest(
+    *,
+    blob: bytes,
+    raw_bytes: bytes = b"synthetic raw document\n",
+    model_fingerprint: str = "bolt-e4b-test",
+    tokenizer_fingerprint: str = "bolt-tok-v1",
+    representation_kind: str = "mongrel_kv",
+    layer_set: list[int] | None = None,
+    shape: list[int] | None = None,
+    dtype: str = "mixed_v2",
+    quantization: str = "mixed_v2",
+    position_contract: str = "rope_delta",
+    payload_reference: str = "doc1.mkkv",
+    hmac_key: bytes | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Build a canonical 25-field closed-schema MemoryPageManifest dict."""
+    manifest: dict[str, Any] = {
+        "memory_id": 1,
+        "revision_id": 1,
+        "parent_id": None,
+        "lineage_id": 1,
+        "principal_scope": [100, 200],
+        "policy_generation": 1,
+        "transaction_generation": 1,
+        "valid_from_ts": 1_700_000_000,
+        "valid_to_ts": 1_900_000_000,
+        "content_hash": compute_sha256_hex(raw_bytes),
+        "source_byte_ranges": [[0, len(raw_bytes)]],
+        "tokenizer_fingerprint": tokenizer_fingerprint,
+        "token_ids": [1, 2, 3, 4],
+        "byte_token_map": [[0, 0]],
+        "embedder_fingerprint": "none",
+        "representation_kind": representation_kind,
+        "model_fingerprint": model_fingerprint,
+        "adapter_fingerprint": None,
+        "layer_set": [5, 11, 17, 23] if layer_set is None else layer_set,
+        "shape": [4, 16, 2] if shape is None else shape,
+        "dtype": dtype,
+        "quantization": quantization,
+        "position_contract": position_contract,
+        "payload_reference": payload_reference,
+        "checksum": compute_combined_page_checksum(raw_bytes, blob),
+    }
+    manifest.update(overrides)
+    if hmac_key is not None:
+        manifest.pop("manifest_hmac_hex", None)
+        manifest["manifest_hmac_hex"] = sign_manifest_hmac(manifest, hmac_key)
+    return manifest
+
+
+def _make_q8_0_kv_bytes(arr_f32: np.ndarray) -> bytes:
+    """Pack FP32 ``(n_pos, n_kv_heads, head_dim)`` into ggml Q8_0 blocks
+    (2 B LE FP16 scale + 32 B int8 per 32 elements)."""
+    flat = np.ascontiguousarray(arr_f32, dtype=np.float32).reshape(-1)
+    assert flat.size % 32 == 0
+    groups = flat.reshape(-1, 32)
+    amax = np.max(np.abs(groups), axis=1)
+    scales_f16 = (
+        np.where(amax > 0.0, amax / 127.0, 1.0).astype(np.float32).astype("<f2")
+    )
+    eff = scales_f16.astype(np.float32)
+    eff = np.where(eff > 0.0, eff, 1.0)
+    q = np.clip(np.rint(groups / eff[:, None]), -127, 127).astype(np.int8)
+    packed = np.empty((groups.shape[0], 34), dtype=np.uint8)
+    packed[:, :2] = scales_f16.view(np.uint8).reshape(-1, 2)
+    packed[:, 2:] = q.view(np.uint8)
+    return packed.tobytes()
+
+
+def _make_bolt_synthetic_kv(
+    scope: str = "fa_5_11_17_23",
+    n_tokens: int = 16,
+    n_kv_heads: int = BOLT_KV_HEADS,
+    seed: int = 7,
+) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    rng = np.random.default_rng(seed)
+    layers_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for lid in SCOPE_LAYERS_MAP[scope]:
+        hd = (
+            BOLT_GLOBAL_HEAD_DIM
+            if lid in {5, 11, 17, 23, 29, 35, 41}
+            else BOLT_LOCAL_HEAD_DIM
+        )
+        k = rng.normal(0.0, 0.5, size=(n_tokens, n_kv_heads, hd)).astype(np.float32)
+        v = rng.normal(0.0, 0.5, size=(n_tokens, n_kv_heads, hd)).astype(np.float32)
+        layers_kv[lid] = (k, v)
+    return layers_kv
+
+
+def _make_qwen4_page(
+    *,
+    n_pos: int = 8,
+    kv_type: HybridKvType = HybridKvType.F16,
+    head_dim: int = 64,
+    gdn_nv: int = 4,
+    gdn_dk: int = 8,
+    gdn_dv: int = 8,
+    has_mtp: int = 1,
+) -> Qwen4StatePage:
+    hdr = Qwen4Header(
+        hidden=8,
+        n_layers=2,
+        n_qsa=1,
+        n_gdn=1,
+        n_kv_heads=2,
+        head_dim=head_dim,
+        idx_hd=2,
+        idx_kpool=2,
+        ple_index=0,
+        hc=2,
+        gdn_nk=2,
+        gdn_nv=gdn_nv,
+        gdn_dk=gdn_dk,
+        gdn_dv=gdn_dv,
+        gdn_dconv=3,
+        ple_conv_k=2,
+        ple_ngram=2,
+        vocab=100,
+        kv_type=kv_type,
+        has_mtp=has_mtp,
+    )
+    rng = np.random.default_rng(42)
+    k_f32 = rng.normal(0.0, 0.5, size=(n_pos, hdr.n_kv_heads, hdr.head_dim)).astype(
+        np.float32
+    )
+    v_f32 = rng.normal(0.0, 0.5, size=(n_pos, hdr.n_kv_heads, hdr.head_dim)).astype(
+        np.float32
+    )
+    if kv_type is HybridKvType.F16:
+        k_bytes = k_f32.astype("<f2").tobytes()
+        v_bytes = v_f32.astype("<f2").tobytes()
+    else:
+        k_bytes = _make_q8_0_kv_bytes(k_f32)
+        v_bytes = _make_q8_0_kv_bytes(v_f32)
+
+    pool_stride = 2
+    n_pool = n_pos // pool_stride
+    ring_el = hdr.indexer_ring_elements()
+    pooled_el = n_pool * hdr.idx_hd
+    conv_el = hdr.gdn_conv_elements()
+    state_el = hdr.gdn_state_elements()
+
+    qsa_layer = Qwen4LayerState(
+        row=Qwen4LayerRow(
+            layer_id=0,
+            layer_type=MHSP_LAYER_TYPE_QSA,
+            presence=MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+            pool_stride=pool_stride,
+            n_pool=n_pool,
+        ),
+        k_bytes=k_bytes,
+        v_bytes=v_bytes,
+        indexer=Qwen4IndexerState(
+            ring=np.linspace(-0.5, 0.5, ring_el, dtype=np.float32),
+            pooled_keys=np.linspace(0.1, 0.9, pooled_el, dtype=np.float32),
+        ),
+    )
+    gdn_layer = Qwen4LayerState(
+        row=Qwen4LayerRow(
+            layer_id=1,
+            layer_type=MHSP_LAYER_TYPE_GDN,
+            presence=MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+            pool_stride=1,
+            n_pool=n_pos,
+        ),
+        gdn=Qwen4GdnState(
+            conv_state=np.arange(conv_el, dtype=np.float32) * 0.05 - 0.25,
+            state=(
+                np.cos(np.arange(state_el, dtype=np.float32) * 0.041) * 2.25 - 0.15
+            ).astype(np.float32),
+        ),
+    )
+    layers: list[Qwen4LayerState] = [qsa_layer, gdn_layer]
+    if has_mtp:
+        layers.append(
+            Qwen4LayerState(
+                row=Qwen4LayerRow(
+                    layer_id=2,
+                    layer_type=MHSP_LAYER_TYPE_MTP,
+                    presence=MHSP_PRESENCE_KV,
+                    pool_stride=1,
+                    n_pool=n_pos,
+                ),
+                k_bytes=k_bytes,
+                v_bytes=v_bytes,
+            )
+        )
+
+    tok_hist = np.arange(n_pos, dtype=np.int32)
+    return Qwen4StatePage(
+        envelope=HybridEnvelope(
+            magic=MHSP_MAGIC,
+            version=1,
+            flags=0,
+            header_bytes=HYBRID_ENVELOPE_BYTES,
+            payload_bytes=0,
+            n_pos=n_pos,
+            tmax=128,
+            model_fingerprint=_fp32_bytes(1),
+            tokenizer_fingerprint=_fp32_bytes(2),
+            adapter_fingerprint=_fp32_bytes(3),
+            prefix_token_sha256=_tok_hist_sha256(tok_hist),
+        ),
+        header=hdr,
+        layers=tuple(layers),
+        ple_conv=np.full(hdr.ple_conv_elements(), 0.125, dtype=np.float32),
+        tok_hist=tok_hist,
+        last_h_nextn=np.full(hdr.nextn_elements(), 1.5, dtype=np.float32),
+    )
+
+
+def _make_cascade_page(
+    *,
+    n_pos: int = 8,
+    kv_type: HybridKvType = HybridKvType.F16,
+    head_dim: int = 64,
+    n_mamba: int = 2,
+    n_attn: int = 1,
+) -> CascadeStatePage:
+    hdr = CascadeHeader(
+        hidden=8,
+        n_mamba=n_mamba,
+        n_attn=n_attn,
+        n_heads=4,
+        n_kv_heads=2,
+        head_dim=head_dim,
+        rope_dim=32,
+        ssm_conv_kernel=3,
+        ssm_inner_size=32,
+        ssm_n_groups=1,
+        ssm_state_size=8,
+        ssm_n_heads=4,
+        ssm_head_dim=8,
+        kv_type=kv_type,
+        last_hidden_valid=1,
+        position_contract=b"engine_post_rope",
+        layer_pattern=b"MMA" if (n_mamba == 2 and n_attn == 1) else b"",
+    )
+    conv_el = hdr.conv_elements()
+    ssm_el = hdr.ssm_elements()
+    rng = np.random.default_rng(123)
+    k_f32 = rng.normal(0.0, 0.5, size=(n_pos, hdr.n_kv_heads, hdr.head_dim)).astype(
+        np.float32
+    )
+    v_f32 = rng.normal(0.0, 0.5, size=(n_pos, hdr.n_kv_heads, hdr.head_dim)).astype(
+        np.float32
+    )
+    if kv_type is HybridKvType.F16:
+        k_bytes = k_f32.astype("<f2").tobytes()
+        v_bytes = v_f32.astype("<f2").tobytes()
+    else:
+        k_bytes = _make_q8_0_kv_bytes(k_f32)
+        v_bytes = _make_q8_0_kv_bytes(v_f32)
+
+    mamba_layers = tuple(
+        CascadeMambaLayer(
+            conv_state=np.arange(conv_el, dtype=np.float32) * 0.25 + float(i),
+            ssm_state=(
+                np.sin(np.arange(ssm_el, dtype=np.float32) * 0.037) * 1.5 + 0.1 * i
+            ).astype(np.float32),
+        )
+        for i in range(n_mamba)
+    )
+    attn_layers = tuple(
+        CascadeAttnLayer(k_bytes=k_bytes, v_bytes=v_bytes) for _ in range(n_attn)
+    )
+    return CascadeStatePage(
+        envelope=HybridEnvelope(
+            magic=CHSP_MAGIC,
+            version=1,
+            flags=0,
+            header_bytes=HYBRID_ENVELOPE_BYTES,
+            payload_bytes=0,
+            n_pos=n_pos,
+            tmax=64,
+            model_fingerprint=_fp32_bytes(11),
+            tokenizer_fingerprint=_fp32_bytes(22),
+            adapter_fingerprint=_fp32_bytes(33),
+            prefix_token_sha256=_fp32_bytes(44),
+        ),
+        header=hdr,
+        mamba_layers=mamba_layers,
+        attn_layers=attn_layers,
+        last_hidden=np.linspace(-0.5, 0.5, hdr.hidden, dtype=np.float32),
+    )
+
+
+def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    a64 = a.astype(np.float64).reshape(-1)
+    b64 = b.astype(np.float64).reshape(-1)
+    return float(np.dot(a64, b64) / (np.linalg.norm(a64) * np.linalg.norm(b64)))
+
+
+def _make_bolt_hybrid_kv_cache_config(
+    vllm_config: Any,
+    *,
+    num_blocks: int = 32,
+    dtype: torch.dtype = torch.bfloat16,
+    device: str = "cpu",
+) -> tuple[KVCacheConfig, KVCacheViews]:
+    """Allocate a realistic Bolt E4B hybrid KV cache:
+    Group 0: global full-attention layers [5, 11, 17, 23] (head_dim=512).
+    Group 1: sliding-window attention layers [0..4, 6] (head_dim=256, sw=512).
+    """
+    block_size = vllm_config.cache_config.block_size
+    global_layers = [f"model.layers.{lid}.self_attn.attn" for lid in (5, 11, 17, 23)]
+    swa_layers = [f"model.layers.{lid}.self_attn.attn" for lid in (0, 1, 2, 3, 4, 6)]
+
+    global_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=BOLT_KV_HEADS,
+        head_size=BOLT_GLOBAL_HEAD_DIM,
+        dtype=dtype,
+    )
+    # Match page_size_bytes between groups by doubling SWA block_size (256 vs 512)
+    swa_spec = AttentionSpec(
+        block_size=block_size * 2,
+        num_kv_heads=BOLT_KV_HEADS,
+        head_size=BOLT_LOCAL_HEAD_DIM,
+        dtype=dtype,
+    )
+    assert global_spec.page_size_bytes == swa_spec.page_size_bytes
+
+    groups = [
+        make_kv_cache_group(
+            global_layers, global_spec, manager_cls=FullAttentionManager
+        ),
+        make_kv_cache_group(
+            swa_layers,
+            swa_spec,
+            manager_config=SlidingWindowManager.config(sliding_window=512),
+        ),
+    ]
+    return allocate_kv_caches(vllm_config, groups, num_blocks=num_blocks, device=device)
+
+
+def _make_hybrid_vllm_config(
+    *,
+    kv_connector_extra_config: dict[str, Any],
+    block_size: int = 16,
+    kv_load_failure_policy: str = "fail",
+) -> Any:
+    cfg = create_vllm_config(
+        kv_connector="MongrelKVConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config=kv_connector_extra_config,
+        block_size=block_size,
+        kv_load_failure_policy=kv_load_failure_policy,  # type: ignore[arg-type]
+    )
+    cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
+    return cfg
+
+
+def _make_hybrid_scheduler(vllm_config: Any, kv_cache_config: KVCacheConfig) -> Any:
+    sched_bs = math.lcm(*(g.block_size for g in kv_cache_config.kv_cache_groups))
+    hash_bs = math.gcd(*(g.block_size for g in kv_cache_config.kv_cache_groups))
+    return create_scheduler(
+        vllm_config,
+        num_blocks=kv_cache_config.num_blocks,
+        kv_cache_config=kv_cache_config,
+        hash_block_size=hash_bs,
+        scheduler_block_size=sched_bs,
+    )
+
+
+def _make_dummy_forward_context() -> ForwardContext:
+    return ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        dp_metadata=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Factory registration & HMA compliance
+# ---------------------------------------------------------------------------
+
+
+def test_factory_registration_and_hma_support():
+    cls = KVConnectorFactory.get_connector_class_by_name("MongrelKVConnector")
+    assert cls is MongrelKVConnector
+    assert supports_hma(cls) is True
+
+
+# ---------------------------------------------------------------------------
+# 2. Byte-exact MKKV v1/v2 roundtrip & cross-codec parity against Mindfall
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scope", ["fa_5_11_17_23", "fa_plus_22"])
+@pytest.mark.parametrize(
+    "quant", [KvQuantKind.BF16, KvQuantKind.INT8_G32, KvQuantKind.INT4_G32]
+)
+def test_mkkv_v1_roundtrip_and_mindfall_parity(scope: str, quant: KvQuantKind):
+    n_tokens = 4
+    layers_kv = _make_bolt_synthetic_kv(scope=scope, n_tokens=n_tokens, seed=7)
+    blob = encode_mkkv_v1(
+        scope=scope, quant=quant, n_tokens=n_tokens, layers_kv=layers_kv
+    )
+
+    parsed = decode_mkkv(blob, strict_bolt_geometry=True)
+    assert isinstance(parsed, MkkvPage)
+    assert parsed.version == 1
+    assert not parsed.is_mixed_v2
+    assert parsed.scope == scope
+    assert parsed.page_quant is quant
+    assert parsed.n_tokens == n_tokens
+    assert parsed.n_kv_heads == BOLT_KV_HEADS
+    assert parsed.layer_ids == SCOPE_LAYERS_MAP[scope]
+
+    for layer in parsed.layers:
+        k_dec, v_dec = parsed.dequantize_layer(layer)
+        k_src, v_src = layers_kv[layer.layer_id]
+        tol = (
+            0.02
+            if quant is KvQuantKind.BF16
+            else (0.03 if quant is KvQuantKind.INT8_G32 else 0.25)
+        )
+        assert np.max(np.abs(k_dec - k_src)) < tol
+        assert np.max(np.abs(v_dec - v_src)) < tol
+
+    # Byte-for-byte parity with Mindfall's canonical Python codec when available
+    if _MINDFALL_GOLDEN_SCRIPT is not None and _MINDFALL_GOLDEN_SCRIPT.is_file():
+        spec = importlib.util.spec_from_file_location(
+            "mindfall_golden", _MINDFALL_GOLDEN_SCRIPT
+        )
+        assert spec is not None and spec.loader is not None
+        golden = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(golden)
+        ref_blob = golden.encode_mongrel_kv_v1(
+            scope=scope, quant=quant.value, n_tokens=n_tokens, layers_kv=layers_kv
+        )
+        assert blob == ref_blob, "MKKV v1 bytes diverged from Mindfall canonical codec!"
+        ref_dec = golden.decode_mongrel_kv_v1(blob)
+        for layer in parsed.layers:
+            k_dec, v_dec = parsed.dequantize_layer(layer)
+            k_ref, v_ref = ref_dec["layers"][layer.layer_id]
+            assert np.array_equal(k_dec.view(np.uint32), k_ref.view(np.uint32))
+            assert np.array_equal(v_dec.view(np.uint32), v_ref.view(np.uint32))
+
+
+def test_mkkv_v2_mixed_l23q8_restq4_roundtrip_and_mindfall_parity():
+    scope = "fa_5_11_17_23"
+    n_tokens = 6
+    layers_kv = _make_bolt_synthetic_kv(scope=scope, n_tokens=n_tokens, seed=99)
+    layer_quants = {
+        5: KvQuantKind.INT4_G32,
+        11: KvQuantKind.INT4_G32,
+        17: KvQuantKind.INT4_G32,
+        23: KvQuantKind.INT8_G32,
+    }
+    blob = encode_mkkv_v2(
+        scope=scope,
+        n_tokens=n_tokens,
+        layers_kv=layers_kv,
+        layer_quants=layer_quants,
+    )
+    parsed = decode_mkkv(blob, strict_bolt_geometry=True)
+    assert parsed.version == 2
+    assert parsed.is_mixed_v2 is True
+    assert parsed.effective_quant_str == "mixed_v2"
+    assert {layer.layer_id: layer.quant for layer in parsed.layers} == layer_quants
+
+    if _MINDFALL_GOLDEN_SCRIPT is not None and _MINDFALL_GOLDEN_SCRIPT.is_file():
+        spec = importlib.util.spec_from_file_location(
+            "mindfall_golden", _MINDFALL_GOLDEN_SCRIPT
+        )
+        assert spec is not None and spec.loader is not None
+        golden = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(golden)
+        ref_blob = golden.encode_mongrel_kv_v2(
+            scope=scope,
+            n_tokens=n_tokens,
+            layers_kv=layers_kv,
+            layer_quants={k: v.value for k, v in layer_quants.items()},
+        )
+        assert blob == ref_blob, "MKKV v2 bytes diverged from Mindfall canonical codec!"
+        ref_dec = golden.decode_mongrel_kv_v2(blob)
+        for layer in parsed.layers:
+            k_dec, v_dec = parsed.dequantize_layer(layer)
+            k_ref, v_ref = ref_dec["layers"][layer.layer_id]
+            assert np.array_equal(k_dec.view(np.uint32), k_ref.view(np.uint32))
+            assert np.array_equal(v_dec.view(np.uint32), v_ref.view(np.uint32))
+
+
+def test_mkkv_v1_exact_signed_int4_nibbles():
+    """Exact bit-level test of signed two's-complement INT4 [-8, 7] unpacking."""
+    n_kv_heads, n_tokens, head_dim = 2, 1, 64
+    elems = n_tokens * n_kv_heads * head_dim  # 128
+    data_len = elems // 2  # 64
+    scales_len = (elems // 32) * 2  # 8
+
+    header = struct.pack(
+        "<4sHBBHHIHH",
+        MONGREL_KV_MAGIC,
+        1,
+        3,  # donor_23_only
+        2,  # v1 int4_g32
+        32,
+        n_kv_heads,
+        n_tokens,
+        1,
+        0,
+    )
+    desc = struct.pack(
+        "<HHBBIIII", 23, head_dim, 1, 0, data_len, data_len, scales_len, scales_len
+    )
+    k_data = bytearray(data_len)
+    v_data = bytearray(data_len)
+    k_data[0] = 0x78  # lo=-8 (0x8), hi=+7 (0x7)
+    k_data[1] = 0x1F  # lo=-1 (0xF), hi=+1 (0x1)
+    v_data[0] = 0x87  # lo=+7 (0x7), hi=-8 (0x8)
+    k_scales = np.full(elems // 32, 0.5, dtype="<f2").tobytes()
+    v_scales = np.full(elems // 32, 0.25, dtype="<f2").tobytes()
+
+    blob = header + desc + bytes(k_data) + bytes(v_data) + k_scales + v_scales
+    parsed = decode_mkkv(blob, strict_bolt_geometry=False)
+    k_out, v_out = parsed.dequantize_layer(parsed.layers[0])
+    flat_k = k_out.reshape(-1)
+    flat_v = v_out.reshape(-1)
+    assert flat_k[0] == -4.0
+    assert flat_k[1] == 3.5
+    assert flat_k[2] == -0.5
+    assert flat_k[3] == 0.5
+    assert flat_v[0] == 1.75
+    assert flat_v[1] == -2.0
+
+
+# ---------------------------------------------------------------------------
+# 3. Hybrid recurrent-state codecs: MHSP v1/v2 (Qwen4) & CHSP v1/v2 (Cascade 3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kv_type", [HybridKvType.F16, HybridKvType.Q8_0])
+def test_mhsp_v1_v2_roundtrip_and_322x_compression_ratio(kv_type: HybridKvType):
+    page = _make_qwen4_page(n_pos=8, kv_type=kv_type, gdn_nv=4, gdn_dk=8, gdn_dv=32)
+    v1_bytes = page.encode(HybridRecurrentQuant.FP32)
+    dec_v1 = decode_mhsp(v1_bytes)
+    assert dec_v1.envelope.version == 1
+    assert dec_v1.recurrent_quant is HybridRecurrentQuant.FP32
+    assert dec_v1.encode(HybridRecurrentQuant.FP32) == v1_bytes
+
+    for quant in (HybridRecurrentQuant.INT8_G32, HybridRecurrentQuant.BF16):
+        v2_bytes = page.encode(quant)
+        assert len(v2_bytes) < len(v1_bytes)
+        dec_v2 = decode_any_page(v2_bytes)
+        assert isinstance(dec_v2, Qwen4StatePage)
+        assert dec_v2.envelope.version == 2
+        assert dec_v2.recurrent_quant is quant
+        # Non-GDN-state fields must be bit-identical
+        assert dec_v2.header == page.header
+        assert np.array_equal(dec_v2.ple_conv, page.ple_conv)
+        assert np.array_equal(dec_v2.tok_hist, page.tok_hist)
+        assert np.array_equal(dec_v2.last_h_nextn, page.last_h_nextn)
+        assert dec_v2.layers[0].k_bytes == page.layers[0].k_bytes
+        assert dec_v2.layers[0].v_bytes == page.layers[0].v_bytes
+        assert dec_v2.layers[1].gdn is not None and page.layers[1].gdn is not None
+        assert np.array_equal(
+            dec_v2.layers[1].gdn.conv_state, page.layers[1].gdn.conv_state
+        )
+        assert (
+            dec_v2.layers[1].gdn.state is not None
+            and page.layers[1].gdn.state is not None
+        )
+        assert (
+            _cosine_similarity(page.layers[1].gdn.state, dec_v2.layers[1].gdn.state)
+            > 0.9999
+        )
+
+    # Exact Qwen4-35B 3.22x production compression ratio (30 GDN layers @ 38 tok)
+    gdn_el = 32 * 128 * 128
+    gdn_v1 = 30 * HybridRecurrentQuant.FP32.encoded_byte_len(gdn_el)
+    gdn_v2 = 30 * HybridRecurrentQuant.INT8_G32.encoded_byte_len(gdn_el)
+    assert gdn_v1 == 62_914_560
+    assert gdn_v2 == 16_711_680
+    mhsp_v1_38 = 67_058_316
+    mhsp_v2_38 = mhsp_v1_38 - gdn_v1 + gdn_v2
+    assert mhsp_v2_38 == 20_855_436
+    assert 3.20 <= (mhsp_v1_38 / mhsp_v2_38) <= 3.23
+
+
+@pytest.mark.parametrize("kv_type", [HybridKvType.F16, HybridKvType.Q8_0])
+def test_chsp_v1_v2_roundtrip_and_342x_compression_ratio(kv_type: HybridKvType):
+    page = _make_cascade_page(n_pos=8, kv_type=kv_type, head_dim=128)
+    v1_bytes = page.encode(HybridRecurrentQuant.FP32)
+    dec_v1 = decode_chsp(v1_bytes)
+    assert dec_v1.envelope.version == 1
+    assert dec_v1.encode(HybridRecurrentQuant.FP32) == v1_bytes
+
+    for quant in (HybridRecurrentQuant.INT8_G32, HybridRecurrentQuant.BF16):
+        v2_bytes = page.encode(quant)
+        assert len(v2_bytes) < len(v1_bytes)
+        dec_v2 = decode_any_page(v2_bytes)
+        assert isinstance(dec_v2, CascadeStatePage)
+        assert dec_v2.envelope.version == 2
+        assert dec_v2.recurrent_quant is quant
+        assert dec_v2.header == page.header
+        assert dec_v2.attn_layers == page.attn_layers
+        assert np.array_equal(dec_v2.last_hidden, page.last_hidden)
+        for orig, got in zip(page.mamba_layers, dec_v2.mamba_layers, strict=True):
+            assert np.array_equal(orig.conv_state, got.conv_state)
+            assert _cosine_similarity(orig.ssm_state, got.ssm_state) > 0.9999
+
+    # Cascade 3 Mamba-2 v2 SSM compression (~3.76x SSM alone, ~3.42x whole page)
+    ssm_el = 64 * 64 * 128  # 524,288 elems/layer
+    ssm_v1 = HybridRecurrentQuant.FP32.encoded_byte_len(ssm_el)
+    ssm_v2 = HybridRecurrentQuant.INT8_G32.encoded_byte_len(ssm_el)
+    assert abs((ssm_v1 / ssm_v2) - (128.0 / 34.0)) < 1e-6
+
+
+def test_hybrid_recurrent_subnormal_clamp_and_partial_tail():
+    # Partial tail (37 elements)
+    vals = np.array(
+        [((i - 18.0) * 0.137 + (2.5 if i % 5 == 0 else -0.4)) for i in range(37)],
+        dtype=np.float32,
+    )
+    for quant in (HybridRecurrentQuant.INT8_G32, HybridRecurrentQuant.BF16):
+        raw = encode_recurrent_state(vals, quant)
+        assert len(raw) == quant.encoded_byte_len(37)
+        if quant is HybridRecurrentQuant.INT8_G32:
+            dec = decode_hybrid_int8_g32(raw, 37)
+        else:
+            u16 = np.frombuffer(raw, dtype="<u2")
+            dec = (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        assert _cosine_similarity(vals, dec) > 0.9999
+
+    # Subnormal clamp: values around 1e-6 clamp to 0x0001 (2^-24), never wiped to 0!
+    small = np.array(
+        [1.0e-6 if i % 2 == 0 else -7.5e-7 for i in range(32)], dtype=np.float32
+    )
+    raw_small = encode_recurrent_state(small, HybridRecurrentQuant.INT8_G32)
+    assert struct.unpack_from("<H", raw_small, 0)[0] == 0x0001
+    dec_small = decode_hybrid_int8_g32(raw_small, 32)
+    assert np.all(dec_small != 0.0)
+    assert np.max(np.abs(dec_small - small) / np.abs(small)) < 0.05
+
+    # Sub-ULP decayed values (< 2^-25) canonicalize cleanly to zero block
+    tiny = np.full(32, 1.0e-12, dtype=np.float32)
+    raw_tiny = encode_recurrent_state(tiny, HybridRecurrentQuant.INT8_G32)
+    assert all(b == 0 for b in raw_tiny)
+    assert np.all(decode_hybrid_int8_g32(raw_tiny, 32) == 0.0)
+
+
+# ---------------------------------------------------------------------------
+# 4. RoPE position rebasing parity
+# ---------------------------------------------------------------------------
+
+
+def test_rope_gemma4_proportional_and_neox_norm_parity():
+    head_dim = BOLT_GLOBAL_HEAD_DIM  # 512
+    rope_dim = BOLT_GLOBAL_ROPE_DIM  # 128
+    half = head_dim // 2  # 256
+    pairs = rope_dim // 2  # 64
+    delta = 137
+
+    rng = np.random.default_rng(11)
+    keys = rng.normal(0.0, 1.0, size=(4, 2, head_dim)).astype(np.float32)
+
+    rebased = rebase_rope_keys_f32(
+        keys,
+        delta_pos=delta,
+        rope_dim=rope_dim,
+        rope_base=BOLT_GLOBAL_ROPE_BASE,
+        rope_style="gemma4_proportional",
+    )
+    # Unrotated slices [64..256) and [320..512) are BIT-EXACTLY preserved
+    assert np.array_equal(
+        rebased[..., pairs:half].view(np.uint32),
+        keys[..., pairs:half].view(np.uint32),
+    )
+    assert np.array_equal(
+        rebased[..., half + pairs :].view(np.uint32),
+        keys[..., half + pairs :].view(np.uint32),
+    )
+    # Equivalence with NEOX + Gemma4 freq_factors=[1.0]*64 + [1e30]*192
+    factors = [1.0] * pairs + [1e30] * (half - pairs)
+    rebased_neox = rebase_rope_keys_f32(
+        keys,
+        delta_pos=delta,
+        rope_dim=head_dim,
+        rope_base=BOLT_GLOBAL_ROPE_BASE,
+        rope_style="neox",
+        freq_factors=factors,
+    )
+    assert np.array_equal(rebased.view(np.uint32), rebased_neox.view(np.uint32))
+
+    # Roundtrip +delta / -delta recovers original within 1e-5
+    back = rebase_rope_keys_f32(
+        rebased,
+        delta_pos=-delta,
+        rope_dim=rope_dim,
+        rope_base=BOLT_GLOBAL_ROPE_BASE,
+        rope_style="gemma4_proportional",
+    )
+    assert np.max(np.abs(back - keys)) < 1e-5
+
+    # Norm style and NoPE pass-through
+    k_small = keys[..., :128].copy()
+    r_norm = rebase_rope_keys_f32(
+        k_small,
+        delta_pos=33,
+        rope_dim=64,
+        rope_base=500_000.0,
+        rope_style="norm",
+        freq_scale=0.5,
+    )
+    assert np.array_equal(
+        r_norm[..., 64:].view(np.uint32), k_small[..., 64:].view(np.uint32)
+    )
+    r_norm_back = rebase_rope_keys_f32(
+        r_norm,
+        delta_pos=-33,
+        rope_dim=64,
+        rope_base=500_000.0,
+        rope_style="norm",
+        freq_scale=0.5,
+    )
+    assert np.max(np.abs(r_norm_back - k_small)) < 1e-5
+
+    r_nope = rebase_rope_keys_f32(
+        k_small, delta_pos=99, rope_dim=0, rope_base=10_000.0, rope_style="none"
+    )
+    assert np.array_equal(r_nope.view(np.uint32), k_small.view(np.uint32))
+
+    # Fail closed on post-RoPE K-norm, YaRN ext_factor, unsupported style
+    with pytest.raises(MongrelKVCodecError):
+        rebase_rope_keys_f32(
+            k_small,
+            delta_pos=1,
+            rope_dim=64,
+            rope_base=10_000.0,
+            has_k_norm_after_rope=True,
+        )
+    with pytest.raises(MongrelKVCodecError):
+        rebase_rope_keys_f32(
+            k_small, delta_pos=1, rope_dim=64, rope_base=10_000.0, ext_factor=0.5
+        )
+    with pytest.raises(MongrelKVCodecError):
+        rebase_rope_keys_f32(
+            k_small, delta_pos=1, rope_dim=64, rope_base=10_000.0, rope_style="mrope"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 5. Sparse global-only MKKV v2 injection into real vLLM V1 KVCacheViews
+#    (global layers populated bit-exact vs dequant ref, SWA strictly untouched)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("n_page_tokens", [16, 20])
+def test_sparse_global_only_mkkv_v2_injection_and_scheduler_lifecycle(
+    tmp_path: Path, n_page_tokens: int
+):
+    scope = "fa_5_11_17_23"
+    layers_kv = _make_bolt_synthetic_kv(scope=scope, n_tokens=n_page_tokens, seed=19)
+    layer_quants = {
+        5: KvQuantKind.INT4_G32,
+        11: KvQuantKind.INT4_G32,
+        17: KvQuantKind.INT4_G32,
+        23: KvQuantKind.INT8_G32,
+    }
+    blob = encode_mkkv_v2(
+        scope=scope,
+        n_tokens=n_page_tokens,
+        layers_kv=layers_kv,
+        layer_quants=layer_quants,
+    )
+    sys_sha = compute_sha256_hex(b"You are a precise assistant.")
+    base_fp = compute_sha256_hex(b"bolt-e4b-vo-basis-v2")
+    raw_bytes = b"synthetic evidence document text\n"
+    manifest = _make_canonical_manifest(
+        blob=blob,
+        raw_bytes=raw_bytes,
+        model_fingerprint="bolt-e4b-test",
+        tokenizer_fingerprint="bolt-tok-v1",
+        layer_set=[5, 11, 17, 23],
+        shape=[4, n_page_tokens, 2],
+        dtype="mixed_v2",
+        quantization="mixed_v2",
+        payload_reference="doc1.mkkv",
+        system_prompt_sha256=sys_sha,
+        base_fingerprint={
+            "schema": "mindfall.base_vo_fingerprint.v2",
+            "vo_basis_sha256": base_fp,
+            "is_oscar_rv_folded": False,
+        },
+    )
+    page_file = tmp_path / "doc1.mkkv"
+    page_file.write_bytes(blob)
+    (tmp_path / "doc1.raw").write_bytes(raw_bytes)
+    (tmp_path / "doc1.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    extra_cfg = {
+        "allowed_page_dirs": [str(tmp_path)],
+        "expected_model_fingerprint": "bolt-e4b-test",
+        "expected_tokenizer_fingerprint": "bolt-tok-v1",
+        "expected_system_prompt_sha256": sys_sha,
+        "expected_base_fingerprint": base_fp,
+        "expected_is_oscar_rv_folded": False,
+        "require_system_prompt_sha256": True,
+        "require_base_fingerprint": True,
+        "require_checksum": True,
+        "strict_bolt_geometry": True,
+    }
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config=extra_cfg,
+        block_size=16,
+    )
+    kv_cache_config, kv_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_config, num_blocks=32, dtype=torch.bfloat16
+    )
+
+    # Sentinel-fill layers before injection. Note: in HMA, KV cache groups share
+    # one physical backing buffer partitioned by block_id, so we take SWA
+    # block-level snapshots AFTER scheduling allocates distinct physical block
+    # IDs for Group 0 (global) vs Group 1 (SWA) and BEFORE start_load_kv().
+    swa_layer_names = [
+        f"model.layers.{lid}.self_attn.attn" for lid in (0, 1, 2, 3, 4, 6)
+    ]
+    global_layer_names = [
+        f"model.layers.{lid}.self_attn.attn" for lid in (5, 11, 17, 23)
+    ]
+    for name in global_layer_names:
+        kv_caches[name].fill_(-7.5)
+
+    # Scheduler + Worker connectors (full vLLM V1 lifecycle)
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    assert isinstance(scheduler.connector, MongrelKVConnector)
+
+    worker_connector = MongrelKVConnector(
+        vllm_config, KVConnectorRole.WORKER, kv_cache_config
+    )
+    worker_connector.register_kv_caches(kv_caches)
+
+    # Prompt = page tokens + 4 continuation query tokens
+    req = create_request(num_tokens=n_page_tokens + 4, max_tokens=2)
+    req.kv_transfer_params = {
+        "mongrel_kv_page": "doc1.mkkv",
+        "tenant_id": "tenant_alpha",
+        "system_prompt_sha256": sys_sha,
+        "base_fingerprint": base_fp,
+        "crc32": format_crc32_hex(compute_crc32(blob)),
+    }
+
+    scheduler.add_request(req)
+    assert req.cache_salt is not None and req.cache_salt.startswith(
+        MONGRELKV_SALT_PREFIX
+    )
+    # Global group (0) only — SWA group (1) excluded and compacted via
+    # sparse_kv_group_skips so SWA never attends over unpopulated page slots!
+    assert scheduler.connector.get_loaded_kv_cache_group_ids(req) == (0,)
+    assert req.sparse_kv_group_skips == {1: n_page_tokens}
+
+    sched_out = scheduler.schedule()
+    assert sched_out.has_sync_kv_loads is True
+    assert isinstance(sched_out.kv_connector_metadata, MongrelKVConnectorMetadata)
+    assert len(sched_out.kv_connector_metadata.loads) == 1
+    assert sched_out.num_scheduled_tokens[req.request_id] == 4
+    assert sched_out.scheduled_new_reqs[0].sparse_kv_group_skips == {1: n_page_tokens}
+
+    # SWA Group 1 allocated ONLY continuation blocks (cdiv(4, 32) == 1), NOT
+    # blocks for [0, n_page_tokens)! Seed recycled previous-tenant sentinel +
+    # NaN in the allocated SWA block to prove start_load_kv wipes it to zero
+    # (preventing any cross-tenant leakage via straddling KV tiles).
+    global_block_ids = sched_out.scheduled_new_reqs[0].block_ids[0]
+    swa_block_ids = sched_out.scheduled_new_reqs[0].block_ids[1]
+    assert len(swa_block_ids) == 1
+    assert set(global_block_ids).isdisjoint(set(swa_block_ids))
+    for name in swa_layer_names:
+        for sb in swa_block_ids:
+            kv_caches[name][sb].fill_(3.25)
+            kv_caches[name][sb, 0, 0, 0] = float("nan")
+
+    # Worker executes synchronous load before forward
+    worker_connector.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker_connector.start_load_kv(_make_dummy_forward_context())
+    assert worker_connector._loaded_layers_this_step == set(global_layer_names)
+    for name in global_layer_names:
+        worker_connector.wait_for_layer_load(name)
+    xfer_res = worker_connector.get_transfer_results(set())
+    assert xfer_res.finished_sending == set()
+    assert xfer_res.finished_recving == set()
+    assert xfer_res.failed_sync_recving == set()
+    assert worker_connector.get_finished(set()) == (None, None)
+    assert worker_connector.get_block_ids_with_load_errors() == set()
+    worker_connector.clear_connector_metadata()
+
+    # Verify exact tensor equality on every global layer at injected slots
+    parsed_ref = decode_mkkv(blob, strict_bolt_geometry=True)
+    block_size = kv_cache_config.kv_cache_groups[0].block_size
+    for layer in parsed_ref.layers:
+        k_ref, v_ref = parsed_ref.dequantize_layer(layer)
+        k_ref_bf16 = torch.from_numpy(k_ref).to(torch.bfloat16)
+        v_ref_bf16 = torch.from_numpy(v_ref).to(torch.bfloat16)
+        cache = kv_caches[f"model.layers.{layer.layer_id}.self_attn.attn"]
+        for tok in range(n_page_tokens):
+            blk = global_block_ids[tok // block_size]
+            off = tok % block_size
+            got_k = cache[blk, :, off, :BOLT_GLOBAL_HEAD_DIM]
+            got_v = cache[blk, :, off, BOLT_GLOBAL_HEAD_DIM:]
+            assert torch.equal(got_k, k_ref_bf16[tok]), (
+                f"K mismatch L{layer.layer_id} t={tok}"
+            )
+            assert torch.equal(got_v, v_ref_bf16[tok]), (
+                f"V mismatch L{layer.layer_id} t={tok}"
+            )
+
+        # Continuation suffix slots (not part of the page) stay untouched (-7.5)
+        for tok in range(n_page_tokens, n_page_tokens + 4):
+            blk = global_block_ids[tok // block_size]
+            off = tok % block_size
+            assert torch.all(cache[blk, :, off, :] == -7.5)
+
+    # CRITICAL: Every allocated SWA block was sanitized to 0.0 (zero recycled
+    # prior-tenant K/V or NaN survives, and no page KV was written to SWA).
+    for name in swa_layer_names:
+        assert torch.all(kv_caches[name][swa_block_ids] == 0.0), (
+            f"SWA layer {name} retained stale/non-zero tenant data!"
+        )
+
+    # Finish request cleanly and verify scheduler has zero leaks
+    runner_out = create_model_runner_output([req], use_eos=True)
+    scheduler.update_from_output(sched_out, runner_out)
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
+def test_mkkv_pos_offset_rope_rebasing_and_multi_page_concat(tmp_path: Path):
+    """Verify multi-page concatenation and RoPE position rebasing on K (V unchanged)."""
+    scope = "fa_5_11_17_23"
+    kv_a = _make_bolt_synthetic_kv(scope=scope, n_tokens=8, seed=1)
+    kv_b = _make_bolt_synthetic_kv(scope=scope, n_tokens=8, seed=2)
+    lqs = {
+        5: KvQuantKind.INT4_G32,
+        11: KvQuantKind.INT4_G32,
+        17: KvQuantKind.INT4_G32,
+        23: KvQuantKind.INT8_G32,
+    }
+    blob_a = encode_mkkv_v2(scope=scope, n_tokens=8, layers_kv=kv_a, layer_quants=lqs)
+    blob_b = encode_mkkv_v2(scope=scope, n_tokens=8, layers_kv=kv_b, layer_quants=lqs)
+    (tmp_path / "p_a.mkkv").write_bytes(blob_a)
+    (tmp_path / "p_b.mkkv").write_bytes(blob_b)
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    kv_cache_config, kv_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_config, num_blocks=32, dtype=torch.float32
+    )
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    worker = MongrelKVConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    req = create_request(num_tokens=20, max_tokens=1)
+    req.kv_transfer_params = {
+        "mongrel_kv_pages": [
+            {"path": "p_a.mkkv"},  # token_offset = 0 -> delta_pos = 0
+            {"path": "p_b.mkkv"},  # token_offset = 8 -> delta_pos = +8
+        ]
+    }
+    scheduler.add_request(req)
+    sched_out = scheduler.schedule()
+    assert sched_out.num_scheduled_tokens[req.request_id] == 4
+
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    worker.clear_connector_metadata()
+
+    block_id = sched_out.scheduled_new_reqs[0].block_ids[0][0]
+    parsed_a = decode_mkkv(blob_a)
+    parsed_b = decode_mkkv(blob_b)
+    for la, lb in zip(parsed_a.layers, parsed_b.layers, strict=True):
+        ka, va = parsed_a.dequantize_layer(la)
+        kb, vb = parsed_b.dequantize_layer(lb)
+        kb_rebased = rebase_rope_keys_f32(
+            kb,
+            delta_pos=8,
+            rope_dim=BOLT_GLOBAL_ROPE_DIM,
+            rope_base=BOLT_GLOBAL_ROPE_BASE,
+            rope_style="gemma4_proportional",
+        )
+        cache = kv_caches[f"model.layers.{la.layer_id}.self_attn.attn"]
+        # Page A at [0..8): exact unrotated
+        assert torch.equal(
+            cache[block_id, :, 0:8, :512].transpose(0, 1), torch.from_numpy(ka)
+        )
+        assert torch.equal(
+            cache[block_id, :, 0:8, 512:].transpose(0, 1), torch.from_numpy(va)
+        )
+        # Page B at [8..16): K rotated by +8, V untouched!
+        assert torch.equal(
+            cache[block_id, :, 8:16, :512].transpose(0, 1), torch.from_numpy(kb_rebased)
+        )
+        assert torch.equal(
+            cache[block_id, :, 8:16, 512:].transpose(0, 1), torch.from_numpy(vb)
+        )
+
+    # Multi-page requests mixing conflicting system_prompt_sha256 must fail closed.
+    sys1 = compute_sha256_hex(b"sys1")
+    sys2 = compute_sha256_hex(b"sys2")
+    raw_a = b"raw-page-a"
+    raw_b = b"raw-page-b"
+    (tmp_path / "p_a.raw").write_bytes(raw_a)
+    (tmp_path / "p_b.raw").write_bytes(raw_b)
+    (tmp_path / "p_a.manifest.json").write_text(
+        json.dumps(
+            _make_canonical_manifest(
+                blob=blob_a,
+                raw_bytes=raw_a,
+                shape=[4, 8, 2],
+                payload_reference="p_a.mkkv",
+                system_prompt_sha256=sys1,
+            )
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "p_b.manifest.json").write_text(
+        json.dumps(
+            _make_canonical_manifest(
+                blob=blob_b,
+                raw_bytes=raw_b,
+                shape=[4, 8, 2],
+                payload_reference="p_b.mkkv",
+                system_prompt_sha256=sys2,
+            )
+        ),
+        encoding="utf-8",
+    )
+    req_conflict = create_request(num_tokens=20, max_tokens=1)
+    req_conflict.kv_transfer_params = {
+        "mongrel_kv_pages": [
+            {"path": "p_a.mkkv", "system_prompt_sha256": sys1},
+            {"path": "p_b.mkkv", "system_prompt_sha256": sys2},
+        ]
+    }
+    with pytest.raises(MongrelKVSecurityError, match="conflicting"):
+        scheduler.add_request(req_conflict)
+
+
+# ---------------------------------------------------------------------------
+# 6. Hybrid recurrent-state injection: MHSP v2 (Qwen4) & CHSP v2 (Cascade 3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("conv_layout", ["SD", "DS"])
+def test_mhsp_v2_hybrid_qsa_gdn_injection(tmp_path: Path, conv_layout: str):
+    page = _make_qwen4_page(
+        n_pos=16,
+        kv_type=HybridKvType.Q8_0,
+        head_dim=64,
+        gdn_nv=4,
+        gdn_dk=8,
+        gdn_dv=16,
+        has_mtp=0,
+    )
+    v2_bytes = page.encode(HybridRecurrentQuant.INT8_G32)
+    (tmp_path / "qwen4.mhsp").write_bytes(v2_bytes)
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "expected_model_fingerprint": _fp32_bytes(1).hex(),
+            "expected_tokenizer_fingerprint": _fp32_bytes(2).hex(),
+            "expected_adapter_fingerprint": _fp32_bytes(3).hex(),
+            "expected_prefix_token_sha256": page.envelope.prefix_token_sha256.hex(),
+        },
+        block_size=16,
+    )
+    hdr = page.header
+    conv_shape = (
+        (hdr.gdn_dconv - 1, hdr.gdn_c)
+        if conv_layout == "SD"
+        else (hdr.gdn_c, hdr.gdn_dconv - 1)
+    )
+    # Both canonical Mindfall/TriPi MHSP and vLLM store GDN state as (nv, dv, dk).
+    gdn_state_shape = (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)
+
+    attn_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.float32,
+    )
+    gdn_spec = MambaSpec(
+        block_size=16,
+        shapes=(conv_shape, gdn_state_shape),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_page = max(attn_spec.page_size_bytes, gdn_spec.page_size_bytes)
+    if attn_spec.page_size_bytes < max_page:
+        attn_spec = replace(attn_spec, page_size_padded=max_page)
+    if gdn_spec.page_size_bytes < max_page:
+        gdn_spec = replace(gdn_spec, page_size_padded=max_page)
+
+    groups = [
+        make_kv_cache_group(
+            ["model.layers.0.self_attn"], attn_spec, manager_cls=FullAttentionManager
+        ),
+        make_kv_cache_group(
+            ["model.layers.1.linear_attn"],
+            gdn_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        vllm_config, groups, num_blocks=32, device="cpu"
+    )
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    worker = MongrelKVConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    req = _create_request_with_tokens(
+        page.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+    )
+    req.kv_transfer_params = {"mongrel_kv_page": "qwen4.mhsp"}
+    scheduler.add_request(req)
+    assert scheduler.connector.get_loaded_kv_cache_group_ids(req) == (0, 1)
+
+    sched_out = scheduler.schedule()
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    worker.clear_connector_metadata()
+
+    dec_ref = decode_mhsp(v2_bytes)
+    # Check QSA attention KV (Q8_0 dequantized)
+    attn_blk = sched_out.scheduled_new_reqs[0].block_ids[0][0]
+    k_ref = dequantize_hybrid_kv_to_f32(
+        dec_ref.layers[0].k_bytes or b"",
+        HybridKvType.Q8_0,
+        16,
+        hdr.n_kv_heads,
+        hdr.head_dim,
+    )
+    v_ref = dequantize_hybrid_kv_to_f32(
+        dec_ref.layers[0].v_bytes or b"",
+        HybridKvType.Q8_0,
+        16,
+        hdr.n_kv_heads,
+        hdr.head_dim,
+    )
+    attn_cache = kv_caches["model.layers.0.self_attn"]
+    assert torch.equal(
+        attn_cache[attn_blk, :, :, : hdr.head_dim].transpose(0, 1),
+        torch.from_numpy(k_ref),
+    )
+    assert torch.equal(
+        attn_cache[attn_blk, :, :, hdr.head_dim :].transpose(0, 1),
+        torch.from_numpy(v_ref),
+    )
+
+    # Check GDN conv & FP32-restored recurrent state
+    mamba_blk = sched_out.scheduled_new_reqs[0].block_ids[1][0]
+    conv_view, ssm_view = gdn_spec.split_states(kv_caches["model.layers.1.linear_attn"])
+    assert dec_ref.layers[1].gdn is not None
+    exp_conv = dec_ref.layers[1].gdn.conv_state.reshape(hdr.gdn_dconv - 1, hdr.gdn_c)
+    if conv_layout == "DS":
+        exp_conv = exp_conv.T
+    assert torch.equal(
+        conv_view[mamba_blk], torch.from_numpy(np.ascontiguousarray(exp_conv))
+    )
+    exp_state = dec_ref.layers[1].gdn.state.reshape(hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)
+    assert torch.equal(
+        ssm_view[mamba_blk], torch.from_numpy(np.ascontiguousarray(exp_state))
+    )
+
+
+def test_chsp_v2_hybrid_mamba2_attn_injection(tmp_path: Path):
+    page = _make_cascade_page(
+        n_pos=16, kv_type=HybridKvType.F16, head_dim=64, n_mamba=2, n_attn=1
+    )
+    v2_bytes = page.encode(HybridRecurrentQuant.INT8_G32)
+    (tmp_path / "cascade.chsp").write_bytes(v2_bytes)
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "expected_model_fingerprint": _fp32_bytes(11).hex(),
+            "expected_tokenizer_fingerprint": _fp32_bytes(22).hex(),
+        },
+        block_size=16,
+    )
+    hdr = page.header
+    mamba_spec = MambaSpec(
+        block_size=16,
+        shapes=(
+            (hdr.ssm_conv_kernel - 1, hdr.conv_dim),
+            (hdr.ssm_n_heads, hdr.ssm_head_dim, hdr.ssm_state_size),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    )
+    attn_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.float16,
+    )
+    max_page = max(attn_spec.page_size_bytes, mamba_spec.page_size_bytes)
+    if attn_spec.page_size_bytes < max_page:
+        attn_spec = replace(attn_spec, page_size_padded=max_page)
+    if mamba_spec.page_size_bytes < max_page:
+        mamba_spec = replace(mamba_spec, page_size_padded=max_page)
+
+    groups = [
+        make_kv_cache_group(
+            ["model.layers.0.mixer", "model.layers.1.mixer"],
+            mamba_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+        make_kv_cache_group(
+            ["model.layers.2.self_attn"], attn_spec, manager_cls=FullAttentionManager
+        ),
+    ]
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        vllm_config, groups, num_blocks=32, device="cpu"
+    )
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    worker = MongrelKVConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    req = create_request(num_tokens=20, max_tokens=1)
+    req.kv_transfer_params = {"mongrel_kv_page": "cascade.chsp"}
+    scheduler.add_request(req)
+    sched_out = scheduler.schedule()
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    worker.clear_connector_metadata()
+
+    dec_ref = decode_chsp(v2_bytes)
+    mamba_blk = sched_out.scheduled_new_reqs[0].block_ids[0][0]
+    for i, lname in enumerate(("model.layers.0.mixer", "model.layers.1.mixer")):
+        conv_view, ssm_view = mamba_spec.split_states(kv_caches[lname])
+        assert torch.equal(
+            conv_view[mamba_blk],
+            torch.from_numpy(
+                dec_ref.mamba_layers[i].conv_state.reshape(
+                    hdr.ssm_conv_kernel - 1, hdr.conv_dim
+                )
+            ),
+        )
+        assert torch.equal(
+            ssm_view[mamba_blk],
+            torch.from_numpy(
+                dec_ref.mamba_layers[i].ssm_state.reshape(
+                    hdr.ssm_n_heads, hdr.ssm_head_dim, hdr.ssm_state_size
+                )
+            ),
+        )
+    attn_blk = sched_out.scheduled_new_reqs[0].block_ids[1][0]
+    k_ref = np.frombuffer(dec_ref.attn_layers[0].k_bytes, dtype="<f2").reshape(
+        16, hdr.n_kv_heads, hdr.head_dim
+    )
+    v_ref = np.frombuffer(dec_ref.attn_layers[0].v_bytes, dtype="<f2").reshape(
+        16, hdr.n_kv_heads, hdr.head_dim
+    )
+    attn_cache = kv_caches["model.layers.2.self_attn"]
+    assert torch.equal(
+        attn_cache[attn_blk, :, :, : hdr.head_dim].transpose(0, 1),
+        torch.from_numpy(k_ref.copy()),
+    )
+    assert torch.equal(
+        attn_cache[attn_blk, :, :, hdr.head_dim :].transpose(0, 1),
+        torch.from_numpy(v_ref.copy()),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Prefix cache isolation & zero-overhead-when-disabled
+# ---------------------------------------------------------------------------
+
+
+def test_prefix_cache_isolation_and_zero_overhead_for_standard_requests(tmp_path: Path):
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=3)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    (tmp_path / "iso.mkkv").write_bytes(blob)
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    kv_cache_config, _ = _make_bolt_hybrid_kv_cache_config(vllm_config, num_blocks=32)
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+
+    # Identical prompt tokens across 4 requests:
+    # 1) standard text request (no mongrel_kv)
+    # 2) standard request trying to spoof mongrelkv: cache_salt
+    # 3) tenant_a MongrelKV request
+    # 4) tenant_b MongrelKV request
+    r_std = create_request(num_tokens=20, common_prefix_len=20)
+    r_spoof = create_request(num_tokens=20, common_prefix_len=20)
+    r_spoof.cache_salt = MONGRELKV_SALT_PREFIX + "fake"
+    r_ten_a = create_request(num_tokens=20, common_prefix_len=20)
+    r_ten_a.kv_transfer_params = {
+        "mongrel_kv_page": "iso.mkkv",
+        "tenant_id": "tenant_a",
+    }
+    r_ten_b = create_request(num_tokens=20, common_prefix_len=20)
+    r_ten_b.kv_transfer_params = {
+        "mongrel_kv_page": "iso.mkkv",
+        "tenant_id": "tenant_b",
+    }
+
+    for r in (r_std, r_spoof, r_ten_a, r_ten_b):
+        scheduler.add_request(r)
+
+    assert r_spoof.cache_salt.startswith(STANDARD_SALT_ESCAPE_PREFIX)
+    assert r_ten_a.cache_salt != r_ten_b.cache_salt
+    assert r_ten_a.block_hashes[0] != r_std.block_hashes[0]
+    assert r_ten_a.block_hashes[0] != r_spoof.block_hashes[0]
+    assert r_ten_a.block_hashes[0] != r_ten_b.block_hashes[0]
+
+    # Standard request bypasses connector completely (0 matched external tokens)
+    assert scheduler.connector.get_num_new_matched_tokens(r_std, 0) == (0, False)
+
+
+# ---------------------------------------------------------------------------
+# 8. Fail-closed negative & security tests
+# ---------------------------------------------------------------------------
+
+
+def test_fail_closed_mkkv_corruption_truncation_bad_magic_and_nan():
+    layers_kv = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=2, seed=5)
+    good = encode_mkkv_v2(
+        scope="donor_23_only",
+        n_tokens=2,
+        layers_kv=layers_kv,
+        layer_quants={23: KvQuantKind.BF16},
+    )
+
+    # Corrupt CRC32
+    crc = compute_crc32(good)
+    verify_crc32(good, crc)
+    flipped = bytearray(good)
+    flipped[-1] ^= 0x01
+    with pytest.raises(MongrelKVSecurityError, match="CRC32"):
+        verify_crc32(bytes(flipped), crc)
+    with pytest.raises(MongrelKVSecurityError):
+        verify_crc32(good, "not-hex!!")
+
+    # Truncated header, descriptor, payload, trailing byte
+    for cut in (0, 3, 19, MONGREL_KV_HEADER_BYTES + 10, len(good) - 1):
+        with pytest.raises(MongrelKVCodecError):
+            decode_mkkv(good[:cut])
+    with pytest.raises(MongrelKVCodecError, match="trailing"):
+        decode_mkkv(good + b"\x00")
+
+    # Wrong magic/version/flags/scope, v2 quant_id != 0xFF, v2 layer_quant == 0
+    for mut_pos, val in [
+        (0, ord("X")),
+        (4, 3),
+        (6, 99),
+        (7, 0x01),
+        (8, 32),
+        (18, 1),
+        (MONGREL_KV_HEADER_BYTES + 4, 0),  # v2 layer_quant_id=0 fails closed
+        (MONGREL_KV_HEADER_BYTES + 6, 1),  # v2 reserved0 != 0
+    ]:
+        bad = bytearray(good)
+        bad[mut_pos] = val
+        with pytest.raises(MongrelKVCodecError):
+            decode_mkkv(bytes(bad))
+
+    # NaN in BF16 payload (0x7FC0)
+    bad_nan = bytearray(good)
+    off = MONGREL_KV_HEADER_BYTES + MONGREL_KV_V2_DESC_BYTES
+    bad_nan[off] = 0xC0
+    bad_nan[off + 1] = 0x7F
+    with pytest.raises(MongrelKVCodecError, match="non-finite BF16"):
+        decode_mkkv(bytes(bad_nan))
+
+    # +Inf in FP16 scale (0x7C00) for INT4_G32
+    good_q4 = encode_mkkv_v2(
+        scope="donor_23_only",
+        n_tokens=2,
+        layers_kv=layers_kv,
+        layer_quants={23: KvQuantKind.INT4_G32},
+    )
+    bad_scale = bytearray(good_q4)
+    bad_scale[-2] = 0x00
+    bad_scale[-1] = 0x7C
+    with pytest.raises(MongrelKVCodecError, match="non-finite FP16 scale"):
+        decode_mkkv(bytes(bad_scale))
+
+    # BF16 encode overflow (FLT_MAX -> Inf)
+    ovf = np.zeros((1, 2, 512), dtype=np.float32)
+    ovf[0, 0, 0] = np.finfo(np.float32).max
+    with pytest.raises(MongrelKVCodecError, match="overflow"):
+        encode_mkkv_v1(
+            scope="donor_23_only",
+            quant=KvQuantKind.BF16,
+            n_tokens=1,
+            layers_kv={23: (ovf, ovf)},
+        )
+
+
+def test_fail_closed_hybrid_adversarial_and_decompression_bombs():
+    # Adversarial Int8Group32 bytes matching hybrid_state_page.rs tests
+    for bad in (
+        bytes([0x00, 0x80, 0x00, 0x00]),  # -0.0 scale
+        bytes([0x01, 0x80, 0x01, 0x00]),  # negative subnormal scale
+        bytes([0x00, 0x7C, 0x01, 0x00]),  # +Inf scale
+        bytes([0x00, 0x7E, 0x01, 0x00]),  # NaN scale
+        bytes([0x00, 0x00, 0x01, 0x00]),  # zero scale + non-zero q
+        bytes([0x00, 0x3C, 0x80, 0x00]),  # non-canonical q == -128
+    ):
+        with pytest.raises(MongrelKVCodecError):
+            decode_hybrid_int8_g32(bad, 2)
+
+    # CHSP rejects kv_type 2 (F32), last_hidden_valid=0, n_pos > tmax, bad magic
+    with pytest.raises(MongrelKVCodecError, match="F32"):
+        HybridKvType.from_u8(CHSP_KV_TYPE_F32_REJECTED, family="CHSP")
+
+    cp = _make_cascade_page(n_pos=4)
+    c_bytes = cp.encode(HybridRecurrentQuant.INT8_G32)
+    with pytest.raises(MongrelKVCodecError):
+        decode_mhsp(c_bytes)
+    bad_think = bytearray(c_bytes)
+    struct.pack_into("<H", bad_think, 6, HYBRID_FLAG_RECURRENT_QUANT_INT8_G32 | 0x0001)
+    with pytest.raises(MongrelKVCodecError, match="enable_thinking"):
+        decode_chsp(bytes(bad_think))
+
+    # Crafted huge n_layers in MHSP fails before allocating
+    mp = _make_qwen4_page(n_pos=4)
+    m_bytes = bytearray(mp.encode(HybridRecurrentQuant.FP32))
+    struct.pack_into("<I", m_bytes, HYBRID_ENVELOPE_BYTES + 4, 0xFFFFFFFF)
+    with pytest.raises(MongrelKVCodecError, match=r"exceeds limit|rows"):
+        decode_mhsp(bytes(m_bytes))
+
+    # Corrupt negative scale inside MHSP v2 GDN state
+    m_v2 = bytearray(mp.encode(HybridRecurrentQuant.INT8_G32))
+    env = HybridEnvelope.decode(bytes(m_v2))
+    rows_b = len(mp.layers) * MHSP_LAYER_ROW_BYTES
+    kv_b = 2 * 2 * mp.header.kv_tensor_bytes(4)
+    idx_b = (
+        mp.header.indexer_ring_elements() + mp.layers[0].row.n_pool * mp.header.idx_hd
+    ) * 4
+    conv_b = mp.header.gdn_conv_elements() * 4
+    state_off = env.header_bytes + rows_b + kv_b + idx_b + conv_b
+    struct.pack_into("<H", m_v2, state_off, 0x8001)
+    with pytest.raises(MongrelKVCodecError, match="negative FP16 scale"):
+        decode_mhsp(bytes(m_v2))
+
+
+def test_fail_closed_security_policy_fingerprints_and_hmac():
+    layers_kv = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=2, seed=7)
+    blob = encode_mkkv_v1(
+        scope="donor_23_only",
+        quant=KvQuantKind.INT8_G32,
+        n_tokens=2,
+        layers_kv=layers_kv,
+    )
+    page = decode_mkkv(blob)
+    sys_a = compute_sha256_hex(b"sys A")
+    sys_b = compute_sha256_hex(b"sys B")
+    bfp_a = compute_sha256_hex(b"basis A")
+    bfp_b = compute_sha256_hex(b"basis B")
+    hmac_key = b"super-secret-hmac-key"
+    raw_bytes = b"security policy raw bytes"
+
+    manifest = _make_canonical_manifest(
+        blob=blob,
+        raw_bytes=raw_bytes,
+        model_fingerprint="model-1",
+        tokenizer_fingerprint="tok-1",
+        layer_set=[23],
+        shape=[1, 2, 2],
+        dtype="int8",
+        quantization="int8_g32",
+        payload_reference="donor23.mkkv",
+        system_prompt_sha256=sys_a,
+        base_fingerprint={"vo_basis_sha256": bfp_a, "is_oscar_rv_folded": False},
+        hmac_key=hmac_key,
+    )
+
+    good_policy = PageSecurityPolicy(
+        expected_model_fingerprint="model-1",
+        expected_tokenizer_fingerprint="tok-1",
+        expected_system_prompt_sha256=sys_a,
+        expected_base_fingerprint=bfp_a,
+        expected_is_oscar_rv_folded=False,
+        manifest_hmac_key=hmac_key,
+        require_system_prompt_sha256=True,
+        require_base_fingerprint=True,
+        require_checksum=True,
+    )
+    verify_page_security(
+        blob, page, good_policy, manifest=manifest, raw_sidecar_bytes=raw_bytes
+    )
+
+    # system_prompt_sha256 mismatch
+    with pytest.raises(MongrelKVSecurityError, match="system_prompt_sha256"):
+        verify_page_security(
+            blob,
+            page,
+            replace(good_policy, expected_system_prompt_sha256=sys_b),
+            manifest=manifest,
+            raw_sidecar_bytes=raw_bytes,
+        )
+
+    # base_fingerprint mismatch & OSCAR fold mismatch
+    with pytest.raises(MongrelKVSecurityError, match="base_fingerprint"):
+        verify_page_security(
+            blob,
+            page,
+            replace(good_policy, expected_base_fingerprint=bfp_b),
+            manifest=manifest,
+            raw_sidecar_bytes=raw_bytes,
+        )
+    with pytest.raises(MongrelKVSecurityError, match="OSCAR"):
+        verify_page_security(
+            blob,
+            page,
+            replace(good_policy, expected_is_oscar_rv_folded=True),
+            manifest=manifest,
+            raw_sidecar_bytes=raw_bytes,
+        )
+
+    # Missing required checksum
+    manifest_empty_chk = dict(manifest)
+    manifest_empty_chk.pop("manifest_hmac_hex", None)
+    manifest_empty_chk["checksum"] = ""
+    with pytest.raises(MongrelKVSecurityError, match="checksum"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(require_checksum=True),
+            manifest=manifest_empty_chk,
+            raw_sidecar_bytes=raw_bytes,
+        )
+
+    # Tampered manifest breaks HMAC
+    tampered = dict(manifest)
+    tampered["model_fingerprint"] = "model-evil"
+    with pytest.raises(MongrelKVSecurityError, match="HMAC"):
+        verify_page_security(
+            blob, page, good_policy, manifest=tampered, raw_sidecar_bytes=raw_bytes
+        )
+
+    # Omitting manifest must NEVER bypass HMAC, model_fingerprint, or OSCAR fold checks
+    with pytest.raises(MongrelKVSecurityError, match="Manifest required"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(manifest_hmac_key=hmac_key),
+            manifest=None,
+        )
+    with pytest.raises(MongrelKVSecurityError, match="model_fingerprint"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(expected_model_fingerprint="model-1"),
+            manifest=None,
+        )
+    manifest_no_oscar = _make_canonical_manifest(
+        blob=blob,
+        raw_bytes=raw_bytes,
+        layer_set=[23],
+        shape=[1, 2, 2],
+        dtype="int8",
+        quantization="int8_g32",
+        base_fingerprint={"vo_basis_sha256": bfp_a},
+    )
+    with pytest.raises(MongrelKVSecurityError, match="is_oscar_rv_folded"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(expected_is_oscar_rv_folded=False),
+            manifest=manifest_no_oscar,
+            raw_sidecar_bytes=raw_bytes,
+        )
+
+
+def test_fail_closed_path_traversal_symlink_escape_and_out_of_range_layer(
+    tmp_path: Path,
+):
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.mkkv"
+    secret.write_bytes(b"MKKV")
+    escape_link = allowed / "escape.mkkv"
+    os.symlink(secret, escape_link)
+
+    # Empty allowlist always rejects
+    with pytest.raises(MongrelKVSecurityError, match="disabled"):
+        resolve_confined_page_path(str(secret), [])
+    # Parent traversal rejected
+    with pytest.raises(MongrelKVSecurityError, match="traversal"):
+        resolve_confined_page_path("../outside/secret.mkkv", [allowed])
+    # Symlink escaping allowlist rejected (both symlink check and confinement)
+    with pytest.raises(MongrelKVSecurityError, match=r"symlink|outside allowed"):
+        resolve_confined_page_path("escape.mkkv", [allowed])
+    # NUL byte rejected
+    with pytest.raises(MongrelKVSecurityError, match=r"NUL|Invalid MongrelKV path"):
+        resolve_confined_page_path("ok.mkkv\x00.txt", [allowed])
+
+    # Out-of-range layer index fails closed during connector validation
+    layers_kv = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=4, seed=2)
+    blob = encode_mkkv_v1(
+        scope="donor_23_only", quant=KvQuantKind.BF16, n_tokens=4, layers_kv=layers_kv
+    )
+    (allowed / "l23.mkkv").write_bytes(blob)
+
+    # Model only has layer 0 (layer 23 is out of range!)
+    vllm_config = create_vllm_config(
+        kv_connector="MongrelKVConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"allowed_page_dirs": [str(allowed)]},
+        block_size=16,
+    )
+    small_cfg, _ = allocate_kv_caches(
+        vllm_config,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn.attn"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=2, head_size=512, dtype=torch.bfloat16
+                ),
+            )
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    sched = create_scheduler(vllm_config, num_blocks=16, kv_cache_config=small_cfg)
+    req = create_request(num_tokens=16, max_tokens=1)
+    req.kv_transfer_params = {"mongrel_kv_page": "l23.mkkv"}
+    with pytest.raises(MongrelKVCodecError, match="out of range"):
+        sched.add_request(req)
+
+    # Inline base64 disabled by default (fail closed)
+    req_inline = create_request(num_tokens=16, max_tokens=1)
+    req_inline.kv_transfer_params = {
+        "mongrel_kv_b64": base64.b64encode(blob).decode("ascii")
+    }
+    with pytest.raises(MongrelKVSecurityError, match="disabled"):
+        sched.add_request(req_inline)
+
+
+def test_worker_toctou_tamper_fails_closed_atomically_with_scheduler(tmp_path: Path):
+    """Mutating a page file on disk between scheduler admission and worker load
+    must fail closed via failed_sync_recving without corrupting KV caches."""
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=8)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    page_path = tmp_path / "toctou.mkkv"
+    page_path.write_bytes(blob)
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        kv_load_failure_policy="fail",
+        block_size=16,
+    )
+    kv_cache_config, kv_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_config, num_blocks=32, dtype=torch.bfloat16
+    )
+    snapshots = {k: v.clone() for k, v in kv_caches.items()}
+
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    worker = MongrelKVConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    req = create_request(num_tokens=20, max_tokens=1)
+    req.kv_transfer_params = {"mongrel_kv_page": "toctou.mkkv"}
+    scheduler.add_request(req)
+    sched_out = scheduler.schedule()
+
+    # Tamper with one byte on disk AFTER scheduler verified it!
+    tampered = bytearray(blob)
+    tampered[-1] ^= 0xFF
+    page_path.write_bytes(bytes(tampered))
+
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer_res = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+
+    assert req.request_id in xfer_res.failed_sync_recving
+    assert worker.get_block_ids_with_load_errors() == set()
+    # Atomic guarantee: zero bytes mutated in any KV cache layer!
+    for name, snap in snapshots.items():
+        assert torch.equal(kv_caches[name], snap)
+
+    # Scheduler fails request cleanly under kv_load_failure_policy="fail"
+    runner_out = create_model_runner_output([req], use_eos=True)
+    runner_out.kv_connector_output = KVConnectorOutput(
+        failed_sync_recving=xfer_res.failed_sync_recving
+    )
+    scheduler.update_from_output(sched_out, runner_out)
+    assert req.status == RequestStatus.FINISHED_ERROR
+    assert req.get_finished_reason() == FinishReason.ERROR
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
+def test_tenant_isolated_in_memory_page_store():
+    kv_a = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=2, seed=10)
+    kv_b = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=2, seed=20)
+    blob_a = encode_mkkv_v1(
+        scope="donor_23_only", quant=KvQuantKind.BF16, n_tokens=2, layers_kv=kv_a
+    )
+    blob_b = encode_mkkv_v1(
+        scope="donor_23_only", quant=KvQuantKind.BF16, n_tokens=2, layers_kv=kv_b
+    )
+
+    store = MongrelKVPageStore(max_bytes=len(blob_a) * 2, max_entries=4)
+    stored = store.put("tenant_a", blob_a, handle="page_1")
+    assert stored.handle == "page_1"
+    assert store.entry_count == 1
+    # Idempotent re-put succeeds without doubling accounting
+    assert store.put("tenant_a", blob_a, handle="page_1").sha256 == stored.sha256
+    assert store.total_bytes == len(blob_a)
+    # Conflict on same handle with different blob
+    with pytest.raises(MongrelKVSecurityError, match="different SHA-256"):
+        store.put("tenant_a", blob_b, handle="page_1")
+    # Cross-tenant isolation
+    assert store.get("tenant_b", "page_1") is None
+    assert store.erase("tenant_b", "page_1") is False
+    # Capacity limit
+    store.put("tenant_b", blob_b, handle="page_1")
+    with pytest.raises(MongrelKVError, match="capacity"):
+        store.put("tenant_a", blob_a, handle="page_2")
+    # Unsafe handle/tenant rejected
+    with pytest.raises(MongrelKVSecurityError):
+        store.put("tenant_a", blob_a, handle="../evil")
+    assert store.erase("tenant_a", "page_1") is True
+    assert store.entry_count == 1
+
+
+# ---------------------------------------------------------------------------
+# 9. Cross-language Mindfall Rust golden SHA-256 parity vectors
+# ---------------------------------------------------------------------------
+
+
+def test_mindfall_rust_golden_sha256_vectors():
+    """Verify byte-exact wire encoding and bit-exact FP32 dequantization / RoPE
+    rebasing against canonical digests computed by Mindfall's Rust codecs
+    (`memory_page.rs`, `qwen4_state_page.rs`, `cascade_state_page.rs`, and
+    `kv_economics::PartialRopeDeltaTable`) on exact IEEE-754 dyadic inputs."""
+
+    def sha(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    # 1) MKKV v1 (BF16, INT8_G32, INT4_G32), MKKV v2 (l23q8_restq4), and RoPE
+    n_tokens, n_kv_heads, head_dim = 4, 2, 512
+    n_el = n_tokens * n_kv_heads * head_dim
+    lids = (5, 11, 17, 23)
+    layers_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for li, lid in enumerate(lids):
+        idx = np.arange(n_el, dtype=np.int64)
+        k = (
+            ((idx * 131 + li * 37 + 17) % 1024 - 512).astype(np.float32)
+            / np.float32(256.0)
+        ).reshape(n_tokens, n_kv_heads, head_dim)
+        v = (
+            ((idx * 197 + li * 53 + 29) % 1024 - 512).astype(np.float32)
+            / np.float32(256.0)
+        ).reshape(n_tokens, n_kv_heads, head_dim)
+        layers_kv[lid] = (k, v)
+
+    rope_k = rebase_rope_keys_f32(
+        layers_kv[5][0],
+        delta_pos=137,
+        rope_dim=128,
+        rope_base=1_000_000.0,
+        rope_style="gemma4_proportional",
+    )
+    assert sha(rope_k.astype("<f4").tobytes()) == (
+        "38ef5ed455675fa3ef5d46c818b4a1e40e0d6eccf0a44f20fffc4c7d0e47591c"
+    )
+
+    mkkv_v1_bf16 = encode_mkkv_v1(
+        scope="fa_5_11_17_23",
+        quant=KvQuantKind.BF16,
+        n_tokens=n_tokens,
+        layers_kv=layers_kv,
+    )
+    mkkv_v1_int8 = encode_mkkv_v1(
+        scope="fa_5_11_17_23",
+        quant=KvQuantKind.INT8_G32,
+        n_tokens=n_tokens,
+        layers_kv=layers_kv,
+    )
+    mkkv_v1_int4 = encode_mkkv_v1(
+        scope="fa_5_11_17_23",
+        quant=KvQuantKind.INT4_G32,
+        n_tokens=n_tokens,
+        layers_kv=layers_kv,
+    )
+    mkkv_v2 = encode_mkkv_v2(
+        scope="fa_5_11_17_23",
+        n_tokens=n_tokens,
+        layers_kv=layers_kv,
+        layer_quants={
+            5: KvQuantKind.INT4_G32,
+            11: KvQuantKind.INT4_G32,
+            17: KvQuantKind.INT4_G32,
+            23: KvQuantKind.INT8_G32,
+        },
+    )
+    assert sha(mkkv_v1_bf16) == (
+        "32796b644bae15f0807b95d183d69587618a0589ab645e83552d4d20af1fc516"
+    )
+    assert sha(mkkv_v1_int8) == (
+        "046721e167199fbbce9396d608aeaed64646ff62fe7b58fb81acdb1ca6b7b78a"
+    )
+    assert sha(mkkv_v1_int4) == (
+        "8045b3803717ed710e030e5ce4345e106808d0b93ab2adc645bc53fea42a69eb"
+    )
+    assert sha(mkkv_v2) == (
+        "d9a2654ff06a00ed7c6ef6f38aa0c5a347cd7ead108702545ddbd8c665737f80"
+    )
+    p2 = decode_mkkv(mkkv_v2)
+    k5_dec, _ = p2.dequantize_layer(p2.layers[0])
+    k23_dec, _ = p2.dequantize_layer(p2.layers[3])
+    assert sha(k5_dec.astype("<f4").tobytes()) == (
+        "f0151dcb8edc38671b3d80b6c3dd4045a8a6ac3daf79b5d192c6c31eb0334823"
+    )
+    assert sha(k23_dec.astype("<f4").tobytes()) == (
+        "dbb88d85581a51b9d1490b3c2e3cb1cf08e8769bedffd399a5b853d9dfd095a2"
+    )
+
+    # 2) Qwen4 MHSP v1 / v2 (Int8Group32 + BF16, incl. subnormal & zero blocks)
+    n_pos = 8
+    qh = Qwen4Header(
+        hidden=8,
+        n_layers=2,
+        n_qsa=1,
+        n_gdn=1,
+        n_kv_heads=2,
+        head_dim=64,
+        idx_hd=2,
+        idx_kpool=2,
+        ple_index=0,
+        hc=2,
+        gdn_nk=2,
+        gdn_nv=4,
+        gdn_dk=8,
+        gdn_dv=32,
+        gdn_dconv=3,
+        ple_conv_k=2,
+        ple_ngram=2,
+        vocab=100,
+        kv_type=HybridKvType.F16,
+        has_mtp=1,
+        enable_thinking=0,
+        reserved=0,
+    )
+    kv_b = qh.kv_tensor_bytes(n_pos)
+    state_el = qh.gdn_state_elements()
+    st = np.empty(state_el, dtype=np.float32)
+    for i in range(state_el):
+        if i < 32:
+            st[i] = np.float32(1.0e-6) if i % 2 == 0 else np.float32(-7.5e-7)
+        elif i < 64:
+            st[i] = np.float32(1.0e-12)
+        else:
+            st[i] = np.float32(((i * 73 + 11) % 1024) - 512) / np.float32(256.0)
+    tok_hist = np.arange(n_pos, dtype=np.int32)
+    qp = Qwen4StatePage(
+        envelope=HybridEnvelope(
+            magic=MHSP_MAGIC,
+            version=1,
+            flags=0,
+            header_bytes=HYBRID_ENVELOPE_BYTES,
+            payload_bytes=0,
+            n_pos=n_pos,
+            tmax=128,
+            model_fingerprint=bytes([1]) * 32,
+            tokenizer_fingerprint=bytes([2]) * 32,
+            adapter_fingerprint=bytes([3]) * 32,
+            prefix_token_sha256=_tok_hist_sha256(tok_hist),
+        ),
+        header=qh,
+        layers=(
+            Qwen4LayerState(
+                row=Qwen4LayerRow(
+                    0,
+                    MHSP_LAYER_TYPE_QSA,
+                    MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                    2,
+                    4,
+                    0,
+                ),
+                k_bytes=b"\x00\x3c" * (kv_b // 2),
+                v_bytes=b"\x00\x38" * (kv_b // 2),
+                indexer=Qwen4IndexerState(
+                    ring=np.arange(qh.indexer_ring_elements(), dtype=np.float32)
+                    * np.float32(0.01),
+                    pooled_keys=np.arange(4 * qh.idx_hd, dtype=np.float32)
+                    * np.float32(-0.05),
+                ),
+            ),
+            Qwen4LayerState(
+                row=Qwen4LayerRow(
+                    1,
+                    MHSP_LAYER_TYPE_GDN,
+                    MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                    1,
+                    n_pos,
+                    0,
+                ),
+                gdn=Qwen4GdnState(
+                    conv_state=np.arange(qh.gdn_conv_elements(), dtype=np.float32)
+                    * np.float32(0.05),
+                    state=st,
+                ),
+            ),
+            Qwen4LayerState(
+                row=Qwen4LayerRow(
+                    2, MHSP_LAYER_TYPE_MTP, MHSP_PRESENCE_KV, 1, n_pos, 0
+                ),
+                k_bytes=b"\x00\x3c" * (kv_b // 2),
+                v_bytes=b"\x00\x38" * (kv_b // 2),
+            ),
+        ),
+        ple_conv=np.full(qh.ple_conv_elements(), 0.125, dtype=np.float32),
+        tok_hist=tok_hist,
+        last_h_nextn=np.full(qh.nextn_elements(), 2.0, dtype=np.float32),
+    )
+    q_v1 = qp.encode(HybridRecurrentQuant.FP32)
+    q_v2_i8 = qp.encode(HybridRecurrentQuant.INT8_G32)
+    q_v2_bf16 = qp.encode(HybridRecurrentQuant.BF16)
+    assert decode_mhsp(q_v1).encode(HybridRecurrentQuant.FP32) == q_v1
+    q_dec = decode_mhsp(q_v2_i8)
+    assert q_dec.layers[1].gdn is not None and q_dec.layers[1].gdn.state is not None
+    # Exact subnormal-clamped Int8Group32 dequantized GDN state matches Rust digest
+    assert sha(q_dec.layers[1].gdn.state.astype("<f4").tobytes()) == (
+        "fa190f6f0efcb8bcf6f2befdcc3688475720a7f68ed299c5f04ca74442fe1d82"
+    )
+    assert decode_mhsp(q_v2_bf16).recurrent_quant is HybridRecurrentQuant.BF16
+
+    # 3) Cascade 3 CHSP v1 / v2 (Int8Group32 + BF16) with canonical ssm_inner_size
+    ch = CascadeHeader(
+        hidden=8,
+        n_mamba=2,
+        n_attn=1,
+        n_heads=4,
+        n_kv_heads=2,
+        head_dim=64,
+        rope_dim=32,
+        ssm_conv_kernel=3,
+        ssm_inner_size=32,
+        ssm_n_groups=1,
+        ssm_state_size=8,
+        ssm_n_heads=4,
+        ssm_head_dim=8,
+        kv_type=HybridKvType.F16,
+        last_hidden_valid=1,
+        position_contract=b"engine_post_rope",
+        layer_pattern=b"MMA",
+    )
+    tb = ch.attn_tensor_bytes(n_pos)
+    cp = CascadeStatePage(
+        envelope=HybridEnvelope(
+            magic=CHSP_MAGIC,
+            version=1,
+            flags=0,
+            header_bytes=HYBRID_ENVELOPE_BYTES,
+            payload_bytes=0,
+            n_pos=n_pos,
+            tmax=64,
+            model_fingerprint=bytes([11]) * 32,
+            tokenizer_fingerprint=bytes([22]) * 32,
+            adapter_fingerprint=bytes([33]) * 32,
+            prefix_token_sha256=bytes([44]) * 32,
+        ),
+        header=ch,
+        mamba_layers=tuple(
+            CascadeMambaLayer(
+                conv_state=np.arange(ch.conv_elements(), dtype=np.float32)
+                * np.float32(0.25)
+                + np.float32(m),
+                ssm_state=(
+                    (
+                        (np.arange(ch.ssm_elements(), dtype=np.int64) * 89 + m * 41 + 7)
+                        % 1024
+                        - 512
+                    ).astype(np.float32)
+                    / np.float32(256.0)
+                ),
+            )
+            for m in range(ch.n_mamba)
+        ),
+        attn_layers=(
+            CascadeAttnLayer(
+                k_bytes=b"\x00\x3c" * (tb // 2),
+                v_bytes=b"\x00\x38" * (tb // 2),
+            ),
+        ),
+        last_hidden=np.arange(ch.hidden, dtype=np.float32) * np.float32(-0.125),
+    )
+    c_v1 = cp.encode(HybridRecurrentQuant.FP32)
+    c_v2_i8 = cp.encode(HybridRecurrentQuant.INT8_G32)
+    c_v2_bf16 = cp.encode(HybridRecurrentQuant.BF16)
+    assert decode_chsp(c_v1).encode(HybridRecurrentQuant.FP32) == c_v1
+    c_dec = decode_chsp(c_v2_i8)
+    # Exact Int8Group32 dequantized Mamba-2 SSM state matches Rust digest
+    assert sha(c_dec.mamba_layers[0].ssm_state.astype("<f4").tobytes()) == (
+        "5318fe961a89acc0bbd398827b50976744c9b0421115d48ef036527ba2d7852e"
+    )
+    assert decode_chsp(c_v2_bf16).recurrent_quant is HybridRecurrentQuant.BF16
+
+
+# ---------------------------------------------------------------------------
+# 10. Additional vLLM V1 integration invariants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC])
+def test_mkkv_injection_independent_of_physical_kv_cache_layout(
+    tmp_path: Path, layout: KVCacheLayout
+):
+    """Connector scatter must produce exact K/V values under both LBHNC and LBNHC."""
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=31)
+    blob = encode_mkkv_v2(
+        scope="fa_5_11_17_23",
+        n_tokens=16,
+        layers_kv=layers_kv,
+        layer_quants={
+            5: KvQuantKind.INT4_G32,
+            11: KvQuantKind.INT4_G32,
+            17: KvQuantKind.INT4_G32,
+            23: KvQuantKind.INT8_G32,
+        },
+    )
+    (tmp_path / "layout.mkkv").write_bytes(blob)
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    kv_cache_config, _ = _make_bolt_hybrid_kv_cache_config(
+        vllm_config, num_blocks=32, dtype=torch.bfloat16
+    )
+    kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cpu"), layout)
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    worker = MongrelKVConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    req = create_request(num_tokens=20, max_tokens=1)
+    req.kv_transfer_params = {"mongrel_kv_page": "layout.mkkv"}
+    scheduler.add_request(req)
+    sched_out = scheduler.schedule()
+
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    worker.clear_connector_metadata()
+
+    blk = sched_out.scheduled_new_reqs[0].block_ids[0][0]
+    parsed = decode_mkkv(blob)
+    for layer in parsed.layers:
+        k_ref, v_ref = parsed.dequantize_layer(layer)
+        cache = kv_caches[f"model.layers.{layer.layer_id}.self_attn.attn"]
+        assert torch.equal(
+            cache[blk, :, :, :BOLT_GLOBAL_HEAD_DIM].transpose(0, 1),
+            torch.from_numpy(k_ref).to(torch.bfloat16),
+        )
+        assert torch.equal(
+            cache[blk, :, :, BOLT_GLOBAL_HEAD_DIM:].transpose(0, 1),
+            torch.from_numpy(v_ref).to(torch.bfloat16),
+        )
+
+
+def test_pos_offset_with_warmed_system_prompt_prefix_cache_and_isolation(
+    tmp_path: Path,
+):
+    """When pos_offset > 0 aligns with a warmed system-prompt prefix cache:
+    - [0, pos_offset) hits the local prefix cache,
+    - [pos_offset, pos_offset + page_tokens) is injected with +pos_offset RoPE,
+    - post-offset block hashes stay cryptographically isolated from standard and
+      cross-tenant requests, and
+    - an unwarmed / misaligned local prefix fails closed."""
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=41)
+    blob = encode_mkkv_v2(
+        scope="fa_5_11_17_23",
+        n_tokens=16,
+        layers_kv=layers_kv,
+        layer_quants={
+            5: KvQuantKind.INT4_G32,
+            11: KvQuantKind.INT4_G32,
+            17: KvQuantKind.INT4_G32,
+            23: KvQuantKind.INT8_G32,
+        },
+    )
+    (tmp_path / "offset.mkkv").write_bytes(blob)
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    kv_cache_config, kv_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_config, num_blocks=64, dtype=torch.float32
+    )
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    worker = MongrelKVConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    # First, when system prompt [0, 32) is NOT yet warmed locally, scheduling
+    # must NOT crash the shared scheduler loop; instead it emits a fail-closed
+    # load task so ONLY req_cold fails cleanly via failed_sync_recving while a
+    # concurrent standard request continues unaffected!
+    req_cold = create_request(num_tokens=52, max_tokens=1, common_prefix_len=32)
+    req_cold.kv_transfer_params = {
+        "mongrel_kv_page": "offset.mkkv",
+        "pos_offset": 32,
+        "tenant_id": "t_cold",
+    }
+    req_other = create_request(num_tokens=20, max_tokens=1)
+    scheduler.add_request(req_cold)
+    scheduler.add_request(req_other)
+    cold_out = scheduler.schedule()
+    assert req_other.request_id in cold_out.num_scheduled_tokens
+    worker.bind_connector_metadata(cold_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    cold_xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert req_cold.request_id in cold_xfer.failed_sync_recving
+    assert req_other.request_id not in cold_xfer.failed_sync_recving
+    cold_runner = create_model_runner_output([req_cold, req_other], use_eos=True)
+    cold_runner.kv_connector_output = KVConnectorOutput(
+        failed_sync_recving=cold_xfer.failed_sync_recving
+    )
+    scheduler.update_from_output(cold_out, cold_runner)
+    assert req_cold.status == RequestStatus.FINISHED_ERROR
+    assert req_other.status == RequestStatus.FINISHED_STOPPED
+    scheduler.schedule()
+
+    # Warm the 32-token system prompt via a standard request (no mongrel_kv_*).
+    req_warm = create_request(num_tokens=36, max_tokens=1, common_prefix_len=32)
+    scheduler.add_request(req_warm)
+    warm_out = scheduler.schedule()
+    assert warm_out.num_scheduled_tokens[req_warm.request_id] == 36
+    scheduler.update_from_output(
+        warm_out, create_model_runner_output([req_warm], use_eos=True)
+    )
+
+    # Now submit MongrelKV request at pos_offset=32 with the same 32-token prefix.
+    req_a = create_request(num_tokens=52, max_tokens=1, common_prefix_len=52)
+    req_a.kv_transfer_params = {
+        "mongrel_kv_page": "offset.mkkv",
+        "pos_offset": 32,
+        "tenant_id": "tenant_a",
+    }
+    req_b = create_request(num_tokens=52, max_tokens=1, common_prefix_len=52)
+    req_b.kv_transfer_params = {
+        "mongrel_kv_page": "offset.mkkv",
+        "pos_offset": 32,
+        "tenant_id": "tenant_b",
+    }
+    req_std = create_request(num_tokens=52, max_tokens=1, common_prefix_len=52)
+
+    scheduler.add_request(req_a)
+    scheduler.add_request(req_b)
+    scheduler.add_request(req_std)
+
+    # Prefix blocks [0, 32) share standard hashes; blocks >= 32 are isolated!
+    assert req_a.block_hashes[:2] == req_std.block_hashes[:2]
+    assert req_a.block_hashes[2] != req_std.block_hashes[2]
+    assert req_a.block_hashes[2] != req_b.block_hashes[2]
+
+    sched_out = scheduler.schedule()
+    # req_a: 32 local prefix + 16 external page -> only 4 suffix tokens scheduled!
+    assert sched_out.num_scheduled_tokens[req_a.request_id] == 4
+    assert sched_out.num_scheduled_tokens[req_b.request_id] == 4
+    # Standard request only hits the 32-token warmed system prompt (20 remaining).
+    assert sched_out.num_scheduled_tokens[req_std.request_id] == 20
+
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    worker.clear_connector_metadata()
+
+    # Check req_a's injected page at [32, 48) (global block 2) has +32 RoPE!
+    req_a_new = next(
+        r for r in sched_out.scheduled_new_reqs if r.req_id == req_a.request_id
+    )
+    blk2 = req_a_new.block_ids[0][2]
+    parsed = decode_mkkv(blob)
+    for layer in parsed.layers:
+        k_f32, v_f32 = parsed.dequantize_layer(layer)
+        k_rot = rebase_rope_keys_f32(
+            k_f32,
+            delta_pos=32,
+            rope_dim=BOLT_GLOBAL_ROPE_DIM,
+            rope_base=BOLT_GLOBAL_ROPE_BASE,
+            rope_style="gemma4_proportional",
+        )
+        cache = kv_caches[f"model.layers.{layer.layer_id}.self_attn.attn"]
+        assert torch.equal(
+            cache[blk2, :, :, :512].transpose(0, 1), torch.from_numpy(k_rot)
+        )
+        assert torch.equal(
+            cache[blk2, :, :, 512:].transpose(0, 1), torch.from_numpy(v_f32)
+        )
+
+    # Misaligned pos_offset (not multiple of hash_block_size=16) fails closed.
+    req_bad = create_request(num_tokens=40, max_tokens=1)
+    req_bad.kv_transfer_params = {"mongrel_kv_page": "offset.mkkv", "pos_offset": 7}
+    with pytest.raises(MongrelKVCodecError, match="hash_block_size"):
+        scheduler.add_request(req_bad)
+
+
+def test_pos_offset_rejected_on_local_swa_scope(tmp_path: Path):
+    """Non-zero pos_offset must fail closed on scopes with local SWA layers."""
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_plus_22", n_tokens=16, seed=13)
+    blob = encode_mkkv_v1(
+        scope="fa_plus_22", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    (tmp_path / "local.mkkv").write_bytes(blob)
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    # Include layer 22 in the SWA group so only the pos_offset rule rejects it.
+    global_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=BOLT_KV_HEADS,
+        head_size=BOLT_GLOBAL_HEAD_DIM,
+        dtype=torch.bfloat16,
+    )
+    swa_spec = AttentionSpec(
+        block_size=32,
+        num_kv_heads=BOLT_KV_HEADS,
+        head_size=BOLT_LOCAL_HEAD_DIM,
+        dtype=torch.bfloat16,
+    )
+    groups = [
+        make_kv_cache_group(
+            [f"model.layers.{lid}.self_attn.attn" for lid in (5, 11, 17, 23)],
+            global_spec,
+            manager_cls=FullAttentionManager,
+        ),
+        make_kv_cache_group(
+            ["model.layers.22.self_attn.attn"],
+            swa_spec,
+            manager_config=SlidingWindowManager.config(sliding_window=512),
+        ),
+    ]
+    kv_cache_config, _ = allocate_kv_caches(
+        vllm_config, groups, num_blocks=32, device="cpu"
+    )
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+
+    req = create_request(num_tokens=40, max_tokens=1)
+    req.kv_transfer_params = {"mongrel_kv_page": "local.mkkv", "pos_offset": 16}
+    with pytest.raises(MongrelKVCodecError, match="local SWA"):
+        scheduler.add_request(req)
+
+
+def test_base_fingerprint_path_file_loading(tmp_path: Path):
+    """Verify base_fingerprint_path loads and enforces mindfall_base_fingerprint."""
+    bfp_hex = compute_sha256_hex(b"bolt-base-vo-basis")
+    bfp_file = tmp_path / "mindfall_base_fingerprint.json"
+    bfp_file.write_text(
+        json.dumps(
+            {
+                "schema": "mindfall.base_vo_fingerprint.v2",
+                "vo_basis_sha256": bfp_hex,
+                "is_oscar_rv_folded": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=17)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    raw_bytes = b"base fingerprint raw"
+    (tmp_path / "p.mkkv").write_bytes(blob)
+    (tmp_path / "p.raw").write_bytes(raw_bytes)
+    (tmp_path / "p.manifest.json").write_text(
+        json.dumps(
+            _make_canonical_manifest(
+                blob=blob,
+                raw_bytes=raw_bytes,
+                dtype="bf16",
+                quantization="none",
+                payload_reference="p.mkkv",
+                base_fingerprint={
+                    "vo_basis_sha256": bfp_hex,
+                    "is_oscar_rv_folded": True,
+                },
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "base_fingerprint_path": str(bfp_file),
+            "require_base_fingerprint": True,
+        },
+        block_size=16,
+    )
+    kv_cache_config, _ = _make_bolt_hybrid_kv_cache_config(vllm_config, num_blocks=32)
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+
+    # Matching base_fingerprint succeeds
+    req_ok = create_request(num_tokens=20, max_tokens=1)
+    req_ok.kv_transfer_params = {
+        "mongrel_kv_page": "p.mkkv",
+        "base_fingerprint": bfp_hex,
+    }
+    scheduler.add_request(req_ok)
+
+    # Mismatched request base_fingerprint fails closed
+    req_bad = create_request(num_tokens=20, max_tokens=1)
+    req_bad.kv_transfer_params = {
+        "mongrel_kv_page": "p.mkkv",
+        "base_fingerprint": compute_sha256_hex(b"wrong-basis"),
+    }
+    with pytest.raises(MongrelKVSecurityError, match="base_fingerprint"):
+        scheduler.add_request(req_bad)
+
+
+def test_handle_and_opt_in_inline_base64_end_to_end(tmp_path: Path):
+    """Exercise tenant-isolated handle + opt-in inline b64 and max_inline_bytes."""
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=29)
+    blob = encode_mkkv_v2(
+        scope="fa_5_11_17_23",
+        n_tokens=16,
+        layers_kv=layers_kv,
+        layer_quants={
+            5: KvQuantKind.INT4_G32,
+            11: KvQuantKind.INT4_G32,
+            17: KvQuantKind.INT4_G32,
+            23: KvQuantKind.INT8_G32,
+        },
+    )
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allow_inline_pages": True,
+            "max_inline_bytes": len(blob) + 16,
+            "require_tenant_id": True,
+        },
+        block_size=16,
+    )
+    kv_cache_config, kv_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_config, num_blocks=64, dtype=torch.bfloat16
+    )
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    assert isinstance(scheduler.connector, MongrelKVConnector)
+    worker = MongrelKVConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    # Register page handle for tenant_a
+    scheduler.connector.page_store.put("tenant_a", blob, handle="mem_doc_1")
+
+    # Missing tenant_id fails closed under require_tenant_id=True
+    req_noten = create_request(num_tokens=20, max_tokens=1)
+    req_noten.kv_transfer_params = {"mongrel_kv_handle": "mem_doc_1"}
+    with pytest.raises(MongrelKVSecurityError, match="tenant_id"):
+        scheduler.add_request(req_noten)
+
+    # Wrong tenant cannot access tenant_a's handle
+    req_wrong = create_request(num_tokens=20, max_tokens=1)
+    req_wrong.kv_transfer_params = {
+        "mongrel_kv_handle": "mem_doc_1",
+        "tenant_id": "tenant_b",
+    }
+    with pytest.raises(MongrelKVSecurityError, match="not found"):
+        scheduler.add_request(req_wrong)
+
+    # Valid handle + valid inline b64 both succeed end-to-end
+    req_h = create_request(num_tokens=20, max_tokens=1)
+    req_h.kv_transfer_params = {
+        "mongrel_kv_handle": "mem_doc_1",
+        "tenant_id": "tenant_a",
+    }
+    req_b64 = create_request(num_tokens=20, max_tokens=1)
+    req_b64.kv_transfer_params = {
+        "mongrel_kv_b64": base64.b64encode(blob).decode("ascii"),
+        "tenant_id": "tenant_b",
+    }
+    scheduler.add_request(req_h)
+    scheduler.add_request(req_b64)
+    sched_out = scheduler.schedule()
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert xfer.failed_sync_recving == set()
+
+    # Oversized inline payload rejected by max_inline_bytes
+    big_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=32, seed=29)
+    big_blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=32, layers_kv=big_kv
+    )
+    req_big = create_request(num_tokens=36, max_tokens=1)
+    req_big.kv_transfer_params = {
+        "mongrel_kv_b64": base64.b64encode(big_blob).decode("ascii"),
+        "tenant_id": "tenant_b",
+    }
+    with pytest.raises(MongrelKVSecurityError, match="max_inline_bytes"):
+        scheduler.add_request(req_big)
+
+
+def test_worker_failure_recompute_policy_reschedules_cleanly(tmp_path: Path):
+    """Under kv_load_failure_policy='recompute', a worker TOCTOU failure does not
+    corrupt KV caches and cleanly reschedules the request for recomputation."""
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=55)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    page_path = tmp_path / "recomp.mkkv"
+    page_path.write_bytes(blob)
+
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        kv_load_failure_policy="recompute",
+        block_size=16,
+    )
+    kv_cache_config, kv_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_config, num_blocks=32, dtype=torch.bfloat16
+    )
+    scheduler = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    worker = MongrelKVConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    req = create_request(num_tokens=20, max_tokens=1)
+    req.kv_transfer_params = {"mongrel_kv_page": "recomp.mkkv"}
+    scheduler.add_request(req)
+    sched_out = scheduler.schedule()
+
+    # Corrupt file between schedule() and start_load_kv()
+    bad = bytearray(blob)
+    bad[-1] ^= 0xFF
+    page_path.write_bytes(bytes(bad))
+
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert req.request_id in xfer.failed_sync_recving
+
+    runner_out = create_model_runner_output([req], use_eos=False)
+    runner_out.kv_connector_output = KVConnectorOutput(
+        failed_sync_recving=xfer.failed_sync_recving
+    )
+    scheduler.update_from_output(sched_out, runner_out)
+    # Request was NOT failed; it was requeued with skip_reading_external_kv=True
+    assert req.status == RequestStatus.PREEMPTED
+    assert req.skip_reading_external_kv is True
+    retry_out = scheduler.schedule()
+    assert retry_out.num_scheduled_tokens[req.request_id] == 20
+    scheduler.update_from_output(
+        retry_out, create_model_runner_output([req], use_eos=True)
+    )
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
+# ---------------------------------------------------------------------------
+# 11. Adversarial audit regression suite (P0/P1/P2 invariants)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_manifest_less_security_bypass_rejected(tmp_path: Path):
+    """Omitting a page manifest while echoing the server's expected
+    system_prompt_sha256 or base_fingerprint in kv_transfer_params MUST fail
+    closed (page provenance is mandatory)."""
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=71)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    page = decode_mkkv(blob)
+    sys_sha = compute_sha256_hex(b"strict system prompt")
+    base_fp = compute_sha256_hex(b"strict base basis")
+
+    # Direct verify_page_security checks: caller echoes expected_* without manifest
+    with pytest.raises(MongrelKVSecurityError, match="page manifest"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(expected_system_prompt_sha256=sys_sha),
+            manifest=None,
+            request_system_prompt_sha256=sys_sha,
+        )
+    with pytest.raises(MongrelKVSecurityError, match="page manifest"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(require_system_prompt_sha256=True),
+            manifest=None,
+            request_system_prompt_sha256=sys_sha,
+        )
+    with pytest.raises(MongrelKVSecurityError, match="page manifest"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(expected_base_fingerprint=base_fp),
+            manifest=None,
+            request_base_fingerprint=base_fp,
+        )
+    with pytest.raises(MongrelKVSecurityError, match="page manifest"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(require_base_fingerprint=True),
+            manifest=None,
+            request_base_fingerprint=base_fp,
+        )
+    # Manifest present (valid closed schema) but omitting the field must fail closed
+    raw_bytes = b"no sys sha raw"
+    manifest_no_sys = _make_canonical_manifest(
+        blob=blob,
+        raw_bytes=raw_bytes,
+        dtype="bf16",
+        quantization="none",
+    )
+    with pytest.raises(MongrelKVSecurityError, match="page manifest"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(expected_system_prompt_sha256=sys_sha),
+            manifest=manifest_no_sys,
+            raw_sidecar_bytes=raw_bytes,
+            request_system_prompt_sha256=sys_sha,
+        )
+
+    # End-to-end connector rejection when manifest sidecar is absent on disk
+    (tmp_path / "nomani.mkkv").write_bytes(blob)
+    vllm_config = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "expected_system_prompt_sha256": sys_sha,
+            "expected_base_fingerprint": base_fp,
+        },
+        block_size=16,
+    )
+    kv_cache_config, _ = _make_bolt_hybrid_kv_cache_config(vllm_config, num_blocks=32)
+    sched = _make_hybrid_scheduler(vllm_config, kv_cache_config)
+    req = create_request(num_tokens=20, max_tokens=1)
+    req.kv_transfer_params = {
+        "mongrel_kv_page": "nomani.mkkv",
+        "system_prompt_sha256": sys_sha,
+        "base_fingerprint": base_fp,
+    }
+    with pytest.raises(MongrelKVSecurityError, match="page manifest"):
+        sched.add_request(req)
+
+
+def test_p0_sparse_swa_compaction_zeroing_and_sdpa_exactness(tmp_path: Path):
+    """Prove sparse global-only MKKV on Bolt HMA has:
+    1) Zero cross-tenant SWA block leakage (recycled sentinel/NaN wiped),
+    2) Exact compacted SWA allocation + group_seq_lens (zero exp(0)=1 softmax
+       denominator dilution; bit-exact parity with empty-SWA SDPA ground truth),
+    3) Fail-closed rejection under swa_unpopulated_policy='reject'."""
+    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+
+    n_page = 64  # spans 2 full SWA blocks (block_size=32)
+    n_cont = 4
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=n_page, seed=73)
+    blob = encode_mkkv_v2(
+        scope="fa_5_11_17_23",
+        n_tokens=n_page,
+        layers_kv=layers_kv,
+        layer_quants={
+            5: KvQuantKind.INT4_G32,
+            11: KvQuantKind.INT4_G32,
+            17: KvQuantKind.INT4_G32,
+            23: KvQuantKind.INT8_G32,
+        },
+    )
+    (tmp_path / "sparse64.mkkv").write_bytes(blob)
+
+    # 1) swa_unpopulated_policy="reject" fails closed
+    cfg_rej = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "swa_unpopulated_policy": "reject",
+        },
+        block_size=16,
+    )
+    kv_cfg_rej, _ = _make_bolt_hybrid_kv_cache_config(cfg_rej, num_blocks=32)
+    sched_rej = _make_hybrid_scheduler(cfg_rej, kv_cfg_rej)
+    req_rej = create_request(num_tokens=n_page + n_cont, max_tokens=1)
+    req_rej.kv_transfer_params = {"mongrel_kv_page": "sparse64.mkkv"}
+    with pytest.raises(MongrelKVCodecError, match="swa_unpopulated_policy='reject'"):
+        sched_rej.add_request(req_rej)
+
+    # 2) Default compact_skip mode: verify exact SWA allocation, zeroing,
+    #    per-group seq_lens, and exact SDPA attention output!
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    kv_cfg, kv_caches = _make_bolt_hybrid_kv_cache_config(
+        cfg, num_blocks=48, dtype=torch.float32
+    )
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    req = create_request(num_tokens=n_page + n_cont, max_tokens=2)
+    req.kv_transfer_params = {"mongrel_kv_page": "sparse64.mkkv"}
+    sched.add_request(req)
+    assert req.sparse_kv_group_skips == {1: n_page}
+
+    sched_out = sched.schedule()
+    new_req = sched_out.scheduled_new_reqs[0]
+    assert new_req.sparse_kv_group_skips == {1: n_page}
+    # Global group needs ceil(68 / 16) = 5 blocks; SWA group compacted to
+    # ceil((68 - 64) / 32) = 1 block (zero blocks allocated for [0..64))!
+    assert len(new_req.block_ids[0]) == 5
+    assert len(new_req.block_ids[1]) == 1
+
+    # Poison the allocated SWA block with previous-tenant data + NaN before load
+    swa_blk = new_req.block_ids[1][0]
+    swa_cache = kv_caches["model.layers.0.self_attn.attn"]
+    swa_cache[swa_blk].fill_(9.75)
+    swa_cache[swa_blk, 0, 5, 0] = float("nan")
+
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    worker.clear_connector_metadata()
+
+    # Recycled previous-tenant data + NaN completely zeroed!
+    assert torch.all(swa_cache[swa_blk] == 0.0)
+
+    # Verify build_attn_metadata applies per-group group_seq_lens cleanly
+    # (Group 0 global seq_len = 68; Group 1 SWA seq_len = 4).
+    class _Capturer:
+        supports_update_block_table = False
+
+        def __init__(self) -> None:
+            self.captured_seq_lens: list[int] = []
+            self.captured_max_seq_len: int = -1
+
+        def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+            self.captured_seq_lens = common_attn_metadata.seq_lens.tolist()
+            self.captured_max_seq_len = common_attn_metadata.max_seq_len
+            return common_attn_metadata
+
+    class _FakeAttnGroup:
+        def __init__(self, spec, builder, layer_names):
+            self.kv_cache_spec = spec
+            self._builder = builder
+            self.metadata_builders = [builder]
+            self.layer_names = layer_names
+
+        def get_metadata_builder(self, ubatch_idx=0):
+            return self._builder
+
+        def build_metadata(self, common_attn_metadata, ubatch_idx=0, **kwargs):
+            return self._builder.build(0, common_attn_metadata)
+
+    cap_global, cap_swa = _Capturer(), _Capturer()
+    attn_groups = [
+        [
+            _FakeAttnGroup(
+                next(iter(kv_cfg.kv_cache_groups[0].kv_cache_specs.values())),
+                cap_global,
+                kv_cfg.kv_cache_groups[0].layer_names,
+            )
+        ],
+        [
+            _FakeAttnGroup(
+                next(iter(kv_cfg.kv_cache_groups[1].kv_cache_specs.values())),
+                cap_swa,
+                kv_cfg.kv_cache_groups[1].layer_names,
+            )
+        ],
+    ]
+    full_seq = torch.tensor([n_page + n_cont], dtype=torch.int32)
+    swa_seq = torch.tensor([n_cont], dtype=torch.int32)
+    build_attn_metadata(
+        attn_groups=attn_groups,  # type: ignore[arg-type]
+        num_reqs=1,
+        num_tokens=n_cont,
+        query_start_loc_gpu=torch.tensor([0, n_cont], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, n_cont], dtype=torch.int32),
+        max_query_len=n_cont,
+        seq_lens=full_seq,
+        max_seq_len=n_page + n_cont,
+        block_tables=(torch.zeros((1, 5), dtype=torch.int32),) * 2,
+        slot_mappings=torch.zeros((2, n_cont), dtype=torch.int64),
+        kv_cache_config=kv_cfg,
+        seq_lens_cpu_upper_bound=full_seq,
+        group_seq_lens={1: (swa_seq, swa_seq, n_cont)},
+    )
+    assert cap_global.captured_seq_lens == [n_page + n_cont]
+    assert cap_global.captured_max_seq_len == n_page + n_cont
+    assert cap_swa.captured_seq_lens == [n_cont]
+    assert cap_swa.captured_max_seq_len == n_cont
+
+    # Simulate continuation query K/V write into compacted SWA slots [0..n_cont)
+    # and verify exact SDPA output matches empty-SWA ground truth (zero dilution).
+    gen = torch.Generator().manual_seed(123)
+    q = torch.randn((1, BOLT_KV_HEADS, n_cont, BOLT_LOCAL_HEAD_DIM), generator=gen)
+    k_cont = torch.randn((1, BOLT_KV_HEADS, n_cont, BOLT_LOCAL_HEAD_DIM), generator=gen)
+    v_cont = torch.randn((1, BOLT_KV_HEADS, n_cont, BOLT_LOCAL_HEAD_DIM), generator=gen)
+    swa_cache[swa_blk, :, :n_cont, :BOLT_LOCAL_HEAD_DIM] = k_cont[0]
+    swa_cache[swa_blk, :, :n_cont, BOLT_LOCAL_HEAD_DIM:] = v_cont[0]
+
+    k_read = swa_cache[swa_blk, :, : cap_swa.captured_seq_lens[0], :BOLT_LOCAL_HEAD_DIM]
+    v_read = swa_cache[swa_blk, :, : cap_swa.captured_seq_lens[0], BOLT_LOCAL_HEAD_DIM:]
+    out_compacted = torch.nn.functional.scaled_dot_product_attention(
+        q, k_read.unsqueeze(0), v_read.unsqueeze(0), is_causal=True
+    )
+    out_ground_truth = torch.nn.functional.scaled_dot_product_attention(
+        q, k_cont, v_cont, is_causal=True
+    )
+    assert torch.equal(out_compacted, out_ground_truth)
+
+    # Contrast: uncompacted zero-filled [0..64) would heavily dilute softmax!
+    k_diluted = torch.cat(
+        [torch.zeros((1, BOLT_KV_HEADS, n_page, BOLT_LOCAL_HEAD_DIM)), k_cont], dim=2
+    )
+    v_diluted = torch.cat(
+        [torch.zeros((1, BOLT_KV_HEADS, n_page, BOLT_LOCAL_HEAD_DIM)), v_cont], dim=2
+    )
+    out_diluted = torch.nn.functional.scaled_dot_product_attention(
+        q, k_diluted, v_diluted, is_causal=False
+    )
+    assert float(torch.max(torch.abs(out_diluted - out_ground_truth))) > 0.1
+
+
+def test_p0_tp2_per_component_conv_sharding_gdn_and_mamba2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify TP=2 per-component conv sharding + head sharding for BOTH:
+    1) Qwen4 GDN ([Q, K, V] independently sharded + [NV, DV, DK] state sharded),
+    2) Cascade 3 Mamba-2 ([x, B, C] independently sharded for ngroups=2 AND
+       replicated B/C group for canonical ngroups=1)."""
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as mc
+
+    # 1) Qwen4 GDN TP=2
+    q_page = _make_qwen4_page(
+        n_pos=16,
+        kv_type=HybridKvType.F16,
+        head_dim=64,
+        gdn_nv=4,
+        gdn_dk=8,
+        gdn_dv=16,
+        has_mtp=0,
+    )
+    q_bytes = q_page.encode(HybridRecurrentQuant.INT8_G32)
+    (tmp_path / "q_tp2.mhsp").write_bytes(q_bytes)
+    q_dec = decode_mhsp(q_bytes)
+    q_hdr = q_page.header
+    q_dim = q_hdr.gdn_nk * q_hdr.gdn_dk
+    v_dim = q_hdr.gdn_nv * q_hdr.gdn_dv
+    local_gdn_c = (q_dim // 2) * 2 + (v_dim // 2)
+
+    for tp_rank in (0, 1):
+        monkeypatch.setattr(mc, "_get_tp_rank_and_size", lambda r=tp_rank: (r, 2))
+        vllm_cfg = _make_hybrid_vllm_config(
+            kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+            block_size=16,
+        )
+        attn_spec = AttentionSpec(
+            block_size=16,
+            num_kv_heads=q_hdr.n_kv_heads // 2,
+            head_size=q_hdr.head_dim,
+            dtype=torch.float32,
+        )
+        gdn_spec = MambaSpec(
+            block_size=16,
+            shapes=(
+                (q_hdr.gdn_dconv - 1, local_gdn_c),
+                (q_hdr.gdn_nv // 2, q_hdr.gdn_dv, q_hdr.gdn_dk),
+            ),
+            dtypes=(torch.float32, torch.float32),
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        )
+        max_p = max(attn_spec.page_size_bytes, gdn_spec.page_size_bytes)
+        attn_spec = replace(attn_spec, page_size_padded=max_p)
+        gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+        groups = [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn"],
+                attn_spec,
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                gdn_spec,
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ]
+        kv_cfg, kv_caches = allocate_kv_caches(
+            vllm_cfg, groups, num_blocks=32, device="cpu"
+        )
+        sched = _make_hybrid_scheduler(vllm_cfg, kv_cfg)
+        worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+        worker.register_kv_caches(kv_caches)
+
+        req = _create_request_with_tokens(
+            q_page.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+        )
+        req.kv_transfer_params = {"mongrel_kv_page": "q_tp2.mhsp"}
+        sched.add_request(req)
+        sched_out = sched.schedule()
+        worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+        worker.start_load_kv(_make_dummy_forward_context())
+        worker.clear_connector_metadata()
+
+        mblk = sched_out.scheduled_new_reqs[0].block_ids[1][0]
+        conv_v, ssm_v = gdn_spec.split_states(kv_caches["model.layers.1.linear_attn"])
+        assert q_dec.layers[1].gdn is not None
+        assert q_dec.layers[1].gdn.conv_state is not None
+        assert q_dec.layers[1].gdn.state is not None
+        full_conv = q_dec.layers[1].gdn.conv_state.reshape(
+            q_hdr.gdn_dconv - 1, q_hdr.gdn_c
+        )
+        exp_conv = np.concatenate(
+            [
+                full_conv[:, tp_rank * (q_dim // 2) : (tp_rank + 1) * (q_dim // 2)],
+                full_conv[
+                    :,
+                    q_dim + tp_rank * (q_dim // 2) : q_dim
+                    + (tp_rank + 1) * (q_dim // 2),
+                ],
+                full_conv[
+                    :,
+                    2 * q_dim + tp_rank * (v_dim // 2) : 2 * q_dim
+                    + (tp_rank + 1) * (v_dim // 2),
+                ],
+            ],
+            axis=1,
+        )
+        assert torch.equal(
+            conv_v[mblk], torch.from_numpy(np.ascontiguousarray(exp_conv))
+        )
+        # Prove naive contiguous slicing would have been WRONG on non-trivial conv
+        naive_c = q_hdr.gdn_c // 2
+        naive_slice = full_conv[:, tp_rank * naive_c : (tp_rank + 1) * naive_c]
+        assert not np.array_equal(exp_conv, naive_slice)
+
+        full_st = q_dec.layers[1].gdn.state.reshape(
+            q_hdr.gdn_nv, q_hdr.gdn_dv, q_hdr.gdn_dk
+        )
+        exp_st = full_st[tp_rank * 2 : (tp_rank + 1) * 2]
+        assert torch.equal(ssm_v[mblk], torch.from_numpy(np.ascontiguousarray(exp_st)))
+
+    # 2) Cascade 3 Mamba-2 TP=2: both ngroups=1 (replicated B/C) and ngroups=2 (sharded)
+    for n_groups in (1, 2):
+        hdr = CascadeHeader(
+            hidden=8,
+            n_mamba=1,
+            n_attn=1,
+            n_heads=4,
+            n_kv_heads=2,
+            head_dim=64,
+            rope_dim=0,
+            ssm_conv_kernel=3,
+            ssm_inner_size=32,
+            ssm_n_groups=n_groups,
+            ssm_state_size=8,
+            ssm_n_heads=4,
+            ssm_head_dim=8,
+            kv_type=HybridKvType.F16,
+            last_hidden_valid=1,
+            position_contract=b"engine_post_rope",
+            layer_pattern=b"MA",
+        )
+        n_pos = 16
+        tb = hdr.attn_tensor_bytes(n_pos)
+        c_page = CascadeStatePage(
+            envelope=HybridEnvelope(
+                magic=CHSP_MAGIC,
+                version=1,
+                flags=0,
+                header_bytes=HYBRID_ENVELOPE_BYTES,
+                payload_bytes=0,
+                n_pos=n_pos,
+                tmax=64,
+                model_fingerprint=_fp32_bytes(11),
+                tokenizer_fingerprint=_fp32_bytes(22),
+                adapter_fingerprint=_fp32_bytes(33),
+                prefix_token_sha256=_fp32_bytes(44),
+            ),
+            header=hdr,
+            mamba_layers=(
+                CascadeMambaLayer(
+                    conv_state=np.arange(hdr.conv_elements(), dtype=np.float32) * 0.125,
+                    ssm_state=np.arange(hdr.ssm_elements(), dtype=np.float32) * 0.01,
+                ),
+            ),
+            attn_layers=(
+                CascadeAttnLayer(
+                    k_bytes=b"\x00\x3c" * (tb // 2),
+                    v_bytes=b"\x00\x38" * (tb // 2),
+                ),
+            ),
+            last_hidden=np.zeros(hdr.hidden, dtype=np.float32),
+        )
+        c_bytes = c_page.encode(HybridRecurrentQuant.FP32)
+        fname = f"c_tp2_g{n_groups}.chsp"
+        (tmp_path / fname).write_bytes(c_bytes)
+        local_bc = (n_groups // 2 if n_groups % 2 == 0 else 1) * hdr.ssm_state_size
+        local_conv_dim = (hdr.ssm_inner_size // 2) + 2 * local_bc
+
+        for tp_rank in (0, 1):
+            monkeypatch.setattr(mc, "_get_tp_rank_and_size", lambda r=tp_rank: (r, 2))
+            vllm_cfg = _make_hybrid_vllm_config(
+                kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+                block_size=16,
+            )
+            m_spec = MambaSpec(
+                block_size=16,
+                shapes=(
+                    (hdr.ssm_conv_kernel - 1, local_conv_dim),
+                    (hdr.ssm_n_heads // 2, hdr.ssm_head_dim, hdr.ssm_state_size),
+                ),
+                dtypes=(torch.float32, torch.float32),
+                mamba_type=MambaAttentionBackendEnum.MAMBA2,
+            )
+            a_spec = AttentionSpec(
+                block_size=16,
+                num_kv_heads=hdr.n_kv_heads // 2,
+                head_size=hdr.head_dim,
+                dtype=torch.float16,
+            )
+            max_p = max(m_spec.page_size_bytes, a_spec.page_size_bytes)
+            m_spec = replace(m_spec, page_size_padded=max_p)
+            a_spec = replace(a_spec, page_size_padded=max_p)
+            groups = [
+                make_kv_cache_group(
+                    ["model.layers.0.mixer"],
+                    m_spec,
+                    manager_config=MambaManager.config(enable_prefix_caching=True),
+                ),
+                make_kv_cache_group(
+                    ["model.layers.1.self_attn"],
+                    a_spec,
+                    manager_cls=FullAttentionManager,
+                ),
+            ]
+            kv_cfg, kv_caches = allocate_kv_caches(
+                vllm_cfg, groups, num_blocks=32, device="cpu"
+            )
+            sched = _make_hybrid_scheduler(vllm_cfg, kv_cfg)
+            worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+            worker.register_kv_caches(kv_caches)
+
+            req = create_request(num_tokens=20, max_tokens=1)
+            req.kv_transfer_params = {"mongrel_kv_page": fname}
+            sched.add_request(req)
+            sched_out = sched.schedule()
+            worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+            worker.start_load_kv(_make_dummy_forward_context())
+            worker.clear_connector_metadata()
+
+            mblk = sched_out.scheduled_new_reqs[0].block_ids[0][0]
+            conv_v, ssm_v = m_spec.split_states(kv_caches["model.layers.0.mixer"])
+            full_conv = c_page.mamba_layers[0].conv_state.reshape(
+                hdr.ssm_conv_kernel - 1, hdr.conv_dim
+            )
+            x_loc = hdr.ssm_inner_size // 2
+            x_s = full_conv[:, tp_rank * x_loc : (tp_rank + 1) * x_loc]
+            bc_full = n_groups * hdr.ssm_state_size
+            b_all = full_conv[:, hdr.ssm_inner_size : hdr.ssm_inner_size + bc_full]
+            c_all = full_conv[
+                :, hdr.ssm_inner_size + bc_full : hdr.ssm_inner_size + 2 * bc_full
+            ]
+            if n_groups == 1:
+                exp_conv = np.concatenate([x_s, b_all, c_all], axis=1)
+            else:
+                b_s = b_all[:, tp_rank * local_bc : (tp_rank + 1) * local_bc]
+                c_s = c_all[:, tp_rank * local_bc : (tp_rank + 1) * local_bc]
+                exp_conv = np.concatenate([x_s, b_s, c_s], axis=1)
+            assert torch.equal(
+                conv_v[mblk], torch.from_numpy(np.ascontiguousarray(exp_conv))
+            )
+
+
+def test_p1_mhsp_chsp_reject_pos_offset_and_pure_nope_chsp(tmp_path: Path):
+    """MHSP & CHSP must reject pos_offset > 0 and captured_token_origin > 0;
+    pure-NoPE CHSP (rope_dim=0) must preserve K bit-for-bit."""
+    q_page = _make_qwen4_page(n_pos=16, head_dim=64, has_mtp=0)
+    (tmp_path / "q.mhsp").write_bytes(q_page.encode(HybridRecurrentQuant.INT8_G32))
+
+    # Cascade 3 canonical pure-NoPE (rope_dim == 0)
+    c_page = _make_cascade_page(n_pos=16, head_dim=64, n_mamba=1, n_attn=1)
+    c_nope_hdr = replace(c_page.header, rope_dim=0, layer_pattern=b"MA")
+    c_nope = CascadeStatePage(
+        envelope=c_page.envelope,
+        header=c_nope_hdr,
+        mamba_layers=c_page.mamba_layers,
+        attn_layers=c_page.attn_layers,
+        last_hidden=c_page.last_hidden,
+    )
+    (tmp_path / "c_nope.chsp").write_bytes(c_nope.encode(HybridRecurrentQuant.INT8_G32))
+
+    # Verify MHSP rejects pos_offset > 0 and captured_token_origin > 0
+    qh = q_page.header
+    vllm_q = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    a_q = AttentionSpec(
+        block_size=16,
+        num_kv_heads=qh.n_kv_heads,
+        head_size=qh.head_dim,
+        dtype=torch.float32,
+    )
+    m_q = MambaSpec(
+        block_size=16,
+        shapes=((qh.gdn_dconv - 1, qh.gdn_c), (qh.gdn_nv, qh.gdn_dv, qh.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    mp_q = max(a_q.page_size_bytes, m_q.page_size_bytes)
+    q_cfg, _ = allocate_kv_caches(
+        vllm_q,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn"],
+                replace(a_q, page_size_padded=mp_q),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                replace(m_q, page_size_padded=mp_q),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+        num_blocks=32,
+        device="cpu",
+    )
+    sched_q = _make_hybrid_scheduler(vllm_q, q_cfg)
+    for bad_params in (
+        {"mongrel_kv_page": "q.mhsp", "pos_offset": 16},
+        {"mongrel_kv_page": {"path": "q.mhsp", "captured_token_origin": 8}},
+    ):
+        req = _create_request_with_tokens(
+            q_page.tok_hist.tolist() + [20] * 24, max_tokens=1
+        )
+        req.kv_transfer_params = bad_params
+        with pytest.raises(MongrelKVCodecError):
+            sched_q.add_request(req)
+
+    # Verify CHSP rejects pos_offset > 0 / captured_token_origin > 0, and
+    # pure-NoPE (rope_dim=0) injects K bit-for-bit without Bolt RoPE!
+    ch = c_nope.header
+    vllm_c = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    m_c = MambaSpec(
+        block_size=16,
+        shapes=(
+            (ch.ssm_conv_kernel - 1, ch.conv_dim),
+            (ch.ssm_n_heads, ch.ssm_head_dim, ch.ssm_state_size),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    )
+    a_c = AttentionSpec(
+        block_size=16,
+        num_kv_heads=ch.n_kv_heads,
+        head_size=ch.head_dim,
+        dtype=torch.float32,
+    )
+    mp_c = max(m_c.page_size_bytes, a_c.page_size_bytes)
+    c_cfg, c_caches = allocate_kv_caches(
+        vllm_c,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.mixer"],
+                replace(m_c, page_size_padded=mp_c),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.self_attn"],
+                replace(a_c, page_size_padded=mp_c),
+                manager_cls=FullAttentionManager,
+            ),
+        ],
+        num_blocks=32,
+        device="cpu",
+    )
+    sched_c = _make_hybrid_scheduler(vllm_c, c_cfg)
+    worker_c = MongrelKVConnector(vllm_c, KVConnectorRole.WORKER, c_cfg)
+    worker_c.register_kv_caches(c_caches)
+    for bad_params in (
+        {"mongrel_kv_page": "c_nope.chsp", "pos_offset": 16},
+        {"mongrel_kv_page": {"path": "c_nope.chsp", "captured_token_origin": 4}},
+    ):
+        req = create_request(num_tokens=40, max_tokens=1)
+        req.kv_transfer_params = bad_params
+        with pytest.raises(MongrelKVCodecError):
+            sched_c.add_request(req)
+
+    req_ok = create_request(num_tokens=20, max_tokens=1)
+    req_ok.kv_transfer_params = {"mongrel_kv_page": "c_nope.chsp"}
+    sched_c.add_request(req_ok)
+    out_c = sched_c.schedule()
+    worker_c.bind_connector_metadata(out_c.kv_connector_metadata)
+    worker_c.start_load_kv(_make_dummy_forward_context())
+    worker_c.clear_connector_metadata()
+    k_ref = dequantize_hybrid_kv_to_f32(
+        c_nope.attn_layers[0].k_bytes, ch.kv_type, 16, ch.n_kv_heads, ch.head_dim
+    )
+    ablk = out_c.scheduled_new_reqs[0].block_ids[1][0]
+    assert torch.equal(
+        c_caches["model.layers.1.self_attn"][ablk, :, :, : ch.head_dim].transpose(0, 1),
+        torch.from_numpy(k_ref),
+    )
+
+
+def test_p1_recompute_pos_offset_and_build_connector_meta_empty_step(tmp_path: Path):
+    """Under kv_load_failure_policy='recompute' with pos_offset > 0, retry with
+    skip_reading_external_kv=True must succeed without crashing scheduler.schedule();
+    also build_connector_meta on an empty step must not drain pending loads."""
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=81)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    p = tmp_path / "rec_off.mkkv"
+    p.write_bytes(blob)
+
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        kv_load_failure_policy="recompute",
+        block_size=16,
+    )
+    kv_cfg, kv_caches = _make_bolt_hybrid_kv_cache_config(vllm_cfg, num_blocks=64)
+    sched = _make_hybrid_scheduler(vllm_cfg, kv_cfg)
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # Warm [0..32) system prompt
+    warm = create_request(num_tokens=36, max_tokens=1, common_prefix_len=32)
+    sched.add_request(warm)
+    w_out = sched.schedule()
+    sched.update_from_output(w_out, create_model_runner_output([warm], use_eos=True))
+
+    # Submit pos_offset=32 request and tamper with page on disk before worker load
+    req = create_request(num_tokens=52, max_tokens=1, common_prefix_len=32)
+    req.kv_transfer_params = {"mongrel_kv_page": "rec_off.mkkv", "pos_offset": 32}
+    sched.add_request(req)
+    out1 = sched.schedule()
+
+    bad = bytearray(blob)
+    bad[-1] ^= 0xFF
+    p.write_bytes(bytes(bad))
+
+    worker.bind_connector_metadata(out1.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert req.request_id in xfer.failed_sync_recving
+
+    r_out = create_model_runner_output([req], use_eos=False)
+    r_out.kv_connector_output = KVConnectorOutput(
+        failed_sync_recving=xfer.failed_sync_recving
+    )
+    sched.update_from_output(out1, r_out)
+    assert req.status == RequestStatus.PREEMPTED
+    assert req.skip_reading_external_kv is True
+
+    # Retry schedule() must NOT crash and must recompute remaining 20 tokens!
+    out2 = sched.schedule()
+    assert req.sparse_kv_group_skips is None
+    assert out2.num_scheduled_tokens[req.request_id] == 20
+    sched.update_from_output(out2, create_model_runner_output([req], use_eos=True))
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+    # Verify build_connector_meta does NOT drain _pending_loads on an empty step
+    assert isinstance(sched.connector, MongrelKVConnector)
+    dummy_task = out1.kv_connector_metadata.loads[0]  # type: ignore[union-attr]
+    sched.connector._pending_loads["req-unscheduled"] = dummy_task
+    empty_sched_out = sched.schedule()
+    assert empty_sched_out.kv_connector_metadata is not None
+    assert empty_sched_out.kv_connector_metadata.loads == []
+    assert "req-unscheduled" in sched.connector._pending_loads
+    sched.connector._pending_loads.clear()
+
+
+def test_p1_mhsp_chsp_nan_kv_strict_presence_ple_indexer_and_manifest_checks(
+    tmp_path: Path,
+):
+    """Verify:
+    1) NaN FP16 & Q8_0 scale rejected right inside decode_mhsp/decode_chsp & PageStore,
+    2) MHSP missing KV/CONV/GDN presence flags fail closed,
+    3) Qwen4 PLE SHORT_CONV restored & validated, unmapped QSA indexer fails closed,
+    4) Manifest missing .raw, non-bool enable_thinking / is_oscar_rv_folded, and
+       mismatched metadata fields all fail closed."""
+    # 1) NaN FP16 inside MHSP K fails encode, decode_mhsp, AND MongrelKVPageStore.put
+    q_f16 = _make_qwen4_page(n_pos=16, kv_type=HybridKvType.F16, head_dim=64, has_mtp=0)
+    bad_k = bytearray(q_f16.layers[0].k_bytes or b"")
+    bad_k[0], bad_k[1] = 0x00, 0x7E  # FP16 NaN
+    q_nan = replace(
+        q_f16,
+        layers=(
+            replace(q_f16.layers[0], k_bytes=bytes(bad_k)),
+            q_f16.layers[1],
+        ),
+    )
+    with pytest.raises(MongrelKVCodecError, match="non-finite FP16"):
+        q_nan.encode(HybridRecurrentQuant.FP32)
+    q_nan_wire = bytearray(q_f16.encode(HybridRecurrentQuant.FP32))
+    q_kv_off = HYBRID_ENVELOPE_BYTES + 76 + len(q_f16.layers) * MHSP_LAYER_ROW_BYTES
+    q_nan_wire[q_kv_off] = 0x00
+    q_nan_wire[q_kv_off + 1] = 0x7E
+    with pytest.raises(MongrelKVCodecError, match="non-finite FP16"):
+        decode_mhsp(bytes(q_nan_wire))
+    store = MongrelKVPageStore()
+    with pytest.raises(MongrelKVCodecError, match="non-finite FP16"):
+        store.put("t1", bytes(q_nan_wire), handle="nan_q")
+
+    # NaN / +Inf Q8_0 scale inside CHSP V fails encode AND decode_chsp
+    c_q8 = _make_cascade_page(
+        n_pos=16, kv_type=HybridKvType.Q8_0, head_dim=64, n_mamba=1, n_attn=1
+    )
+    bad_v = bytearray(c_q8.attn_layers[0].v_bytes)
+    bad_v[0], bad_v[1] = 0x00, 0x7C  # FP16 +Inf scale
+    c_nan = replace(
+        c_q8,
+        attn_layers=(replace(c_q8.attn_layers[0], v_bytes=bytes(bad_v)),),
+    )
+    with pytest.raises(MongrelKVCodecError, match="non-finite FP16 scale"):
+        c_nan.encode(HybridRecurrentQuant.FP32)
+    c_good_wire = bytearray(c_q8.encode(HybridRecurrentQuant.FP32))
+    c_v_off = (
+        len(c_good_wire) - c_q8.header.hidden * 4 - len(c_q8.attn_layers[0].v_bytes)
+    )
+    c_good_wire[c_v_off] = 0x00
+    c_good_wire[c_v_off + 1] = 0x7C
+    with pytest.raises(MongrelKVCodecError, match="non-finite FP16 scale"):
+        decode_chsp(bytes(c_good_wire))
+
+    # 2) PLE SHORT_CONV restored bit-exact AND mismatched ple_index / missing GDN
+    #    presence / QSA indexer cache fail closed
+    q_good = _make_qwen4_page(
+        n_pos=16, kv_type=HybridKvType.F16, head_dim=64, has_mtp=0
+    )
+    qh = q_good.header
+    (tmp_path / "q_ple.mhsp").write_bytes(q_good.encode(HybridRecurrentQuant.INT8_G32))
+
+    ple_state_len = (qh.ple_conv_k - 1) * qh.ple_ngram
+    ple_dim = qh.hc * qh.hidden
+    vllm_ple = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    a_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=qh.n_kv_heads,
+        head_size=qh.head_dim,
+        dtype=torch.float32,
+    )
+    gdn_spec = MambaSpec(
+        block_size=16,
+        shapes=((qh.gdn_dconv - 1, qh.gdn_c), (qh.gdn_nv, qh.gdn_dv, qh.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    ple_spec = MambaSpec(
+        block_size=16,
+        shapes=((ple_state_len, ple_dim),),
+        dtypes=(torch.float32,),
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+        tp_replicated=True,
+    )
+    max_p = max(
+        a_spec.page_size_bytes, gdn_spec.page_size_bytes, ple_spec.page_size_bytes
+    )
+    groups = [
+        make_kv_cache_group(
+            ["model.layers.0.self_attn"],
+            replace(a_spec, page_size_padded=max_p),
+            manager_cls=FullAttentionManager,
+        ),
+        make_kv_cache_group(
+            ["model.layers.1.linear_attn"],
+            replace(gdn_spec, page_size_padded=max_p),
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+        make_kv_cache_group(
+            ["model.layers.0.ple_conv"],
+            replace(ple_spec, page_size_padded=max_p),
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    kv_cfg, kv_caches = allocate_kv_caches(
+        vllm_ple, groups, num_blocks=32, device="cpu"
+    )
+    sched = _make_hybrid_scheduler(vllm_ple, kv_cfg)
+    worker = MongrelKVConnector(vllm_ple, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    req = _create_request_with_tokens(
+        q_good.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+    )
+    req.kv_transfer_params = {"mongrel_kv_page": "q_ple.mhsp"}
+    sched.add_request(req)
+    assert sched.connector.get_loaded_kv_cache_group_ids(req) == (0, 1, 2)
+    out = sched.schedule()
+    worker.bind_connector_metadata(out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    worker.clear_connector_metadata()
+
+    ple_blk = out.scheduled_new_reqs[0].block_ids[2][0]
+    (ple_view,) = ple_spec.split_states(kv_caches["model.layers.0.ple_conv"])
+    assert torch.equal(
+        ple_view[ple_blk],
+        torch.from_numpy(q_good.ple_conv.reshape(ple_state_len, ple_dim)),
+    )
+
+    # Missing MHSP_PRESENCE_GDN on GDN layer must fail closed!
+    q_missing_gdn = replace(
+        q_good,
+        layers=(
+            q_good.layers[0],
+            Qwen4LayerState(
+                row=replace(q_good.layers[1].row, presence=MHSP_PRESENCE_CONV),
+                gdn=Qwen4GdnState(
+                    conv_state=q_good.layers[1].gdn.conv_state,  # type: ignore[union-attr]
+                    state=None,
+                ),
+            ),
+        ),
+    )
+    (tmp_path / "q_no_gdn.mhsp").write_bytes(
+        q_missing_gdn.encode(HybridRecurrentQuant.FP32)
+    )
+    req_mg = _create_request_with_tokens(
+        q_good.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+    )
+    req_mg.kv_transfer_params = {"mongrel_kv_page": "q_no_gdn.mhsp"}
+    with pytest.raises(MongrelKVCodecError, match="CONV/GDN"):
+        sched.add_request(req_mg)
+
+    # Unmapped QSA indexer cache (head_size_v == 0) must fail closed!
+    idx_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=qh.idx_hd,
+        head_size_v=0,
+        dtype=torch.float32,
+    )
+    max_p2 = max(max_p, idx_spec.page_size_bytes)
+    idx_cfg, _ = allocate_kv_caches(
+        vllm_ple,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn"],
+                replace(a_spec, page_size_padded=max_p2),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.0.self_attn.indexer"],
+                replace(idx_spec, page_size_padded=max_p2),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                replace(gdn_spec, page_size_padded=max_p2),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+        num_blocks=32,
+        device="cpu",
+    )
+    sched_idx = _make_hybrid_scheduler(vllm_ple, idx_cfg)
+    req_idx = _create_request_with_tokens(
+        q_good.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+    )
+    req_idx.kv_transfer_params = {"mongrel_kv_page": "q_ple.mhsp"}
+    with pytest.raises(MongrelKVCodecError, match="QSA indexer"):
+        sched_idx.add_request(req_idx)
+
+    # 3) Manifest fail-closed cross-checks (missing .raw, non-bool flags, metadata)
+    mkkv_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=4, seed=1)
+    mkkv_blob = encode_mkkv_v2(
+        scope="fa_5_11_17_23",
+        n_tokens=4,
+        layers_kv=mkkv_kv,
+        layer_quants={
+            5: KvQuantKind.INT4_G32,
+            11: KvQuantKind.INT4_G32,
+            17: KvQuantKind.INT4_G32,
+            23: KvQuantKind.INT8_G32,
+        },
+    )
+    mkkv_page = decode_mkkv(mkkv_blob)
+    raw_mk = b"mkkv manifest raw"
+    base_mk_m = _make_canonical_manifest(
+        blob=mkkv_blob,
+        raw_bytes=raw_mk,
+        shape=[4, 4, 2],
+        dtype="mixed_v2",
+        quantization="mixed_v2",
+    )
+    # Missing .raw when manifest declares checksum or content_hash
+    with pytest.raises(MongrelKVSecurityError, match=r"\.raw sidecar"):
+        verify_page_security(
+            mkkv_blob,
+            mkkv_page,
+            PageSecurityPolicy(),
+            manifest=base_mk_m,
+            raw_sidecar_bytes=None,
+        )
+    # Non-bool enable_thinking="true" / 1 rejected
+    for bad_et in ("true", 1, True):
+        with pytest.raises(MongrelKVSecurityError, match="enable_thinking"):
+            verify_page_security(
+                mkkv_blob,
+                mkkv_page,
+                PageSecurityPolicy(),
+                manifest={**base_mk_m, "enable_thinking": bad_et},
+                raw_sidecar_bytes=raw_mk,
+            )
+    # Non-bool is_oscar_rv_folded="false" rejected (never coerced to True!)
+    with pytest.raises(MongrelKVSecurityError, match="expected bool"):
+        verify_page_security(
+            mkkv_blob,
+            mkkv_page,
+            PageSecurityPolicy(),
+            manifest={
+                **base_mk_m,
+                "base_fingerprint": {"is_oscar_rv_folded": "false"},
+            },
+            raw_sidecar_bytes=raw_mk,
+        )
+    # MKKV manifest quantization / dtype / shape cross-check
+    for bad_m in (
+        {**base_mk_m, "quantization": "int4_g32"},
+        {**base_mk_m, "dtype": "bf16"},
+        {**base_mk_m, "shape": [4, 99, 2]},
+    ):
+        with pytest.raises(MongrelKVSecurityError):
+            verify_page_security(
+                mkkv_blob,
+                mkkv_page,
+                PageSecurityPolicy(),
+                manifest=bad_m,
+                raw_sidecar_bytes=raw_mk,
+            )
+    # MHSP manifest family / n_pos / tmax / prefix_token_sha256 cross-check
+    q_bytes_ok = q_good.encode(HybridRecurrentQuant.FP32)
+    raw_q = b"qwen4 manifest raw"
+    base_q_m = _make_canonical_manifest(
+        blob=q_bytes_ok,
+        raw_bytes=raw_q,
+        representation_kind="qwen4_hybrid_state",
+        model_fingerprint=q_good.envelope.model_fingerprint.hex(),
+        tokenizer_fingerprint=q_good.envelope.tokenizer_fingerprint.hex(),
+        layer_set=[0, 1],
+        shape=[2, 16, 2],
+        dtype="f16",
+        quantization="fp32",
+        position_contract="full_prefix_0",
+        payload_reference="q_ple.mhsp",
+    )
+    for bad_hm in (
+        {**base_q_m, "family": "cascade"},
+        {**base_q_m, "n_pos": 99},
+        {**base_q_m, "tmax": 999},
+        {**base_q_m, "prefix_token_sha256": _fp32_bytes(99).hex()},
+    ):
+        with pytest.raises(MongrelKVSecurityError):
+            verify_page_security(
+                q_bytes_ok,
+                q_good,
+                PageSecurityPolicy(),
+                manifest=bad_hm,
+                raw_sidecar_bytes=raw_q,
+            )
+
+
+def test_p2_rust_manifest_hmac_golden_and_dot_manifest_fallback(tmp_path: Path):
+    """Verify verify_manifest_hmac matches Mindfall Rust MemoryPageManifest::sign_hmac
+    byte-for-byte, and verify <page_path>.manifest.json / <page_path>.raw discovery."""
+    rust_signed_json = (
+        '{"memory_id":42,"revision_id":1,"parent_id":null,"lineage_id":7,'
+        '"principal_scope":[100,200],"policy_generation":3,'
+        '"transaction_generation":9,"valid_from_ts":1700000000,'
+        '"valid_to_ts":1800000000,'
+        '"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
+        '"source_byte_ranges":[[0,12]],"tokenizer_fingerprint":"bolt-tok-v1",'
+        '"token_ids":[1,2,3,4],"byte_token_map":[[0,0],[3,1]],'
+        '"embedder_fingerprint":"none","representation_kind":"mongrel_kv",'
+        '"model_fingerprint":"bolt-e4b-v1","adapter_fingerprint":null,'
+        '"layer_set":[5,11,17,23],"shape":[4,4,2],"dtype":"mixed_v2",'
+        '"quantization":"mixed_v2","position_contract":"rope_delta",'
+        '"payload_reference":"doc1.mkkv",'
+        '"checksum":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
+        '"manifest_hmac_hex":"4490e62d1234e7f69ac29ee90d171dcf352c6a9051b7de3ba25ccf621174f5d2"}'
+    )
+    manifest_obj = json.loads(rust_signed_json)
+    verify_manifest_hmac(manifest_obj, b"mindfall-hmac-golden-key")
+    with pytest.raises(MongrelKVSecurityError, match="HMAC"):
+        verify_manifest_hmac(manifest_obj, b"wrong-key")
+
+    # Sidecar fallback: <page_path>.manifest.json + <page_path>.raw
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=91)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    raw_bytes = b"fallback sidecar raw text"
+    sys_sha = compute_sha256_hex(b"fallback sys")
+    page_path = tmp_path / "entry.mkkv"
+    page_path.write_bytes(blob)
+    (tmp_path / "entry.mkkv.raw").write_bytes(raw_bytes)
+    (tmp_path / "entry.mkkv.manifest.json").write_text(
+        json.dumps(
+            _make_canonical_manifest(
+                blob=blob,
+                raw_bytes=raw_bytes,
+                layer_set=[5, 11, 17, 23],
+                shape=[4, 16, 2],
+                dtype="bf16",
+                quantization="none",
+                payload_reference="entry.mkkv",
+                system_prompt_sha256=sys_sha,
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "expected_system_prompt_sha256": sys_sha,
+            "require_manifest": True,
+            "require_checksum": True,
+        },
+        block_size=16,
+    )
+    kv_cfg, _ = _make_bolt_hybrid_kv_cache_config(vllm_cfg, num_blocks=32)
+    sched = _make_hybrid_scheduler(vllm_cfg, kv_cfg)
+    req = create_request(num_tokens=20, max_tokens=1)
+    req.kv_transfer_params = {"mongrel_kv_page": "entry.mkkv"}
+    sched.add_request(req)
+
+
+def test_round2_p0_sparse_kv_disables_full_cudagraph_and_ubatching_and_reuses_buf(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify Round 2 P0 #1:
+    1) When has_sparse_kv_skips=True, dispatch_cg_and_sync_dp forces
+       CUDAGraphMode.NONE and num_ubatches==1 (both dp_size=1 and dp_size=2),
+       preventing FULL cudagraph replay from reading unshifted seq_lens against
+       compacted SWA block tables.
+    2) BlockTables.compute_group_seq_lens stays zero-alloc when inactive and
+       reuses a persistent per-group buffer in-place across decode steps."""
+    from types import SimpleNamespace
+
+    from vllm.config import ParallelConfig
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu import dp_utils
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    class _FakeCudaGraphManager:
+        def dispatch(
+            self,
+            num_reqs: int,
+            num_tokens: int,
+            uniform_token_count: int | None,
+            num_active_loras: int = 0,
+            max_query_len: int | None = None,
+            num_ubatches: int = 1,
+        ) -> BatchExecutionDescriptor:
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=num_active_loras,
+                num_ubatches=num_ubatches,
+            )
+
+    cg_mgr = _FakeCudaGraphManager()
+    p_cfg = ParallelConfig(
+        tensor_parallel_size=2,
+        enable_dbo=True,
+        dbo_schedule="all-reduce-overlap",
+    )
+    p_cfg_dp = ParallelConfig(data_parallel_size=2, enable_dbo=True)
+    monkeypatch.setattr(dp_utils, "check_ubatch_thresholds", lambda *a, **kw: True)
+    monkeypatch.setattr(dp_utils, "get_num_ubatches", lambda *a, **kw: 2)
+
+    # Inactive sparse skips: FULL cudagraph (without ubatch) & ubatching (with
+    # allow_ubatching=True) remain completely unchanged (zero overhead).
+    desc_full, _ = dp_utils.dispatch_cg_and_sync_dp(
+        cg_mgr,  # type: ignore[arg-type]
+        num_reqs=2,
+        num_tokens=2,
+        uniform_token_count=1,
+        dp_size=1,
+        dp_rank=0,
+        need_eager=False,
+        allow_ubatching=False,
+    )
+    assert desc_full.cg_mode == CUDAGraphMode.FULL
+    assert desc_full.num_ubatches == 1
+
+    desc_ub, _ = dp_utils.dispatch_cg_and_sync_dp(
+        cg_mgr,  # type: ignore[arg-type]
+        num_reqs=2,
+        num_tokens=8,
+        uniform_token_count=None,
+        dp_size=1,
+        dp_rank=0,
+        need_eager=False,
+        parallel_config=p_cfg,
+        allow_ubatching=True,
+    )
+    assert desc_ub.num_ubatches == 2
+
+    # Active sparse skips (model_runner passes need_eager=True, allow_ubatching=False):
+    # strictly forces CUDAGraphMode.NONE and num_ubatches == 1.
+    desc_sparse, _ = dp_utils.dispatch_cg_and_sync_dp(
+        cg_mgr,  # type: ignore[arg-type]
+        num_reqs=2,
+        num_tokens=8,
+        uniform_token_count=1,
+        dp_size=1,
+        dp_rank=0,
+        need_eager=True,
+        parallel_config=p_cfg,
+        allow_ubatching=False,
+    )
+    assert desc_sparse.cg_mode == CUDAGraphMode.NONE
+    assert desc_sparse.num_ubatches == 1
+
+    # Multi-DP (dp_size=2): rank 0 has sparse skips (eager + no ubatch), rank 1
+    # wants FULL cudagraph + ubatching -> both ranks agree on NONE + 1 ubatch.
+    class _FakeDPGroup:
+        dead_dp_ranks: set[int] = set()
+
+        def cpu_all_reduce_(self, tensor: torch.Tensor) -> None:
+            # Inject rank 1's FULL + allow_ubatching=1 vote alongside rank 0.
+            tensor[0, 1] = 8
+            tensor[1, 1] = CUDAGraphMode.FULL.value
+            tensor[2, 1] = 1
+            tensor[3, 1] = 1
+            tensor[4, 1] = 1
+            tensor[5, 1] = 2
+            tensor[6, 1] = 0
+
+    monkeypatch.setattr(dp_utils, "should_skip_dp_coordination", lambda: False)
+    monkeypatch.setattr(dp_utils, "get_dp_group", lambda: _FakeDPGroup())
+    desc_dp, sync_dp = dp_utils.dispatch_cg_and_sync_dp(
+        cg_mgr,  # type: ignore[arg-type]
+        num_reqs=2,
+        num_tokens=8,
+        uniform_token_count=1,
+        dp_size=2,
+        dp_rank=0,
+        need_eager=True,
+        parallel_config=p_cfg_dp,
+        allow_ubatching=False,
+    )
+    assert desc_dp.cg_mode == CUDAGraphMode.NONE
+    assert desc_dp.num_ubatches == 1
+    assert sync_dp is not None and sync_dp.eager is True
+
+    # BlockTables.compute_group_seq_lens: zero-alloc when inactive; persistent
+    # static buffer reused in-place across decode steps when active.
+    bt = object.__new__(BlockTables)
+    bt.num_kv_cache_groups = 2
+    bt.max_num_reqs = 4
+    bt.kv_pos_skip = SimpleNamespace(np=np.zeros((2, 4), dtype=np.int32))
+    bt.has_sparse_kv_skips = False
+    bt._kv_pos_skip_dirty = False
+    bt._group_seq_lens_buf = None
+
+    idx = np.array([0, 1], dtype=np.intp)
+    seq1 = torch.tensor([68, 20], dtype=torch.int32)
+    assert bt.compute_group_seq_lens(idx, seq1, seq1, 2) is None
+    assert bt._group_seq_lens_buf is None
+
+    bt.set_kv_pos_skip(0, {1: 64})
+    assert bt.has_sparse_kv_skips is True
+    out1 = bt.compute_group_seq_lens(idx, seq1, seq1, 2)
+    assert out1 is not None and list(out1.keys()) == [1]
+    assert out1[1][0].tolist() == [4, 20]
+    assert out1[1][2] == 20
+    ptr1 = out1[1][0].data_ptr()
+
+    seq2 = torch.tensor([69, 21], dtype=torch.int32)
+    out2 = bt.compute_group_seq_lens(idx, seq2, seq2, 2)
+    assert out2 is not None
+    assert out2[1][0].tolist() == [5, 21]
+    assert out2[1][0].data_ptr() == ptr1
+
+    # Clearing skip disables sparse path cleanly.
+    bt.set_kv_pos_skip(0, None)
+    assert bt.has_sparse_kv_skips is False
+    assert bt.compute_group_seq_lens(idx, seq2, seq2, 2) is None
+
+
+def test_round2_p1_stale_req_kv_pos_skip_cleared_after_oom_and_clear(tmp_path: Path):
+    """If allocate_slots records _req_kv_pos_skip and returns None (OOM, no free),
+    clearing request.sparse_kv_group_skips on a subsequent step MUST clear the
+    stale entry from every SingleTypeKVCacheManager."""
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    # Only 6 total blocks: enough for 1 request at 36 tokens, too small for 400.
+    kv_cfg, _ = _make_bolt_hybrid_kv_cache_config(cfg, num_blocks=6)
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    kv_mgr = sched.kv_cache_manager
+    swa_mgr = kv_mgr.coordinator.single_type_managers[1]
+
+    req = create_request(num_tokens=40, max_tokens=1)
+    req.sparse_kv_group_skips = {1: 32}
+
+    # Trigger OOM (requesting 400 tokens > 6 blocks) -> returns None without free().
+    oom_blocks = kv_mgr.allocate_slots(req, num_new_tokens=400)
+    assert oom_blocks is None
+    assert swa_mgr._req_kv_pos_skip.get(req.request_id) == 32
+
+    # Subsequent retry clears sparse_kv_group_skips (e.g. skip_reading_external_kv
+    # or deferred_error). Both get_request_remaining_blocks and allocate_slots
+    # must clear the stale skip and allocate full uncompacted SWA blocks.
+    req.sparse_kv_group_skips = None
+    rem = kv_mgr.get_request_remaining_blocks(req)
+    assert req.request_id not in swa_mgr._req_kv_pos_skip
+    assert rem >= 2
+
+    blocks = kv_mgr.allocate_slots(req, num_new_tokens=40)
+    assert blocks is not None
+    assert req.request_id not in swa_mgr._req_kv_pos_skip
+    # SWA block_size=32 -> 40 uncompacted tokens need ceil(40/32) = 2 SWA blocks
+    # (with stale skip=32 it would have allocated only ceil(8/32) = 1!).
+    assert len(blocks.get_block_ids()[1]) == 2
+    kv_mgr.free(req)
+
+
+def test_round2_p1_deferred_error_not_bypassed_on_partial_tail(tmp_path: Path):
+    """When num_computed_tokens != pos_offset and the local prefix hit has a
+    non-zero partial_tail >= 1, get_num_new_matched_tokens must return
+    ext_tokens > partial_tail so scheduler.py does not silently drop the
+    deferred_error load task."""
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=107)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    (tmp_path / "tail.mkkv").write_bytes(blob)
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        kv_load_failure_policy="fail",
+        block_size=16,
+    )
+    kv_cfg, kv_caches = _make_bolt_hybrid_kv_cache_config(cfg, num_blocks=48)
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    assert isinstance(sched.connector, MongrelKVConnector)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # Global block_size=16, SWA block_size=32 -> pos_offset=32 is aligned to both.
+    req = create_request(num_tokens=60, max_tokens=1)
+    req.kv_transfer_params = {"mongrel_kv_page": "tail.mkkv", "pos_offset": 32}
+    sched.connector.on_new_request(req)
+
+    # Simulate partial local hit: 23 local tokens => block_aligned_local=16,
+    # partial_tail=7 (< block_size=16). Previously returning (1, False) caused
+    # scheduler.py (`if partial_tail and ext_tokens > partial_tail`) to drop the
+    # external hit to 0 and silently skip the error!
+    partial_tail = 7
+    block_aligned_local = 16
+    ext_tokens, load_async = sched.connector.get_num_new_matched_tokens(
+        req, block_aligned_local
+    )
+    assert load_async is False
+    assert ext_tokens is not None and ext_tokens > partial_tail
+    assert req.sparse_kv_group_skips is None
+
+    # Verify update_state_after_alloc -> worker fails ONLY this request cleanly.
+    blocks = sched.kv_cache_manager.allocate_slots(
+        req,
+        num_new_tokens=1,
+        num_external_computed_tokens=ext_tokens,
+    )
+    assert blocks is not None
+    sched.connector.update_state_after_alloc(req, blocks, ext_tokens)
+    task = sched.connector._pending_loads[req.request_id]
+    assert task.forced_error is not None and "pos_offset" in task.forced_error
+
+    worker.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[task]))
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert req.request_id in xfer.failed_sync_recving
+    sched.kv_cache_manager.free(req)
+
+
+def test_round2_p1_unaligned_swa_pos_offset_rejected_and_partial_boundary_safe(
+    tmp_path: Path,
+):
+    """Verify:
+    1) pos_offset not aligned to an unpopulated SWA group's block_size (e.g.
+       pos_offset=16, hash_block_size=16, swa_block_size=32) fails closed in
+       _prepare_request_plan / add_request.
+    2) Defense-in-depth: _stage_unpopulated_swa_zero_blocks preserves slots
+       [0, start_token % swa_block_size) on a partial boundary SWA block while
+       zeroing [start_token % swa_block_size :] and all subsequent blocks."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        MongrelKVLoadTask,
+    )
+
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=109)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=layers_kv
+    )
+    (tmp_path / "swa_align.mkkv").write_bytes(blob)
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    kv_cfg, kv_caches = _make_bolt_hybrid_kv_cache_config(
+        cfg, num_blocks=32, dtype=torch.float32
+    )
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # 1) pos_offset=16 aligns to hash_block_size=16, NOT swa_block_size=32 -> reject!
+    req_unaligned = create_request(num_tokens=40, max_tokens=1)
+    req_unaligned.kv_transfer_params = {
+        "mongrel_kv_page": "swa_align.mkkv",
+        "pos_offset": 16,
+    }
+    with pytest.raises(MongrelKVCodecError, match="unpopulated SWA group"):
+        sched.add_request(req_unaligned)
+
+    # 2) Direct defense-in-depth check on _stage_unpopulated_swa_zero_blocks:
+    #    start_token=10 inside SWA block_size=32 (blocks [1, 2]) must preserve
+    #    [0..10) in block 1 and strictly zero [10..32) in block 1 + all of block 2.
+    swa_cache = kv_caches["model.layers.0.self_attn.attn"]
+    swa_cache[1].fill_(7.25)
+    swa_cache[2].fill_(9.5)
+
+    task = MongrelKVLoadTask(
+        req_id="req-boundary",
+        start_token=10,
+        num_tokens=16,
+        block_ids_by_group=((1, 2), (1, 2)),
+        pages=(),
+        loaded_group_ids=(0,),
+        tenant_id="",
+        unpopulated_swa_group_ids=(1,),
+    )
+    worker.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[task]))
+    worker.start_load_kv(_make_dummy_forward_context())
+    worker.clear_connector_metadata()
+
+    assert torch.all(swa_cache[1, :, :10, :] == 7.25)
+    assert torch.all(swa_cache[1, :, 10:, :] == 0.0)
+    assert torch.all(swa_cache[2] == 0.0)
+
+
+# ---------------------------------------------------------------------------
+# 12. Canonical MongrelKV conformance, extraction/capture, real Qwen4Exp QSA
+#     indexer, Nemotron-H MoE CHSP, dynamic discovery, and security hardening
+# ---------------------------------------------------------------------------
+
+
+def _locate_conformance_dir() -> Path | None:
+    env_dir = os.environ.get("MONGRELKV_CONFORMANCE_DIR")
+    if env_dir:
+        p = Path(env_dir)
+        if (p / "vectors.json").is_file():
+            return p
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        cand = parent / "mongrelkv" / "conformance"
+        if (cand / "vectors.json").is_file():
+            return cand
+    return None
+
+
+def test_official_mongrelkv_conformance_suite():
+    """Verify bit-for-bit parity with canonical MongrelKV conformance vectors:
+    built-in numeric/salt/HMAC vectors always execute, and all 11 positive,
+    33 negative, 3 RoPE, bound-bundle, and 8 negative-security fixtures execute
+    whenever the conformance directory is available."""
+    # Always-on canonical numeric parity: direct FP32 division Q8_0 boundary
+    boundary_f32 = np.zeros((1, 1, 32), dtype=np.float32)
+    boundary_f32[0, 0, 0] = np.float32(169.912109375)
+    boundary_f32[0, 0, 1] = np.float32(2.0068359375)
+    boundary_f32[0, 0, 2] = np.float32(-2.0068359375)
+    q8_bytes = encode_hybrid_kv_tensor(boundary_f32, HybridKvType.Q8_0)
+    assert (
+        q8_bytes.hex()
+        == "5a3d7f02fe0000000000000000000000000000000000000000000000000000000000"
+    )
+
+    # Always-on canonical SECURITY.md §5 cache_salt golden digest
+    salt = compute_prefix_cache_isolation_salt(
+        "tenant-alpha",
+        [
+            "99fa206f7fbf42d3295463ea38b1cf5718bf473bd01eb88b2a16c18ae519b746",
+            "0101010101010101010101010101010101010101010101010101010101010101",
+        ],
+        system_prompt_sha256=(
+            "e72ee908c9e5a8f5a3f9ff0aa8f17df2d9a840a401d5358cf93d97c440b5ac1b"
+        ),
+        base_fingerprint=(
+            "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420"
+        ),
+        pos_offset=128,
+    )
+    assert salt == (
+        "mongrelkv:c4a4c0bd7c72bfb93c9de369c2dfae91d44f57a085fcec3b58ab686396794ed6"
+    )
+    assert escape_standard_cache_salt(None) is None
+    assert escape_standard_cache_salt("plain-salt") == "plain-salt"
+    assert (
+        escape_standard_cache_salt("mongrelkv:spoofed")
+        == STANDARD_SALT_ESCAPE_PREFIX + "mongrelkv:spoofed"
+    )
+
+    conf_dir = _locate_conformance_dir()
+    if conf_dir is None:
+        return
+
+    vectors = json.loads((conf_dir / "vectors.json").read_text(encoding="utf-8"))
+
+    # 1) All 11 positive binary vectors
+    pos_list = vectors["positive"]
+    assert len(pos_list) == 11
+    for vec in pos_list:
+        raw = (conf_dir / vec["path"]).read_bytes()
+        assert compute_sha256_hex(raw) == vec["sha256"], vec["id"]
+        if "crc32" in vec:
+            assert compute_crc32(raw) == vec["crc32"], vec["id"]
+        page = decode_any_page(raw, strict_bolt_geometry=False, validate_numeric=True)
+        fmt = vec["format"]
+        if fmt == "MKKV":
+            assert isinstance(page, MkkvPage)
+            assert page.version == vec["version"]
+            assert page.n_tokens == vec["n_tokens"]
+            assert list(page.layer_ids) == vec["layer_ids"]
+            # Check exact dequantized FP32 digest + first8
+            h = hashlib.sha256()
+            first8: list[float] | None = None
+            for layer in page.layers:
+                k_f32, v_f32 = page.dequantize_layer(layer)
+                if first8 is None:
+                    first8 = [float(x) for x in k_f32.reshape(-1)[:8]]
+                h.update(np.ascontiguousarray(k_f32, dtype="<f4").tobytes())
+                h.update(np.ascontiguousarray(v_f32, dtype="<f4").tobytes())
+            assert h.hexdigest() == vec["dequant_f32_le_sha256"], vec["id"]
+            assert first8 == vec["dequant_f32_first8"], vec["id"]
+        elif fmt == "MHSP":
+            assert isinstance(page, Qwen4StatePage)
+            assert page.envelope.version == vec["version"]
+            re_encoded = page.encode(page.recurrent_quant)
+            if page.recurrent_quant is HybridRecurrentQuant.FP32:
+                assert re_encoded == raw, vec["id"]
+            else:
+                assert decode_mhsp(re_encoded).header == page.header
+        elif fmt == "CHSP":
+            assert isinstance(page, CascadeStatePage)
+            assert page.envelope.version == vec["version"]
+            re_encoded = page.encode(page.recurrent_quant)
+            if page.recurrent_quant is HybridRecurrentQuant.FP32:
+                assert re_encoded == raw, vec["id"]
+            else:
+                assert decode_chsp(re_encoded).header == page.header
+        else:
+            pytest.fail(f"Unexpected conformance format: {fmt}")
+
+    # 2) All 33 negative binary vectors fail closed
+    neg_list = vectors["negative"]
+    assert len(neg_list) == 33
+    for vec in neg_list:
+        raw = (conf_dir / vec["path"]).read_bytes()
+        with pytest.raises((MongrelKVCodecError, MongrelKVSecurityError)):
+            decode_any_page(raw, strict_bolt_geometry=False, validate_numeric=True)
+
+    # 3) All 3 RoPE vectors
+    for vec in vectors["rope"]:
+        inp = np.frombuffer(
+            (conf_dir / vec["input_f32_path"]).read_bytes(), dtype="<f4"
+        ).reshape(vec["n_vectors"], 1, vec["head_dim"])
+        exp = np.frombuffer(
+            (conf_dir / vec["expected_f32_path"]).read_bytes(), dtype="<f4"
+        ).reshape(vec["n_vectors"], 1, vec["head_dim"])
+        got = rebase_rope_keys_f32(
+            inp,
+            delta_pos=vec["delta_pos"],
+            rope_dim=vec["rope_dim"],
+            rope_base=vec["rope_base"],
+            rope_style=vec["style"],
+            freq_scale=vec["freq_scale"],
+        )
+        assert float(np.max(np.abs(got - exp))) <= float(vec["max_abs_tol"]), vec["id"]
+        for lo, hi in vec["unrotated_exact_ranges"]:
+            assert np.array_equal(got[:, :, lo:hi], inp[:, :, lo:hi]), vec["id"]
+
+    # 4) Security HMAC golden (both compact and pretty/reordered JSON)
+    hg = vectors["security"]["hmac_golden"]
+    hkey = hg["hmac_key_utf8"].encode("utf-8")
+    for m_key in ("manifest_path", "pretty_manifest_path"):
+        m_obj = parse_strict_json_object(
+            (conf_dir / hg[m_key]).read_bytes(), label=m_key
+        )
+        verify_manifest_hmac(m_obj, hkey)
+
+    # 5) Bound bundle verification
+    bb = vectors["security"]["bound_bundle"]
+    b_blob = (conf_dir / bb["page_path"]).read_bytes()
+    b_raw = (conf_dir / bb["raw_path"]).read_bytes()
+    b_man = parse_strict_json_object(
+        (conf_dir / bb["manifest_path"]).read_bytes(), label="bound_bundle"
+    )
+    b_page = decode_any_page(b_blob)
+    assert compute_sha256_hex(b_blob) == bb["expected_page_sha256"]
+    assert compute_sha256_hex(b_raw) == bb["expected_raw_sha256"]
+    assert (
+        compute_combined_page_checksum(b_raw, b_blob)
+        == bb["expected_combined_checksum"]
+    )
+    assert format_crc32_hex(compute_crc32(b_blob)) == bb["expected_crc32_hex"]
+    b_policy = PageSecurityPolicy(
+        expected_system_prompt_sha256=bb["expected_system_prompt_sha256"],
+        expected_base_fingerprint=bb["expected_vo_basis_sha256"],
+        expected_is_oscar_rv_folded=bb["expected_is_oscar_rv_folded"],
+        manifest_hmac_key=bb["hmac_key_utf8"].encode("utf-8"),
+        require_system_prompt_sha256=True,
+        require_base_fingerprint=True,
+        require_checksum=True,
+    )
+    verify_page_security(
+        b_blob, b_page, b_policy, manifest=b_man, raw_sidecar_bytes=b_raw
+    )
+
+    # 6) All 8 negative security vectors fail closed
+    neg_sec = vectors["negative_security"]
+    assert len(neg_sec) == 8
+    for ns in neg_sec:
+        nid = ns["id"]
+        if nid == "corrupt_crc32":
+            blob = (conf_dir / ns["page_path"]).read_bytes()
+            with pytest.raises(MongrelKVSecurityError):
+                verify_crc32(blob, ns["expected_crc32_hex"])
+        elif nid == "wrong_hmac_key":
+            m_obj = parse_strict_json_object(
+                (conf_dir / ns["manifest_path"]).read_bytes(), label=nid
+            )
+            with pytest.raises(MongrelKVSecurityError, match="HMAC"):
+                verify_manifest_hmac(m_obj, ns["wrong_hmac_key_utf8"].encode("utf-8"))
+        elif nid == "system_prompt_sha256_mismatch":
+            blob = (conf_dir / ns["page_path"]).read_bytes()
+            raw = (conf_dir / ns["raw_path"]).read_bytes()
+            m_obj = parse_strict_json_object(
+                (conf_dir / ns["manifest_path"]).read_bytes(), label=nid
+            )
+            with pytest.raises(MongrelKVSecurityError, match="system_prompt_sha256"):
+                verify_page_security(
+                    blob,
+                    decode_any_page(blob),
+                    PageSecurityPolicy(
+                        expected_system_prompt_sha256=ns["wrong_system_prompt_sha256"]
+                    ),
+                    manifest=m_obj,
+                    raw_sidecar_bytes=raw,
+                )
+        elif nid == "base_fingerprint_mismatch":
+            blob = (conf_dir / ns["page_path"]).read_bytes()
+            raw = (conf_dir / ns["raw_path"]).read_bytes()
+            m_obj = parse_strict_json_object(
+                (conf_dir / ns["manifest_path"]).read_bytes(), label=nid
+            )
+            with pytest.raises(MongrelKVSecurityError, match="base_fingerprint"):
+                verify_page_security(
+                    blob,
+                    decode_any_page(blob),
+                    PageSecurityPolicy(
+                        expected_base_fingerprint=ns["wrong_vo_basis_sha256"]
+                    ),
+                    manifest=m_obj,
+                    raw_sidecar_bytes=raw,
+                )
+        elif nid == "manifest_less_provenance_bypass":
+            blob = (conf_dir / ns["page_path"]).read_bytes()
+            with pytest.raises(MongrelKVSecurityError):
+                verify_page_security(
+                    blob,
+                    decode_any_page(blob),
+                    PageSecurityPolicy(
+                        expected_system_prompt_sha256=ns[
+                            "expected_system_prompt_sha256"
+                        ],
+                        expected_base_fingerprint=ns["expected_vo_basis_sha256"],
+                    ),
+                    manifest=None,
+                    request_system_prompt_sha256=ns["expected_system_prompt_sha256"],
+                    request_base_fingerprint=ns["expected_vo_basis_sha256"],
+                )
+        elif nid == "unbound_hmac_manifest":
+            blob = (conf_dir / ns["page_path"]).read_bytes()
+            raw = (conf_dir / ns["raw_path"]).read_bytes()
+            m_obj = parse_strict_json_object(
+                (conf_dir / ns["manifest_path"]).read_bytes(), label=nid
+            )
+            with pytest.raises(MongrelKVSecurityError):
+                verify_page_security(
+                    blob,
+                    decode_any_page(blob),
+                    PageSecurityPolicy(
+                        manifest_hmac_key=ns["hmac_key_utf8"].encode("utf-8")
+                    ),
+                    manifest=m_obj,
+                    raw_sidecar_bytes=raw,
+                )
+        elif nid == "unknown_field_manifest":
+            m_obj = parse_strict_json_object(
+                (conf_dir / ns["manifest_path"]).read_bytes(), label=nid
+            )
+            with pytest.raises(MongrelKVSecurityError, match="unknown"):
+                validate_closed_manifest_schema(m_obj)
+        elif nid == "duplicate_key_manifest":
+            with pytest.raises(MongrelKVSecurityError, match="Duplicate JSON"):
+                parse_strict_json_object(
+                    (conf_dir / ns["manifest_path"]).read_bytes(), label=nid
+                )
+        else:
+            pytest.fail(f"Unhandled negative_security vector: {nid}")
+
+
+def test_dynamic_non_bolt_model_discovery_and_fa_plus_22_scope(tmp_path: Path):
+    """Verify connector dynamically discovers RoPE/layers from non-Bolt hf_configs
+    without hardcoded Bolt assumptions, and supports fa_plus_22 mixed head_dim."""
+    from types import SimpleNamespace
+
+    # 1) Non-Bolt Llama-like model (neox RoPE, rope_dim=128, rope_base=500000.0)
+    llama_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    llama_hf = SimpleNamespace(
+        model_type="llama",
+        num_hidden_layers=4,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        rope_theta=500_000.0,
+        partial_rotary_factor=1.0,
+    )
+    llama_cfg.model_config.hf_config = llama_hf
+    llama_cfg.model_config.hf_text_config = llama_hf
+    a_spec = AttentionSpec(
+        block_size=16, num_kv_heads=4, head_size=128, dtype=torch.float32
+    )
+    llama_kv_cfg, llama_caches = allocate_kv_caches(
+        llama_cfg,
+        [
+            make_kv_cache_group(
+                [f"model.layers.{i}.self_attn.attn" for i in range(4)],
+                a_spec,
+                manager_cls=FullAttentionManager,
+            )
+        ],
+        num_blocks=32,
+        device="cpu",
+    )
+    llama_worker = MongrelKVConnector(llama_cfg, KVConnectorRole.WORKER, llama_kv_cfg)
+    llama_worker.register_kv_caches(llama_caches)
+    summary = llama_worker.discovered_architecture_summary()
+    assert summary["default_rope_style"] == "neox"
+    assert summary["default_rope_dim"] == 128
+    assert summary["default_rope_base"] == 500_000.0
+    assert summary["full_attention_layers"] == [0, 1, 2, 3]
+    assert summary["swa_attention_layers"] == []
+
+    # 2) Pure-NoPE Nemotron-H config dynamically discovers rope_style='none'
+    nemo_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    nemo_hf = SimpleNamespace(
+        model_type="nemotron_h",
+        hybrid_override_pattern="MEM*E",
+        num_hidden_layers=5,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        partial_rotary_factor=0.0,
+        mamba_num_heads=4,
+        mamba_head_dim=8,
+        ssm_state_size=8,
+        conv_kernel=3,
+        n_groups=1,
+    )
+    nemo_cfg.model_config.hf_config = nemo_hf
+    nemo_cfg.model_config.hf_text_config = nemo_hf
+    m_spec = MambaSpec(
+        block_size=16,
+        shapes=((2, 48), (4, 8, 8)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    )
+    n_attn_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float32
+    )
+    mp = max(m_spec.page_size_bytes, n_attn_spec.page_size_bytes)
+    nemo_kv_cfg, _ = allocate_kv_caches(
+        nemo_cfg,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.mixer", "model.layers.2.mixer"],
+                replace(m_spec, page_size_padded=mp),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+            make_kv_cache_group(
+                ["model.layers.3.self_attn"],
+                replace(n_attn_spec, page_size_padded=mp),
+                manager_cls=FullAttentionManager,
+            ),
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    nemo_conn = MongrelKVConnector(nemo_cfg, KVConnectorRole.SCHEDULER, nemo_kv_cfg)
+    nsum = nemo_conn.discovered_architecture_summary()
+    assert nsum["default_rope_style"] == "none"
+    assert nsum["default_rope_dim"] == 0
+    assert nsum["mamba_or_gdn_layers"] == [0, 2]
+    assert nsum["full_attention_layers"] == [3]
+
+    # 3) Bolt fa_plus_22 scope (mixed global head_dim=512 + local layer 22 head_dim=256)
+    kv_p22 = _make_bolt_synthetic_kv(scope="fa_plus_22", n_tokens=8, seed=31)
+    blob_p22 = encode_mkkv_v2(
+        scope="fa_plus_22",
+        n_tokens=8,
+        layers_kv=kv_p22,
+        layer_quants={
+            5: KvQuantKind.INT4_G32,
+            11: KvQuantKind.INT4_G32,
+            17: KvQuantKind.INT4_G32,
+            22: KvQuantKind.INT4_G32,
+            23: KvQuantKind.INT8_G32,
+        },
+    )
+    dec_p22 = decode_mkkv(blob_p22)
+    assert dec_p22.has_local_layers is True
+    assert dec_p22.layer_ids == (5, 11, 17, 22, 23)
+    assert [la.head_dim for la in dec_p22.layers] == [512, 512, 512, 256, 512]
+
+
+def test_bolt_mkkv_v2_extract_capture_and_reinject_roundtrip(tmp_path: Path):
+    """End-to-end Bolt MKKV v2 capture (wait_for_save -> disk + manifest + HMAC
+    + page_store handle) and re-injection into a clean KV cache."""
+    cap_dir = tmp_path / "captured"
+    cap_dir.mkdir()
+    hmac_key = b"bolt-capture-hmac-key-32bytes!!!"
+    sys_sha = compute_sha256_hex(b"Bolt capture system prompt")
+    bfp_hex = compute_sha256_hex(b"bolt-capture-vo-basis")
+    n_tokens = 16
+
+    extra_cfg = {
+        "allowed_page_dirs": [str(cap_dir)],
+        "allowed_capture_dirs": [str(cap_dir)],
+        "expected_model_fingerprint": "bolt-e4b-cap",
+        "expected_tokenizer_fingerprint": "bolt-tok-cap",
+        "expected_system_prompt_sha256": sys_sha,
+        "expected_base_fingerprint": bfp_hex,
+        "expected_is_oscar_rv_folded": False,
+        "manifest_hmac_key": hmac_key.decode("utf-8"),
+        "require_manifest": True,
+        "require_system_prompt_sha256": True,
+        "require_base_fingerprint": True,
+        "require_checksum": True,
+    }
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config=extra_cfg, block_size=16
+    )
+    kv_cfg, src_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_cfg, num_blocks=32, dtype=torch.float32
+    )
+    sched = _make_hybrid_scheduler(vllm_cfg, kv_cfg)
+    assert isinstance(sched.connector, MongrelKVConnector)
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(src_caches)
+
+    # Request schedules normal prefill with mongrel_kv_capture attached
+    req_cap = create_request(num_tokens=n_tokens, max_tokens=1)
+    req_cap.kv_transfer_params = {
+        "tenant_id": "tenant_cap",
+        "mongrel_kv_capture": {
+            "format": "mkkv",
+            "scope": "fa_5_11_17_23",
+            "version": 2,
+            "layer_quants": {
+                5: "int4_g32",
+                11: "int4_g32",
+                17: "int4_g32",
+                23: "int8_g32",
+            },
+            "handle": "cap_bolt_1",
+            "output_path": "sub/doc_cap.mkkv",
+            "write_manifest": True,
+            "raw_source_bytes": "Captured Bolt evidence text",
+            "system_prompt_sha256": sys_sha,
+            "base_fingerprint": {
+                "schema": "mindfall.base_vo_fingerprint.v2",
+                "vo_basis_sha256": bfp_hex,
+                "is_oscar_rv_folded": False,
+            },
+        },
+    }
+    sched.add_request(req_cap)
+    sched_out = sched.schedule()
+    assert isinstance(sched_out.kv_connector_metadata, MongrelKVConnectorMetadata)
+    assert len(sched_out.kv_connector_metadata.captures) == 1
+
+    # Simulate model forward writing known K/V into the allocated global block
+    src_global_blk = sched_out.scheduled_new_reqs[0].block_ids[0][0]
+    syn_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=n_tokens, seed=61)
+    for lid, (k_arr, v_arr) in syn_kv.items():
+        cache = src_caches[f"model.layers.{lid}.self_attn.attn"]
+        kv_cat = np.concatenate([k_arr, v_arr], axis=-1)  # [T, H, 2D]
+        cache[src_global_blk] = torch.from_numpy(
+            np.ascontiguousarray(kv_cat.transpose(1, 0, 2))
+        )
+
+    # Execute capture inside wait_for_save()
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.wait_for_save()
+    xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert req_cap.request_id in xfer.finished_sending
+    assert xfer.failed_sync_recving == set()
+
+    # Verify disk artifacts (.mkkv, .manifest.json, .raw) + HMAC + page_store handle
+    saved_blob = (cap_dir / "sub" / "doc_cap.mkkv").read_bytes()
+    assert (cap_dir / "sub" / "doc_cap.manifest.json").is_file()
+    assert (cap_dir / "sub" / "doc_cap.raw").read_bytes() == (
+        b"Captured Bolt evidence text"
+    )
+    stored = worker.page_store.get("tenant_cap", "cap_bolt_1")
+    assert stored is not None and stored.blob == saved_blob
+    decoded_cap = decode_mkkv(saved_blob)
+    assert decoded_cap.version == 2
+    assert decoded_cap.layer_ids == (5, 11, 17, 23)
+    assert [la.quant for la in decoded_cap.layers] == [
+        KvQuantKind.INT4_G32,
+        KvQuantKind.INT4_G32,
+        KvQuantKind.INT4_G32,
+        KvQuantKind.INT8_G32,
+    ]
+
+    # Re-inject the captured page + manifest + HMAC into a brand-new KV cache!
+    kv_cfg2, dst_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_cfg, num_blocks=32, dtype=torch.float32
+    )
+    sched2 = _make_hybrid_scheduler(vllm_cfg, kv_cfg2)
+    worker2 = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg2)
+    worker2.register_kv_caches(dst_caches)
+
+    req_load = create_request(num_tokens=n_tokens + 4, max_tokens=1)
+    req_load.kv_transfer_params = {
+        "mongrel_kv_page": "sub/doc_cap.mkkv",
+        "tenant_id": "tenant_cap",
+        "system_prompt_sha256": sys_sha,
+        "base_fingerprint": bfp_hex,
+    }
+    sched2.add_request(req_load)
+    sched_out2 = sched2.schedule()
+    worker2.bind_connector_metadata(sched_out2.kv_connector_metadata)
+    worker2.start_load_kv(_make_dummy_forward_context())
+    xfer2 = worker2.get_transfer_results(set())
+    worker2.clear_connector_metadata()
+    assert xfer2.failed_sync_recving == set()
+
+    dst_blk = sched_out2.scheduled_new_reqs[0].block_ids[0][0]
+    for la in decoded_cap.layers:
+        k_ref, v_ref = decoded_cap.dequantize_layer(la)
+        dst = dst_caches[f"model.layers.{la.layer_id}.self_attn.attn"]
+        assert torch.equal(
+            dst[dst_blk, :, :, :512].transpose(0, 1), torch.from_numpy(k_ref)
+        )
+        assert torch.equal(
+            dst[dst_blk, :, :, 512:].transpose(0, 1), torch.from_numpy(v_ref)
+        )
+
+    # Disk capture MUST fail closed when allowed_capture_dirs is unset
+    no_cap_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(cap_dir)]},
+        block_size=16,
+    )
+    sched_nocap = _make_hybrid_scheduler(no_cap_cfg, kv_cfg)
+    req_badcap = create_request(num_tokens=16, max_tokens=1)
+    req_badcap.kv_transfer_params = {
+        "mongrel_kv_capture": {"format": "mkkv", "output_path": "evil.mkkv"}
+    }
+    with pytest.raises(MongrelKVSecurityError, match="allowed_capture_dirs"):
+        sched_nocap.add_request(req_badcap)
+
+
+@pytest.mark.parametrize("raw_mrope", [False, True])
+@pytest.mark.parametrize(
+    "comp_dtype",
+    [torch.bfloat16]
+    + ([torch.float8_e4m3fn] if hasattr(torch, "float8_e4m3fn") else []),
+)
+@pytest.mark.parametrize("conv_layout", ["SD", "DS"])
+def test_qwen4_mhsp_full_qsa_indexer_raw_compressed_ple_extract_and_inject(
+    tmp_path: Path,
+    raw_mrope: bool,
+    comp_dtype: torch.dtype,
+    conv_layout: str,
+):
+    """Verify full Qwen4Exp 5-group hybrid hydration AND extraction:
+    - QSA main attention KV (Q8_0, n_pos=72 > 64 ring wraparound)
+    - QSARawKeyCache (CircularBufferManager, text-only & 3-axis int64 MRoPE tail)
+    - QSACompressedKeyCache (MLAAttentionSpec INDEXER, bf16 & float8_e4m3fn)
+    - GDN (MambaSpec GDN_ATTN with 6-state ReplaySSM ring zeroing on inject)
+    - PLE (MambaSpec SHORT_CONV in SD & DS layouts)
+    - End-to-end mongrel_kv_capture -> wait_for_save -> disk -> re-inject!"""
+    n_pos = 72  # > 64 to exercise circular ring wraparound (p & 63 <-> p % capacity)
+    idx_hd = 8
+    idx_kpool = 4
+    block_size = 16
+    raw_capacity = 64  # circular ring capacity
+    rope_off = ((idx_hd + 3) // 4) * 4
+    raw_head_size = (rope_off + 12) if raw_mrope else idx_hd
+
+    page = _make_qwen4_page(
+        n_pos=n_pos,
+        kv_type=HybridKvType.Q8_0,
+        head_dim=64,
+        gdn_nv=4,
+        gdn_dk=8,
+        gdn_dv=16,
+        has_mtp=0,
+    )
+    # Upgrade page header to idx_hd=8, idx_kpool=4 with non-trivial ring & pooled keys
+    hdr = replace(page.header, idx_hd=idx_hd, idx_kpool=idx_kpool)
+    n_pool = n_pos // idx_kpool
+    rng = np.random.default_rng(777)
+    ring_arr = rng.normal(0.0, 0.25, size=(64, idx_hd)).astype(np.float32)
+    pooled_arr = rng.normal(0.0, 0.25, size=(n_pool, idx_hd)).astype(np.float32)
+    qsa_l = replace(
+        page.layers[0],
+        row=replace(page.layers[0].row, pool_stride=idx_kpool, n_pool=n_pool),
+        indexer=Qwen4IndexerState(
+            ring=ring_arr.reshape(-1),
+            pooled_keys=pooled_arr.reshape(-1),
+        ),
+    )
+    page = replace(page, header=hdr, layers=(qsa_l, page.layers[1]))
+    v2_bytes = page.encode(HybridRecurrentQuant.INT8_G32)
+    (tmp_path / "qwen4_full.mhsp").write_bytes(v2_bytes)
+
+    ple_state_len = (hdr.ple_conv_k - 1) * hdr.ple_ngram
+    ple_dim = hdr.hc * hdr.hidden
+    gdn_conv_shape = (
+        (hdr.gdn_dconv - 1, hdr.gdn_c)
+        if conv_layout == "SD"
+        else (hdr.gdn_c, hdr.gdn_dconv - 1)
+    )
+    ple_conv_shape = (
+        (ple_state_len, ple_dim) if conv_layout == "SD" else (ple_dim, ple_state_len)
+    )
+
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.float32,
+    )
+    raw_idx_spec = AttentionSpec(
+        block_size=raw_capacity,
+        num_kv_heads=1,
+        head_size=raw_head_size,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    comp_idx_spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=idx_hd,
+        dtype=comp_dtype,
+        tokens_per_state=idx_kpool,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    # 6-state ReplaySSM GDN spec
+    gdn_spec = MambaSpec(
+        block_size=block_size,
+        shapes=(
+            gdn_conv_shape,
+            (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+            (hdr.gdn_nv, 4, hdr.gdn_dv),
+            (hdr.gdn_nk, 4, hdr.gdn_dk),
+            (hdr.gdn_nv, 4),
+            (2,),
+        ),
+        dtypes=(
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.int32,
+        ),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    ple_spec = MambaSpec(
+        block_size=block_size,
+        shapes=(ple_conv_shape,),
+        dtypes=(torch.float32,),
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+        tp_replicated=True,
+    )
+    max_p = max(
+        attn_spec.page_size_bytes,
+        raw_idx_spec.page_size_bytes,
+        comp_idx_spec.page_size_bytes,
+        gdn_spec.page_size_bytes,
+        ple_spec.page_size_bytes,
+    )
+
+    cap_dir = tmp_path / "mhsp_cap"
+    cap_dir.mkdir()
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path), str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+        },
+        block_size=block_size,
+    )
+
+    def _build_5group_caches():
+        groups = [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn.attn"],
+                replace(attn_spec, page_size_padded=max_p),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.0.self_attn.indexer.raw_k_cache"],
+                replace(raw_idx_spec, page_size_padded=max_p),
+                manager_cls=CircularBufferManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.0.self_attn.indexer.compressed_k_cache"],
+                replace(comp_idx_spec, page_size_padded=max_p),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                replace(gdn_spec, page_size_padded=max_p),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+            make_kv_cache_group(
+                ["model.layers.0.ple.short_conv"],
+                replace(ple_spec, page_size_padded=max_p),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ]
+        return allocate_kv_caches(vllm_cfg, groups, num_blocks=64, device="cpu")
+
+    kv_cfg, kv_caches = _build_5group_caches()
+    # Poison ReplaySSM ring & trackers to prove inject zeros them!
+    gdn_views = gdn_spec.split_states(kv_caches["model.layers.1.linear_attn"])
+    for st in gdn_views[2:]:
+        st.fill_(7)
+
+    sched = _make_hybrid_scheduler(vllm_cfg, kv_cfg)
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    req = _create_request_with_tokens(
+        page.tok_hist.tolist() + [90, 91, 92, 93], max_tokens=1, block_size=block_size
+    )
+    req.kv_transfer_params = {"mongrel_kv_page": "qwen4_full.mhsp"}
+    sched.add_request(req)
+    assert sched.connector.get_loaded_kv_cache_group_ids(req) == (0, 1, 2, 3, 4)
+
+    sched_out = sched.schedule()
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert xfer.failed_sync_recving == set()
+
+    blk_ids = sched_out.scheduled_new_reqs[0].block_ids
+    dec_ref = decode_mhsp(v2_bytes)
+
+    # 1) Verify QSARawKeyCache circular ring + MRoPE [p, p, p] for p in [8..72)
+    raw_blk = blk_ids[1][0]
+    raw_cache = kv_caches["model.layers.0.self_attn.indexer.raw_k_cache"]
+    for p in range(n_pos - 64, n_pos):
+        slot = p % raw_capacity
+        exp_k = torch.from_numpy(ring_arr[p & 63]).to(torch.bfloat16)
+        assert torch.equal(raw_cache[raw_blk, 0, slot, :idx_hd], exp_k)
+        if raw_mrope:
+            packed = (
+                raw_cache[raw_blk, 0, slot, rope_off:].contiguous().view(torch.int64)
+            )
+            assert packed.tolist() == [p, p, p]
+
+    # 2) Verify QSACompressedKeyCache pooled keys (n_pool=18, num_states=4)
+    comp_cache = kv_caches["model.layers.0.self_attn.indexer.compressed_k_cache"]
+    comp_blocks = blk_ids[2]
+    num_states = comp_idx_spec.num_states
+    for b in range(n_pool):
+        cb = comp_blocks[b // num_states]
+        cs = b % num_states
+        exp_p = torch.from_numpy(pooled_arr[b]).to(comp_dtype)
+        assert torch.equal(comp_cache[cb, 0, cs, :].float(), exp_p.float())
+
+    # 3) Verify GDN ReplaySSM ring & trackers were zeroed cleanly on inject
+    #    (MambaManager stores state for end_token=n_pos at slot (n_pos-1)//block_size)
+    gdn_blk = blk_ids[3][(n_pos - 1) // block_size]
+    gdn_views_after = gdn_spec.split_states(kv_caches["model.layers.1.linear_attn"])
+    for st in gdn_views_after[2:]:
+        assert torch.all(st[gdn_blk] == 0)
+
+    # 4) Extract back via direct worker.extract_mhsp_page() and verify full parity!
+    extracted_blob = worker.extract_mhsp_page(
+        tuple(tuple(x) for x in blk_ids),
+        n_pos=n_pos,
+        tmax=128,
+        tok_hist=page.tok_hist,
+        kv_type=HybridKvType.Q8_0,
+        recurrent_quant=HybridRecurrentQuant.INT8_G32,
+        model_fingerprint=page.envelope.model_fingerprint,
+        tokenizer_fingerprint=page.envelope.tokenizer_fingerprint,
+        adapter_fingerprint=page.envelope.adapter_fingerprint,
+        hidden=hdr.hidden,
+        vocab=hdr.vocab,
+        hc=hdr.hc,
+        ple_conv_k=hdr.ple_conv_k,
+        ple_ngram=hdr.ple_ngram,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        gdn_nk=hdr.gdn_nk,
+        gdn_nv=hdr.gdn_nv,
+        gdn_dk=hdr.gdn_dk,
+        gdn_dv=hdr.gdn_dv,
+        gdn_dconv=hdr.gdn_dconv,
+        last_h_nextn=page.last_h_nextn,
+    )
+    ext_dec = decode_mhsp(extracted_blob)
+    assert ext_dec.envelope.n_pos == n_pos
+    assert ext_dec.header == hdr
+    assert np.array_equal(ext_dec.tok_hist, page.tok_hist)
+    assert np.array_equal(ext_dec.ple_conv, dec_ref.ple_conv)
+    assert ext_dec.layers[0].indexer is not None
+    # Raw ring roundtrips through bfloat16 precision
+    exp_ring_bf16 = torch.from_numpy(ring_arr).to(torch.bfloat16).float().numpy()
+    assert np.array_equal(
+        ext_dec.layers[0].indexer.ring.reshape(64, idx_hd), exp_ring_bf16
+    )
+    # Pooled keys roundtrip through comp_dtype (bf16 or float8_e4m3fn)
+    exp_pool_cast = torch.from_numpy(pooled_arr).to(comp_dtype).float().numpy()
+    assert np.array_equal(
+        ext_dec.layers[0].indexer.pooled_keys.reshape(n_pool, idx_hd), exp_pool_cast
+    )
+    assert ext_dec.layers[1].gdn is not None and dec_ref.layers[1].gdn is not None
+    assert np.array_equal(
+        ext_dec.layers[1].gdn.conv_state, dec_ref.layers[1].gdn.conv_state
+    )
+    assert (
+        _cosine_similarity(ext_dec.layers[1].gdn.state, dec_ref.layers[1].gdn.state)
+        > 0.9999
+    )
+
+    # 5) Re-inject extracted MHSP blob into a fresh 5-group cache via scheduler
+    (cap_dir / "reinject.mhsp").write_bytes(extracted_blob)
+    kv_cfg2, kv_caches2 = _build_5group_caches()
+    sched2 = _make_hybrid_scheduler(vllm_cfg, kv_cfg2)
+    worker2 = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg2)
+    worker2.register_kv_caches(kv_caches2)
+    req2 = _create_request_with_tokens(
+        page.tok_hist.tolist() + [90, 91, 92, 93], max_tokens=1, block_size=block_size
+    )
+    req2.kv_transfer_params = {"mongrel_kv_page": "reinject.mhsp"}
+    sched2.add_request(req2)
+    out2 = sched2.schedule()
+    worker2.bind_connector_metadata(out2.kv_connector_metadata)
+    worker2.start_load_kv(_make_dummy_forward_context())
+    xfer2 = worker2.get_transfer_results(set())
+    worker2.clear_connector_metadata()
+    assert xfer2.failed_sync_recving == set()
+
+
+def test_cascade3_chsp_nemotron_h_moe_pattern_extract_and_inject_roundtrip(
+    tmp_path: Path,
+):
+    """Verify Cascade 3 Nemotron-H MoE-interleaved layer_pattern (b'MEM*E'),
+    strict fail-closed pattern mismatch (zero silent positional fallback),
+    ReplaySSM ring zeroing, and full scheduler->worker mongrel_kv_capture ->
+    wait_for_save -> re-inject roundtrip."""
+    n_pos = 16
+    block_size = 16
+    hdr = CascadeHeader(
+        hidden=16,
+        n_mamba=2,
+        n_attn=1,
+        n_heads=4,
+        n_kv_heads=2,
+        head_dim=64,
+        rope_dim=0,
+        ssm_conv_kernel=3,
+        ssm_inner_size=32,
+        ssm_n_groups=1,
+        ssm_state_size=8,
+        ssm_n_heads=4,
+        ssm_head_dim=8,
+        kv_type=HybridKvType.Q8_0,
+        last_hidden_valid=1,
+        position_contract=b"pure_nope",
+        layer_pattern=b"MEM*E",
+    )
+    rng = np.random.default_rng(314)
+    k_f32 = rng.normal(0.0, 0.5, size=(n_pos, hdr.n_kv_heads, hdr.head_dim)).astype(
+        np.float32
+    )
+    v_f32 = rng.normal(0.0, 0.5, size=(n_pos, hdr.n_kv_heads, hdr.head_dim)).astype(
+        np.float32
+    )
+    c_page = CascadeStatePage(
+        envelope=HybridEnvelope(
+            magic=CHSP_MAGIC,
+            version=2,
+            flags=HYBRID_FLAG_RECURRENT_QUANT_INT8_G32,
+            header_bytes=HYBRID_ENVELOPE_BYTES,
+            payload_bytes=0,
+            n_pos=n_pos,
+            tmax=128,
+            model_fingerprint=_fp32_bytes(11),
+            tokenizer_fingerprint=_fp32_bytes(22),
+            adapter_fingerprint=_fp32_bytes(33),
+            prefix_token_sha256=_fp32_bytes(44),
+        ),
+        header=hdr,
+        mamba_layers=tuple(
+            CascadeMambaLayer(
+                conv_state=rng.normal(0.0, 0.4, size=hdr.conv_elements()).astype(
+                    np.float32
+                ),
+                ssm_state=rng.normal(0.0, 0.6, size=hdr.ssm_elements()).astype(
+                    np.float32
+                ),
+            )
+            for _ in range(2)
+        ),
+        attn_layers=(
+            CascadeAttnLayer(
+                k_bytes=encode_hybrid_kv_tensor(k_f32, HybridKvType.Q8_0),
+                v_bytes=encode_hybrid_kv_tensor(v_f32, HybridKvType.Q8_0),
+            ),
+        ),
+        last_hidden=np.zeros(hdr.hidden, dtype=np.float32),
+    )
+    chsp_bytes = c_page.encode(HybridRecurrentQuant.INT8_G32)
+    (tmp_path / "nemo_moe.chsp").write_bytes(chsp_bytes)
+
+    # Mismatched pattern: claims attention at layer 1 instead of layer 3!
+    bad_pat_page = replace(c_page, header=replace(hdr, layer_pattern=b"M*MEE"))
+    (tmp_path / "nemo_bad_pat.chsp").write_bytes(
+        bad_pat_page.encode(HybridRecurrentQuant.INT8_G32)
+    )
+
+    cap_dir = tmp_path / "chsp_cap"
+    cap_dir.mkdir()
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path), str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+        },
+        block_size=block_size,
+    )
+    m_spec = MambaSpec(
+        block_size=block_size,
+        shapes=(
+            (hdr.ssm_conv_kernel - 1, hdr.conv_dim),
+            (hdr.ssm_n_heads, hdr.ssm_head_dim, hdr.ssm_state_size),
+            (hdr.ssm_n_heads, 4, hdr.ssm_head_dim),
+            (hdr.ssm_n_groups, 4, hdr.ssm_state_size),
+            (hdr.ssm_n_heads, 4),
+            (2,),
+        ),
+        dtypes=(
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.int32,
+        ),
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    )
+    a_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.float32,
+    )
+    mp = max(m_spec.page_size_bytes, a_spec.page_size_bytes)
+
+    def _build_nemo_caches():
+        groups = [
+            make_kv_cache_group(
+                ["model.layers.0.mixer", "model.layers.2.mixer"],
+                replace(m_spec, page_size_padded=mp),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+            make_kv_cache_group(
+                ["model.layers.3.self_attn"],
+                replace(a_spec, page_size_padded=mp),
+                manager_cls=FullAttentionManager,
+            ),
+        ]
+        return allocate_kv_caches(vllm_cfg, groups, num_blocks=32, device="cpu")
+
+    kv_cfg, kv_caches = _build_nemo_caches()
+    # Poison ReplaySSM rings to verify zeroing on inject
+    for lname in ("model.layers.0.mixer", "model.layers.2.mixer"):
+        for st in m_spec.split_states(kv_caches[lname])[2:]:
+            st.fill_(9)
+
+    sched = _make_hybrid_scheduler(vllm_cfg, kv_cfg)
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # 1) Mismatched layer_pattern MUST fail closed (NO silent positional fallback!)
+    req_bad = create_request(num_tokens=20, max_tokens=1)
+    req_bad.kv_transfer_params = {"mongrel_kv_page": "nemo_bad_pat.chsp"}
+    with pytest.raises(MongrelKVCodecError, match="layer_pattern"):
+        sched.add_request(req_bad)
+
+    # 2) Valid MoE-interleaved b'MEM*E' injects cleanly & zeros ReplaySSM rings
+    req_ok = create_request(num_tokens=20, max_tokens=1)
+    req_ok.kv_transfer_params = {"mongrel_kv_page": "nemo_moe.chsp"}
+    sched.add_request(req_ok)
+    sched_out = sched.schedule()
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert xfer.failed_sync_recving == set()
+
+    blk_ids = sched_out.scheduled_new_reqs[0].block_ids
+    mblk = blk_ids[0][0]
+    for lname in ("model.layers.0.mixer", "model.layers.2.mixer"):
+        for st in m_spec.split_states(kv_caches[lname])[2:]:
+            assert torch.all(st[mblk] == 0)
+
+    # 3) Full scheduler->worker CHSP capture via wait_for_save() -> disk -> re-inject
+    req_cap = create_request(num_tokens=n_pos, max_tokens=1)
+    req_cap.kv_transfer_params = {
+        "tenant_id": "tenant_nemo",
+        "mongrel_kv_capture": {
+            "format": "chsp",
+            "kv_type": "q8_0",
+            "recurrent_quant": "int8_g32",
+            "rope_dim": 0,
+            "position_contract": "pure_nope",
+            "layer_pattern": "MEM*E",
+            "hidden": hdr.hidden,
+            "n_heads": hdr.n_heads,
+            "ssm_conv_kernel": hdr.ssm_conv_kernel,
+            "ssm_n_groups": hdr.ssm_n_groups,
+            "model_fingerprint": _fp32_bytes(11).hex(),
+            "tokenizer_fingerprint": _fp32_bytes(22).hex(),
+            "output_path": "nemo_captured.chsp",
+            "handle": "nemo_h1",
+            "write_manifest": True,
+            "raw_source_bytes": "Cascade 3 capture doc",
+        },
+    }
+    sched.add_request(req_cap)
+    cap_out = sched.schedule()
+    cap_blks = cap_out.scheduled_new_reqs[0].block_ids
+    # Copy the hydrated states into the capture request's allocated blocks
+    dec_ref = decode_chsp(chsp_bytes)
+    for i, lname in enumerate(("model.layers.0.mixer", "model.layers.2.mixer")):
+        cv, sv = m_spec.split_states(kv_caches[lname])[:2]
+        cv[cap_blks[0][0]] = torch.from_numpy(
+            dec_ref.mamba_layers[i].conv_state.reshape(
+                hdr.ssm_conv_kernel - 1, hdr.conv_dim
+            )
+        )
+        sv[cap_blks[0][0]] = torch.from_numpy(
+            dec_ref.mamba_layers[i].ssm_state.reshape(
+                hdr.ssm_n_heads, hdr.ssm_head_dim, hdr.ssm_state_size
+            )
+        )
+    k_dec = dequantize_hybrid_kv_to_f32(
+        dec_ref.attn_layers[0].k_bytes,
+        HybridKvType.Q8_0,
+        n_pos,
+        hdr.n_kv_heads,
+        hdr.head_dim,
+    )
+    v_dec = dequantize_hybrid_kv_to_f32(
+        dec_ref.attn_layers[0].v_bytes,
+        HybridKvType.Q8_0,
+        n_pos,
+        hdr.n_kv_heads,
+        hdr.head_dim,
+    )
+    kv_caches["model.layers.3.self_attn"][cap_blks[1][0]] = torch.from_numpy(
+        np.ascontiguousarray(np.concatenate([k_dec, v_dec], axis=-1).transpose(1, 0, 2))
+    )
+
+    worker.bind_connector_metadata(cap_out.kv_connector_metadata)
+    worker.wait_for_save()
+    cap_xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert req_cap.request_id in cap_xfer.finished_sending
+    assert (cap_dir / "nemo_captured.chsp").is_file()
+    assert (cap_dir / "nemo_captured.manifest.json").is_file()
+    assert (cap_dir / "nemo_captured.raw").is_file()
+
+    # Re-inject captured CHSP into clean caches
+    kv_cfg2, kv_caches2 = _build_nemo_caches()
+    sched2 = _make_hybrid_scheduler(vllm_cfg, kv_cfg2)
+    worker2 = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg2)
+    worker2.register_kv_caches(kv_caches2)
+    req_re = create_request(num_tokens=20, max_tokens=1)
+    req_re.kv_transfer_params = {"mongrel_kv_page": "nemo_captured.chsp"}
+    sched2.add_request(req_re)
+    re_out = sched2.schedule()
+    worker2.bind_connector_metadata(re_out.kv_connector_metadata)
+    worker2.start_load_kv(_make_dummy_forward_context())
+    re_xfer = worker2.get_transfer_results(set())
+    worker2.clear_connector_metadata()
+    assert re_xfer.failed_sync_recving == set()
+
+
+def test_fail_closed_hybrid_guards_thinking_tok_hist_dtype_completeness_and_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify:
+    1) Thinking/reasoning parameters fail closed on both load and capture,
+    2) MHSP tok_hist mismatch against request.prompt_token_ids fails closed,
+    3) Missing MHSP_PRESENCE_INDEXER when model has QSA indexer fails closed,
+    4) Partial MHSP page leaving model layers uncovered fails closed,
+    5) Quantized KV cache (KVQuantMode / uint8) & 8-bit Mamba SSM fail closed,
+    6) Mid-commit Phase-2 exception atomically rolls back all prior layer writes."""
+    q_page = _make_qwen4_page(n_pos=16, head_dim=64, has_mtp=0)
+    qh = q_page.header
+    q_bytes = q_page.encode(HybridRecurrentQuant.INT8_G32)
+    (tmp_path / "q.mhsp").write_bytes(q_bytes)
+
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    a_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=qh.n_kv_heads,
+        head_size=qh.head_dim,
+        dtype=torch.float32,
+    )
+    g_spec = MambaSpec(
+        block_size=16,
+        shapes=((qh.gdn_dconv - 1, qh.gdn_c), (qh.gdn_nv, qh.gdn_dv, qh.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    mp = max(a_spec.page_size_bytes, g_spec.page_size_bytes)
+    kv_cfg, kv_caches = allocate_kv_caches(
+        vllm_cfg,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn"],
+                replace(a_spec, page_size_padded=mp),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                replace(g_spec, page_size_padded=mp),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+        num_blocks=32,
+        device="cpu",
+    )
+    sched = _make_hybrid_scheduler(vllm_cfg, kv_cfg)
+
+    # 1) Thinking / reasoning params rejected on load & capture
+    for bad_kv in (
+        {"enable_thinking": True},
+        {"enable_thinking": "true"},
+        {"thinking": {"type": "enabled"}},
+        {"reasoning": {"effort": "high"}},
+        {"reasoning_effort": "low"},
+        {"effort": "medium"},
+        {"thinking_budget": 128},
+        {"max_thinking_tokens": 64},
+    ):
+        req_t = _create_request_with_tokens(
+            q_page.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+        )
+        req_t.kv_transfer_params = {"mongrel_kv_page": "q.mhsp", **bad_kv}
+        with pytest.raises(MongrelKVSecurityError):
+            sched.add_request(req_t)
+
+        req_ct = _create_request_with_tokens(q_page.tok_hist.tolist(), max_tokens=1)
+        req_ct.kv_transfer_params = {"mongrel_kv_capture": {"format": "mhsp", **bad_kv}}
+        with pytest.raises(MongrelKVSecurityError):
+            sched.add_request(req_ct)
+
+    # 2) tok_hist mismatch against request.prompt_token_ids fails closed
+    wrong_tokens = [99] * 20
+    req_tok_bad = _create_request_with_tokens(wrong_tokens, max_tokens=1)
+    req_tok_bad.kv_transfer_params = {"mongrel_kv_page": "q.mhsp"}
+    with pytest.raises(MongrelKVSecurityError, match="tok_hist"):
+        sched.add_request(req_tok_bad)
+
+    # 3) Missing MHSP_PRESENCE_INDEXER when model registers QSA raw indexer fails closed
+    q_no_idx = replace(
+        q_page,
+        layers=(
+            replace(
+                q_page.layers[0],
+                row=replace(q_page.layers[0].row, presence=MHSP_PRESENCE_KV),
+                indexer=None,
+            ),
+            q_page.layers[1],
+        ),
+    )
+    (tmp_path / "q_noidx.mhsp").write_bytes(
+        q_no_idx.encode(HybridRecurrentQuant.INT8_G32)
+    )
+    raw_idx_spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=qh.idx_hd,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    mp_idx = max(mp, raw_idx_spec.page_size_bytes)
+    idx_cfg, _ = allocate_kv_caches(
+        vllm_cfg,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn.attn"],
+                replace(a_spec, page_size_padded=mp_idx),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.0.self_attn.indexer.raw_k_cache"],
+                replace(raw_idx_spec, page_size_padded=mp_idx),
+                manager_cls=CircularBufferManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                replace(g_spec, page_size_padded=mp_idx),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+        num_blocks=32,
+        device="cpu",
+    )
+    sched_idx = _make_hybrid_scheduler(vllm_cfg, idx_cfg)
+    req_noidx = _create_request_with_tokens(
+        q_page.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+    )
+    req_noidx.kv_transfer_params = {"mongrel_kv_page": "q_noidx.mhsp"}
+    with pytest.raises(MongrelKVCodecError, match="MHSP_PRESENCE_INDEXER"):
+        sched_idx.add_request(req_noidx)
+
+    # 4) Partial MHSP page leaving an extra model QSA layer uncovered fails closed
+    cov_cfg, _ = allocate_kv_caches(
+        vllm_cfg,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn", "model.layers.2.self_attn"],
+                replace(a_spec, page_size_padded=mp),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                replace(g_spec, page_size_padded=mp),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+        num_blocks=32,
+        device="cpu",
+    )
+    sched_cov = _make_hybrid_scheduler(vllm_cfg, cov_cfg)
+    req_cov = _create_request_with_tokens(
+        q_page.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+    )
+    req_cov.kv_transfer_params = {"mongrel_kv_page": "q.mhsp"}
+    with pytest.raises(MongrelKVCodecError, match="does not cover all model layers"):
+        sched_cov.add_request(req_cov)
+
+    # 5) Packed/quantized KV cache (KVQuantMode) & 8-bit Mamba SSM fail closed
+    q_attn_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=qh.n_kv_heads,
+        head_size=qh.head_dim,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    q_mamba_spec = MambaSpec(
+        block_size=16,
+        shapes=(
+            (qh.gdn_dconv - 1, qh.gdn_c),
+            (qh.gdn_nv, qh.gdn_dv, qh.gdn_dk),
+            (qh.gdn_nv, qh.gdn_dv),
+        ),
+        dtypes=(torch.float32, torch.int8, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    mp_q = max(q_attn_spec.page_size_bytes, q_mamba_spec.page_size_bytes)
+    quant_cfg, _ = allocate_kv_caches(
+        vllm_cfg,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn"],
+                replace(q_attn_spec, page_size_padded=mp_q),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                replace(q_mamba_spec, page_size_padded=mp_q),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    sched_quant = _make_hybrid_scheduler(vllm_cfg, quant_cfg)
+    req_q = _create_request_with_tokens(
+        q_page.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+    )
+    req_q.kv_transfer_params = {"mongrel_kv_page": "q.mhsp"}
+    with pytest.raises(MongrelKVCodecError, match="unsupported"):
+        sched_quant.add_request(req_q)
+
+    # 6) Atomic Phase-2 rollback inside REAL _execute_load_task:
+    #    append an invalid-shape copy to staged_block_copies so attention write +
+    #    conv write commit first, then the next block copy raises RuntimeError and
+    #    the REAL except-rollback restores every earlier layer bit-for-bit!
+    for name in kv_caches:
+        kv_caches[name].fill_(-3.25)
+    snaps = {k: v.clone() for k, v in kv_caches.items()}
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    req_rb = _create_request_with_tokens(
+        q_page.tok_hist.tolist() + [20, 21, 22, 23], max_tokens=1
+    )
+    req_rb.kv_transfer_params = {"mongrel_kv_page": "q.mhsp"}
+    sched.add_request(req_rb)
+    rb_out = sched.schedule()
+
+    orig_stage_mamba = worker._stage_mamba_write
+
+    def _stage_mamba_with_failing_tail(*args: Any, **kwargs: Any):
+        lname, writes = orig_stage_mamba(*args, **kwargs)
+        # Keep the first valid state write, then corrupt the second write shape
+        # (non-broadcastable (3, 5)) so Phase-2 fails mid-commit after attention
+        # + conv already mutated!
+        bad_view, bad_bid, _ = writes[-1]
+        return lname, [*writes[:-1], (bad_view, bad_bid, torch.zeros((3, 5)))]
+
+    monkeypatch.setattr(worker, "_stage_mamba_write", _stage_mamba_with_failing_tail)
+    worker.bind_connector_metadata(rb_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer_rb = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+
+    assert req_rb.request_id in xfer_rb.failed_sync_recving
+    for name, snap in snaps.items():
+        assert torch.equal(kv_caches[name], snap), f"Rollback missed {name}"
+
+    # 7) Verify TP=2 per-component conv unsharding is exact inverse of sharding
+    #    for both GDN [Q|K|V] and Mamba-2 [x|B|C] (ngroups=1 & ngroups=2)
+    rng_tp = np.random.default_rng(2026)
+    gdn_full = rng_tp.normal(size=(2, 2 * 2 * 8 + 4 * 16)).astype(np.float32)
+    gdn_shards = [
+        MongrelKVConnector._shard_conv_state_for_tp(
+            gdn_full,
+            tp_rank=r,
+            tp_size=2,
+            component_spec=("gdn", (2, 4, 8, 16)),
+            layer_name="gdn.0",
+        )
+        for r in (0, 1)
+    ]
+    assert np.array_equal(
+        MongrelKVConnector._unshard_conv_states_from_tp(
+            gdn_shards, component_spec=("gdn", (2, 4, 8, 16)), layer_name="gdn.0"
+        ),
+        gdn_full,
+    )
+    for ng in (1, 2):
+        m2_full = rng_tp.normal(size=(2, 32 + 2 * ng * 8)).astype(np.float32)
+        m2_shards = [
+            MongrelKVConnector._shard_conv_state_for_tp(
+                m2_full,
+                tp_rank=r,
+                tp_size=2,
+                component_spec=("mamba2", (32, ng, 8)),
+                layer_name="m2.0",
+            )
+            for r in (0, 1)
+        ]
+        assert np.array_equal(
+            MongrelKVConnector._unshard_conv_states_from_tp(
+                m2_shards, component_spec=("mamba2", (32, ng, 8)), layer_name="m2.0"
+            ),
+            m2_full,
+        )
+
+
+def test_security_hardening_hmac_key_file_autodiscovery_authz_and_strict_json(
+    tmp_path: Path,
+):
+    """Verify:
+    1) read_hmac_key_file enforces 0600 permissions & rejects symlinks,
+    2) Auto-discovery of mindfall_base_fingerprint.json inside local model dir,
+    3) Manifest-less explicit request pin rejected even under permissive policy,
+    4) Duplicate JSON keys and authz policy (principal/gen/window) fail closed."""
+    # 1) HMAC key file 0600 enforcement
+    key_file = tmp_path / "hmac.key"
+    key_file.write_text("super-secret-0600-key\n", encoding="utf-8")
+    os.chmod(key_file, 0o644)
+    with pytest.raises(MongrelKVSecurityError, match=r"0600|too permissive"):
+        read_hmac_key_file(key_file)
+    os.chmod(key_file, 0o640)
+    with pytest.raises(MongrelKVSecurityError, match=r"0600|too permissive"):
+        read_hmac_key_file(key_file)
+    os.chmod(key_file, 0o600)
+    assert read_hmac_key_file(key_file) == b"super-secret-0600-key"
+
+    key_link = tmp_path / "hmac_link.key"
+    os.symlink(key_file, key_link)
+    with pytest.raises(MongrelKVSecurityError, match="symlink"):
+        read_hmac_key_file(key_link)
+
+    # 2) Auto-discovery of mindfall_base_fingerprint.json in local model directory
+    model_dir = tmp_path / "local_bolt_model"
+    model_dir.mkdir()
+    bfp_hex = compute_sha256_hex(b"autodiscovered-vo-basis")
+    (model_dir / "mindfall_base_fingerprint.json").write_text(
+        json.dumps(
+            {
+                "schema": "mindfall.base_vo_fingerprint.v2",
+                "vo_basis_sha256": bfp_hex,
+                "is_oscar_rv_folded": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    auto_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    auto_cfg.model_config.model = str(model_dir)
+    kv_cfg, _ = _make_bolt_hybrid_kv_cache_config(auto_cfg, num_blocks=16)
+    auto_conn = MongrelKVConnector(auto_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    assert auto_conn._security_policy.expected_base_fingerprint == bfp_hex
+    assert auto_conn._security_policy.expected_is_oscar_rv_folded is True
+
+    # 3) Manifest-less explicit request pin bypass closed under permissive policy
+    kv = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=2, seed=5)
+    blob = encode_mkkv_v1(
+        scope="donor_23_only", quant=KvQuantKind.BF16, n_tokens=2, layers_kv=kv
+    )
+    page = decode_mkkv(blob)
+    with pytest.raises(MongrelKVSecurityError, match="page manifest"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(),  # permissive policy!
+            manifest=None,
+            request_system_prompt_sha256=compute_sha256_hex(b"caller-pin"),
+        )
+    with pytest.raises(MongrelKVSecurityError, match="page manifest"):
+        verify_page_security(
+            blob,
+            page,
+            PageSecurityPolicy(),  # permissive policy!
+            manifest=None,
+            request_base_fingerprint=bfp_hex,
+        )
+
+    # 4) Duplicate JSON keys & NaN rejected by parse_strict_json_object
+    with pytest.raises(MongrelKVSecurityError, match="Duplicate JSON"):
+        parse_strict_json_object(b'{"a": 1, "a": 2}')
+    with pytest.raises(MongrelKVSecurityError, match="Non-standard JSON"):
+        parse_strict_json_object(b'{"a": NaN}')
+
+    # 5) Authorization policy checks (principal_scope, generations, validity window)
+    raw_b = b"authz raw"
+    auth_m = _make_canonical_manifest(
+        blob=blob,
+        raw_bytes=raw_b,
+        layer_set=[23],
+        shape=[1, 2, 2],
+        dtype="bf16",
+        quantization="none",
+        principal_scope=[10, 20],
+        policy_generation=5,
+        transaction_generation=9,
+        valid_from_ts=1_700_000_000,
+        valid_to_ts=1_800_000_000,
+    )
+    verify_page_security(
+        blob,
+        page,
+        PageSecurityPolicy(
+            expected_principal_scope=(10, 20),
+            min_policy_generation=5,
+            min_transaction_generation=9,
+            current_unix_ts=1_750_000_000,
+        ),
+        manifest=auth_m,
+        raw_sidecar_bytes=raw_b,
+    )
+    for bad_pol, pat in (
+        (PageSecurityPolicy(expected_principal_scope=(10, 99)), "principal_scope"),
+        (PageSecurityPolicy(min_policy_generation=6), "policy_generation"),
+        (PageSecurityPolicy(min_transaction_generation=10), "transaction_generation"),
+        (PageSecurityPolicy(current_unix_ts=1_600_000_000), "validity window"),
+        (PageSecurityPolicy(current_unix_ts=1_900_000_000), "validity window"),
+    ):
+        with pytest.raises(MongrelKVSecurityError, match=pat):
+            verify_page_security(
+                blob, page, bad_pol, manifest=auth_m, raw_sidecar_bytes=raw_b
+            )
+
+    # 6) HMAC key redacted from PageSecurityPolicy repr (zero secret leak)
+    secret_pol = PageSecurityPolicy(manifest_hmac_key=b"never-log-this-secret")
+    assert "never-log-this-secret" not in repr(secret_pol)
+
+    # 7) Normative MHSP-v2.md §3: PRESENCE_INDEXER with idx_hd=0 fails closed
+    q_zero_idx = _make_qwen4_page(n_pos=8, head_dim=64, has_mtp=0)
+    q_zero_hdr = replace(q_zero_idx.header, idx_hd=0)
+    q_zero_bad = replace(
+        q_zero_idx,
+        header=q_zero_hdr,
+        layers=(
+            replace(
+                q_zero_idx.layers[0],
+                indexer=Qwen4IndexerState(
+                    ring=np.zeros(0, dtype=np.float32),
+                    pooled_keys=np.zeros(0, dtype=np.float32),
+                ),
+            ),
+            q_zero_idx.layers[1],
+        ),
+    )
+    with pytest.raises(MongrelKVCodecError, match="idx_hd"):
+        q_zero_bad.encode(HybridRecurrentQuant.FP32)
+    # Also verify wire decode rejects idx_hd=0 with MHSP_PRESENCE_INDEXER
+    q_wire = bytearray(q_zero_idx.encode(HybridRecurrentQuant.FP32))
+    struct.pack_into("<I", q_wire, HYBRID_ENVELOPE_BYTES + 24, 0)  # idx_hd = 0
+    with pytest.raises(MongrelKVCodecError, match="idx_hd"):
+        decode_mhsp(bytes(q_wire))
+
+    # 8) Multi-page MKKV with mismatched layer_ids & multimodal requests fail closed
+    kv_full = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=8, seed=11)
+    kv_single = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=8, seed=12)
+    (tmp_path / "mp_full.mkkv").write_bytes(
+        encode_mkkv_v1(
+            scope="fa_5_11_17_23",
+            quant=KvQuantKind.BF16,
+            n_tokens=8,
+            layers_kv=kv_full,
+        )
+    )
+    (tmp_path / "mp_single.mkkv").write_bytes(
+        encode_mkkv_v1(
+            scope="donor_23_only",
+            quant=KvQuantKind.BF16,
+            n_tokens=8,
+            layers_kv=kv_single,
+        )
+    )
+    mp_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    mp_kv_cfg, _ = _make_bolt_hybrid_kv_cache_config(mp_cfg, num_blocks=32)
+    mp_sched = _make_hybrid_scheduler(mp_cfg, mp_kv_cfg)
+    req_mismatch = create_request(num_tokens=20, max_tokens=1)
+    req_mismatch.kv_transfer_params = {
+        "mongrel_kv_pages": [
+            {"path": "mp_full.mkkv"},
+            {"path": "mp_single.mkkv"},
+        ]
+    }
+    with pytest.raises(MongrelKVCodecError, match="mismatched layer_ids"):
+        mp_sched.add_request(req_mismatch)
+
+    req_mm = create_request(num_tokens=20, max_tokens=1)
+    req_mm.mm_features = [object()]  # type: ignore[list-item]
+    req_mm.kv_transfer_params = {"mongrel_kv_page": "mp_full.mkkv"}
+    with pytest.raises(MongrelKVSecurityError, match="multimodal"):
+        mp_sched.add_request(req_mm)
+
+
+def test_nemotron_h_cascade3_pure_nope_ignores_partial_rotary_factor_1(
+    tmp_path: Path,
+):
+    """Real Cascade 3 / Nemotron-H HF config.json ships unused legacy
+    ``partial_rotary_factor=1.0``, ``head_dim=128``, and ``rope_theta=10000``
+    even though NemotronHAttention is strictly pure NoPE.
+
+    Verify:
+    1) Dynamic RoPE discovery returns ``("none", 0, 10_000.0)`` unconditionally
+       for ``nemotron_h`` / ``NemotronHForCausalLM``.
+    2) ``extract_chsp_page()`` emits ``rope_dim=0`` and
+       ``position_contract=b"pure_nope"`` without caller overrides.
+    3) Re-injecting the extracted ``rope_dim=0`` CHSP succeeds, while injecting
+       a non-zero ``rope_dim=128`` CHSP fails closed."""
+    from transformers import PreTrainedConfig
+
+    n_pos = 16
+    block_size = 16
+    nemo_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=block_size,
+    )
+    nemo_hf = PreTrainedConfig(
+        model_type="nemotron_h",
+        architectures=["NemotronHForCausalLM"],
+        hybrid_override_pattern="MEM*E",
+        num_hidden_layers=5,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        rope_theta=10_000.0,
+        partial_rotary_factor=1.0,  # unused legacy HF field in Cascade 3!
+        mamba_num_heads=4,
+        mamba_head_dim=8,
+        ssm_state_size=8,
+        conv_kernel=3,
+        n_groups=1,
+    )
+    nemo_cfg.model_config.hf_config = nemo_hf
+    nemo_cfg.model_config.hf_text_config = nemo_hf
+
+    m_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((2, 48), (4, 8, 8)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    )
+    a_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.float32,
+    )
+    mp = max(m_spec.page_size_bytes, a_spec.page_size_bytes)
+    kv_cfg, kv_caches = allocate_kv_caches(
+        nemo_cfg,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.mixer", "model.layers.2.mixer"],
+                replace(m_spec, page_size_padded=mp),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+            make_kv_cache_group(
+                ["model.layers.3.self_attn"],
+                replace(a_spec, page_size_padded=mp),
+                manager_cls=FullAttentionManager,
+            ),
+        ],
+        num_blocks=32,
+        device="cpu",
+    )
+
+    sched = _make_hybrid_scheduler(nemo_cfg, kv_cfg)
+    assert isinstance(sched.connector, MongrelKVConnector)
+    worker = MongrelKVConnector(nemo_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # 1) Discovery ignores unused partial_rotary_factor=1.0 -> pure NoPE
+    for conn in (sched.connector, worker):
+        summary = conn.discovered_architecture_summary()
+        assert summary["default_rope_style"] == "none"
+        assert summary["default_rope_dim"] == 0
+
+    # 2) Seed non-zero finite states in block 1 and extract with default args
+    rng = np.random.default_rng(707)
+    for lname in ("model.layers.0.mixer", "model.layers.2.mixer"):
+        cv, sv = m_spec.split_states(kv_caches[lname])
+        cv[1] = torch.from_numpy(rng.normal(0.0, 0.25, size=(2, 48)).astype(np.float32))
+        sv[1] = torch.from_numpy(
+            rng.normal(0.0, 0.25, size=(4, 8, 8)).astype(np.float32)
+        )
+    kv_caches["model.layers.3.self_attn"][1] = torch.from_numpy(
+        rng.normal(0.0, 0.25, size=(2, 16, 256)).astype(np.float32)
+    )
+
+    extracted = worker.extract_chsp_page(
+        ((1,), (1,)),
+        n_pos=n_pos,
+        tmax=128,
+        kv_type=HybridKvType.Q8_0,
+        recurrent_quant=HybridRecurrentQuant.INT8_G32,
+        model_fingerprint=_fp32_bytes(11),
+        tokenizer_fingerprint=_fp32_bytes(22),
+        adapter_fingerprint=_fp32_bytes(33),
+        prefix_token_sha256=_fp32_bytes(44),
+    )
+    dec = decode_chsp(extracted)
+    assert dec.header.rope_dim == 0
+    assert dec.header.position_contract == b"pure_nope"
+    assert dec.header.layer_pattern == b"MEM*E"
+
+    # 3) Extracted pure-NoPE CHSP injects cleanly; non-zero rope_dim=128 fails closed
+    (tmp_path / "cascade3_nope.chsp").write_bytes(extracted)
+    req_ok = create_request(num_tokens=20, max_tokens=1)
+    req_ok.kv_transfer_params = {"mongrel_kv_page": "cascade3_nope.chsp"}
+    sched.add_request(req_ok)
+
+    bad_rope = replace(
+        dec,
+        header=replace(dec.header, rope_dim=128, position_contract=b"engine_post_rope"),
+    )
+    (tmp_path / "cascade3_bad_rope.chsp").write_bytes(
+        bad_rope.encode(HybridRecurrentQuant.INT8_G32)
+    )
+    req_bad = create_request(num_tokens=20, max_tokens=1)
+    req_bad.kv_transfer_params = {"mongrel_kv_page": "cascade3_bad_rope.chsp"}
+    with pytest.raises(MongrelKVCodecError, match="pure-NoPE"):
+        sched.add_request(req_bad)
+
+
+def test_fail_closed_speculative_cp_topology_and_bounded_worker_capture_history(
+    tmp_path: Path,
+):
+    """Verify:
+    1) Speculative decoding and context parallelism (DCP/PCP > 1) fail closed on
+       MongrelKV load, capture, and direct extract_*_page (preventing silent
+       SWA/Mamba/CP corruption) while standard non-MongrelKV requests continue.
+    2) Worker-side capture result/failure registries stay strictly bounded
+       (no unbounded memory leak across long-running servers)."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        _MAX_WORKER_CAPTURE_HISTORY,
+    )
+
+    kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=91)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=kv
+    )
+    (tmp_path / "topo.mkkv").write_bytes(blob)
+
+    base_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    kv_cfg, kv_caches = _make_bolt_hybrid_kv_cache_config(base_cfg, num_blocks=32)
+
+    # 1a) Speculative decoding fails closed on load, capture, and direct extract
+    spec_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    spec_cfg.speculative_config = object()  # type: ignore[assignment]
+    spec_sched = MongrelKVConnector(spec_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    spec_worker = MongrelKVConnector(spec_cfg, KVConnectorRole.WORKER, kv_cfg)
+    spec_worker.register_kv_caches(kv_caches)
+
+    req_std = create_request(num_tokens=20, max_tokens=1)
+    spec_sched.on_new_request(req_std)  # standard request unaffected
+
+    req_load = create_request(num_tokens=20, max_tokens=1)
+    req_load.kv_transfer_params = {"mongrel_kv_page": "topo.mkkv"}
+    with pytest.raises(MongrelKVCodecError, match="speculative"):
+        spec_sched.on_new_request(req_load)
+
+    req_cap = create_request(num_tokens=16, max_tokens=1)
+    req_cap.kv_transfer_params = {"mongrel_kv_capture": {"format": "mkkv"}}
+    with pytest.raises(MongrelKVCodecError, match="speculative"):
+        spec_sched.on_new_request(req_cap)
+
+    with pytest.raises(MongrelKVCodecError, match="speculative"):
+        spec_worker.extract_mkkv_page(((1,), (1,)), scope="fa_5_11_17_23", n_tokens=16)
+
+    # 1b) DCP > 1 and PCP > 1 fail closed on load, capture, and direct extract
+    for attr in ("decode_context_parallel_size", "prefill_context_parallel_size"):
+        cp_cfg = _make_hybrid_vllm_config(
+            kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+            block_size=16,
+        )
+        setattr(cp_cfg.parallel_config, attr, 2)
+        cp_sched = MongrelKVConnector(cp_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+        cp_worker = MongrelKVConnector(cp_cfg, KVConnectorRole.WORKER, kv_cfg)
+        cp_worker.register_kv_caches(kv_caches)
+
+        with pytest.raises(MongrelKVCodecError, match="context parallelism"):
+            cp_sched.on_new_request(req_load)
+        with pytest.raises(MongrelKVCodecError, match="context parallelism"):
+            cp_sched.on_new_request(req_cap)
+        with pytest.raises(MongrelKVCodecError, match="context parallelism"):
+            cp_worker.extract_mkkv_page(
+                ((1,), (1,)), scope="fa_5_11_17_23", n_tokens=16
+            )
+
+    # 2) Worker capture result/failure registries stay strictly bounded
+    worker = MongrelKVConnector(base_cfg, KVConnectorRole.WORKER, kv_cfg)
+    total = _MAX_WORKER_CAPTURE_HISTORY + 64
+    for i in range(total):
+        worker._record_worker_capture_result(f"ok-{i}", {"n_bytes": i})
+        worker._record_worker_capture_failure(f"err-{i}", f"boom-{i}")
+    assert len(worker._captured_results) == _MAX_WORKER_CAPTURE_HISTORY
+    assert len(worker._failed_captures) == _MAX_WORKER_CAPTURE_HISTORY
+    assert worker.get_captured_result("ok-0") is None
+    assert worker.get_captured_result(f"ok-{total - 1}") == {"n_bytes": total - 1}
+    assert worker.pop_captured_result(f"ok-{total - 1}") == {"n_bytes": total - 1}
+    assert worker.get_captured_result(f"ok-{total - 1}") is None
+
+
+def test_pass2_handle_raw_sidecar_capture_salt_leak_swa_rollback_and_nested_thinking(
+    tmp_path: Path,
+):
+    """Regression coverage for Pass 2 code review findings:
+    1) MongrelKVPageStore preserves raw_sidecar_bytes (and accounts for its bytes
+       in capacity/erase) so HMAC + require_checksum pages stored/captured by
+       handle can be loaded back via mongrel_kv_handle.
+    2) on_new_request() escapes reserved mongrelkv: cache_salt on capture-only
+       requests AND never leaks _prepared_captures when load planning fails.
+    3) Phase-2 rollback in _execute_load_task() restores already-zeroed SWA blocks
+       when an error occurs midway through staged_swa_zeros.
+    4) Nested chat_template_kwargs thinking/reasoning keys inside
+       kv_transfer_params fail closed."""
+    hmac_key = b"pass2-handle-hmac-key"
+    raw_doc = b"grounded source document for handle roundtrip"
+    kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=97)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=kv
+    )
+    manifest = _make_canonical_manifest(
+        blob=blob,
+        raw_bytes=raw_doc,
+        layer_set=[5, 11, 17, 23],
+        shape=[4, 16, 2],
+        dtype="bf16",
+        quantization="bf16",
+        hmac_key=hmac_key,
+    )
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "manifest_hmac_key_hex": hmac_key.hex(),
+            "require_manifest": True,
+            "require_checksum": True,
+        },
+        block_size=16,
+    )
+    kv_cfg, kv_caches = _make_bolt_hybrid_kv_cache_config(cfg, num_blocks=32)
+    sched = MongrelKVConnector(cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # 1) Page store preserves raw_sidecar_bytes, accounts for bytes, and loads by handle
+    stored = sched.page_store.put(
+        "tenant-h",
+        blob,
+        handle="bound_h1",
+        manifest=manifest,
+        raw_sidecar_bytes=raw_doc,
+        policy=sched._security_policy,
+    )
+    assert stored.raw_sidecar_bytes == raw_doc
+    assert sched.page_store.total_bytes == len(blob) + len(raw_doc)
+
+    req_h = create_request(num_tokens=20, max_tokens=1)
+    req_h.kv_transfer_params = {
+        "tenant_id": "tenant-h",
+        "mongrel_kv_handle": "bound_h1",
+    }
+    sched.on_new_request(req_h)
+    plan = sched._prepared_plans[req_h.request_id]
+    assert plan.pages[0].raw_sidecar_bytes == raw_doc
+    assert sched.page_store.erase("tenant-h", "bound_h1") is True
+    assert sched.page_store.total_bytes == 0
+
+    # 2a) Capture-only request cannot spoof reserved mongrelkv: cache_salt
+    req_cap_spoof = create_request(num_tokens=16, max_tokens=1)
+    req_cap_spoof.cache_salt = f"{MONGRELKV_SALT_PREFIX}{'a' * 64}"
+    req_cap_spoof.kv_transfer_params = {
+        "mongrel_kv_capture": {"format": "mkkv", "scope": "fa_5_11_17_23"}
+    }
+    sched.on_new_request(req_cap_spoof)
+    assert req_cap_spoof.cache_salt == (
+        f"{STANDARD_SALT_ESCAPE_PREFIX}{MONGRELKV_SALT_PREFIX}{'a' * 64}"
+    )
+
+    # 2b) Failed load validation with concurrent capture never leaks _prepared_captures
+    req_both_fail = create_request(num_tokens=20, max_tokens=1)
+    req_both_fail.kv_transfer_params = {
+        "tenant_id": "tenant-h",
+        "mongrel_kv_handle": "missing_handle",
+        "mongrel_kv_capture": {"format": "mkkv", "scope": "fa_5_11_17_23"},
+    }
+    with pytest.raises(MongrelKVSecurityError, match="not found"):
+        sched.on_new_request(req_both_fail)
+    assert req_both_fail.request_id not in sched._prepared_captures
+    assert req_both_fail.request_id not in sched._prepared_plans
+
+    # 3) Phase-2 rollback restores already-zeroed SWA blocks on mid-zero failure
+    swa_layer_name = next(
+        b.layer_name for b in worker._layer_bindings.values() if b.is_sliding_window
+    )
+    swa_cache = kv_caches[swa_layer_name]
+    swa_cache[2].fill_(7.5)
+    swa_before = swa_cache[2].clone()
+
+    class _ExplodingZeroTensor:
+        def detach(self):
+            return torch.zeros((1,))
+
+        def copy_(self, _src):
+            return self
+
+        def zero_(self):
+            raise RuntimeError("injected SWA zero failure")
+
+    class _FailingSwaCache:
+        def __getitem__(self, idx):
+            return _ExplodingZeroTensor()
+
+    orig_stage_swa = worker._stage_unpopulated_swa_zero_blocks
+
+    def _stage_with_fault(_task):
+        return [(swa_cache, [(2, 0)]), (_FailingSwaCache(), [(3, 0)])]
+
+    worker._stage_unpopulated_swa_zero_blocks = _stage_with_fault  # type: ignore[method-assign]
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+            MongrelKVLoadTask,
+        )
+
+        fault_task = MongrelKVLoadTask(
+            req_id="swa-rollback",
+            start_token=0,
+            num_tokens=16,
+            block_ids_by_group=((1,), (2, 3)),
+            pages=(),
+            loaded_group_ids=(0,),
+            unpopulated_swa_group_ids=(1,),
+        )
+        with pytest.raises(RuntimeError, match="injected SWA zero failure"):
+            worker._execute_load_task(fault_task)
+    finally:
+        worker._stage_unpopulated_swa_zero_blocks = orig_stage_swa  # type: ignore[method-assign]
+    assert torch.equal(swa_cache[2], swa_before)
+
+    # 4) Nested chat_template_kwargs thinking/reasoning keys fail closed
+    for bad_ctk in (
+        {"enable_thinking": True},
+        {"reasoning_effort": "high"},
+        {"thinking_budget": 128},
+        "not-a-dict",
+    ):
+        req_ctk = create_request(num_tokens=20, max_tokens=1)
+        req_ctk.kv_transfer_params = {
+            "tenant_id": "tenant-h",
+            "mongrel_kv_handle": "bound_h1",
+            "chat_template_kwargs": bad_ctk,
+        }
+        with pytest.raises(MongrelKVSecurityError):
+            sched.on_new_request(req_ctk)

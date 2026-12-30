@@ -543,6 +543,8 @@ def build_attn_metadata(
     req_idx: np.ndarray | None = None,
     spec_tree_parents: torch.Tensor | None = None,
     pcp_partitioned: bool = False,
+    group_seq_lens: Mapping[int, tuple[torch.Tensor, torch.Tensor | None, int]]
+    | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -595,12 +597,18 @@ def build_attn_metadata(
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
             )
+        if group_seq_lens is not None and i in group_seq_lens:
+            g_seq_lens, g_seq_lens_cpu_ub, g_max_seq_len = group_seq_lens[i]
+        else:
+            g_seq_lens = seq_lens
+            g_seq_lens_cpu_ub = seq_lens_cpu_upper_bound
+            g_max_seq_len = max_seq_len
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
-            seq_lens=seq_lens,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            max_seq_len=max_seq_len,
+            seq_lens=g_seq_lens,
+            seq_lens_cpu_upper_bound=g_seq_lens_cpu_ub,
+            max_seq_len=g_max_seq_len,
             num_reqs=num_reqs,
             num_actual_tokens=num_tokens,
             max_query_len=max_query_len,

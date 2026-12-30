@@ -295,3 +295,9 @@ KVConnectorFactory.register_connector(
     "vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector",
     "HF3FSKVConnector",
 )
+
+KVConnectorFactory.register_connector(
+    "MongrelKVConnector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector",
+    "MongrelKVConnector",
+)

@@ -228,6 +228,11 @@ class Request:
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
 
+        # Per-KV-cache-group unpopulated prefix token count skipped by sparse
+        # KV connectors (e.g. MongrelKV global-only pages leaving SWA groups
+        # unpopulated): group_id -> skipped_tokens. None when unused.
+        self.sparse_kv_group_skips: dict[int, int] | None = None
+
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted
         self.num_nans_in_logits = 0
