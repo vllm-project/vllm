@@ -5,7 +5,7 @@
 `RDNA3Mxfp4Experts` (the `Mxfp4MoeBackend.RDNA3_MXFP4` kernel) picks a GEMM
 tile from expected occupancy: a WMMA tile (32/64) once experts average several
 rows each, else a scalar tile (1/4). The `moe_mxfp4_gemm_rdna3` kernel only
-instantiates tiles {1,2,4,8,32,64}, so the selector must never return anything
+instantiates tiles {1,4,32,64}, so the selector must never return anything
 else. Pure-Python (no
 GPU), so this runs on any CI host.
 
@@ -39,7 +39,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 
-SUPPORTED_TILES = {1, 2, 4, 8, 32, 64}  # moe_mxfp4_gemm_rdna3 instantiations
+SUPPORTED_TILES = {1, 4, 32, 64}  # moe_mxfp4_gemm_rdna3 instantiations
 BATCH_SIZES = [1, 2, 3, 4, 8, 15, 16, 17, 32, 64, 256, 512, 4096]
 TOP_KS = [1, 2, 4, 8]
 NUM_EXPERTS = [8, 32, 128, 256]

@@ -26,7 +26,6 @@
   #define __HIP__RDNA3__
 #endif
 
-#define MOE_MXFP4_BLOCK_KN 256
 #define MOE_MXFP4_THREADS 256
 
 namespace vllm {
@@ -37,17 +36,6 @@ using bf162_t = __hip_bfloat162;
 using mxfp4_rdna3::dequant_mxfp4_8_f32;
 
 #if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
-
-template <typename T>
-__device__ __forceinline__ T tzero();
-template <>
-__device__ __forceinline__ half tzero<half>() {
-  return __float2half_rn(0.0f);
-}
-template <>
-__device__ __forceinline__ bf16_t tzero<bf16_t>() {
-  return __float2bfloat16(0.0f);
-}
 
 __device__ __forceinline__ float mxfp4_to_f(half v) { return __half2float(v); }
 __device__ __forceinline__ float mxfp4_to_f(bf16_t v) {
@@ -124,151 +112,6 @@ __device__ __forceinline__ TO wmoe_bitcast(FROM x) {
   return r;
 }
 
-template <typename T, int BLOCK_SIZE_M>
-__global__ void moe_gemm_mxfp4_kernel_rdna3(
-    const T* __restrict__ a, T* __restrict__ c,
-    const uint32_t* __restrict__ b_q_weight,
-    const uint8_t* __restrict__ b_scales_e8m0,
-    const float* __restrict__ topk_weights,
-    const int32_t* __restrict__ sorted_token_ids,
-    const int32_t* __restrict__ expert_ids,
-    const int32_t* __restrict__ num_tokens_post_padded, const int size_m,
-    const int size_n, const int size_k, const int groups, const int top_k,
-    const int expert_weight_stride, const int expert_scales_stride,
-    const bool mul_topk_weight, const int output_topk) {
-  const int t = threadIdx.x;
-  const int token_block = blockIdx.x;
-  const int offset_n = blockIdx.y * MOE_MXFP4_BLOCK_KN * 4;
-  const int offset_k = blockIdx.z * MOE_MXFP4_BLOCK_KN;
-  const int end_k = min(offset_k + MOE_MXFP4_BLOCK_KN, size_k);
-  const int n = offset_n + t * 4;
-
-  if (token_block * BLOCK_SIZE_M >= num_tokens_post_padded[0]) return;
-  const int expert_id = expert_ids[token_block];
-  if (expert_id == -1) return;
-
-  const uint32_t* expert_weights =
-      b_q_weight + (int64_t)expert_id * expert_weight_stride;
-  const uint8_t* expert_scales =
-      b_scales_e8m0 + (int64_t)expert_id * expert_scales_stride;
-
-  constexpr int LDS_PAD = 8;
-  __shared__ T block_a[BLOCK_SIZE_M][MOE_MXFP4_BLOCK_KN + LDS_PAD];
-  static_assert(MOE_MXFP4_BLOCK_KN == MOE_MXFP4_THREADS,
-                "BLOCK_KN must equal THREADS");
-  const int offset_m_base = token_block * BLOCK_SIZE_M;
-
-  // E2M1 signed-magnitude LUT (exact fp32): one lookup replaces the per-nibble
-  // bit decode; the E8M0 scale folds in once per group as a multiply. The
-  // decode is compute-bound on gfx1100 (~2.8x over the arithmetic decode).
-  __shared__ float w_lut[16];
-  if (t < 16) {
-    const float mag[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-    w_lut[t] = (t & 0x8 ? -1.f : 1.f) * mag[t & 0x7];
-  }
-
-  // Stage activations into LDS via the routing table.
-  if (offset_k + t < end_k) {
-  #pragma unroll
-    for (int m = 0; m < BLOCK_SIZE_M; ++m) {
-      int32_t token_id = sorted_token_ids[offset_m_base + m];
-      int token_row = token_id / top_k;
-      block_a[m][t] = (token_row < size_m)
-                          ? a[(int64_t)token_row * size_k + offset_k + t]
-                          : tzero<T>();
-    }
-  }
-  __syncthreads();
-  if (n >= size_n) return;
-
-  const int groupsize = size_k / groups;  // == 32 for MXFP4
-  int group = offset_k / groupsize;
-  int nextgroup = (group + 1) * groupsize;
-
-  int qk = offset_k / 8;
-  const uint32_t* b_ptr = expert_weights + qk * size_n + n;
-
-  // Per-group E8M0 scale as a pure bit construct: 2^(s8-127) is the fp32 whose
-  // exponent field is s8 (IEEE bias 127), i.e. uint_as_float(s8 << 23).
-  float gscale[4];
-  auto refresh = [&](int g) {
-    const uint8_t* sc = expert_scales + (int64_t)g * size_n;
-  #pragma unroll
-    for (int col = 0; col < 4; ++col)
-      gscale[col] = __uint_as_float((uint32_t)sc[n + col] << 23);
-  };
-  refresh(group);
-
-  float block_c[BLOCK_SIZE_M][4];
-  #pragma unroll
-  for (int m = 0; m < BLOCK_SIZE_M; ++m)
-  #pragma unroll
-    for (int col = 0; col < 4; ++col) block_c[m][col] = 0.0f;
-
-  int k = offset_k;
-  while (k < end_k) {
-    if (k == nextgroup) {
-      group++;
-      nextgroup += groupsize;
-      refresh(group);
-    }
-    int4 b_w[4];
-  #pragma unroll
-    for (int j = 0; j < 4; ++j) b_w[j] = *(const int4*)(b_ptr + j * size_n);
-    b_ptr += 4 * size_n;
-
-  #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int a_off = (k - offset_k) + 8 * j;
-      uint32_t wcol[4];
-      __builtin_memcpy(wcol, &b_w[j], sizeof(int4));
-  #pragma unroll
-      for (int col = 0; col < 4; ++col) {
-        const uint32_t qa = wcol[col];
-  #pragma unroll
-        for (int m = 0; m < BLOCK_SIZE_M; ++m) {
-          const T* ap = &block_a[m][a_off];
-          float s = 0.0f;
-  #pragma unroll
-          for (int i = 0; i < 8; ++i)
-            s += w_lut[(qa >> (4 * i)) & 0xFu] * mxfp4_to_f(ap[i]);
-          block_c[m][col] += gscale[col] * s;
-        }
-      }
-    }
-    k += 32;
-  }
-
-  // Epilogue: topk weight + atomic-add (with optional output_topk reduction).
-  #pragma unroll
-  for (int m = 0; m < BLOCK_SIZE_M; ++m) {
-    int32_t token_id = sorted_token_ids[offset_m_base + m];
-    if (token_id / top_k >= size_m) continue;
-    if (mul_topk_weight && topk_weights != nullptr) {
-      float tw = topk_weights[token_id];
-  #pragma unroll
-      for (int j = 0; j < 4; ++j) block_c[m][j] *= tw;
-    }
-    int64_t out_row = (output_topk > 0) ? (int64_t)(token_id / output_topk)
-                                        : (int64_t)token_id;
-    T* out = c + out_row * size_n + n;
-    if constexpr (std::is_same<T, half>::value) {
-      half2 r01 = __halves2half2(__float2half_rn(block_c[m][0]),
-                                 __float2half_rn(block_c[m][1]));
-      half2 r23 = __halves2half2(__float2half_rn(block_c[m][2]),
-                                 __float2half_rn(block_c[m][3]));
-      atomic_add_pk4(out, r01, r23);
-    } else {
-      bf162_t r01, r23;
-      r01.x = __float2bfloat16(block_c[m][0]);
-      r01.y = __float2bfloat16(block_c[m][1]);
-      r23.x = __float2bfloat16(block_c[m][2]);
-      r23.y = __float2bfloat16(block_c[m][3]);
-      atomic_add_pk4(out, r01, r23);
-    }
-  }
-}
-
 template <typename T>
 struct PairOfT;
 template <>
@@ -284,7 +127,7 @@ using PairOf = typename PairOfT<T>::type;
 
 // ---------------------------------------------------------------------------
 // WMMA path for batches that give each expert tens of rows (BLOCK_SIZE_M 32 /
-// 64): the scalar kernel above re-decodes the weights for every few tokens. A
+// 64): the scalar kernel re-decodes the weights for every few tokens. A
 // block of WM x WN waves owns a BM x BN tile, so each weight is decoded once
 // per BM tokens. K advances one 32-wide E8M0 group per step: A and the decoded
 // weights go through LDS, with the next group's global loads issued before the
@@ -368,6 +211,136 @@ __device__ __forceinline__ uint2 pack4<bf16_t>(float a, float b, float c,
   u.x = wmoe_bitcast<bf162_t, uint32_t>(p);
   u.y = wmoe_bitcast<bf162_t, uint32_t>(q);
   return u;
+}
+
+// Scalar path for small token blocks. The 256 threads are 256/KS column
+// groups (4 columns each) x KS K slices; slices take interleaved 32-wide
+// groups and are summed in fp32 through LDS, so the whole K reduction stays
+// in fp32 inside the block.
+template <typename T, int BLOCK_SIZE_M, int KS>
+__global__ void __launch_bounds__(MOE_MXFP4_THREADS)
+    moe_gemm_mxfp4_kernel_rdna3(
+        const T* __restrict__ a, T* __restrict__ c,
+        const uint32_t* __restrict__ b_q_weight,
+        const uint8_t* __restrict__ b_scales_e8m0,
+        const float* __restrict__ topk_weights,
+        const int32_t* __restrict__ sorted_token_ids,
+        const int32_t* __restrict__ expert_ids,
+        const int32_t* __restrict__ num_tokens_post_padded, const int size_m,
+        const int size_n, const int size_k, const int groups, const int top_k,
+        const int expert_weight_stride, const int expert_scales_stride,
+        const bool mul_topk_weight, const int output_topk) {
+  constexpr int CG = MOE_MXFP4_THREADS / KS, BN = CG * 4;
+  const int t = threadIdx.x;
+  const int cg = t % CG;
+  const int ks = t / CG;
+  const int offset_m_base = blockIdx.x * BLOCK_SIZE_M;
+  if (offset_m_base >= num_tokens_post_padded[0]) return;
+  const int expert_id = expert_ids[blockIdx.x];
+  if (expert_id == -1) return;
+  const uint32_t* w_e = b_q_weight + (int64_t)expert_id * expert_weight_stride;
+  const uint8_t* s_e =
+      b_scales_e8m0 + (int64_t)expert_id * expert_scales_stride;
+  const int n = blockIdx.y * BN + cg * 4;
+  const bool active = n < size_n;
+
+  // E2M1 signed-magnitude LUT (exact fp32): one lookup replaces the per-nibble
+  // bit decode; the E8M0 scale folds in once per group as a multiply.
+  __shared__ float w_lut[16];
+  __shared__ int32_t s_row[BLOCK_SIZE_M];
+  __shared__ float red[KS][BLOCK_SIZE_M][BN];
+  if (t < 16) {
+    const float mag[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    w_lut[t] = (t & 0x8 ? -1.f : 1.f) * mag[t & 0x7];
+  }
+  if (t < BLOCK_SIZE_M) {
+    const int row = sorted_token_ids[offset_m_base + t] / top_k;
+    s_row[t] = row < size_m ? row : -1;
+  }
+  __syncthreads();
+
+  float acc[BLOCK_SIZE_M][4];
+  #pragma unroll
+  for (int m = 0; m < BLOCK_SIZE_M; ++m)
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) acc[m][j] = 0.f;
+
+  for (int g = ks; active && g < groups; g += KS) {
+    // 2^(s8-127) is the fp32 whose exponent field is s8.
+    float gs[4];
+    const uint8_t* sp = s_e + (int64_t)g * size_n + n;
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) gs[j] = __uint_as_float((uint32_t)sp[j] << 23);
+    const uint32_t* bp = w_e + (int64_t)g * 4 * size_n + n;
+    float part[BLOCK_SIZE_M][4];
+  #pragma unroll
+    for (int m = 0; m < BLOCK_SIZE_M; ++m)
+  #pragma unroll
+      for (int j = 0; j < 4; ++j) part[m][j] = 0.f;
+    // Rolled: unrolling keeps every row's A for the whole group live and
+    // spills at BLOCK_SIZE_M 4.
+  #pragma unroll 1
+    for (int q = 0; q < 4; ++q) {
+      const int4 bw = *(const int4*)(bp + q * size_n);
+      T av[BLOCK_SIZE_M][8];
+  #pragma unroll
+      for (int m = 0; m < BLOCK_SIZE_M; ++m) {
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (s_row[m] >= 0)
+          v = *reinterpret_cast<const uint4*>(a + (int64_t)s_row[m] * size_k +
+                                              g * 32 + 8 * q);
+        __builtin_memcpy(av[m], &v, sizeof(v));
+      }
+      uint32_t wcol[4];
+      __builtin_memcpy(wcol, &bw, sizeof(bw));
+  #pragma unroll
+      for (int j = 0; j < 4; ++j)
+  #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float w = w_lut[(wcol[j] >> (4 * i)) & 0xFu];
+  #pragma unroll
+          for (int m = 0; m < BLOCK_SIZE_M; ++m)
+            part[m][j] += w * mxfp4_to_f(av[m][i]);
+        }
+    }
+  #pragma unroll
+    for (int m = 0; m < BLOCK_SIZE_M; ++m)
+  #pragma unroll
+      for (int j = 0; j < 4; ++j) acc[m][j] += gs[j] * part[m][j];
+  }
+
+  #pragma unroll
+  for (int m = 0; m < BLOCK_SIZE_M; ++m)
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) red[ks][m][cg * 4 + j] = acc[m][j];
+  __syncthreads();
+
+  for (int o = t; o < BLOCK_SIZE_M * CG; o += MOE_MXFP4_THREADS) {
+    const int m = o / CG;
+    const int col = (o % CG) * 4;
+    const int nn = blockIdx.y * BN + col;
+    const int32_t token_id = sorted_token_ids[offset_m_base + m];
+    if (nn >= size_n || token_id / top_k >= size_m) continue;
+    float v[4];
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float s = 0.f;
+  #pragma unroll
+      for (int w = 0; w < KS; ++w) s += red[w][m][col + j];
+      v[j] = s;
+    }
+    const float tw = (mul_topk_weight && topk_weights != nullptr)
+                         ? topk_weights[token_id]
+                         : 1.f;
+    const uint2 u = pack4<T>(v[0] * tw, v[1] * tw, v[2] * tw, v[3] * tw);
+    if (output_topk > 0) {
+      T* dst = c + (int64_t)(token_id / output_topk) * size_n + nn;
+      atomic_add_pk4(dst, wmoe_bitcast<uint32_t, PairOf<T>>(u.x),
+                     wmoe_bitcast<uint32_t, PairOf<T>>(u.y));
+    } else {
+      *reinterpret_cast<uint2*>(c + (int64_t)token_id * size_n + nn) = u;
+    }
+  }
 }
 
 template <typename T, int BM, int BN, int WM, int WN>
@@ -582,7 +555,7 @@ __global__ void moe_gemm_mxfp4_tiled_rdna3(
     const T*, T*, const uint32_t*, const uint8_t*, const float*, const int32_t*,
     const int32_t*, const int32_t*, const int, const int, const int, const int,
     const int, const int, const bool, const int, const T*) {}
-template <typename T, int BLOCK_SIZE_M>
+template <typename T, int BLOCK_SIZE_M, int KS>
 __global__ void moe_gemm_mxfp4_kernel_rdna3(
     const T*, T*, const uint32_t*, const uint8_t*, const float*, const int32_t*,
     const int32_t*, const int32_t*, const int, const int, const int, const int,
@@ -608,6 +581,8 @@ void launch_moe_gemm_mxfp4_tiled(
           output_topk, bias);
 }
 
+// K slices per block: more of them when there are few token blocks to fill
+// the GPU with.
 template <typename T, int BLOCK_SIZE_M>
 void launch_moe_gemm_mxfp4(
     const T* a, T* c, const uint32_t* b_q_weight, const uint8_t* b_scales_e8m0,
@@ -616,14 +591,21 @@ void launch_moe_gemm_mxfp4(
     int num_token_blocks, int size_m, int size_n, int size_k, int groups,
     int top_k, int expert_weight_stride, int expert_scales_stride,
     bool mul_topk_weight, int output_topk, cudaStream_t stream) {
-  dim3 block(MOE_MXFP4_THREADS);
-  dim3 grid(num_token_blocks,
-            (size_n + MOE_MXFP4_BLOCK_KN * 4 - 1) / (MOE_MXFP4_BLOCK_KN * 4),
-            (size_k + MOE_MXFP4_BLOCK_KN - 1) / MOE_MXFP4_BLOCK_KN);
-  moe_gemm_mxfp4_kernel_rdna3<T, BLOCK_SIZE_M><<<grid, block, 0, stream>>>(
-      a, c, b_q_weight, b_scales_e8m0, topk_weights, sorted_token_ids,
-      expert_ids, num_tokens_post_padded, size_m, size_n, size_k, groups, top_k,
-      expert_weight_stride, expert_scales_stride, mul_topk_weight, output_topk);
+  auto go = [&](auto ks) {
+    constexpr int KS = decltype(ks)::value;
+    constexpr int BN = MOE_MXFP4_THREADS / KS * 4;
+    dim3 grid(num_token_blocks, (size_n + BN - 1) / BN);
+    moe_gemm_mxfp4_kernel_rdna3<T, BLOCK_SIZE_M, KS>
+        <<<grid, MOE_MXFP4_THREADS, 0, stream>>>(
+            a, c, b_q_weight, b_scales_e8m0, topk_weights, sorted_token_ids,
+            expert_ids, num_tokens_post_padded, size_m, size_n, size_k, groups,
+            top_k, expert_weight_stride, expert_scales_stride, mul_topk_weight,
+            output_topk);
+  };
+  if (size_m * top_k <= 16)
+    go(std::integral_constant<int, 16>{});
+  else
+    go(std::integral_constant<int, 8>{});
 }
 
 template <typename T>
@@ -648,14 +630,8 @@ void dispatch_moe_gemm_mxfp4(
     case 1:
       L(std::integral_constant<int, 1>{});
       break;
-    case 2:
-      L(std::integral_constant<int, 2>{});
-      break;
     case 4:
       L(std::integral_constant<int, 4>{});
-      break;
-    case 8:
-      L(std::integral_constant<int, 8>{});
       break;
     case 32:
       launch_moe_gemm_mxfp4_tiled<T, 32, 64, 2, 2>(
@@ -672,8 +648,8 @@ void dispatch_moe_gemm_mxfp4(
           mul_topk_weight, output_topk, bias, stream);
       break;
     default:
-      STD_TORCH_CHECK(
-          false, "moe_mxfp4_gemm_rdna3: block_size_m must be 1/2/4/8/32/64");
+      STD_TORCH_CHECK(false,
+                      "moe_mxfp4_gemm_rdna3: block_size_m must be 1/4/32/64");
   }
 }
 
@@ -746,6 +722,9 @@ void moe_mxfp4_gemm_rdna3(torch::stable::Tensor a, torch::stable::Tensor c,
   int expert_weight_stride = (int)(b_q_weight.size(1) * b_q_weight.size(2));
   int expert_scales_stride =
       (int)(b_scales_e8m0.size(1) * b_scales_e8m0.size(2));
+  STD_TORCH_CHECK(size_k == groups * 32, "K must be a multiple of 32");
+  STD_TORCH_CHECK((uintptr_t)a.const_data_ptr() % 16 == 0,
+                  "a must be 16-byte aligned");
   int num_token_blocks = (int)(sorted_token_ids.size(0) / block_size_m);
   STD_TORCH_CHECK(expert_ids.size(0) >= num_token_blocks,
                   "expert_ids must have one entry per token block");

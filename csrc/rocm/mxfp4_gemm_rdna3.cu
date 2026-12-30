@@ -671,11 +671,13 @@ __device__ __forceinline__ float mxfp4_to_f(bf16_t v) {
 }
 
 template <typename T, int M_COUNT>
-__global__ void gemm_mxfp4_scalar_rdna3(
-    const T* __restrict__ a, const uint32_t* __restrict__ b_q,
-    const uint8_t* __restrict__ b_scales_e8m0, T* __restrict__ c,
-    float* __restrict__ c32, const int size_m, const int size_n,
-    const int size_k, const int groups) {
+__global__ void __launch_bounds__(MXFP4_THREADS)
+    gemm_mxfp4_scalar_rdna3(const T* __restrict__ a,
+                            const uint32_t* __restrict__ b_q,
+                            const uint8_t* __restrict__ b_scales_e8m0,
+                            T* __restrict__ c, float* __restrict__ c32,
+                            const int size_m, const int size_n,
+                            const int size_k, const int groups) {
   const int t = threadIdx.x;
   const int offset_n = blockIdx.x * MXFP4_BLOCK_KN * 4;
   const int offset_m = blockIdx.y * M_COUNT;

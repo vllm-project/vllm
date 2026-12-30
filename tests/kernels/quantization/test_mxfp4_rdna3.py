@@ -33,6 +33,9 @@ from vllm.model_executor.layers.fused_moe.experts.rdna3_mxfp4_moe import (  # no
 from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
     FusedMoEKernel,
 )
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (  # noqa: E402
+    moe_align_block_size,
+)
 from vllm.platforms.rocm import on_gfx1100  # noqa: E402
 
 E2M1_MAG = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
@@ -211,6 +214,7 @@ def _make_mxfp4_moe(E, K, N, top_k, activation, with_bias, dtype, dev):
     return experts, b_q13, b_q2, reference
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("M", [1, 3, 16, 64, 256])
 @pytest.mark.parametrize(
     "activation, with_bias",
@@ -222,10 +226,10 @@ def _make_mxfp4_moe(E, K, N, top_k, activation, with_bias, dtype, dev):
         (MoEActivation.SWIGLUOAI, True),
     ],
 )
-def test_rdna3_mxfp4_experts_match_dequant_reference(M, activation, with_bias):
-    """`RDNA3Mxfp4Experts.apply` against a dequantize-then-matmul MoE."""
-    E, K, N, top_k = 8, 256, 128, 4
-    dtype = torch.bfloat16
+def test_rdna3_mxfp4_experts_match_dequant_reference(M, activation, with_bias, dtype):
+    """`RDNA3Mxfp4Experts.apply` against a dequantize-then-matmul MoE, with K
+    and N past one 256-wide tile in both GEMMs."""
+    E, K, N, top_k = 8, 1024, 512, 4
     dev = "cuda"
     torch.manual_seed(0)
     experts, b_q13, b_q2, reference = _make_mxfp4_moe(
@@ -261,6 +265,39 @@ def test_rdna3_mxfp4_experts_match_dequant_reference(M, activation, with_bias):
 
     rel = (out.float() - ref).norm() / ref.norm()
     assert rel < 2e-2, f"relative L2 error {rel:.4f}"
+
+
+@pytest.mark.parametrize("block_size_m", [1, 4, 32])
+def test_moe_mxfp4_gemm_partial_sums_cancel_fp16(block_size_m):
+    """MoE counterpart of the dense cancellation test: each half of K sums past
+    the fp16 range while the full sum is 0."""
+    dev = "cuda"
+    M, N, K = 64, 128, 512
+    w_packed = torch.full((1, N, K // 2), 0x22, dtype=torch.uint8, device=dev)
+    w_packed[:, :, K // 4 :] = 0xAA
+    scale_e8m0 = torch.full((1, N, K // 32), 127, dtype=torch.uint8, device=dev)
+    b_q, b_scale = repack_experts_rdna3(w_packed, scale_e8m0, deinterleave=False)
+    x = torch.full((M, K), 256.0, dtype=torch.float16, device=dev)
+    topk_ids = torch.zeros(M, 1, dtype=torch.int32, device=dev)
+    sti, eid, ntp = moe_align_block_size(topk_ids, block_size_m, 1)
+
+    out = torch.zeros(M, N, dtype=torch.float16, device=dev)
+    torch.ops._rocm_C.moe_mxfp4_gemm_rdna3(
+        x,
+        out,
+        b_q,
+        b_scale,
+        torch.empty(0, device=dev),
+        sti,
+        eid,
+        ntp,
+        1,
+        block_size_m,
+        False,
+        0,
+        None,
+    )
+    torch.testing.assert_close(out, torch.zeros_like(out), atol=1e-3, rtol=0)
 
 
 @pytest.mark.parametrize("M", [1, 64])
