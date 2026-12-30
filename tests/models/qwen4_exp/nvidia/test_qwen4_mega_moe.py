@@ -405,6 +405,27 @@ _EXTERNAL_LB = {
 _EXTERNAL_LAUNCHER = {"distributed_executor_backend": "external_launcher"}
 _LOCALITY_DOMAINS = {"env": {"VLLM_USE_LOCALITY_DOMAINS": "1"}}
 _W4A16 = _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "W4A16_NVFP4"))
+# Quark's NVFP4 W4A4 has ModelOpt's quant keys but not its experts method.
+_QUARK_NVFP4 = _quantization(
+    {
+        "quant_method": "quark",
+        "export": {"pack_method": "reorder", "kv_cache_group": []},
+        "global_quant_config": {
+            name: [
+                {
+                    "dtype": "fp4",
+                    "qscheme": "per_group",
+                    "group_size": 16,
+                    "is_dynamic": dynamic,
+                },
+                {"dtype": "fp8_e4m3", "qscheme": "per_tensor", "is_dynamic": False},
+            ]
+            for name, dynamic in (("weight", False), ("input_tensors", True))
+        },
+        "layer_quant_config": {},
+        "exclude": [],
+    }
+)
 _CHECKPOINT = {"enable_sleep_mode": True, "checkpoint_prepare_on_startup": True}
 
 
@@ -423,6 +444,7 @@ _CHECKPOINT = {"enable_sleep_mode": True, "checkpoint_prepare_on_startup": True}
         ({"other_model": True}, ("model architecture ['Qwen3MoeForCausalLM']",)),
         (_text_config(hidden_size=4096), ("hidden size 4096",)),
         (_W4A16, ("routed experts run as nvfp4/None",)),
+        (_QUARK_NVFP4, ("routed experts quantized by quark",)),
         (
             _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "FP8")),
             ("routed experts: Cannot determine the checkpoint format",),

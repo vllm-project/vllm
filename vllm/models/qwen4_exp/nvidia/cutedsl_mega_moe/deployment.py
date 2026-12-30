@@ -49,6 +49,10 @@ def _routed_experts_quant_reason(vllm_config: "VllmConfig") -> str | None:
     """How the routed experts of the target model run, if not as ModelOpt
     NVFP4 W4A4, or None."""
     from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+        ModelOptNvFp4Config,
+    )
     from vllm.model_executor.layers.quantization.utils.config_utils import (
         get_effective_quant_keys,
     )
@@ -64,6 +68,13 @@ def _routed_experts_quant_reason(vllm_config: "VllmConfig") -> str | None:
     )
     if quant_config is None:
         return "unquantized routed experts (needs ModelOpt NVFP4 W4A4)"
+    if not isinstance(
+        quant_config, (ModelOptNvFp4Config, ModelOptMixedPrecisionConfig)
+    ):
+        return (
+            f"routed experts quantized by {quant_config.get_name()} "
+            "(needs ModelOpt NVFP4 W4A4)"
+        )
     model_cls, architecture = get_model_architecture(model_config)
     configure_quant_config(quant_config, model_cls)
     # Qwen4ExpForConditionalGeneration nests Qwen4ExpForCausalLM as
