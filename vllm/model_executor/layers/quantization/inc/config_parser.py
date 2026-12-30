@@ -72,14 +72,7 @@ class INCConfigParser:
 
     @staticmethod
     def _is_experts_layer(layer: "torch.nn.Module") -> bool:
-        """Whether *layer* is a fused / routed MoE expert container.
-
-        The container was renamed ``FusedMoE`` -> ``RoutedExperts`` (#41184), so
-        both names have to match: keying only on the old one made every
-        per-expert override in ``extra_config`` fall through to the global
-        config on current models, silently quantizing experts at the wrong
-        bit-width (or as quantized when they were asked to stay unquantized).
-        """
+        """Whether *layer* is a fused / routed MoE expert container."""
         layer_class_name = layer.__class__.__name__.lower()
         return "fusedmoe" in layer_class_name or "routedexperts" in layer_class_name
 

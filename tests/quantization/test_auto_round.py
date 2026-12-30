@@ -3068,12 +3068,9 @@ def test_e2e_selects_w4a8_for_every_linear(vllm_runner, monkeypatch) -> None:
         vllm_model.apply_model(check_model)
 
 
-class DummyRoutedExperts:
-    """Stand-in for the renamed MoE container (#41184).
-
-    ``INCConfigParser`` keys the fused-MoE branch off the layer class name, so
-    the name here is what the test is about.
-    """
+def _routed_experts() -> RoutedExperts:
+    # The parser reads only the class, so the layer does not need its weights.
+    return object.__new__(RoutedExperts)
 
 
 def test_inc_config_parser_routed_experts_applies_per_expert_overrides() -> None:
@@ -3093,7 +3090,7 @@ def test_inc_config_parser_routed_experts_applies_per_expert_overrides() -> None
     )
 
     layer_config = config.config_parser.resolve(
-        DummyRoutedExperts(), "layers.0.block_sparse_moe"
+        _routed_experts(), "layers.0.block_sparse_moe"
     )
 
     assert layer_config.bits == 8
@@ -3109,7 +3106,7 @@ def test_inc_config_parser_routed_experts_honours_unquantized_overrides() -> Non
     )
 
     layer_config = config.config_parser.resolve(
-        DummyRoutedExperts(), "layers.0.block_sparse_moe"
+        _routed_experts(), "layers.0.block_sparse_moe"
     )
 
     assert layer_config.bits == 16
@@ -3125,4 +3122,4 @@ def test_inc_config_parser_routed_experts_requires_consistent_configs() -> None:
     )
 
     with pytest.raises(ValueError, match="requires consistent quant config"):
-        config.config_parser.resolve(DummyRoutedExperts(), "layers.0.block_sparse_moe")
+        config.config_parser.resolve(_routed_experts(), "layers.0.block_sparse_moe")
