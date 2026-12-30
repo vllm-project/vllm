@@ -7,12 +7,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import CacheConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.warmup import replayssm_warmup as warmup
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheLayout, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheLayout, MambaSpec
 from vllm.v1.worker.utils import allocate_kv_cache
 
 PREFILL_KWARGS = {
@@ -138,8 +139,9 @@ def test_replayssm_autotune_warmup_commits_dummy_slots_first():
 def test_replayssm_autotune_slots_restore_state_and_trackers(layout):
     spec = MambaSpec(
         block_size=16,
-        shapes=((2,), (2,), (2, 11), (2, 11), (2, 11)),
-        dtypes=(torch.float32,) * 5,
+        # conv, ssm, x, B, dt and the in-page (ring_start, num_committed).
+        shapes=((2,), (2,), (2, 11), (2, 11), (2, 11), (2,)),
+        dtypes=(torch.float32,) * 5 + (torch.int32,),
         page_size_padded=384,
     )
     config = SimpleNamespace(
@@ -150,33 +152,28 @@ def test_replayssm_autotune_slots_restore_state_and_trackers(layout):
     kv_config = get_kv_cache_config_from_groups(
         config,
         [
-            KVCacheGroupSpec(["layers.0.mixer", "layers.1.mixer"], spec),
-            KVCacheGroupSpec(["layers.2.mixer"], spec),
+            new_kv_cache_group(["layers.0.mixer", "layers.1.mixer"], spec),
+            new_kv_cache_group(["layers.2.mixer"], spec),
         ],
-        5 * (2 * spec.page_size_bytes + 16),
+        num_blocks=5,
     )
     pages = allocate_kv_cache(kv_config, torch.device("cpu"), layout)
     mixers = []
     states: list[torch.Tensor] = []
-    trackers: list[torch.Tensor] = []
     for page in pages.values():
         page.fill_(3)
         mixer = MambaMixer2.__new__(MambaMixer2)
         torch.nn.Module.__init__(mixer)
         mixer.use_replayssm = True
         mixer.use_flashinfer_replayssm = True
+        mixer.ssm_state_quantized = False
         mixer.replayssm_buffer_len = 16
         mixer.get_state_shape = lambda: spec.shapes
         mixer.get_state_dtype = lambda: spec.dtypes
         mixer.bind_kv_cache(page)
         for tensor in mixer.kv_cache:
             tensor.fill_(3)
-        mixer._replayssm_ring_start = torch.full((5,), 3, dtype=torch.int32)
-        mixer._replayssm_prev_num_accepted = torch.full((5,), 3, dtype=torch.int32)
         states.extend(mixer.kv_cache)
-        trackers.extend(
-            (mixer._replayssm_ring_start, mixer._replayssm_prev_num_accepted)
-        )
         mixers.append(mixer)
     assert mixers[0].kv_cache[0].data_ptr() == mixers[2].kv_cache[0].data_ptr()
     runner = SimpleNamespace(
@@ -188,16 +185,15 @@ def test_replayssm_autotune_slots_restore_state_and_trackers(layout):
         pytest.raises(RuntimeError, match="warmup failed"),
         warmup._temporary_replayssm_autotune_state(runner, 2),
     ):
-        for tensor in (*states, *trackers):
+        for tensor in states:
             tensor[1:3].fill_(9)
         raise RuntimeError("warmup failed")
 
     runner.block_tables.get_dummy_block_tables.assert_called_once_with(2)
+    # Including the in-page trackers: only the warmup slots are cleared.
     for tensor in states:
         assert torch.count_nonzero(tensor[1:3]) == 0
         assert torch.all(tensor[0] == 3)
         assert torch.all(tensor[3:] == 3)
-    for tensor in trackers:
-        assert torch.count_nonzero(tensor) == 0
     for page in pages.values():
         assert torch.all(page[..., spec.state_content_size_bytes :] == 3)

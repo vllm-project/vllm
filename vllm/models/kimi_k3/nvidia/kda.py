@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
-from dataclasses import replace
 from typing import Literal
 
 import torch
@@ -23,8 +22,12 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
+    FLASHINFER_KDA_PREFILL_KERNEL,
     FlashKDAPrefillCheckpointExporter,
+    TritonKDACheckpointSpec,
+    get_triton_kda_checkpoint_buffer,
     kda_prefill_checkpoint_alignment,
+    reserve_triton_kda_checkpoint_buffer,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
@@ -76,7 +79,6 @@ from vllm.utils.flashinfer import (
     has_flashinfer_recurrent_kda,
 )
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
@@ -121,21 +123,12 @@ class _KimiGDNMergedColumnParallelLinear(MergedColumnParallelLinear):
         output_sizes: list[int],
         replicated_shard_id: int,
         tp_size: int,
-        padding_size: int = 0,
         **kwargs,
     ) -> None:
         self.replicated_shard_id = replicated_shard_id
-        self.padding_size = padding_size
         output_sizes = output_sizes.copy()
         output_sizes[replicated_shard_id] *= tp_size
         super().__init__(input_size, output_sizes, **kwargs)
-        if padding_size:
-            # Exclude padding rows from the load-completion count.
-            set_weight_attrs(
-                self.weight,
-                {"weight_loader_numel": self.weight[:-padding_size].numel()},
-            )
-            self.weight.data[-padding_size:].zero_()
 
     def weight_loader(
         self,
@@ -155,8 +148,6 @@ class _KimiGDNMergedColumnParallelLinear(MergedColumnParallelLinear):
                 param.tp_rank = 0
         try:
             super().weight_loader(param, loaded_weight, loaded_shard_id)
-            if self.padding_size and param is self.weight:
-                param.data[-self.padding_size :].zero_()
         finally:
             self.tp_rank = tp_rank
             if param_tp_rank is not None:
@@ -180,8 +171,6 @@ class _KimiGDNMergedColumnParallelLinear(MergedColumnParallelLinear):
                 param.tp_rank = 0
         try:
             super().weight_loader_v2(param, loaded_weight, loaded_shard_id)
-            if self.padding_size and param is self.weight:
-                param.data[-self.padding_size :].zero_()
         finally:
             self.tp_rank = tp_rank
             if param_tp_rank is not None:
@@ -442,11 +431,13 @@ def _flashkda_prefill(
         A_log.contiguous(),
         dt_bias.view(-1, q.shape[-1]).contiguous(),
         lower_bound,
-        initial_state.contiguous(),
-        final_state,
-        cu_seqlens.contiguous(),
-        checkpoint_state,
-        checkpoint_offsets.contiguous() if checkpoint_offsets is not None else None,
+        cu_seqlens=cu_seqlens.contiguous(),
+        initial_state=initial_state.contiguous(),
+        final_state=final_state,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=(
+            checkpoint_offsets.contiguous() if checkpoint_offsets is not None else None
+        ),
     )
     return out, final_state
 
@@ -465,8 +456,12 @@ def _flashinfer_kda_prefill(
     out: torch.Tensor,
     seq_order: torch.Tensor | None = None,
     prefill_workspace: object | None = None,
+    state_checkpoints: torch.Tensor | None = None,
+    checkpoint_cu_starts: torch.Tensor | None = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_state_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    output, _ = flashinfer_recurrent_kda(
+    result = flashinfer_recurrent_kda(
         q=q.contiguous(),
         k=k.contiguous(),
         v=v.contiguous(),
@@ -485,9 +480,13 @@ def _flashinfer_kda_prefill(
         beta_is_logit=True,
         seq_order=seq_order,
         prefill_workspace=prefill_workspace,
+        state_checkpoints=state_checkpoints,
+        checkpoint_cu_starts=checkpoint_cu_starts,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+        checkpoint_state_indices=checkpoint_state_indices,
         backend="auto",
     )
-    return output, initial_state
+    return result[0], initial_state
 
 
 def resolve_kda_prefill_backend(
@@ -655,8 +654,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             else 16
         )
         self.in_proj_padding = -local_output_size % alignment
-        if self.in_proj_padding:
-            in_proj_output_sizes.append(self.in_proj_padding * self.tp_size)
         self.in_proj_qkvgfab = _KimiGDNMergedColumnParallelLinear(
             self.hidden_size,
             in_proj_output_sizes,
@@ -788,7 +785,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     self.local_num_heads,
                     self.spec_query_len,
                     self.conv1d.weight.device,
-                    align=self.cache_config.mamba_cache_mode == "align",
+                    align=self.cache_config.enable_prefix_caching,
                 )
         decode_conv1d_weight = None
         if (
@@ -838,10 +835,15 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self._flashkda_buffer_specs: (
             tuple[tuple[tuple[int, ...], torch.dtype], ...] | None
         ) = None
-        self._flashinfer_kda_output_spec: tuple[tuple[int, ...], torch.dtype] | None = (
-            None
-        )
+        self._flashinfer_buffer_specs: (
+            tuple[tuple[tuple[int, ...], torch.dtype], ...] | None
+        ) = None
+        self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
         self._checkpoint_exporter: FlashKDAPrefillCheckpointExporter | None = None
+        if kda_prefill_checkpoint_alignment(self.kda_prefill_backend) is not None:
+            self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
+                state_len=self.conv_size - 1
+            )
         if self.kda_prefill_backend == "flashkda":
             T = vllm_config.scheduler_config.max_num_batched_tokens
             N = vllm_config.scheduler_config.max_num_seqs
@@ -855,13 +857,31 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 ((N, H, D, D), self.get_state_dtype()[1]),
                 ((workspace_size,), torch.uint8),
             )
-            self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter()
         elif self.kda_prefill_backend == "flashinfer":
+            assert self.gate_lower_bound is not None
             T = vllm_config.scheduler_config.max_num_batched_tokens
+            N = vllm_config.scheduler_config.max_num_seqs
             H, D = self.local_num_heads, self.head_dim
-            self._flashinfer_kda_output_spec = (
-                (1, T, H, D),
-                self.model_config.dtype,
+            state_dtype = self.get_state_dtype()[1]
+            enable_prefix_caching = vllm_config.cache_config.enable_prefix_caching
+            specs: list[tuple[tuple[int, ...], torch.dtype]] = [
+                ((1, T, H, D), self.model_config.dtype)
+            ]
+            if enable_prefix_caching:
+                specs.append(((N, H, D, D), state_dtype))
+            self._flashinfer_buffer_specs = tuple(specs)
+            FLASHINFER_KDA_PREFILL_KERNEL.register_warmup(
+                lower_bound=self.gate_lower_bound,
+                state_dtype=state_dtype,
+                has_state_indices=False,
+                enable_prefix_caching=enable_prefix_caching,
+            )
+        elif self.kda_prefill_backend == "triton":
+            self._triton_checkpoint_spec = reserve_triton_kda_checkpoint_buffer(
+                vllm_config,
+                self.local_num_heads,
+                self.head_dim,
+                self.get_state_dtype()[1],
             )
 
         # Profiling skips attention, so reserve its runtime layout before the
@@ -871,9 +891,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 current_workspace_manager().get_simultaneous(
                     *self._flashkda_buffer_specs
                 )
-            elif self._flashinfer_kda_output_spec is not None:
+            elif self._flashinfer_buffer_specs is not None:
                 current_workspace_manager().get_simultaneous(
-                    self._flashinfer_kda_output_spec
+                    *self._flashinfer_buffer_specs
                 )
 
         self.o_norm = FusedRMSNormGated(self.head_dim, activation="sigmoid")
@@ -917,15 +937,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
-        spec = super().get_kv_cache_spec(vllm_config)
-        assert isinstance(spec, MambaSpec)
-        alignment = kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
-        return replace(
-            spec,
-            num_prefill_checkpoint_blocks=int(alignment is not None),
-            prefill_checkpoint_alignment=alignment,
-        )
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
 
     def forward(
         self,
@@ -1449,15 +1462,26 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     assert m.flashinfer_prefill_query_start_loc is not None
                     if q_ns.shape[1] > initial_state.shape[0]:
                         assert m.flashinfer_prefill_seq_order is not None
-                    flashinfer_out = core_attn_out[:, : q_ns.shape[1]]
-                    if non_spec_out is not None:
-                        flashinfer_out = non_spec_out
-                    elif has_spec_decode:
-                        assert self._flashinfer_kda_output_spec is not None
-                        (workspace_out,) = current_workspace_manager().get_simultaneous(
-                            self._flashinfer_kda_output_spec
+                    need_workspace_out = non_spec_out is None and has_spec_decode
+                    flashinfer_out = (
+                        core_attn_out[:, : q_ns.shape[1]]
+                        if non_spec_out is None
+                        else non_spec_out
+                    )
+                    plan = (
+                        m.flashinfer_checkpoint_plan if checkpoint is not None else None
+                    )
+                    state_checkpoints = None
+                    if need_workspace_out or checkpoint is not None:
+                        assert self._flashinfer_buffer_specs is not None
+                        bufs = current_workspace_manager().get_simultaneous(
+                            *self._flashinfer_buffer_specs
                         )
-                        flashinfer_out = workspace_out[:, : q_ns.shape[1]]
+                        if need_workspace_out:
+                            flashinfer_out = bufs[0][:, : q_ns.shape[1]]
+                        if checkpoint is not None:
+                            assert plan is not None and plan.slots is not None
+                            state_checkpoints = bufs[1][: plan.num_checkpoints]
                     (
                         core_attn_out_non_spec,
                         last_recurrent_state,
@@ -1474,8 +1498,37 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         cu_seqlens=m.flashinfer_prefill_query_start_loc,
                         out=flashinfer_out,
                         seq_order=m.flashinfer_prefill_seq_order,
+                        state_checkpoints=state_checkpoints,
+                        checkpoint_cu_starts=(
+                            plan.cu_starts if plan is not None else None
+                        ),
+                        checkpoint_every_n_tokens=(
+                            plan.every_n_tokens if plan is not None else 0
+                        ),
+                        checkpoint_state_indices=(
+                            plan.slots if plan is not None else None
+                        ),
                     )
+                    if checkpoint is not None:
+                        assert self._checkpoint_exporter is not None
+                        assert non_spec_query_start_loc is not None and plan is not None
+                        self._checkpoint_exporter.export(
+                            checkpoint,
+                            raw_qkv=mixed_qkv_ns,
+                            conv_state=conv_state,
+                            recurrent_checkpoint=state_checkpoints,
+                            recurrent_state=recurrent_state,
+                            cu_seqlens=non_spec_query_start_loc,
+                            recurrent_rows=plan.rows,
+                        )
                 else:
+                    checkpoint_state, checkpoint_offsets = (
+                        get_triton_kda_checkpoint_buffer(
+                            checkpoint,
+                            self._triton_checkpoint_spec,
+                            initial_state.shape[0],
+                        )
+                    )
                     (
                         core_attn_out_non_spec,
                         last_recurrent_state,
@@ -1493,7 +1546,19 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         use_qk_l2norm_in_kernel=True,
                         cu_seqlens=non_spec_query_start_loc,
                         out=non_spec_out,
+                        checkpoint_state=checkpoint_state,
+                        checkpoint_offsets=checkpoint_offsets,
                     )
+                    if checkpoint is not None:
+                        assert self._checkpoint_exporter is not None
+                        self._checkpoint_exporter.export(
+                            checkpoint,
+                            raw_qkv=mixed_qkv_ns,
+                            conv_state=conv_state,
+                            recurrent_checkpoint=checkpoint_state,
+                            recurrent_state=recurrent_state,
+                            cu_seqlens=non_spec_query_start_loc,
+                        )
                 recurrent_state[non_spec_state_indices_tensor] = (
                     last_recurrent_state.to(recurrent_state.dtype)
                 )

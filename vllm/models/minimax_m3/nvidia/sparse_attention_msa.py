@@ -54,7 +54,7 @@ from vllm.v1.attention.backend import (
     AttentionLayer,
     CommonAttentionMetadata,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVHeadSlotLayout
 
 if TYPE_CHECKING:
     from vllm.third_party.fmha_sm100.prefill_q8kv4 import PrefillWorkspace
@@ -119,13 +119,14 @@ class MiniMaxM3SparseMSANvfp4Backend(MiniMaxM3SparseMSABackend):
             num_head_slots=2 * spec.num_kv_heads,
             state_content_bytes=nvfp4_kv_cache_full_dim(spec.head_size)
             * get_dtype_size(spec.dtype),
-            kv_head_major_slots=True,
+            head_slot_layout=KVHeadSlotLayout.HEAD_MAJOR,
         )
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...] | None:
-        # Every head's K/V slots are one contiguous run of the page.
-        return (KVCacheLayout.LBHNC,)
+        # Every head's K/V slots are one contiguous run of the page; the
+        # kernels take the page stride from the cache view.
+        return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
 
 
 class MiniMaxM3SparseCutlassBackend(MiniMaxM3SparseMSABackend):

@@ -3,9 +3,9 @@
 import ast
 import inspect
 from abc import abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Mapping
+from collections.abc import Callable, Generator, Hashable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import cache, cached_property, update_wrapper
@@ -33,7 +33,7 @@ DispatchSpec = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _LaunchBindingPlan:
     input_targets: tuple[tuple[int, str], ...]
     stride_targets: tuple[tuple[str, str, int], ...]
@@ -179,7 +179,7 @@ def triton_ptr_range(tensor: Any) -> int:
     return tensor.untyped_storage().size()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TritonWarmupTensor:
     """Compile-only tensor metadata used by Triton warmup.
 
@@ -252,6 +252,36 @@ def compile_triton_warmup(compile_all: Callable[[], None], num_keys: int) -> Non
 
     # Older Triton versions leave async mode active on compilation failure.
     copy_context().run(compile_in_context)
+
+
+_compile_only: ContextVar[bool] = ContextVar("triton_compile_only", default=False)
+
+
+@contextmanager
+def triton_compile_only() -> Generator[None]:
+    """Compile the Triton kernels launched in this context instead of running them.
+
+    For warming up a library whose launches vLLM does not own, such as aiter's
+    MoE: its own wrappers choose the launch arguments, so each variant is
+    compiled under the cache key of its runtime launch, and no kernel runs.
+    Their outputs stay unwritten, so the wrapped code must not branch on them
+    or index with them, and it must not launch autotuned kernels, which time
+    their launches. Launches from other threads still run.
+    """
+    jit_function = triton.runtime.jit.JITFunction
+    run = jit_function.run
+
+    def compile_or_run(self: Any, *args: Any, warmup: bool, **kwargs: Any) -> Any:
+        # `kernel[grid](...)` is `run(grid=grid, warmup=False, ...)`.
+        return run(self, *args, warmup=warmup or _compile_only.get(), **kwargs)
+
+    jit_function.run = compile_or_run
+    token = _compile_only.set(True)
+    try:
+        yield
+    finally:
+        _compile_only.reset(token)
+        jit_function.run = run
 
 
 class VllmTritonJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
@@ -371,7 +401,7 @@ class VllmTritonJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
         return outputs
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TritonJitKey:
     """Process-local identity of one Triton JIT specialization."""
 
@@ -381,7 +411,7 @@ class TritonJitKey:
     cache_key: Hashable
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TritonCompileKey:
     """Triton-derived compile key with one non-comparing replay input."""
 
@@ -489,7 +519,7 @@ class _AutomaticTritonJitKernel(VllmTritonJitKernel[TritonCompileKey]):
         if any(
             isinstance(node, ast.Call)
             and (get_ast_full_name(node.func) or "").split(".")[-1]
-            in {"WarmupIntRange", "WarmupChoices", "_when"}
+            in {"WarmupIntRange", "WarmupChoices"}
             for node in ast.walk(cases_node)
         ):
             return self._expand_warmup_cases(provider, *args, **kwargs)
@@ -744,7 +774,7 @@ def triton_kernel_dispatcher_with_warmup(
     return decorate
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TritonPointerInputVariant:
     # Named pointer-alignment variant for compile-only Triton warmup.
     alignments: tuple[tuple[str, bool], ...]

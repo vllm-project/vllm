@@ -5,6 +5,8 @@ Quantization trades off model precision for smaller memory footprint, allowing l
 !!! tip
     To get started with quantization, see [LLM Compressor](llm_compressor/README.md), a library for optimizing models for deployment with vLLM that supports FP8, INT8, INT4, and other quantization formats.
 
+    For the names vLLM accepts for methods and schemes, see [Methods and Schemes](formats.md). For the kernel backends of quantized linear layers, see [Kernel Backends](kernels.md).
+
 The following are the supported quantization formats for vLLM:
 
 - [AutoAWQ](auto_awq.md)
@@ -20,25 +22,37 @@ The following are the supported quantization formats for vLLM:
 - [Online Quantization](online.md)
 - [AMD Quark](quark.md)
 - [Quantized KV Cache](quantized_kvcache.md)
-- [TorchAO](torchao.md)
+- [TorchAO](torchao.md) (deprecated)
 - [FP8 ViT Encoder Attention](fp8_vit_attn.md)
 
-## Selecting Linear Backends per Quantization
+## Selecting Linear Backends
 
-`--linear-backend` selects one backend for all quantized linear layers. For
-mixed-precision models that use more than one linear quantization scheme, use
-`linear_backend_per_quant` to override the backend for individual schemes:
+To choose the kernel backend of quantized linear layers, for all of them with
+`--linear-backend` or per quantization type with `linear_backend_per_quant`,
+see [Kernel Backends](kernels.md#selecting-a-backend).
+
+### RDNA4 MXFP4 with FlyDSL
+
+The `flydsl` linear backend supports dense MXFP4 weights on ROCm
+gfx1200/gfx1201. It accepts packed E2M1 weights with E8M0 scales per 32 weights
+and static per-tensor or dynamic per-token FP8 E4M3 activations. Compatible
+Quark and compressed-tensors checkpoints use the shared MXFP4 kernel interface.
+
+vLLM ships the RDNA4 MXFP4 kernels. Install the released `flydsl>=0.4.0`
+compiler/runtime to enable them. On RDNA4, automatic selection prefers FlyDSL
+for checkpoints with a supported FP8 activation scheme and can use per-token FP8
+for checkpoints declaring MXFP4 activations. Weight-only MXFP4 (W4A16) requires
+a different backend. Automatic selection can fall back to a compatible backend
+such as emulation, while explicitly requesting FlyDSL for W4A16 raises an error.
 
 ```bash
-vllm serve <model> \
-  --linear-backend cutlass \
-  --kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"humming"}}'
+vllm serve <model>
 ```
 
-Here, NVFP4 W4A16 linear layers use Humming, while all other quantized linear
-layers use CUTLASS. Per-quantization overrides take precedence over
-`--linear-backend`; schemes without an override continue to use the global
-setting, including automatic selection when it is `auto`.
+Explicit activation overrides and backend choices take precedence. For example,
+`--kernel-config '{"linear_backend_per_quant":{"mxfp4":"emulation"}}'` selects
+emulation, and `--quantization-config '{"linear":{"activation":"mxfp4"}}'`
+requests MXFP4 activations. The kernel class is `Rdna4Mxfp4LinearKernel`.
 
 ## Hadamard Input Transforms (QuIP)
 
@@ -58,6 +72,27 @@ Other transforms, older GPUs, and an explicit `--linear-backend` other than `aut
     ```
 
     Use `{"dtype":"float8e4m3"}` for FP8 activations. Checkpoints that declare 8-bit activations, such as compressed-tensors W4A8, select a kernel that supports them automatically.
+
+## Activation Quantization Fallbacks
+
+A quantized checkpoint (or `--quantization` / `--quantization-config`) requests both a weight and an activation scheme, for example FP8 W8A8 or NVFP4 W4A4. When the kernels that run the requested activation quantization are unavailable for the device or deployment, vLLM by default falls back to a weight-only kernel (Marlin, Humming, the CPU W8A16 kernels) that keeps the quantized weights but runs activations in 16-bit, so W8A8 runs as W8A16 and W4A4 as W4A16. This costs no accuracy, but it is not the scheme the checkpoint was calibrated and benchmarked with, and it is logged once as a warning:
+
+```text
+MarlinExperts runs QuantKey(...) activations as unquantized. Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
+```
+
+For packed compressed-tensors and AutoRound MXFP4 MoE checkpoints that declare
+MXFP4 activations, `--moe-backend auto` tries native MXFP4 activation kernels,
+then native BF16 activation kernels, then MXFP4 emulation. This order applies
+when using the checkpoint's activation scheme with strict mode disabled.
+Outside strict mode, Humming uses BF16 for checkpoint-default MXFP4
+activations on CUDA GPUs older than SM100. Explicitly requesting MXFP4
+activations with Humming requires SM100 or newer, and explicitly requesting
+MXFP8 activations with Humming is not supported on Hopper.
+
+Set `VLLM_STRICT_QUANT_SCHEME=1` (default `0`) to forbid these fallbacks. Kernel selection then skips kernels that would not run the requested activation quantization and continues down the priority list, so it can still land on a slower kernel that does (for example NVFP4 emulation). If no kernel is left, or an explicitly requested `--moe-backend` / `--linear-backend` cannot run the scheme, startup fails with the reason. Humming input-schema fallbacks are forbidden the same way.
+
+Strict mode only covers dropping or changing a requested activation quantization at kernel selection. It does not cover backends that add activation quantization to a weight-only request, or per-shape and per-batch-size fallbacks inside a selected kernel.
 
 ## Supported Hardware
 

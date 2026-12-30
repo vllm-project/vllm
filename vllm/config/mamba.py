@@ -6,6 +6,7 @@ from typing import Any, Literal, get_args
 
 from pydantic import field_validator
 
+from vllm.config.cache import QUANTIZED_MAMBA_SSM_DTYPES
 from vllm.config.utils import config
 
 
@@ -32,6 +33,32 @@ class MambaBackendEnum(Enum, metaclass=_MambaBackendEnumMeta):
 
 MambaSSUAlgorithm = Literal["auto", "simple", "vertical", "horizontal"]
 
+_FLOAT_SSM_DTYPES = ("auto", "float32", "float16", "bfloat16")
+
+
+def decode_backend_ssm_dtypes(
+    backend: MambaBackendEnum, use_replayssm: bool
+) -> tuple[str, ...]:
+    """`--mamba-ssm-cache-dtype` values a Mamba decode backend can read and write.
+
+    Scaled 8-bit state needs a kernel that applies the per-row scale on every
+    read and write; only FlashInfer ReplaySSM has one.
+    """
+    if backend == MambaBackendEnum.FLASHINFER and use_replayssm:
+        return _FLOAT_SSM_DTYPES + QUANTIZED_MAMBA_SSM_DTYPES
+    return _FLOAT_SSM_DTYPES
+
+
+def prefill_backend_ssm_dtypes(backend: MambaBackendEnum) -> tuple[str, ...]:
+    """`--mamba-ssm-cache-dtype` values a Mamba2 prefill backend supports.
+
+    The Triton SSD scan works in FP32 and vLLM converts scaled 8-bit state
+    around it. FlashInfer's fused scan reads and writes the state itself.
+    """
+    if backend == MambaBackendEnum.TRITON:
+        return _FLOAT_SSM_DTYPES + QUANTIZED_MAMBA_SSM_DTYPES
+    return _FLOAT_SSM_DTYPES
+
 
 @config
 class MambaConfig:
@@ -41,7 +68,8 @@ class MambaConfig:
     """Mamba SSU backend to use."""
 
     enable_stochastic_rounding: bool = False
-    """Enable stochastic rounding when writing SSM state to fp16 cache.
+    """Enable stochastic rounding when writing SSM state to an FP16, INT8 or
+    FP8 cache.
     Uses random bits to unbias the rounding error, which can improve
     numerical stability for long sequences. The Triton backend requires
     compute capability 10.0 on CUDA or gfx950 on ROCm."""
@@ -56,10 +84,15 @@ class MambaConfig:
     be supported by FlashInfer for the active GPU, state dtype, and decoding
     mode."""
 
-    @field_validator("backend", mode="before")
+    prefill_backend: MambaBackendEnum = MambaBackendEnum.TRITON
+    """Kernel backend for the SSD scan of Mamba2 prefills. "flashinfer" runs
+    FlashInfer's fused SSD scan (SM100/SM103 only); prefills that store Mamba
+    checkpoints always use "triton"."""
+
+    @field_validator("backend", "prefill_backend", mode="before")
     @classmethod
     def validate_backend_before(cls, value: Any) -> Any:
-        """Enable parsing of the `backend` enum type from string."""
+        """Enable parsing of the backend enum fields from strings."""
         if isinstance(value, str):
             return MambaBackendEnum[value.upper()]
         return value
@@ -81,8 +114,23 @@ class MambaConfig:
                 "or omit `--mamba-ssu-algorithm`."
             )
 
+    def validate_prefill_backend(self) -> None:
+        if self.prefill_backend == MambaBackendEnum.CPU:
+            raise ValueError(
+                "Unknown Mamba prefill backend: 'cpu'. "
+                "Valid options are: triton, flashinfer"
+            )
+        if self.prefill_backend == MambaBackendEnum.FLASHINFER:
+            from vllm.platforms import current_platform
+
+            if not current_platform.is_device_capability_family(100):
+                raise ValueError(
+                    "--mamba-prefill-backend flashinfer requires SM100/SM103."
+                )
+
     def __post_init__(self):
         self.validate_ssu_algorithm()
+        self.validate_prefill_backend()
         if self.enable_stochastic_rounding:
             from vllm.platforms import current_platform
 

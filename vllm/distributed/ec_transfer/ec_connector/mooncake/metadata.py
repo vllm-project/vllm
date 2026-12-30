@@ -10,12 +10,13 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorWorkerMetadata,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
+    StoreLoadSpec,
     TensorSpec,
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class ECMooncakeLoadSpec:
     """Describe a remote reservation or resident allocation to load."""
 
@@ -29,7 +30,7 @@ class ECMooncakeLoadSpec:
     local: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class ECMooncakePushSpec:
     """Describe a destination reservation prepared before a tensor is ready."""
 
@@ -49,13 +50,18 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     loads: list[ECMooncakeLoadSpec] = field(default_factory=list)
     pushes: list[ECMooncakePushSpec] = field(default_factory=list)
     freed: list[str] | None = None
+    # Loaded for requests that finished unscheduled; the worker drops them.
+    dropped: list[str] = field(default_factory=list)
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
+    store_loads: dict[str, StoreLoadSpec] = field(default_factory=dict)
+    collect_stats: bool = True
 
 
 @dataclass
 class ECMooncakeWorkerMetadata(ECConnectorWorkerMetadata):
     """Completion state reported from Workers to the Scheduler."""
 
+    # Transfer ids of the loads this step settled.
     loaded: set[str] = field(default_factory=set)
     failed_loads: set[str] = field(default_factory=set)
     # Items the receive pool dropped under pressure. The scheduler assumes an
@@ -63,6 +69,8 @@ class ECMooncakeWorkerMetadata(ECConnectorWorkerMetadata):
     reclaimed: set[str] = field(default_factory=set)
     pending_saves: bool = False
     failed_saves: set[str] = field(default_factory=set)
+    store_read_results: dict[str, bool] = field(default_factory=dict)
+    store_copy_done: set[str] = field(default_factory=set)
 
     def aggregate(self, other: ECConnectorWorkerMetadata) -> ECMooncakeWorkerMetadata:
         assert isinstance(other, ECMooncakeWorkerMetadata)
@@ -76,4 +84,10 @@ class ECMooncakeWorkerMetadata(ECConnectorWorkerMetadata):
             reclaimed=self.reclaimed | other.reclaimed,
             pending_saves=self.pending_saves or other.pending_saves,
             failed_saves=self.failed_saves | other.failed_saves,
+            store_read_results={
+                load_id: hit and other.store_read_results[load_id]
+                for load_id, hit in self.store_read_results.items()
+                if load_id in other.store_read_results
+            },
+            store_copy_done=self.store_copy_done & other.store_copy_done,
         )
