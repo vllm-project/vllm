@@ -1155,17 +1155,18 @@ class MuseSparkAttention(nn.Module):
         )
         self.fuse_o_norm_gate = self.use_o_norm and self.use_o_gate
         self.rms_norm_eps = config.rms_norm_eps
-        self.cute_o_norm_gate = False
+        self.o_norm_sigmoid_gate = None
         if self.fuse_o_norm_gate:
             try:
                 from flashinfer.norm import (
-                    rmsnorm_sigmoid_gate,  # noqa: F401
+                    rmsnorm_sigmoid_gate,
                     supports_rmsnorm_sigmoid_gate,
                 )
 
-                self.cute_o_norm_gate = supports_rmsnorm_sigmoid_gate(
+                if supports_rmsnorm_sigmoid_gate(
                     torch.get_default_dtype(), self.head_dim
-                )
+                ):
+                    self.o_norm_sigmoid_gate = rmsnorm_sigmoid_gate
             except (ImportError, AttributeError):
                 pass
 
@@ -1408,10 +1409,8 @@ class MuseSparkAttention(nn.Module):
             assert og is not None
             attn_output = attn_output.reshape(-1, self.num_heads, self.head_dim)
             og = og.reshape(-1, self.num_heads, self.head_dim)
-            if self.cute_o_norm_gate:
-                from flashinfer.norm import rmsnorm_sigmoid_gate
-
-                rmsnorm_sigmoid_gate(
+            if self.o_norm_sigmoid_gate is not None:
+                self.o_norm_sigmoid_gate(
                     attn_output, og, self.rms_norm_eps, enable_pdl=True
                 )
             else:

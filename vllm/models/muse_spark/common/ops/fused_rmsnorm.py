@@ -2,10 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton RMSNorm for Muse Spark, optionally fused with the gated residual add."""
 
+from functools import lru_cache
+
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+
+@lru_cache(maxsize=1)
+def _get_flashinfer_gated_residual_rmsnorm():
+    try:
+        from flashinfer.norm import (
+            gated_residual_rmsnorm,
+            supports_gated_residual_rmsnorm,
+        )
+    except (
+        ImportError,
+        AttributeError,
+    ):  # pragma: no cover - optional FlashInfer API
+        return None, None
+    return gated_residual_rmsnorm, supports_gated_residual_rmsnorm
 
 
 @triton.jit
@@ -293,17 +310,9 @@ def fused_rmsnorm_fwd(
         and ((w is None and not input_scale) or (w is not None and input_scale))
         and (w is None or w.dtype == torch.bfloat16)
     ):
-        try:
-            from flashinfer.norm import (
-                gated_residual_rmsnorm,
-                supports_gated_residual_rmsnorm,
-            )
-        except (
-            ImportError,
-            AttributeError,
-        ):  # pragma: no cover - optional FlashInfer API
-            gated_residual_rmsnorm = None
-            supports_gated_residual_rmsnorm = None
+        gated_residual_rmsnorm, supports_gated_residual_rmsnorm = (
+            _get_flashinfer_gated_residual_rmsnorm()
+        )
         # Cake's PDL programs read `branch` before griddepcontrol.wait and can
         # emit NaN; use CuTe until https://github.com/flashinfer-ai/flashinfer/issues/9343
         # is fixed.

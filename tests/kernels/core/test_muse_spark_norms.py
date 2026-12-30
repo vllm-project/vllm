@@ -290,15 +290,13 @@ def postnorm(inputs, mode: int):
 def requires_postnorm_gated_residual():
     if not current_platform.is_cuda():
         pytest.skip("FlashInfer CuTe DSL on CUDA is required")
-    try:
-        from flashinfer.norm import (
-            gated_residual_rmsnorm,
-            supports_gated_residual_rmsnorm,
-        )
-    except (ImportError, AttributeError):
-        pytest.skip("FlashInfer CuTe DSL on CUDA is required")
-    if gated_residual_rmsnorm is None or not supports_gated_residual_rmsnorm(
-        *postnorm_inputs(1, 1)
+    gated_residual_rmsnorm, supports_gated_residual_rmsnorm = (
+        fused_rmsnorm_ops._get_flashinfer_gated_residual_rmsnorm()
+    )
+    if (
+        gated_residual_rmsnorm is None
+        or supports_gated_residual_rmsnorm is None
+        or not supports_gated_residual_rmsnorm(*postnorm_inputs(1, 1))
     ):
         pytest.skip("installed FlashInfer does not support this device")
 
@@ -306,22 +304,29 @@ def requires_postnorm_gated_residual():
 @pytest.mark.usefixtures("requires_postnorm_gated_residual")
 @pytest.mark.parametrize("mode", [0, 1])
 def test_postnorm_gated_residual_matches_triton(monkeypatch, mode):
-    import flashinfer.norm as flashinfer_norm
-
-    candidate = flashinfer_norm.gated_residual_rmsnorm
+    candidate, supports = fused_rmsnorm_ops._get_flashinfer_gated_residual_rmsnorm()
+    assert candidate is not None and supports is not None
     calls = []
 
     def tracked_candidate(*args, **kwargs):
         calls.append(True)
         return candidate(*args, **kwargs)
 
-    monkeypatch.setattr(flashinfer_norm, "gated_residual_rmsnorm", tracked_candidate)
+    monkeypatch.setattr(
+        fused_rmsnorm_ops,
+        "_get_flashinfer_gated_residual_rmsnorm",
+        lambda: (tracked_candidate, supports),
+    )
     torch.manual_seed(1017 + 10 * mode)
     inputs = postnorm_inputs(17, mode)
     got = postnorm(inputs, mode)
     assert len(calls) == 1
 
-    monkeypatch.setattr(flashinfer_norm, "gated_residual_rmsnorm", None)
+    monkeypatch.setattr(
+        fused_rmsnorm_ops,
+        "_get_flashinfer_gated_residual_rmsnorm",
+        lambda: (None, None),
+    )
     expected = postnorm(inputs, mode)
     torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-5)
 
@@ -335,8 +340,6 @@ def test_postnorm_gated_residual_empty_input():
 
 @pytest.mark.usefixtures("requires_postnorm_gated_residual")
 def test_postnorm_gated_residual_cuda_graph_replays_changing_inputs(monkeypatch):
-    import flashinfer.norm as flashinfer_norm
-
     mode = 1
     torch.manual_seed(2001)
     inputs = list(postnorm_inputs(17, mode))
@@ -347,7 +350,7 @@ def test_postnorm_gated_residual_cuda_graph_replays_changing_inputs(monkeypatch)
     with torch.cuda.graph(graph):
         got = postnorm(inputs, mode)
 
-    candidate = flashinfer_norm.gated_residual_rmsnorm
+    candidate, supports = fused_rmsnorm_ops._get_flashinfer_gated_residual_rmsnorm()
     for seed in (3001, 4001):
         torch.manual_seed(seed)
         for static, fresh in zip(inputs, postnorm_inputs(17, mode)):
@@ -356,10 +359,91 @@ def test_postnorm_gated_residual_cuda_graph_replays_changing_inputs(monkeypatch)
         torch.accelerator.synchronize()
         replayed = got.clone()
 
-        monkeypatch.setattr(flashinfer_norm, "gated_residual_rmsnorm", None)
+        monkeypatch.setattr(
+            fused_rmsnorm_ops,
+            "_get_flashinfer_gated_residual_rmsnorm",
+            lambda: (None, None),
+        )
         expected = postnorm(inputs, mode)
-        monkeypatch.setattr(flashinfer_norm, "gated_residual_rmsnorm", candidate)
+        monkeypatch.setattr(
+            fused_rmsnorm_ops,
+            "_get_flashinfer_gated_residual_rmsnorm",
+            lambda: (candidate, supports),
+        )
         torch.testing.assert_close(replayed, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_flashinfer_gated_residual_rmsnorm_lookup_is_cached(monkeypatch):
+    """Repeated hot-path calls must not re-import or re-catch ImportError."""
+    import builtins
+    import types
+
+    orig_import = builtins.__import__
+    lookup_count = 0
+
+    def missing_import(name, *args, **kwargs):
+        nonlocal lookup_count
+        if name == "flashinfer.norm":
+            lookup_count += 1
+            raise ImportError("no flashinfer")
+        return orig_import(name, *args, **kwargs)
+
+    fused_rmsnorm_ops._get_flashinfer_gated_residual_rmsnorm.cache_clear()
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(builtins, "__import__", missing_import)
+            assert fused_rmsnorm_ops._get_flashinfer_gated_residual_rmsnorm() == (
+                None,
+                None,
+            )
+            assert fused_rmsnorm_ops._get_flashinfer_gated_residual_rmsnorm() == (
+                None,
+                None,
+            )
+            assert lookup_count == 1
+
+        fused_rmsnorm_ops._get_flashinfer_gated_residual_rmsnorm.cache_clear()
+        kernel_calls = 0
+
+        def fake_kernel(x, residual_stream, *args, **kwargs):
+            nonlocal kernel_calls
+            kernel_calls += 1
+            return residual_stream
+
+        fake_mod = types.SimpleNamespace(
+            gated_residual_rmsnorm=fake_kernel,
+            supports_gated_residual_rmsnorm=lambda *args, **kwargs: True,
+        )
+        lookup_count = 0
+
+        def present_import(name, *args, **kwargs):
+            nonlocal lookup_count
+            if name == "flashinfer.norm":
+                lookup_count += 1
+                return fake_mod
+            return orig_import(name, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(builtins, "__import__", present_import)
+            m.setattr(current_platform, "is_cuda", lambda: True)
+            x = torch.zeros(1, HIDDEN, dtype=torch.bfloat16)
+            stream = torch.zeros(1, HIDDEN, dtype=torch.float32)
+            alpha = torch.ones(HIDDEN, dtype=torch.float32)
+            beta = torch.ones(HIDDEN, dtype=torch.float32)
+            for _ in range(2):
+                out = fused_rmsnorm_ops.fused_rmsnorm_fwd(
+                    x,
+                    None,
+                    EPS,
+                    residual_stream=stream,
+                    alpha=alpha,
+                    beta=beta,
+                )
+                assert out.shape == (1, HIDDEN)
+            assert kernel_calls == 2
+            assert lookup_count == 1
+    finally:
+        fused_rmsnorm_ops._get_flashinfer_gated_residual_rmsnorm.cache_clear()
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 257])
