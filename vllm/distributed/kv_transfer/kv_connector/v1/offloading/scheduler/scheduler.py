@@ -61,10 +61,7 @@ from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    MambaManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -1552,6 +1549,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status,
             req_status.last_max_num_new_tokens,
             _LookupProbe(scheduling=False),
+            req_status.last_commit_readable_hits,
         )
         if num_hit_tokens == 0:
             self._release_plan(req_status)
@@ -1561,7 +1559,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         request: Request,
         num_computed_tokens: int,
         max_num_new_tokens: int | None = None,
-        num_free_gpu_blocks: int | None = None,
+        commit_readable_hits: bool = True,
     ) -> tuple[int | None, bool]:
         """Get number of new tokens that can be loaded beyond the
         num_computed_tokens.
@@ -1572,8 +1570,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 computed tokens for this request
             max_num_new_tokens (int | None): cap on the number of tokens that
                 may be loaded beyond `num_computed_tokens`, if any.
-            num_free_gpu_blocks (int | None): free GPU blocks, if known. A
-                hit they cannot hold is returned without committing it.
+            commit_readable_hits (bool): if False, a hit that is readable
+                now is returned without committing it.
 
         Returns:
             A tuple with the following elements:
@@ -1607,6 +1605,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         req_status.num_locally_computed_tokens = num_computed_tokens
         req_status.last_max_num_new_tokens = max_num_new_tokens
+        req_status.last_commit_readable_hits = commit_readable_hits
 
         num_hit_tokens: int | None
         if (
@@ -1622,7 +1621,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         else:
             lookup_start = time.monotonic()
             num_hit_tokens = self._plan_load(
-                req_status, max_num_new_tokens, _LookupProbe(), num_free_gpu_blocks
+                req_status, max_num_new_tokens, _LookupProbe(), commit_readable_hits
             )
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
@@ -1667,18 +1666,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status: RequestOffloadState,
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
-        num_free_gpu_blocks: int | None = None,
+        commit_readable_hits: bool,
     ) -> int | None:
         """Commit a waiting plan again while its keys are pending; otherwise
         walk and commit a new one, as the tiers may have changed meanwhile.
         A hit the manager has no room for is walked again with fewer chunks.
 
         Returns the hit count once the committed set is readable, None while
-        pending, and 0 if nothing can be committed. A readable hit whose
-        full-attention blocks exceed `num_free_gpu_blocks` is returned
-        uncommitted: its GPU allocation fails, so the request keeps its place
-        without pinning. An unreadable one is committed, so its promotion
-        starts while the request waits.
+        pending, and 0 if nothing can be committed. Unless
+        `commit_readable_hits`, a readable hit is returned uncommitted:
+        `prepare_load` pins it once its GPU blocks are allocated, so a request
+        that waits for them pins nothing. An unreadable one is committed, so
+        its promotion starts while the request waits.
         """
         inputs = req_status.load_plan_inputs(max_num_new_tokens)
         plan = req_status.committed_plan
@@ -1698,26 +1697,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 continue
             if not num_hit_tokens:
                 return num_hit_tokens
-            if num_free_gpu_blocks is not None:
-                end = start + num_hit_tokens
-                # One block of slack per group keeps this a lower bound, as the
-                # scheduler may round the accepted hit down to a block.
-                min_new_blocks = sum(
-                    cdiv(end, group.tokens_per_block)
-                    - start // group.tokens_per_block
-                    - 1
-                    for group in self.config.kv_group_configs
-                    if issubclass(group.manager_cls, FullAttentionManager)
-                )
-                if (
-                    min_new_blocks > num_free_gpu_blocks
-                    and probe.readable_keys.issuperset(
-                        self._keys_to_commit(req_status, end).keys
-                    )
-                ):
-                    self._release_plan(req_status)
-                    return num_hit_tokens
-            result = self._commit_load(req_status, num_hit_tokens, probe, inputs)
+            end = start + num_hit_tokens
+            batch = self._keys_to_commit(req_status, end)
+            if (
+                not commit_readable_hits
+                and batch.keys
+                and probe.readable_keys.issuperset(batch.keys)
+            ):
+                # A plan that became readable is not committed again, so its
+                # pins go at the end of the step.
+                req_status.committed_plan = None
+                return num_hit_tokens
+            result = self._commit_load(req_status, num_hit_tokens, batch, probe, inputs)
             if not isinstance(result, NoRoom):
                 return result
             if upper_boundary is not None:
@@ -1727,7 +1718,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 continue
             # Walk again below the first chunk without room, which may end past
             # this hit. Only a partial tail can end inside it without reading it.
-            end = start + num_hit_tokens
             boundary = min(result.max_position, end - 1)
             if not self.config.supports_partial_tail:
                 groups = self.config.kv_group_configs
@@ -1735,9 +1725,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 boundary = round_down(boundary, chunk_size)
             # The windows below that chunk need slots too. Usually each chunk that
             # is cut off leaves one.
-            num_keys = self._num_keys_to_commit(req_status, end)
             fitting = self._largest_load_of(
-                req_status, boundary, num_keys - result.num_missing_slots
+                req_status, boundary, len(batch.keys) - result.num_missing_slots
             )
             if start < fitting < boundary:
                 boundary, upper_boundary = fitting, boundary
@@ -1766,17 +1755,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self,
         req_status: RequestOffloadState,
         num_hit_tokens: int,
+        batch: KeyBatch,
         probe: _LookupProbe,
         inputs: LoadPlanInputs,
     ) -> int | NoRoom | None:
-        """Commit the keys the load will read.
+        """Commit `batch`, the keys the load will read.
 
         Returns the hit count once the committed set is readable, None while
         pending, 0 if a key cannot be served, and NoRoom if the set does not
         fit.
         """
-        num_cached_tokens = req_status.num_locally_computed_tokens + num_hit_tokens
-        keys, positions = self._keys_to_commit(req_status, num_cached_tokens)
+        keys, positions = batch
         if not keys:
             # Nothing to read from offloaded memory; prefill instead.
             return 0
@@ -2167,11 +2156,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 
-        src_spec = self.manager.prepare_load(
-            keys_to_load,
-            positions,
-            req_status.make_req_context(),
-        )
+        req_context = req_status.make_req_context()
+        if req_status.committed_plan is None:
+            # The hit was returned uncommitted. Commit it for its sources; the
+            # load below takes over the pins.
+            self._report_request_keys(req_status)
+            committed = self.manager.commit_hits(keys_to_load, positions, req_context)
+            assert committed
+            req_status.load_sources = dict(committed.sources)
+        src_spec = self.manager.prepare_load(keys_to_load, positions, req_context)
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )

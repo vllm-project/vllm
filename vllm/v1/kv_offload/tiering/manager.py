@@ -1160,12 +1160,13 @@ class TieringOffloadingManager(OffloadingManager):
         promotion pins them as it claims primary slots, so the request holds
         both or neither. A promoted key is pinned when it lands.
 
-        Runs while the request is considered for scheduling, before its device
-        blocks are allocated; an unscheduled request's pins are released at
-        the end of the step. A repeat call reconciles the plan, promotes a key
-        evicted since, or else re-pins readable keys; an empty set releases it.
-        A repeat call for the same set rechecks only its unlanded keys and
-        returns the recorded plan while all of them are still pending.
+        Runs while the request is considered for scheduling, or right before
+        `prepare_load` for a set that was readable then; an unscheduled
+        request's pins are released at the end of the step. A repeat call
+        reconciles the plan, promotes a key evicted since, or else re-pins
+        readable keys; an empty set releases it. A repeat call for the same
+        set rechecks only its unlanded keys and returns the recorded plan
+        while all of them are still pending.
 
         Args:
             keys: Every key the load will read.

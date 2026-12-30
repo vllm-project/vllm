@@ -148,9 +148,10 @@ class OffloadingParent(ABC):
         """Ask for a deferred lookup on this request to be retried.
 
         The implementation retries the deferred lookup and commits the
-        resulting load plan. It does not report completion; the caller may not
-        assume the work has run when it returns. Requests with no deferred
-        lookup are skipped.
+        resulting load plan, unless that plan is readable and the connector
+        leaves readable hits uncommitted. It does not report completion; the
+        caller may not assume the work has run when it returns. Requests with
+        no deferred lookup are skipped.
         """
 
 
@@ -496,11 +497,13 @@ class OffloadingManager(ABC):
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. A manager that pins reserves the offloaded side only: an
-        unscheduled request's pins are released at the end of the step, and
-        its plan at finish or cache reset. An empty `keys` releases the plan,
-        so it must be handled as a release, not a no-op. A repeat call re-pins
-        recorded keys that are readable now.
+        allocated. A set that is readable then may instead be committed once
+        they are allocated, right before `prepare_load`. A manager that pins
+        reserves the offloaded side only: an unscheduled request's pins are
+        released at the end of the step, and its plan at finish or cache
+        reset. An empty `keys` releases the plan, so it must be handled as a
+        release, not a no-op. A repeat call re-pins recorded keys that are
+        readable now.
 
         Args:
             keys: Every key the load will read.
