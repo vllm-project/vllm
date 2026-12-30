@@ -861,6 +861,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config.mamba_config,
             self.kv_cache_config,
             use_replayssm=self.cache_config.use_replayssm,
+            device=self.device,
+            target_layer_names=target_attn_layer_names,
         )
         piecewise_capture_available = bool(
             is_breakable_cudagraph_enabled(self.vllm_config.compilation_config)
@@ -908,8 +910,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         if self.speculator is not None:
             # After set_attn, so the speculator can size its cudagraph mode
-            # to its own attention support.
-            self.speculator.init_cudagraph_manager(cudagraph_mode)
+            # to its own attention support. A full draft graph cannot hold the
+            # PCP sparse indexer, so the draft runs eagerly on PCP (prefill)
+            # instances.
+            draft_cudagraph_mode = cudagraph_mode
+            if self.parallel_config.prefill_context_parallel_size > 1:
+                draft_cudagraph_mode = CUDAGraphMode.NONE
+            self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
         allocate_fn: Callable[[int], torch.Tensor] | None = None
         if self.extensible_kv_cache is not None:
@@ -2531,8 +2538,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
-        # Collect KV transfer results now; finalize saves after the drafter runs.
-        defer_kv_finalize = self.speculator is not None
+        # Collect KV transfer results now; finalize saves after postprocess
+        # and the drafter run.
+        defer_kv_finalize = (
+            self.speculator is not None or self.model_state.postprocess_writes_kv
+        )
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
             finished_req_ids, defer_finalize=defer_kv_finalize
         )
@@ -2625,8 +2635,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
 
-        if self.speculator is not None and self.kv_connector.requires_step_completion:
-            # The output copy was enqueued before the drafter's KV writes.
+        if defer_kv_finalize and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before postprocess and drafter KV writes.
             async_output.wait_for_stream(self.main_stream)
 
         return self.kv_connector.add_kv_checksums(async_output)

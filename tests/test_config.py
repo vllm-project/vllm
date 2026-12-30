@@ -12,7 +12,7 @@ from dataclasses import MISSING, Field, asdict, dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import pydantic
@@ -60,6 +60,7 @@ from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.sampling_params import BeamSearchParams
@@ -522,6 +523,113 @@ def test_sampling_replay_config(config, message):
     else:
         with pytest.raises(ValueError, match=message):
             VllmConfig._verify_sampling_replay_config(config)
+
+
+class SimpleCPUOffloadConnector(KVConnectorBase_V1):
+    """External connector without ReplaySSM support, named as the built-in one."""
+
+
+class ExternalReplaySSMConnector(KVConnectorBase_V1):
+    @classmethod
+    def supports_replayssm(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return True
+
+
+def _connector(name: str, **kwargs) -> dict[str, Any]:
+    return {"kv_connector": name, "kv_role": "kv_both", **kwargs}
+
+
+def _external(name: str) -> dict[str, Any]:
+    return _connector(name, kv_connector_module_path=__name__)
+
+
+def _multi(*children: dict[str, Any]) -> dict[str, Any]:
+    return _connector(
+        "MultiConnector", kv_connector_extra_config={"connectors": list(children)}
+    )
+
+
+_MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
+
+
+@pytest.mark.parametrize(
+    ("connector", "error"),
+    [
+        pytest.param(
+            _connector("SimpleCPUOffloadConnector"), None, id="simple-cpu-offload"
+        ),
+        pytest.param(
+            _connector(
+                "SimpleCPUOffloadConnector",
+                kv_connector_extra_config={"kv_offload_backend": "disk"},
+            ),
+            r"not supported by KV connector SimpleCPUOffloadConnector\.$",
+            id="simple-cpu-offload-disk-backend",
+        ),
+        pytest.param(
+            _connector("NixlConnector"),
+            r"not supported by KV connector NixlConnector\.$",
+            id="nixl-pd",
+        ),
+        pytest.param(
+            _connector("OffloadingConnector"),
+            r"KV connector OffloadingConnector\. .*VLLM_USE_SIMPLE_KV_OFFLOAD=1\.$",
+            id="offloading-connector",
+        ),
+        pytest.param(
+            _multi(_connector("SimpleCPUOffloadConnector")),
+            None,
+            id="multi-simple-cpu-offload",
+        ),
+        pytest.param(_multi(), _MULTI_ERROR, id="multi-empty"),
+        pytest.param(
+            _multi(
+                _connector("NixlConnector"), _connector("SimpleCPUOffloadConnector")
+            ),
+            _MULTI_ERROR,
+            id="multi-nixl-and-simple-cpu-offload",
+        ),
+        pytest.param(
+            _multi(_multi(_connector("SimpleCPUOffloadConnector"))),
+            None,
+            id="nested-multi-simple-cpu-offload",
+        ),
+        pytest.param(
+            _external("SimpleCPUOffloadConnector"),
+            r"not supported by KV connector SimpleCPUOffloadConnector\.$",
+            id="external-unsupported",
+        ),
+        pytest.param(
+            _external("ExternalReplaySSMConnector"), None, id="external-supported"
+        ),
+    ],
+)
+def test_replayssm_validates_kv_connectors(connector, error):
+    """ReplaySSM accepts only KV connectors whose class declares
+    `supports_replayssm`."""
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            use_replayssm=True,
+            enable_prefix_caching=True,
+            replayssm_buffer_len=16,
+        ),
+        num_speculative_tokens=0,
+        model_config=SimpleNamespace(
+            supports_replayssm=True,
+            architecture="NemotronHForCausalLM",
+            dtype=torch.bfloat16,
+        ),
+        mamba_config=SimpleNamespace(
+            backend=MambaBackendEnum.TRITON, enable_stochastic_rounding=False
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1, use_ubatching=False),
+        kv_transfer_config=KVTransferConfig(**connector),
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            validate_mamba_cached_kernel(config)
+    else:
+        validate_mamba_cached_kernel(config)
 
 
 def test_kda_recoverssm_derivation_is_revalidated():
@@ -1059,6 +1167,21 @@ def test_nixl_dcp_check_skipped_for_submodel_config():
     assert submodel_config.model_config.is_submodel_config
     assert submodel_config.model_config.architectures == []
     assert submodel_config.model_config.use_mla is False
+
+
+def test_nixl_accepts_dcp_smaller_than_tp(nixl_kv_transfer_config):
+    """A NIXL side may shard KV over DCP groups smaller than its TP size,
+    replicating it across the groups."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=2,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=nixl_kv_transfer_config,
+    )
+    assert config.parallel_config.decode_context_parallel_size == 2
 
 
 @pytest.mark.parametrize("connector", ["NixlConnector", "NixlPullConnector"])
@@ -4364,6 +4487,20 @@ def test_draft_runner(model_id, expected_runner_type, expected_convert_type):
     assert config.convert_type == expected_convert_type
 
 
+@pytest.mark.parametrize("runner", ["generate", "draft"])
+@pytest.mark.parametrize("convert", ["embed", "classify"])
+def test_convert_requires_pooling_runner(runner, convert):
+    """A non-`none` --convert must be rejected early when the runner is not
+    pooling, so pooler_config cannot be left unresolved until model loading."""
+    with pytest.raises(ValueError, match="requires `--runner pooling`"):
+        ModelConfig(
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            runner=runner,
+            convert=convert,
+            pooler_config=PoolerConfig(),
+        )
+
+
 MODEL_IDS_EXPECTED = [
     ("Qwen/Qwen1.5-7B", 32768),
     ("mistralai/Mistral-7B-v0.1", 4096),
@@ -5760,6 +5897,8 @@ def test_fusion_pass_op_priority():
     [
         ("deepep_v2", False, True),
         ("deepep_v2", True, False),
+        ("mooncake_ep_v2", False, True),
+        ("mooncake_ep_v2", True, False),
         ("deepep_low_latency", False, False),
     ],
 )
