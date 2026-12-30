@@ -3154,9 +3154,9 @@ dependencies = [
 
 [[package]]
 name = "prometheus-client"
-version = "0.24.1"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cca3d75b4566b9a29fe1ed623587fb058e826eb329a0be4b7c4da1ebb2d7a6ca"
+checksum = "f021d42d29841d029b61b45a25a7ef94feaf1d744913e59665103333a56045b8"
 dependencies = [
  "dtoa",
  "itoa",
@@ -5320,9 +5320,11 @@ name = "vllm-cmd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "educe",
  "expect-test",
+ "futures",
  "itertools 0.16.0",
  "libc",
  "mimalloc",
@@ -5344,6 +5346,7 @@ dependencies = [
  "vllm-build-info",
  "vllm-chat",
  "vllm-engine-core-client",
+ "vllm-llm",
  "vllm-managed-engine",
  "vllm-mm-cache",
  "vllm-remote-llm",
