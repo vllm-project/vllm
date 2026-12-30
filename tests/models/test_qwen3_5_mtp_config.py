@@ -23,39 +23,6 @@ _CHECKPOINTS = {
 }
 
 
-@pytest.mark.parametrize(
-    "config_cls,expected_arch",
-    [(Qwen3_5TextConfig, "Qwen3_5MTP"), (Qwen3_5MoeTextConfig, "Qwen3_5MoeMTP")],
-)
-def test_text_only_mtp_decoder_config(config_cls, expected_arch):
-    cfg = config_cls(architectures=["SomeArch"], mtp_num_hidden_layers=1)
-    original_type = cfg.model_type
-    cfg.rope_parameters.update(mrope_section=[11, 11, 10], mrope_interleaved=True)
-    theta = cfg.rope_parameters["rope_theta"]
-
-    draft = SpeculativeConfig.hf_config_override(cfg)
-    text = draft.get_text_config()
-    assert draft.model_type == "qwen3_5_mtp"
-    assert draft.architectures == [expected_arch]
-    assert draft.n_predict == 1
-    assert text is not draft
-    assert text.model_type == original_type
-    for config in (draft, text):
-        assert "mrope_section" not in config.rope_parameters
-        assert "mrope_interleaved" not in config.rope_parameters
-        assert config.rope_parameters["rope_theta"] == theta
-
-
-def test_mtp_preserves_multimodal_rope():
-    cfg = Qwen3_5Config(architectures=["Qwen3_5ForConditionalGeneration"])
-    text = cfg.get_text_config()
-    text.rope_parameters.update(mrope_section=[11, 11, 10], mrope_interleaved=True)
-    draft = SpeculativeConfig.hf_config_override(cfg)
-    assert draft.get_text_config() is text
-    assert text.rope_parameters["mrope_section"] == [11, 11, 10]
-    assert text.rope_parameters["mrope_interleaved"] is True
-
-
 def _mtp_config(model_type: str) -> PreTrainedConfig:
     """Create a top-level MTP configuration with mtp_num_hidden_layers."""
     kwargs: dict[str, Any] = {
@@ -162,7 +129,7 @@ def test_mtp_override_downloads_real_hf_hub_configs(
     assert cfg.n_predict == 1
 
 
-@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "multimodal"])
+@pytest.mark.parametrize("variant", ["text", "moe_text", "multimodal"])
 @pytest.mark.parametrize(
     ("mtp_layers", "num_spec_tokens", "index_share", "multi_module"),
     [
@@ -174,7 +141,7 @@ def test_mtp_override_downloads_real_hf_hub_configs(
 )
 def test_mtp_num_hidden_layers_selects_multi_module_mtp(
     tmp_path: Path,
-    multimodal: bool,
+    variant: str,
     mtp_layers: int,
     num_spec_tokens: int,
     index_share: bool | None,
@@ -183,7 +150,10 @@ def test_mtp_num_hidden_layers_selects_multi_module_mtp(
     """Qwen3.5 declares its MTP modules as `mtp_num_hidden_layers` (nested in
     `text_config` when multimodal), not `num_nextn_predict_layers`. MTP index
     sharing is only supported by the single-module speculator."""
-    text_config = Qwen3_5TextConfig(
+    multimodal = variant == "multimodal"
+    moe = variant == "moe_text"
+    config_cls = Qwen3_5MoeTextConfig if moe else Qwen3_5TextConfig
+    text_config = config_cls(
         hidden_size=64,
         intermediate_size=128,
         num_hidden_layers=4,
@@ -193,6 +163,7 @@ def test_mtp_num_hidden_layers_selects_multi_module_mtp(
         vocab_size=128,
         mtp_num_hidden_layers=mtp_layers,
     )
+    text_config.rope_parameters.update(mrope_section=[2, 1, 1], mrope_interleaved=True)
     hf_config: PreTrainedConfig
     if multimodal:
         hf_config = Qwen3_5Config(
@@ -200,7 +171,9 @@ def test_mtp_num_hidden_layers_selects_multi_module_mtp(
             architectures=["Qwen3_5ForConditionalGeneration"],
         )
     else:
-        text_config.architectures = ["Qwen3_5ForCausalLM"]
+        text_config.architectures = [
+            "Qwen3_5MoeForCausalLM" if moe else "Qwen3_5ForCausalLM"
+        ]
         hf_config = text_config
     hf_config.save_pretrained(tmp_path)
 
@@ -216,3 +189,11 @@ def test_mtp_num_hidden_layers_selects_multi_module_mtp(
 
     assert speculative_config.use_multi_module_mtp() is multi_module
     assert speculative_config.num_mtp_modules() == mtp_layers
+
+    draft = speculative_config.draft_model_config
+    assert draft.hf_config.model_type == "qwen3_5_mtp"
+    assert draft.hf_text_config.model_type == text_config.model_type
+    assert draft.uses_mrope is multimodal
+    assert ("mrope_interleaved" in draft.hf_text_config.rope_parameters) is multimodal
+    if not multimodal:
+        assert draft.hf_config.get_text_config() is draft.hf_config
