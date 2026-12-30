@@ -94,8 +94,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.tokenizers.hf import HfTokenizer
 from vllm.utils.async_utils import make_async
@@ -757,6 +755,14 @@ class CohereRenderer(BaseHfRenderer[HfTokenizer]):
         # adapter on every request.
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # Melody gives template_id precedence over the server's custom template.
+        if params.chat_template and not params.chat_template_kwargs.get("template_id"):
+            return super().continues_chat_message(messages, params)
+        return False
+
     def _render(self, fmt: str, config_dict: dict[str, Any]) -> str:
         if fmt == "cmd3":
             return self._melody.render_cmd3(config_dict)
@@ -767,12 +773,8 @@ class CohereRenderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            self.model_config,
-            content_format="openai",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, params, content_format="openai"
         )
 
         chat_template_kwargs = dict(params.chat_template_kwargs)
@@ -794,12 +796,8 @@ class CohereRenderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            self.model_config,
-            content_format="openai",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, params, content_format="openai"
         )
 
         chat_template_kwargs = dict(params.chat_template_kwargs)

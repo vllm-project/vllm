@@ -9,14 +9,16 @@
 //! special-token matching, effort quantized to integer milli-effort, and its
 //! own canonical JSON spelling for floats.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
+use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
 
 use super::{
-    InklingChatRenderer, MAX_REASONING_EFFORT, compact_json, resolve_reasoning_effort,
+    InklingChatRenderer, MAX_REASONING_EFFORT, resolve_reasoning_effort,
     tool_call_arguments_or_empty,
 };
 use crate::error::{Error, Result};
@@ -34,15 +36,15 @@ impl InklingChatRenderer {
         let mut assistant_prefix = None;
         if request.chat_options.continue_final_message()
             && let Some((ChatMessage::Assistant { content }, rest)) = messages.split_last()
-            && let [AssistantContentBlock::Text { text }] = content.as_slice()
+            && let [AssistantContentBlock::Text { text, .. }] = content.as_slice()
         {
             assistant_prefix = Some(text.as_str());
             messages = rest;
         }
-        // A message that only declares tools writes no block: its tools are
-        // declared up front.
-        let messages: Vec<&ChatMessage> =
-            messages.iter().filter(|message| !message.only_declares_tools()).collect();
+        // Tools are declared up front, so a tool declaration is the message
+        // its text is, and writes no block without text.
+        let messages: Vec<_> =
+            messages.iter().filter_map(ChatMessage::without_declared_tools).collect();
 
         let mut out = Vec::new();
         let tools = inkling2_declared_tools(request);
@@ -54,8 +56,8 @@ impl InklingChatRenderer {
             && let Some(instruction) =
                 tool_choice_instruction(request.tool_choice(), request.parallel_tool_calls())
         {
-            match messages.first() {
-                Some(ChatMessage::System { content } | ChatMessage::Developer { content, .. }) => {
+            match messages.first().map(Cow::as_ref) {
+                Some(ChatMessage::System { content } | ChatMessage::Developer { content }) => {
                     first_system_content = Some(with_appended_text(content, &instruction));
                 }
                 _ => {
@@ -66,7 +68,7 @@ impl InklingChatRenderer {
 
         let tool_context = &request.tool_context;
         let mut tool_call_id_to_name = HashMap::new();
-        for (index, message) in messages.iter().enumerate() {
+        for (index, message) in messages.iter().map(Cow::as_ref).enumerate() {
             if !matches!(
                 message,
                 ChatMessage::System { .. } | ChatMessage::Developer { .. }
@@ -76,7 +78,7 @@ impl InklingChatRenderer {
             }
 
             match message {
-                ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+                ChatMessage::System { content } | ChatMessage::Developer { content } => {
                     let content = match &first_system_content {
                         Some(first) if index == 0 => first,
                         _ => content,
@@ -114,6 +116,9 @@ impl InklingChatRenderer {
                         name,
                         content,
                     )?;
+                }
+                ChatMessage::ToolDeclaration { .. } => {
+                    unreachable!("replaced by its text above")
                 }
                 ChatMessage::Custom { role, .. } => {
                     return Err(Error::UnsupportedChatRole { role: role.clone() });
@@ -265,7 +270,7 @@ impl InklingChatRenderer {
                     self.write_text_tokens(out, text)?;
                     out.push(self.special.end_message);
                 }
-                AssistantContentBlock::Text { text } => {
+                AssistantContentBlock::Text { text, .. } => {
                     if drop_empty_text && text.is_empty() {
                         continue;
                     }
@@ -357,6 +362,10 @@ fn tool_choice_instruction(
             ))
         }
     }
+}
+
+fn compact_json(value: &Value) -> Result<String> {
+    serde_json::to_string(value).map_err(|error| Error::ChatTemplate(error.as_report().to_string()))
 }
 
 fn ascii_json_string(text: &str) -> String {
