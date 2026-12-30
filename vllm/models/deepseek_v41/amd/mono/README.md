@@ -19,7 +19,10 @@ new, reading vLLM's KV records and weights as loaded.
   vLLM's Engram running before K1). On the index sources (2, 8, 14, 20 with
   their compressor; 24, 28, 32, 36) K1 also hands out its normed input and bf16
   qr, vLLM's compressor and indexer run between K1 and K2, and K2 builds the
-  key table from that top-k. The FFN launch serves a layer outside these (an
+  key table from that top-k. At TP8 on plain fp8 rows K1 also runs the index
+  source's kv_score and weights_proj GEMVs on its normed input (`stages/ixp.py`,
+  between the q / kv norms and wq_b), and the compressor and the indexer's query
+  chain take those outputs. The FFN launch serves a layer outside these (an
   MXFP8 KV cache, another indexer). The DSpark draft's three layers run the same
   K1 / K2 on a runner of their own (128 experts / top-3, window-only attention over
   the block's non-causal SWA rows).
@@ -27,7 +30,13 @@ new, reading vLLM's KV records and weights as loaded.
 - Steps: decode only (FULL graph or eager), M <= 48 rows (8 requests x 6
   DSpark tokens), TP2 / TP4 / TP8 (gfx950), `fp8_ds_mla` KV records (ROCm) or,
   on gfx950, plain fp8 rows (`--kv-cache-dtype fp8_e4m3`, `MonoBuild.plain_fp8_kv`),
-  text tokens (the routing bias is `e_score_correction_bias`).
+  text tokens (the routing bias is `e_score_correction_bias`). On gfx942 the
+  replay batch of an eager prefill step also runs here, as decode-only steps of
+  32 rows, once the JIT warmup that follows the capture of the decode graphs
+  has compiled that step width (so not without graphs or without the warmup),
+  when the batch has no replay graph, serving is text-only with fixed
+  verification, and only its last request keeps more rows than a decode holds
+  (`DeepseekV41RocmModelState._replay_parts`).
 - Tuned builds (`MonoBuild.tuned`): on gfx950, the target's whole layers at
   TP2 and the target's and DSpark draft's whole layers at TP4 and TP8, of every
   compress ratio, compile paths tuned for those step widths, bit-exact against
@@ -37,10 +46,10 @@ new, reading vLLM's KV records and weights as loaded.
   (`MonoBuild.tuned_front`), and so does the FFN seam of K2 and of the FFN
   launch (`MonoBuild.tuned_seam`, on the generic layout). `MonoBuild.generic`
   builds the generic code for them too: the numerics test's bit-for-bit
-  reference. A TP4 ratio-2 target layer at up to 24 rows
+  reference. A TP4 / TP8 ratio-2 target layer at up to 24 rows
   (`MonoBuild.tp4_tuned`) also moves tag-free peer words and runs a shorter
   chain in front of the MoE; the FFN seam's tag-free words
-  (`MonoBuild.dense_seam`) serve every TP4 layer at up to 24 rows.
+  (`MonoBuild.dense_seam`) serve every TP4 / TP8 layer at up to 24 rows.
 - gfx942's fast build (`MonoBuild.fast`): at TP8 on an MI300X (304 compute
   units), K2 runs one CTA a CU (`arch.k2_ctas`) and the whole
   layers take paths built for that grid: the attention all-reduce as a
@@ -109,17 +118,25 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   (value, tag) pairs. Every rank runs the same launches, so the epochs agree;
   peer regions alternate by epoch parity, and a rank cannot run two steps ahead
   of a peer (each step's reduce waits on every rank's push).
-  The TP4 tuned build's two all-gathers (FFN seam, MoE) push tag-free words
-  instead (`common/sync.py`, `dense_put`), in regions past the tagged ones.
+  The TP4 / TP8 tuned builds' two all-gathers (FFN seam, MoE) push tag-free
+  words instead (`common/sync.py`, `dense_put`), in regions past the tagged
+  ones. A tag-free wait gives up after `DENSE_SPIN_LIMIT` (2^31 - 1)
+  back-to-back re-polls, minutes, and sets a sticky error word in the rank's
+  peer buffer; K1's index projections (`stages/ixp.py`) flag the same word
+  when a part wait gives up. Each runner (the target's, and the DSpark draft's
+  with its own peer buffer) asserts its word is 0 once a step, at the first
+  layer it launches.
   gfx942's fast build keeps its reduce-scatter and all-gather regions there
-  (`layer.rsag_shift`).
+  (`layer.rsag_shift`) and no tag-free words.
 
 ## DSpark draft head and glue (outside the layer launches)
 
 - `draft_head.py`: with greedy drafts, the 5 Markov positions run vocab-sharded
   in one Triton launch (each rank's lm_head shard, the bias of the previous
   token, a cross-rank argmax by tagged words in peer memory). Probabilistic
-  drafts keep `ops/fused_markov.py`.
+  drafts at TP8 run the same way in `draft_head_sampled.py` (vLLM's keyed
+  Gumbel noise, tagged 64-bit words, the full-vocabulary draft logits staged
+  from the peers' shards); other TP sizes keep `ops/fused_markov.py`.
 - `draft_embed.py`: the block's embedding as one launch that reads each token's
   row from the owner rank's vocab shard in peer memory, writing the rows and
   the hc_mult streams. Where it does not apply, the draft takes the target's
@@ -176,9 +193,9 @@ pytest -v -s tests/models/test_dsv41_mono_numerics.py
 pytest -v -s tests/models/test_dsv41_mono_layers.py
 ```
 
-They give `11 passed, 8 skipped` and `12 passed, 12 skipped` there (the skips
+They give `11 passed, 8 skipped` and `14 passed, 12 skipped` there (the skips
 are gfx950's cases), in about 16 and 35 minutes with a cold JIT cache. A node
-of fewer GPUs skips these eleven as "needs 8 GPUs":
+of fewer GPUs skips these twelve as "needs 8 GPUs":
 
 - `test_mono_fast_build_matches_main_942`: the fast build against the
   256-CTA kernels on the same steps, digest by digest on every rank: every
@@ -197,12 +214,14 @@ of fewer GPUs skips these eleven as "needs 8 GPUs":
   rows with `--monokernel` on and off.
 - `test_largestep_in_padded_cuda_graphs[TP8-45req-padded-to-48]`: the
   large-step block in padded CUDA graphs against eager steps.
+- `test_mono_replay_batch_runs_by_parts[8]`: a prefill's replay batch as
+  decode-only steps on the mono path against vLLM's path, row by row.
 
 ## Step glue and fused LM head (gfx950; `amd/model_state.py`, `glue.py`, `lm_head/`)
 
 `DeepseekV41RocmModelState` (the model's own `get_model_state_cls`) attaches
 these to the model state's methods. Off gfx950, or without `--monokernel`,
-every override defers to the parent.
+each of them defers to the parent.
 
 - `_build_attn_metadata` writes the decode SWA metadata of every SWA group in
   one launch (`swa_group_meta.py`) in place of the builders' own launches.

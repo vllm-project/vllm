@@ -285,8 +285,27 @@ def test_strict_tool_without_parameters_still_takes_an_object(tokenizer):
 def test_text_between_calls_rejects_other_control_ids(tokenizer):
     _, grammar = _constrained(tokenizer, tool_choice="auto")
     assert grammar is not None
-    for n in (0, 1, 2, 4):
+    for n in (0, 1, 4):
         assert not _accepts(grammar, _output_ids(tokenizer, "now", n))
+
+
+def test_content_can_close_reasoning_again(tokenizer):
+    """A model that kept reasoning in content ends it with a second `<ctrl2>`:
+    the grammar admits it and the parser hides it."""
+    request, grammar = _constrained(tokenizer, tool_choice="auto")
+    assert grammar is not None
+    visible = _output_ids(tokenizer, "now", 2, "brown", 3, CALL, 4)
+    assert _accepts(grammar, visible + _output_ids(tokenizer, 100))
+
+    output = _output_ids(tokenizer, "the quick", 2) + visible
+    reasoning, content, tool_calls = ErgoParser(tokenizer, request.tools).parse(
+        tokenizer.decode(output),
+        request,
+        enable_auto_tools=True,
+        model_output_token_ids=output,
+    )
+    assert (reasoning, content) == ("the quick", "nowbrown")
+    assert [(c.name, c.arguments) for c in tool_calls or []] == [("f", '{"x":1}')]
 
 
 @pytest.mark.parametrize("shape", ["member_before_arguments", "many_members"])

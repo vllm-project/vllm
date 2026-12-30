@@ -28,6 +28,9 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
     AiterTritonMxfp4Mxfp8Experts,
 )
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+    AiterW4A16Experts,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
@@ -57,7 +60,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.utils.torch_utils import aux_stream
 
@@ -146,7 +149,11 @@ class ErgoMLP(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         if self.akr_weights:
-            self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down)
+            refill_derived(
+                self,
+                "akr",
+                AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down),
+            )
 
     def forward(self, x: torch.Tensor, sequence_parallel: bool = False) -> torch.Tensor:
         """With `sequence_parallel`, `x` and the output hold the current rank's
@@ -487,10 +494,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        if not isinstance(
-            experts,
-            (ErgoAiterMxfp4Experts, AiterTritonMxfp4Mxfp8Experts, TritonExperts),
-        ):
+        hookable = (
+            ErgoAiterMxfp4Experts,
+            AiterTritonMxfp4Mxfp8Experts,
+            AiterW4A16Experts,
+            TritonExperts,
+        )
+        if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo needs an expert backend with unweighted GEMM2 rows; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."

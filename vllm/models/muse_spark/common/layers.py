@@ -372,6 +372,8 @@ class MuseSparkQKVOGateParallelLinear(ColumnParallelLinear):
             f"projection: {total_num_kv_heads=}, tp_size={self.tp_size}."
         )
         self.num_heads = total_num_heads // self.tp_size
+        q, kv = total_num_heads * head_size, total_num_kv_heads * head_size
+        self.output_sizes = [q, kv, kv, q]
         self.num_kv_heads = total_num_kv_heads // self.tp_size
 
     def weight_loader(

@@ -911,8 +911,10 @@ def test_lru_lora_model_manager(default_vllm_config, dist_init, dummy_model, dev
     assert manager.lora_index_to_id[0] == 1
     assert manager.lora_index_to_id[1] == 2
 
-    # Add over capacity
+    # Checking membership must leave adapter 1 first in line for eviction.
+    assert manager.has_adapter(1)
     assert manager.add_adapter(model_lora3)
+    assert not manager.has_adapter(1)
     assert manager.add_adapter(model_lora4)
     assert manager.activate_adapter(3)
     assert manager.activate_adapter(4)
