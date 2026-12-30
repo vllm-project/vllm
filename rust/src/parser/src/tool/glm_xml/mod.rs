@@ -364,12 +364,25 @@ fn parse_parameter(input: &mut &str) -> ModalResult<(String, String)> {
         _: literal(ARG_KEY_END),
         _: ws0,
         _: literal(ARG_VALUE_START),
-        take_until(0.., ARG_VALUE_END),
+        take_until(0.., ARG_VALUE_END).verify(|value: &str| !swallows_next_tool_call(value)),
         _: literal(ARG_VALUE_END),
     )
     .parse_next(input)?;
 
     Ok((key.trim().to_string(), value.to_string()))
+}
+
+/// Detect an argument value that ran past the end of its own tool call
+/// into the next one, e.g. when the closing `</arg_value>` of a value is
+/// missing and another call follows. Such a value contains `</tool_call>`
+/// followed by the next call's `<arg_value>`. Parsing it would silently merge
+/// the two calls (the second value would win the shared key), so reject it
+/// and let the whole call fail to parse, as it did before argument values
+/// were skipped while scanning for the call end.
+fn swallows_next_tool_call(value: &str) -> bool {
+    value
+        .find(TOOL_CALL_END)
+        .is_some_and(|at| value[at + TOOL_CALL_END.len()..].contains(ARG_VALUE_START))
 }
 
 #[cfg(test)]
@@ -573,6 +586,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn glm47_runaway_arg_value_fails_to_parse() {
+        let tools = write_file_tools();
+        // The first call is missing the end of its `text` value and is
+        // followed by another call: the open value runs into the second
+        // call. Merging them would report the second file's text with the
+        // first file's path, so the parse must fail instead.
+        let text = "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.txt</arg_value><arg_key>text</arg_key><arg_value>one</tool_call><tool_call>write_file<arg_key>path</arg_key><arg_value>b.txt</arg_value><arg_key>text</arg_key><arg_value>hi</arg_value></tool_call>";
+
+        let mut parser = glm47_parser(&tools);
+        let error = parser.parse_complete(text).unwrap_err();
+        assert!(error.as_report().to_string().contains("tool parser parsing failed"));
+
+        let whole = text.chars().count();
+        for chunk_size in [1, 3, 7, whole] {
+            let mut parser = glm47_parser(&tools);
+            let mut error = None;
+            for chunk in split_by_chars(text, chunk_size) {
+                match parser.parse_chunk(&chunk) {
+                    Ok(_) => {}
+                    Err(err) => {
+                        error = Some(err);
+                        break;
+                    }
+                }
+            }
+            let error = error.expect("streaming must fail on the run-away value");
+            assert!(error.as_report().to_string().contains("tool parser parsing failed"));
+        }
+    }
+
+    #[test]
+    fn glm45_runaway_arg_value_fails_to_parse() {
+        // The same unclosed value in the GLM-4.5 layout.
+        let text = "<tool_call>write_file\n<arg_key>path</arg_key>\n<arg_value>a.txt</arg_value>\n<arg_key>text</arg_key>\n<arg_value>one</tool_call><tool_call>write_file\n<arg_key>path</arg_key>\n<arg_value>b.txt</arg_value>\n<arg_key>text</arg_key>\n<arg_value>hi</arg_value>\n</tool_call>";
+
+        let mut parser = Glm45MoeToolParser::new(&write_file_tools());
+        let error = parser.parse_complete(text).unwrap_err();
+        assert!(error.as_report().to_string().contains("tool parser parsing failed"));
+
+        let mut parser = Glm45MoeToolParser::new(&write_file_tools());
+        let mut error = None;
+        for chunk in split_by_chars(text, 9) {
+            match parser.parse_chunk(&chunk) {
+                Ok(_) => {}
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        let error = error.expect("streaming must fail on the run-away value");
+        assert!(error.as_report().to_string().contains("tool parser parsing failed"));
     }
 
     #[test]
