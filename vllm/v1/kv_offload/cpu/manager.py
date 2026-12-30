@@ -559,7 +559,10 @@ class CPUOffloadingManager(OffloadingManager):
         if new_store_misses:
             # ARC learns from B1/B2 before insert() removes the ghost entry.
             # Deduplication makes this one policy observation per request.
-            self._policy.on_store_miss(new_store_misses, req_context)
+            if record_stored:
+                self._policy.on_store_miss(new_store_misses, req_context)
+            else:
+                self._policy.on_promotion(new_store_misses, req_context)
             state.store_miss_keys.update(new_store_misses)
 
         recorded_keys = set(keys_to_store)

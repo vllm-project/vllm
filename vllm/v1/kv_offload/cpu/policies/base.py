@@ -93,6 +93,11 @@ class CachePolicy(ABC):
         """
         return
 
+    def on_promotion(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> None:
+        """Observe misses that another tier or a peer fills, before their cache
+        entries are inserted. Unlike a store miss, no KV was computed again."""
+        self.on_store_miss(keys, req_context)
+
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],

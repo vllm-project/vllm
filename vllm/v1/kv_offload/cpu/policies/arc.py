@@ -64,6 +64,7 @@ class ARCCachePolicy(CachePolicy):
         The algorithm self-tunes the recency vs. frequency trade-off:
         - B1 hit: Recent access patterns matter more → increase T1.
         - B2 hit: Frequent access patterns matter more → decrease T1.
+        - A ghost hit that another tier fills leaves T1's target alone.
     """
 
     def __init__(self, cache_capacity: int):
@@ -214,6 +215,14 @@ class ARCCachePolicy(CachePolicy):
     ) -> None:
         self._get_running_keys(req_context).ghost_hits.update(
             key for key in reversed(list(keys)) if self._adapt_to_ghost_hit(key)
+        )
+
+    @override
+    def on_promotion(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> None:
+        # A second use, but no reason to change the balance: evicting the chunk
+        # cost a read, not a recompute.
+        self._get_running_keys(req_context).ghost_hits.update(
+            key for key in keys if key in self.b1 or key in self.b2
         )
 
     @override
