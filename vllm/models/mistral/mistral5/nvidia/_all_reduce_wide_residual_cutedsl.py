@@ -3,7 +3,8 @@
 """CuTe DSL MNNVL Lamport all-reduce + Mistral 5 wide-residual + RMSNorm (+ MXFP8).
 
 Adapted from vLLM's `all_reduce_mhc.py` (FlashInfer LL/BT MNNVL CuTe DSL kernels)
-for Mistral 5 on Blackwell NVLink systems (e.g. H=5632, num_residual_streams=3).
+for Mistral 5 on Blackwell and Hopper NVLink systems
+(e.g. H=5632, num_residual_streams=3).
 
 Key adaptations over `all_reduce_mhc.py`:
 - FP32 or BF16 3-stream static wide-residual write/read (diagonal retention, static
@@ -741,53 +742,63 @@ class AllReduceWideResidual:
             # Rendezvous symmetric-memory mailboxes and verify multicast/peer
             # pointers before any CuTe compilation so every rank either passes
             # or raises MnnvlUnavailableError at the exact same point.
-            self._ll_mailbox = symm_mem.empty(
-                (LAMPORT_GENERATIONS, self.tp, max_num_tokens, hidden_size),
-                dtype=torch.bfloat16,
-                device=self.device,
-            )
-            self._ll_handle = symm_mem.rendezvous(self._ll_mailbox, group)
-            ll_mc = int(self._ll_handle.multicast_ptr or 0)
-            if not ll_mc or ll_mc % 16:
-                raise MnnvlUnavailableError(
-                    "NVLink multicast unavailable for LL mailbox"
+            try:
+                self._ll_mailbox = symm_mem.empty(
+                    (LAMPORT_GENERATIONS, self.tp, max_num_tokens, hidden_size),
+                    dtype=torch.bfloat16,
+                    device=self.device,
                 )
+                self._ll_handle = symm_mem.rendezvous(self._ll_mailbox, group)
+                ll_mc = int(self._ll_handle.multicast_ptr or 0)
+                if not ll_mc or ll_mc % 16:
+                    raise MnnvlUnavailableError(
+                        "NVLink multicast unavailable for LL mailbox"
+                    )
+
+                self._bt_mailbox = symm_mem.empty(
+                    (LAMPORT_GENERATIONS, self.tp, self._owner_capacity, hidden_size),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                self._bt_handle = symm_mem.rendezvous(self._bt_mailbox, group)
+                owner_ptrs = [
+                    self._bt_handle.get_remote_tensor(
+                        peer, self._bt_mailbox.shape, self._bt_mailbox.dtype
+                    ).data_ptr()
+                    for peer in range(self.tp)
+                ]
+                if not all(owner_ptrs):
+                    raise MnnvlUnavailableError(
+                        "NVLink peer mapping unavailable for BT mailbox"
+                    )
+
+                self._bt_reduced = symm_mem.empty(
+                    (LAMPORT_GENERATIONS, max_num_tokens, hidden_size),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                self._bt_reduced_handle = symm_mem.rendezvous(self._bt_reduced, group)
+                bt_mc = int(self._bt_reduced_handle.multicast_ptr or 0)
+                if not bt_mc or bt_mc % 16:
+                    raise MnnvlUnavailableError(
+                        "NVLink multicast unavailable for BT reduced mailbox"
+                    )
+            except (MnnvlUnavailableError, torch.OutOfMemoryError):
+                raise
+            except RuntimeError as exc:
+                raise MnnvlUnavailableError(
+                    f"Symmetric memory rendezvous unavailable: {exc}"
+                ) from exc
+
             self._ll_multicast = ll_mc
             self._ll_mailbox.view(torch.int16).fill_(-32768)
             self._ll_stage_state = torch.zeros(2, dtype=torch.int32, device=self.device)
             self._ll_mailbox_cute = to_cute(self._ll_mailbox.flatten(), 16)
             self._ll_stage_cute = to_cute(self._ll_stage_state, 4)
 
-            self._bt_mailbox = symm_mem.empty(
-                (LAMPORT_GENERATIONS, self.tp, self._owner_capacity, hidden_size),
-                dtype=torch.bfloat16,
-                device=self.device,
-            )
-            self._bt_handle = symm_mem.rendezvous(self._bt_mailbox, group)
-            owner_ptrs = [
-                self._bt_handle.get_remote_tensor(
-                    peer, self._bt_mailbox.shape, self._bt_mailbox.dtype
-                ).data_ptr()
-                for peer in range(self.tp)
-            ]
-            if not all(owner_ptrs):
-                raise MnnvlUnavailableError(
-                    "NVLink peer mapping unavailable for BT mailbox"
-                )
             self._bt_owner_ptrs = torch.tensor(
                 owner_ptrs, dtype=torch.int64, device=self.device
             )
-            self._bt_reduced = symm_mem.empty(
-                (LAMPORT_GENERATIONS, max_num_tokens, hidden_size),
-                dtype=torch.bfloat16,
-                device=self.device,
-            )
-            self._bt_reduced_handle = symm_mem.rendezvous(self._bt_reduced, group)
-            bt_mc = int(self._bt_reduced_handle.multicast_ptr or 0)
-            if not bt_mc or bt_mc % 16:
-                raise MnnvlUnavailableError(
-                    "NVLink multicast unavailable for BT reduced mailbox"
-                )
             self._bt_multicast = bt_mc
             self._bt_mailbox.view(torch.int16).fill_(-32768)
             self._bt_reduced.view(torch.int16).fill_(-32768)
