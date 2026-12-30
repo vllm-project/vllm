@@ -1330,12 +1330,14 @@ class VllmConfig:
                 compilation_config.cudagraph_capture_sizes = []
 
     def _downgrade_mm_prefix_full_cudagraph(self, *, allow_piecewise: bool) -> None:
+        if self.compilation_config.cudagraph_mode != CUDAGraphMode.FULL:
+            return
         model_config = self.model_config
         if (
             model_config is None
-            or not model_config.supports_multimodal_inputs
+            or model_config.multimodal_config is None
             or not model_config.is_mm_prefix_lm
-            or self.compilation_config.cudagraph_mode != CUDAGraphMode.FULL
+            or not model_config.supports_multimodal_inputs
         ):
             return
         target_mode = (
