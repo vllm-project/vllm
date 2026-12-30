@@ -538,8 +538,7 @@ def preprocess_mamba_align_fused_kernel(
       3. Advance state_idx to the new running block. Reset num_accepted to 1
          when the block changes: the migrated convolution state
          now sits at the start of the new block and must be read with the neutral
-         accepted-token bias. The pre-copy moves the ReplaySSM ring trackers
-         with the rest of the page.
+         accepted-token bias. Only in-page ReplaySSM trackers migrate.
     """
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_reqs
@@ -735,7 +734,11 @@ def _get_mamba_gpu_state_copy_funcs(
 ) -> MambaStateCopyFuncs:
     state_copy_funcs = copy_funcs[spec.mamba_type]
     scale_pages = _mamba2_ssm_scale_pages(spec)
-    if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
+    if (
+        isinstance(layer, MambaBase)
+        and layer.use_replayssm_trackers
+        and layer.request_replay_tracker is None
+    ):
         if (
             len(spec.shapes) != 6 + scale_pages
             or len(spec.dtypes) != len(spec.shapes)

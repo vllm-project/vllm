@@ -1503,7 +1503,14 @@ def get_global_kv_cache_groups(
     # Get global KV cache groups. This also handles spec unification for
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_layer_configs may be modified in-place.
-    return get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
+    groups = get_kv_cache_groups_from_builder(
+        builder, vllm_config, merged_layer_configs
+    )
+    if vllm_config.use_request_replay:
+        from vllm.model_executor.layers.mamba.replay_ring import bind_worker_pages
+
+        bind_worker_pages(layer_configs, merged_layer_configs)
+    return groups
 
 
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
@@ -1529,6 +1536,12 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
 
         Enforces the default HMA and block-packing layout requirements.
         """
+        if vllm_config.use_request_replay:
+            from vllm.model_executor.layers.mamba.replay_ring import ReplayRingSpec
+
+            layer_configs = [
+                lc for lc in layer_configs if not isinstance(lc.spec, ReplayRingSpec)
+            ]
         supported_names = [layout.name for layout in candidates]
         filtered = list(candidates)
         # A block-compact layout means the block is densely packed in memory, so any
@@ -1590,6 +1603,10 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         A model implementing `SupportsKVCacheGrouping` owns the grouping
         decision; otherwise the default grouping is used.
         """
+        if vllm_config.use_request_replay:
+            from vllm.model_executor.layers.mamba.replay_ring import plan_replay_groups
+
+            return plan_replay_groups(vllm_config, layer_configs)
         if not vllm_config.model_config.supports_kv_cache_grouping:
             return get_kv_cache_groups(vllm_config, layer_configs)
         if vllm_config.attention_config.hisparse_config is not None:

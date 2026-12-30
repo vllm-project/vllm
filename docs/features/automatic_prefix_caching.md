@@ -119,6 +119,15 @@ The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt s
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
+#### Request-local replay rings for Qwen3.5 MoE
+
+On CUDA, add `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`
+to the Triton ReplaySSM flags above for Qwen3.5 MoE.
+With the hybrid KV cache manager, each active request draws replay storage
+from the shared pool. Cached prefix checkpoints retain only the convolution
+and SSM states. The layout falls back to in-page rings with pipeline or
+context parallelism, microbatching, or KV transfer.
+
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:
