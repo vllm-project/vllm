@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn interpolation_is_rejected_at_load() {
-        assert!(Transform::compile("test", &json!({"name": "fn_{name}"})).is_err());
+        Transform::compile("test", &json!({"name": "fn_{name}"})).unwrap_err();
         assert_eq!(
             Transform::compile("test", &json!("no placeholder")).unwrap(),
             Transform::Literal(json!("no placeholder"))
