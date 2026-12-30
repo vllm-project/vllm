@@ -354,6 +354,13 @@ class CacheConfig:
     backends that declare these dtypes accept them (currently FlashInfer
     ReplaySSM with Triton prefill). Decode writes honor the Mamba
     stochastic-rounding settings; prefill uses nearest rounding."""
+    mamba_prompt_checkpoint_backoff: int = Field(default=0, ge=0)
+    """Save the Mamba state for prefix caching this many tokens before the end
+    of the prompt. Set it slightly above the number of tokens that the next turn
+    changes at the end of the previous prompt. A turn that changes nothing
+    recomputes about this many extra tokens. Requires a `prefix_match_unit`
+    smaller than the Mamba block size. With NIXL push and
+    `mamba_checkpoint_backoff`, use the same value on both sides."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the
@@ -487,6 +494,7 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
+            "mamba_prompt_checkpoint_backoff",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",

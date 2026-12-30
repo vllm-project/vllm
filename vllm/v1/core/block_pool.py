@@ -215,6 +215,8 @@ class BlockPool:
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+        # Tokens between the prompt's end and its saved Mamba state.
+        self.prompt_checkpoint_backoff = 0
         self._weak_self = weakref.ref(self)
         # All kv-cache blocks.
         self.blocks: list[KVCacheBlock] = [

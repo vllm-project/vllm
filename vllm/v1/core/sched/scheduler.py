@@ -406,6 +406,9 @@ class Scheduler(SchedulerInterface):
             hash_block_size=hash_block_size,
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
+            mamba_prompt_checkpoint_backoff=(
+                self.cache_config.mamba_prompt_checkpoint_backoff
+            ),
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
@@ -683,8 +686,9 @@ class Scheduler(SchedulerInterface):
         )
 
         end = start + num_new_tokens
+        backoff = self.cache_config.mamba_prompt_checkpoint_backoff
         prompt_checkpoint = get_reusable_prefix_length(
-            request.num_prompt_tokens,
+            request.num_prompt_tokens - backoff,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             alignment_tokens=ckpt_block_size,
         )
@@ -748,7 +752,8 @@ class Scheduler(SchedulerInterface):
             last_cache_position,
             # Stop at the prompt checkpoint unless the backend saves it internally.
             tail_boundary
-            if last_cache_position < tail_boundary < request.num_prompt_tokens
+            if (backoff or last_cache_position < tail_boundary)
+            and tail_boundary < request.num_prompt_tokens
             else 0,
             # Marconi shared-prefix junction: cache its state so sibling
             # requests sharing the prefix can reuse it.

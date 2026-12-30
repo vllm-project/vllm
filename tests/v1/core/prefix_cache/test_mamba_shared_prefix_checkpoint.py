@@ -56,7 +56,9 @@ def _stub(manager, block_size, hash_block_size):
         hash_block_size < block_size and manager.coordinator.enable_partial_hash_hits
     )
     return SimpleNamespace(
-        cache_config=SimpleNamespace(block_size=block_size),
+        cache_config=SimpleNamespace(
+            block_size=block_size, mamba_prompt_checkpoint_backoff=0
+        ),
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         max_num_scheduled_tokens=1 << 20,
         num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
@@ -385,3 +387,99 @@ def test_disabled_by_default():
     )
     request.shared_prefix_boundary = 2000
     assert Scheduler._mamba_block_aligned_split(stub, request, 8192) == 1536
+
+
+@pytest.mark.parametrize("retention", [0, None])
+@pytest.mark.parametrize("internal", [False, True])
+@pytest.mark.parametrize("size", [545, 593, 751, 1024, 1088, 1113])
+def test_prompt_checkpoint_backoff(size, internal, retention):
+    """A rewritten prompt suffix can reuse the earlier state across all groups."""
+    from tests.v1.core.test_prefix_caching import _replace_group
+
+    init_none_hash(sha256)
+    bs, unit, backoff = 512, 64, 96
+    config = _make_hybrid_kv_cache_config(bs, 100, ["full", "mamba", "mamba"])
+    if internal:
+        for group in (1, 2):
+            _replace_group(
+                config,
+                group,
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=unit,
+            )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=unit,
+        num_hash_lookahead_tokens=2,
+        mamba_prompt_checkpoint_backoff=backoff,
+        retention_interval=retention,
+    )
+    stub = _stub(manager, bs, unit)
+    stub.cache_config.mamba_prompt_checkpoint_backoff = backoff
+    stub.mamba_has_prefill_checkpoint_blocks = internal
+    stub.mamba_prefill_checkpoint_alignment = unit if internal else None
+
+    def request(name, tokens):
+        return make_request(name, tokens, unit, sha256, num_hash_lookahead_tokens=2)
+
+    tokens = PREFIX[:size]
+    producer = request("producer", tokens)
+    boundary = (size - backoff - 2) // unit * unit
+    assert manager.get_state_checkpoint_tokens(size) == boundary
+    if internal:
+        assert Scheduler._mamba_block_aligned_split(stub, producer, size) == size
+        assert manager.allocate_slots(producer, size) is not None
+        checkpoints, retained = manager.take_mamba_prefill_checkpoints()
+        for group in (1, 2):
+            assert checkpoints[group][producer.request_id][0] == boundary
+        manager.block_pool.free_blocks(retained)
+        producer.num_computed_tokens = size
+    else:
+        assert boundary in _prefill(manager, stub, producer)
+    manager.free(producer)
+    manager.new_step_starts()
+
+    def hit(ids):
+        return manager.get_computed_blocks(request("reader", ids))[1]
+
+    assert hit(tokens + [42]) >= boundary
+    assert hit(tokens[:-backoff] + [42, 43, 44]) == boundary
+    # The second lookahead token is still part of the checkpoint hash.
+    assert hit(tokens[: boundary + 1] + [42, 43, 44]) < boundary
+
+
+def test_prompt_checkpoint_backoff_requires_partial_hits():
+    init_none_hash(sha256)
+    config = _make_hybrid_kv_cache_config(512, 100, ["full", "mamba"])
+    with pytest.raises(ValueError, match="requires prefix caching"):
+        make_kv_cache_manager(
+            config,
+            max_model_len=4096,
+            enable_caching=True,
+            hash_block_size=512,
+            mamba_prompt_checkpoint_backoff=96,
+        )
+
+
+def test_prompt_checkpoint_backoff_short_prompt():
+    init_none_hash(sha256)
+    config = _make_hybrid_kv_cache_config(512, 100, ["full", "mamba"])
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=64,
+        mamba_prompt_checkpoint_backoff=128,
+        retention_interval=0,
+    )
+    stub = _stub(manager, 512, 64)
+    stub.cache_config.mamba_prompt_checkpoint_backoff = 128
+    request = make_request("short", PREFIX[:100], 64, sha256)
+    assert manager.get_state_checkpoint_tokens(100) == 0
+    assert _prefill(manager, stub, request) == [100]
+    manager.free(request)
+    manager.new_step_starts()
+    reader = make_request("reader", PREFIX[:200], 64, sha256)
+    assert manager.get_computed_blocks(reader)[1] == 0

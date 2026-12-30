@@ -251,6 +251,10 @@ def get_nixl_compatibility_factors(
         and kv_transfer_config.get_from_extra_config("mamba_checkpoint_backoff", False)
     ):
         factors["mamba_checkpoint_backoff"] = True
+        if cache_config.mamba_prompt_checkpoint_backoff:
+            factors["mamba_prompt_checkpoint_backoff"] = (
+                cache_config.mamba_prompt_checkpoint_backoff
+            )
     return factors
 
 

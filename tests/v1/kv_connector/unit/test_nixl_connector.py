@@ -5049,16 +5049,16 @@ def test_mamba_checkpoint_backoff_compatibility_hash(mode):
         "FLASH_ATTN",
         transfer_mode=mode,
     )
-    on_hash = compute_nixl_compatibility_hash(
-        create_vllm_config(
-            kv_connector_extra_config={"mamba_checkpoint_backoff": True}
-        ),
-        "FLASH_ATTN",
-        transfer_mode=mode,
+    config = create_vllm_config(
+        kv_connector_extra_config={"mamba_checkpoint_backoff": True}
     )
+    on_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN", transfer_mode=mode)
+    config.cache_config.mamba_prompt_checkpoint_backoff = 64
+    earlier = compute_nixl_compatibility_hash(config, "FLASH_ATTN", transfer_mode=mode)
 
     assert off_hash == default_hash
     assert (on_hash == default_hash) is (mode == "pull")
+    assert (earlier == on_hash) is (mode == "pull")
 
 
 @pytest.mark.skip_global_cleanup

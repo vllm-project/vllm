@@ -1015,14 +1015,14 @@ class FullAttentionManager(SingleTypeKVCacheManager):
     ) -> None:
         """Cache the prompt tail when it ends inside a cache block.
 
-        Only the final prompt hash boundary is registered as a partial
+        Only the chosen prompt checkpoint is registered as a partial
         prefix-cache entry; intermediate hash boundaries inside the same cache
         block are intentionally skipped.
         """
         hash_block_size = self.block_pool.hash_block_size
         boundary_tokens = min(
             get_reusable_prefix_length(
-                request.num_prompt_tokens,
+                request.num_prompt_tokens - self.block_pool.prompt_checkpoint_backoff,
                 num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
                 alignment_tokens=hash_block_size,
             ),
@@ -2457,7 +2457,8 @@ class MambaManager(SingleTypeKVCacheManager):
         lookahead = self.block_pool.num_hash_lookahead_tokens
         candidates = [
             get_reusable_prefix_length(
-                num_prompt_tokens if num_prompt_tokens is not None else query_end,
+                (num_prompt_tokens if num_prompt_tokens is not None else query_end)
+                - self.block_pool.prompt_checkpoint_backoff,
                 lookahead,
                 self.cache_hit_alignment_tokens,
             )
@@ -2466,20 +2467,22 @@ class MambaManager(SingleTypeKVCacheManager):
             candidates.append(
                 get_reusable_prefix_length(query_end, lookahead, self.block_size)
             )
-        return max(
-            (
-                pos
-                for pos in candidates
-                if is_mamba_prefill_checkpoint_valid(
-                    query_start,
-                    query_end,
-                    pos,
-                    self.block_pool.hash_block_size,
-                    self.prefill_checkpoint_alignment,
-                )
-            ),
-            default=0,
+        valid = (
+            pos
+            for pos in candidates
+            if is_mamba_prefill_checkpoint_valid(
+                query_start,
+                query_end,
+                pos,
+                self.block_pool.hash_block_size,
+                self.prefill_checkpoint_alignment,
+            )
         )
+        # When the backoff crosses a block boundary the earlier prompt
+        # checkpoint takes precedence over the last full block in the chunk.
+        if self.block_pool.prompt_checkpoint_backoff:
+            return next(valid, 0)
+        return max(valid, default=0)
 
     def has_unmaterialized_hit(
         self,
@@ -3015,7 +3018,7 @@ class MambaManager(SingleTypeKVCacheManager):
         if num_tokens <= 0 or num_tokens % hash_block_size != 0:
             return None
         latest_prompt_hash_boundary = get_reusable_prefix_length(
-            request.num_prompt_tokens,
+            request.num_prompt_tokens - self.block_pool.prompt_checkpoint_backoff,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
             alignment_tokens=hash_block_size,
         )

@@ -31,6 +31,14 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
+### Prompts whose ending changes on the next turn
+
+A Mamba state can be reused only if every token before it is unchanged. By default vLLM saves the state at the last prefix match unit of the prompt. If the client or chat template changes the end of the previous prompt on the next turn, for example by removing a trailing reminder, that state no longer matches and the next turn resumes from an earlier block boundary.
+
+`--mamba-prompt-checkpoint-backoff N` saves the state `N` tokens before the end of the prompt instead. The default is 0. Set `N` slightly above the number of tokens that change. Leave it at 0 when each turn only appends to the previous prompt, because every turn then recomputes about `N` extra tokens. It needs a `--prefix-match-unit` smaller than the Mamba block size.
+
+KV storage connectors still look for the state at the default position, so they do not store the earlier one.
+
 ### Decode checkpoint alignment
 
 Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.

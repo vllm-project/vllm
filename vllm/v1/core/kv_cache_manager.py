@@ -198,6 +198,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        mamba_prompt_checkpoint_backoff: int = 0,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -265,6 +266,17 @@ class KVCacheManager:
             ),
             None,
         )
+
+        if mamba_prompt_checkpoint_backoff:
+            if (
+                self.state_checkpoint_alignment is None
+                or not self.coordinator.enable_partial_hash_hits
+            ):
+                raise ValueError(
+                    "mamba_prompt_checkpoint_backoff requires prefix caching with a "
+                    "prefix_match_unit smaller than the Mamba block size."
+                )
+            self.block_pool.prompt_checkpoint_backoff = mamba_prompt_checkpoint_backoff
 
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
@@ -752,7 +764,9 @@ class KVCacheManager:
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
         boundaries = (
             *replay_boundaries(
-                request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
+                request.num_prompt_tokens,
+                self.block_pool.num_hash_lookahead_tokens,
+                self.block_pool.prompt_checkpoint_backoff,
             ),
             request.shared_prefix_boundary,
         )
@@ -1216,11 +1230,11 @@ class KVCacheManager:
         """Prompt position whose Mamba state a prefill of `num_tokens`
         tokens leaves prefix-cached (the boundary a later request can hit),
         or 0 if no group prefix-caches recurrent states at block boundaries.
-        Accounts for the hash lookahead."""
+        Accounts for the hash lookahead and any prompt checkpoint backoff."""
         if self.state_checkpoint_alignment is None:
             return 0
         return get_reusable_prefix_length(
-            num_tokens,
+            num_tokens - self.block_pool.prompt_checkpoint_backoff,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
             alignment_tokens=self.state_checkpoint_alignment,
         )

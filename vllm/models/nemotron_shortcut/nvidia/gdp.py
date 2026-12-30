@@ -536,7 +536,12 @@ class GDPStateManager(MambaManager):
         )
         # If the last chunk crosses a page, saving that boundary handles
         # tail edits at the cost of replaying the tail on unchanged returns.
-        if query_start <= 0 or self.block_size != self.scheduler_block_size:
+        # A checkpoint backoff already leaves room for the edits.
+        if (
+            query_start <= 0
+            or self.block_size != self.scheduler_block_size
+            or self.block_pool.prompt_checkpoint_backoff
+        ):
             return exact
         page = round_down(exact, self.block_size)
         if page == query_start + self.block_size and is_mamba_prefill_checkpoint_valid(
@@ -593,7 +598,9 @@ class GDPStateManager(MambaManager):
         pool = self.block_pool
         unit = pool.hash_block_size
         replay = get_reusable_prefix_length(
-            request.num_prompt_tokens, pool.num_hash_lookahead_tokens, unit
+            request.num_prompt_tokens - pool.prompt_checkpoint_backoff,
+            pool.num_hash_lookahead_tokens,
+            unit,
         )
         # A suffix edit may still match the last full block. Favor exact replay.
         full = round_down(replay, self.block_size)
