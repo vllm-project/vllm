@@ -127,6 +127,9 @@ class Mxfp4MoeBackend(Enum):
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
     # W4A16 interface: aiter FlyDSL SiTU MoE (gfx1250), fp8/fp4 acts internally
     AITER_FLYDSL_MXFP4_BF16 = "AITER_FLYDSL_MXFP4_BF16"
+    # W4A16: the same kernel with the activation unfused (gfx942). A member of
+    # its own, as it reads the checkpoint layout, not the TRITON_BACKENDS one.
+    AITER_TRITON_MXFP4_BF16_UNFUSED = "AITER_TRITON_MXFP4_BF16_UNFUSED"
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel (gfx950)
     # W4A4: aiter Triton/Gluon moe_gemm_a4w4 kernel (gfx1250)
@@ -317,6 +320,13 @@ def backend_to_kernel_cls(
 
         return [AiterW4A16ExpertsMonolithic]
 
+    elif backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+            AiterW4A16Experts,
+        )
+
+        return [AiterW4A16Experts]
+
     elif backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
         from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
             AiterW4A8ExpertsMonolithic,
@@ -418,6 +428,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
         ],
         "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
         "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
@@ -498,6 +509,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
         return [
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
             Mxfp4MoeBackend.EMULATION,
         ]
     if current_platform.is_xpu():
@@ -2027,6 +2039,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
         Mxfp4MoeBackend.CPU,
         Mxfp4MoeBackend.ZEN_CPU,
     ) or (

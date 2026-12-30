@@ -611,6 +611,29 @@ class MiniMaxVLPatchMerger(nn.Module):
         return x
 
 
+# Max patches per eager vision pass (16,384 output tokens), so transient memory
+# scales with this (or one segment, if larger) rather than the batch. Must be a
+# multiple of spatial_merge_size**2.
+VIT_CHUNK_PATCHES = 65_536
+
+
+def _group_segments(
+    segments: list[list[int]], max_patches: int
+) -> list[list[list[int]]]:
+    """Pack consecutive `[t, h, w]` segments into groups of at most `max_patches`
+    patches. Attention spans a whole segment, so a larger one runs alone."""
+    groups: list[list[list[int]]] = []
+    size = 0
+    for t, h, w in segments:
+        n = t * h * w
+        if not groups or size + n > max_patches:
+            groups.append([])
+            size = 0
+        groups[-1].append([t, h, w])
+        size += n
+    return groups
+
+
 class MiniMaxVLVisionModel(nn.Module):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
@@ -679,6 +702,11 @@ class MiniMaxVLVisionModel(nn.Module):
         *,
         encoder_metadata: dict[str, torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
+        # Encoder CUDA graphs (encoder_metadata) are bounded by their token budget.
+        if encoder_metadata is None and pixel_values.shape[0] > VIT_CHUNK_PATCHES:
+            assert grid_thw is not None
+            return self._forward_chunked(pixel_values, grid_thw)
+
         hidden = self.vision_model(
             pixel_values=pixel_values,
             grid_thw=grid_thw,
@@ -689,6 +717,32 @@ class MiniMaxVLVisionModel(nn.Module):
         hidden = self.multi_modal_projector(hidden)
         hidden = self.patch_merge_mlp(hidden)
         return hidden
+
+    def _forward_chunked(
+        self, pixel_values: torch.Tensor, grid_thw: list[list[int]]
+    ) -> torch.Tensor:
+        """Encode whole segments at a time. Segments don't attend to each other
+        and the projector and merger are per merged token, so this matches one
+        pass up to rounding."""
+        merge = self.spatial_merge_size**2
+        segments = self.vision_model._apply_max_frames_limit(grid_thw)
+        start = 0
+        for group in _group_segments(segments, VIT_CHUNK_PATCHES):
+            end = start + sum(t * h * w for t, h, w in group)
+            hidden = self.vision_model(pixel_values[start:end], group)
+            # The projector widens every patch before merging, so an oversized
+            # segment still needs splitting here.
+            for part in hidden.split(VIT_CHUNK_PATCHES):
+                end = start + part.shape[0]
+                merged = self.patch_merge_mlp(self.multi_modal_projector(part))
+                if start == 0:  # Not earlier: it would add to a lone segment's peak.
+                    out = merged.new_empty(
+                        (pixel_values.shape[0] // merge, merged.shape[-1])
+                    )
+                out[start // merge : end // merge] = merged
+                start = end
+            del hidden, part, merged  # Free before the next vision pass.
+        return out
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

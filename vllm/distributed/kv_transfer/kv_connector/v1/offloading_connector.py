@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorTransferResults,
+    KVLoadRange,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -48,6 +49,7 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -186,7 +188,15 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             request,
             num_computed_tokens,
             max_num_new_tokens=self._max_loadable_tokens(request, num_computed_tokens),
+            num_free_gpu_blocks=self._num_free_gpu_blocks(),
         )
+
+    def _num_free_gpu_blocks(self) -> int | None:
+        """Free GPU blocks, or None if an allocation may reclaim more."""
+        manager = self._kv_cache_manager
+        if manager is None or manager.reclaim_blocks is not None:
+            return None
+        return manager.get_num_free_blocks()
 
     def _max_loadable_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -219,6 +229,28 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(
             request, blocks, num_external_tokens
+        )
+
+    @cached_property
+    def supports_load_range(self) -> bool:
+        if self.connector_scheduler is None:
+            return False
+        groups = self.scheduler.config.kv_group_configs
+        return len(groups) == len(self._kv_cache_config.kv_cache_groups) and all(
+            g.manager_cls is FullAttentionManager for g in groups
+        )
+
+    def update_state_after_alloc_for_range(
+        self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
+    ) -> None:
+        # The CPU worker can skip blocks within a chunk, so scheduler block
+        # alignment suffices even with multiple GPU blocks per CPU chunk.
+        assert self.supports_load_range and not load_range.window_group_ids
+        self.scheduler.update_state_after_alloc(
+            request,
+            blocks,
+            load_range.num_tokens,
+            load_start_token=load_range.start_token,
         )
 
     def build_connector_meta(
@@ -270,18 +302,26 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return "LBHNC"
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
-        super().bind_kv_cache_manager(kv_cache_manager)
+        self._kv_cache_manager = kv_cache_manager
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
-            pool = kv_cache_manager.block_pool
 
             def cached_block_ids(
                 block_hash: BlockHash, group_ids: list[int]
             ) -> list[int] | None:
-                blocks = pool.get_cached_block(block_hash, group_ids)
-                if not blocks or any(map(pool.is_block_unmaterialized, blocks)):
+                if not group_ids:
                     return None
-                return [block.block_id for block in blocks]
+                block_ids: list[int] = []
+                for group_id in group_ids:
+                    block_id = kv_cache_manager.get_cached_block_id(
+                        block_hash, group_id
+                    )
+                    if block_id is None or kv_cache_manager.is_block_unmaterialized(
+                        block_id
+                    ):
+                        return None
+                    block_ids.append(block_id)
+                return block_ids
 
             self.connector_scheduler.bind_cached_block_ids(cached_block_ids)
 

@@ -26,7 +26,8 @@ from .engram import FlashEngram, FlashNgramHashState, loads_dummy_weights
 
 _EXPERT_WEIGHT = re.compile(
     r"(.*)\.experts\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
-    r"(\.weight(?:_packed|_scale(?:_inv|_2)?|_shape)?|\.input_scale|_scale(?:_inv)?)?"
+    r"(\.weight(?:_packed|_scale(?:_inv|_2)?|_shape)?"
+    r"|\.input_scale|_packed|_scale(?:_inv)?)?"
 )
 
 
@@ -317,8 +318,18 @@ class HYV4FlashForCausalLMMixin(nn.Module):
                     raise ValueError(
                         f"Missing Flash checkpoint weights: {sorted(missing)}"
                     )
+                loaded = self._loaded_weights.copy()
+                # Fused packed compressed-tensors checkpoints (e.g. W4A8
+                # gate_up_proj_packed / down_proj_packed) do not store unused
+                # per-expert weight_shape metadata tensors.
+                for name, _ in self.named_parameters():
+                    if (
+                        name.endswith((".w13_weight_shape", ".w2_weight_shape"))
+                        and name.replace("_weight_shape", "_weight_packed") in loaded
+                    ):
+                        loaded.add(name)
                 DefaultModelLoader(self._load_config).track_weights_loading(
-                    self, self._loaded_weights.copy(), quantized=True
+                    self, loaded, quantized=True
                 )
                 self.model.verify_loaded_parts()
         finally:
@@ -365,6 +376,8 @@ class HYV4FlashForCausalLMMixin(nn.Module):
                             (
                                 "mtp_fusion.",
                                 "hidden_correction.",
+                                "logit_correction.",
+                                "lm_head.",
                                 "final_norm.",
                                 "norm.",
                                 "embed_tokens.",
