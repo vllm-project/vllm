@@ -1059,23 +1059,7 @@ def recapture_allreduce(
         # Each graph pool takes over 64 MiB; none may outlive its graph.
         assert free[0] - free[-1] < 64 * 1024 * 1024
 
-
-@ray.remote(num_gpus=1, max_calls=1)
-def release_after_failed_capture(
-    monkeypatch: pytest.MonkeyPatch,
-    tp_size,
-    pp_size,
-    rank,
-    distributed_init_port,
-):
-    with monkeypatch.context() as m:
-        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
-        device = torch.device(f"cuda:{rank}")
-        torch.accelerator.set_device_index(device)
-        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
-        ensure_model_parallel_initialized(tp_size, pp_size)
-        fa = _vllm_custom_allreduce(device)
+        # A rank whose capture failed neither waits for its peers nor blocks them.
         store = dist.distributed_c10d._get_default_store()
         for failed_rank in range(tp_size):
             returned = f"returned/{failed_rank}"
@@ -1083,7 +1067,6 @@ def release_after_failed_capture(
                 fa.release_graph_buffers(wait=False)
                 store.set(returned, "")
             else:
-                # With a barrier in the release, the failed rank would not return.
                 store.wait([returned], datetime.timedelta(seconds=30))
                 fa.release_graph_buffers()
             dist.barrier(group=fa.group)
@@ -1096,16 +1079,6 @@ def test_custom_allreduce_release_graph_buffers(
     if tp_size > torch.accelerator.device_count():
         pytest.skip("Not enough GPUs to run the test.")
     multi_process_parallel(monkeypatch, tp_size, 1, recapture_allreduce)
-
-
-@pytest.mark.parametrize("tp_size", [2])
-def test_custom_allreduce_release_graph_buffers_after_failed_capture(
-    monkeypatch: pytest.MonkeyPatch, tp_size
-):
-    """A rank whose capture raised neither waits for its peers nor blocks them."""
-    if tp_size > torch.accelerator.device_count():
-        pytest.skip("Not enough GPUs to run the test.")
-    multi_process_parallel(monkeypatch, tp_size, 1, release_after_failed_capture)
 
 
 def _order_sensitive_inputs(

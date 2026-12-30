@@ -496,9 +496,7 @@ class CustomAllreduce:
     def release_graph_buffers(self, wait: bool = True) -> None:
         """Drop what capture() registered: `rank_data` slots and peer handles.
 
-        Every rank has to call it, with the device idle and every graph that
-        uses this communicator gone, and before `empty_cache()`. A rank that did
-        not finish its capture passes `wait=False`: its peers may never come here.
+        See `parallel_state.release_graph_buffers` for when to call it.
         """
         if self.disabled or not self._ptr or self.mnnvl_only:
             return

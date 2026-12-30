@@ -14,6 +14,7 @@ import contextlib
 import gc
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -101,7 +102,7 @@ class _FakePlatform:
         return type(self)._global_graph_pool
 
 
-def _patch_module(monkeypatch) -> None:
+def _patch_module(monkeypatch) -> Mock:
     @contextlib.contextmanager
     def _fake_set_current_vllm_config(_cfg):
         yield
@@ -113,9 +114,7 @@ def _patch_module(monkeypatch) -> None:
         cgu, "_init_minimal_kv_cache_for_profiling", lambda r: r.events.append("init")
     )
     monkeypatch.setattr(
-        cgu,
-        "_teardown_profiling_state",
-        lambda r, captured: r.events.append("teardown"),
+        cgu, "_teardown_profiling_state", lambda r: r.events.append("teardown")
     )
     # The profiler reads free GPU memory before/after to compute what it
     # retained; default to a constant (nothing retained).
@@ -123,6 +122,9 @@ def _patch_module(monkeypatch) -> None:
     monkeypatch.setattr(
         cgu.torch.accelerator, "get_memory_info", lambda: (1 << 30, 1 << 30)
     )
+    release = Mock()
+    monkeypatch.setattr(cgu, "release_graph_buffers", release)
+    return release
 
 
 def test_profile_cudagraph_memory_disabled_returns_zero(monkeypatch):
@@ -150,7 +152,7 @@ def test_profile_cudagraph_memory_no_graphs_tears_down(monkeypatch):
 
 
 def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch):
-    _patch_module(monkeypatch)
+    release = _patch_module(monkeypatch)
     gib = 1 << 30
     # Measured delta 1000 MiB includes the sampled FULL graphs (100 + 20 MiB).
     # Extrapolated FULL cost for 3 graphs: 100 + 2 * 20 = 140 MiB.
@@ -166,6 +168,7 @@ def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch):
     assert result == (1000 - (100 + 20) + (100 + 2 * 20)) * gib
     # Bootstrap, capture, and teardown run in order.
     assert runner.events == ["init", "capture", "teardown"]
+    release.assert_called_once_with(wait=True)
     # Capture must use a throwaway pool, not the persistent global pool.
     assert runner.cudagraph_manager.pool == THROWAWAY_POOL
     # FULL capture must be limited to the largest few graphs.
@@ -211,7 +214,7 @@ def test_profile_cudagraph_memory_piecewise_or_encoder_returns_measured(
 def test_profile_cudagraph_memory_tears_down_on_capture_error(
     monkeypatch, encoder_only
 ):
-    _patch_module(monkeypatch)
+    release = _patch_module(monkeypatch)
     runner = _make_profiling_runner(
         CUDAGraphMode.NONE if encoder_only else CUDAGraphMode.FULL,
         needs_capture=not encoder_only,
@@ -233,6 +236,8 @@ def test_profile_cudagraph_memory_tears_down_on_capture_error(
 
     # Teardown still runs even if capture raises.
     assert runner.events == ["init", "capture", "teardown"]
+    # The peers' captures may have succeeded: do not wait for them.
+    release.assert_called_once_with(wait=False)
     assert _FakePlatform._global_graph_pool == GLOBAL_POOL
 
 
@@ -440,9 +445,7 @@ def test_profile_cudagraph_memory_frees_throwaway_pool(monkeypatch):
 
     monkeypatch.setattr(cgu, "set_current_vllm_config", _fake_set_current_vllm_config)
     monkeypatch.setattr(cgu, "_init_minimal_kv_cache_for_profiling", _init)
-    monkeypatch.setattr(
-        cgu, "get_tp_group", lambda: SimpleNamespace(device_communicator=None)
-    )
+    monkeypatch.setattr(cgu, "release_graph_buffers", lambda wait: None)
     runner.capture_model = _capture_model
 
     cgu.profile_cudagraph_memory(runner)
@@ -470,12 +473,9 @@ def test_teardown_profiling_state_clears_mamba_align_metadata(monkeypatch):
     runner.lora_config = None
     runner.maybe_remove_all_loras = lambda _: None
 
-    monkeypatch.setattr(
-        cgu, "get_tp_group", lambda: SimpleNamespace(device_communicator=None)
-    )
     monkeypatch.setattr(cgu.torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(cgu.torch.accelerator, "empty_cache", lambda: None)
 
-    cgu._teardown_profiling_state(runner, captured=False)
+    cgu._teardown_profiling_state(runner)
 
     assert runner.model_state._mamba_ctx is None

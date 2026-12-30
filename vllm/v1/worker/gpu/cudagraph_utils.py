@@ -32,9 +32,9 @@ from vllm.config.compilation import (
 )
 from vllm.distributed.parallel_state import (
     get_pp_group,
-    get_tp_group,
     graph_capture,
     is_global_first_rank,
+    release_graph_buffers,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
@@ -1175,7 +1175,9 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # Drop local references before teardown detaches the runner's
             # manager and flushes the allocator.
             del manager
-            _teardown_profiling_state(runner, captured)
+            _teardown_profiling_state(runner)
+            release_graph_buffers(wait=captured)
+            torch.accelerator.empty_cache()
     finally:
         platform_cls._global_graph_pool = saved_global_pool
 
@@ -1213,7 +1215,7 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     runner.cache_config.num_gpu_blocks = minimal_config.num_blocks
 
 
-def _teardown_profiling_state(runner: "GPUModelRunner", captured: bool) -> None:
+def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     """Release the profiling KV cache and captured graphs while keeping model
     weights, so the real `initialize_kv_cache` starts from a clean slate."""
     torch.accelerator.synchronize()
@@ -1241,6 +1243,3 @@ def _teardown_profiling_state(runner: "GPUModelRunner", captured: bool) -> None:
     runner.cache_config.num_gpu_blocks = None
     runner.maybe_remove_all_loras(runner.lora_config)
     gc.collect()
-    if ca_comm := getattr(get_tp_group().device_communicator, "ca_comm", None):
-        ca_comm.release_graph_buffers(wait=captured)
-    torch.accelerator.empty_cache()

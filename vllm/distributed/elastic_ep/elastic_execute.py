@@ -38,6 +38,7 @@ from vllm.distributed.eplb.eplb_communicator import (
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     _replace_active_groups,
+    release_graph_buffers,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.logger import init_logger
@@ -486,8 +487,7 @@ class ElasticEPScalingExecutor:
 
         gc.collect()
         torch.accelerator.synchronize()
-        if ca_comm := getattr(get_tp_group().device_communicator, "ca_comm", None):
-            ca_comm.release_graph_buffers()
+        release_graph_buffers()
         torch.accelerator.empty_cache()
         self._switch_to_fresh_graph_pool()
 
