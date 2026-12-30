@@ -141,6 +141,7 @@ def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
 # the same layers. A region shared by several cache groups pairs once per group.
 RegionPair = tuple[int, int, int]
 _HandshakeResult = tuple[dict[tuple[int, int], str], float]
+_HandshakeFuture = Future[_HandshakeResult] | Future[None]
 
 
 # Max slack (s) kept before a remote lease deadline when heartbeating or reading:
@@ -981,7 +982,9 @@ class NixlBaseConnectorWorker:
         )
         self._ready_requests = queue.Queue[tuple[ReqId, ReqMeta]]()
         self._handshake_futures: dict[EngineId, Future[_HandshakeResult]] = {}
-        self._pending_push_pp: dict[EngineId, int] = {}
+        # PP size and, for a speculative heartbeat, a signal to recheck
+        # the peer once its handshake has finished (successfully or not).
+        self._pending_push_pp: dict[EngineId, tuple[int, Future[None] | None]] = {}
         # Protects pending handshakes and _remote_agents.
         self._handshake_lock = threading.RLock()
 
@@ -1450,22 +1453,31 @@ class NixlBaseConnectorWorker:
         dcp_size: int = 1,
         pp_size: int = 1,
         notif_agents_only: bool = False,
-    ) -> Future[_HandshakeResult] | None:
+        *,
+        heartbeat: bool = False,
+    ) -> _HandshakeFuture | None:
         """Ensure a handshake is in-flight (or already done) for *engine_id*.
 
         Returns the `Future` if a handshake is pending (or was just
         started), or `None` if the handshake already completed
         successfully.  Callers can attach per-request callbacks to the
-        returned future.
-        Failures to handshake are logged and the request is marked as failed.
+        returned future. A push registration waiting on a heartbeat with
+        a different PP hint gets a wake-up only. The writer then rechecks
+        the peer with the registration's own PP size.
         """
         self._evict_stale_engines()
         with self._handshake_lock:
-            if notif_agents_only:
-                expected_pp = self._pending_push_pp.get(engine_id)
+            # Heartbeats inherit the first queued request's PP hint. Only
+            # PUSH_REG must agree with the pending or validated stage count.
+            if notif_agents_only and not heartbeat:
+                expected_pp, heartbeat_done = self._pending_push_pp.get(
+                    engine_id, (pp_size, None)
+                )
                 if engine_id in self._remote_agents:
                     expected_pp = len(self._push_senders.get(engine_id, ()))
-                if expected_pp is not None and pp_size != expected_pp:
+                if pp_size != expected_pp:
+                    if heartbeat_done is not None:
+                        return heartbeat_done
                     # Fail only this request, keeping the peer for its other users.
                     failed = Future[_HandshakeResult]()
                     failed.set_exception(
@@ -1491,8 +1503,9 @@ class NixlBaseConnectorWorker:
                 notif_agents_only,
             )
             self._handshake_futures[engine_id] = fut
+            heartbeat_done = Future[None]() if notif_agents_only and heartbeat else None
             if notif_agents_only:
-                self._pending_push_pp[engine_id] = pp_size
+                self._pending_push_pp[engine_id] = (pp_size, heartbeat_done)
 
             def done_callback(f: Future[_HandshakeResult], eid=engine_id):
                 with self._handshake_lock:
@@ -1518,6 +1531,8 @@ class NixlBaseConnectorWorker:
                         )
                         # Count once per handshake, regardless of waiting requests.
                         self.xfer_stats.record_failed_handshake()
+                if heartbeat_done is not None:
+                    heartbeat_done.set_result(None)
 
             fut.add_done_callback(done_callback)
             return fut
@@ -2893,6 +2908,7 @@ class NixlBaseConnectorWorker:
                     hb_info.dcp_size,
                     hb_info.pp_size,
                     self._hb_handshake_notif_only,
+                    heartbeat=True,
                 )
                 is not None
             ):

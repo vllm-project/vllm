@@ -36,7 +36,6 @@ import queue
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -48,6 +47,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
+    _HandshakeFuture,
     _RemoteStage,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -412,8 +412,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         """Handshake (if needed) then send PUSH_REG. `send_notif` always
         executes on the writer; the handshake runs on the background executor
         and the request is re-queued onto `_reg_send_inbox` once it
-        completes (at which point `_ensure_handshake` returns `None` and we
-        send directly)."""
+        completes. Recheck the peer on the writer, since a speculative
+        heartbeat may have used a different PP size."""
         remote_pp_size = reg_data.get("remote_pp_size", 1)
         fut = self._ensure_handshake(
             reg_data["remote_engine_id"],
@@ -431,7 +431,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             return
 
         def _on_handshake(
-            f: Future[tuple[dict[tuple[int, int], str], float]],
+            f: _HandshakeFuture,
             rid: str = req_id,
             rd: dict[str, Any] = reg_data,
         ) -> None:
@@ -443,7 +443,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 )
                 self._failed_recv_reqs.put(rid)
                 return
-            # Re-queue for the writer to send now that the handshake is done.
+            # Recheck on the writer before sending PUSH_REG.
             self._reg_send_inbox.put((rid, rd))
             # Wake the writer so it sends the PUSH_REG promptly even if
             # otherwise parked.
@@ -589,7 +589,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if fut is not None:
 
             def _on_handshake(
-                f: Future[tuple[dict[tuple[int, int], str], float]],
+                f: _HandshakeFuture,
                 rid: str = request_id,
                 blocks: BlockIds = local_block_ids,
                 rd: dict[str, Any] = registration_data,

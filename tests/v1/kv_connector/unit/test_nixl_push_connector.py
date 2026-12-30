@@ -50,7 +50,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     push_worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    HB_NOTIF_PREFIX,
     PUSH_REG_NOTIF_PREFIX,
+    HeartbeatInfo,
     NixlAgentMetadata,
     NixlConnectorMetadata,
     NixlHandshakePayload,
@@ -1737,7 +1739,7 @@ class TestPushWriterNegative:
 
 
 @pytest.fixture
-def push_handshake(dist_init):
+def push_peer(dist_init):
     """A real decoder with two KV layers and a scripted remote handshake."""
     config = create_test_vllm_config(
         cache_config=CacheConfig(block_size=16),
@@ -1763,7 +1765,7 @@ def push_handshake(dist_init):
         try:
             worker.register_kv_caches(tensors)
 
-            def handshake(*layers_by_rank, tp=1, wait=True):
+            def advertise(*layers_by_rank, tp=1):
                 replies = []
                 for rank, layers in enumerate(layers_by_rank):
                     meta = _agent_metadata(
@@ -1778,27 +1780,51 @@ def push_handshake(dist_init):
                     replies.append(
                         [msgspec.msgpack.encode(payload), msgspec.msgpack.encode(0.0)]
                     )
-                ctx.return_value.__enter__.return_value.recv_multipart.side_effect = (
-                    replies
-                )
-                future = worker._ensure_handshake(
-                    "remote-engine",
-                    "localhost",
-                    1234,
-                    tp,
-                    pp_size=len(layers_by_rank) // tp,
-                    notif_agents_only=True,
-                )
-                if not wait:
-                    return future
-                if future is not None:
-                    # Drain the cache publication callback on the serial executor.
-                    worker._handshake_initiation_executor.submit(lambda: None).result(5)
-                    return future.result(5)
+                sock = ctx.return_value.__enter__.return_value
 
-            yield worker, handshake
+                def reply():
+                    _, pp_rank, tp_rank = msgspec.msgpack.decode(
+                        sock.send.call_args.args[0]
+                    )
+                    return replies[pp_rank * tp + tp_rank]
+
+                sock.recv_multipart.side_effect = reply
+
+            yield worker, advertise
         finally:
             worker.shutdown()
+
+
+@pytest.fixture
+def push_handshake(push_peer):
+    worker, advertise = push_peer
+
+    def handshake(*layers_by_rank, tp=1, wait=True):
+        advertise(*layers_by_rank, tp=tp)
+        future = worker._ensure_handshake(
+            "remote-engine",
+            "localhost",
+            1234,
+            tp,
+            pp_size=len(layers_by_rank) // tp,
+            notif_agents_only=True,
+        )
+        if not wait:
+            return future
+        if future is not None:
+            # Drain the cache publication callback on the serial executor.
+            worker._handshake_initiation_executor.submit(lambda: None).result(5)
+            return future.result(5)
+
+    return worker, handshake
+
+
+def _push_heartbeat(pp_size=1):
+    meta = NixlConnectorMetadata()
+    meta.heartbeat_by_engine["remote-engine"] = HeartbeatInfo(
+        {"queued"}, "localhost", 1234, 1, pp_size=pp_size
+    )
+    return meta
 
 
 class TestPushPipelineParallel:
@@ -1839,6 +1865,76 @@ class TestPushPipelineParallel:
             handshake(["layer0"])
         assert handshake(["layer0"], ["layer2"]) is None
         assert len(worker._remote_agents["remote-engine"]) == 2
+
+    @pytest.mark.cpu_test
+    def test_push_heartbeat_uses_registered_stages(self, push_handshake):
+        worker, handshake = push_handshake
+        handshake(["layer0"], ["layer2"])
+        # The scheduler keeps the first queued request's PP hint per engine.
+        before = time.perf_counter()
+        worker.start_load_kv(_push_heartbeat())
+        calls = worker.nixl_wrapper.send_notif.call_args_list
+        assert [c.args[0] for c in calls] == ["agent-0", "agent-1"]
+        assert all(
+            c.kwargs["notif_msg"] == (HB_NOTIF_PREFIX + "queued").encode()
+            for c in calls
+        )
+        assert worker._engine_last_active["remote-engine"] >= before
+
+    @pytest.mark.cpu_test
+    def test_push_heartbeat_evicts_expired_peer(self, push_handshake, monkeypatch):
+        worker, handshake = push_handshake
+        handshake(["layer0"], ["layer2"])
+        expired = time.perf_counter() + worker._engine_ttl + 1
+        monkeypatch.setattr(base_worker.time, "perf_counter", lambda: expired)
+
+        worker.start_load_kv(_push_heartbeat(2))
+        worker._handshake_initiation_executor.submit(lambda: None).result(5)
+        wrapper = worker.nixl_wrapper
+        assert {c.args[0] for c in wrapper.remove_remote_agent.call_args_list} == {
+            "agent-0",
+            "agent-1",
+        }
+        wrapper.send_notif.assert_not_called()
+        assert worker._engine_last_active["remote-engine"] == expired
+
+    @pytest.mark.cpu_test
+    @pytest.mark.parametrize(("hint", "registration"), [(1, 2), (2, 1), (2, 2)])
+    def test_push_heartbeat_pending_registration(self, push_peer, hint, registration):
+        worker, advertise = push_peer
+        advertise(["layer0"], ["layer2"])
+        reg = _registration_data(
+            "req",
+            remote_engine_id="remote-engine",
+            remote_host="localhost",
+            remote_port=1234,
+        )
+        reg["remote_pp_size"] = registration
+        sent = queue.Queue()
+        worker.nixl_wrapper.send_notif.side_effect = lambda agent, notif_msg: sent.put(
+            (agent, notif_msg)
+        )
+        release = threading.Event()
+        worker._handshake_initiation_executor.submit(release.wait, 10)
+        try:
+            worker.start_load_kv(_push_heartbeat(hint))
+            assert "remote-engine" in worker._handshake_futures
+            worker._send_registration_to_p("req", reg)
+            if registration == 2:
+                assert worker._failed_recv_reqs.empty()
+        finally:
+            release.set()
+
+        if registration == 1:
+            assert worker._failed_recv_reqs.get(timeout=5) == "req"
+            assert sent.empty()
+        else:
+            expected = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg)
+            assert [sent.get(timeout=5) for _ in range(2)] == [
+                ("agent-0", expected),
+                ("agent-1", expected),
+            ]
+            assert worker._failed_recv_reqs.empty()
 
     @pytest.mark.cpu_test
     def test_push_handshake_conflict_while_pending(self, push_handshake):

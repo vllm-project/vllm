@@ -121,11 +121,12 @@ event:
     * the **P→D** handshake (before a WRITE) re-enqueues the matched
       ``(req_id, blocks, reg_data)`` onto ``_deferred_push_inbox``.
 
-   On this second pass ``_ensure_handshake`` returns ``None`` (the agent
-   is now connected), so the writer sends the ``PUSH_REG`` / issues the
-   WRITE directly. If a handshake *failed*, the callback fails or drops
-   the request instead of re-enqueuing, so there is no retry loop (see
-   Failure handling).
+   The writer rechecks the peer before sending ``PUSH_REG`` or issuing
+   the WRITE. A failed request handshake fails or drops the request.
+   If a heartbeat has already started a handshake using a different
+   `pp_size`, the registration waits for that handshake to finish.
+   The writer then checks the cached peer or, if the heartbeat handshake
+   failed, starts a handshake with the registration's own `pp_size`.
 
 In addition to event-driven wakes, the writer self-polls at
 ``_PUSH_WRITER_POLL_INTERVAL_MS = 1.0`` ms while there are P-side
@@ -256,7 +257,9 @@ Invariants enforced when pairing:
   P stage advertise the same layers and that every local KV layer belongs to
   exactly one stage. If the proxy understates P's `pp_size` and a layer is
   missing, the handshake fails without caching the partial peer. A conflicting
-  `pp_size` cannot reuse a pending or cached handshake;
+  registration cannot reuse a pending registration or a cached peer.
+  Heartbeats use all validated stages even if the first queued request
+  reported a different `pp_size`;
 * for pull from a PP1 peer, the remote must hold every required local layer;
 * for pull from a PP producer, each remote stage holds a subset of the local
   D's layers. `_add_remote_stage` checks that all stages together hold every
