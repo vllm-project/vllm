@@ -45,11 +45,11 @@ _agreed: bool | None = None
 _launch: Any = None
 
 
-def _launch_args(rows: int = 1) -> tuple[tuple, dict[str, int]]:
+def _launch_args() -> tuple[tuple, dict[str, int]]:
     group = get_ep_group()
     device = torch.device("cuda", torch.accelerator.current_device_index())
     return (group.rank_in_group, 8, group.cpu_group, device), dict(
-        hidden=6144, inter=2048, top_k=8, max_tokens=rows
+        hidden=6144, inter=2048, top_k=8
     )
 
 
@@ -65,7 +65,8 @@ def _agree() -> bool:
         else:
             from amd_kernels.moe import mxfp8_expert_parallel_blocker
 
-            reason = mxfp8_expert_parallel_blocker(*args, **kwargs)
+            # Any row count: each call asks for its own (`_takes`).
+            reason = mxfp8_expert_parallel_blocker(*args, **kwargs, max_tokens=1)
     except Exception as e:  # the other ranks wait in the all_reduce
         reason = repr(e)
     if not same_node:
@@ -85,8 +86,8 @@ def _takes(rows: int) -> bool:
     same on every rank: amd_kernels decides it from the shapes."""
     from amd_kernels.moe import mxfp8_expert_parallel_blocker
 
-    args, kwargs = _launch_args(rows)
-    return mxfp8_expert_parallel_blocker(*args, **kwargs) is None
+    args, kwargs = _launch_args()
+    return mxfp8_expert_parallel_blocker(*args, **kwargs, max_tokens=rows) is None
 
 
 def make_fused_ep(moe, layer, experts) -> "FusedEpMxfp8Moe | None":
