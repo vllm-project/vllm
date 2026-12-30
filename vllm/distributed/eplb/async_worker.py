@@ -98,16 +98,18 @@ def transfer_run_periodically(
     is_profile: bool = False,
 ) -> None:
     rank = get_eplb_group().device_group.rank()
-    while not state.async_worker_stop.is_set():
-        if not state.rearrange_event.wait_for_record(timeout=0.1):
+    while True:
+        stopping = state.async_worker_stop.is_set()
+        # Drain any recorded cycle through _transfer_cycle's coordinated stop.
+        if not state.rearrange_event.wait_for_record(timeout=0.0 if stopping else 0.1):
+            if stopping:
+                return
             continue
         # Preserve the signal's epoch even if waiting on the device fails.
         reset_epoch = state.rearrange_epoch
         eplb_cpu_group = state.rearrange_cpu_group
         try:
             state.rearrange_event.wait_on_device(stream)
-            if state.async_worker_stop.is_set():
-                return
             # rearrange() records the group only under fault tolerance.
             if eplb_cpu_group is None:
                 eplb_cpu_group = get_eplb_group().cpu_group
