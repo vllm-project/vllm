@@ -558,6 +558,67 @@ def test_a4w4_experts_keep_fused_ep8_off(monkeypatch):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_fused_ep8_under_mxfp4_serves_decode_steps_only(monkeypatch, opt_in):
+    """`amd_kernels.fused_ep8_under_mxfp4` keeps `fused_ep8` (a8w4) on A4W4
+    layers, for steps whose DP-group maximum is decode-sized. Larger steps go
+    to the layer's MegaMoE runtime, which stays a4w4."""
+    from vllm.config import set_current_vllm_config
+    from vllm.config.kernel import AmdKernelsConfig
+
+    with layer_target_spec_scope(QuantSpec(activation="mxfp4")):
+        experts = _make_experts(monkeypatch)
+    _finalize_on_cpu(monkeypatch, experts)
+
+    moe = ModuleType("amd_kernels.moe")
+    context = SimpleNamespace(warm_up=lambda weights: None)
+    moe.prepare_expert_parallel = lambda *a, **k: context  # ty: ignore[unresolved-attribute]
+    moe.fused_ep_expert_weights = lambda *a, **k: "weights"  # ty: ignore[unresolved-attribute]
+    monkeypatch.setitem(sys.modules, "amd_kernels", ModuleType("amd_kernels"))
+    monkeypatch.setitem(sys.modules, "amd_kernels.moe", moe)
+    monkeypatch.setattr(
+        "vllm.distributed.get_ep_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=1, cpu_group="ep"),
+    )
+    monkeypatch.setattr(
+        torch.accelerator, "current_device_index", lambda: 0, raising=False
+    )
+    monkeypatch.setattr(akr_experts, "_contexts", {})
+
+    config = SimpleNamespace(
+        kernel_config=SimpleNamespace(
+            amd_kernels=AmdKernelsConfig(fused_ep8_under_mxfp4=opt_in)
+        )
+    )
+    ROUTES.reset()
+    try:
+        with set_current_vllm_config(config):
+            akr_experts.post_load(experts, draft=False)
+        assert ("fused_ep8" in ROUTES.failed()) is not opt_in
+    finally:
+        ROUTES.reset()
+    assert experts.quant == "a4w4"
+
+    served = []
+    for rows, dp_max in ((1024, 1024), (1, 1025), (1025, 1025)):
+        monkeypatch.setattr(akr_experts, "dp_max_tokens", lambda m, n=dp_max: n)
+        served.append(akr_experts.serves(experts, rows))
+    assert served == [opt_in, False, False]
+
+
+@pytest.mark.cpu_test
+def test_fused_ep8_under_mxfp4_is_a_compile_factor():
+    """The setting changes which kernel captured decode graphs call."""
+    from vllm.config.kernel import AmdKernelsConfig
+
+    off, on = (
+        AmdKernelsConfig(fused_ep8_under_mxfp4=v).compile_factors()
+        for v in (False, True)
+    )
+    assert off != on
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "moe_backend, targets, fused",
     [

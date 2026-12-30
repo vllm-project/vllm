@@ -73,8 +73,9 @@ route and amd-kernels entry.
 | `markov` | DSpark's sequential Markov draft steps in one launch | 1-160 requests | |
 
 `fused_ep8` needs EP size 8, the unfused shared expert and MXFP8 activations
-(it is off with `--quantization-config.moe.activation mxfp4`); above 1024 rows
-per rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
+(it is off with `--quantization-config.moe.activation mxfp4`, unless
+`fused_ep8_under_mxfp4` keeps it for decode-sized steps); above 1024 rows per
+rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
 shared expert after the routed experts on one stream.
 
 ## Configuration keys
@@ -85,6 +86,7 @@ shared expert after the routed experts on one stream.
 | `serving_transient_gib` | `null` | Torch memory growth (GiB) the KV cache sizing keeps free for serving transients while routes are on, when the extensible KV cache is off (e.g. with a KV connector such as UMBP); the extensible KV cache measures this growth after warmup instead. `null` takes the largest a model with routes on declares (DeepSeek-V4.1: 20). |
 | `disabled_routes` | `[]` | Routes that keep the stock kernels. A route whose prerequisite is disabled is off too. |
 | `indexer_max_ctx` | `0` | Longest indexer row (compressed entries) the `indexer` kernel is sized for; 0 derives it from `--max-model-len` and each layer's compress ratio. A layer whose bound exceeds the kernel's limit stays on the stock indexer. |
+| `fused_ep8_under_mxfp4` | `false` | With `--quantization-config.moe.activation mxfp4`, keep `fused_ep8` (MXFP8 activations) for steps of up to 1024 rows per rank, so that only larger steps, i.e. prefill, run MXFP4 activations. Off: every step runs MXFP4 in MegaMoE. The two formats give slightly different outputs for the same token, so validate accuracy with the setting on. |
 | `ergo_replicated_vocab_table` | `false` | Ergo: keep the whole fp32 vocabulary table on every rank (+7.5 GiB per GPU at TP8) for `ergo_vocab_embed`. |
 | `ergo_attn_proj_dual_weights` | `false` | Ergo: keep the row-major `wqkv` / `wo` next to the packed copies of `attn_qkv_fused` / `attn_wo_skinny` (+2.4 GiB per GPU at TP8). Off: weights are packed in place; `wo` rows above the skinny kernel's range run AITER's preshuffled-weight GEMM on them, `wqkv` rows above 512 unpack into a shared scratch. |
 | `ergo_ffn_packed_weights` | `false` | Ergo: a copy of the shared-expert and layer-0 dense FFN weights for `shared_ffn` / `dense_ffn`, in the linears' own format: BF16 (+2.1 GiB per GPU), or the shared expert's online MXFP8 weights under `--quantization-config` targets. The route and the `--monokernel` decode kernel run them W8A16; the stock online MXFP8 linears are W8A8. |
