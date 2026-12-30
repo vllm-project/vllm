@@ -159,7 +159,11 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         root_dir: str,
         extra_config: Mapping[str, Any],
     ):
-        super().__init__(file_mapper=file_mapper, blocks_per_file=blocks_per_file)
+        super().__init__(
+            file_mapper=file_mapper,
+            blocks_per_file=blocks_per_file,
+            kv_caches=kv_caches,
+        )
         nixl_agent = nixl_utils.NixlWrapper
         if nixl_agent is None:
             raise RuntimeError("fs_backend 'nixl' requires the nixl package.")
