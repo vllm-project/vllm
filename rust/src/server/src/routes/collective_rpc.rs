@@ -8,12 +8,14 @@ use axum::extract::State;
 use rmpv::Value as MsgpackValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use serde_with::DefaultOnNull;
 
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::utils::Json;
 use crate::utils::utility_call_error;
 
+#[serde_with::serde_as]
 #[derive(Debug, Deserialize)]
 pub(crate) struct CollectiveRpcRequest {
     method: Option<String>,
@@ -22,6 +24,7 @@ pub(crate) struct CollectiveRpcRequest {
     #[serde(default)]
     args: Vec<JsonValue>,
     #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
     kwargs: BTreeMap<String, JsonValue>,
 }
 
