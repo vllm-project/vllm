@@ -1814,6 +1814,8 @@ class DeepseekV2ForCausalLM(
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
     model_cls = DeepseekV2Model
+    # Its MLA and sparse attention gather their KV cache under `--dcp-gather`.
+    supports_dcp_gather = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

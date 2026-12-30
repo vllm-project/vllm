@@ -1808,6 +1808,13 @@ class ModelConfig:
                 "Supported models implement the `SupportsPP` interface."
             )
 
+        if parallel_config.dcp_gather and not self._model_info.supports_dcp_gather:
+            raise ValueError(
+                f"--dcp-gather does not support {self.architecture}: its attention "
+                "does not gather its KV cache. Models declare support with "
+                "`supports_dcp_gather = True`."
+            )
+
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
         q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size

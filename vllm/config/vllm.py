@@ -2520,6 +2520,19 @@ class VllmConfig:
             all2all_backend=self.parallel_config.all2all_backend,
             data_parallel_size=effective_dp_size,
         )
+        if (
+            self.parallel_config.dcp_gather
+            and self.compilation_config.use_inductor_graph_partition
+            and self.compilation_config.splitting_ops
+        ):
+            # A KV cache write waits for the gathered cache, which must also
+            # happen on CUDA graph replay.
+            for op in (
+                "vllm::unified_mla_kv_cache_update",
+                "vllm::fused_rope_unified_mla_kv_cache_update",
+            ):
+                if op not in self.compilation_config.splitting_ops:
+                    self.compilation_config.splitting_ops.append(op)
 
         # final check of cudagraph mode after all possible updates
         if (

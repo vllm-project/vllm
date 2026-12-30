@@ -333,7 +333,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
-from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp, is_generic_kvp_built
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
@@ -1959,6 +1959,22 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self._apply_lora_projection(lora_input, out, is_query=False)
 
 
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def eager_break_under_dcp_gather(fn: _F) -> _F:
+    """Break CUDA graph capture at a KV cache write under `--dcp-gather`, so that
+    its `acquire` also waits for the gathered cache on replay."""
+    broken = eager_break_during_capture(fn)
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return (broken if is_generic_kvp_built() else fn)(*args, **kwargs)
+
+    return cast(_F, wrapper)
+
+
+@eager_break_under_dcp_gather
 def unified_mla_kv_cache_update(
     kv_c_normed: torch.Tensor,
     k_pe: torch.Tensor,

@@ -28,11 +28,12 @@ import torch.distributed._symmetric_memory as symm_mem
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.parallel import ParallelGroup
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec
 from vllm.v1.worker.gpu.buffer_utils import _load_ptr
 
 if TYPE_CHECKING:
@@ -48,6 +49,7 @@ logger = init_logger(__name__)
 _COPY_CTAS = 64
 
 _active: "GenericKVP | None" = None
+_built = False
 
 
 @functools.cache
@@ -72,12 +74,15 @@ def maybe_enter_generic_kvp_mode(vllm_config: VllmConfig) -> None:
     """With `--dcp-gather`, shard the KV cache across the DCP group but run
     attention unsharded. Call on every rank before distributed init."""
     parallel_config = vllm_config.parallel_config
-    model_config = vllm_config.model_config
-    size = parallel_config.decode_context_parallel_size
+    size = parallel_config.max_dcp_size
     if size == 1 or not parallel_config.dcp_gather:
         parallel_config.dcp_gather = False
         return
-    assert model_config is not None and model_config.use_mla, "MLA models only."
+    if 1 in parallel_config.decode_context_parallel_group_sizes.values():
+        raise NotImplementedError(
+            "DCP gather shards every attention KV cache; -dcp.<group>=1 "
+            "(a replicated cache) is not supported."
+        )
     if (
         (
             (spec := vllm_config.speculative_config) is not None
@@ -108,8 +113,18 @@ def maybe_enter_generic_kvp_mode(vllm_config: VllmConfig) -> None:
         raise NotImplementedError(
             "DCP gather supports MTP only on PD prefill (KV producer) instances."
         )
+    # Keep the sharded KV cache layout, but run every layer as with DCP = 1 on
+    # the original TP: no DCP groups, and no queries replicated across them.
     parallel_config.dcp_gather_size = size
     parallel_config.decode_context_parallel_size = 1
+    parallel_config.decode_context_parallel_group_sizes = {}
+    tp_groups = parallel_config.tensor_parallel_group_sizes
+    if (
+        parallel_config.prefill_context_parallel_size == 1
+        and tp_groups.get(ParallelGroup.Q_PROJ)
+        == parallel_config.tensor_parallel_size // size
+    ):
+        del tp_groups[ParallelGroup.Q_PROJ]
     if vllm_config.speculative_config is not None:
         # The MTP draft reads the same gathered KV cache.
         vllm_config.speculative_config.draft_decode_context_parallel_size = 1
@@ -125,29 +140,24 @@ def symmetric_kv_cache_allocation(device: torch.device) -> AbstractContextManage
     return torch.cuda.use_mem_pool(symm_mem.get_mem_pool(device))
 
 
-def generic_kvp_kv_cache_fraction(
-    kv_cache_spec: dict[str, KVCacheSpec], size: int
-) -> float:
-    """Share of the KV cache budget left once the scratch caches (`size` pages
-    per block and cache shape) are set aside."""
-    # KV cache groups share each block from byte 0, so unsharded layers (e.g. a
-    # draft's window) alias the sharded ones: a block holds the larger of the two.
-    sharded = sum(s.page_size_bytes for s in kv_cache_spec.values() if s.dcp_sharded)
-    pages = max(
-        sharded, sum(s.page_size_bytes for s in kv_cache_spec.values()) - sharded
-    )
-    scratch = {
-        _page_stride(spec) for spec in kv_cache_spec.values() if spec.dcp_sharded
+def generic_kvp_scratch_bytes_per_block(
+    kv_cache_groups: list[KVCacheGroup], size: int
+) -> int:
+    """Scratch bytes the gather needs per KV cache block: `size` pages of each
+    sharded cache shape, which layers of that shape share."""
+    strides = {
+        _page_stride(spec)
+        for group in kv_cache_groups
+        if group.dcp_sharded
+        for spec in group.kv_cache_specs.values()
+        if spec.dcp_sharded
     }
-    return pages / (pages + size * sum(scratch))
+    return size * sum(strides)
 
 
 def _page_stride(spec: KVCacheSpec) -> int:
     """Bytes between pages that attention kernels accept for `spec`."""
-    align = getattr(spec, "block_stride_alignment", None) or 1
-    if hasattr(align, "base"):
-        align = align.base
-    return round_up(spec.page_size_bytes, int(align))
+    return round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
 
 
 def maybe_build_generic_kvp(
@@ -184,6 +194,11 @@ def maybe_build_generic_kvp(
     )
 
 
+def is_generic_kvp_built() -> bool:
+    """Whether this process gathers KV caches, also outside a forward."""
+    return _built
+
+
 def get_generic_kvp() -> "GenericKVP | None":
     """The runtime, while the current forward gathers KV cache blocks."""
     return _active
@@ -200,6 +215,8 @@ class GenericKVP:
         draft_layer_names: set[str],
         size: int,
     ):
+        global _built
+        _built = True
         # Ranks each KV cache block is sharded across.
         self.size = size
         self.draft_layer_names = frozenset(draft_layer_names)
@@ -353,6 +370,11 @@ class GenericKVP:
         self._pos_copied.record()
         _active = self
         self._advance()
+
+    def wait_peer_copies(self) -> None:
+        """Order this step's pulls after every rank's block copies (e.g. a
+        partial prefix hit's copy-on-write): peers read the copied pages."""
+        self.handle.barrier()
 
     def wait_writes(self) -> None:
         """Order the compute stream after every page written back so far, e.g.

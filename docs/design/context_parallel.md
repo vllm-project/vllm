@@ -154,10 +154,11 @@ Sharded attention needs DCP support in every attention backend the model uses. `
 
 - **Symmetric-memory KV cache.** Each rank allocates its KV cache from symmetric memory, so its peers can read it directly over NVLink.
 - **Layer-ahead pull.** Before each layer's attention, a side stream copies the batch's pages from every rank into that layer's scratch cache, overlapped with the previous layer's output projection and MoE. Only blocks holding already-computed tokens are pulled; the step's new tokens are written by the layer before it reads them.
-- **Write-back.** After the layer's last KV access, the side stream copies the pages this rank owns among the step's new blocks back to its own cache. A layer marks those accesses with `acquire` and `release` calls on the gather runtime; attention backends are unchanged.
+- **Write-back.** After the layer's last KV access, the side stream copies the pages this rank owns among the step's new blocks back to its own cache. A layer marks those accesses with `acquire` and `release` calls on the gather runtime; attention backends are unchanged. Models whose layers make these calls declare `supports_dcp_gather = True`; others reject `--dcp-gather`.
+- **Ordering.** A layer's first KV write waits for its pull: under `--dcp-gather`, KV cache writes break CUDA graph capture so `acquire` also runs on replay. Block copies (copy-on-write of a partial prefix hit) finish on every rank before any rank pulls the copied pages.
 - **Kernel blocks.** Block tables keep the scheduler's Virtual Blocks but hold kernel blocks `blk_id × DCP + r`, so attention addresses the scratch cache directly with the physical block size $B$.
 
-The scratch caches take one scratch page per rank, block and distinct cache shape out of the KV budget; caches that stay replicated, such as sliding windows, need none. Because acquire and release run eagerly between graph pieces, full CUDA graphs fall back to `PIECEWISE`. DeepSeek-V4, which has no native DCP, always runs DCP this way.
+The KV cache planner sizes the pool with each block's physical stride plus one scratch page per rank and distinct sharded cache shape; caches that stay replicated, such as sliding windows, need none. Every layer runs with the model's TP and no DCP groups (no `-dcp.<group>` sizes or replicated queries); only the KV cache layout keeps the DCP size. Because acquire and release run eagerly between graph pieces, full CUDA graphs fall back to `PIECEWISE`. DeepSeek-V4, which has no native DCP, always runs DCP this way.
 
 ## Combining PCP and DCP
 

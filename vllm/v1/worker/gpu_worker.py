@@ -136,10 +136,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     pad_kv_cache_segments,
     registers_kv_cache_memory,
 )
-from vllm.v1.worker.gpu.generic_kvp import (
-    generic_kvp_kv_cache_fraction,
-    maybe_enter_generic_kvp_mode,
-)
+from vllm.v1.worker.gpu.generic_kvp import maybe_enter_generic_kvp_mode
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
     make_iteration_timer,
@@ -835,23 +832,6 @@ class Worker(WorkerBase):
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
-        available_memory = self._determine_available_memory()
-        gather_size = self.parallel_config.dcp_gather_size
-        if gather_size > 1:
-            # Generic KVP's scratch caches come out of the KV cache budget.
-            available_memory = int(
-                available_memory
-                * generic_kvp_kv_cache_fraction(
-                    {
-                        name: config.spec
-                        for name, config in self.get_kv_cache_layer_configs().items()
-                    },
-                    gather_size,
-                )
-            )
-        return available_memory
-
-    def _determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
 

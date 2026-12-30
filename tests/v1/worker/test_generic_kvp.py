@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Generic KVP: layers see every rank's pages; only new writes persist."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +10,9 @@ import pytest
 import torch
 
 import vllm.v1.worker.gpu.generic_kvp as kvp
+from vllm.config import CUDAGraphMode, ParallelConfig
+from vllm.config.parallel import ParallelGroup
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 SIZE = 2
@@ -152,22 +156,55 @@ def test_block_tables_kernel_block_size_expansion() -> None:
     ]
 
 
-def test_kv_cache_fraction_reserves_sharded_scratch_only() -> None:
-    """Each sharded cache shape costs `N` pages of scratch per block; a
-    replicated cache (e.g. a sliding window) shares blocks but needs none."""
-    page = SPEC.page_size_bytes
-    specs = dict.fromkeys(NAMES, SPEC)
-    assert kvp.generic_kvp_kv_cache_fraction(specs, SIZE) == pytest.approx(
-        2 * page / (2 * page + SIZE * page)
-    )
-    replicated = SPEC.__class__(
-        block_size=PAGE_TOKENS,
+def test_scratch_bytes_count_each_sharded_cache_shape_once() -> None:
+    """Groups that share storage and a cache shape share one scratch cache of `N`
+    pages per block; replicated caches (e.g. a sliding window) need none."""
+    page = kvp._page_stride(SPEC)
+    replicated = replace(SPEC, dcp_sharded=False)
+    groups = [
+        SimpleNamespace(dcp_sharded=True, kv_cache_specs={NAMES[0]: SPEC}),
+        SimpleNamespace(dcp_sharded=True, kv_cache_specs={NAMES[1]: SPEC}),
+        SimpleNamespace(dcp_sharded=False, kv_cache_specs={"swa": replicated}),
+    ]
+    assert kvp.generic_kvp_scratch_bytes_per_block(groups, SIZE) == SIZE * page
+
+
+def test_scratch_pages_keep_the_padded_page_stride() -> None:
+    """DeepSeek-V4's compressed cache pads pages to 576 B for FlashMLA; a block
+    alignment of whole kernel blocks must not pad the scratch page further."""
+    spec = MLAAttentionSpec(
+        block_size=256,
         num_kv_heads=1,
-        head_size=8,
+        head_size=584,
         dtype=torch.uint8,
-        dcp_sharded=False,
+        tokens_per_state=4,
+        alignment=576,
+        block_stride_alignment=MultipleOf(256),
     )
-    mixed = {NAMES[0]: SPEC, NAMES[1]: replicated}
-    assert kvp.generic_kvp_kv_cache_fraction(mixed, SIZE) == pytest.approx(
-        page / (page + SIZE * page)
+    assert kvp._page_stride(spec) == spec.page_size_bytes == 37440
+
+
+def test_gather_runs_layers_as_dcp_1_on_the_original_tp() -> None:
+    """The gather keeps DCP's sharded KV cache layout only: per-group DCP sizes
+    and queries replicated across the DCP group must not survive."""
+    parallel = ParallelConfig(
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+        decode_context_parallel_group_sizes={ParallelGroup.INDEXER: 2},
+        tensor_parallel_group_sizes={ParallelGroup.Q_PROJ: 1},
+        dcp_gather=True,
     )
+    config = SimpleNamespace(
+        parallel_config=parallel,
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        speculative_config=None,
+        kv_transfer_config=None,
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE),
+    )
+    kvp.maybe_enter_generic_kvp_mode(config)
+    assert parallel.dcp_gather_size == parallel.kv_cache_dcp_size == 2
+    assert parallel.max_dcp_size == 1
+    for group in ParallelGroup:
+        sizes = parallel.for_group(group)
+        assert sizes.tensor_parallel_size == 2
+        assert sizes.decode_context_parallel_size == 1

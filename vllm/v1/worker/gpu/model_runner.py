@@ -1509,6 +1509,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
             )
+            if self.generic_kvp is not None:
+                self.generic_kvp.wait_peer_copies()
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool

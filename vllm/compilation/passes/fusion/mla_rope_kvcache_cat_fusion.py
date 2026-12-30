@@ -7,6 +7,9 @@ import vllm._custom_ops as ops
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.mla_attention import (
+    eager_break_under_dcp_gather,
+)
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.utils.torch_utils import (
     _USE_LAYERNAME,
@@ -15,11 +18,13 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp
 
 from ..vllm_inductor_pass import VllmFusionPatternMatcherPass, VllmPatternReplacement
 from .matcher_utils import MatcherDeepseekScalingRotaryEmbedding, MatcherRotaryEmbedding
 
 
+@eager_break_under_dcp_gather
 def fused_rope_unified_mla_kv_cache_update_impl(
     positions: torch.Tensor,
     q_pe: torch.Tensor,
@@ -32,6 +37,8 @@ def fused_rope_unified_mla_kv_cache_update_impl(
     layer_name: LayerNameType,
 ) -> torch.Tensor:
     layer_name = _resolve_layer_name(layer_name)
+    if (generic_kvp := get_generic_kvp()) is not None:
+        generic_kvp.acquire(layer_name)
     attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
         layer_name
     )

@@ -180,7 +180,7 @@ vllm serve zai-org/GLM-5.2-FP8 \
     --enable-expert-parallel
 ```
 
-Each GPU stores `1 / DCP` of the KV cache, minus one scratch page per DCP rank for each distinct KV cache shape. Gather-based DCP requires an MLA model on NVLink-connected GPUs and does not support microbatching, elastic EP, sleep mode, single-process executors, or a KV connector's memory pool. Speculative decoding is limited to single-module MTP on disaggregated prefill (KV producer) instances. Full CUDA graphs fall back to `PIECEWISE`.
+Each GPU stores `1 / DCP` of the KV cache, minus one scratch page per DCP rank for each distinct KV cache shape. Gather-based DCP requires a model that declares support (DeepSeek-V2/V3, V3.2, GLM-5 DSA and DeepSeek-V4 on CUDA) on NVLink-connected GPUs, shards every attention KV cache (`-dcp.<group>=1` is rejected), and does not support microbatching, elastic EP, sleep mode, single-process executors, or a KV connector's memory pool. Speculative decoding is limited to single-module MTP on disaggregated prefill (KV producer) instances. Full CUDA graphs fall back to `PIECEWISE`.
 
 ## CLI options
 

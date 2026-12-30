@@ -1064,6 +1064,7 @@ class _ModelInfo:
     supports_lora: bool
     supports_hc_sp: bool
     supports_multi_kv_head_dcp: bool
+    supports_dcp_gather: bool
     has_inner_state: bool
     is_attention_free: bool
     is_hybrid: bool
@@ -1101,6 +1102,7 @@ class _ModelInfo:
             supports_multi_kv_head_dcp=getattr(
                 model, "supports_multi_kv_head_dcp", False
             ),
+            supports_dcp_gather=getattr(model, "supports_dcp_gather", False),
             has_inner_state=has_inner_state(model),
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),
