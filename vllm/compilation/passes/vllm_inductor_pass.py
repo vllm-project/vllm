@@ -232,10 +232,6 @@ class VllmPatternReplacement(ABC, Generic[P, R]):
         return torch.empty(*args, dtype=torch.bfloat16, device=DEVICE_TYPE, **kwargs)
 
     @staticmethod
-    def empty_fp16(*args, **kwargs) -> torch.Tensor:
-        return torch.empty(*args, dtype=torch.float16, device=DEVICE_TYPE, **kwargs)
-
-    @staticmethod
     def empty_fp32(*args, **kwargs) -> torch.Tensor:
         return torch.empty(*args, dtype=torch.float32, device=DEVICE_TYPE, **kwargs)
 

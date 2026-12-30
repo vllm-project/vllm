@@ -40,12 +40,14 @@ from .lfm3_audio import (
     Lfm3AudioForConditionalGeneration,
     Lfm3AudioProcessingInfo,
     Lfm3AudioProjector,
+    encode_audio_features,
     split_audio_features,
     suppress_speech_mode,
 )
 from .lfm3_vl import (
     Lfm3VlDummyInputsBuilder,
     Lfm3VlForConditionalGeneration,
+    Lfm3VlMultiModalProcessor,
     Lfm3VlProcessingInfo,
 )
 from .qwen2_5_omni_thinker import (
@@ -53,7 +55,7 @@ from .qwen2_5_omni_thinker import (
     may_interleave_audio_video,
     merge_interleaved_embeddings,
 )
-from .qwen3_vl import Qwen3VLMultiModalDataParser, Qwen3VLMultiModalProcessor
+from .qwen3_vl import Qwen3VLMultiModalDataParser
 from .utils import maybe_prefix
 
 
@@ -120,7 +122,7 @@ class _VideoGroups(PromptUpdateDetails):
     group_starts: list[float] = field(default_factory=list)
 
 
-class Lfm3OmniMultiModalProcessor(Qwen3VLMultiModalProcessor):
+class Lfm3OmniMultiModalProcessor(Lfm3VlMultiModalProcessor):
     info: Lfm3OmniProcessingInfo
 
     def _get_mm_fields_config(
@@ -420,11 +422,11 @@ class Lfm3OmniForConditionalGeneration(Lfm3VlForConditionalGeneration):
             return super().embed_multimodal(**kwargs)
         if audio_input["type"] == "audio_embeds":
             return list(audio_input["audio_embeds"])
-        dtype = self.audio_encoder.downsample.conv_in.weight.dtype
-        return [
-            self.audio_projector(self.audio_encoder(features[None].to(dtype))[0])
-            for features in audio_input["input_features"]
-        ]
+        return encode_audio_features(
+            self.audio_encoder,
+            self.audio_projector,
+            audio_input["input_features"],
+        )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return suppress_speech_mode(self.config, super().compute_logits(hidden_states))

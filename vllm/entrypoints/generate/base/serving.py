@@ -23,6 +23,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.engine.serving import BaseServing
+from vllm.entrypoints.serve.engine.types import SpeechToTextRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.logger import init_logger
@@ -41,6 +42,7 @@ PRIORITY_HEADER = "X-Vllm-Priority"
 def build_per_request_timing_metrics(
     metrics: RequestStateStats | None,
     num_generation_tokens: int,
+    first_content_token_ts: float | None = None,
 ) -> PerRequestMetrics:
     """Build per-request timing metrics from `RequestStateStats`.
 
@@ -61,6 +63,7 @@ def build_per_request_timing_metrics(
     last_token_ts = metrics.last_token_ts
 
     time_to_first_token_ms: float | None = None
+    time_to_first_content_token_ms: float | None = None
     generation_time_ms: float | None = None
     queue_time_ms: float | None = None
     mean_itl_ms: float | None = None
@@ -68,6 +71,13 @@ def build_per_request_timing_metrics(
 
     if scheduled_ts > 0 and first_token_ts > 0:
         time_to_first_token_ms = (first_token_ts - scheduled_ts) * 1000
+
+    if (
+        scheduled_ts > 0
+        and first_content_token_ts is not None
+        and first_content_token_ts > 0
+    ):
+        time_to_first_content_token_ms = (first_content_token_ts - scheduled_ts) * 1000
 
     if first_token_ts > 0 and last_token_ts > 0:
         generation_time_ms = (last_token_ts - first_token_ts) * 1000
@@ -86,6 +96,7 @@ def build_per_request_timing_metrics(
 
     return PerRequestMetrics(
         time_to_first_token_ms=time_to_first_token_ms,
+        time_to_first_content_token_ms=time_to_first_content_token_ms,
         generation_time_ms=generation_time_ms,
         queue_time_ms=queue_time_ms,
         mean_itl_ms=mean_itl_ms,
@@ -193,21 +204,6 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
         return self.create_streaming_error_response(e)
 
     @staticmethod
-    def _get_data_parallel_rank(raw_request: Request | None) -> int | None:
-        """Pulls the data parallel rank from a header, if provided."""
-        if raw_request is None:
-            return None
-
-        rank_str = raw_request.headers.get("X-data-parallel-rank")
-        if rank_str is None:
-            return None
-
-        try:
-            return int(rank_str)
-        except ValueError:
-            return None
-
-    @staticmethod
     def _get_session_id_from_headers(raw_request: Request | None) -> str | None:
         if raw_request is None:
             return None
@@ -237,6 +233,7 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
             | CompletionRequest
             | ResponsesRequest
             | GenerateRequest
+            | SpeechToTextRequest
         ),
         raw_request: Request | None,
     ) -> int:
@@ -261,7 +258,12 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
     async def _with_kv_transfer_rejection_cleanup(
         self,
         awaitable: Awaitable[_T],
-        request: ChatCompletionRequest | CompletionRequest | ResponsesRequest,
+        request: (
+            ChatCompletionRequest
+            | CompletionRequest
+            | ResponsesRequest
+            | GenerateRequest
+        ),
         raw_request: Request | None,
     ) -> _T:
         """Wrap a `create_*` coroutine so that, if it raises or returns an

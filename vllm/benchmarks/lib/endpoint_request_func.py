@@ -28,7 +28,11 @@ class StreamedResponseHandler:
 
     def __init__(self):
         self.buffer = ""
-        self._decoder = codecs.getincrementaldecoder("utf-8")()
+        # SSE allows \r\n and \r line endings too; translate them to \n,
+        # including endings split across reads.
+        self._decoder = io.IncrementalNewlineDecoder(
+            codecs.getincrementaldecoder("utf-8")(), translate=True
+        )
 
     def add_chunk(self, chunk_bytes: bytes) -> list[str]:
         """Add a chunk of bytes to the buffer and return any complete
@@ -47,15 +51,17 @@ class StreamedResponseHandler:
 
         # if self.buffer is not empty, check if it is a complete message
         # by removing data: prefix and check if it is a valid JSON
-        if self.buffer.startswith("data: "):
-            message_content = self.buffer.removeprefix("data: ").strip()
+        # (a separator split across reads can leave leading newlines)
+        pending = self.buffer.lstrip("\n")
+        if pending.startswith("data: "):
+            message_content = pending.removeprefix("data: ").strip()
             if message_content == "[DONE]":
-                messages.append(self.buffer.strip())
+                messages.append(pending.strip())
                 self.buffer = ""
             elif message_content:
                 try:
                     json.loads(message_content)
-                    messages.append(self.buffer.strip())
+                    messages.append(pending.strip())
                     self.buffer = ""
                 except json.JSONDecodeError:
                     # Incomplete JSON, wait for more chunks.
@@ -100,6 +106,8 @@ class RequestFuncOutput:
     tpot: float = 0.0  # avg next-token latencies
     prompt_len: int = 0
     error: str = ""
+    # HTTP status of a non-200 response; None for success or a transport error.
+    status_code: int | None = None
     start_time: float = 0.0
     # Time spent awaiting the benchmark client concurrency semaphore.
     client_queue_time: float = 0.0
@@ -199,6 +207,7 @@ async def async_request_profile(
             output.success = response.status == 200
             if not output.success:
                 output.error = response.reason or ""
+                output.status_code = response.status
     except Exception:
         exc_info = sys.exc_info()
         output.error = "".join(traceback.format_exception(*exc_info))
@@ -298,7 +307,7 @@ async def async_request_openai_completions(
                                 generated_text += text or ""
                             elif usage := data.get("usage"):
                                 output.output_tokens = usage.get("completion_tokens")
-                                if (pt := usage.get("prompt_tokens")) is not None:
+                                if pt := usage.get("prompt_tokens"):
                                     output.prompt_len = pt
                 if stream_error is not None:
                     output.success = False
@@ -315,6 +324,7 @@ async def async_request_openai_completions(
                 output.latency = most_recent_timestamp - st
             else:
                 output.error = response.reason or ""
+                output.status_code = response.status
                 output.success = False
     except Exception:
         output.success = False
@@ -498,7 +508,7 @@ async def async_request_openai_chat_completions(
                                 most_recent_timestamp = timestamp
                             elif usage := data.get("usage"):
                                 output.output_tokens = usage.get("completion_tokens")
-                                if (pt := usage.get("prompt_tokens")) is not None:
+                                if pt := usage.get("prompt_tokens"):
                                     output.prompt_len = pt
 
                 output.generated_text = generated_text
@@ -516,6 +526,7 @@ async def async_request_openai_chat_completions(
                 output.latency = most_recent_timestamp - st
             else:
                 output.error = response.reason or ""
+                output.status_code = response.status
                 output.success = False
     except Exception:
         output.success = False
@@ -666,7 +677,7 @@ async def async_request_openai_responses(
                             usage = (data.get("response") or {}).get("usage") or {}
                             if (n_output := usage.get("output_tokens")) is not None:
                                 output.output_tokens = n_output
-                            if (n_input := usage.get("input_tokens")) is not None:
+                            if n_input := usage.get("input_tokens"):
                                 output.prompt_len = n_input
                         elif event_type in _RESPONSES_ERROR_EVENTS or data.get("error"):
                             stream_error = json.dumps(data.get("error") or data)
@@ -694,6 +705,7 @@ async def async_request_openai_responses(
                     output.success = True
             else:
                 output.error = response.reason or ""
+                output.status_code = response.status
                 output.success = False
     except Exception:
         output.success = False
@@ -812,7 +824,7 @@ async def async_request_openai_audio(
                                     )
                                     # The dataset counts a text prompt that is
                                     # never sent; the server counts the audio.
-                                    if (pt := usage.get("prompt_tokens")) is not None:
+                                    if pt := usage.get("prompt_tokens"):
                                         output.prompt_len = pt
 
                     output.generated_text = generated_text
@@ -830,6 +842,7 @@ async def async_request_openai_audio(
                     output.latency = most_recent_timestamp - st
                 else:
                     output.error = response.reason or ""
+                    output.status_code = response.status
                     output.success = False
         except Exception:
             output.success = False
@@ -908,6 +921,7 @@ async def _run_pooling_request(
             else:
                 output.success = False
                 output.error = response.reason or ""
+                output.status_code = response.status
     except Exception as e:
         output.success = False
         output.error = str(e)
