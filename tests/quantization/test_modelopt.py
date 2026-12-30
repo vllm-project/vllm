@@ -837,6 +837,68 @@ def test_modelopt_mixed_precision_composes_gemma4_mappers():
     assert config._resolve_quant_algo(expected_prefix) == "NVFP4"
 
 
+def test_modelopt_mixed_precision_mapper_handles_trailing_dot_rules():
+    """Module-path keys in `quantized_layers` must match trailing-dot substr
+    and prefix rules written for weight names (e.g. `.attn.proj.` -> `.attn.o_proj.`,
+    `lm_head.` -> `language_model.lm_head.`), while preserving suffix rules and
+    None-dropped entries."""
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    config = _mixed_precision_config(
+        {
+            "model.vision_tower.layers.0.attn.proj": {"quant_algo": "MXFP8"},
+            "model.vision_tower.layers.0.mlp.fc1": {"quant_algo": "MXFP8"},
+            "model.vision_tower.layers.0.mlp.fc2": {"quant_algo": "W4A16_NVFP4"},
+            "model.layers.0.self_attn.gate_proj": {"quant_algo": "NVFP4"},
+            "lm_head": {"quant_algo": "FP8"},
+            "model.layers.0.legacy_attn": {"quant_algo": "FP8"},
+            "model.audio_tower.layers.0.proj": {"quant_algo": "FP8"},
+        }
+    )
+
+    mapper = WeightsMapper(
+        orig_to_new_substr={
+            "model.vision_tower.layers.": "model.vision_tower.transformer.",
+            ".attn.proj.": ".attn.o_proj.",
+            ".mlp.fc1.": ".mlp.c_fc.",
+            ".mlp.fc2.": ".mlp.c_proj.",
+            ".self_attn.gate_proj": ".self_attn.output_gate_proj",
+            "audio_tower.": None,
+        },
+        orig_to_new_prefix={
+            "model.vision_tower.": "vision_encoder.",
+            "lm_head.": "language_model.lm_head.",
+        },
+        orig_to_new_suffix={
+            ".legacy_attn": ".attention",
+        },
+    )
+
+    config.apply_vllm_mapper(mapper)
+
+    assert set(config.quantized_layers) == {
+        "vision_encoder.transformer.0.attn.o_proj",
+        "vision_encoder.transformer.0.mlp.c_fc",
+        "vision_encoder.transformer.0.mlp.c_proj",
+        "model.layers.0.self_attn.output_gate_proj",
+        "language_model.lm_head",
+        "model.layers.0.attention",
+    }
+    assert (
+        config._resolve_quant_algo("vision_encoder.transformer.0.attn.o_proj")
+        == "MXFP8"
+    )
+    assert (
+        config._resolve_quant_algo("vision_encoder.transformer.0.mlp.c_fc") == "MXFP8"
+    )
+    assert (
+        config._resolve_quant_algo("vision_encoder.transformer.0.mlp.c_proj")
+        == "W4A16_NVFP4"
+    )
+    assert config._resolve_quant_algo("language_model.lm_head") == "FP8"
+    assert config._resolve_quant_algo("model.layers.0.attention") == "FP8"
+
+
 @pytest.mark.parametrize("host_prefix", ["", "language_model"])
 def test_modelopt_mixed_precision_resolves_mistral_large_4_modules(host_prefix):
     """A Mistral-format checkpoint lists checkpoint modules; Mistral Large 4

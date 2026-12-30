@@ -2593,10 +2593,37 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 
         return None
 
+    @staticmethod
+    def _map_quantized_layer_name(
+        hf_to_vllm_mapper: WeightsMapper, name: str
+    ) -> str | None:
+        """Map a module-path key through a weight-oriented `WeightsMapper`.
+
+        Model mappers commonly delimit module renames with a trailing dot so
+        they match weight names (e.g. `".attn.proj." -> ".attn.o_proj."`,
+        `"lm_head." -> "language_model.lm_head."`). Probe with a synthetic
+        trailing dot first so those rules match module-path keys, then fall
+        back to the bare name if unchanged (preserving suffix/anchored rules).
+        """
+        if name.endswith("."):
+            return hf_to_vllm_mapper.map_name(name)
+        mapped = hf_to_vllm_mapper.map_name(f"{name}.")
+        if mapped is None:
+            return None
+        mapped = mapped.removesuffix(".")
+        if mapped != name:
+            return mapped
+        return hf_to_vllm_mapper.map_name(name)
+
     def apply_vllm_mapper(self, hf_to_vllm_mapper: WeightsMapper):
         super().apply_vllm_mapper(hf_to_vllm_mapper)
         if self.quantized_layers:
-            self.quantized_layers = hf_to_vllm_mapper.apply_dict(self.quantized_layers)
+            self.quantized_layers = {
+                mapped: layer_cfg
+                for name, layer_cfg in self.quantized_layers.items()
+                if (mapped := self._map_quantized_layer_name(hf_to_vllm_mapper, name))
+                is not None
+            }
 
 
 # ===========================================================================
