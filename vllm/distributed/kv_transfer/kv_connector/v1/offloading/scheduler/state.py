@@ -533,8 +533,8 @@ class RequestOffloadState:
     # A load for this request failed; all its later lookups, including after
     # preemption, skip the offloaded cache so a faulting load is not retried.
     load_failed: bool = False
-    # Committed again instead of re-walked while its inputs hold; dropped once
-    # the load is prepared or the plan is released.
+    # Committed again instead of re-walked while its keys are pending and its
+    # inputs hold; dropped once it is readable or the plan is released.
     committed_plan: CommittedLoadPlan | None = None
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
