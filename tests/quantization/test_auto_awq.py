@@ -440,9 +440,20 @@ def test_bf16_awq_fallback_invalid_groups(bf16_awq_layer, group_size, rows):
     reason="BF16 CUDA AWQ requires SM80+",
 )
 def test_batch_invariant_awq_bf16_generation(vllm_runner, monkeypatch, enable_pickle):
-    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQLinearMethod
+    from vllm.model_executor.layers.quantization.auto_awq import (
+        AutoAWQLinearMethod,
+        AutoAWQMarlinLinearMethod,
+    )
+
+    def uses_awq_fallback(model) -> bool:
+        qm = model.model.layers[0].self_attn.qkv_proj.quant_method
+        if isinstance(qm, AutoAWQMarlinLinearMethod) and qm.kernel is None:
+            qm = getattr(qm, "fallback", None)
+        return isinstance(qm, AutoAWQLinearMethod)
 
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    # Humming is batch invariant and would bypass the BF16 fallback under test.
+    monkeypatch.setenv("VLLM_DISABLED_KERNELS", "HummingLinearKernel")
     with vllm_runner(
         AWQ_MODELS[0],
         dtype="bfloat16",
@@ -451,12 +462,7 @@ def test_batch_invariant_awq_bf16_generation(vllm_runner, monkeypatch, enable_pi
         gpu_memory_utilization=0.5,
         enable_prefix_caching=False,
     ) as runner:
-        assert runner.apply_model(
-            lambda model: isinstance(
-                model.model.layers[0].self_attn.qkv_proj.quant_method,
-                AutoAWQLinearMethod,
-            )
-        ) == [True]
+        assert runner.apply_model(uses_awq_fallback) == [True]
         [(ids, text, logprobs)] = runner.generate_greedy_logprobs([PROMPT], 4, 1)
         assert ids and text.strip() and logprobs
         assert all(
