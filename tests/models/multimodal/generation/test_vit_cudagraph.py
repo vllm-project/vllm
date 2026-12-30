@@ -877,7 +877,7 @@ def _check_video(vllm_model, config: VitCudagraphTestConfig, video_assets):
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="Skip if not cuda, rocm or xpu",
 )
-def test_vit_cudagraph(model_id, vllm_runner, image_assets, video_assets):
+def test_vit_cudagraph(model_id, vllm_runner, image_assets, video_assets, subtests):
     """Run every modality the model supports through one engine."""
     config = MODEL_CONFIGS[model_id]
 
@@ -900,13 +900,18 @@ def test_vit_cudagraph(model_id, vllm_runner, image_assets, video_assets):
         **runner_kwargs,
     ) as vllm_model:
         if "image" in config.modalities:
-            _check_image(vllm_model, config, image_assets)
+            with subtests.test(msg="image"):
+                _check_image(vllm_model, config, image_assets)
         if "video" in config.modalities:
-            _check_video(vllm_model, config, video_assets)
+            with subtests.test(msg="video"):
+                _check_video(vllm_model, config, video_assets)
 
 
-def _check_replay_matches_padded_forward(manager, num_tokens):
-    """The last replay equals a forward of the same padded inputs exactly."""
+def _check_replay_matches_padded_forward(manager, num_tokens) -> bool:
+    """The last replay equals a forward of the same padded inputs exactly.
+
+    Returns whether the inputs were padded to reach the graph's budget.
+    """
     import torch
 
     budget = manager._find_smallest_fitting_budget_given_tokens(num_tokens)
@@ -919,6 +924,7 @@ def _check_replay_matches_padded_forward(manager, num_tokens):
     torch.testing.assert_close(
         graph.output_buffer[:num_tokens], expected[:num_tokens], rtol=0, atol=0
     )
+    return budget != num_tokens
 
 
 def _check_eonly_encoder_outputs(worker, batches):
@@ -940,17 +946,20 @@ def _check_eonly_encoder_outputs(worker, batches):
             kwargs = {key: value.to(runner.device) for key, value in batch.items()}
             hits = manager.get_cumulative_stats()["graph_hits"]
             actual = manager.execute(kwargs)
+            padded = False
             if is_rocm and manager.get_cumulative_stats()["graph_hits"] > hits:
-                _check_replay_matches_padded_forward(manager, sum(map(len, actual)))
+                padded = _check_replay_matches_padded_forward(
+                    manager, sum(map(len, actual))
+                )
             expected = runner.model.embed_multimodal(**kwargs)
             assert len(actual) == len(expected)
             for output, reference in zip(actual, expected):
                 assert torch.isfinite(output).all()
-                if is_rocm:
-                    # BF16 rounding on ROCm depends on the batch layout: eager
-                    # outputs move by up to 4% when images are only reordered
-                    # or split. Bound the error norm so that wrong padding or
-                    # stale inputs still fail.
+                if padded:
+                    # BF16 rounding on ROCm depends on the batch layout, which
+                    # padding changes: eager outputs move by up to 4% when
+                    # images are only reordered or split. Bound the error norm
+                    # so that wrong padding or stale inputs still fail.
                     error = (output.float() - reference.float()).norm()
                     assert error < 0.1 * reference.float().norm()
                 else:
