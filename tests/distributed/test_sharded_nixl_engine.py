@@ -10,6 +10,7 @@ import multiprocessing
 import queue
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -283,6 +284,23 @@ def test_a_worker_registers_its_buckets_and_its_pinned_arena(startup):
     assert [arena.data_ptr(), 64] in _Wrapper.agents["trainer"].known[worker]
     api.unpin(arena)
     assert not _Wrapper.agents[worker].pinned
+
+
+@pytest.mark.parametrize("leave", ["unpin", "close"])
+def test_a_worker_does_not_hold_the_arena_it_is_done_with(startup, leave):
+    """A re-init allocates the next arena while the engine object lives on."""
+    _, api, info = startup
+    api.connect(info, 3)
+    arena = torch.zeros(64, dtype=torch.uint8)
+    api.pin(arena)
+    held = weakref.ref(arena)
+    if leave == "unpin":
+        api.unpin(arena)
+    else:
+        api.close()
+        _Wrapper.agents.clear()  # the stand-in's own hold on pinned memory
+    del arena
+    assert held() is None
 
 
 def test_a_refused_registration_raises_on_the_worker(startup):

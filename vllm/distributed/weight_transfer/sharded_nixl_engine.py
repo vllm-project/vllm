@@ -341,7 +341,7 @@ class NIXLConsumerAPI(ConsumerAPI):
         if self._agent is not None:
             self._agent.close()
             self._agent = None
-        self._producers, self._pinned = [], None
+        self._producers, self._pinned, self._arena = [], None, None
 
     def pin(self, arena: torch.Tensor) -> None:
         assert self._agent is not None
@@ -352,7 +352,7 @@ class NIXLConsumerAPI(ConsumerAPI):
         self._settle_reads()
         if self._agent is not None and self._pinned is not None:
             self._agent.unpin(self._pinned)
-        self._pinned = None
+        self._pinned = self._arena = None
 
     def _settle_reads(self) -> None:
         """Wait for unfinished reads before their arena or agent goes away. If
