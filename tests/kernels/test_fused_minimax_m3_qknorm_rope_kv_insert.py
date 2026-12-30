@@ -1275,3 +1275,54 @@ def test_write_qkv_false(
             f"{name}: {int((g.view(torch.uint8) != e.view(torch.uint8)).sum())} "
             "bytes differ"
         )
+
+
+@pytest.mark.parametrize("rotary_dim", [24, 48, 80, 96, 112])
+def test_dense_norm_rope_non_pow2_rotary_dim(rotary_dim: int):
+    """Regression test: normAndRope must pair lanes by lane +/- half/4 via
+    indexed shuffle rather than XOR, which breaks for non-power-of-two rotary_dim."""
+    torch.manual_seed(0)
+    device, dtype, eps = "cuda", torch.bfloat16, 1e-6
+    num_tokens, nq, nkv = 4, 8, 2
+    q_w = torch.randn(HEAD_DIM, dtype=dtype, device=device) * 0.1
+    k_w = torch.randn(HEAD_DIM, dtype=dtype, device=device) * 0.1
+    cos_sin = make_cos_sin_cache(64, rotary_dim, 5_000_000.0, dtype, device)
+    positions = torch.randint(0, 64, (num_tokens,), dtype=torch.int64, device=device)
+    qkv = torch.randn(num_tokens, (nq + 2 * nkv) * HEAD_DIM, dtype=dtype, device=device)
+
+    q_ref = apply_rope_neox_partial(
+        gemma_rmsnorm(qkv[:, : nq * HEAD_DIM].view(num_tokens, nq, HEAD_DIM), q_w, eps),
+        positions,
+        cos_sin,
+        rotary_dim,
+    )
+    k_ref = apply_rope_neox_partial(
+        gemma_rmsnorm(
+            qkv[:, nq * HEAD_DIM : (nq + nkv) * HEAD_DIM].view(
+                num_tokens, nkv, HEAD_DIM
+            ),
+            k_w,
+            eps,
+        ),
+        positions,
+        cos_sin,
+        rotary_dim,
+    )
+    v_ref = qkv[:, (nq + nkv) * HEAD_DIM :].clone()
+
+    ops.fused_minimax_m3_qknorm_rope_kv_insert(
+        qkv, q_w, k_w, cos_sin, positions, nq, nkv, rotary_dim, eps
+    )
+    torch.testing.assert_close(
+        qkv[:, : nq * HEAD_DIM].view(num_tokens, nq, HEAD_DIM),
+        q_ref,
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    torch.testing.assert_close(
+        qkv[:, nq * HEAD_DIM : (nq + nkv) * HEAD_DIM].view(num_tokens, nkv, HEAD_DIM),
+        k_ref,
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    torch.testing.assert_close(qkv[:, (nq + nkv) * HEAD_DIM :], v_ref, atol=0, rtol=0)
