@@ -29,10 +29,10 @@ from .interfaces import LocalArgmaxMixin
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
-    check_draft_vocab_map,
     get_draft_quant_config,
     maybe_prefix,
     process_eagle_weight,
+    repair_rounded_d2t,
 )
 
 
@@ -373,7 +373,7 @@ class Eagle3DeepseekV2ForCausalLM(LocalArgmaxMixin, DeepseekV2ForCausalLM):
         includes_draft_id_mapping = False
         includes_embed_tokens = False
 
-        for name, loaded_weight in check_draft_vocab_map(weights):
+        for name, loaded_weight in repair_rounded_d2t(weights):
             if "t2d" in name:
                 continue
             if "d2t" in name:
