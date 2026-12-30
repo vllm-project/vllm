@@ -495,13 +495,15 @@ class AdaptiveVerificationManager:
             tail_sizes -= set(capture_sizes)
         # The fewest requests that carry num_tokens, as when a decode batch
         # verifies every draft: more requests would fold their KV reads into
-        # the per-token cost. Two context lengths separate the two costs.
+        # the per-token cost. Past the admission limit's decode batch, requests
+        # carry more tokens each, as in chunked prefill. Two context lengths
+        # separate the two costs.
         long_context = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
         contexts = (long_context // _PROFILE_SHORT_CONTEXT_FRACTION, long_context)
         query_len = 1 + self.num_speculative_steps
         max_num_reqs = self._profile_req_limit(capture_sizes, query_len)
         for num_tokens in capture_sizes + sorted(tail_sizes):
-            num_reqs = min(-(-num_tokens // query_len), max_num_reqs)
+            num_reqs = min(cdiv(num_tokens, query_len), max_num_reqs)
             for context_len in contexts:
                 for _ in range(_PROFILE_REPLAYS):
                     yield {
