@@ -79,14 +79,14 @@ class _EagerReplay:
 
 
 class _HostRendezvousReplay:
-    """A breakable capture whose replays start after a host-side rendezvous."""
+    """A capture whose replays start after a host-side rendezvous."""
 
-    def __init__(self, capture: BreakableCUDAGraphCapture, before: Callable[[], None]):
+    def __init__(self, capture: "_Capture", before: Callable[[], None]):
         self.capture, self.before = capture, before
 
     @property
     def num_eager_breaks(self) -> int:
-        return self.capture.num_eager_breaks
+        return getattr(self.capture, "num_eager_breaks", 0)
 
     def replay(self) -> None:
         self.before()
@@ -463,15 +463,19 @@ class ForwardBench:
             # once the host runs ahead of the GPU.
             in_graph = self.result["cudagraph_mode"] == CUDAGraphMode.FULL.name
 
+            # Ranks restore different amounts of state, so the host rendezvous
+            # comes after the restore.
             def host_rendezvous() -> None:
+                restore()
                 if world.world_size > 1:
                     torch.accelerator.synchronize()
                     torch.distributed.barrier(group=world.cpu_group)
 
             def step() -> Any:
-                restore()
-                if in_graph and world.world_size > 1:
-                    torch.distributed.all_reduce(flag, group=world.device_group)
+                if in_graph:
+                    restore()
+                    if world.world_size > 1:
+                        torch.distributed.all_reduce(flag, group=world.device_group)
                 self._events[0].record()
                 output = self._run_model()
                 self._events[1].record()
@@ -485,11 +489,13 @@ class ForwardBench:
                 capture = _new_capture(
                     self.runner.vllm_config, self.result["cudagraph_mode"]
                 )
+                if not in_graph:
+                    restore()
                 with _capturing(capture, stream):
                     output = step()
                 graph = (
                     capture
-                    if in_graph or isinstance(capture, torch.cuda.CUDAGraph)
+                    if in_graph
                     else _HostRendezvousReplay(capture, host_rendezvous)
                 )
         hidden = self._real_rows(_first_tensor(output))
