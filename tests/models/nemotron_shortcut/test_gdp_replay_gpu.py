@@ -15,7 +15,6 @@ import pytest
 import torch
 
 from vllm.config import CacheConfig, get_current_vllm_config
-from vllm.config.mamba import MambaConfig
 from vllm.forward_context import set_forward_context
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
@@ -312,9 +311,6 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp, ssm_dtype):
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
-        cu_seqlens_cpu=torch.tensor(
-            [0, *PROMPT_LENS], dtype=torch.int32, device="cpu"
-        ).cumsum(0, dtype=torch.int32),
     )
     trackers = replay.gdp_replay_trackers
     assert trackers is not None
@@ -329,34 +325,62 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp, ssm_dtype):
             _assert_windows_match(outs, unclamped)
 
 
-@pytest.mark.parametrize("enabled,rounds", [(False, 0), (True, 0), (True, 5)])
-def test_fp16_prefill_rounding(forward_context, enabled, rounds):
-    """Repeated fresh prompts vary only when CAKE gets a new rounding seed."""
-    cfg = get_current_vllm_config()
-    cfg.mamba_config = MambaConfig(
-        backend="flashinfer",
-        enable_stochastic_rounding=enabled,
-        stochastic_rounding_philox_rounds=rounds,
-    )
-    mixer = _replay_mixer(
-        HEADS, "rounding", _shared_weights(HEADS), 1, ssm_dtype="float16"
-    )
-    prompt = torch.randn(37, _width(HEADS), device="cuda", dtype=torch.bfloat16)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_indexed_prefill_overwrites_only_live_slots(forward_context, dtype):
+    """A reused slot must ignore its old state. A resumed slot must read it."""
+    from flashinfer.gdp_prefill import chunk_gated_delta_product
 
-    def checkpoint():
-        mixer._replay_prefill(
-            prompt.clone(),
-            _loc([37]),
-            torch.ones(1, device="cuda", dtype=torch.int32),
-            torch.zeros(1, device="cuda", dtype=torch.bool),
-            None,
-            cu_seqlens_cpu=torch.tensor([0, 37], dtype=torch.int32, device="cpu"),
-        )
-        return mixer.kv_cache[1][1].clone()
+    from vllm.models.nemotron_shortcut.nvidia.gdp_replay import prefill_gates
+    from vllm.models.nemotron_shortcut.nvidia.gdp_series import gdp_prefill_indexed
 
-    first, second = checkpoint(), checkpoint()
-    assert first.isfinite().all() and second.isfinite().all()
-    assert torch.equal(first, second) == (not enabled)
+    torch.manual_seed(0)
+    h, n, t = HEADS, 3, 73
+    rows = torch.randn(t, h * (n + 1), dtype=torch.bfloat16, device="cuda")
+    a, b = rows.split([h, n * h], dim=-1)
+    bias = torch.randn(h, device="cuda")
+    neg = -torch.rand(h, device="cuda")
+    raw = torch.randn(7, h + 1, 64, 128, dtype=dtype, device="cuda")
+    pool = raw[:, 1:]
+    pool[4].fill_(float("nan"))
+    before = raw.clone()
+    slots = torch.tensor([[4, 0], [1, 0]], dtype=torch.int32, device="cuda")[:, 0]
+    resume = torch.tensor([False, True], device="cuda")
+    cu = _loc([37, 36])
+
+    def rand(t, d):
+        return torch.randn(t, h, d, dtype=torch.bfloat16, device="cuda")
+
+    q = torch.nn.functional.normalize(rand(t, 128).float(), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(rand(t * n, 128).float(), dim=-1).bfloat16()
+    v = rand(t * n, 64)
+    out = torch.empty(t, h, 64, dtype=q.dtype, device=q.device)
+    g, beta, indices = prefill_gates(a, b, bias, neg, CLAMP, pool, slots, resume)
+    expected_g = (
+        (neg * torch.nn.functional.softplus(a.float() + bias)).clamp_min(-CLAMP).exp()
+    )
+    torch.testing.assert_close(g, expected_g)
+    torch.testing.assert_close(beta, b.sigmoid().view(-1, h).float())
+    assert torch.equal(indices, slots) and indices.is_contiguous()
+    initial = before[slots, 1:]
+    initial[0].zero_()
+    torch.testing.assert_close(pool[slots], initial, rtol=0, atol=0)
+    ref, final = chunk_gated_delta_product(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        num_householder=n,
+        initial_state=initial,
+        cu_seqlens=cu,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=False,
+        backend="cudnn",
+    )
+    gdp_prefill_indexed(q, k, v, g, beta, n, pool, cu, out, indices)
+    before[slots, 1:] = final
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    torch.testing.assert_close(raw, before, rtol=0, atol=0)
 
 
 def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
@@ -493,7 +517,6 @@ def _mixed_metadata(batch: int, prompt: int, accepted: torch.Tensor):
             spec_tokens, spec_tokens + prompt, device="cuda"
         ),
         non_spec_query_start_loc=loc.cuda(),
-        non_spec_query_start_loc_cpu=loc,
         non_spec_state_indices_tensor=torch.tensor(
             [batch + 1], dtype=torch.int32, device="cuda"
         ),

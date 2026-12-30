@@ -38,6 +38,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.models.nemotron_shortcut.nvidia.mixed_fast import _gdp_gates_kernel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -87,21 +88,6 @@ class GdpReplayPage(NamedTuple, Generic[_T]):
     k_ring: _T
     u_ring: _T
     g_ring: _T
-
-    def load_checkpoint(
-        self: "GdpReplayPage[torch.Tensor]",
-        slots: torch.Tensor,
-        has_initial_state: torch.Tensor,
-    ) -> torch.Tensor:
-        """Resume prefill in FP32, starting new requests at zero."""
-        state = self.checkpoint[slots].float()
-        state.masked_fill_((~has_initial_state).view(-1, 1, 1, 1), 0)
-        return state
-
-    def store_checkpoint(
-        self: "GdpReplayPage[torch.Tensor]", slots: torch.Tensor, state: torch.Tensor
-    ) -> None:
-        self.checkpoint[slots] = state.to(self.checkpoint.dtype)
 
 
 @dataclass
@@ -192,6 +178,115 @@ def _odd_encoded(values: Iterable[int]) -> tuple[int, ...]:
 def _decoded_ptr(encoded):
     """An int32 pointer passed through `_odd_encoded`."""
     return (encoded >> 1).to(tl.pointer_type(tl.int32))
+
+
+@_jit_unspecialized
+def _prefill_gates_kernel(
+    a,
+    b,
+    bias,
+    neg_exp_a,
+    g,
+    beta,
+    num_gates,
+    a_stride,
+    b_stride,
+    g_clamp,
+    pool,
+    slot_stride,
+    slots,
+    index_stride,
+    has_state,
+    indices,
+    H: tl.constexpr,
+    NH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    STATE: tl.constexpr,
+    NULL: tl.constexpr,
+):
+    # cuDNN uses the same indices for reading and writing. Alongside the
+    # gates, initialize only the recycled slots starting a new sequence.
+    # No state gather/scatter or extra launch for checkpoint preparation.
+    pid = tl.program_id(0)
+    gate_blocks = tl.cdiv(num_gates * NH, BLOCK)
+    if pid < gate_blocks:
+        _gdp_gates_kernel(
+            a,
+            bias,
+            neg_exp_a,
+            g,
+            num_gates,
+            b,
+            beta,
+            num_gates * NH,
+            H,
+            BLOCK,
+            s_a=a_stride,
+            s_b=b_stride,
+            NBH=NH * H,
+            g_clamp=g_clamp,
+        )
+    else:
+        tiles = tl.cdiv(STATE, BLOCK)
+        row = (pid - gate_blocks) // tiles
+        tile = (pid - gate_blocks) % tiles
+        slot = tl.load(slots + row * index_stride)
+        if tile == 0:
+            tl.store(indices + row, slot)
+        if (slot != NULL) & (tl.load(has_state + row) == 0):
+            offsets = tile * BLOCK + tl.arange(0, BLOCK)
+            tl.store(
+                pool + slot.to(tl.int64) * slot_stride + offsets,
+                0,
+                mask=offsets < STATE,
+            )
+
+
+def prefill_gates(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dt_bias: torch.Tensor,
+    neg_exp_a: torch.Tensor,
+    g_clamp: float | None,
+    pool: torch.Tensor,
+    slots: torch.Tensor,
+    has_state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Produce linear gates and contiguous cuDNN indices for the indexed prefill."""
+    tokens, heads = a.shape
+    nh = b.shape[1] // heads
+    g = torch.empty_like(a, dtype=torch.float32, memory_format=torch.contiguous_format)
+    beta = torch.empty((tokens * nh, heads), device=b.device, dtype=torch.float32)
+    indices = torch.empty(slots.shape, dtype=torch.int32, device=slots.device)
+    block = 1024
+    state = pool[0].numel()
+    grid = triton.cdiv(beta.numel(), block) + slots.numel() * triton.cdiv(state, block)
+    _prefill_gates_kernel[(grid,)](
+        a,
+        b,
+        dt_bias,
+        neg_exp_a,
+        g,
+        beta,
+        a.numel(),
+        a.stride(0),
+        b.stride(0),
+        g_clamp,
+        pool,
+        pool.stride(0),
+        slots,
+        slots.stride(0),
+        has_state,
+        indices,
+        H=heads,
+        NH=nh,
+        BLOCK=block,
+        STATE=state,
+        NULL=NULL_BLOCK_ID,
+        enable_fp_fusion=True,
+        enable_reflect_ftz=False,
+    )
+    return g, beta, indices
 
 
 @_jit_unspecialized
@@ -1294,7 +1389,6 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
         logger.warning_once(
             "GDP replay rounds its FP16 or BF16 checkpoint with a shared seed "
             "per layer per decode step. --enable-mamba-cache-stochastic-rounding "
-            "and --mamba-cache-philox-rounds only affect CAKE prefill with "
-            "--mamba-ssm-cache-dtype float16.",
+            "and --mamba-cache-philox-rounds do not affect this path.",
             scope="global",
         )
