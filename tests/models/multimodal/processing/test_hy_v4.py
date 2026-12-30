@@ -123,6 +123,18 @@ def test_hy_v4_rejects_invalid_video_timestamps(timestamps):
         )
 
 
+def test_hy_v4_flash_encoder_budget_respects_context_length():
+    ctx = build_model_context("tencent/Hy4-flash")
+    info = HYV4FlashVLProcessingInfo(ctx)
+    counts = {"image": 1, "video": 1}
+    limits = info.get_mm_max_tokens_per_item(ctx.model_config.max_model_len, counts)
+
+    # A short context limits both modalities. A longer one limits only video.
+    for seq_len in (1024, 8192):
+        budget = info.get_mm_max_tokens_per_item(seq_len, counts)
+        assert budget == {k: min(n, seq_len) for k, n in limits.items()}
+
+
 @pytest.mark.parametrize("configured", [False, True])
 def test_hy_v4_flash_preserves_timing_across_epd_partition(configured):
     intervals = {"second_per_grid_ts": [0.5, 1.25]}

@@ -218,7 +218,10 @@ class HYV4VLProcessingInfo(BaseProcessingInfo):
         max_pixels = options.get("max_pixels", video.size["longest_edge"])
         video_tokens = 2 * (max_pixels // factor**2 + max_frames)
         video_tokens += 2 * max_frames * int(bool(config.cat_extra_token))
-        return {"image": image_tokens, "video": video_tokens}
+        return {
+            "image": min(image_tokens, seq_len),
+            "video": min(video_tokens, seq_len),
+        }
 
 
 class HYV4VLDummyInputsBuilder(BaseDummyInputsBuilder[HYV4VLProcessingInfo]):
