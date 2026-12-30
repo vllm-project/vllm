@@ -1024,6 +1024,81 @@ def test_quantization_config_parser_fp8_methods(quant_method):
     )
 
 
+@pytest.mark.parametrize(
+    "quant_method, config_attr, expected",
+    [
+        ("compressed-tensors", {"target_scheme_map": {"Linear": 8}}, 1),
+        ("compressed-tensors", {"target_scheme_map": {"Linear": 4}}, 0.5),
+        ("quark", {"quark_weight": {"dtype": "fp8_e4m3"}}, 1),
+        ("quark", {"quark_weight": {"dtype": "int8"}}, 1),
+        ("quark", {"quark_weight": [{"dtype": "fp4"}, {"dtype": "fp8_e4m3"}]}, 0.5),
+    ],
+)
+def test_quantization_config_parser_container_formats(
+    quant_method, config_attr, expected
+):
+    """compressed-tensors and Quark take the size from the config, not the name."""
+
+    class MockQuantConfig:
+        def get_name(self):
+            return quant_method
+
+    cfg = MockQuantConfig()
+    if "target_scheme_map" in config_attr:
+        cfg.target_scheme_map = {
+            name: {"weights": SimpleNamespace(num_bits=bits)}
+            for name, bits in config_attr["target_scheme_map"].items()
+        }
+    else:
+        cfg.quant_config = {
+            "global_quant_config": {"weight": config_attr["quark_weight"]}
+        }
+
+    hf_config = Qwen3Config(
+        hidden_size=2048,
+        num_attention_heads=16,
+        intermediate_size=8192,
+        num_hidden_layers=1,
+    )
+    vllm_config = create_mock_vllm_config(hf_config, quant_config=cfg)
+
+    for metrics in (AttentionMetrics, FfnMetrics):
+        assert metrics.get_parser().parse(vllm_config).weight_byte_size == expected
+
+
+@pytest.mark.parametrize(
+    "targets, attention, ffn",
+    [
+        ({"re:.*self_attn.*": 8, "re:.*mlp.*": 4}, 1, 0.5),
+        ({"Linear": 8, "RoutedExperts": 4}, 1, 0.5),
+        ({"re:.*layers.*": 8}, 1, 1),
+    ],
+)
+def test_quantization_config_parser_mixed_targets(targets, attention, ffn):
+    """Attention and FFN each take the width of the targets that name them."""
+
+    class MockQuantConfig:
+        target_scheme_map = {
+            name: {"weights": SimpleNamespace(num_bits=bits)}
+            for name, bits in targets.items()
+        }
+
+        def get_name(self):
+            return "compressed-tensors"
+
+    hf_config = Qwen3Config(
+        hidden_size=2048,
+        num_attention_heads=16,
+        intermediate_size=8192,
+        num_hidden_layers=1,
+    )
+    vllm_config = create_mock_vllm_config(hf_config, quant_config=MockQuantConfig())
+
+    attn_result = AttentionMetrics.get_parser().parse(vllm_config)
+    assert attn_result.weight_byte_size == attention
+    assert FfnMetrics.get_parser().parse(vllm_config).weight_byte_size == ffn
+
+
 def test_quantization_config_parser_unknown_method():
     """Test that an unrecognized quant method raises InvalidComponent."""
 
