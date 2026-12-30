@@ -67,7 +67,6 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams, TokenizeParams
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
-from vllm.tokenizers.detokenizer_utils import get_token_bytes
 from vllm.utils.collection_utils import as_list
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
@@ -1215,13 +1214,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 logprobs_content.append(
                     ChatCompletionLogProbsContent(
                         token=token,
-                        bytes=(
-                            None
-                            if tokenizer is None
-                            else get_token_bytes(
-                                tokenizer, token_id, tokenizer.decode(token_id)
-                            )
-                        ),
+                        bytes=self._get_logprob_bytes(None, token_id, tokenizer),
                     )
                 )
             else:

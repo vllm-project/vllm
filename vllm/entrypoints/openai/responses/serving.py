@@ -960,12 +960,11 @@ class OpenAIServingResponses(GenerateBaseServing):
         self, logprob: SampleLogprob, token_id: int, tokenizer: TokenizerLike
     ) -> list[int]:
         """The token's raw bytes, decoded by the Harmony encoding for gpt-oss."""
-        return get_token_bytes(
-            tokenizer,
-            token_id,
-            self._get_decoded_token(logprob, token_id, tokenizer),
-            harmony_encoding=get_encoding() if self.online_renderer.use_harmony else None,
-        )
+        if self.online_renderer.use_harmony:
+            raw = get_encoding().decode([token_id], errors="surrogateescape")
+            return list(raw.encode("utf-8", errors="surrogateescape"))
+        text = self._get_decoded_token(logprob, token_id, tokenizer)
+        return get_token_bytes(tokenizer, token_id, text)
 
     def _create_harmony_logprobs(
         self,

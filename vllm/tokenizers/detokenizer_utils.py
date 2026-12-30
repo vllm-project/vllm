@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from itertools import groupby
-from typing import TYPE_CHECKING
 
 from sentencepiece import sentencepiece_pb2
 from tokenizers.decoders import ByteLevel
@@ -16,9 +15,6 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.fastokens import get_fastokens_decoder_config
 from vllm.tokenizers.hf import get_tokenizer_component_config
 from vllm.tokenizers.protocol import supports_prompt_offsets
-
-if TYPE_CHECKING:
-    from openai_harmony import HarmonyEncoding
 
 
 @lru_cache(maxsize=1)
@@ -459,21 +455,12 @@ def _get_vocab_bytes(tokenizer: TokenizerLike, token_id: int) -> bytes | None:
     return None
 
 
-def get_token_bytes(
-    tokenizer: TokenizerLike,
-    token_id: int,
-    text: str,
-    harmony_encoding: HarmonyEncoding | None = None,
-) -> list[int]:
+def get_token_bytes(tokenizer: TokenizerLike, token_id: int, text: str) -> list[int]:
     """The raw bytes of one token, for the `bytes` field of a logprob entry.
 
     `text` is the token's decoded string. For a UTF-8 character split across
     tokens, it is "" for every token but the last, which holds the character.
     """
-    if harmony_encoding is not None:
-        raw = harmony_encoding.decode([token_id], errors="surrogateescape")
-        return list(raw.encode("utf-8", errors="surrogateescape"))
-
     # Non-empty ASCII text is always the token's own bytes, so skip the lookup.
     if not (text and text.isascii()):
         vocab_bytes = _get_vocab_bytes(tokenizer, token_id)

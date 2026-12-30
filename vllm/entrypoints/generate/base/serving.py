@@ -312,12 +312,14 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
 
     @staticmethod
     def _get_logprob_bytes(
-        logprob: Logprob, token_id: int, tokenizer: TokenizerLike | None
+        logprob: Logprob | None, token_id: int, tokenizer: TokenizerLike | None
     ) -> list[int] | None:
         """The token's raw bytes, also when `token` is a `token_id:N` placeholder."""
         if tokenizer is None:
             return None
-        text = GenerateBaseServing._get_decoded_token(logprob, token_id, tokenizer)
+        text = logprob.decoded_token if logprob is not None else None
+        if text is None:
+            text = tokenizer.decode([token_id])
         return get_token_bytes(tokenizer, token_id, text)
 
 
