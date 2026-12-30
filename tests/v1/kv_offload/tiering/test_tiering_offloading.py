@@ -1640,8 +1640,11 @@ class TestTieringOffloadingManager:
         with patch.object(
             self.secondary_tier1, "lookup", wraps=self.secondary_tier1.lookup
         ) as lookup:
-            assert self.manager.commit_hits(keys, positions_for(keys), _CTX) is None
-            lookup.assert_not_called()
+            for _ in range(2):
+                assert self.manager.commit_hits(keys, positions_for(keys), _CTX) is None
+            # One batched lookup tells that the set needs a promotion, which
+            # counts the request.
+            lookup.assert_called_once()
         assert not self.manager._pending_load_submissions
         fitting = keys[:5] + keys[:1]
         assert (
@@ -1779,6 +1782,7 @@ class TestTieringOffloadingManager:
             )
 
         resident, secondary = to_keys(range(3)), to_keys(range(3, 9))
+        absent = to_keys([20])
         late, waiting = ReqContext(req_id="late"), ReqContext(req_id="waiting")
         for ctx in (_CTX, late, waiting):
             self._start_request(ctx)
@@ -1793,8 +1797,13 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(secondary[:3], positions[:3], _CTX) is not None
         # The three queued promotions leave room for two more.
         assert self.manager.commit_hits(secondary[3:], positions[3:], late) is None
-        # Neither a set that fits nor one that never does needs its own promotion.
-        for plan in (secondary[:2] + resident, secondary[:3] + resident):
+        # Neither a set that fits nor one that never does needs its own promotion,
+        # also if no tier has one of its keys.
+        for plan in (
+            secondary[:2] + resident,
+            secondary[:3] + resident,
+            secondary[:3] + resident + absent,
+        ):
             assert self.manager.commit_hits(plan, positions_for(plan), waiting) is None
         assert take_counters() == (2, 0)
 

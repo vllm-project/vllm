@@ -1196,7 +1196,10 @@ class TieringOffloadingManager(OffloadingManager):
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
         if not wanted or len(wanted) > self.primary_tier._num_chunks:
-            if LookupResult.MISS in self._lookup_primary(keys, req_context):
+            if not self._metrics.has_promotion_without_room(req_context) and any(
+                source_tier is not None
+                for _, _, source_tier in self._locate(list(wanted), req_context)
+            ):
                 # The set needs a promotion of its own, besides any it waits on.
                 self._metrics.on_promotion_without_room(req_context)
             self._release_plan(req_id)

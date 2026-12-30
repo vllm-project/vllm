@@ -200,6 +200,11 @@ class TieringMetricsTracker:
             self.tier_label(tier_idx),
         )
 
+    def has_promotion_without_room(self, req_context: ReqContext) -> bool:
+        """Whether `on_promotion_without_room` has counted the request."""
+        state = self._request_states.get(req_context.req_id)
+        return state is not None and state.has_promotion_without_room
+
     def on_promotion_without_room(self, req_context: ReqContext) -> None:
         """Count a request whose promotion found no room, once: a caller may ask
         again for fewer keys, or on a later step."""
