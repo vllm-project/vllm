@@ -872,7 +872,7 @@ async fn hub_requests_send_hf_token_over_the_environment_token() {
                 hf_token,
             })
             .await;
-            assert!(result.is_err());
+            result.unwrap_err();
         }
         return;
     }
