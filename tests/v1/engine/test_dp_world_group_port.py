@@ -107,3 +107,30 @@ def test_dp_world_group_survives_a_taken_preallocated_port(with_coord_store: boo
     finally:
         if squatter is not None:
             squatter.close()
+
+
+def _restore_rank(rank: int, address: str) -> None:
+    from vllm.config import ParallelConfig
+    from vllm.distributed.utils import stateless_destroy_torch_distributed_process_group
+    from vllm.v1.engine.checkpoint_resources import restore_local_dp_group
+
+    config = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        data_parallel_rank=rank,
+        distributed_executor_backend="mp",
+        cpu_distributed_timeout_seconds=20,
+    )
+    group, store = restore_local_dp_group(config, address)
+    try:
+        value = torch.tensor([rank + 1])
+        group.allreduce([value]).wait()
+        assert value.item() == 3
+    finally:
+        stateless_destroy_torch_distributed_process_group(group)
+
+
+def test_restored_dp_ranks_can_sync_without_the_startup_store(tmp_path):
+    address = f"ipc://{tmp_path}/coordinator"
+    torch.multiprocessing.spawn(_restore_rank, args=(address,), nprocs=2)
+    assert not list(tmp_path.iterdir())
