@@ -27,6 +27,7 @@ from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MIN,
     AnyResponseFormat,
     BadWordsParam,
+    CacheSalt,
     CacheSaltWithFieldBounds,
     DeltaMessage,
     FunctionCall,
@@ -1198,7 +1199,10 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     media_io_kwargs: dict[str, dict[str, Any]] | None = None
     mm_processor_kwargs: dict[str, Any] | None = None
     priority: int = Field(default=0, ge=_INT64_MIN, le=_INT64_MAX)
-    cache_salt: str | None = None
+    cache_salt: CacheSalt | None = Field(
+        default=None,
+        description=CACHE_SALT_DESCRIPTION,
+    )
     include_stop_str_in_output: bool = False
     guided_decoding_backend: str | None = None
     echo: bool = False
@@ -1214,6 +1218,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
             data = data.model_dump(exclude_unset=True)
         if not isinstance(data, dict):
             return data
+        validate_cache_salt(data.get("cache_salt"))
         if data.get("use_beam_search"):
             raise VLLMValidationError(
                 "Batch chat completions do not support beam search. "

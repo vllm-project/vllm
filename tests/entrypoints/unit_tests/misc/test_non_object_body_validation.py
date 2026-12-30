@@ -14,13 +14,17 @@ import pytest
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
+from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
 from vllm.entrypoints.generate.generative_scoring.serving import (
     GenerativeScoringRequest,
 )
 from vllm.entrypoints.generate.structured_decisions.protocol import (
     StructuredDecisionRequest,
 )
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    BatchChatCompletionRequest,
+    ChatCompletionRequest,
+)
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.decisions.protocol import DecisionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
@@ -83,6 +87,18 @@ def test_tokenize_chat_request_still_validates_dict_bodies():
 
 
 CACHE_SALT_MODELS = [
+    (
+        AnthropicMessagesRequest,
+        {
+            "model": "qwen",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16,
+        },
+    ),
+    (
+        BatchChatCompletionRequest,
+        {"messages": [[{"role": "user", "content": "hello"}]]},
+    ),
     (
         DecisionRequest,
         {
