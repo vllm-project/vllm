@@ -813,7 +813,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         vllm_config: "VllmConfig",
         kv_cache_spec: "KVCacheSpec",
     ) -> int | None:
-        # Subclasses such as Inkling2's, and DCP, split rows on host query lengths.
+        # A subclass may decode uniform lengths only (Step5), so each declares its
+        # own bound, and build() splits DCP rows on host query lengths.
         if (
             cls is not FlashAttentionMetadataBuilder
             or vllm_config.parallel_config.decode_context_parallel_size > 1

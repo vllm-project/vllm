@@ -289,12 +289,6 @@ class Step5FlashAttentionMetadataBuilder(FlashAttentionMetadataBuilder):
         return metadata
 
 
-class Step5SplitKVMetadataBuilder(FlashAttentionMetadataBuilder):
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec) -> None:
-        return None  # The fused SWA decode needs uniform query lengths.
-
-
 class Step5DSAMetadataBuilder(Step5FlashAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     supports_update_block_table = False
@@ -974,13 +968,8 @@ class Step5SplitKVFlashAttentionBackend(FlashAttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        config = get_current_vllm_config_or_none()
-        if (
-            config is not None
-            and config.kernel_config.step5_attention_backend == "prims_ts"
-        ):
-            return Step5FlashAttentionMetadataBuilder
-        return Step5SplitKVMetadataBuilder
+        # Not the parent's: the fused SWA decode has no varlen decode bound.
+        return Step5FlashAttentionMetadataBuilder
 
 
 class Step5PrimsTSSWABackend(Step5SplitKVFlashAttentionBackend):

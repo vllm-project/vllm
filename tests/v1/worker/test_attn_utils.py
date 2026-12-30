@@ -662,21 +662,23 @@ def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
 
 
 @pytest.mark.parametrize(
-    ("backend_qualname", "bound"),
+    ("backend_qualname", "dcp_size", "bound"),
     [
-        ("vllm.v1.attention.backends.flash_attn.FlashAttentionBackend", 8),
+        ("vllm.v1.attention.backends.flash_attn.FlashAttentionBackend", 1, 8),
+        ("vllm.v1.attention.backends.flash_attn.FlashAttentionBackend", 2, None),
         # Its fused SWA decode assumes uniform query lengths.
         (
             (
                 "vllm.models.step5.nvidia.sparse_attention."
                 "Step5SplitKVFlashAttentionBackend"
             ),
+            1,
             None,
         ),
     ],
-    ids=["flash_attn", "step5_split_kv"],
+    ids=["flash_attn", "dcp", "step5_split_kv"],
 )
-def test_fa2_varlen_cudagraph_bound(monkeypatch, backend_qualname, bound):
+def test_fa2_varlen_cudagraph_bound(monkeypatch, backend_qualname, dcp_size, bound):
     """Adaptive verification starts on FA2, whose decode graphs replay any
     per-request length up to the decode width."""
     from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -691,7 +693,7 @@ def test_fa2_varlen_cudagraph_bound(monkeypatch, backend_qualname, bound):
         speculative_config=SimpleNamespace(
             num_speculative_tokens=7, max_num_new_slots_for_drafting=0
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_size),
     )
     spec = AttentionSpec(
         block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
