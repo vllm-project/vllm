@@ -499,7 +499,10 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         trigger: StoreTrigger,
         drain: bool = False,
+        num_reserved_chunks: int = 0,
     ) -> PrepareStoreOutput | None:
+        """Prepare a GPU-to-CPU store of the offered keys that fit besides
+        `num_reserved_chunks` available chunks."""
         return self._prepare_store(
             keys,
             key_positions(keys, positions),
@@ -507,6 +510,7 @@ class CPUOffloadingManager(OffloadingManager):
             allow_partial=True,
             record_stored=True,
             drain=drain,
+            num_reserved_chunks=num_reserved_chunks,
         )
 
     def _prepare_store(
@@ -518,6 +522,7 @@ class CPUOffloadingManager(OffloadingManager):
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
+        num_reserved_chunks: int = 0,
     ) -> PrepareStoreOutput | None:
         keys = list(keys)
         # Expire elapsed leases before eviction and re-insert, even when an idle
@@ -592,10 +597,11 @@ class CPUOffloadingManager(OffloadingManager):
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
             # Protected chunks are not evicted, so they are not room for the offer.
-            num_storable_keys = (
-                self._get_num_free_chunks()
-                + self._num_evictable_cache_chunks
-                - sum(1 for key in protected if self.is_evictable(key))
+            num_storable_keys = max(
+                0,
+                self.get_num_available_chunks()
+                - num_reserved_chunks
+                - sum(1 for key in protected if self.is_evictable(key)),
             )
             if len(keys_to_store) > num_storable_keys:
                 # Store the lowest positions, so that the groups stay aligned.

@@ -578,6 +578,9 @@ class TieringOffloadingManager(OffloadingManager):
 
         # set of keys being promoted
         self._inflight_promotion_keys: set[OffloadKey] = set()
+        # Evictable residents of the plans whose promotions have not claimed a
+        # primary slot, counted at most once per step after the last commit.
+        self._num_reserved_residents: int | None = None
         # Keys of in-flight promotions that have not claimed a primary slot.
         self._unallocated_promotion_keys: set[OffloadKey] = set()
         # Requests whose promotion failed to allocate primary slots
@@ -1228,15 +1231,14 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if (
-            to_promote or adds_keys_among_pending_promotions
-        ) and not self._admit_promotions(
-            state,
-            [key for _, key in to_promote],
-            self._count_pending_evictable_residents(to_pin),
-        ):
-            self._release_plan(req_id)
-            return None
+        if to_promote or adds_keys_among_pending_promotions:
+            num_residents = self._count_pending_evictable_residents(to_pin)
+            if not self._admit_promotions(
+                state, [key for _, key in to_promote], num_residents
+            ):
+                self._release_plan(req_id)
+                return None
+            self._num_reserved_residents = num_residents
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, position_of[key], req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
@@ -1441,6 +1443,18 @@ class TieringOffloadingManager(OffloadingManager):
         return sum(
             bool(self.primary_tier.is_evictable(key)) for key in pending_residents
         )
+
+    def _count_reserved_chunks(self, keys: Collection[OffloadKey]) -> int:
+        """Count the available chunks that a store of `keys` leaves for the
+        promotions that have not claimed a slot, as their admission counted on
+        them. One of them skips a key that the store writes."""
+        unallocated = self._unallocated_promotion_keys
+        if not unallocated:
+            return 0
+        if self._num_reserved_residents is None:
+            self._num_reserved_residents = self._count_pending_evictable_residents()
+        num_shared = sum(key in unallocated for key in keys)
+        return len(unallocated) - num_shared + self._num_reserved_residents
 
     def _admit_promotions(
         self,
@@ -1864,6 +1878,10 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = True
         self._process_finished_jobs()
         state = self._get_req_state(req_context)
+        num_reserved_chunks = 0
+        if trigger is StoreTrigger.ON_COMPUTE and not drain:
+            # A running request keeps its GPU blocks, so this store can wait.
+            num_reserved_chunks = self._count_reserved_chunks(keys)
 
         # Step 2: Store to primary tier (new chunks only).
         # Cascading of these newly-stored chunks to participating tiers
@@ -1878,7 +1896,12 @@ class TieringOffloadingManager(OffloadingManager):
                 for tier_idx, tier in enumerate(self.secondary_tiers)
             )
         primary_result = self.primary_tier.prepare_store(
-            keys, positions, req_context, trigger=trigger, drain=drain
+            keys,
+            positions,
+            req_context,
+            trigger=trigger,
+            drain=drain,
+            num_reserved_chunks=num_reserved_chunks,
         )
 
         if primary_result is None:
@@ -2260,6 +2283,8 @@ class TieringOffloadingManager(OffloadingManager):
         Called once per scheduler step, as the last manager call of the step,
         from OffloadingConnectorScheduler.build_connector_meta().
         """
+        self._num_reserved_residents = None
+
         # Catch-all poll: guarantees jobs are processed even on steps where
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).
