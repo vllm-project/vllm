@@ -297,6 +297,7 @@ class MockAttentionLayer:
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
         self.use_mm_prefix = True
+        self.mm_prefix_clamp_sliding_window = False
 
 
 def _clone_kv_cache_in_layout(
@@ -2924,6 +2925,8 @@ def test_flashinfer_nvfp4_noncausal_context(
     default_vllm_config, block_size, use_cuda_graph, sliding_window
 ):
     """Non-causal NVFP4 context attention sees the keys inside its window."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+
     device = torch.device("cuda")
     config = create_vllm_config(block_size=block_size)
     config.model_config.model_arch_config = replace(
@@ -2942,6 +2945,11 @@ def test_flashinfer_nvfp4_noncausal_context(
         dtype=torch.uint8,
         kv_quant_mode=KVQuantMode.NVFP4,
     )
+    builder = FlashInferMetadataBuilder
+    assert (
+        builder.get_cudagraph_support(config, spec) == AttentionCGSupport.UNIFORM_BATCH
+    )
+    assert builder.get_varlen_cudagraph_max_query_len(config, spec) is None
     lengths = [8, 8] if use_cuda_graph else [8, 16]
     num_tokens = sum(lengths)
     metadata = create_common_attn_metadata(

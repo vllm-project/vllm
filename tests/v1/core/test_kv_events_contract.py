@@ -243,7 +243,7 @@ def test_each_copy_of_a_hash_is_stored_and_removed():
     assert len(pool.cached_block_hash_to_block) == 0
 
 
-def test_offloading_connector_stores_leave_extra_keys_unset():
+def test_self_describing_offload_store_matches_gpu_store():
     block_size = 4
     (request,) = create_requests(
         1,
@@ -273,7 +273,7 @@ def test_offloading_connector_stores_leave_extra_keys_unset():
     assert isinstance(gpu_store, BlockStored)
     assert gpu_store.extra_keys == [(("image", 0),)]
 
-    # The offloaded copy of the same block carries its tokens without them.
+    # The offloaded copy of the same block carries the same tokens and keys.
     tracker = OffloadingEventsTracker(
         OffloadingKVEventsConfig(
             enable_kv_cache_events=True, self_describing_kv_events=True
@@ -301,4 +301,4 @@ def test_offloading_connector_stores_leave_extra_keys_unset():
     assert isinstance(cpu_store, BlockStored)
     assert cpu_store.block_hashes == gpu_store.block_hashes
     assert cpu_store.token_ids == gpu_store.token_ids
-    assert cpu_store.extra_keys is None
+    assert cpu_store.extra_keys == gpu_store.extra_keys

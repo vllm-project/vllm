@@ -208,7 +208,7 @@ Sliding-window and Mamba groups do not keep every block. Their `BlockStored` lis
 
 Some connector stores name a hash without its tokens: `token_ids` is empty. Such a store adds a copy in another tier for a hash that an earlier store announced with its tokens.
 
-Consumers that do not know the hash ignore the store. The `OffloadingConnector` emits stores with their tokens instead when `self_describing_kv_events` is enabled; see [KV offloading](kv_offloading_usage.md). Its stores leave `extra_keys` unset in both modes, so a consumer that recomputes hashes cannot place a block whose hash covers a cache salt, multimodal input or prompt embeddings.
+Consumers that do not know the hash ignore the store. The `OffloadingConnector` emits stores with their tokens and `extra_keys` instead when `self_describing_kv_events` is enabled, and falls back to a hash-only store for a block it did not capture; see [KV offloading](kv_offloading_usage.md). Its hash-only stores leave `extra_keys` unset.
 
 ### Ordering
 
@@ -225,7 +225,7 @@ Sources differ in what they emit besides `BlockStored`:
 | GPU prefix cache | `GPU` | yes | yes | Sets `session_id`. |
 | HiSparse host pool | `CPU` | yes | yes | Reset together with the GPU pool, and emits its own event. |
 | `SimpleCPUOffloadConnector` | `CPU`, or `STORAGE` in disk mode | yes | when the reset includes the connector | Sets `locality` to `LOCAL`. |
-| `OffloadingConnector` CPU tier | `CPU` | yes | no | Hash-only stores unless `self_describing_kv_events` is enabled. Leaves `extra_keys` unset. A reset that includes the connector clears the tier without an event. |
+| `OffloadingConnector` CPU tier | `CPU` | yes | no | Hash-only stores unless `self_describing_kv_events` is enabled. A reset that includes the connector clears the tier without an event. |
 | `OffloadingConnector` FS and OBJ tiers | `STORAGE` | no | no | Emit only with the tier's `enable_kv_events`. Set `locality` when the tier configures it. |
 | `OffloadingConnector` KVCR tier | `CPU` or `STORAGE` | yes | no | Sets `ownership` to `kvcr`. |
 | `UMBPStoreConnector` | `CPU` | yes | no | Sets `locality` to `LOCAL`. Leaves `lora_id` and `lora_name` unset. Announces no new store once it tracks `kv_event_max_objects` copies. A reset that includes the connector clears the store without an event. |
