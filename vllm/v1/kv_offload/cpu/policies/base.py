@@ -120,7 +120,7 @@ class CachePolicy(ABC):
         `keys` contains the keys the request observed, in head-to-tail order
         across all KV cache groups. `reused_keys` holds the ready chunks it
         actually reused, which matters for policies such as ARC where reuse
-        changes frequency but insertion and pending observations do not.
+        changes frequency but a first store and pending observations do not.
         """
 
     @abstractmethod
@@ -152,8 +152,11 @@ class CachePolicy(ABC):
         """Called whenever a resident chunk gains its first lease or loses its last."""
         return
 
-    def mark_evictable(self, key: OffloadKey) -> None:
-        """Called when a chunk's ref_cnt transitions to 0."""
+    def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
+        """Called when the ref_cnt of each chunk transitions to 0.
+
+        `keys` may arrive in any order. A policy that needs an order sorts them.
+        """
         return
 
     def mark_non_evictable(self, key: OffloadKey) -> None:
