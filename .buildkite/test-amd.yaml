@@ -2889,7 +2889,7 @@ steps:
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - uv pip install --system --no-deps 'ray==2.56.1'
+  - uv pip install --system --no-deps 'ray==2.57.2'
   - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py

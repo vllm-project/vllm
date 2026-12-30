@@ -9,7 +9,7 @@ pytest-cov
 pytest-forked
 pytest-rerunfailures
 pytest-shard
-genai_perf>=0.0.8
+pytest-mock
 
 # --- Core Tools & Bindings ---
 
@@ -53,6 +53,7 @@ timm>=1.0.30 # required for internvl and gemma3n-mm test
 albumentations
 ftfy
 matplotlib
+plotly # required for perf comparison html report
 decord==0.6.0; platform_machine == "x86_64"
 mistral-common[image,audio]>=1.13.1, < 2.0.0 # required for voxtral test
 

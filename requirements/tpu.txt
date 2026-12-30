@@ -7,8 +7,7 @@ packaging>=24.2
 setuptools-scm>=8
 wheel
 jinja2>=3.1.6
-ray[default]
-ray[data]
+ray[data,default]>=2.57.0
 setuptools-rust>=1.9.0
 nixl==0.3.0
 
