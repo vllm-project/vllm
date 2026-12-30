@@ -7,8 +7,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(O_DIRECT)
@@ -127,10 +129,36 @@ inline int _load_block(const char* source_path, char* dst, size_t size,
 }
 
 inline void _batch_lookup(const std::vector<const char*>& paths,
-                          std::vector<int>& exists_flags) {
-  for (size_t i = 0; i < paths.size(); i++) {
-    exists_flags[i] = (access(paths[i], F_OK) == 0) ? 1 : 0;
+                          std::vector<int>& exists_flags, int max_threads) {
+  // Amortize thread startup and leave small prefix probes serial.
+  constexpr size_t kMinPathsPerThread = 6;
+  const size_t n = paths.size();
+  const size_t parts =
+      std::min<size_t>(std::max(1, max_threads), n / kMinPathsPerThread);
+  auto probe = [&](size_t start, size_t end) {
+    for (size_t i = start; i < end; ++i) {
+      exists_flags[i] = access(paths[i], F_OK) == 0;
+    }
+  };
+  if (parts < 2) {
+    probe(0, n);
+    return;
   }
+
+  // The caller handles the last shard. Join workers before returning to Python.
+  std::vector<std::jthread> workers;
+  size_t start = 0;
+  try {
+    workers.reserve(parts - 1);
+    for (size_t i = 1; i < parts; ++i) {
+      const size_t end = i * n / parts;
+      workers.emplace_back(probe, start, end);
+      start = end;
+    }
+  } catch (const std::exception&) {
+    // Thread creation or allocation failed. Finish undispatched work here.
+  }
+  probe(start, n);
 }
 
 // Helper: extract a list[str] of length n into a vector<const char*>.
@@ -177,7 +205,8 @@ inline void release_buffer_list(std::vector<Py_buffer>& buffers) {
 /// @note Releases the GIL for the entire batch. File existence via access(2).
 static PyObject* batch_lookup(PyObject* /*self*/, PyObject* args) {
   PyObject* path_list;
-  if (!PyArg_ParseTuple(args, "O!", &PyList_Type, &path_list)) {
+  int max_threads = 1;
+  if (!PyArg_ParseTuple(args, "O!|i", &PyList_Type, &path_list, &max_threads)) {
     return nullptr;
   }
 
@@ -192,7 +221,7 @@ static PyObject* batch_lookup(PyObject* /*self*/, PyObject* args) {
 
   std::vector<int> exists_flags(n);
   {
-    Py_BEGIN_ALLOW_THREADS _batch_lookup(paths, exists_flags);
+    Py_BEGIN_ALLOW_THREADS _batch_lookup(paths, exists_flags, max_threads);
     Py_END_ALLOW_THREADS
   }
 
@@ -368,7 +397,7 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
 
 static PyMethodDef fs_io_C_methods[] = {
     {"batch_lookup", batch_lookup, METH_VARARGS,
-     "batch_lookup(paths: list[str]) -> list[bool]\n"
+     "batch_lookup(paths: list[str], max_threads: int = 1) -> list[bool]\n"
      "\n"
      "Check file existence for a batch of paths."},
     {"batch_store_block", batch_store_block, METH_VARARGS,

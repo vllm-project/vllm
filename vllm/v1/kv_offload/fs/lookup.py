@@ -21,8 +21,13 @@ class FsAsyncLookupManager(AsyncLookupManager):
     """Async existence checks for files named by a FileMapper."""
 
     def __init__(
-        self, file_mapper: FileMapper, tier_type: str, all_ranks: bool = False
+        self,
+        file_mapper: FileMapper,
+        tier_type: str,
+        all_ranks: bool = False,
+        n_lookup_threads: int = 1,
     ) -> None:
+        self._n_lookup_threads = n_lookup_threads
         super().__init__(tier_type=tier_type)
         self._file_mapper = file_mapper
         # Direct FS: each worker reads its own file, so a hit needs all of them.
@@ -39,7 +44,7 @@ class FsAsyncLookupManager(AsyncLookupManager):
             paths = fm.get_file_names((keys[i] for i in alive), rank)
             if _HAS_BATCH_LOOKUP_C:
                 # C extension: GIL released for the entire faccessat() batch.
-                hits = batch_lookup_C(paths)
+                hits = batch_lookup_C(paths, self._n_lookup_threads)
             else:
                 hits = map(os.path.exists, paths)
             for i, hit in zip(alive, hits, strict=True):
