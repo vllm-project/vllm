@@ -738,6 +738,13 @@ def _prehash_prompt_embeds_blocks(
         # Nothing to parallelize, e.g. on decode steps, which start past the
         # prompt.
         return
+    row_nbytes = prompt_embeds.nbytes // len(prompt_embeds)
+    block_nbytes = embeds_hash_span * row_nbytes
+    if (
+        block_nbytes < PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES
+        or num_blocks * block_nbytes < PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
+    ):
+        return
     if not (prompt_embeds.is_cpu and prompt_embeds.is_contiguous()):
         # tensor_data would copy the whole tensor, the per-block path
         # copies one block at a time.
@@ -752,13 +759,11 @@ def _prehash_prompt_embeds_blocks(
         for start in block_starts
         if (block := (start, start + embeds_hash_span)) not in cached
     ]
-    row_nbytes = prompt_embeds.nbytes // len(prompt_embeds)
-    block_nbytes = embeds_hash_span * row_nbytes
     if (
         len(todo) < 2
-        or block_nbytes < PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES
         or len(todo) * block_nbytes < PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
     ):
+        # Too few blocks are left once those already hashed are skipped.
         return
 
     # The bytes `_gen_prompt_embeds_extra_hash_keys` hashes, sliced without
