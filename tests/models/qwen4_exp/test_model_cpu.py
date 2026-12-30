@@ -5,6 +5,7 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
+from vllm import _cpu_ops as cpu_ops
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 
@@ -24,14 +25,35 @@ def _model_module(model) -> str:
     return type(model).__module__
 
 
+def _qsa_layer_isas(model) -> list[str]:
+    from vllm.models.qwen4_exp.cpu.qsa import Qwen4ExpQSAAttention
+
+    return [
+        mod.impl.isa for mod in model.modules() if isinstance(mod, Qwen4ExpQSAAttention)
+    ]
+
+
 @pytest.mark.parametrize(
-    ("enforce_eager", "num_speculative_tokens", "enable_prefix_caching"),
+    (
+        "enforce_eager",
+        "num_speculative_tokens",
+        "enable_prefix_caching",
+        "kv_cache_dtype",
+    ),
     [
-        (True, 0, False),
-        (False, 0, False),
-        (False, 2, True),
+        (True, 0, False, "auto"),
+        (False, 0, False, "auto"),
+        (False, 2, True, "auto"),
+        (True, 0, False, "fp8"),
+        (False, 2, True, "fp8"),
     ],
-    ids=["eager", "compiled", "compiled-mtp-prefix-cache"],
+    ids=[
+        "eager",
+        "compiled",
+        "compiled-mtp-prefix-cache",
+        "eager-fp8-kv",
+        "compiled-mtp-prefix-cache-fp8-kv",
+    ],
 )
 def test_cpu_dummy_prefill_decode_preserves_request_state(
     tmp_path,
@@ -40,6 +62,7 @@ def test_cpu_dummy_prefill_decode_preserves_request_state(
     enforce_eager: bool,
     num_speculative_tokens: int,
     enable_prefix_caching: bool,
+    kv_cache_dtype: str,
 ):
     """Run GDN, PLE and both QSA paths (dense below indexer_budget, sparse above
     it) through repeated batched prefill/decode on the CPU model. Repeating the
@@ -100,6 +123,7 @@ def test_cpu_dummy_prefill_decode_preserves_request_state(
         str(tmp_path),
         load_format="dummy",
         dtype="bfloat16",
+        kv_cache_dtype=kv_cache_dtype,
         language_model_only=True,
         skip_tokenizer_init=True,
         enforce_eager=enforce_eager,
@@ -118,6 +142,15 @@ def test_cpu_dummy_prefill_decode_preserves_request_state(
     ) as runner:
         modules = runner.llm.apply_model(_model_module)
         assert all(m.startswith("vllm.models.qwen4_exp.cpu.") for m in modules)
+        expected_isa = (
+            "amx_fp8"
+            if kv_cache_dtype != "auto" and cpu_ops.cpu_attn_has_isa("amx_fp8")
+            else "amx"
+        )
+        qsa_isas = runner.llm.apply_model(_qsa_layer_isas)
+        assert qsa_isas and all(
+            isas and all(isa == expected_isa for isa in isas) for isas in qsa_isas
+        )
         prompts = [{"prompt_token_ids": list(range(2, n + 2))} for n in (5, 37)]
         params = SamplingParams(
             temperature=0, max_tokens=4, ignore_eos=True, detokenize=False

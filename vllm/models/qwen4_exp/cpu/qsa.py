@@ -48,6 +48,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheSpec,
+    KVQuantMode,
     get_kv_quant_mode,
 )
 
@@ -56,16 +57,56 @@ from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from .qsa_indexer import QSAIndexer
 
 _AMX_SUPPORTED_HEAD_SIZES = frozenset({32, 64, 96, 128, 160, 192, 224, 256, 512})
+_QSA_CPU_SUPPORTED_KV_CACHE_DTYPES: tuple[CacheDType, ...] = (
+    "auto",
+    "bfloat16",
+    "fp8",
+    "fp8_e4m3",
+    "fp8_e5m2",
+)
+_QSA_CPU_FP8_KV_CACHE_DTYPES: frozenset[str] = frozenset(
+    {"fp8", "fp8_e4m3", "fp8_e5m2"}
+)
+_QSA_CPU_SUPPORTED_ISAS: frozenset[str] = frozenset({"amx", "amx_fp8"})
+
+
+def _kv_scales(layer: torch.nn.Module) -> tuple[float, float]:
+    return (
+        float(getattr(layer, "_k_scale_float", 1.0)),
+        float(getattr(layer, "_v_scale_float", 1.0)),
+    )
 
 
 def _can_use_amx_qsa(head_size: int, block_size: int | None = None) -> bool:
     if head_size not in _AMX_SUPPORTED_HEAD_SIZES:
         return False
-    if block_size is not None and (block_size <= 0 or block_size % 32 != 0):
+    if block_size is not None and (block_size <= 0 or block_size % 64 != 0):
         return False
     return torch.cpu._is_amx_tile_supported() and hasattr(
         torch.ops._C, "qsa_sparse_attention_cpu"
     )
+
+
+def _can_use_amx_fp8_qsa(
+    head_size: int,
+    kv_cache_dtype: str,
+    block_size: int | None = None,
+) -> bool:
+    if kv_cache_dtype not in _QSA_CPU_FP8_KV_CACHE_DTYPES:
+        return False
+    if not _can_use_amx_qsa(head_size, block_size) or head_size % 64 != 0:
+        return False
+    return cpu_ops.cpu_attn_has_isa("amx_fp8")
+
+
+def _select_qsa_attn_isa(
+    head_size: int,
+    block_size: int | None,
+    kv_cache_dtype: str,
+) -> str:
+    if _can_use_amx_fp8_qsa(head_size, kv_cache_dtype, block_size):
+        return "amx_fp8"
+    return "amx"
 
 
 def _split_amx_kv_cache(kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -101,16 +142,38 @@ class Qwen4ExpQSACPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         self.head_dim = kv_cache_spec.head_size
         self.block_size = kv_cache_spec.block_size
         self.dtype = vllm_config.model_config.dtype
-        self.kv_cache_dtype = vllm_config.cache_config.cache_dtype
+        static_context = vllm_config.compilation_config.static_forward_context
+        qsa_layers = [
+            layer
+            for name in layer_names
+            if isinstance(layer := static_context.get(name), Qwen4ExpQSAAttention)
+        ]
+        if qsa_layers:
+            layer_dtypes = {layer.kv_cache_dtype for layer in qsa_layers}
+            if len(layer_dtypes) > 1:
+                raise ValueError(
+                    "Qwen4Exp CPU QSA KV cache group has mismatched "
+                    f"kv_cache_dtype values: {sorted(layer_dtypes)}"
+                )
+            self.kv_cache_dtype = qsa_layers[0].kv_cache_dtype
+        elif kv_cache_spec.kv_quant_mode == KVQuantMode.NONE:
+            self.kv_cache_dtype = "auto"
+        else:
+            self.kv_cache_dtype = vllm_config.cache_config.cache_dtype
         self.token_topk = int(
             getattr(vllm_config.model_config.hf_text_config, "indexer_budget", 2048)
         )
         if not _can_use_amx_qsa(self.head_dim, self.block_size):
             raise NotImplementedError(
-                "Qwen4Exp CPU QSA requires AMX with block_size divisible by 32 "
+                "Qwen4Exp CPU QSA requires AMX with block_size divisible by 64 "
                 f"and head_dim in {sorted(_AMX_SUPPORTED_HEAD_SIZES)}, "
                 f"got head_dim={self.head_dim}, block_size={self.block_size}"
             )
+        self.isa = _select_qsa_attn_isa(
+            self.head_dim, self.block_size, self.kv_cache_dtype
+        )
+        for layer in qsa_layers:
+            layer.impl.isa = self.isa
 
     def build(
         self,
@@ -134,7 +197,7 @@ class Qwen4ExpQSACPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
                 query_start_loc=common_attn_metadata.query_start_loc,
                 causal=True,
                 sliding_window_size=-1,
-                isa="amx",
+                isa=self.isa,
                 enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
                 dynamic_causal=None,
                 kv_cache_dtype=self.kv_cache_dtype,
@@ -156,7 +219,9 @@ class Qwen4ExpQSACPUAttentionBackend(AttentionBackend):
 
     forward_includes_kv_cache_update: bool = False
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16"]
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = list(
+        _QSA_CPU_SUPPORTED_KV_CACHE_DTYPES
+    )
 
     @staticmethod
     def get_name() -> str:
@@ -166,7 +231,7 @@ class Qwen4ExpQSACPUAttentionBackend(AttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: KVCacheSpec | None = None,
     ) -> list[int | MultipleOf]:
-        return [MultipleOf(32)]
+        return [MultipleOf(64)]
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -198,17 +263,35 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         head_size: int,
         num_kv_heads: int,
         kv_cache_dtype: str = "auto",
+        isa: str = "amx",
     ) -> None:
         if not _can_use_amx_qsa(head_size):
             raise NotImplementedError(
                 "Qwen4Exp CPU QSA requires AMX and head_size in "
                 f"{sorted(_AMX_SUPPORTED_HEAD_SIZES)}, got {head_size}"
             )
+        if kv_cache_dtype not in _QSA_CPU_SUPPORTED_KV_CACHE_DTYPES:
+            raise NotImplementedError(
+                "Qwen4Exp CPU QSA supports kv_cache_dtype in "
+                f"{list(_QSA_CPU_SUPPORTED_KV_CACHE_DTYPES)}, got {kv_cache_dtype!r}"
+            )
+        if isa not in _QSA_CPU_SUPPORTED_ISAS:
+            raise NotImplementedError(
+                "Qwen4Exp CPU QSA supports isa in "
+                f"{sorted(_QSA_CPU_SUPPORTED_ISAS)}, got {isa!r}"
+            )
+        if isa == "amx_fp8" and not _can_use_amx_fp8_qsa(head_size, kv_cache_dtype):
+            raise NotImplementedError(
+                "Qwen4Exp CPU QSA isa='amx_fp8' requires AMX-FP8 support, "
+                f"FP8 kv_cache_dtype, and head_size divisible by 64, "
+                f"got head_size={head_size}, kv_cache_dtype={kv_cache_dtype!r}"
+            )
         torch.cpu._init_amx()
         self.num_heads = num_heads
         self.head_size = head_size
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
+        self.isa = isa
         self.scale = head_size**-0.5
 
     def do_kv_cache_update(
@@ -219,7 +302,6 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        del layer
         num_slots = slot_mapping.shape[0]
         if num_slots == 0:
             return
@@ -234,13 +316,16 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             if slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous()
             else slot_mapping.to(torch.int64).contiguous()
         )
+        k_scale, v_scale = _kv_scales(layer)
         cpu_ops.cpu_attn_reshape_and_cache(
             key[:num_slots],
             value[:num_slots],
             key_cache,
             value_cache,
             slots,
-            "amx",
+            self.isa,
+            k_scale=k_scale,
+            v_scale=v_scale,
             kv_cache_dtype=self.kv_cache_dtype,
         )
 
@@ -252,7 +337,6 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         attn_metadata: Qwen4ExpQSACPUMetadata,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        del layer
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens < output.shape[0]:
             output[num_tokens:].zero_()
@@ -262,6 +346,7 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         assert attn_metadata.seq_lens is not None
         assert attn_metadata.scheduler_metadata is not None
         key_cache, value_cache = _split_amx_kv_cache(kv_cache)
+        k_scale, v_scale = _kv_scales(layer)
         cpu_ops.cpu_attention_with_kv_cache(
             query=query[:num_tokens],
             key_cache=key_cache,
@@ -278,6 +363,8 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             scheduler_metadata=attn_metadata.scheduler_metadata,
             s_aux=None,
             dynamic_causal=None,
+            k_scale=k_scale,
+            v_scale=v_scale,
             kv_cache_dtype=self.kv_cache_dtype,
         )
         return output
@@ -296,13 +383,13 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         seq_lens: torch.Tensor,
         compress_ratio: int,
     ) -> torch.Tensor:
-        del layer
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens < output.shape[0]:
             output[num_tokens:].zero_()
         if num_tokens == 0:
             return output
         key_cache, value_cache = _split_amx_kv_cache(kv_cache)
+        k_scale, v_scale = _kv_scales(layer)
         cpu_ops.qsa_sparse_attention_cpu(
             query=query[:num_tokens],
             key_cache=key_cache,
@@ -315,6 +402,10 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             compress_ratio=compress_ratio,
             scale=self.scale,
             output=output[:num_tokens],
+            k_scale=k_scale,
+            v_scale=v_scale,
+            kv_cache_dtype=self.kv_cache_dtype,
+            isa=self.isa,
         )
         return output
 
@@ -346,8 +437,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             if cache_config.kv_cache_dtype_skip_layers
             else cache_config.cache_dtype
         )
-        if cache_dtype not in ("auto", "bfloat16"):
-            raise NotImplementedError("Qwen4Exp QSA requires a BF16 main KV cache")
+        if cache_dtype not in _QSA_CPU_SUPPORTED_KV_CACHE_DTYPES:
+            raise NotImplementedError(
+                "Qwen4Exp CPU QSA supports main KV cache dtype in "
+                f"{list(_QSA_CPU_SUPPORTED_KV_CACHE_DTYPES)}, got {cache_dtype!r}"
+            )
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
         parallel_config = vllm_config.parallel_config
@@ -425,6 +519,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.head_dim,
                 self.num_kv_heads,
                 self.kv_cache_dtype,
+                isa=_select_qsa_attn_isa(
+                    self.head_dim, cache_config.block_size, self.kv_cache_dtype
+                ),
             )
         )
         self.indexer = QSAIndexer(
@@ -450,6 +547,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if self.layer_name in static_context:
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
+
+    def process_weights_after_loading(self) -> None:
+        self._k_scale_float = self._k_scale.item()
+        self._v_scale_float = self._v_scale.item()
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend

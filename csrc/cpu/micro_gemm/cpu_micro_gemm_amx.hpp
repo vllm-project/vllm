@@ -299,6 +299,34 @@ class MicroGemm<cpu_utils::ISA::AMX, scalar_t> {
           b_n_group_stride, c_ptr, ldc, accum_c);
     }
   }
+
+  // Load A once into tile 0 (requires active TileGemm122 config:
+  // 1 <= curr_m_ <= 16), then reuse across multiple N-pairs via
+  // accum_b_pair().
+  FORCE_INLINE void load_a_tile(const uint8_t* __restrict__ a_ptr,
+                                int64_t a_row_stride) {
+    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(curr_m_ > 0 &&
+                                     curr_m_ <= amx::AMX_TILE_ROW_NUM);
+    _tile_loadd(0, const_cast<uint8_t*>(a_ptr), a_row_stride);
+  }
+
+  FORCE_INLINE void accum_b_pair(const uint8_t* __restrict__ b0,
+                                 const uint8_t* __restrict__ b1,
+                                 float* __restrict__ c0, float* __restrict__ c1,
+                                 int64_t ldc) {
+    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(curr_m_ > 0 &&
+                                     curr_m_ <= amx::AMX_TILE_ROW_NUM);
+    const int64_t c_stride = ldc * sizeof(float);
+    _tile_loadd(6, c0, c_stride);
+    _tile_loadd(2, const_cast<uint8_t*>(b0), amx::AMX_TILE_ROW_BYTES);
+    amx::tile_dp<scalar_t, 6, 0, 2>();
+    _tile_stored(6, c0, c_stride);
+
+    _tile_loadd(7, c1, c_stride);
+    _tile_loadd(3, const_cast<uint8_t*>(b1), amx::AMX_TILE_ROW_BYTES);
+    amx::tile_dp<scalar_t, 7, 0, 3>();
+    _tile_stored(7, c1, c_stride);
+  }
 #endif
 
   static void pack_weight(const scalar_t* __restrict__ weight,
