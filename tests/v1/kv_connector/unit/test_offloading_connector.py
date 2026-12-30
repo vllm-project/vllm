@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.reader import Counter, Gauge
 
@@ -711,14 +712,18 @@ def test_cpu_offloading_rejects_unknown_extra_config(monkeypatch, vllm_runner) -
         pass
 
 
-def test_fs_offloading_rejects_canonical_layout(
-    monkeypatch, vllm_runner, tmp_path
+@pytest.mark.parametrize(
+    "option,value", [("canonical_layout", True), ("sync_load_budget_bytes", 1 << 30)]
+)
+def test_fs_offloading_rejects_unsupported_options(
+    monkeypatch, vllm_runner, tmp_path, option, value
 ) -> None:
     """Direct storage writes each rank's local pages into files shared by all
-    ranks under canonical_layout, so the engine must refuse it at startup."""
+    ranks under canonical_layout, and a failed read in a same-step load stops
+    the engine, so the engine must refuse both at startup."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     with (
-        pytest.raises(ValueError, match="canonical_layout.*FSOffloadingSpec"),
+        pytest.raises(ValueError, match=f"{option}.*FSOffloadingSpec"),
         vllm_runner(
             "facebook/opt-125m",
             max_model_len=128,
@@ -731,7 +736,7 @@ def test_fs_offloading_rejects_canonical_layout(
                 kv_connector_extra_config={
                     "spec_name": "FSOffloadingSpec",
                     "root_dir": str(tmp_path),
-                    "canonical_layout": True,
+                    option: value,
                 },
             ),
         ),
@@ -1069,6 +1074,59 @@ def _poll_until(condition, timeout_s: float, what: str) -> None:
 def _num_fs_tier_files(root_dir) -> int:
     """Chunks the fs tier has finished writing."""
     return sum(1 for _ in root_dir.rglob("*.bin"))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_fs_tier_reloads_lhbnc_after_restart(vllm_runner, monkeypatch, tmp_path):
+    """A fresh engine must restore every head of each LHBNC block from disk."""
+    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LHBNC")
+    block_size = 16
+    blocks_per_chunk = 4
+    num_chunks = 4
+    prefix = list(range(block_size * blocks_per_chunk * num_chunks))
+    prompt = TokensPrompt(prompt_token_ids=prefix + [7])
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+
+    def runner():
+        return vllm_runner(
+            "facebook/opt-125m",
+            attention_backend="TRITON_ATTN",
+            enable_extensible_kv_cache=False,
+            block_size=block_size,
+            gpu_memory_utilization=0.2,
+            enforce_eager=True,
+            disable_log_stats=False,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "spec_name": "TieringOffloadingSpec",
+                    "cpu_bytes_to_use": 64 << 20,
+                    "blocks_per_chunk": blocks_per_chunk,
+                    "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+                },
+            ),
+        )
+
+    with runner() as writer:
+        writer.llm.generate(prompt, params, use_tqdm=False)
+        # Compare two hits so both engines recompute just the last prompt token.
+        [gpu] = writer.llm.generate(prompt, params, use_tqdm=False)
+        assert gpu.num_cached_tokens == len(prefix)
+        _poll_until(
+            lambda: _num_fs_tier_files(tmp_path) == num_chunks,
+            timeout_s=60,
+            what="the prompt to reach the fs tier",
+        )
+
+    with runner() as reader:
+        [restored] = reader.llm.generate(prompt, params, use_tqdm=False)
+        assert restored.num_cached_tokens == len(prefix)
+        # OPT's rows have no padding. All bytes read from disk must reach the GPU.
+        read_bytes = _offload_bytes(reader.llm, TieringOffloadingMetrics.READ_BYTES)
+        assert read_bytes > 0
+        assert _offload_bytes(reader.llm, "vllm:kv_offload_load_bytes") == read_bytes
+        assert restored.outputs[0].token_ids == gpu.outputs[0].token_ids
 
 
 def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
