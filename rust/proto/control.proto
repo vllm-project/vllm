@@ -93,6 +93,17 @@ message KvCacheGroup {
   optional uint32 window_reach = 5;
   // Draft windows are anchored at the end of the request.
   bool draft_window = 6;
+  // Group capability, independent of the server's prefix caching setting.
+  optional bool prefix_cacheable = 7;
+  optional uint32 prefix_replay_tokens = 8;
+  // Distinct role and ratio pairs for token-aligned states in this group.
+  repeated KvCacheState states = 9;
+}
+
+message KvCacheState {
+  optional string cache_role = 1;
+  // Exact positive integer or fraction, e.g. "4" or "1/2".
+  string tokens_per_state = 2;
 }
 
 message RlCapabilities {

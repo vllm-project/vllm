@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import deepcopy
+from dataclasses import replace
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tests.config_utils import create_test_vllm_config
-from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.core.utils import new_kv_cache_group, new_mla_spec
 from tests.v1.kv_connector.unit.utils import make_kv_cache_config, set_mtp_config
 from vllm.config import (
     CacheConfig,
@@ -24,6 +26,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
 )
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.kv_cache_layout import get_kv_cache_layout
@@ -33,6 +36,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.worker_base import WorkerBase
@@ -167,6 +171,9 @@ def test_kv_cache_group_metadata_uses_effective_dcp_block_sizes() -> None:
     [
         ("full", 0, 0),
         ("window", 0, 0),
+        ("bounded", 0, 0),
+        ("rebuilt", 0, 0),
+        ("mixed", 0, 0),
         ("draft", 0, 0),
         ("ngram", 0, 3),
         ("mtp", 3, 3),
@@ -175,7 +182,7 @@ def test_kv_cache_group_metadata_uses_effective_dcp_block_sizes() -> None:
 )
 def test_kv_cache_layout_without_events(mode, lookahead, scheduled, request):
     skip = mode == "skip"
-    window = mode in ("window", "draft")
+    window = mode in ("window", "draft", "bounded", "rebuilt")
     transfer = None
     if skip:
         transfer = KVTransferConfig(
@@ -209,6 +216,21 @@ def test_kv_cache_layout_without_events(mode, lookahead, scheduled, request):
         kv.kv_cache_groups[1].manager_config = DFlashSlidingWindowManager.config(
             sliding_window=32
         )
+    elif mode in ("bounded", "rebuilt"):
+        kv.kv_cache_groups[1].manager_config = SlidingWindowManager.config(
+            sliding_window=32,
+            bounded_replay=mode == "bounded",
+            rebuilt_by_replay=mode == "rebuilt",
+        )
+    elif mode == "mixed":
+        spec = new_mla_spec()
+        kv.kv_cache_groups[0].kv_cache_specs = {
+            role.value: replace(spec, cache_role=role, tokens_per_state=ratio)
+            for role, ratio in (
+                (SparseCacheRole.SPARSE, 4),
+                (SparseCacheRole.INDEXER, Fraction(1, 2)),
+            )
+        }
     kv.hash_block_size = 16
     config.cache_config.num_gpu_blocks = kv.num_blocks
     scheduler = Scheduler(config, kv, StructuredOutputManager(config), block_size=16)
@@ -219,7 +241,15 @@ def test_kv_cache_layout_without_events(mode, lookahead, scheduled, request):
     assert layout["hash_block_size"] == 16
     assert layout["hash_lookahead_tokens"] == lookahead
     assert layout["scheduled_spec_tokens"] == scheduled
+    groups = layout["groups"]
+    assert groups[0]["prefix_cacheable"]
+    assert groups[0]["window_reach"] is None
     if window:
-        assert layout["windows"] == [None, (31, mode == "draft")]
+        assert groups[1]["window_reach"] == 31
+        assert groups[1]["draft_window"] == (mode == "draft")
+        assert groups[1]["prefix_cacheable"] == (mode not in ("bounded", "rebuilt"))
+        assert groups[1]["prefix_replay_tokens"] == (32 if mode == "bounded" else 0)
+    if mode == "mixed":
+        assert groups[0]["states"] == [("sparse", "4"), ("indexer", "1/2")]
     else:
-        assert layout["windows"] == [None] * len(kv.kv_cache_groups)
+        assert groups[0]["states"] == [(None, "1")]

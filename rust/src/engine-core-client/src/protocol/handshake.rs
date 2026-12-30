@@ -79,8 +79,18 @@ pub struct KvCacheLayout {
     pub hash_lookahead_tokens: u32,
     pub scheduled_spec_tokens: u32,
     pub partial_hash_hits: bool,
-    /// (Reach in tokens, draft-only window) per cache group.
-    pub windows: Vec<Option<(u32, bool)>>,
+    #[serde(default)]
+    pub groups: Vec<KvCacheGroupLayout>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvCacheGroupLayout {
+    pub window_reach: Option<u32>,
+    pub draft_window: bool,
+    pub prefix_cacheable: bool,
+    pub prefix_replay_tokens: u32,
+    /// Distinct (cache role, exact tokens per state) pairs.
+    pub states: Vec<(Option<String>, String)>,
 }
 
 /// Post-initialization configuration sent from each engine on the input socket

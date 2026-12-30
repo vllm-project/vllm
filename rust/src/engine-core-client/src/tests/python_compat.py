@@ -663,7 +663,15 @@ ready_response = EngineCoreReadyResponse(
         "hash_lookahead_tokens": 1,
         "scheduled_spec_tokens": 0,
         "partial_hash_hits": True,
-        "windows": [(31, True)],
+        "groups": [
+            {
+                "window_reach": 31,
+                "draft_window": True,
+                "prefix_cacheable": True,
+                "prefix_replay_tokens": 0,
+                "states": [(None, "1")],
+            }
+        ],
     },
     vllm_config={
         "model_config": {"model": "test-model", "max_model_len": 32768},

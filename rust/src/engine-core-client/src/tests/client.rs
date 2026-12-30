@@ -4748,7 +4748,9 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert_eq!(ready_response.kv_cache_groups[0].kind, "sliding_window");
     let layout = ready_response.kv_cache_layout.unwrap();
     assert!(layout.partial_hash_hits);
-    assert_eq!(layout.windows, [Some((31, true))]);
+    assert_eq!(layout.groups[0].window_reach, Some(31));
+    assert!(layout.groups[0].draft_window);
+    assert_eq!(layout.groups[0].states, [(None, "1".to_string())]);
     let kv_events_config = ready_response.kv_events_config.expect("KV events config should decode");
     assert!(kv_events_config.enable_kv_cache_events);
     assert_eq!(kv_events_config.publisher, "zmq");

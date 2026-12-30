@@ -40,7 +40,8 @@ use vllm_engine_core_client::mock_engine::{
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::handshake::{
-    EngineCoreReadyResponse, KvCacheGroupMetadata, KvCacheLayout, KvEventsConfig, PrefixHashConfig,
+    EngineCoreReadyResponse, KvCacheGroupLayout, KvCacheGroupMetadata, KvCacheLayout,
+    KvEventsConfig, PrefixHashConfig,
 };
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
@@ -3961,7 +3962,13 @@ async fn control_aggregates_multi_engine_capacity() {
                 hash_lookahead_tokens: lookahead,
                 scheduled_spec_tokens: 3,
                 partial_hash_hits: false,
-                windows: vec![Some((33, true))],
+                groups: vec![KvCacheGroupLayout {
+                    window_reach: Some(33),
+                    draft_window: true,
+                    prefix_cacheable: false,
+                    prefix_replay_tokens: 32,
+                    states: vec![(Some("sparse".into()), "4".into())],
+                }],
             });
         }
 
@@ -4033,6 +4040,11 @@ async fn control_aggregates_multi_engine_capacity() {
             assert_eq!(layout.scheduled_spec_tokens, 3);
             assert_eq!(layout.groups[0].window_reach, Some(33));
             assert!(layout.groups[0].draft_window);
+            assert_eq!(layout.groups[0].prefix_cacheable, Some(false));
+            assert_eq!(layout.groups[0].prefix_replay_tokens, Some(32));
+            let state = &layout.groups[0].states[0];
+            assert_eq!(state.cache_role.as_deref(), Some("sparse"));
+            assert_eq!(state.tokens_per_state, "4");
         }
         let rl = server.rl_capabilities.expect("RL capabilities");
         assert!(!rl.weight_transfer_enabled);

@@ -598,20 +598,30 @@ impl pb::control_server::Control for ControlServiceImpl {
 
 fn kv_cache_layout(engine: &EngineCoreReadyResponse) -> Option<pb::KvCacheLayout> {
     let layout = engine.kv_cache_layout.as_ref()?;
-    if engine.kv_cache_groups.is_empty() || engine.kv_cache_groups.len() != layout.windows.len() {
+    if engine.kv_cache_groups.is_empty() || engine.kv_cache_groups.len() != layout.groups.len() {
         return None;
     }
     let groups = engine
         .kv_cache_groups
         .iter()
-        .zip(&layout.windows)
-        .map(|(group, window)| pb::KvCacheGroup {
+        .zip(&layout.groups)
+        .map(|(group, details)| pb::KvCacheGroup {
             group_idx: group.group_idx,
             kind: group.kind.clone(),
             block_size: group.block_size,
             sliding_window: group.sliding_window,
-            window_reach: window.map(|(reach, _)| reach),
-            draft_window: window.is_some_and(|(_, draft)| draft),
+            window_reach: details.window_reach,
+            draft_window: details.draft_window,
+            prefix_cacheable: Some(details.prefix_cacheable),
+            prefix_replay_tokens: Some(details.prefix_replay_tokens),
+            states: details
+                .states
+                .iter()
+                .map(|(role, ratio)| pb::KvCacheState {
+                    cache_role: role.clone(),
+                    tokens_per_state: ratio.clone(),
+                })
+                .collect(),
         })
         .collect();
     Some(pb::KvCacheLayout {

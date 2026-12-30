@@ -17,15 +17,29 @@ def get_kv_cache_layout(scheduler: SchedulerInterface) -> dict[str, Any] | None:
     if not isinstance(scheduler, Scheduler):
         return None
     manager = scheduler.kv_cache_manager
+    groups = []
+    for group in manager.kv_cache_config.kv_cache_groups:
+        # Layers sharing a block table can have different roles and state sizes.
+        states = dict.fromkeys(
+            (getattr(spec, "cache_role", None), str(spec.tokens_per_state))
+            for spec in group.kv_cache_specs.values()
+            if spec.tokens_per_state > 0
+        )
+        groups.append(
+            {
+                "window_reach": group.sliding_window_reach
+                if issubclass(group.manager_cls, SlidingWindowManager)
+                else None,
+                "draft_window": group.manager_cls is DFlashSlidingWindowManager,
+                "prefix_cacheable": group.prefix_cacheable,
+                "prefix_replay_tokens": group.prefix_replay_tokens,
+                "states": list(states),
+            }
+        )
     return {
         "hash_block_size": manager.hash_block_size,
         "hash_lookahead_tokens": scheduler.num_hash_lookahead_tokens,
         "scheduled_spec_tokens": scheduler.num_spec_tokens,
         "partial_hash_hits": manager.enable_partial_hash_hits,
-        "windows": [
-            (g.sliding_window_reach, g.manager_cls is DFlashSlidingWindowManager)
-            if issubclass(g.manager_cls, SlidingWindowManager)
-            else None
-            for g in manager.kv_cache_config.kv_cache_groups
-        ],
+        "groups": groups,
     }
