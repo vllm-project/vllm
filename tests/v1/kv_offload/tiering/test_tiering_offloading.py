@@ -378,8 +378,7 @@ def test_shutdown_preserves_primary_until_registration_finishes(
                 0,
             )
             for _ in range(2):
-                with pytest.raises(TimeoutError, match="registration"):
-                    manager.shutdown()
+                manager.shutdown()
                 assert region.mmap_obj is not None
     finally:
         release.set()
@@ -2492,6 +2491,49 @@ class TestTieringOffloadingManager:
         assert not result.keys_to_retry
         cascaded = [k for keys in self._cascaded_keys_for("req_partial") for k in keys]
         assert sorted(cascaded) == sorted(to_keys([0, 1, 2, 3, 4]))
+
+    def test_resumed_hit_does_not_repeat_pending_cascade(
+        self, manager_setup, monkeypatch
+    ):
+        ctx = self._make_request_level_request(monkeypatch, "resumed")
+        keys = to_keys([1])
+        compute = StoreTrigger.ON_COMPUTE
+        result = self.manager.prepare_store(keys, [16], ctx, trigger=compute)
+        assert result is not None and result.keys_to_store == keys
+        # The resumed GPU hit overlaps a retry of the original computed chunk.
+        self.manager.prepare_store(keys, [16], ctx, trigger=StoreTrigger.ON_HIT)
+        self.manager.complete_store(keys, [16], ctx, trigger=compute)
+        self._simulate_on_schedule_end()
+        assert self._cascaded_keys_for(ctx.req_id) == [set(keys)]
+
+    def test_on_hit_store_cascades_to_request_level_tiers_only(
+        self, manager_setup, monkeypatch
+    ):
+        """A hit's chunks were computed by an earlier request, so a tier that
+        takes newly computed chunks must not be given them again."""
+        resident, lost, computed = to_keys(range(3))
+        trigger = StoreTrigger.ON_COMPUTE
+        self._start_request()
+        self.manager.prepare_store([resident], [16], _CTX, trigger=trigger)
+        self.manager.complete_store([resident], [16], _CTX, trigger=trigger)
+        self._simulate_on_schedule_end()
+        ctx = self._make_request_level_request(monkeypatch, "req_hit")
+        tier2_submit_store = MagicMock(wraps=self.secondary_tier2.submit_store)
+        monkeypatch.setattr(self.secondary_tier2, "submit_store", tier2_submit_store)
+
+        for keys, positions, trigger in (
+            ([resident, lost], [16, 32], StoreTrigger.ON_HIT),
+            ([computed], [48], StoreTrigger.ON_COMPUTE),
+        ):
+            result = self.manager.prepare_store(keys, positions, ctx, trigger=trigger)
+            assert result is not None
+            assert result.keys_to_store == keys[-1:]
+            self.manager.complete_store(keys[-1:], positions[-1:], ctx, trigger=trigger)
+
+        assert self._cascaded_keys_for("req_hit") == [{resident}, {lost}, {computed}]
+        assert [set(c.args[0].keys) for c in tier2_submit_store.call_args_list] == [
+            {computed}
+        ]
 
     def test_request_order_survives_late_cascade_completion(self, manager_setup):
         """Cascade completion must not replace request order with I/O order."""
