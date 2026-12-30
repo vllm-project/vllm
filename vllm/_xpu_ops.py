@@ -907,6 +907,10 @@ def _deepklox_gdn_attention_core_xpu(
             native_plan = attn_metadata.flashinfer_checkpoint_plan
             state_checkpoints = None
             if native_plan is not None:
+                # DeepKLOX chunk_gated_delta_rule writes every interval state
+                # without checkpoint_state_indices; batches with skipped slots
+                # use deepklox_checkpoint_plan above.
+                assert native_plan.slots is None
                 from vllm.v1.worker.workspace import current_workspace_manager
 
                 (state_checkpoints,) = current_workspace_manager().get_simultaneous(
@@ -991,6 +995,12 @@ def _gdn_attention_core_xpu_impl(
     num_decodes = attn_metadata.num_decodes
     num_spec_decodes = attn_metadata.num_spec_decodes
 
+    if num_prefills == 0 and num_decodes == 0 and num_spec_decodes == 0:
+        core_attn_out.zero_()
+        if z is not None:
+            z.zero_()
+        return
+
     has_initial_state = attn_metadata.has_initial_state
 
     non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
@@ -1035,6 +1045,14 @@ def _gdn_attention_core_xpu_impl(
         return
     # Only the DeepKLOX path writes every row of the torch.empty output.
     core_attn_out.zero_()
+    is_xe3p_arch = getattr(torch.ops._xpu_C, "is_xe3p_arch", None)
+    if (is_xe3p_arch is not None and is_xe3p_arch()) or not hasattr(
+        torch.ops._xpu_C, "gdn_attention"
+    ):
+        raise RuntimeError(
+            "DeepKLOX GDN kernel cannot serve this batch and "
+            "torch.ops._xpu_C.gdn_attention is unavailable on this XPU."
+        )
     if z is None:
         # The SYCL kernel always writes the gate; the caller does not read it.
         z = torch.empty_like(core_attn_out)

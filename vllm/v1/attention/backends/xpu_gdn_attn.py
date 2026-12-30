@@ -296,27 +296,31 @@ class XPUGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.supports_update_block_table = (
-            type(self) is XPUGDNAttentionMetadataBuilder
-            and self.speculative_config is None
-        )
-        if self.supports_update_block_table:
-            # Opts into MRV2's aligned-index precompute.
-            self.mamba_aligned_state_indices: torch.Tensor | None = None
         from vllm._xpu_ops import (
             _DEEPKLOX_AVAILABLE,
             _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT,
         )
 
+        self._deepklox_available = (
+            _DEEPKLOX_AVAILABLE and self.gdn_prefill_backend == "sycl"
+        )
+        self.use_deepklox_spec = self._deepklox_available and self.use_spec_decode
+        self.supports_update_block_table = (
+            type(self) is XPUGDNAttentionMetadataBuilder and not self.use_deepklox_spec
+        )
+        if self.supports_update_block_table:
+            # Opts into MRV2's aligned-index precompute.
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
+
         # DeepKLOX's GDN prefill writes checkpoints in FlashInfer's layout.
         checkpoint_alignment = self.checkpoint_alignment
         if (
-            _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT is not None
+            self._deepklox_available
+            and _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT is not None
             and checkpoint_alignment is not None
             and checkpoint_alignment % _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT == 0
         ):
             self.plan_flashinfer_checkpoints = True
-        self.use_deepklox_spec = _DEEPKLOX_AVAILABLE and self.use_spec_decode
         self.deepklox_replay: int | None = None
         if not self.use_deepklox_spec:
             return
@@ -360,11 +364,15 @@ class XPUGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             fast_build,
         )
         checkpoint_plan = None
-        # The two passes stand in for a kernel that cannot store checkpoints
-        # in FlashInfer's layout; with that plan there is nothing to split.
+        # The two passes stand in when DeepKLOX cannot store checkpoints in
+        # FlashInfer's layout or when skipped slots require checkpoint_state_indices.
         if (
-            metadata.checkpoint is not None
-            and metadata.flashinfer_checkpoint_plan is None
+            self._deepklox_available
+            and metadata.checkpoint is not None
+            and (
+                metadata.flashinfer_checkpoint_plan is None
+                or metadata.flashinfer_checkpoint_plan.slots is not None
+            )
         ):
             assert metadata.prefill_query_start_loc is not None
             checkpoint_plan = build_deepklox_gdn_checkpoint_plan(
