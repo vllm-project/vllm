@@ -596,6 +596,18 @@ def test_invalid_sync_load_budget_is_rejected(budget, match):
         )
 
 
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), True, "fast"])
+def test_prefill_speed_must_be_a_positive_number(value):
+    kv_cache_config = as_single_stage(_make_kv_cache_config())
+    config = _make_vllm_config(extra_config={"prefill_tokens_per_s": value})
+    offloading_config = build_offloading_config(config, kv_cache_config)
+
+    with pytest.raises(ValueError, match="prefill_tokens_per_s must be a finite"):
+        SchedulerOffloadConfig.from_spec(
+            MockOffloadingSpec(offloading_config), config, kv_cache_config
+        )
+
+
 @pytest.mark.parametrize("auto_total_host_mem_gib,expected", [(64, 10), (None, None)])
 def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     auto_total_host_mem_gib, expected

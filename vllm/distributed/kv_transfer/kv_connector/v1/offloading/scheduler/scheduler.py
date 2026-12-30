@@ -84,6 +84,7 @@ from vllm.v1.kv_offload.base import (
     StepResult,
     StoreTrigger,
     TierFilter,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.stats import OffloadingStats
@@ -1538,7 +1539,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return
         if req_status.deferred_lookup_start_time is None:
             return
-        if req_status.transfer_jobs or req_status.load_failed:
+        if (
+            req_status.transfer_jobs
+            or req_status.load_failed
+            or req_status.wait_bound_reached
+        ):
             return
         num_hit_tokens = self._plan_load(
             req_status,
@@ -1612,8 +1617,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
-            num_hit_tokens = self._plan_load(
-                req_status, max_num_new_tokens, _LookupProbe(), num_free_gpu_blocks
+            num_hit_tokens = self._plan_bounded_load(
+                req_status, max_num_new_tokens, num_free_gpu_blocks, lookup_start
             )
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
@@ -1653,6 +1658,125 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status.load_sources = {}
         req_status.committed_plan = None
         req_status.partial_tail_boundary = None
+
+    def _plan_bounded_load(
+        self,
+        req_status: RequestOffloadState,
+        max_num_new_tokens: int | None,
+        num_free_gpu_blocks: int | None,
+        now: float,
+    ) -> int | None:
+        """Plan a load, and stop waiting for its pending chunks once prefilling
+        without them would have been as fast. See `_plan_load` for the result."""
+        if req_status.wait_bound_reached:
+            return self._plan_ready_load(
+                req_status, max_num_new_tokens, num_free_gpu_blocks
+            )
+        num_hit_tokens = self._plan_load(
+            req_status, max_num_new_tokens, _LookupProbe(), num_free_gpu_blocks
+        )
+        if num_hit_tokens is not None or not self._reached_wait_bound(req_status, now):
+            return num_hit_tokens
+        waiting = req_status.committed_plan
+        num_ready_tokens = self._plan_ready_load(
+            req_status, max_num_new_tokens, num_free_gpu_blocks
+        )
+        if waiting is not None:
+            # Without a pending window or state, the ready load can end far below
+            # the first pending chunk. Prefilling from there takes longer.
+            start_time = req_status.deferred_lookup_start_time
+            assert start_time is not None
+            assert self.config.prefill_tokens_per_s is not None
+            ready_end = req_status.num_locally_computed_tokens + (num_ready_tokens or 0)
+            max_wait_s = (
+                max(waiting.positions) - ready_end
+            ) / self.config.prefill_tokens_per_s
+            if now - start_time < max_wait_s:
+                num_hit_tokens = self._plan_load(
+                    req_status, max_num_new_tokens, _LookupProbe(), num_free_gpu_blocks
+                )
+                if (plan := req_status.committed_plan) is not None:
+                    req_status.committed_plan = plan._replace(max_wait_s=max_wait_s)
+                return num_hit_tokens
+        req_status.wait_bound_reached = True
+        return num_ready_tokens
+
+    def _plan_ready_load(
+        self,
+        req_status: RequestOffloadState,
+        max_num_new_tokens: int | None,
+        num_free_gpu_blocks: int | None,
+    ) -> int | None:
+        """Plan the largest load that the primary tier can serve without a wait."""
+        self._release_plan(req_status)
+        while max_num_new_tokens != 0:
+            probe = _LookupProbe(load_tier_filter=_PRIMARY_ONLY)
+            num_hit_tokens = self._plan_load(
+                req_status, max_num_new_tokens, probe, num_free_gpu_blocks
+            )
+            plan = req_status.committed_plan
+            if num_hit_tokens is not None or plan is None:
+                # Without a plan, another request is loading the chunks to the
+                # GPU: wait for that.
+                return num_hit_tokens
+            max_num_new_tokens = max(
+                0,
+                self._first_pending_token(plan.keys, plan.positions, probe)
+                - req_status.num_locally_computed_tokens,
+            )
+            self._release_plan(req_status)
+        return 0
+
+    def _reached_wait_bound(self, req_status: RequestOffloadState, now: float) -> bool:
+        prefill_tokens_per_s = self.config.prefill_tokens_per_s
+        start_time = req_status.deferred_lookup_start_time
+        if prefill_tokens_per_s is None or start_time is None:
+            return False
+        if req_status.committed_plan is not None:
+            max_wait_s = req_status.committed_plan.max_wait_s
+            assert max_wait_s is not None
+        else:
+            # A tier has not answered yet, so any token may be pending.
+            max_wait_s = (
+                req_status.req.num_tokens - req_status.num_locally_computed_tokens
+            ) / prefill_tokens_per_s
+        return now - start_time >= max_wait_s
+
+    def _first_pending_token(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        probe: _LookupProbe,
+    ) -> int:
+        """Where the first chunk that `probe` did not see readable starts."""
+        return min(
+            (
+                round_down(
+                    position - 1,
+                    self._group_configs_by_id[
+                        get_offload_group_idx(key)
+                    ].tokens_per_chunk,
+                )
+                for key, position in zip(keys, positions)
+                if key not in probe.readable_keys
+            ),
+            default=max(positions),
+        )
+
+    def _make_plan(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        inputs: LoadPlanInputs,
+        probe: _LookupProbe,
+    ) -> CommittedLoadPlan:
+        max_wait_s = None
+        if self.config.prefill_tokens_per_s is not None:
+            num_pending_tokens = max(positions) - self._first_pending_token(
+                keys, positions, probe
+            )
+            max_wait_s = num_pending_tokens / self.config.prefill_tokens_per_s
+        return CommittedLoadPlan(tuple(keys), tuple(positions), inputs, max_wait_s)
 
     def _plan_load(
         self,
@@ -1770,9 +1894,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
 
         req_status.load_sources = dict(committed.sources)
-        req_status.committed_plan = CommittedLoadPlan(
-            tuple(keys), tuple(positions), inputs
-        )
+        req_status.committed_plan = self._make_plan(keys, positions, inputs, probe)
         # The walk just looked up every committed key; one it saw pending is
         # still pending, so wait and commit the plan again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]
@@ -1854,10 +1976,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # The winner holds a commit: its own probe or the re-commit above.
         assert committed is not None
         num_hit_tokens = num_cached_tokens - local_tokens
-        req_status.committed_plan = CommittedLoadPlan(
-            tuple(keys), tuple(positions), inputs
-        )
         readable = self._confirm_readable(req_status, num_cached_tokens, probe)
+        req_status.committed_plan = self._make_plan(keys, positions, inputs, probe)
         if not (readable and committed.readable):
             return None
         return num_hit_tokens
@@ -2103,6 +2223,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ):
         req_status = self._req_status[request.request_id]
         local = req_status.num_locally_computed_tokens
+        req_status.wait_bound_reached = False
         if num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
             group_ids = self._groups_sharing_offload_pool
