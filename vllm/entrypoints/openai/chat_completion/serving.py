@@ -998,7 +998,9 @@ class OpenAIServingChat(GenerateBaseServing):
                     model_output_token_ids=token_ids,
                 )
                 suppress_metadata = not request.include_reasoning and parser is not None
-                total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
+                total_reasoning_tokens += await asyncio.to_thread(
+                    parser.count_reasoning_tokens, token_ids
+                )
                 if suppress_metadata:
                     logprobs = None
             else:

@@ -28,6 +28,12 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_concat_mla_kv_quant_fp8
 
 
+def _fp8_cache(kv_cache: torch.Tensor) -> torch.Tensor:
+    # A plain fp8 cache is allocated as uint8; the ops check for the fp8 dtype.
+    fp8 = current_platform.fp8_dtype()
+    return kv_cache if kv_cache.dtype == fp8 else kv_cache.view(fp8)
+
+
 def fused_mla_key_concat_kv_cache_insert(
     q: torch.Tensor,  # [Tp, H, qk_head_dim], RoPE is applied in place
     k_nope: torch.Tensor,  # [Tp, H, qk_nope_head_dim]
@@ -134,7 +140,7 @@ def fused_mla_qkv_quant_kv_cache_fp8_insert(
     tp, num_heads, _ = q.shape
     qk_head_dim = q.shape[2]
     v_head_dim = v.shape[2]
-    fp8 = torch.float8_e4m3fn
+    fp8 = current_platform.fp8_dtype()
     q_fp8 = torch.empty((tp, num_heads, qk_head_dim), dtype=fp8, device=q.device)
     k_fp8 = torch.empty((tp, num_heads, qk_head_dim), dtype=fp8, device=q.device)
     v_fp8 = torch.empty((tp, num_heads, v_head_dim), dtype=fp8, device=q.device)
@@ -149,7 +155,7 @@ def fused_mla_qkv_quant_kv_cache_fp8_insert(
         q_fp8,
         k_fp8,
         v_fp8,
-        kv_cache,
+        _fp8_cache(kv_cache),
         slot_mapping,
         q_scale_inv,
         k_scale_inv,
@@ -205,7 +211,7 @@ def fused_mla_kv_concat_quant_fp8(
     Returns contiguous `(k_fp8, v_fp8)`.
     """
     k_pe = k_pe.reshape(k_pe.shape[0], k_pe.shape[-1])
-    fp8 = torch.float8_e4m3fn
+    fp8 = current_platform.fp8_dtype()
     k_fp8 = _empty_full_key(k_nope, k_pe, fp8)
     v_fp8 = torch.empty(v.shape, dtype=fp8, device=v.device)
     if k_fp8.shape[0]:
@@ -268,7 +274,7 @@ def fused_mla_decode_q_concat_kv_cache_insert(
     b, num_heads, kv_lora_rank = ql_nope.shape
     entry = kv_lora_rank + q_pe.shape[-1]
     fp8_q = q_scale_inv is not None
-    out_dtype = torch.float8_e4m3fn if fp8_q else ql_nope.dtype
+    out_dtype = current_platform.fp8_dtype() if fp8_q else ql_nope.dtype
     mqa_q = torch.empty((b, num_heads, entry), dtype=out_dtype, device=ql_nope.device)
     if b == 0:
         return mqa_q
@@ -291,11 +297,7 @@ def fused_mla_decode_q_concat_kv_cache_insert(
         )
     elif fp8_q:
         assert cache_scale_inv is not None, "fp8 decode requires cache_scale_inv"
-        cache = (
-            kv_cache
-            if kv_cache.dtype == torch.float8_e4m3fn
-            else kv_cache.view(torch.float8_e4m3fn)
-        )
+        cache = _fp8_cache(kv_cache)
         torch.ops._C.fused_kimi_k3_mla_decode_q_concat_kv_cache_fp8_insert(
             ql_nope,
             q_pe,
