@@ -67,15 +67,23 @@ def get_ip(peer: str | None = None) -> str:
 
     # IP is not set, try to get it from the network interface
     if peer:
-        with contextlib.suppress(OSError):
-            family, _, _, _, addr = socket.getaddrinfo(
-                peer, 80, type=socket.SOCK_DGRAM
-            )[0]
-            with socket.socket(family, socket.SOCK_DGRAM) as s:
-                s.connect(addr)
-                ip = s.getsockname()[0]
-                if not ipaddress.ip_address(ip).is_loopback:
-                    return ip
+        try:
+            candidates = socket.getaddrinfo(peer, 80, type=socket.SOCK_DGRAM)
+        except OSError:
+            candidates = []
+        for family, _, _, _, addr in candidates:
+            try:
+                with socket.socket(family, socket.SOCK_DGRAM) as s:
+                    s.connect(addr)
+                    ip = s.getsockname()[0]
+            except OSError:
+                continue
+            source = ipaddress.ip_address(ip)
+            # A link-local IPv6 address needs an interface scope that we
+            # cannot advertise to a remote reader. IPv4 link-local is usable.
+            if source.is_loopback or (source.version == 6 and source.is_link_local):
+                continue
+            return ip
 
     # try ipv4
     try:
