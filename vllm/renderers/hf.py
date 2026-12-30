@@ -59,6 +59,7 @@ from vllm.transformers_utils.chat_templates import (
     get_chat_template_override_path,
 )
 from vllm.transformers_utils.processor import cached_get_processor
+from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
@@ -121,8 +122,8 @@ def _filter_prompt_embeds_by_template(
     conversation: list[ConversationMessage],
     prompt_embeds_tensors: list[torch.Tensor],
     rendered: str,
-) -> tuple[list[torch.Tensor], list[ConversationMessage]]:
-    """Drop embeddings whose placeholders are omitted by the chat template."""
+) -> tuple[list[torch.Tensor], list[ConversationMessage], str]:
+    """Drop embeddings omitted by the chat template and normalize placeholders."""
     markers = [
         f"{PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX}{index}__"
         for index in range(len(prompt_embeds_tensors))
@@ -153,7 +154,29 @@ def _filter_prompt_embeds_by_template(
         tensor for _, tensor in sorted(visible_markers, key=lambda item: item[0])
     ]
     normalized_conversation = normalize_placeholders(copy.deepcopy(conversation))
-    return visible_tensors, normalized_conversation
+    normalized_rendered = rendered
+    for marker in markers:
+        normalized_rendered = normalized_rendered.replace(
+            marker, PROMPT_EMBEDS_PLACEHOLDER_TOKEN
+        )
+    return visible_tensors, normalized_conversation, normalized_rendered
+
+
+def _tokenize_rendered_chat_template(
+    tokenizer: HfTokenizer,
+    rendered: str,
+    chat_template_kwargs: dict[str, Any],
+) -> list[int]:
+    """Tokenize an already-rendered chat template string matching
+    `apply_chat_template(tokenize=True, return_dict=False)`."""
+    encode_kwargs: dict[str, Any] = dict(
+        chat_template_kwargs.get("tokenizer_kwargs") or {}
+    )
+    for key in ("padding", "truncation", "max_length", "return_tensors"):
+        if (val := chat_template_kwargs.get(key)) is not None:
+            encode_kwargs[key] = val
+    encode_kwargs.setdefault("add_special_tokens", False)
+    return cast(list[int], tokenizer(rendered, **encode_kwargs)["input_ids"])
 
 
 def _ensure_prompt_embeds_placeholder_token(tokenizer: HfTokenizer) -> int:
@@ -1204,6 +1227,10 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             config.model_config.hf_config, "use_unified_vision_chunk", False
         )
 
+        self._tokenize_rendered_chat_template_async = make_async(
+            _tokenize_rendered_chat_template, executor=self._executor
+        )
+
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         # Skip for mock configs
         if getattr(self.model_config, "enable_prompt_embeds", False):
@@ -1317,6 +1344,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 mm_data = None
 
         chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        prompt_raw: str | list[int]
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
@@ -1327,24 +1355,36 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 **visibility_check_kwargs,
             )
             assert isinstance(rendered, str)
-            prompt_embeds_tensors, conversation = _filter_prompt_embeds_by_template(
-                conversation,
-                prompt_embeds_tensors,
-                rendered,
+            prompt_embeds_tensors, conversation, normalized_rendered = (
+                _filter_prompt_embeds_by_template(
+                    conversation,
+                    prompt_embeds_tensors,
+                    rendered,
+                )
             )
+            should_tokenize = chat_template_kwargs.get("tokenize", True)
+            if prompt_embeds_tensors:
+                # prompt_embeds post-processing requires prompt_token_ids.
+                if should_tokenize is False:
+                    logger.warning_once(_TOKENIZE_OVERRIDE_WARNING)
+                should_tokenize = True
 
-        if prompt_embeds_tensors:
-            # prompt_embeds post-processing requires prompt_token_ids.
-            if chat_template_kwargs.get("tokenize") is False:
-                logger.warning_once(_TOKENIZE_OVERRIDE_WARNING)
-            chat_template_kwargs["tokenize"] = True
-
-        prompt_raw = safe_apply_chat_template(
-            model_config,
-            tokenizer,
-            conversation,
-            **chat_template_kwargs,
-        )
+            prompt_raw = (
+                _tokenize_rendered_chat_template(
+                    tokenizer,
+                    normalized_rendered,
+                    chat_template_kwargs,
+                )
+                if should_tokenize
+                else normalized_rendered
+            )
+        else:
+            prompt_raw = safe_apply_chat_template(
+                model_config,
+                tokenizer,
+                conversation,
+                **chat_template_kwargs,
+            )
 
         # NOTE: use_unified_vision_chunk is currently specific to Kimi-K2.5
         # model which uses unified vision chunks for both images and videos.
@@ -1427,6 +1467,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 mm_data = None
 
         chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        prompt_raw: str | list[int]
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
@@ -1434,21 +1475,33 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 model_config, tokenizer, conversation, **visibility_check_kwargs
             )
             assert isinstance(rendered, str)
-            prompt_embeds_tensors, conversation = _filter_prompt_embeds_by_template(
-                conversation,
-                prompt_embeds_tensors,
-                rendered,
+            prompt_embeds_tensors, conversation, normalized_rendered = (
+                _filter_prompt_embeds_by_template(
+                    conversation,
+                    prompt_embeds_tensors,
+                    rendered,
+                )
             )
+            should_tokenize = chat_template_kwargs.get("tokenize", True)
+            if prompt_embeds_tensors:
+                # prompt_embeds post-processing requires prompt_token_ids.
+                if should_tokenize is False:
+                    logger.warning_once(_TOKENIZE_OVERRIDE_WARNING)
+                should_tokenize = True
 
-        if prompt_embeds_tensors:
-            # prompt_embeds post-processing requires prompt_token_ids.
-            if chat_template_kwargs.get("tokenize") is False:
-                logger.warning_once(_TOKENIZE_OVERRIDE_WARNING)
-            chat_template_kwargs["tokenize"] = True
-
-        prompt_raw = await self._render_with_timeout(
-            model_config, tokenizer, conversation, **chat_template_kwargs
-        )
+            prompt_raw = (
+                await self._tokenize_rendered_chat_template_async(
+                    tokenizer,
+                    normalized_rendered,
+                    chat_template_kwargs,
+                )
+                if should_tokenize
+                else normalized_rendered
+            )
+        else:
+            prompt_raw = await self._render_with_timeout(
+                model_config, tokenizer, conversation, **chat_template_kwargs
+            )
 
         # NOTE: use_unified_vision_chunk is currently specific to Kimi-K2.5
         # model which uses unified vision chunks for both images and videos.
