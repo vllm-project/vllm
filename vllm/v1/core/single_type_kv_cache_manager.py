@@ -3,9 +3,9 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 # been extended once (retained as a one-turn rollback fallback).
 _FALLBACK_TIP: Final = BlockHash(b"")
 
+SnapshotStorage = Literal["prefix", "window", "checkpoint", "tail"]
+
 
 class SingleTypeKVCacheManager(ABC):
     """An abstract base class for a manager that handle the kv cache management
@@ -54,6 +56,10 @@ class SingleTypeKVCacheManager(ABC):
         """The manager's allocation parameters; managers without any inherit
         this empty set. Subclasses must stay frozen dataclasses so configs
         hash and compare by value."""
+
+    # How snapshot mode stores this group's data; subclasses opt in.
+    snapshot_storage: ClassVar[SnapshotStorage | None] = None
+    on_checkpoint: Callable[[str, int, int, KVCacheBlock], None] | None = None
 
     # Whether the worker computes a per-token slot mapping for the group. Groups
     # that address their pages themselves (raw storage, ring buffers) take none.
@@ -905,6 +911,8 @@ class SingleTypeKVCacheManager(ABC):
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
+    snapshot_storage = "prefix"
+
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @classmethod
@@ -1098,6 +1106,8 @@ class RSWAManager(FullAttentionManager):
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
+    snapshot_storage: ClassVar[SnapshotStorage | None] = "window"
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sliding_window: int
@@ -1581,6 +1591,8 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
     activations.
     """
 
+    snapshot_storage = "window"
+
     @classmethod
     def _max_boundary_blocks(
         cls, params: _TailBackedSlidingWindowManager.Params, block_size: int
@@ -1686,6 +1698,8 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     `[L - sliding_window + 1, h)`: the drafter reads only past the last target
     token, and everything from `h` on is recomputed.
     """
+
+    snapshot_storage = "tail"
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
@@ -2083,6 +2097,8 @@ class MambaManager(SingleTypeKVCacheManager):
         Interior prefill checkpoints are exported to detached blocks outside
         `req_to_blocks` so `req_to_blocks[i]` never aliases another block's state.
     """
+
+    snapshot_storage = "checkpoint"
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
@@ -2829,7 +2845,7 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 pending_ckpt := self._pending_prefill_checkpoints.pop(request_id, None)
             ) is not None:
-                self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
+                self.block_pool.evict_blocks({pending_ckpt[1].block_id})
                 self.block_pool.free_blocks([pending_ckpt[1]])
         return super().pop_blocks_for_free(request_id)
 
@@ -2939,6 +2955,10 @@ class MambaManager(SingleTypeKVCacheManager):
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
             return
+        if self.on_checkpoint is not None:
+            self.on_checkpoint(
+                request_id, self.kv_cache_group_id, block.block_hash_num_tokens, block
+            )
         prev = self._req_tip.get(request_id)
         if prev is None or block.block_hash_num_tokens > prev[0]:
             self._req_tip[request_id] = (
@@ -3145,6 +3165,8 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
 
 
 class SinkFullAttentionManager(FullAttentionManager):
+    snapshot_storage = "prefix"
+
     @dataclass(frozen=True, kw_only=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sink_len: int
@@ -3164,6 +3186,7 @@ class HiSparseHostManager(FullAttentionManager):
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
+    snapshot_storage = "prefix"
 
     coordinator: "HiSparseCoordinator | None" = None
     # The host tier keeps prefixes the device groups have already lost.
