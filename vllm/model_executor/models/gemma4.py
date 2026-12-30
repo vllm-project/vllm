@@ -28,8 +28,9 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm import envs, ir
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.utils import getattr_iter
 from vllm.distributed import (
     get_pp_group,
@@ -416,13 +417,29 @@ class Gemma4Router(nn.Module):
 
         return gemma4_routing_function_torch(gating_output, topk, self.per_expert_scale)
 
+    def scale_normed(self, normed_x: torch.Tensor) -> torch.Tensor:
+        x = normed_x * self.root_size.to(normed_x.dtype)
+        return x * self.scale.to(x.dtype)
+
+    def project_scaled(self, scaled_x: torch.Tensor) -> torch.Tensor:
+        router_logits, _ = self.proj(scaled_x)
+        return router_logits
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Returns raw router logits [T, E]."""
-        x = self.norm(x)
-        x = x * self.root_size.to(x.dtype)
-        x = x * self.scale.to(x.dtype)
-        router_logits, _ = self.proj(x)
-        return router_logits
+        return self.project_scaled(self.scale_normed(self.norm(x)))
+
+
+def _should_share_router_norm(norm: RMSNorm) -> bool:
+    if norm.enabled() and envs.VLLM_BATCH_INVARIANT:
+        return False
+    vllm_config = get_current_vllm_config_or_none()
+    rms_priority = (
+        vllm_config.kernel_config.ir_op_priority.rms_norm
+        if vllm_config is not None
+        else []
+    ) or ir.ops.rms_norm.get_priority()
+    return not rms_priority or rms_priority[0] == "native"
 
 
 def _forward_with_kv_reader(
@@ -798,12 +815,16 @@ class Gemma4DecoderLayer(nn.Module):
             self.pre_feedforward_layernorm_2 = RMSNorm(
                 config.hidden_size, eps=config.rms_norm_eps
             )
+            self._share_router_norm = _should_share_router_norm(
+                self.pre_feedforward_layernorm_2
+            )
         else:
             self.router = None
             self.experts = None
             self.post_feedforward_layernorm_1 = None
             self.post_feedforward_layernorm_2 = None
             self.pre_feedforward_layernorm_2 = None
+            self._share_router_norm = False
 
         # Per-Layer Embedding (PLE) components — present in each decoder layer
         self.per_layer_input_gate: ReplicatedLinear | None
@@ -870,6 +891,19 @@ class Gemma4DecoderLayer(nn.Module):
         hidden_states, residual = self.pre_feedforward_layernorm(
             hidden_states, residual
         )
+        hidden_states_2: torch.Tensor | None = None
+        router_in: torch.Tensor | None = None
+        if (
+            self.enable_moe_block
+            and self._share_router_norm
+            and self.pre_feedforward_layernorm_2 is not None
+            and residual.dtype == self.pre_feedforward_layernorm_2.weight.dtype
+        ):
+            assert self.router is not None
+            normed_residual = self.router.norm(residual)
+            hidden_states_2 = normed_residual * self.pre_feedforward_layernorm_2.weight
+            router_in = self.router.scale_normed(normed_residual)
+
         hidden_states = self.mlp(hidden_states)
 
         if self.enable_moe_block:
@@ -878,11 +912,13 @@ class Gemma4DecoderLayer(nn.Module):
             assert self.router is not None
             assert self.experts is not None
             assert self.post_feedforward_layernorm_2 is not None
-            hidden_states_1 = self.post_feedforward_layernorm_1(hidden_states)
-
-            hidden_states_2 = self.pre_feedforward_layernorm_2(residual)
-            router_logits = self.router(residual)
+            if router_in is not None and hidden_states_2 is not None:
+                router_logits = self.router.project_scaled(router_in)
+            else:
+                hidden_states_2 = self.pre_feedforward_layernorm_2(residual)
+                router_logits = self.router(residual)
             hidden_states_2 = self.experts(hidden_states_2, router_logits)
+            hidden_states_1 = self.post_feedforward_layernorm_1(hidden_states)
             hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2)
 
             # Combine MLP and MoE outputs
