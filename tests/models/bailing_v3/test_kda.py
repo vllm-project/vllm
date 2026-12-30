@@ -504,3 +504,26 @@ def test_strided_kda_decode(lower_bound):
         assert out is buf
         torch.testing.assert_close(out[0].float(), expected, atol=1e-5, rtol=0.005)
         torch.testing.assert_close(cache, expected_state, atol=1e-6, rtol=1e-5)
+
+
+def test_kda_state_uses_checkpoint_head_dim_with_native_config(tmp_path):
+    from transformers import BailingHybridConfig
+
+    from vllm.config import CacheConfig, DeviceConfig, ModelConfig, VllmConfig
+    from vllm.models.bailing_v3 import BailingMoeV3ForCausalLM
+
+    BailingHybridConfig(
+        architectures=["BailingMoeV3ForCausalLM"],
+        head_dim=128,
+        qk_rope_head_dim=64,
+        num_attention_heads=16,
+    ).save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True),
+        device_config=DeviceConfig("cpu"),
+        cache_config=CacheConfig(enable_prefix_caching=False),
+    )
+
+    shapes = BailingMoeV3ForCausalLM.get_mamba_state_shape_from_config(vllm_config)
+
+    assert shapes == ((3, 3 * 16 * 128), (16, 128, 128))

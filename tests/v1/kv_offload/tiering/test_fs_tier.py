@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -89,7 +90,9 @@ def _make_offloading_spec(
         extra_config={},
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test-model", dtype="float32"),
-        cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+        cache=OffloadingCacheConfig(
+            tokens_per_hash=16, blocks_per_chunk=1, hash_algo=TEST_HASH_ALGO
+        ),
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=world_size,
@@ -1630,12 +1633,13 @@ def test_canonical_fs_isolates_incompatible_kv_layouts(
         other_reader.shutdown()
 
 
-def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_lock):
+def test_canonical_fs_eviction_and_cross_tp_restart_promotion(
+    tmp_path, manager_lock, cross_tp_restart
+):
     """Canonical blocks cascaded to FS survive CPU eviction (promoted back on
     the same engine) and a restart under a different TP size."""
-    tp1_spec = make_gqa_offloading_spec(1, canonical=True, total_kv_heads=4)
-    tp2_spec = make_gqa_offloading_spec(2, canonical=True, total_kv_heads=4)
-    chunk_bytes = tp1_spec.kv_bytes_per_chunk
+    writer, reader, target_keys = cross_tp_restart
+    chunk_bytes = writer.kv_bytes_per_chunk
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
     expected = ((expected % 241) + 5).to(torch.uint8)
 
@@ -1649,10 +1653,10 @@ def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_
             n_write_threads=2,
         ),
         alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(n, size, torch.uint8),
-        tp1_spec=tp1_spec,
-        tp2_spec=tp2_spec,
+        writer_spec=writer,
+        reader_spec=reader,
         manager_lock=manager_lock,
-        target_keys=[key(30), key(31)],
+        target_keys=target_keys,
         evict_keys=[key(32), key(33)],
         expected=expected,
     )
@@ -1803,8 +1807,8 @@ def test_canonical_fs_cross_dcp_restart_promotion_and_chunk_isolation(
             n_write_threads=2,
         ),
         alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(n, size, torch.uint8),
-        tp1_spec=dcp2_spec,
-        tp2_spec=dcp1_spec,
+        writer_spec=dcp2_spec,
+        reader_spec=dcp1_spec,
         manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(42), key(43)],
