@@ -120,9 +120,9 @@ def test_arc_unpin_restores_logical_order_in_t1_and_t2():
 
     # Unpin both old chunks: they must return to the front of their partitions.
     policy.t1[t1_keys[0]].ref_cnt = 0
-    policy.mark_evictable(t1_keys[0])
+    policy.mark_evictable([t1_keys[0]])
     policy.t2[t2_oldest].ref_cnt = 0
-    policy.mark_evictable(t2_oldest)
+    policy.mark_evictable([t2_oldest])
     _assert_index_invariant(policy)
 
     evicted = policy.evict(1, set())
@@ -148,7 +148,7 @@ def test_arc_retention_changes_while_non_evictable_and_evictable():
     c0.lease_cnt = 1
     policy.on_retention_changed(k_pending_gain, True)
     c0.ref_cnt = 0
-    policy.mark_evictable(k_pending_gain)
+    policy.mark_evictable([k_pending_gain])
 
     # Write-pending chunk inserted with a lease loses it before becoming ready.
     c1 = ChunkStatus(1)
@@ -157,7 +157,7 @@ def test_arc_retention_changes_while_non_evictable_and_evictable():
     c1.lease_cnt = 0
     policy.on_retention_changed(k_pending_drop, False)
     c1.ref_cnt = 0
-    policy.mark_evictable(k_pending_drop)
+    policy.mark_evictable([k_pending_drop])
 
     # Evictable chunk gains a lease, newer chunk arrives, then lease drops.
     c2 = _ready_chunk(2)
@@ -198,7 +198,7 @@ def test_arc_t1_to_t2_promotion_updates_index_bucket(pinned: bool, retained: boo
 
     if pinned:
         c.ref_cnt = 0
-        policy.mark_evictable(k)
+        policy.mark_evictable([k])
         _assert_index_invariant(policy)
 
     assert policy._evictable[k] == (True, retained)
@@ -237,7 +237,7 @@ def test_arc_repeated_pin_and_retention_cycles_keep_one_index_entry():
         c.lease_cnt = i % 2
         policy.on_retention_changed(k, c.retained)
         c.ref_cnt = 0
-        policy.mark_evictable(k)
+        policy.mark_evictable([k])
         c.lease_cnt = (i + 1) % 2
         policy.on_retention_changed(k, c.retained)
 
