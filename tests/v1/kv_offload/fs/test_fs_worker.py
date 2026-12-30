@@ -10,13 +10,21 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import torch
 
-from vllm.v1.kv_offload.base import DevicePointers, make_offload_key
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
+    DevicePointers,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.worker import (
     FileOp,
+    FileTiming,
     FSOffloadingWorker,
     ThreadPoolFSWorker,
 )
@@ -36,10 +44,17 @@ class _DoneCompletion:
         return None
 
 
+def _make_kv_caches(pages=(4,), refs=((0, 4),)) -> CanonicalKVCaches:
+    return CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(torch.empty(0), page) for page in pages],
+        group_data_refs=[[], [CanonicalKVCacheRef(*ref) for ref in refs]],
+    )
+
+
 class RecordingFSWorker(FSOffloadingWorker):
     """Concrete FSOffloadingWorker that records I/O ops instead of doing I/O."""
 
-    def __init__(self, blocks_per_file: int):
+    def __init__(self, blocks_per_file: int, pages=(64,), refs=((0, 64),)):
         mapper = FileMapper(
             root_dir="/tmp/test",
             model_name="test",
@@ -53,7 +68,10 @@ class RecordingFSWorker(FSOffloadingWorker):
             dtype="float16",
             kv_cache_layout="LBNHC",
         )
-        super().__init__(file_mapper=mapper, blocks_per_file=blocks_per_file)
+        kv_caches = _make_kv_caches(pages, refs)
+        super().__init__(
+            file_mapper=mapper, blocks_per_file=blocks_per_file, kv_caches=kv_caches
+        )
         self.recorded: list[tuple[str, list[FileOp]]] = []
 
     def submit_io(self, file_ops, is_store, ready_event):
@@ -62,16 +80,15 @@ class RecordingFSWorker(FSOffloadingWorker):
 
 
 def test_store_preserves_layers_with_different_page_sizes(monkeypatch):
-    import torch
-
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
-    worker = RecordingFSWorker(blocks_per_file=2)
-    ptrs = _make_device_ptrs(2, 2, 8192, (0,))
+    # Tensor 1 comes first in the group, and its 6144-byte pages are padded to 8192
+    worker = RecordingFSWorker(2, pages=(4096, 8192), refs=((1, 6144), (0, 4096)))
+    ptrs = _make_device_ptrs(2, 2, 6144, (0,))
     ptrs.sizes[2:] = 4096
     worker.submit_store(1, ptrs, FSLoadStoreSpec(_keys(1)))
 
     [(_, ops)] = worker.recorded
-    assert [op.file_offset for op in ops] == [0, 8192, 16384, 20480]
+    assert [op.file_offset for op in ops] == [8192, 16384, 0, 4096]
 
 
 def _make_device_ptrs(
@@ -80,23 +97,21 @@ def _make_device_ptrs(
     block_size: int,
     block_indices: tuple[int, ...],
 ) -> DevicePointers:
-    """Build a single-group DevicePointers with sequential fake pointers."""
+    """Build DevicePointers for group 1 only, with sequential fake pointers."""
     n_ops = n_blocks * n_data_refs
     ptrs = np.arange(1000, 1000 + n_ops, dtype=np.uint64) * block_size
     sizes = np.full(n_ops, block_size, dtype=np.uint64)
     return DevicePointers(
         ptrs=ptrs,
         sizes=sizes,
-        group_block_counts=(n_blocks,),
-        group_data_ref_counts=(n_data_refs,),
-        block_indices=block_indices,
+        group_block_counts=(0, n_blocks),
+        group_data_ref_counts=(0, n_data_refs),
+        block_indices=(0, *block_indices),
     )
 
 
 def test_offset_within_single_file(monkeypatch):
     """blocks_per_file=3, block_indices=(1,), 2 blocks → 1 file at positions 1,2."""
-    import torch
-
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
 
     worker = RecordingFSWorker(blocks_per_file=3)
@@ -124,8 +139,6 @@ def test_offset_spanning_two_files(monkeypatch):
     First file: 1 block at position 2.
     Second file: 2 blocks at positions 0,1.
     """
-    import torch
-
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
 
     worker = RecordingFSWorker(blocks_per_file=3)
@@ -162,7 +175,13 @@ class PosixFSWorker(ThreadPoolFSWorker):
     """ThreadPoolFSWorker that reads with POSIX calls and drops the data."""
 
     def __init__(self):
-        super().__init__(file_mapper=MagicMock(), blocks_per_file=2, max_io_threads=1)
+        self.mapper = MagicMock()
+        super().__init__(
+            file_mapper=self.mapper,
+            blocks_per_file=2,
+            kv_caches=_make_kv_caches(),
+            max_io_threads=1,
+        )
         self.before_read: Callable[[], None] = lambda: None
 
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -183,6 +202,110 @@ def posix_worker() -> Iterator[PosixFSWorker]:
     worker = PosixFSWorker()
     yield worker
     worker.shutdown()
+
+
+@pytest.mark.parametrize("second, expected", [(FileTiming(2, 5), 7.0), (None, 90.0)])
+def test_backend_transfer_time_requires_all_timings(monkeypatch, second, expected):
+    clock = MagicMock()
+    clock.perf_counter.side_effect = [10.0, 100.0]
+    monkeypatch.setattr(fs_worker, "time", clock)
+    monkeypatch.setattr(fs_worker.torch, "Event", MagicMock())
+    worker = RecordingFSWorker(blocks_per_file=1)
+    first, last = Future(), Future()
+    first.set_result(FileTiming(4, 9))
+    last.set_result(second)
+    monkeypatch.setattr(worker, "submit_io", MagicMock(return_value=[first, last]))
+
+    worker.submit_load(1, FSLoadStoreSpec(_keys(2)), _make_device_ptrs(2, 1, 64, (0,)))
+    [result] = worker.get_finished()
+    assert result.success
+    assert result.transfer_time == expected
+
+
+def test_transfer_time_ends_at_last_io_not_poll(posix_worker, tmp_path, monkeypatch):
+    path = tmp_path / "block.bin"
+    path.write_bytes(_FULL)
+    posix_worker.mapper.get_file_name.return_value = str(path)
+    clock = MagicMock()
+    monkeypatch.setattr(fs_worker, "time", clock)
+    ready_event = MagicMock()
+    monkeypatch.setattr(fs_worker.torch, "Event", lambda: ready_event)
+    clock.perf_counter.return_value = 0.0
+
+    # The first read waits 3s for the device. Only the two 2s reads count.
+    def wait_for_device():
+        clock.perf_counter.return_value = max(clock.perf_counter.return_value, 3.0)
+
+    ready_event.synchronize.side_effect = wait_for_device
+
+    def before_read():
+        assert clock.perf_counter.return_value >= 3.0
+        clock.perf_counter.return_value += 2.0
+
+    posix_worker.before_read = before_read
+    ptrs = _make_device_ptrs(4, 1, 4, (0,))
+    posix_worker.submit_load(1, FSLoadStoreSpec(_keys(2)), ptrs)
+    posix_worker.wait({1})
+    clock.perf_counter.return_value = 100.0
+    [result] = posix_worker.get_finished()
+    assert result.success
+    assert result.transfer_time == 4.0
+
+
+@pytest.mark.parametrize("is_store", [False, True], ids=["load", "store"])
+def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
+    clock = MagicMock()
+    clock.perf_counter.return_value = 2.0
+    monkeypatch.setattr(fs_worker, "time", clock)
+    monkeypatch.setattr(fs_worker.torch, "Event", MagicMock())
+    started = threading.Barrier(2, timeout=10)
+    release_first = threading.Event()
+
+    class ParallelFSWorker(ThreadPoolFSWorker):
+        def submit_io(self, file_ops, is_store, ready_event):
+            completions = super().submit_io(file_ops, is_store, ready_event)
+            # Both files start at 2; the second finishes at 5 before submission returns.
+            completions[1].result(timeout=10)
+            return completions
+
+        def read_block(self, file_path, ops):
+            started.wait()
+            if file_path == "first":
+                assert release_first.wait(timeout=10)
+            else:
+                clock.perf_counter.return_value = 5.0
+
+        write_block = read_block
+
+    mapper = MagicMock()
+    mapper.get_file_name.side_effect = ["first", "second"]
+    worker = ParallelFSWorker(
+        mapper, blocks_per_file=1, kv_caches=_make_kv_caches(), max_io_threads=2
+    )
+    ptrs = _make_device_ptrs(2, 1, 4, (0,))
+    spec = FSLoadStoreSpec(_keys(2))
+    try:
+        if is_store:
+            worker.submit_store(1, ptrs, spec)
+        else:
+            worker.submit_load(1, spec, ptrs)
+
+        assert worker.get_finished() == []
+        clock.perf_counter.return_value = 9.0
+        release_first.set()
+        if is_store:
+            worker.make_compute_wait({1})
+        else:
+            worker.wait({1})
+
+        clock.perf_counter.return_value = 100.0
+        [result] = worker.get_finished()
+        assert result.success
+        assert result.transfer_time == 7.0
+        assert worker.get_finished() == []
+    finally:
+        release_first.set()
+        worker.shutdown()
 
 
 def _load(worker: ThreadPoolFSWorker, path) -> None:
