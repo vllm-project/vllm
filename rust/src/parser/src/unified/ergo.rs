@@ -21,7 +21,8 @@
 //! even after a thinking-off prompt closed it; output grammars still exclude
 //! it there. Any other framing token the current channel does not expect stays
 //! text of that channel, except inside a call, where it makes the call
-//! malformed.
+//! malformed, and except `<ctrl2>` in content, which closes reasoning the
+//! model kept there and is dropped.
 //!
 //! A call body is one JSON object, `{"name":..,"arguments":{..}}`. The name is
 //! emitted as soon as its string closes, and the `arguments` object streams
@@ -355,6 +356,7 @@ fn parse_content_event(input: &mut ErgoInput<'_>) -> ModalResult<ErgoEvent> {
     alt((
         markers.function_start.value(ErgoEvent::CallStart),
         markers.reasoning_start.value(ErgoEvent::ReasoningStart),
+        markers.reasoning_end.value(ErgoEvent::ReasoningEnd),
         turn_end_event,
         safe_text_event,
     ))
@@ -383,7 +385,7 @@ fn safe_reasoning_event(input: &mut ErgoInput<'_>) -> ModalResult<ErgoEvent> {
     .map(|_| ErgoEvent::Reasoning)
 }
 
-/// Parse safe text before the next call, reasoning block, or the turn end.
+/// Parse safe text before the next call, reasoning marker, or the turn end.
 fn safe_text_event(input: &mut ErgoInput<'_>) -> ModalResult<ErgoEvent> {
     let markers = input.markers();
     safe_text_len_mul(
@@ -391,6 +393,7 @@ fn safe_text_event(input: &mut ErgoInput<'_>) -> ModalResult<ErgoEvent> {
         &[
             &markers.function_start,
             &markers.reasoning_start,
+            &markers.reasoning_end,
             &markers.interaction_end,
             &markers.eos,
         ],

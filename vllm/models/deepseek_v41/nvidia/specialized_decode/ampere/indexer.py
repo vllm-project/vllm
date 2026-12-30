@@ -102,12 +102,10 @@ _ampere_all_gather: "AmpereAllGather | None" = None
 
 def init_ampere_all_gather(vllm_config: VllmConfig) -> None:
     """Build the Lamport all-gather of the row-sharded decode top-k.
-    Collective over the TP group; the model calls it where it builds the SM80
-    boundaries' all-reduce, whose conditions (TP 2, 4 or 8 with full peer
-    access) it needs."""
+    Collective over the TP group; it needs TP 2, 4 or 8 with full peer
+    access."""
     global _ampere_all_gather
-    from .all_gather import AmpereAllGather
-    from .all_reduce import MAX_ROWS
+    from .all_gather import MAX_ROWS, AmpereAllGather
 
     group = get_tp_group()
     # int32 indices; a rank's share of at most MAX_ROWS rows.
