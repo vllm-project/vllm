@@ -2451,17 +2451,11 @@ def initialize_model_parallel(
     assert _PCP is None, "prefill context parallel group is already initialized"
     _PCP = init_group("pcp", pcp_ranks, prefill_context_model_parallel_size)
     global _TP_PCP
-    if (
-        prefill_context_model_parallel_size > 1
-        and config.model_config is not None
-        and config.model_config.hf_text_config.model_type == "glm5_next_text"
-    ):
+    if config.recurrent_tp_size > tp:
         _TP_PCP = (
             _PCP
             if tp == 1
-            else init_group(
-                "tp_pcp", tp_ranks, tp * prefill_context_model_parallel_size
-            )
+            else init_group("tp_pcp", tp_ranks, config.recurrent_tp_size)
         )
 
     # Build the pipeline model-parallel groups.

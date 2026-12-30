@@ -14,12 +14,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
     share_mtp_topk_indices: bool = False
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        # GLM draft capture cannot replay the rank-local PCP inputs yet.
-        if (
-            self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-            and self.vllm_config.model_config.hf_text_config.model_type
-            == "glm5_next_text"
-        ):
+        if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
         super().init_cudagraph_manager(cudagraph_mode)
 

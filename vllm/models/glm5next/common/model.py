@@ -1327,19 +1327,14 @@ class Glm5NextForCausalLM(
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
-        parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
-        tp_size = (
-            parallel_config.tensor_parallel_size
-            * parallel_config.prefill_context_parallel_size
-        )
         num_spec = (
             vllm_config.speculative_config.num_speculative_tokens
             if vllm_config.speculative_config
             else 0
         )
         return MambaStateShapeCalculator.kda_state_shape(
-            tp_size,
+            vllm_config.recurrent_tp_size,
             hf_config.linear_num_heads,
             hf_config.linear_head_dim,
             conv_kernel_size=hf_config.linear_conv_kernel_dim,

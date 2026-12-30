@@ -662,6 +662,18 @@ class VllmConfig:
         return factors
 
     @property
+    def recurrent_tp_size(self) -> int:
+        """Number of shards for recurrent weights and state within one stage."""
+        pc = self.parallel_config
+        if (
+            pc.prefill_context_parallel_size > 1
+            and self.model_config is not None
+            and self.model_config.hf_text_config.model_type == "glm5_next_text"
+        ):
+            return pc.tensor_parallel_size * pc.prefill_context_parallel_size
+        return pc.tensor_parallel_size
+
+    @property
     def is_mm_encoder_only(self) -> bool:
         mm_config = (
             self.model_config.multimodal_config

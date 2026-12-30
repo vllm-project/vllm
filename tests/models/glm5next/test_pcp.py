@@ -65,6 +65,7 @@ def hybrid_config(request):
         linear_num_heads=8,
         linear_head_dim=16,
         index_kpool=4,
+        num_nextn_predict_layers=1,
     )
     config = create_test_vllm_config(
         Glm5NextConfig(
@@ -121,6 +122,22 @@ def test_glm5next_pcp_rejects_adaptive_verification(hybrid_config):
     hybrid_config.speculative_config.enable_adaptive_verification = True
     with pytest.raises(NotImplementedError, match="adaptive verification"):
         Glm5NextModelConfig.verify_and_update_config(hybrid_config)
+
+
+def test_glm5next_pcp_disables_only_draft_graphs(hybrid_config):
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=3,
+        target_model_config=hybrid_config.model_config,
+        target_parallel_config=hybrid_config.parallel_config,
+    )
+    hybrid_config.speculative_config = spec
+    hybrid_config.compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.PIECEWISE
+    )
+    Glm5NextModelConfig.verify_and_update_config(hybrid_config)
+    assert spec.enforce_eager
+    assert hybrid_config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
 
 
 def test_hybrid_pcp_shards_state_within_each_stage(hybrid_config):

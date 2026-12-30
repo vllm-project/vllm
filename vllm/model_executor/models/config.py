@@ -297,6 +297,9 @@ class Glm5NextModelConfig(VerifyAndUpdateConfig):
                 raise NotImplementedError(
                     "GLM-5.3-Flash PCP does not support adaptive verification."
                 )
+            if spec is not None and spec.method == "mtp":
+                # Draft graphs cannot replay rank-local PCP inputs.
+                spec.enforce_eager = True
             compilation = vllm_config.compilation_config
             mode = compilation.cudagraph_mode
             # TODO(qcs): Support FULL graphs with local queries and global KDA state.
