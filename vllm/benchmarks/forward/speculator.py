@@ -5,6 +5,7 @@
 import numpy as np
 import torch
 
+from vllm.distributed.parallel_state import get_dp_group
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 from vllm.v1.worker.workspace import use_workspace_lane
@@ -37,21 +38,21 @@ class DraftBench:
         self.num_rejected = torch.zeros_like(self.num_sampled)
         # Fixed valid bonus token, independent of the timed target sampling.
         self.last_sampled = torch.zeros_like(runner.req_states.last_sampled_tokens)
-        self.dp_sync_state = (
-            DPSyncState(
-                num_tokens_across_dp=torch.full(
-                    (runner.dp_size,),
-                    input_batch.num_tokens_after_padding,
-                    dtype=torch.int32,
-                ),
+        self.dp_sync_state = None
+        if runner.dp_size > 1:
+            # Per-rank token counts and the fullest rank's requests, as serving's
+            # target dispatch agrees on them.
+            counts = torch.zeros(2, runner.dp_size, dtype=torch.int32)
+            counts[0, runner.dp_rank] = input_batch.num_tokens_after_padding
+            counts[1, runner.dp_rank] = self.batch.num_reqs
+            get_dp_group().cpu_all_reduce_(counts)
+            self.dp_sync_state = DPSyncState(
+                num_tokens_across_dp=counts[0],
                 uniform_token_count=None,
                 max_query_len=None,
                 eager=True,
-                num_reqs=self.batch.num_reqs,
+                num_reqs=int(counts[1].max()),
             )
-            if runner.dp_size > 1
-            else None
-        )
 
     def propose(self, output):
         runner = self.runner
