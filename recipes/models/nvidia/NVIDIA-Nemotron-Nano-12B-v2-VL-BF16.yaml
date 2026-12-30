@@ -22,8 +22,7 @@ model:
   context_length: 131072
   base_args:
     - "--trust-remote-code"
-  base_env:
-    VLLM_VIDEO_LOADER_BACKEND: "opencv"
+  base_env: {}
 
 features:
   video_compression:
@@ -99,7 +98,6 @@ guide: |
   ## Launch command
 
   ```bash
-  export VLLM_VIDEO_LOADER_BACKEND=opencv
   export CHECKPOINT_PATH="nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
   export CUDA_VISIBLE_DEVICES=0
 
@@ -158,7 +156,6 @@ guide: |
 
   ## Troubleshooting
 
-  - Set `VLLM_VIDEO_LOADER_BACKEND=opencv` (required for video inputs).
   - OOM: lower `--max-model-len` or increase `--video-pruning-rate`.
 
   ## References
