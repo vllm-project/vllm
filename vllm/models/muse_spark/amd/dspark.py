@@ -16,7 +16,7 @@ from vllm.model_executor.layers.linear import LinearBase, ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     lm_head_padding_size,
-    lm_head_quant_method,
+    lm_head_quant_config,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
@@ -57,12 +57,6 @@ class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config, prefix)
-        # The draft stream stays replicated even when the target runs SP.
-        if getattr(self, "is_sequence_parallel", False):
-            self.is_sequence_parallel = False
-            self.is_sequence_parallel_input = False
-            self.self_attn.is_sequence_parallel_output = False
-            self.self_attn.o_proj.reduce_results = True
         config = vllm_config.model_config.hf_config
         self.self_attn.causal = True
         if (self.self_attn.rotary_emb is not None) != config.use_rope:
@@ -197,13 +191,12 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
             config.draft_vocab_size,
             config.markov_rank,
             prefix=maybe_prefix(prefix, "markov_head"),
-            quant_config=self.quant_config,
             # The Markov head is a second vocabulary head; quantize it like the
             # lm_head.
-            quant_method=(
-                None
+            quant_config=(
+                self.quant_config
                 if head_quantization is None
-                else lm_head_quant_method(head_quantization)
+                else lm_head_quant_config(head_quantization)
             ),
         )
         self.confidence_head: DSparkConfidenceHead | None = None
@@ -369,10 +362,10 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
                 else lm_head_padding_size(get_tensor_model_parallel_world_size())
             ),
             prefix=maybe_prefix(prefix, "lm_head"),
-            quant_method=(
+            quant_config=(
                 None
                 if lm_head_quantization is None
-                else lm_head_quant_method(lm_head_quantization)
+                else lm_head_quant_config(lm_head_quantization)
             ),
         )
         self.logits_processor = LogitsProcessor(self.config.draft_vocab_size)
@@ -466,6 +459,3 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         if hasattr(self, "sample_sequential"):
             # The fused rounds sample in draft ids, so they need d2t = 0.
             self.d2t_is_identity = not self.draft_id_to_target_id.any().item()
-
-
-EntryClass = MuseSparkDSparkForCausalLM

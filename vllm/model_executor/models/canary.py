@@ -440,7 +440,6 @@ class CanaryForConditionalGeneration(
 
     supported_languages = CANARY_SUPPORTED_LANGS
     supports_transcription_only = True
-    skip_warmup_audio_preprocessing = True
     # TODO: canary-1b-v2 handles long-form audio with dynamic chunking in NeMo;
     # confirm the right per-chunk limit for vLLM's chunker.
     max_audio_clip_s: ClassVar[int] = 40

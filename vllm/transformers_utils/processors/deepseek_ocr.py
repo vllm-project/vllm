@@ -213,6 +213,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
         prompt: str,
         images: list[Image.Image],
         crop_mode: bool = CROP_MODE,
+        do_normalize: bool = True,
     ):
         """Args:
             prompt (str): the formatted prompt;
@@ -247,6 +248,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
             bos=True,
             eos=True,
             cropping=crop_mode,
+            do_normalize=do_normalize,
         )
 
         prepare = BatchFeature(
@@ -268,12 +270,20 @@ class DeepseekOCRProcessor(ProcessorMixin):
         prompt: str,
         images: list[Image.Image],
         crop_mode: bool = CROP_MODE,
+        do_rescale: bool = True,
+        do_normalize: bool = True,
         **kwargs,
     ):
+        if do_rescale != do_normalize:
+            raise ValueError(
+                "DeepSeek-OCR requires do_rescale and do_normalize to have the "
+                "same value"
+            )
         prepare = self.process_one(
             prompt=prompt,
             images=images,
             crop_mode=crop_mode,
+            do_normalize=do_normalize,
         )
 
         return prepare
@@ -303,8 +313,10 @@ class DeepseekOCRProcessor(ProcessorMixin):
         bos: bool = True,
         eos: bool = True,
         cropping: bool = True,
+        do_normalize: bool = True,
     ):
         """Tokenize text with <image> tags."""
+        image_transform = self.image_transform if do_normalize else T.PILToTensor()
         num_image_tags = conversation.count(self.image_token)
         if num_image_tags != len(images):
             raise ValueError(
@@ -340,9 +352,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
 
             image_shapes.append(image.size)
 
-            page_tensor = self.image_transform(
-                self._prepare_global_view(image, cropping)
-            )
+            page_tensor = image_transform(self._prepare_global_view(image, cropping))
             if pixel_values is None:
                 pixel_values = page_tensor.new_empty((len(images), *page_tensor.shape))
             pixel_values[page_index].view_as(page_tensor).copy_(page_tensor)
@@ -353,7 +363,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 for tile in _iter_crops(
                     image, self.image_size, num_width_tiles, num_height_tiles
                 ):
-                    tile_tensor = self.image_transform(tile)
+                    tile_tensor = image_transform(tile)
                     if images_crop is None:
                         images_crop = tile_tensor.new_empty(
                             (num_crops, *tile_tensor.shape)
@@ -441,7 +451,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
         if pixel_values is None:
             pixel_values = torch.zeros((0, 3, self.base_size, self.base_size))
         if images_crop is None:
-            images_crop = torch.zeros((0, 3, self.image_size, self.image_size))
+            images_crop = pixel_values.new_zeros(
+                (0, 3, self.image_size, self.image_size)
+            )
         images_spatial_crop = torch.tensor(crop_grids, dtype=torch.long).reshape(-1, 2)
 
         input_ids = input_ids.unsqueeze(0)

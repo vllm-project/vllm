@@ -16,7 +16,7 @@ pub(crate) mod marker;
 pub(crate) mod recursion;
 
 pub use marker::{
-    Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, SpecialToken,
+    Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, MarkerToken,
     attributed_with_markers,
 };
 
@@ -74,7 +74,7 @@ pub(crate) enum Scan {
 ///
 /// Candidates come from the stream ([`MarkerStream::next_candidate`]): text
 /// occurrences for plain markers, visible anchors for markers guarded by a
-/// special token. Each candidate is decided by probing the marker's own parser
+/// marker token. Each candidate is decided by probing the marker's own parser
 /// on a cloned cursor, so the scanner and the consuming `alt` branch can never
 /// disagree; a rejected candidate (an ordinary lookalike) is skipped and the
 /// scan continues.
@@ -104,6 +104,24 @@ pub(crate) fn scan_markers<'i, I: MarkerStream<'i>, M: MarkerLike>(
     Ok(Scan::Clear(start + input.eof_offset()))
 }
 
+/// Match any of `markers` at the cursor without consuming it.
+///
+/// Markers are tried in order like an `alt` over them: the first that matches
+/// or needs more input decides, and an empty list never matches.
+pub fn peek_markers<'i, I: MarkerStream<'i>, M: MarkerLike>(
+    input: &I,
+    markers: &[M],
+) -> ModalResult<()> {
+    for marker in markers {
+        match marker.as_marker().parse_next(&mut input.clone()) {
+            Ok(_) => return Ok(()),
+            Err(ErrMode::Backtrack(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ErrMode::Backtrack(ContextError::new()))
+}
+
 /// Parse a safe text run before the next marker.
 /// This is the single-marker variant of [`safe_text_len_mul`].
 ///
@@ -119,7 +137,7 @@ pub fn safe_text_len<'i, I: MarkerStream<'i>, M: MarkerLike>(
 /// This is the multi-marker variant of [`safe_text_len`].
 ///
 /// Text that may still grow into a marker is held back: a partial spelling at
-/// the end of the input for plain markers, and only a genuine special token's
+/// the end of the input for plain markers, and only a genuine marker token's
 /// incomplete marker for guarded ones.
 ///
 /// Returns the text length in bytes, and advances the input. Fails with
@@ -482,6 +500,8 @@ pub fn incomplete<T>() -> ModalResult<T> {
 #[cfg(test)]
 mod tests {
 
+    use std::assert_matches;
+
     use expect_test::expect;
     use winnow::Parser;
     use winnow::error::ErrMode;
@@ -545,7 +565,7 @@ mod tests {
 
         let error = safe_text_len(&mut input, "<tool_call>").unwrap_err();
 
-        assert!(matches!(error, ErrMode::Incomplete(_)));
+        assert_matches!(error, ErrMode::Incomplete(_));
     }
 
     #[test]
@@ -555,7 +575,7 @@ mod tests {
 
         let error = safe_text_len(&mut input, "<tool_call>").unwrap_err();
 
-        assert!(matches!(error, ErrMode::Backtrack(_)));
+        assert_matches!(error, ErrMode::Backtrack(_));
         assert_eq!(input.offset_from(&checkpoint), 0);
     }
 
@@ -602,7 +622,7 @@ mod tests {
         let error =
             safe_text_len_mul(&mut input, &["<|tool_call>", "<|channel>thought\n"]).unwrap_err();
 
-        assert!(matches!(error, ErrMode::Incomplete(_)));
+        assert_matches!(error, ErrMode::Incomplete(_));
     }
 
     #[test]
@@ -628,7 +648,7 @@ mod tests {
             .parse_next(&mut input)
             .unwrap_err();
 
-        assert!(matches!(error, ErrMode::Incomplete(_)));
+        assert_matches!(error, ErrMode::Incomplete(_));
         assert_eq!(state.scan_start, "body".len());
 
         let mut input = Partial::new("body</tool_call>tail");
@@ -661,7 +681,7 @@ mod tests {
             .parse_next(&mut input)
             .unwrap_err();
 
-        assert!(matches!(error, ErrMode::Incomplete(_)));
+        assert_matches!(error, ErrMode::Incomplete(_));
         assert_eq!(state.scan_start, 1024);
     }
 
@@ -673,7 +693,7 @@ mod tests {
 
         let error = take_until_marker(marker, &mut state).parse_next(&mut input).unwrap_err();
 
-        assert!(matches!(error, ErrMode::Incomplete(_)));
+        assert_matches!(error, ErrMode::Incomplete(_));
         assert_eq!(state.scan_start, "prefix ".len());
         assert!("prefix <｜DSML｜fun".is_char_boundary(state.scan_start));
 
@@ -704,7 +724,7 @@ mod tests {
 
         let error = take_until_marker("ababa", &mut state).parse_next(&mut input).unwrap_err();
 
-        assert!(matches!(error, ErrMode::Incomplete(_)));
+        assert_matches!(error, ErrMode::Incomplete(_));
         assert_eq!(state.scan_start, 2);
 
         let mut input = Partial::new("xxababa!");
@@ -859,7 +879,7 @@ mod tests {
 
         let error = take_json_string(&mut input, &mut state).unwrap_err();
 
-        assert!(matches!(error, ErrMode::Incomplete(_)));
+        assert_matches!(error, ErrMode::Incomplete(_));
         assert_eq!(input.offset_from(&checkpoint), 0);
         assert_eq!(state.scanned_len, r#""{\"data\":\"partial"#.len());
 
@@ -877,7 +897,7 @@ mod tests {
 
         let error = take_json_string(&mut input, &mut state).unwrap_err();
 
-        assert!(matches!(error, ErrMode::Incomplete(_)));
+        assert_matches!(error, ErrMode::Incomplete(_));
         assert!(state.escape);
 
         let mut input = Partial::new(r#""abc\"def" tail"#);
@@ -919,7 +939,7 @@ mod tests {
 
         let error = json_str(&mut input).unwrap_err();
 
-        assert!(matches!(error, ErrMode::Incomplete(_)));
+        assert_matches!(error, ErrMode::Incomplete(_));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import shutil
 
 import pytest
 import torch
@@ -75,7 +76,13 @@ def test_converted_model_with_modules_to_save(
 def test_native_classification_model_with_modules_to_save(
     vllm_runner,
     skywork_qwen3_reward_lora_files: str,
+    tmp_path,
 ) -> None:
+    adapter_dir = shutil.copytree(skywork_qwen3_reward_lora_files, tmp_path / "adapter")
+    config_path = adapter_dir / "adapter_config.json"
+    config = json.loads(config_path.read_text())
+    config["modules_to_save"].append("pre_classifier")
+    config_path.write_text(json.dumps(config))
     prompt = "Which response is more helpful and correct?"
     with vllm_runner(
         NATIVE_MODEL_NAME,
@@ -91,7 +98,7 @@ def test_native_classification_model_with_modules_to_save(
         actual = _classify_logits(
             runner.llm,
             [prompt],
-            LoRARequest("native", 1, skywork_qwen3_reward_lora_files),
+            LoRARequest("native", 1, str(adapter_dir)),
         )[0]
 
         torch.testing.assert_close(
