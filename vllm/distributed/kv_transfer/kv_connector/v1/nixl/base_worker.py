@@ -796,7 +796,7 @@ class NixlBaseConnectorWorker:
         )
         self.transfer_tp_rank = self.pcp_rank if self.pcp_dcp_sharded else self.tp_rank
 
-        # MLA is either fully replicated or fully sharded across transfer ranks.
+        # DCP groups are contiguous transfer ranks.
         self.dcp_rank = self.transfer_tp_rank % self.dcp_size
 
         self.num_blocks = kv_cache_config.num_blocks
