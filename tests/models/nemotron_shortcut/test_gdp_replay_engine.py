@@ -93,6 +93,7 @@ def _turns(
     prefix_caching: bool,
     prompts: list[list[int]] | None = None,
     prefix_match_unit: int | None = None,
+    ssm_dtype: str = "auto",
 ):
     """The four requests, greedy and one after the other (so each finds the
     earlier ones' blocks cached), with their outputs, prompts and cached
@@ -116,6 +117,8 @@ def _turns(
         enable_prefix_caching=prefix_caching,
         prefix_match_unit=prefix_match_unit,
         use_replayssm=True,
+        mamba_ssm_cache_dtype=ssm_dtype,
+        moe_backend="triton",
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
         limit_mm_per_prompt={"image": 0, "video": 0},
     ) as vllm:
@@ -160,10 +163,12 @@ def _turns(
 
 
 @pytest.mark.parametrize(
-    "prefix_match_unit", [None, MATCH_UNIT], ids=["block", "match_unit"]
+    "prefix_match_unit,ssm_dtype",
+    [(None, "float16"), (MATCH_UNIT, "auto")],
+    ids=["block", "match_unit"],
 )
 def test_later_requests_prefill_from_the_states_the_first_saved(
-    tmp_path, monkeypatch, prefix_match_unit: int | None
+    tmp_path, monkeypatch, prefix_match_unit: int | None, ssm_dtype: str
 ) -> None:
     pytest.importorskip("flashinfer.gdp_conv_replay_decode")
     # The skip check above initialized CUDA in this process.
@@ -199,7 +204,7 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     save_checkpoint_config(tmp_path, text, image_token_id=VOCAB - 1)
 
     cached_turns, prompts, cached, block_size, launches = _turns(
-        tmp_path, True, prefix_match_unit=prefix_match_unit
+        tmp_path, True, prefix_match_unit=prefix_match_unit, ssm_dtype=ssm_dtype
     )
     # Start-up's warmup steps compiled the plan, the migration and the publish and
     # captured the materialize launch; serving compiled nothing more.
@@ -209,7 +214,9 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     assert served == launches[0], launches
     # The same prompts: a greedy flip in the first turn must not change what
     # the later requests are compared on.
-    baseline, _, uncached, _, launches = _turns(tmp_path, False, prompts)
+    baseline, _, uncached, _, launches = _turns(
+        tmp_path, False, prompts, ssm_dtype=ssm_dtype
+    )
     # Without prefix caching the runner only commits after sampling.
     (names, capture_failed), served = launches
     assert set(names) == {"commit", "plan"} and not capture_failed, launches

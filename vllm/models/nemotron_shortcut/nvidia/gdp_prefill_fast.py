@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GDP prefill replay: FlashInfer's cuDNN GDP
-prefill without its per-call wrapper layers.
+"""GDP prefill replay: reuse the compiled cuDNN launch for dense and indexed state.
+
+The indexed path builds cuDNN's graph directly (gdp_series.py). Its pool
+is both initial and final state. Rebind the slot vector and pool on every
+launch, just like the dense path's inputs and outputs.
 
 `flashinfer.gdp_prefill.chunk_gated_delta_product` on a graph-cache hit goes
 through FlashInfer's wrapper (checks, graph key, buffer tuple, handle), cuDNN's
@@ -66,6 +69,7 @@ _ROLES = (
     "index_beta",
     "index_cu_seqlens",
     "index_o",
+    "index_state_indices",
     "index_initial_state",
     "index_final_state",
 )
@@ -84,9 +88,17 @@ def _layout(t):
     return None if t is None else (t.shape, t.stride(), t.dtype)
 
 
-def _flashinfer_call(
-    q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+def _run_prefill(
+    q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output, slots
 ):
+    if slots is not None:
+        from .gdp_series import gdp_prefill_indexed
+
+        gdp_prefill_indexed(
+            q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output, slots
+        )
+        return output, initial_state
+
     from flashinfer.gdp_prefill import chunk_gated_delta_product
 
     return chunk_gated_delta_product(
@@ -104,8 +116,10 @@ def _flashinfer_call(
     )
 
 
-def _record(q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output):
-    """Run the FlashInfer call while recording its final DSL call; return the
+def _record(
+    q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output, slots
+):
+    """Run the prefill call while recording its final DSL call; return the
     call's result and the replay, or None for a call that ran its cuDNN plan
     for the first time (the layout is recorded on its next call). A call the
     replay cannot map raises. Only this thread's call is recorded; every
@@ -202,8 +216,17 @@ def _record(q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
         # Needed: only cuDNN's compiled plan sees the final launch's arguments.
         FrostLaPlan.execute = execute
         try:
-            result = _flashinfer_call(
-                q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+            result = _run_prefill(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                num_householder,
+                initial_state,
+                cu_seqlens,
+                output,
+                slots,
             )
         finally:
             window["open"] = False
@@ -240,8 +263,8 @@ def _map(rec: dict) -> _Replay | None:
             if role is None:
                 raise RuntimeError(
                     "GDP prefill replay: the cuDNN launch reads an operand the "
-                    "replay does not pass (such as a_log, dt_bias, state "
-                    "indices or checkpoints)"
+                    "replay does not pass (such as a_log, dt_bias, or "
+                    "checkpoints)"
                 )
             slots.append((pos, role))
             found.add(role)
@@ -265,7 +288,11 @@ def gdp_prefill(
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     output: torch.Tensor | None = None,
+    *,
+    slots: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if slots is not None and output is None:
+        raise ValueError("Indexed prefill requires an output buffer")
     device = q.device
     stream = torch._C._cuda_getCurrentRawStream(device.index)
     # The device as well as the stream: every device's default stream is 0.
@@ -281,6 +308,7 @@ def gdp_prefill(
         _layout(cu_seqlens),
         _layout(initial_state),
         _layout(output),
+        _layout(slots),
     )
     replay = _REPLAYS.get(key)
     if replay is not None:
@@ -290,13 +318,17 @@ def gdp_prefill(
         v_dim = v.shape[2]
         if output is None:
             output = torch.empty(total, num_heads, v_dim, dtype=q.dtype, device=device)
-        final_state = torch.empty(
-            cu_seqlens.shape[0] - 1,
-            num_heads,
-            v_dim,
-            head_dim,
-            dtype=initial_state.dtype,
-            device=device,
+        final_state = (
+            initial_state
+            if slots is not None
+            else torch.empty(
+                cu_seqlens.shape[0] - 1,
+                num_heads,
+                v_dim,
+                head_dim,
+                dtype=initial_state.dtype,
+                device=device,
+            )
         )
         operands = (
             q,
@@ -306,6 +338,7 @@ def gdp_prefill(
             beta,
             cu_seqlens,
             output,
+            slots,
             initial_state,
             final_state,
         )
@@ -320,7 +353,7 @@ def gdp_prefill(
     if key in _SEEN and not torch.cuda.is_current_stream_capturing():
         # The layout's second call (its first built cuDNN's graph and plan).
         result, replay = _record(
-            q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+            q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output, slots
         )
         if replay is None:
             STATS["fresh_plan"] += 1
@@ -334,6 +367,6 @@ def gdp_prefill(
     if len(_SEEN) >= _MAX_LAYOUTS:
         _SEEN.clear()
     _SEEN.add(key)
-    return _flashinfer_call(
-        q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+    return _run_prefill(
+        q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output, slots
     )

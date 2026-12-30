@@ -1520,7 +1520,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         if out is None:
             out = query.new_empty((num_tokens, self.num_heads, self.head_dim))
-        gdp_series.gdp_prefill_indexed(
+        gdp_prefill_fast.gdp_prefill(
             query,
             key.flatten(0, 1),
             value.flatten(0, 1),
@@ -1530,7 +1530,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             page.checkpoint,
             query_start_loc,
             out,
-            slots,
+            slots=slots,
         )
         return out
 

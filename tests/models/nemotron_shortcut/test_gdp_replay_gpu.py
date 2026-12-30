@@ -330,8 +330,8 @@ def test_indexed_prefill_overwrites_only_live_slots(forward_context, dtype):
     """A reused slot must ignore its old state. A resumed slot must read it."""
     from flashinfer.gdp_prefill import chunk_gated_delta_product
 
+    from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast
     from vllm.models.nemotron_shortcut.nvidia.gdp_replay import prefill_gates
-    from vllm.models.nemotron_shortcut.nvidia.gdp_series import gdp_prefill_indexed
 
     torch.manual_seed(0)
     h, n, t = HEADS, 3, 73
@@ -377,10 +377,22 @@ def test_indexed_prefill_overwrites_only_live_slots(forward_context, dtype):
         use_qk_l2norm_in_kernel=False,
         backend="cudnn",
     )
-    gdp_prefill_indexed(q, k, v, g, beta, n, pool, cu, out, indices)
-    before[slots, 1:] = final
-    torch.testing.assert_close(out, ref, rtol=0, atol=0)
-    torch.testing.assert_close(raw, before, rtol=0, atol=0)
+    # Build, record, then reuse the launch with a new pool and different
+    # indices. A stale pointer would write the first batch's state.
+    fast = gdp_prefill_fast.STATS["fast"]
+    for shift in (0, 1, 2):
+        live = raw.roll(shift, 0)
+        live_slots = indices + shift
+        _, result = gdp_prefill_fast.gdp_prefill(
+            q, k, v, g, beta, n, live[:, 1:], cu, out, slots=live_slots
+        )
+        assert result.data_ptr() == live[:, 1:].data_ptr()
+        expected = before.roll(shift, 0)
+        expected[live_slots, 1:] = final
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        torch.testing.assert_close(live, expected, rtol=0, atol=0)
+        out.fill_(float("nan"))
+    assert gdp_prefill_fast.STATS["fast"] > fast
 
 
 def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
