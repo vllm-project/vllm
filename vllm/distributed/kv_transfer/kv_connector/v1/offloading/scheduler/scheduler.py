@@ -1140,7 +1140,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if self._chunks_being_loaded:
             num_cached_tokens = num_computed_tokens + num_hit_tokens
             for group_config, group_state, start_chunk_idx in self._load_ranges(
-                req_status, num_cached_tokens
+                req_status.group_states,
+                req_status.req.num_tokens,
+                num_cached_tokens,
+                req_status.num_locally_computed_tokens,
             ):
                 num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
                 offload_keys = group_state.offload_keys[start_chunk_idx:num_chunks]
@@ -1959,7 +1962,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         return bool(self._full_attention_groups) or any(
             start_chunk_idx < cdiv(num_cached_tokens, group_config.tokens_per_chunk)
             for group_config, _, start_chunk_idx in self._load_ranges(
-                req_status, num_cached_tokens
+                req_status.group_states,
+                req_status.req.num_tokens,
+                num_cached_tokens,
+                req_status.num_locally_computed_tokens,
             )
         )
 
