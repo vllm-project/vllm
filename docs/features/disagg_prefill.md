@@ -199,11 +199,6 @@ The figure below shows how the worker connector works with the attention module 
 
 ![Disaggregated prefilling workflow](../assets/features/disagg_prefill/workflow.png)
 
-Report synchronous load failures in the same forward pass via
-`get_block_ids_with_load_errors()`, even without a new external hit. Return
-block IDs for a single KV cache group and `(group_id, block_id)` pairs for
-multiple groups, for example `{(0, 3), (1, 8)}`.
-
 ## Third-party contributions
 
 Disaggregated prefilling is highly related to infrastructure, so vLLM relies on third-party connectors for production-level disaggregated prefilling (and vLLM team will actively review and merge new PRs for third-party connectors).
