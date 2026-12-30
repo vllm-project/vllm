@@ -1365,6 +1365,8 @@ def _add_pending_partial_tail_request(
     The CoW block holding the tail is block 7, which the core deliberately keeps
     out of the request's block table.
     """
+    scheduler._store_group_ids = (0, 1)
+    block_ids = (*block_ids, [])
     request = SimpleNamespace(
         all_token_ids=list(range(num_tokens)),
         block_hashes=block_hashes,
@@ -1421,7 +1423,7 @@ def test_pending_partial_tail_emits_offload_only_reqmeta():
     assert req_meta.token_len_chunk == 0
     assert req_meta.boundary_puts == [(1, 7, 12)]
     assert req_meta.num_prompt_tokens == 13
-    assert req_meta.block_ids == ([0],)
+    assert req_meta.block_ids == ([0], [])
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
     assert scheduler._pinned_saves[store_job_id][0] == ([], [7])
@@ -1708,24 +1710,25 @@ def test_decode_boundary_state_offload_dropped_unclaimed():
 
 
 def _register_offload_request(scheduler, *, prefill_end_tokens, num_prompt_tokens):
+    scheduler._store_group_ids = tuple(scheduler._store_group_id_by_kv_cache_group_id)
     request = SimpleNamespace(
         all_token_ids=list(range(64)),
         block_hashes=[bytes([i]) for i in range(16)],
         num_output_placeholders=0,
         num_prompt_tokens=num_prompt_tokens,
     )
-    scheduler._unfinished_requests["req-0"] = (request, ([0],))
+    scheduler._unfinished_requests["req-0"] = (request, ([0], []))
     scheduler._request_trackers["req-0"] = RequestTracker(
         req_id="req-0",
         token_len=prefill_end_tokens,
-        allocated_block_ids=([0],),
+        allocated_block_ids=([0], []),
         num_saved_tokens=prefill_end_tokens,
         token_ids=list(range(prefill_end_tokens)),
         prefill_end_tokens=prefill_end_tokens,
     )
 
 
-def _make_offload_only_output(entries, block_ids=([0],)):
+def _make_offload_only_output(entries, block_ids=([0], [])):
     return SimpleNamespace(
         finished_req_ids=set(),
         preempted_req_ids=set(),
@@ -1780,9 +1783,9 @@ def test_resumed_prefill_claims_boundaries_past_prompt_length():
 def test_boundary_state_job_pins_exact_blocks_once():
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
     _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
-    scheduler._request_trackers["req-0"].allocated_block_ids = ([7],)
+    scheduler._request_trackers["req-0"].allocated_block_ids = ([7], [])
     out = _make_offload_only_output(
-        [(1, 7, 16), (1, 8, 32), (1, 9, 48)], block_ids=([7],)
+        [(1, 7, 16), (1, 8, 32), (1, 9, 48)], block_ids=([7], [])
     )
 
     meta = scheduler.build_connector_meta(out)

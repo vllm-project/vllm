@@ -608,15 +608,9 @@ class MooncakeStoreScheduler:
         by_group: list[dict[int, None]] = [
             {} for _ in self.kv_cache_config.kv_cache_groups
         ]
-        kv_cache_group_ids = {
-            store_group_id: group_id
-            for group_id, store_group_id in (
-                self._store_group_id_by_kv_cache_group_id.items()
-            )
-        }
         for store_group_id, block_id in blocks:
             assert block_id != NULL_BLOCK_ID, "A null block cannot be stored"
-            by_group[kv_cache_group_ids[store_group_id]][block_id] = None
+            by_group[self._store_group_ids[store_group_id]][block_id] = None
         block_ids = tuple(list(ids) for ids in by_group)
         if not any(block_ids):
             return
