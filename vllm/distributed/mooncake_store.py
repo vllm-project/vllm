@@ -64,7 +64,7 @@ class MooncakeStoreConfig:
 
     @classmethod
     def from_file(cls, file_path: str) -> Self:
-        with open(file_path) as file:
+        with open(file_path, encoding="utf-8") as file:
             config = json.load(file)
         return cls(
             metadata_server=config.get("metadata_server", ""),
