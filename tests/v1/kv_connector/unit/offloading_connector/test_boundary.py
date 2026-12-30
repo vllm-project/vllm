@@ -16,12 +16,13 @@ from tests.v1.kv_connector.unit.utils import as_single_stage, create_request
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.boundary import (  # noqa: E501
     collect_finished_decode_states,
+    resolve_cached_decode_states,
 )
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -122,7 +123,7 @@ def test_collect_finished_decode_states_uses_common_grid_384_768():
     )
 
     states = collect_finished_decode_states(
-        config, _req_status(config, request), block_ids
+        config, _req_status(config, request), block_ids, lambda *_: None
     )
     assert states == [(1, 42, 2304)]
     assert all(boundary != 2688 for _, _, boundary in states)
@@ -152,7 +153,7 @@ def test_collect_finished_decode_states_equal_block_sizes():
     block_ids = ([list(range(10))], [0] * mamba_block_idx + [7])
 
     states = collect_finished_decode_states(
-        config, _req_status(config, request), block_ids
+        config, _req_status(config, request), block_ids, lambda *_: None
     )
     assert states == [(1, 7, 96)]
 
@@ -187,7 +188,8 @@ def test_collect_finished_decode_states_equal_block_sizes():
         (16, 16, 1, 48, 96, 0, 1),
     ],
 )
-def test_collect_finished_decode_states_matches_core_decode_resume_idx(
+@pytest.mark.parametrize("num_preemptions", [0, 1])
+def test_decode_state_sources_match_core_decode_resume_idx(
     attn_block_size: int,
     mamba_block_size: int,
     dcp: int,
@@ -195,8 +197,10 @@ def test_collect_finished_decode_states_matches_core_decode_resume_idx(
     computed_tokens: int,
     in_flight_tokens: int,
     num_speculative_tokens: int,
+    num_preemptions: int,
 ):
-    """The finish-time store picks the block Core keeps as its resume state."""
+    """The finish-time and preemption stores pick the block Core keeps as its
+    resume state."""
     config = _hybrid_scheduler_config(
         attn_block_size=attn_block_size,
         mamba_block_size=mamba_block_size,
@@ -214,6 +218,7 @@ def test_collect_finished_decode_states_matches_core_decode_resume_idx(
     )
     request.status = RequestStatus.FINISHED_STOPPED
     request.num_in_flight_tokens = in_flight_tokens
+    request.num_preemptions = num_preemptions
 
     # The Mamba group of a real Core manager, on the same common grid.
     num_mamba_blocks = cdiv(computed_tokens, mamba_block_size)
@@ -256,9 +261,21 @@ def test_collect_finished_decode_states_matches_core_decode_resume_idx(
         and blocks[core_idx].block_hash is not None
     )
     block_ids = ([], [block.block_id for block in blocks])
+    req_status = _req_status(config, request)
+
+    def cached_block_ids(block_hash, group_ids):
+        cached = block_pool.get_cached_block(block_hash, group_ids)
+        if not cached or any(map(block_pool.is_block_unmaterialized, cached)):
+            return None
+        return [block.block_id for block in cached]
+
     states = collect_finished_decode_states(
-        config, _req_status(config, request), block_ids
+        config, req_status, block_ids, cached_block_ids
     )
+    cached_states = resolve_cached_decode_states(
+        config, req_status, cached_block_ids, confirmed_tokens
+    )
+    assert cached_states == states
 
     if not cached_by_core:
         assert states == []
@@ -267,3 +284,24 @@ def test_collect_finished_decode_states_matches_core_decode_resume_idx(
     boundary = (core_idx + 1) * mamba_block_size
     assert boundary == round_down(confirmed_tokens, config.scheduler_block_size)
     assert states == [(1, blocks[core_idx].block_id, boundary)]
+
+
+@pytest.mark.cpu_test
+def test_recovered_decode_state_missing_from_core_cache():
+    """A cache miss must not fall back to the recovered request's block table."""
+    config = _hybrid_scheduler_config(attn_block_size=16, mamba_block_size=16, dcp=1)
+    request = create_request(num_tokens=48, block_size=config.tokens_per_hash)
+    _finish_request(
+        request, computed_tokens=107, tokens_per_hash=config.tokens_per_hash
+    )
+    request.status = RequestStatus.FINISHED_STOPPED
+    request.num_preemptions = 1
+    assert (
+        collect_finished_decode_states(
+            config,
+            _req_status(config, request),
+            ([], [1, 2, 3, 4, 5, 6]),
+            lambda *_: None,
+        )
+        == []
+    )

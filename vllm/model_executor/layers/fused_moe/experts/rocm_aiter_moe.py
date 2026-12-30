@@ -725,6 +725,12 @@ class AiterUnquantizedExperts(AiterExperts):
             and moe_config.in_dtype != torch.bfloat16
         ):
             return False, "kernel supports the SwiGLU clamp only with bf16"
+        # Off gfx950, AITER runs bf16 through CK, which rejects the clamp at
+        # the first forward.
+        from vllm.platforms.rocm import on_gfx950
+
+        if moe_config.swiglu_limit is not None and not on_gfx950():
+            return False, "kernel supports the SwiGLU clamp only on gfx950"
         return AiterExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )

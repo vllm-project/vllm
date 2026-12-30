@@ -196,7 +196,3 @@ def _extract_step_logprobs(request_output):
             return t, inner.token_ids
 
     return None, None
-
-
-def is_device_capability_below_90() -> bool:
-    return not current_platform.has_device_capability(90)

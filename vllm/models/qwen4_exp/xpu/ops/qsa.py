@@ -562,7 +562,7 @@ def _compress_qsa_groups_kernel(
         mask=valid_request,
         other=-1,
     )
-    valid_compressor_state_block = (compressor_state_block >= 0) & (
+    valid_compressor_state_block = (compressor_state_block > 0) & (
         compressor_state_block < num_compressor_state_blocks
     )
     valid_row = (

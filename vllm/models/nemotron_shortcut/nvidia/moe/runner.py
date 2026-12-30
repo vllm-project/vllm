@@ -36,6 +36,8 @@ from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     DispatchedTokens,
     combine_tokens,
     dispatch_tokens,
+    gather_dispatch,
+    quantize_for_dispatch,
     run_experts,
 )
 from vllm.platforms import current_platform
@@ -49,6 +51,8 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if TYPE_CHECKING:
     from typing import Literal, TypeAlias, overload
+
+    import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 
     _LayerNameType: TypeAlias = str | LayerName
 else:
@@ -72,6 +76,8 @@ class _Routed:
     tokens: DispatchedTokens | None = None
     # Whether the compute stream has yet to wait for that dispatch.
     dispatch_pending: bool = False
+    # Keep the compute stream's buffers alive until it waits for the gather.
+    quantized: tuple | None = None
 
 
 @dataclass
@@ -84,6 +90,7 @@ class _Combined:
     # Set while the side stream reduce-scatters it into `output`: it must live
     # until the compute stream waits for that.
     fused_output: torch.Tensor | None = None
+    dispatch_inputs: tuple | None = None
 
 
 class StagedDispatch(NamedTuple):
@@ -117,12 +124,27 @@ def _launch_on_side_stream(
     side = _side_streams.get(device)
     if side is None:
         side = _side_streams[device] = torch.cuda.Stream(device)
+    if side == current_stream():
+        result = launch()
+        done.record(side)
+        return result
     done.record(current_stream())
     side.wait_event(done)
     with torch.cuda.stream(side):
         result = launch()
     done.record(side)
     return result
+
+
+def _dispatch_quantizes(experts: "mk.FusedMoEExperts") -> bool:
+    """Whether the dispatch quantizes the tokens for `experts`: they take
+    quantized activations (NVFP4, FP8) and leave quantizing them to the
+    prepare step. BF16 experts take the tokens as they are, as do experts that
+    quantize their inputs themselves (`expects_unquantized_inputs`)."""
+    return (
+        experts.quant_config.quant_dtype is not None
+        and not experts.expects_unquantized_inputs
+    )
 
 
 def _capturing_graph_piece() -> bool:
@@ -147,6 +169,7 @@ class NemotronShortcutMoERunner(MoERunner):
             raise ValueError("pass the shared experts output to finish_staged")
         if self.moe_config.is_sequence_parallel:
             raise NotImplementedError("staged MoE does not support sequence parallel")
+        self.early_experts = False
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
@@ -178,6 +201,8 @@ class NemotronShortcutMoERunner(MoERunner):
         use with DP. DBO overlaps it with the other microbatch instead, and
         PCP adds collectives outside the kernel. MoE LoRA is wired through
         `FusedMoEKernel.apply`, which the side-stream path does not call.
+        NVFP4 experts quantize on the compute stream and overlap only the
+        all-gather (see `_begin_impl`).
         """
         kernel = self._quant_method.moe_kernel
         return (
@@ -281,13 +306,57 @@ class NemotronShortcutMoERunner(MoERunner):
                 "Nemotron Shortcut MoE: all-gather and reduce-scatter run on a "
                 "side stream, overlapped with the mixer and the shared experts"
             )
-            # The mixer reads neither the routing nor the dispatch.
-            routed = _launch_on_side_stream(
-                hidden_states.device,
-                self._dispatch_done,
-                lambda: self._route(hidden_states, router_logits, dispatch=True),
+            kernel = self._quant_method.moe_kernel
+            assert kernel is not None
+            early = (
+                self.early_experts
+                and torch.cuda.is_current_stream_capturing()
+                and not in_piecewise_cudagraph()
             )
-            routed.dispatch_pending = True
+            if _dispatch_quantizes(kernel.fused_experts):
+                # With the entire NVFP4 dispatch on the side stream, CUDA
+                # graph capture hit an illegal memory access. Keep routing
+                # and quantization together so only the gather crosses streams.
+                routed = self._route(hidden_states, router_logits, dispatch=False)
+                quantized = quantize_for_dispatch(kernel, routed.hidden_states)
+
+                def gather() -> DispatchedTokens:
+                    # The DP chunk sizes the collective takes.
+                    with self._sequence_parallel_context():
+                        return gather_dispatch(
+                            kernel,
+                            routed.hidden_states,
+                            quantized,
+                            routed.topk_weights,
+                            routed.topk_ids,
+                        )
+
+                routed.tokens = _launch_on_side_stream(
+                    hidden_states.device, self._dispatch_done, gather
+                )
+                routed.quantized = quantized
+            else:
+                if early:
+                    # Inductor can reuse both inputs before the combine joins.
+                    hidden_states = hidden_states.clone()
+                    router_logits = router_logits.clone()
+                routed = _launch_on_side_stream(
+                    hidden_states.device,
+                    self._dispatch_done,
+                    lambda: self._route(hidden_states, router_logits, dispatch=True),
+                )
+            if early:
+                assert routed.tokens is not None
+                side = _side_streams[hidden_states.device]
+                with torch.cuda.stream(side), self._sequence_parallel_context():
+                    # Keep the PDL expert kernel from starting before NCCL finishes.
+                    routed.tokens.topk_ids.new_full((1,), 1)
+                    combined = self._run_dispatched_experts(routed, routed.tokens)
+                routed.tokens = None
+                combined.dispatch_inputs = (routed, hidden_states, router_logits)
+                self._combined[slot] = combined
+            else:
+                routed.dispatch_pending = True
         else:
             routed = self._route(
                 hidden_states,
@@ -377,6 +446,8 @@ class NemotronShortcutMoERunner(MoERunner):
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
         self._routed[slot] = None
+        if self._combined[slot] is not None:
+            return torch.empty_like(dependency)
         with self._sequence_parallel_context():
             if routed.tokens is None:
                 combined = self._run_experts(routed)

@@ -7,12 +7,12 @@ that holds the vision tower as `self.vision_tower` (a
 `MoonViT3dPretrainedModel`) and projector as `self.mm_projector`.
 """
 
-import math
 from collections.abc import Hashable
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 
 if TYPE_CHECKING:
@@ -179,23 +179,12 @@ class KimiK3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         )
 
         kh, kw = self.config.vision_config.merge_kernel_size
-        per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-        rope = self.vision_tower.encoder.rope_2d
-        max_output_width = rope.max_width // kw
-        max_output_height = rope.max_height // kh
-        output_width = min(math.ceil(math.sqrt(per_item_output)), max_output_width)
-        output_height = (per_item_output + output_width - 1) // output_width
-        if output_height > max_output_height:
-            output_height = max_output_height
-            output_width = (per_item_output + output_height - 1) // output_height
-        if output_width > max_output_width:
-            raise ValueError(
-                f"Encoder CUDA graph budget {token_budget} exceeds K3 RoPE "
-                f"capacity for max_batch_size={max_batch_size}"
-            )
-        grid_thws = [
-            [1, output_height * kh, output_width * kw] for _ in range(max_batch_size)
-        ]
+        grid_thws = get_capture_grid_thw(
+            token_budget,
+            max_batch_size,
+            kh,
+            self.vision_tower.encoder.rope_2d.max_width,
+        )
 
         patch_size: int | tuple[int, int] = self.config.vision_config.patch_size
         if isinstance(patch_size, int):
@@ -212,10 +201,7 @@ class KimiK3EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         metadata = self.vision_tower.prepare_encoder_cudagraph_metadata(
             grid_thws,
             max_batch_size=max_batch_size,
-            max_seqlen_override=max(
-                token_budget * kh * kw,
-                max(t * h * w for t, h, w in grid_thws),
-            ),
+            max_seqlen_override=token_budget * kh * kw,
             device=device,
         )
         return EncoderCudaGraphCaptureInputs(
