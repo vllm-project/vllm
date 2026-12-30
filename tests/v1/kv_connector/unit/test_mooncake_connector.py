@@ -5211,6 +5211,43 @@ async def test_far_worker_cancel_and_error_settlement():
 
 
 @pytest.mark.asyncio
+async def test_far_release_only_before_ready_settles_on_ready():
+    """FAR commit -> release-only -> ready must still settle once ready."""
+    with _far_mc_worker() as h:
+        reqs = {"p-req-1": ("xfer-1", [[10, 11]])}
+        commit = MooncakeConnectorMetadata()
+        commit.reqs_to_commit = {"xfer-1"}
+        release = msgspec.structs.replace(
+            h.pull("d-req-1", 0), req_blocks={"d-req-1": ("xfer-1", [])}
+        )
+        sync_started = threading.Event()
+
+        def sync() -> None:
+            sync_started.set()
+            assert h.release.wait(5)
+
+        arm = asyncio.create_task(
+            h.w._arm_send_reqs(reqs, SimpleNamespace(synchronize=sync))
+        )
+        assert await asyncio.to_thread(sync_started.wait, 5)
+
+        # Commit and release-only arrive while kv_ready is still pending.
+        await h.w.record_send_reqs(commit)
+        await asyncio.wait_for(h.w.send_kv_to_decode(b"d", h.sock, release), timeout=2)
+        assert h.resp().ok_reqs == ["d-req-1"]
+        send_meta = h.w.reqs_need_send["xfer-1"]
+        assert not send_meta.awaiting_commit and not send_meta.ready.is_set()
+        assert h.w.get_finished()[0] is None
+
+        # Once kv_ready fires, the armed send must settle immediately instead
+        # of staying pinned until kv_retention_timeout.
+        h.release.set()
+        await asyncio.wait_for(arm, timeout=5)
+        assert "xfer-1" not in h.w.reqs_need_send
+        assert h.w.get_finished()[0] == {"p-req-1"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("settled_by", ["commit", "cancel"])
 async def test_far_natural_orphan_expiry_settles_late_arm_and_retry(settled_by):
     with _far_mc_worker() as h:

@@ -3595,7 +3595,18 @@ class MooncakeConnectorWorker:
             if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                 send_meta.ready.set()
                 if not send_meta.awaiting_commit:
-                    send_meta.expire_time = time.perf_counter() + lease
+                    if (
+                        send_meta.sending == 0
+                        and send_meta.need_send
+                        and send_meta.sent >= send_meta.need_send
+                        and self._drop_transfer(send_meta.transfer_id) is not None
+                    ):
+                        # Every expected consumer already acked (for example a
+                        # release-only pull arrived after commit but before
+                        # ready was observed).
+                        self.finished_sending_reqs.add(send_meta.p_req_id)
+                    else:
+                        send_meta.expire_time = time.perf_counter() + lease
 
     async def _send_lease_heartbeats(
         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
