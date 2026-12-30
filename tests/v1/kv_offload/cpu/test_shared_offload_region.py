@@ -1238,6 +1238,34 @@ def test_hugetlbfs_rejects_dev_shm(iid):
         _make_region(iid, memory_config=config)
 
 
+@pytest.fixture
+def unreadable_mountinfo(monkeypatch):
+    def deny_mountinfo(*args, **kwargs):
+        raise PermissionError("mountinfo is unreadable")
+
+    monkeypatch.setattr(memory_module, "open", deny_mountinfo, raising=False)
+
+
+@pytest.mark.usefixtures("unreadable_mountinfo")
+@pytest.mark.parametrize(
+    ("stat_available", "error"),
+    [(True, "must be backed by hugetlbfs"), (False, "Could not verify hugetlbfs")],
+)
+def test_hugetlbfs_rejects_unverified_backing(
+    monkeypatch, tmp_path, iid, stat_available, error
+):
+    if not stat_available:
+        monkeypatch.setenv("PATH", str(tmp_path))
+    config = CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS, path=str(tmp_path)
+    )
+
+    with pytest.raises(ValueError, match=error), _region(iid, memory_config=config):
+        pass
+
+    assert not os.path.exists(config.mmap_path(iid))
+
+
 def test_hugetlbfs_rejects_mount_page_size_mismatch(monkeypatch, tmp_path, iid):
     config = CPUOffloadMemoryConfig(
         backend=CPUOffloadMemoryBackend.HUGETLBFS,
@@ -1283,10 +1311,13 @@ def test_hugetlbfs_maps_aligned_size_but_exposes_logical_view(
         del view
 
 
-def test_hugetlbfs_allocation_with_env_path(iid):
+@pytest.mark.parametrize("mountinfo_available", [True, False])
+def test_hugetlbfs_allocation_with_env_path(iid, mountinfo_available, request):
     hugepage_path = os.environ.get("VLLM_TEST_HUGETLBFS_PATH")
     if not hugepage_path:
         pytest.skip("VLLM_TEST_HUGETLBFS_PATH is not set")
+    if not mountinfo_available:
+        request.getfixturevalue("unreadable_mountinfo")
 
     config = CPUOffloadMemoryConfig.from_extra_config(
         {

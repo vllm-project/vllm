@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -12,6 +13,7 @@ from vllm.utils.math_utils import round_up
 logger = init_logger(__name__)
 
 DEFAULT_SHM_PATH = "/dev/shm"
+HUGETLBFS_MAGIC = 0x958458F6
 HUGEPAGE_2MB = 2 * 1024 * 1024
 HUGEPAGE_1GB = 1024 * 1024 * 1024
 HUGEPAGE_BLOCK_SIZES = {
@@ -131,11 +133,24 @@ def _validate_hugetlbfs_directory(directory: str, expected_page_size: int) -> No
 
     mount_info = _get_mount_info(real_path)
     if mount_info is None:
-        logger.warning(
-            "Could not determine filesystem type for cpu_memory_path=%s; "
-            "continuing with hugetlbfs allocation attempt.",
-            directory,
-        )
+        try:
+            # stat -f exposes statfs.f_type without a platform-specific ABI binding.
+            output = subprocess.check_output(
+                ["stat", "-f", "-c", "%t", "--", real_path],
+                stderr=subprocess.DEVNULL,
+            )
+            fs_magic = int(output, 16)
+        except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+            raise ValueError(
+                f"Could not verify hugetlbfs for cpu_memory_path {directory!r}; "
+                "make /proc/self/mountinfo readable or ensure 'stat -f' "
+                "is available and can inspect the path"
+            ) from exc
+        if fs_magic != HUGETLBFS_MAGIC:
+            raise ValueError(
+                f"cpu_memory_path {directory!r} must be backed by hugetlbfs; "
+                f"found filesystem magic {fs_magic:#x}"
+            )
         return
     if mount_info.fs_type != "hugetlbfs":
         raise ValueError(
@@ -173,7 +188,7 @@ def _get_mount_info(path: str) -> MountInfo | None:
     try:
         with open("/proc/self/mountinfo", encoding="utf-8") as f:
             mount_lines = f.readlines()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
 
     best_match: MountInfo | None = None
