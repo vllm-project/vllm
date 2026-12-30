@@ -240,18 +240,51 @@ impl BlockTable {
 pub trait BlockHashSource {
     fn len(&self) -> Result<usize>;
 
-    /// Look up `self[hash_idx]` across every group in `group_ids` inside `pool`,
-    /// writing matched block IDs into `out` and returning `true` iff all groups hit.
-    fn lookup_groups(
+    /// Apply a lookup to the borrowed bytes of one hash.
+    fn lookup(&self, hash_idx: usize, lookup: BlockLookup<'_>) -> Result<bool>;
+
+    /// Copy `self[hash_idx]` into an owned key when inserting into the cache.
+    fn extract_boxed(&self, hash_idx: usize) -> Result<Box<[u8]>>;
+}
+
+/// Probe all groups with a borrowed hash, without exposing the pool to its source.
+pub struct BlockLookup<'a> {
+    pool: &'a BlockPool,
+    group_ids: &'a [usize],
+    out: &'a mut Vec<u32>,
+}
+
+impl BlockLookup<'_> {
+    #[inline]
+    pub fn find(self, hash: &[u8]) -> bool {
+        self.out.clear();
+        for &gid in self.group_ids {
+            let Some(block_id) = self.pool.find_cached(hash, gid) else {
+                return false;
+            };
+            self.out.push(block_id);
+        }
+        true
+    }
+}
+
+impl dyn BlockHashSource + '_ {
+    pub(crate) fn lookup_groups(
         &self,
         pool: &BlockPool,
         hash_idx: usize,
         group_ids: &[usize],
         out: &mut Vec<u32>,
-    ) -> Result<bool>;
-
-    /// Copy `self[hash_idx]` into an owned key when inserting into the cache.
-    fn extract_boxed(&self, hash_idx: usize) -> Result<Box<[u8]>>;
+    ) -> Result<bool> {
+        self.lookup(
+            hash_idx,
+            BlockLookup {
+                pool,
+                group_ids,
+                out,
+            },
+        )
+    }
 }
 
 #[cfg(test)]

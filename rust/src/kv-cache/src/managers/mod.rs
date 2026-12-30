@@ -70,9 +70,8 @@ struct GroupOutputs {
 }
 
 /// Step-local per-group output queues populated by managers and drained by `Scheduler`.
-#[derive(Default)]
-pub struct StepOutputs {
-    groups: Vec<GroupOutputs>,
+pub(crate) struct StepOutputs {
+    groups: Box<[GroupOutputs]>,
 }
 
 impl StepOutputs {
@@ -82,23 +81,16 @@ impl StepOutputs {
         }
     }
 
-    fn group_mut(&mut self, group_id: usize) -> &mut GroupOutputs {
-        if group_id >= self.groups.len() {
-            self.groups.resize_with(group_id + 1, GroupOutputs::default);
-        }
-        &mut self.groups[group_id]
-    }
-
     pub(crate) fn push_new_block_id(&mut self, group_id: usize, block_id: u32) {
-        self.group_mut(group_id).new_attention_block_ids.push(block_id);
+        self.groups[group_id].new_attention_block_ids.push(block_id);
     }
 
     pub(crate) fn extend_new_block_ids(&mut self, group_id: usize, block_ids: &[u32]) {
-        self.group_mut(group_id).new_attention_block_ids.extend_from_slice(block_ids);
+        self.groups[group_id].new_attention_block_ids.extend_from_slice(block_ids);
     }
 
     pub fn push_cow_copy(&mut self, group_id: usize, src_block_id: u32, dst_block_id: u32) {
-        self.group_mut(group_id).pending_cow_copies.push((src_block_id, dst_block_id));
+        self.groups[group_id].pending_cow_copies.push((src_block_id, dst_block_id));
     }
 
     pub(crate) fn push_boundary_state_offload(
@@ -108,17 +100,15 @@ impl StepOutputs {
         block_id: u32,
         num_tokens: usize,
     ) {
-        self.group_mut(group_id)
+        self.groups[group_id]
             .pending_boundary_state_offloads
             .push((request_id, group_id, block_id, num_tokens));
     }
 
     pub(crate) fn drop_boundary_offloads_for_request(&mut self, group_id: usize, request_id: &str) {
-        if let Some(group) = self.groups.get_mut(group_id)
-            && !group.pending_boundary_state_offloads.is_empty()
-        {
-            group.pending_boundary_state_offloads.retain(|entry| entry.0 != request_id);
-        }
+        self.groups[group_id]
+            .pending_boundary_state_offloads
+            .retain(|entry| entry.0 != request_id);
     }
 
     pub fn take_new_block_ids(&mut self) -> Vec<u32> {
@@ -159,7 +149,7 @@ impl StepOutputs {
     }
 }
 
-pub struct AllocCheckContext<'a> {
+pub(crate) struct AllocCheckContext<'a> {
     pub req_id: Option<ReqId>,
     pub num_tokens: usize,
     pub num_tokens_main_model: usize,

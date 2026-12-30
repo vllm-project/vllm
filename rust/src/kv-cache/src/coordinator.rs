@@ -16,6 +16,7 @@ use crate::block_table::{
 use crate::error::{
     KVCacheError, Result, bail_invalid_argument, bail_invalid_config, bail_invariant,
 };
+use crate::manager::KVCacheConfig;
 use crate::managers::mamba::PendingCheckpointGroup;
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, ManagerConfig,
@@ -30,10 +31,9 @@ struct LookupGroup {
     group_ids: Vec<usize>,
 }
 
-pub struct KVCacheCoordinator {
+pub(crate) struct KVCacheCoordinator {
     pub(crate) config: CoordConfig,
-    pub(crate) max_model_len: usize,
-    pub pool: BlockPool,
+    pub(crate) pool: BlockPool,
     pub(crate) managers: Vec<Box<dyn SingleTypeManager>>,
     pub(crate) req_ids: ReqIdInterner,
     pub(crate) has_remove_skipped: bool,
@@ -47,21 +47,22 @@ pub struct KVCacheCoordinator {
 }
 
 impl KVCacheCoordinator {
-    pub fn new(
-        num_blocks: usize,
-        max_model_len: usize,
-        scheduler_block_size: usize,
-        hash_block_size: usize,
-        num_hash_lookahead_tokens: usize,
-        enable_caching: bool,
-        enable_partial_hash_hits: bool,
-        needs_kv_cache_zeroing: bool,
-        track_metrics: bool,
-        track_events: bool,
-        retention_interval: Option<usize>,
-        manager_configs: Vec<ManagerConfig>,
-        lookup_group_ids: Option<Vec<Option<usize>>>,
-    ) -> Result<Self> {
+    pub fn new(config: KVCacheConfig) -> Result<Self> {
+        let KVCacheConfig {
+            num_blocks,
+            scheduler_block_size,
+            hash_block_size,
+            num_hash_lookahead_tokens,
+            enable_caching,
+            enable_partial_hash_hits,
+            needs_kv_cache_zeroing,
+            track_metrics,
+            track_events,
+            retention_interval,
+            manager_configs,
+            lookup_group_ids,
+            ..
+        } = config;
         if scheduler_block_size == 0
             || hash_block_size == 0
             || !scheduler_block_size.is_multiple_of(hash_block_size)
@@ -207,7 +208,6 @@ impl KVCacheCoordinator {
 
         Ok(Self {
             config,
-            max_model_len,
             pool,
             managers,
             req_ids: ReqIdInterner::default(),
@@ -220,22 +220,6 @@ impl KVCacheCoordinator {
             lookup_groups,
             prefix_probe_group_ids,
         })
-    }
-
-    pub fn req_ids(&self) -> &ReqIdInterner {
-        &self.req_ids
-    }
-
-    pub fn num_groups(&self) -> usize {
-        self.managers.len()
-    }
-
-    pub fn full_attention_group_id(&self) -> Option<usize> {
-        self.full_attention_group_id
-    }
-
-    pub fn empty_groups(&self) -> &[BlockTable] {
-        &self.empty_groups
     }
 
     pub(crate) fn empty_group_tables(&self) -> Vec<BlockTable> {
@@ -751,37 +735,6 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    pub fn cache_blocks(
-        &mut self,
-        outputs: &mut StepOutputs,
-        request_id: &str,
-        block_hashes: &dyn BlockHashSource,
-        num_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-        shared_prefix_boundary: usize,
-        req_num_computed_tokens: usize,
-    ) -> Result<()> {
-        if !self.config.enable_caching || num_tokens == 0 {
-            return Ok(());
-        }
-        let req_id = self
-            .req_ids
-            .get(request_id)
-            .ok_or_else(|| KVCacheError::unknown_request(request_id))?;
-        self.with_stored_events(|coord| {
-            coord.cache_blocks_by_id(
-                outputs,
-                req_id,
-                request_id,
-                block_hashes,
-                num_tokens,
-                num_prompt_tokens,
-                shared_prefix_boundary,
-                req_num_computed_tokens,
-            )
-        })
-    }
-
     fn build_free_context<'a>(
         &self,
         req_id: ReqId,
@@ -892,28 +845,6 @@ impl KVCacheCoordinator {
             }
             Ok(())
         })
-    }
-
-    pub fn free(
-        &mut self,
-        outputs: &mut StepOutputs,
-        request_id: &str,
-        block_hashes: Option<&dyn BlockHashSource>,
-        processed_computed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-        shared_prefix_boundary: usize,
-        is_finished_normally: bool,
-    ) -> Result<()> {
-        let ordered = self.pop_blocks_for_free(
-            outputs,
-            request_id,
-            block_hashes,
-            processed_computed_tokens,
-            num_prompt_tokens,
-            shared_prefix_boundary,
-            is_finished_normally,
-        )?;
-        self.pool.release(ordered.into_iter())
     }
 
     pub fn pop_blocks_for_free(

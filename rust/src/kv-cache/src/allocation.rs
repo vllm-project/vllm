@@ -5,12 +5,12 @@
 //! `vllm/v1/core/kv_cache_manager.py`: admission checks followed by the ordered
 //! coordinator steps (skip eviction, adoption, allocation, caching).
 
+use crate::KVCacheManager;
 use crate::block_table::{BlockHashSource, BlockTable};
-use crate::coordinator::KVCacheCoordinator;
 use crate::error::{Result, bail_invalid_argument};
-use crate::managers::{AllocCheckContext, StepOutputs};
+use crate::managers::AllocCheckContext;
 
-/// Request state read by [`KVCacheCoordinator::allocate_slots`].
+/// Request state read by [`KVCacheManager::allocate_slots`].
 ///
 /// Only `request_id` and `num_computed_tokens` are read on every call; the
 /// other methods are called only when the configured policies need them, so
@@ -52,10 +52,9 @@ pub enum AllocOutcome {
     NewBlocks(Vec<BlockTable>),
 }
 
-impl KVCacheCoordinator {
+impl KVCacheManager {
     pub fn allocate_slots(
         &mut self,
-        outputs: &mut StepOutputs,
         request: &impl AllocRequest,
         args: AllocSlots<'_>,
     ) -> Result<AllocOutcome> {
@@ -80,24 +79,26 @@ impl KVCacheCoordinator {
             );
         }
 
+        let coord = &mut self.coordinator;
+        let outputs = &mut self.outputs;
         let request_id = request.request_id()?;
         let num_computed_tokens = request.num_computed_tokens()?;
-        let num_prompt_tokens = if self.needs_prompt_metadata {
+        let num_prompt_tokens = if coord.needs_prompt_metadata {
             Some(request.num_prompt_tokens()?)
         } else {
             None
         };
-        let num_in_flight_tokens = if self.has_remove_skipped {
+        let num_in_flight_tokens = if coord.has_remove_skipped {
             request.num_in_flight_tokens()?
         } else {
             0
         };
-        let mut req_id_opt = self.req_ids.get(request_id);
+        let mut req_id_opt = coord.req_ids.get(request_id);
 
         let num_local_computed_tokens = num_computed_tokens + num_new_computed_tokens;
         if num_new_computed_tokens > 0
             && let Some(computed) = new_computed_blocks
-            && self.has_unmaterialized_hit(computed, num_local_computed_tokens)?
+            && coord.has_unmaterialized_hit(computed, num_local_computed_tokens)?
         {
             return Ok(AllocOutcome::DoesNotFit);
         }
@@ -106,7 +107,7 @@ impl KVCacheCoordinator {
         let num_tokens_main_model = clamped_total + num_new_tokens;
         let num_tokens = (num_tokens_main_model + num_lookahead_tokens).min(self.max_model_len);
 
-        let prefill_end = if self.has_mamba_prefix_cached
+        let prefill_end = if coord.has_mamba_prefix_cached
             && (full_sequence_must_fit || num_tokens_main_model > unclamped_total + 1)
         {
             let req_num_tokens = request.num_tokens()?;
@@ -114,9 +115,9 @@ impl KVCacheCoordinator {
         } else {
             0
         };
-        let (boundaries_buf, boundaries_len, cached_shared_boundary) = if self.has_sparse_swa {
+        let (boundaries_buf, boundaries_len, cached_shared_boundary) = if coord.has_sparse_swa {
             let shared = request.shared_prefix_boundary()?;
-            let (buf, len) = self.compute_reachable_boundaries(num_prompt_tokens, shared);
+            let (buf, len) = coord.compute_reachable_boundaries(num_prompt_tokens, shared);
             (buf, len, Some(shared))
         } else {
             ([0; 3], 0, None)
@@ -146,37 +147,39 @@ impl KVCacheCoordinator {
                 apply_admission_cap: true,
                 ..step
             };
-            let full_required = self.get_num_blocks_to_allocate(
+            let full_required = coord.get_num_blocks_to_allocate(
                 &admission,
-                new_computed_blocks.unwrap_or(&self.empty_groups),
+                new_computed_blocks.unwrap_or(&coord.empty_groups),
             )?;
             if full_required.saturating_add(watermark_blocks).saturating_add(reserved_blocks)
-                > self.pool.num_free_blocks()
+                > coord.pool.num_free_blocks()
             {
                 return Ok(AllocOutcome::DoesNotFit);
             }
         }
 
-        let processed_computed_tokens = if self.has_remove_skipped {
+        let processed_computed_tokens = if coord.has_remove_skipped {
             let processed = clamped_total.saturating_sub(num_in_flight_tokens);
             if let Some(req_id) = req_id_opt {
-                self.remove_skipped_blocks_by_id(req_id, processed, num_prompt_tokens)?;
+                coord.remove_skipped_blocks_by_id(req_id, processed, num_prompt_tokens)?;
             }
             processed
         } else {
             0
         };
 
-        let needed = self
-            .get_num_blocks_to_allocate(&step, new_computed_blocks.unwrap_or(&self.empty_groups))?;
+        let needed = coord.get_num_blocks_to_allocate(
+            &step,
+            new_computed_blocks.unwrap_or(&coord.empty_groups),
+        )?;
         if needed.saturating_add(watermark_blocks).saturating_add(reserved_blocks)
-            > self.pool.num_free_blocks()
+            > coord.pool.num_free_blocks()
         {
             return Ok(AllocOutcome::DoesNotFit);
         }
 
         if new_computed_blocks.is_some() || num_external_computed_tokens > 0 {
-            req_id_opt = Some(self.allocate_new_computed_blocks(
+            req_id_opt = Some(coord.allocate_new_computed_blocks(
                 outputs,
                 req_id_opt,
                 request_id,
@@ -188,7 +191,7 @@ impl KVCacheCoordinator {
             )?);
         }
 
-        let (req_id, new_groups) = self.allocate_new_blocks(
+        let (req_id, new_groups) = coord.allocate_new_blocks(
             outputs,
             req_id_opt,
             request_id,
@@ -203,7 +206,7 @@ impl KVCacheCoordinator {
             return Ok(outcome);
         }
 
-        self.with_stored_events(|coord| {
+        coord.with_stored_events(|coord| {
             if coord.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
                 let block_hashes = if coord.config.enable_caching {
                     Some(request.block_hashes()?)
@@ -267,8 +270,7 @@ mod tests {
     use expect_test::expect;
 
     use super::*;
-    use crate::block_pool::BlockPool;
-    use crate::managers::ManagerConfig;
+    use crate::{BlockLookup, ManagerConfig};
 
     const BLOCK_SIZE: usize = 16;
 
@@ -280,21 +282,8 @@ mod tests {
             Ok(self.0.len())
         }
 
-        fn lookup_groups(
-            &self,
-            pool: &BlockPool,
-            hash_idx: usize,
-            group_ids: &[usize],
-            out: &mut Vec<u32>,
-        ) -> Result<bool> {
-            out.clear();
-            for &gid in group_ids {
-                let Some(block_id) = pool.find_cached(&self.0[hash_idx], gid) else {
-                    return Ok(false);
-                };
-                out.push(block_id);
-            }
-            Ok(true)
+        fn lookup(&self, hash_idx: usize, lookup: BlockLookup<'_>) -> Result<bool> {
+            Ok(lookup.find(&self.0[hash_idx]))
         }
 
         fn extract_boxed(&self, hash_idx: usize) -> Result<Box<[u8]>> {
@@ -361,32 +350,31 @@ mod tests {
         max_admission_blocks: 0,
     };
 
-    fn coordinator(num_blocks: usize, manager_configs: Vec<ManagerConfig>) -> KVCacheCoordinator {
-        KVCacheCoordinator::new(
+    fn manager(num_blocks: usize, manager_configs: Vec<ManagerConfig>) -> KVCacheManager {
+        KVCacheManager::new(crate::KVCacheConfig {
             num_blocks,
-            128,
-            BLOCK_SIZE,
-            BLOCK_SIZE,
-            0,
-            true,
-            false,
-            false,
-            false,
-            false,
-            None,
+            max_model_len: 128,
+            scheduler_block_size: BLOCK_SIZE,
+            hash_block_size: BLOCK_SIZE,
+            num_hash_lookahead_tokens: 0,
+            enable_caching: true,
+            enable_partial_hash_hits: false,
+            needs_kv_cache_zeroing: false,
+            track_metrics: false,
+            track_events: false,
+            retention_interval: None,
             manager_configs,
-            None,
-        )
+            lookup_group_ids: None,
+        })
         .unwrap()
     }
 
     fn allocate(
-        coordinator: &mut KVCacheCoordinator,
+        manager: &mut KVCacheManager,
         request: &Request,
         args: AllocSlots<'_>,
     ) -> (AllocOutcome, Vec<&'static str>) {
-        let outcome =
-            coordinator.allocate_slots(&mut StepOutputs::default(), request, args).unwrap();
+        let outcome = manager.allocate_slots(request, args).unwrap();
         (outcome, request.reads.take())
     }
 
@@ -399,7 +387,7 @@ mod tests {
 
     #[test]
     fn evict_only_complete_skipped_blocks_per_group() {
-        let mut coordinator = coordinator(
+        let mut manager = manager(
             16,
             vec![
                 FULL,
@@ -418,27 +406,27 @@ mod tests {
                 },
             ],
         );
-        allocate(&mut coordinator, &Request::new(64), new_tokens(64));
-        let mut expected = coordinator.get_block_ids("r0");
-        let free = coordinator.pool.num_free_blocks();
+        allocate(&mut manager, &Request::new(64), new_tokens(64));
+        let mut expected = manager.get_block_ids("r0");
+        let free = manager.num_free_blocks();
         expected[1][0] = 0;
         expected[2][..2].fill(0);
         for _ in 0..2 {
-            coordinator.remove_skipped_blocks("r0", 48, None).unwrap();
-            assert_eq!(coordinator.get_block_ids("r0"), expected);
-            assert_eq!(coordinator.pool.num_free_blocks(), free + 3);
+            manager.remove_skipped_blocks("r0", 48, None).unwrap();
+            assert_eq!(manager.get_block_ids("r0"), expected);
+            assert_eq!(manager.num_free_blocks(), free + 3);
         }
     }
 
     #[test]
     fn decode_reads_request_state_only_when_needed() {
-        let mut coordinator = coordinator(8, vec![FULL]);
+        let mut manager = manager(8, vec![FULL]);
         let mut request = Request::new(32);
-        let prefill = allocate(&mut coordinator, &request, new_tokens(32));
+        let prefill = allocate(&mut manager, &request, new_tokens(32));
         (request.num_computed_tokens, request.num_tokens) = (32, 33);
-        let first_decode = allocate(&mut coordinator, &request, new_tokens(1));
+        let first_decode = allocate(&mut manager, &request, new_tokens(1));
         (request.num_computed_tokens, request.num_tokens) = (33, 34);
-        let steady_decode = allocate(&mut coordinator, &request, new_tokens(1));
+        let steady_decode = allocate(&mut manager, &request, new_tokens(1));
         expect![[r#"
             [
                 (
@@ -490,7 +478,7 @@ mod tests {
 
     #[test]
     fn delayed_caching_skips_hash_reads() {
-        let mut coordinator = coordinator(8, vec![FULL]);
+        let mut manager = manager(8, vec![FULL]);
         let request = Request::new(32);
         let args = AllocSlots {
             delay_cache_blocks: true,
@@ -515,7 +503,7 @@ mod tests {
                 ],
             )
         "#]]
-        .assert_debug_eq(&allocate(&mut coordinator, &request, args));
+        .assert_debug_eq(&allocate(&mut manager, &request, args));
     }
 
     #[test]
@@ -529,22 +517,21 @@ mod tests {
                 same_step_hits: true,
                 max_admission_blocks: 0,
             };
-            let mut coord = coordinator(8, vec![FULL, window]);
+            let mut cache = manager(8, vec![FULL, window]);
             let request = Request::new(32);
-            allocate(&mut coord, &request, new_tokens(32));
-            let id = coord.req_ids.get("r0").unwrap();
-            for manager in &coord.managers {
+            allocate(&mut cache, &request, new_tokens(32));
+            let id = cache.coordinator.req_ids.get("r0").unwrap();
+            for manager in &cache.coordinator.managers {
                 assert!(manager.has_cached_entry(id));
             }
 
-            let mut outputs = StepOutputs::default();
             if deferred {
-                coord.pop_blocks_for_free(&mut outputs, "r0", None, 32, None, 0, false).unwrap();
+                cache.pop_blocks_for_free("r0", None, 32, None, 0, false).unwrap();
             } else {
-                coord.free(&mut outputs, "r0", None, 32, None, 0, false).unwrap();
+                cache.free("r0", None, 32, None, 0, false).unwrap();
             }
-            assert!(coord.req_ids.get("r0").is_none());
-            for manager in &coord.managers {
+            assert!(cache.coordinator.req_ids.get("r0").is_none());
+            for manager in &cache.coordinator.managers {
                 assert!(manager.request_block_slice(id).is_empty());
                 assert!(!manager.has_cached_entry(id));
             }
@@ -555,7 +542,7 @@ mod tests {
     fn free_block_margins_reject_before_allocating() {
         // Block 0 is the null block, so 3 of the 4 blocks are free; the
         // request needs 2.
-        let mut coordinator = coordinator(4, vec![FULL]);
+        let mut manager = manager(4, vec![FULL]);
         let request = Request::new(32);
         let args = new_tokens(32);
         let rejected = [
@@ -573,10 +560,10 @@ mod tests {
                 ..args
             },
         ]
-        .map(|args| allocate(&mut coordinator, &request, args).0);
-        let free_after_rejects = coordinator.pool.num_free_blocks();
+        .map(|args| allocate(&mut manager, &request, args).0);
+        let free_after_rejects = manager.num_free_blocks();
         let admitted = allocate(
-            &mut coordinator,
+            &mut manager,
             &request,
             AllocSlots {
                 watermark_blocks: 1,
@@ -610,11 +597,9 @@ mod tests {
 
     #[test]
     fn rejects_an_empty_step_before_reading_the_request() {
-        let mut coordinator = coordinator(4, vec![FULL]);
+        let mut manager = manager(4, vec![FULL]);
         let request = Request::new(32);
-        let err = coordinator
-            .allocate_slots(&mut StepOutputs::default(), &request, AllocSlots::default())
-            .unwrap_err();
+        let err = manager.allocate_slots(&request, AllocSlots::default()).unwrap_err();
         expect![[r#"
             (
                 InvalidArgument {

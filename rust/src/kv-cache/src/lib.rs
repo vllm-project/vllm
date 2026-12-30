@@ -4,9 +4,16 @@
 //! Self-contained KV-cache metadata engine. It knows nothing about Python;
 //! `vllm-kv-cache-py` exposes it as `vllm._rust_kv_cache`.
 
-pub mod allocation;
-pub mod block_pool;
-pub mod block_table;
-pub mod coordinator;
+mod allocation;
+mod block_pool;
+mod block_table;
+mod coordinator;
 pub mod error;
-pub mod managers;
+mod manager;
+mod managers;
+
+pub use allocation::{AllocOutcome, AllocRequest, AllocSlots};
+pub use block_pool::{CacheKey, RawKVCacheEvent};
+pub use block_table::{BlockHashSource, BlockLookup, BlockTable};
+pub use manager::{KVCacheConfig, KVCacheManager};
+pub use managers::{ManagerConfig, PendingCheckpointGroup};

@@ -769,19 +769,7 @@ class RustKVCacheManager:
     def get_request_remaining_blocks(
         self, request: Request, num_extra_tokens: int = 0
     ) -> int:
-        full_num_tokens = min(request.num_tokens, self.max_model_len)
-        return self._core.get_num_blocks_to_allocate(
-            request.request_id,
-            min(full_num_tokens + num_extra_tokens, self.max_model_len),
-            full_num_tokens,
-            0,
-            request.num_computed_tokens,
-            request.num_computed_tokens,
-            None,
-            max(request.num_prompt_tokens, request.num_tokens - 1),
-            request.num_prompt_tokens,
-            True,
-        )
+        return self._core.get_request_remaining_blocks(request, num_extra_tokens)
 
     def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlocks) -> int:
         if new_computed_blocks is self.empty_kv_cache_blocks:

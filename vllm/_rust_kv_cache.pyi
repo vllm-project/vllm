@@ -228,19 +228,8 @@ class KVCacheManagerCore:
     def next_free_block_hash_info(
         self, cursor: int | None = None
     ) -> _BlockHashInfo | None: ...
-    def get_num_blocks_to_allocate(
-        self,
-        request_id: str,
-        num_tokens: int,
-        num_tokens_main_model: int,
-        num_encoder_tokens: int = 0,
-        total_computed_tokens: int = 0,
-        num_local_computed_tokens: int = 0,
-        computed_blocks: ComputedBlocks | None = None,
-        prefill_end: int = 0,
-        num_prompt_tokens: int | None = None,
-        apply_admission_cap: bool = False,
-        reachable_boundaries: Sequence[int] | None = None,
+    def get_request_remaining_blocks(
+        self, request: KVCacheRequest, num_extra_tokens: int
     ) -> int: ...
     def defers_hit(self, computed_blocks: ComputedBlocks) -> bool: ...
     def num_recyclable_hit_blocks(self, computed_blocks: ComputedBlocks) -> int: ...

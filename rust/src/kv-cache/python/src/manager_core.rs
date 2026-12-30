@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Top-level `KVCacheManagerCore` exposed to Python via PyO3 (mirroring
-//! `KVCacheManager` in `vllm/v1/core/kv_cache_manager.py`): delegates all
-//! block-pool and per-policy coordination to the internal `KVCacheCoordinator`
-//! while keeping `SingleTypeManager` and `KVCacheCoordinator` as Rust-internal
-//! implementation details.
+//! PyO3 conversions for the pure Rust KV cache manager.
 
 use std::cell::OnceCell;
 
@@ -13,13 +9,10 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyAny, PyBytes, PyList, PyString, PyTuple};
-use vllm_kv_cache::allocation::{AllocOutcome, AllocRequest, AllocSlots};
-use vllm_kv_cache::block_pool::{BlockPool, CacheKey, RawKVCacheEvent};
-use vllm_kv_cache::block_table::{BlockHashSource, BlockTable};
-use vllm_kv_cache::coordinator::KVCacheCoordinator;
 use vllm_kv_cache::error::{KVCacheError, Result as CoreResult};
-use vllm_kv_cache::managers::{
-    AllocCheckContext, ManagerConfig, PendingCheckpointGroup, StepOutputs,
+use vllm_kv_cache::{
+    AllocOutcome, AllocRequest, AllocSlots, BlockHashSource, BlockLookup, BlockTable, CacheKey,
+    KVCacheConfig, KVCacheManager, ManagerConfig, PendingCheckpointGroup, RawKVCacheEvent,
 };
 
 use crate::error::Result;
@@ -69,29 +62,13 @@ impl BlockHashSource for PyBlockHashes<'_> {
         }
     }
 
-    fn lookup_groups(
-        &self,
-        pool: &BlockPool,
-        hash_idx: usize,
-        group_ids: &[usize],
-        out: &mut Vec<u32>,
-    ) -> CoreResult<bool> {
-        out.clear();
+    fn lookup(&self, hash_idx: usize, lookup: BlockLookup<'_>) -> CoreResult<bool> {
         let item = self.get_item(hash_idx)?;
-        let mut lookup = |hash: &[u8]| {
-            for &gid in group_ids {
-                let Some(bid) = pool.find_cached(hash, gid) else {
-                    return false;
-                };
-                out.push(bid);
-            }
-            true
-        };
         if let Ok(py_bytes) = item.cast::<PyBytes>() {
-            Ok(lookup(py_bytes.as_bytes()))
+            Ok(lookup.find(py_bytes.as_bytes()))
         } else {
             let owned: Vec<u8> = item.extract().map_err(KVCacheError::request_source)?;
-            Ok(lookup(&owned))
+            Ok(lookup.find(&owned))
         }
     }
 
@@ -447,8 +424,7 @@ impl PyManagerConfig {
 
 #[pyclass(module = "vllm._rust_kv_cache", weakref)]
 pub(crate) struct KVCacheManagerCore {
-    coordinator: KVCacheCoordinator,
-    outputs: StepOutputs,
+    inner: KVCacheManager,
 }
 
 impl KVCacheManagerCore {
@@ -505,7 +481,7 @@ impl KVCacheManagerCore {
         manager_configs: Vec<PyManagerConfig>,
         lookup_group_ids: Option<Vec<Option<usize>>>,
     ) -> Result<Self> {
-        let coordinator = KVCacheCoordinator::new(
+        let inner = KVCacheManager::new(KVCacheConfig {
             num_blocks,
             max_model_len,
             scheduler_block_size,
@@ -517,14 +493,10 @@ impl KVCacheManagerCore {
             track_metrics,
             track_events,
             retention_interval,
-            manager_configs.into_iter().map(|c| c.0).collect(),
+            manager_configs: manager_configs.into_iter().map(|c| c.0).collect(),
             lookup_group_ids,
-        )?;
-        let num_groups = coordinator.num_groups();
-        Ok(Self {
-            coordinator,
-            outputs: StepOutputs::with_groups(num_groups),
-        })
+        })?;
+        Ok(Self { inner })
     }
 
     #[pyo3(signature = (block_hashes, max_cache_hit_length, num_request_tokens=None))]
@@ -535,11 +507,9 @@ impl KVCacheManagerCore {
         num_request_tokens: Option<usize>,
     ) -> Result<(NativeBlockView, usize, usize)> {
         let hashes = PyBlockHashes::new(block_hashes);
-        let (groups, hit_len, num_uncached) = self.coordinator.find_longest_cache_hit(
-            &hashes,
-            max_cache_hit_length,
-            num_request_tokens,
-        )?;
+        let (groups, hit_len, num_uncached) =
+            self.inner
+                .find_longest_cache_hit(&hashes, max_cache_hit_length, num_request_tokens)?;
         Ok((NativeBlockView::new(groups), hit_len, num_uncached))
     }
 
@@ -551,7 +521,7 @@ impl KVCacheManagerCore {
         num_request_tokens: Option<usize>,
     ) -> Result<(NativeBlockView, Vec<usize>)> {
         let hashes = PyBlockHashes::new(block_hashes);
-        let (groups, hit_lengths) = self.coordinator.find_longest_cache_hit_per_group(
+        let (groups, hit_lengths) = self.inner.find_longest_cache_hit_per_group(
             &hashes,
             max_cache_hit_length,
             num_request_tokens,
@@ -567,11 +537,9 @@ impl KVCacheManagerCore {
         num_request_tokens: Option<usize>,
     ) -> Result<usize> {
         let hashes = PyBlockHashes::new(block_hashes);
-        let (_, hit_tokens, _) = self.coordinator.find_longest_cache_hit(
-            &hashes,
-            max_cache_hit_length,
-            num_request_tokens,
-        )?;
+        let (_, hit_tokens, _) =
+            self.inner
+                .find_longest_cache_hit(&hashes, max_cache_hit_length, num_request_tokens)?;
         Ok(hit_tokens)
     }
 
@@ -582,7 +550,7 @@ impl KVCacheManagerCore {
         max_tokens: usize,
     ) -> Result<usize> {
         let hashes = PyBlockHashes::new(block_hashes);
-        Ok(self.coordinator.extend_cached_prefix(&hashes, num_tokens, max_tokens)?)
+        Ok(self.inner.extend_cached_prefix(&hashes, num_tokens, max_tokens)?)
     }
 
     fn truncate_view(
@@ -590,7 +558,7 @@ impl KVCacheManagerCore {
         view: ComputedBlocks<'_>,
         num_computed_tokens: usize,
     ) -> Result<NativeBlockView> {
-        Ok(NativeBlockView::new(self.coordinator.truncate_groups(
+        Ok(NativeBlockView::new(self.inner.truncate_groups(
             view.resolve().as_groups(),
             num_computed_tokens,
         )?))
@@ -631,8 +599,7 @@ impl KVCacheManagerCore {
         num_decode_step_tokens: usize,
     ) -> Result<Py<PyAny>> {
         let computed = new_computed_blocks.map(ComputedBlocks::resolve);
-        let outcome = self.coordinator.allocate_slots(
-            &mut self.outputs,
+        let outcome = self.inner.allocate_slots(
             &PyRequestReader::new(request),
             AllocSlots {
                 num_new_tokens,
@@ -670,8 +637,7 @@ impl KVCacheManagerCore {
         req_num_computed_tokens: usize,
     ) -> Result<()> {
         let hashes = PyBlockHashes::new(block_hashes);
-        Ok(self.coordinator.cache_blocks(
-            &mut self.outputs,
+        Ok(self.inner.cache_blocks(
             request_id,
             &hashes,
             num_tokens,
@@ -688,7 +654,7 @@ impl KVCacheManagerCore {
         processed_computed_tokens: usize,
         num_prompt_tokens: Option<usize>,
     ) -> Result<()> {
-        Ok(self.coordinator.remove_skipped_blocks(
+        Ok(self.inner.remove_skipped_blocks(
             request_id,
             processed_computed_tokens,
             num_prompt_tokens,
@@ -709,7 +675,7 @@ impl KVCacheManagerCore {
         num_prompt_tokens: Option<usize>,
     ) -> Result<()> {
         let py_hashes = block_hashes.map(PyBlockHashes::new);
-        Ok(self.coordinator.cache_retained_blocks(
+        Ok(self.inner.cache_retained_blocks(
             request_id,
             py_hashes.as_ref().map(|h| h as &dyn BlockHashSource),
             processed_computed_tokens,
@@ -735,8 +701,7 @@ impl KVCacheManagerCore {
         is_finished_normally: bool,
     ) -> Result<()> {
         let py_hashes = block_hashes.map(PyBlockHashes::new);
-        Ok(self.coordinator.free(
-            &mut self.outputs,
+        Ok(self.inner.free(
             request_id,
             py_hashes.as_ref().map(|h| h as &dyn BlockHashSource),
             processed_computed_tokens,
@@ -764,8 +729,7 @@ impl KVCacheManagerCore {
         is_finished_normally: bool,
     ) -> Result<Vec<u32>> {
         let py_hashes = block_hashes.map(PyBlockHashes::new);
-        Ok(self.coordinator.pop_blocks_for_free(
-            &mut self.outputs,
+        Ok(self.inner.pop_blocks_for_free(
             request_id,
             py_hashes.as_ref().map(|h| h as &dyn BlockHashSource),
             processed_computed_tokens,
@@ -776,67 +740,48 @@ impl KVCacheManagerCore {
     }
 
     fn free_block_ids(&mut self, block_ids: Vec<u32>) -> Result<()> {
-        Ok(self.coordinator.pool.release(block_ids.into_iter())?)
+        Ok(self.inner.free_block_ids(block_ids)?)
     }
 
     fn touch_block_ids(&mut self, block_ids: Vec<u32>) -> Result<()> {
-        Ok(self.coordinator.pool.touch(&block_ids)?)
+        Ok(self.inner.touch_block_ids(&block_ids)?)
     }
 
     fn deprioritize_block_ids(&mut self, block_ids: Vec<u32>) -> Result<()> {
-        Ok(self.coordinator.pool.deprioritize_cached(&block_ids)?)
+        Ok(self.inner.deprioritize_block_ids(&block_ids)?)
     }
 
     fn get_cached_block_id(&self, block_hash: &[u8], group_id: usize) -> Option<u32> {
-        self.coordinator.pool.find_cached(block_hash, group_id)
+        self.inner.get_cached_block_id(block_hash, group_id)
     }
 
     fn is_block_unmaterialized(&self, block_id: u32) -> bool {
-        self.coordinator.pool.is_block_unmaterialized(block_id)
+        self.inner.is_block_unmaterialized(block_id)
     }
 
     fn filter_unhashed_view(&self, view: ComputedBlocks<'_>, include_nulls: bool) -> Vec<Vec<u32>> {
-        view.resolve()
-            .as_groups()
-            .iter()
-            .map(|tbl| {
-                let slice = if include_nulls {
-                    tbl.as_slice()
-                } else {
-                    tbl.live_slice()
-                };
-                self.coordinator.pool.filter_unhashed_blocks(slice, include_nulls)
-            })
-            .collect()
+        self.inner.filter_unhashed_view(view.resolve().as_groups(), include_nulls)
     }
 
     fn count_hashed_view(&self, view: ComputedBlocks<'_>) -> Vec<usize> {
-        view.resolve()
-            .as_groups()
-            .iter()
-            .map(|tbl| self.coordinator.pool.count_hashed_blocks(tbl.live_slice()))
-            .collect()
+        self.inner.count_hashed_view(view.resolve().as_groups())
     }
 
     fn unhashed_block_mask(&self, view: ComputedBlocks<'_>) -> Vec<Vec<bool>> {
-        view.resolve()
-            .as_groups()
-            .iter()
-            .map(|tbl| self.coordinator.pool.unhashed_block_mask(tbl.as_slice()))
-            .collect()
+        self.inner.unhashed_block_mask(view.resolve().as_groups())
     }
 
     fn get_blocks(&self, request_id: &str) -> NativeBlockView {
-        let groups = self.coordinator.get_block_ids(request_id);
+        let groups = self.inner.get_block_ids(request_id);
         NativeBlockView::new(groups.into_iter().map(BlockTable::from_dense).collect())
     }
 
     fn get_block_ids(&self, request_id: &str) -> Vec<Vec<u32>> {
-        self.coordinator.get_block_ids(request_id)
+        self.inner.get_block_ids(request_id)
     }
 
     fn get_block_ids_from_token(&self, request_id: &str, start_token: usize) -> Vec<Vec<u32>> {
-        self.coordinator.get_block_ids_from_token(request_id, start_token)
+        self.inner.get_block_ids_from_token(request_id, start_token)
     }
 
     fn get_block_ids_from_first_of(
@@ -844,15 +789,15 @@ impl KVCacheManagerCore {
         request_id: &str,
         block_ids: Vec<Vec<u32>>,
     ) -> Option<Vec<Vec<u32>>> {
-        self.coordinator.get_block_ids_from_first_of(request_id, &block_ids)
+        self.inner.get_block_ids_from_first_of(request_id, &block_ids)
     }
 
     fn get_block_ref_count(&self, block_id: u32) -> u32 {
-        self.coordinator.pool.ref_count(block_id)
+        self.inner.get_block_ref_count(block_id)
     }
 
     fn get_block_hash_info(&self, py: Python<'_>, block_id: u32) -> Result<BlockHashInfoPy> {
-        let (primary, secondaries, num_tokens) = self.coordinator.pool.block_hash_info(block_id)?;
+        let (primary, secondaries, num_tokens) = self.inner.get_block_hash_info(block_id)?;
         let primary = primary.map(|key| pack_cache_key(py, key)).transpose()?;
         let secondaries = if secondaries.is_empty() {
             PyTuple::empty(py)
@@ -877,102 +822,66 @@ impl KVCacheManagerCore {
         py: Python<'_>,
         cursor: Option<u32>,
     ) -> Result<Option<BlockHashInfoPy>> {
-        let Some(block_id) = self.coordinator.pool.next_free_block_id(cursor) else {
+        let Some(block_id) = self.inner.next_free_block_id(cursor) else {
             return Ok(None);
         };
         self.get_block_hash_info(py, block_id).map(Some)
     }
 
-    #[pyo3(signature = (
-        request_id,
-        num_tokens,
-        num_tokens_main_model,
-        num_encoder_tokens=0,
-        total_computed_tokens=0,
-        num_local_computed_tokens=0,
-        computed_blocks=None,
-        prefill_end=0,
-        num_prompt_tokens=None,
-        apply_admission_cap=false,
-        reachable_boundaries=None,
-    ))]
-    fn get_num_blocks_to_allocate(
+    fn get_request_remaining_blocks(
         &self,
-        request_id: &str,
-        num_tokens: usize,
-        num_tokens_main_model: usize,
-        num_encoder_tokens: usize,
-        total_computed_tokens: usize,
-        num_local_computed_tokens: usize,
-        computed_blocks: Option<ComputedBlocks<'_>>,
-        prefill_end: usize,
-        num_prompt_tokens: Option<usize>,
-        apply_admission_cap: bool,
-        reachable_boundaries: Option<Vec<usize>>,
+        request: &Bound<'_, PyAny>,
+        num_extra_tokens: usize,
     ) -> Result<usize> {
-        let resolved = computed_blocks.map(ComputedBlocks::resolve);
-        let computed_groups = resolved
-            .as_ref()
-            .map_or(self.coordinator.empty_groups(), ResolvedComputed::as_groups);
-        let context = AllocCheckContext {
-            req_id: self.coordinator.req_ids().get(request_id),
-            num_tokens,
-            num_tokens_main_model,
-            num_encoder_tokens,
-            total_computed_tokens,
-            num_local_computed_tokens,
-            prefill_end,
-            num_prompt_tokens,
-            apply_admission_cap,
-            reachable_boundaries: reachable_boundaries.as_deref().unwrap_or(&[]),
-        };
-        Ok(self.coordinator.get_num_blocks_to_allocate(&context, computed_groups)?)
+        Ok(self
+            .inner
+            .get_request_remaining_blocks(&PyRequestReader::new(request), num_extra_tokens)?)
     }
 
     fn defers_hit(&self, computed_blocks: ComputedBlocks<'_>) -> Result<bool> {
         let resolved = computed_blocks.resolve();
-        Ok(self.coordinator.defers_hit(resolved.as_groups())?)
+        Ok(self.inner.defers_hit(resolved.as_groups())?)
     }
 
     fn num_recyclable_hit_blocks(&self, computed_blocks: ComputedBlocks<'_>) -> Result<usize> {
         let resolved = computed_blocks.resolve();
-        Ok(self.coordinator.num_recyclable_hit_blocks(resolved.as_groups())?)
+        Ok(self.inner.num_recyclable_hit_blocks(resolved.as_groups())?)
     }
 
     fn estimate_cached_tokens(&self, request_id: &str) -> usize {
-        self.coordinator.estimate_cached_tokens(request_id)
+        self.inner.estimate_cached_tokens(request_id)
     }
 
     fn evict_blocks(&mut self, block_ids: Vec<u32>) -> Result<()> {
-        Ok(self.coordinator.pool.evict(block_ids)?)
+        Ok(self.inner.evict_blocks(block_ids)?)
     }
 
     fn evict_uncomputed_blocks(&mut self, request_id: &str, num_computed_tokens: usize) {
-        self.coordinator.evict_uncomputed_blocks(request_id, num_computed_tokens);
+        self.inner.evict_uncomputed_blocks(request_id, num_computed_tokens);
     }
 
     fn reset_prefix_cache(&mut self) -> bool {
-        self.coordinator.reset_prefix_cache()
+        self.inner.reset_prefix_cache()
     }
 
     fn new_step_starts(&mut self) -> Result<()> {
-        Ok(self.coordinator.new_step_starts()?)
+        Ok(self.inner.new_step_starts()?)
     }
 
     fn take_new_block_ids(&mut self) -> Vec<u32> {
-        self.outputs.take_new_block_ids()
+        self.inner.take_new_block_ids()
     }
 
     fn take_pending_cow_copies(&mut self) -> Vec<(u32, u32)> {
-        self.outputs.take_pending_cow_copies()
+        self.inner.take_pending_cow_copies()
     }
 
     fn take_pending_prefill_checkpoints(&mut self) -> Vec<PendingCheckpointGroup> {
-        self.coordinator.take_pending_prefill_checkpoints()
+        self.inner.take_pending_prefill_checkpoints()
     }
 
     fn take_pending_boundary_state_offloads(&mut self) -> Vec<(String, usize, u32, usize)> {
-        self.outputs.take_pending_boundary_state_offloads()
+        self.inner.take_pending_boundary_state_offloads()
     }
 
     fn finalize_partial_tail_offloads(
@@ -981,7 +890,7 @@ impl KVCacheManagerCore {
         num_computed_tokens: usize,
         num_in_flight_tokens: usize,
     ) -> Vec<(usize, u32, usize)> {
-        self.coordinator.finalize_partial_tail_offloads(
+        self.inner.finalize_partial_tail_offloads(
             request_id,
             num_computed_tokens,
             num_in_flight_tokens,
@@ -989,11 +898,11 @@ impl KVCacheManagerCore {
     }
 
     fn take_metrics_ops(&mut self) -> Vec<(u8, u32)> {
-        self.coordinator.pool.take_metrics_ops()
+        self.inner.take_metrics_ops()
     }
 
     fn take_raw_events<'py>(&mut self, py: Python<'py>) -> Result<Vec<Bound<'py, PyTuple>>> {
-        let events = self.coordinator.pool.take_raw_events();
+        let events = self.inner.take_raw_events();
         let mut out = Vec::with_capacity(events.len());
         for ev in events {
             let tup = match ev {
@@ -1028,29 +937,25 @@ impl KVCacheManagerCore {
     }
 
     fn get_num_skipped_blocks(&self, num_computed_tokens: usize) -> Vec<usize> {
-        self.coordinator.get_num_skipped_blocks(num_computed_tokens)
+        self.inner.get_num_skipped_blocks(num_computed_tokens)
     }
 
     fn record_blocks_for_zeroing(&mut self, request_id: &str, start_token: usize) -> Result<()> {
-        Ok(self.coordinator.record_blocks_for_zeroing(
-            &mut self.outputs,
-            request_id,
-            start_token,
-        )?)
+        Ok(self.inner.record_blocks_for_zeroing(request_id, start_token)?)
     }
 
     #[getter]
     fn full_attention_group_id(&self) -> Option<usize> {
-        self.coordinator.full_attention_group_id()
+        self.inner.full_attention_group_id()
     }
 
     #[getter]
     fn num_free_blocks(&self) -> usize {
-        self.coordinator.pool.num_free_blocks()
+        self.inner.num_free_blocks()
     }
 
     #[getter]
     fn usage(&self) -> f64 {
-        self.coordinator.pool.usage()
+        self.inner.usage()
     }
 }
