@@ -39,13 +39,14 @@ Native offload core
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
-| CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
+| CPU endpoint | Host rows, per-direction group refs, registration and host setup. | Scheduling, eviction, request state. |
+| CPU primary tier manager | Physical slot pool, key refcounts, prepare/complete; a key owns one or more slots, with eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
-| Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
+| Store triggers (`on_compute`, `on_hit`, `on_handoff`, `on_preemption`) | When finished/prompt/hit/preempted chunks become store jobs. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 
