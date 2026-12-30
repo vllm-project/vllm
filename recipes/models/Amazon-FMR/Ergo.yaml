@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-22
+  date_updated: 2026-12-29
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -845,6 +845,8 @@ presets:
     source: { label: "InferenceX #5737", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5737", key: "ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels", revision: 6297614ba25ed6071752c1f9280bf3346fa5c73f }
     image: "vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d"
     select:
+      # This image has the Rust frontend's Ergo support; the variant's image does not.
+      frontend: rust
       features: { tool_calling: true, reasoning: true, spec_decoding: true }
     args:
       # The variant's 65,536-token context is too short for AgentX traces; the lane runs the model's full context.
@@ -853,8 +855,6 @@ presets:
       - "--override-generation-config"
       - '{"max_new_tokens": 131072}'
     env:
-      # The variant offers only the Python frontend (the dedicated ROCm image); this lane ran the Rust frontend.
-      VLLM_USE_RUST_FRONTEND: "1"
       VLLM_ENGINE_READY_TIMEOUT_S: "7200"
       HSA_DISABLE_COREDUMP_ON_EXCEPTION: "1"
       # Shard the residual stream by token across the TP ranks on steps of 2,048+ tokens.
@@ -996,7 +996,6 @@ presets:
     json_args:
       --speculative-config: { attention_backend: "ROCM_AITER_UNIFIED_ATTN" }
     env:
-      VLLM_USE_RUST_FRONTEND: "1"
       VLLM_ROCM_USE_AITER: "1"
       VLLM_ENGINE_READY_TIMEOUT_S: "1800"
     runbook: |

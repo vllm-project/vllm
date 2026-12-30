@@ -42,7 +42,6 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
-from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
@@ -591,8 +590,7 @@ def dcp_shardq_context(
     if not mla_layer_name:
         return None
     mla_metadata = forward_context.attn_metadata[mla_layer_name]
-    assert isinstance(mla_metadata, MLACommonMetadata)
-    gathered_context = mla_metadata.dcp_gathered_context
+    gathered_context = getattr(mla_metadata, "dcp_gathered_context", None)
     if gathered_context is None:
         return None
     return mla_layer_name, gathered_context
