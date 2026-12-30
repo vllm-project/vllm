@@ -140,6 +140,7 @@ class OffloadingConnectorWorker:
                         not self.spec.config.canonical_layout
                         or not isinstance(spec, AttentionSpec)
                         or len(spans) != 1
+                        or layer_name not in mappings
                     )
                 ):
                     raise NotImplementedError(

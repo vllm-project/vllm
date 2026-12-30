@@ -773,9 +773,11 @@ def test_register_packed_kv_caches_skips_scratch_group():
     assert canonical.group_data_refs == [[CanonicalKVCacheRef(0, 2 * page)]]
 
 
-@pytest.mark.parametrize("canonical_layout", [False, True])
-def test_register_split_padded_pages(canonical_layout):
-    """Canonical transfers skip kernel padding; direct transfers reject it."""
+@pytest.mark.parametrize(
+    "canonical_layout,world_size", [(False, 1), (True, 1), (True, 2)]
+)
+def test_register_split_padded_pages(canonical_layout, world_size):
+    """Split padded pages require a canonical mapping that skips padding."""
     from vllm.v1.worker.utils import allocate_kv_cache
 
     unpadded = AttentionSpec(
@@ -812,11 +814,13 @@ def test_register_split_padded_pages(canonical_layout):
     worker, offload_spec = _make_worker(
         kv_cache_config, canonical_layout=canonical_layout
     )
-    if not canonical_layout:
+    # With TP = PCP = 1, a second worker prevents mapping derivation.
+    worker.vllm_config.parallel_config.world_size = world_size
+    offload_spec.config.parallel.is_parallelism_agnostic = False
+    if not canonical_layout or world_size != 1:
         with pytest.raises(NotImplementedError, match="split into kernel blocks"):
             worker.register_kv_caches(kv_caches)
         return
-    offload_spec.config.parallel.is_parallelism_agnostic = False
     worker.register_kv_caches(kv_caches)
     caches = offload_spec.get_worker.call_args[0][0]
     mapping = caches.group_data_refs[0][0].mapping
