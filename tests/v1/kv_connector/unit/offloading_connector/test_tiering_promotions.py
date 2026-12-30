@@ -49,7 +49,12 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
-from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
+from vllm.v1.kv_offload.base import (
+    LookupResult,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -278,6 +283,15 @@ class _Clock:
         monkeypatch.setattr(scheduler, "schedule", tick)
 
 
+def _finish_jobs_after(seconds, clock, secondary, monkeypatch):
+    get_finished_jobs = secondary.get_finished_jobs
+    monkeypatch.setattr(
+        secondary,
+        "get_finished_jobs",
+        lambda: get_finished_jobs() if clock.now > seconds else [],
+    )
+
+
 # Three of the prompt's eight chunks are on the CPU tier, the others only on the
 # secondary tier. At four tokens a second, prefilling the 20 tokens of those
 # five chunks takes five seconds.
@@ -301,15 +315,39 @@ def test_wait_for_a_promotion_ends_when_prefilling_would_have(
 
         clock = _Clock(monkeypatch, scheduler)
         secondary.chunks = _HoldsEverything()
-        get_finished_jobs = secondary.get_finished_jobs
-        monkeypatch.setattr(
-            secondary,
-            "get_finished_jobs",
-            lambda: get_finished_jobs() if clock.now > load_seconds else [],
-        )
+        _finish_jobs_after(load_seconds, clock, secondary, monkeypatch)
         assert _serve(scheduler, 8) == expected_hit_tokens
         # The wait starts at 1, and the load to the GPU takes one more step.
         assert clock.first_run == 2 + (expected_wait if bounded else load_seconds)
+
+
+def test_wait_for_the_only_window_counts_the_whole_prefill(monkeypatch):
+    """The last chunks of both groups are pending, and no other window is stored.
+    Without them the request prefills all eight chunks, not only these two."""
+    with _tiering_scheduler("full/swa2", prefill_tokens_per_s=4) as (
+        scheduler,
+        manager,
+        secondary,
+    ):
+        assert _serve(scheduler, 8) == 0
+        assert scheduler.reset_prefix_cache()
+        other = ReqContext(req_id="other")
+        manager.on_new_request(other)
+        keys = [make_offload_key(bytes([i]), 0) for i in range(6)]
+        positions = [BS * (i + 1) for i in range(6)]
+        store = manager.prepare_store(
+            keys, positions, other, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert store is not None and len(store.evicted_keys) == 4
+        manager.complete_store(keys, positions, other, trigger=StoreTrigger.ON_COMPUTE)
+        manager.on_request_finished(other)
+        manager._process_finished_jobs()  # its stores to the secondary tier
+
+        clock = _Clock(monkeypatch, scheduler)
+        secondary.chunks = _HoldsEverything()
+        _finish_jobs_after(4, clock, secondary, monkeypatch)
+        assert _serve(scheduler, 8) == 32
+        assert clock.first_run == 2 + 4
 
 
 def test_wait_for_a_silent_tier_ends_when_prefilling_would_have(monkeypatch):
@@ -360,8 +398,8 @@ def test_request_past_its_wait_bound_loads_only_readable_chunks(monkeypatch):
         clock = _Clock(monkeypatch, scheduler)
         secondary.chunks = _HoldsEverything()
         connector.on_new_request(request)
-        # Prefilling the last three chunks takes three seconds.
-        for _ in range(3):
+        # Prefilling the last five chunks takes five seconds.
+        for _ in range(5):
             assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
             assert manager._unallocated_promotion_keys
             clock.now += 1.0

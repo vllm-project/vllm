@@ -150,8 +150,8 @@ class SchedulerOffloadConfig(NamedTuple):
     retention_interval: int | None = None
     dcp_world_size: int = 1
     sync_load_budget_bytes: int = 0
-    # A request waits for pending chunks at most as long as prefilling them takes
-    # at this speed; None sets no bound.
+    # A request waits for pending chunks at most as long as prefilling what it
+    # cannot load without them takes at this speed; None sets no bound.
     prefill_tokens_per_s: float | None = None
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
@@ -435,7 +435,8 @@ class CommittedLoadPlan(NamedTuple):
     positions: tuple[int, ...]
     inputs: LoadPlanInputs
     # Time to prefill the tokens from the first chunk that was pending at the
-    # commit; None if the wait has no bound.
+    # commit, or from the end of the ready load once that is known; None if the
+    # wait has no bound.
     max_wait_s: float | None
 
 

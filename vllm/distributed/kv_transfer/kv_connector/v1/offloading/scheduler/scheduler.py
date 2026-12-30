@@ -1667,18 +1667,47 @@ class OffloadingConnectorScheduler(OffloadingParent):
         now: float,
     ) -> int | None:
         """Plan a load, and stop waiting for its pending chunks once prefilling
-        them would have taken as long. See `_plan_load` for the result."""
-        if not req_status.wait_bound_reached:
-            num_hit_tokens = self._plan_load(
-                req_status, max_num_new_tokens, _LookupProbe(), num_free_gpu_blocks
+        without them would have been as fast. See `_plan_load` for the result."""
+        if req_status.wait_bound_reached:
+            return self._plan_ready_load(
+                req_status, max_num_new_tokens, num_free_gpu_blocks
             )
-            if num_hit_tokens is not None or not self._reached_wait_bound(
-                req_status, now
-            ):
+        num_hit_tokens = self._plan_load(
+            req_status, max_num_new_tokens, _LookupProbe(), num_free_gpu_blocks
+        )
+        if num_hit_tokens is not None or not self._reached_wait_bound(req_status, now):
+            return num_hit_tokens
+        waiting = req_status.committed_plan
+        num_ready_tokens = self._plan_ready_load(
+            req_status, max_num_new_tokens, num_free_gpu_blocks
+        )
+        if waiting is not None:
+            # Without a pending window or state, the ready load can end far below
+            # the first pending chunk. Prefilling from there takes longer.
+            start_time = req_status.deferred_lookup_start_time
+            assert start_time is not None
+            assert self.config.prefill_tokens_per_s is not None
+            ready_end = req_status.num_locally_computed_tokens + (num_ready_tokens or 0)
+            max_wait_s = (
+                max(waiting.positions) - ready_end
+            ) / self.config.prefill_tokens_per_s
+            if now - start_time < max_wait_s:
+                num_hit_tokens = self._plan_load(
+                    req_status, max_num_new_tokens, _LookupProbe(), num_free_gpu_blocks
+                )
+                if (plan := req_status.committed_plan) is not None:
+                    req_status.committed_plan = plan._replace(max_wait_s=max_wait_s)
                 return num_hit_tokens
-            req_status.wait_bound_reached = True
+        req_status.wait_bound_reached = True
+        return num_ready_tokens
 
-        # Largest load that the primary tier can serve without a wait.
+    def _plan_ready_load(
+        self,
+        req_status: RequestOffloadState,
+        max_num_new_tokens: int | None,
+        num_free_gpu_blocks: int | None,
+    ) -> int | None:
+        """Plan the largest load that the primary tier can serve without a wait."""
         self._release_plan(req_status)
         while max_num_new_tokens != 0:
             probe = _LookupProbe(load_tier_filter=_PRIMARY_ONLY)
