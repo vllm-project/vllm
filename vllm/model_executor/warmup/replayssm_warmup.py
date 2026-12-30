@@ -131,7 +131,8 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
     )
 
     num_slots = min(num_committable_kv_blocks(runner) - 1, 2)
-    if num_slots <= 0:
+    # Both ReplaySSM warmups clear state slots directly, bypassing block tables.
+    if num_slots <= 0 or runner.block_tables.redirect_writes_to_null_block:
         return
 
     from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -227,7 +228,7 @@ def replayssm_autotune_warmup(runner: "GPUModelRunner") -> None:
         "randomize_inputs": True,
     }
     autotune = _replayssm_autotune_kwargs(runner, max_token_prefill_kwargs)
-    if autotune is None:
+    if autotune is None or runner.block_tables.redirect_writes_to_null_block:
         return
     max_num_reqs, decode_kwargs = autotune
     ensure_kv_cache_blocks(runner, 1 + max_num_reqs)

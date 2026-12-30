@@ -14,6 +14,7 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.warmup import replayssm_warmup as warmup
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import KVCacheLayout, MambaSpec
+from vllm.v1.worker.cpu.block_table import CPUBlockTables
 from vllm.v1.worker.utils import allocate_kv_cache
 
 PREFILL_KWARGS = {
@@ -116,12 +117,14 @@ def test_replayssm_autotune_kwargs_skipped(runner_kwargs, flashinfer_supported):
     assert result is None
 
 
-def test_replayssm_autotune_warmup_commits_dummy_slots_first():
-    """The dummy slots 1..max_num_reqs must be committed memory before the
-    autotune run and its cleanup touch them."""
+@pytest.mark.parametrize("redirect", [False, True], ids=["startup", "rewarm"])
+def test_replayssm_autotune_warmup_commits_dummy_slots_first(redirect):
+    """Commit slots before tuning at startup. Rewarm may only use the null block."""
     runner = _autotune_runner(
         query_len=1, max_num_tokens=128, num_blocks=64, committable_blocks=4
     )
+    runner.block_tables = CPUBlockTables([16], 4, 128, [1], torch.device("cpu"))
+    runner.block_tables.redirect_writes_to_null_block = redirect
     events: list[str] = []
     runner.extensible_kv_cache.commit = lambda n: events.append(f"commit {n}")
     runner._dummy_run = lambda **kwargs: events.append("dummy_run")
@@ -132,7 +135,7 @@ def test_replayssm_autotune_warmup_commits_dummy_slots_first():
         patch.object(warmup, "_temporary_replayssm_autotune_state"),
     ):
         warmup.replayssm_autotune_warmup(runner)
-    assert events == ["commit 4", "dummy_run"]
+    assert events == ([] if redirect else ["commit 4", "dummy_run"])
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLHNC])
