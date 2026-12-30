@@ -41,5 +41,6 @@ def get_kv_cache_layout(scheduler: SchedulerInterface) -> dict[str, Any] | None:
         "hash_lookahead_tokens": scheduler.num_hash_lookahead_tokens,
         "scheduled_spec_tokens": scheduler.num_spec_tokens,
         "partial_hash_hits": manager.enable_partial_hash_hits,
+        "prefix_caching_enabled": manager.enable_caching,
         "groups": groups,
     }

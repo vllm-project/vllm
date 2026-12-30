@@ -80,6 +80,8 @@ pub struct KvCacheLayout {
     pub scheduled_spec_tokens: u32,
     pub partial_hash_hits: bool,
     #[serde(default)]
+    pub prefix_caching_enabled: Option<bool>,
+    #[serde(default)]
     pub groups: Vec<KvCacheGroupLayout>,
 }
 

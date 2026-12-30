@@ -4748,6 +4748,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert_eq!(ready_response.kv_cache_groups[0].kind, "sliding_window");
     let layout = ready_response.kv_cache_layout.unwrap();
     assert!(layout.partial_hash_hits);
+    assert_eq!(layout.prefix_caching_enabled, None);
     assert_eq!(layout.groups[0].window_reach, Some(31));
     assert!(layout.groups[0].draft_window);
     assert_eq!(layout.groups[0].states, [(None, "1".to_string())]);

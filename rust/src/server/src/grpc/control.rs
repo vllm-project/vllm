@@ -631,6 +631,8 @@ fn kv_cache_layout(engine: &EngineCoreReadyResponse) -> Option<pb::KvCacheLayout
         hash_lookahead_tokens: layout.hash_lookahead_tokens,
         scheduled_spec_tokens: layout.scheduled_spec_tokens,
         partial_hash_hits: layout.partial_hash_hits,
+        prefix_caching_enabled: layout.prefix_caching_enabled,
+        hash_algo: engine.prefix_hash_config.as_ref().map(|config| config.hash_algo.clone()),
     })
 }
 

@@ -170,6 +170,7 @@ def test_kv_cache_group_metadata_uses_effective_dcp_block_sizes() -> None:
     "mode,lookahead,scheduled",
     [
         ("full", 0, 0),
+        ("no_apc", 0, 0),
         ("window", 0, 0),
         ("bounded", 0, 0),
         ("rebuilt", 0, 0),
@@ -191,7 +192,7 @@ def test_kv_cache_layout_without_events(mode, lookahead, scheduled, request):
         )
     config = create_test_vllm_config(
         kv_transfer_config=transfer,
-        cache_config=CacheConfig(block_size=16, enable_prefix_caching=True),
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=mode != "no_apc"),
     )
     if mode == "ngram":
         config.speculative_config = SpeculativeConfig(
@@ -238,6 +239,7 @@ def test_kv_cache_layout_without_events(mode, lookahead, scheduled, request):
 
     layout = get_kv_cache_layout(scheduler)
     assert layout is not None
+    assert layout["prefix_caching_enabled"] == (mode != "no_apc")
     assert layout["hash_block_size"] == 16
     assert layout["hash_lookahead_tokens"] == lookahead
     assert layout["scheduled_spec_tokens"] == scheduled

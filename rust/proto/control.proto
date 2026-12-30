@@ -82,6 +82,9 @@ message KvCacheLayout {
   // Maximum drafts scheduled per request after applying the engine's draft policy.
   uint32 scheduled_spec_tokens = 5;
   bool partial_hash_hits = 6;
+  optional bool prefix_caching_enabled = 7;
+  // Connectors may require block hashes even when local prefix caching is off.
+  optional string hash_algo = 8;
 }
 
 message KvCacheGroup {

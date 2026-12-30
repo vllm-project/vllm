@@ -3946,6 +3946,7 @@ async fn control_aggregates_multi_engine_capacity() {
         ready_1.data_parallel_rank = start_rank + 1;
         // Both engines hash blocks, but with different lookaheads.
         ready_1.prefix_hash_config = Some(PrefixHashConfig {
+            hash_algo: "sha256_cbor".into(),
             num_lookahead_tokens: 2,
             ..ready_0.prefix_hash_config.clone().expect("prefix hash config")
         });
@@ -3962,6 +3963,7 @@ async fn control_aggregates_multi_engine_capacity() {
                 hash_lookahead_tokens: lookahead,
                 scheduled_spec_tokens: 3,
                 partial_hash_hits: false,
+                prefix_caching_enabled: Some(ready.data_parallel_rank == start_rank),
                 groups: vec![KvCacheGroupLayout {
                     window_reach: Some(33),
                     draft_window: true,
@@ -4038,6 +4040,12 @@ async fn control_aggregates_multi_engine_capacity() {
                 layout.data_parallel_rank - start_rank + 1
             );
             assert_eq!(layout.scheduled_spec_tokens, 3);
+            let first = layout.data_parallel_rank == start_rank;
+            assert_eq!(layout.prefix_caching_enabled, Some(first));
+            assert_eq!(
+                layout.hash_algo.as_deref(),
+                Some(if first { "sha256" } else { "sha256_cbor" })
+            );
             assert_eq!(layout.groups[0].window_reach, Some(33));
             assert!(layout.groups[0].draft_window);
             assert_eq!(layout.groups[0].prefix_cacheable, Some(false));
