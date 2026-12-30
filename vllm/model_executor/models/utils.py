@@ -1502,7 +1502,7 @@ def load_draft_vocab_map(
     tensors = dict(weights)
     d2t, t2d = tensors.pop("d2t", None), tensors.pop("t2d", None)
     # Some drafts ship t2d as an index map instead of a 0/1 mask.
-    if d2t is not None and t2d is not None and t2d.max() <= 1:
+    if d2t is not None and t2d is not None and t2d.numel() and t2d.max() <= 1:
         marked = t2d.flatten().bool().nonzero().squeeze(-1)
         exact = marked - torch.arange(marked.numel(), device=marked.device)
         rounded = exact.to(torch.bfloat16).long()
