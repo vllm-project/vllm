@@ -48,6 +48,7 @@ class FakeEplbState:
         model_config: Any,
         *,
         model_name: str | None = None,
+        is_draft: bool = False,
     ) -> None:
         self.add_model_calls.append((model, model_config, model_name))
 
