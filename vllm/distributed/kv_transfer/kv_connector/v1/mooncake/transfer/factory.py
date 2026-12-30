@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.te import (
     TransferEngineBackend,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
+    DEFAULT_MAX_CACHED_SEGMENTS,
     DEFAULT_TRANSFER_TIMEOUT_S,
     TentTransferBackend,
 )
@@ -87,6 +88,7 @@ def create_transfer_backend(
     transfer_timeout_s: float | None = None,
     max_cached_segments: int | None = None,
     overrides: Mapping[str, Any] | None = None,
+    protocol_explicit: bool = False,
 ) -> TransferBackend:
     if kind == TE:
         if engine_cls is None:
@@ -101,22 +103,16 @@ def create_transfer_backend(
             protocol=protocol,
             device_name=device_name,
         )
-    timeout = (
-        DEFAULT_TRANSFER_TIMEOUT_S if transfer_timeout_s is None else transfer_timeout_s
-    )
-    if max_cached_segments is None:
-        return TentTransferBackend(
-            hostname=hostname,
-            protocol=protocol,
-            device_name=device_name,
-            transfer_timeout_s=timeout,
-            overrides=overrides,
-        )
     return TentTransferBackend(
         hostname=hostname,
         protocol=protocol,
         device_name=device_name,
-        transfer_timeout_s=timeout,
-        max_cached_segments=max_cached_segments,
+        transfer_timeout_s=DEFAULT_TRANSFER_TIMEOUT_S
+        if transfer_timeout_s is None
+        else transfer_timeout_s,
+        max_cached_segments=DEFAULT_MAX_CACHED_SEGMENTS
+        if max_cached_segments is None
+        else max_cached_segments,
         overrides=overrides,
+        protocol_explicit=protocol_explicit,
     )

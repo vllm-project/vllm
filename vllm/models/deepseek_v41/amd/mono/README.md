@@ -30,7 +30,13 @@ new, reading vLLM's KV records and weights as loaded.
 - Steps: decode only (FULL graph or eager), M <= 48 rows (8 requests x 6
   DSpark tokens), TP2 / TP4 / TP8 (gfx950), `fp8_ds_mla` KV records (ROCm) or,
   on gfx950, plain fp8 rows (`--kv-cache-dtype fp8_e4m3`, `MonoBuild.plain_fp8_kv`),
-  text tokens (the routing bias is `e_score_correction_bias`).
+  text tokens (the routing bias is `e_score_correction_bias`). On gfx942 the
+  replay batch of an eager prefill step also runs here, as decode-only steps of
+  32 rows, once the JIT warmup that follows the capture of the decode graphs
+  has compiled that step width (so not without graphs or without the warmup),
+  when the batch has no replay graph, serving is text-only with fixed
+  verification, and only its last request keeps more rows than a decode holds
+  (`DeepseekV41RocmModelState._replay_parts`).
 - Tuned builds (`MonoBuild.tuned`): on gfx950, the target's whole layers at
   TP2 and the target's and DSpark draft's whole layers at TP4 and TP8, of every
   compress ratio, compile paths tuned for those step widths, bit-exact against
@@ -187,9 +193,9 @@ pytest -v -s tests/models/test_dsv41_mono_numerics.py
 pytest -v -s tests/models/test_dsv41_mono_layers.py
 ```
 
-They give `11 passed, 8 skipped` and `12 passed, 12 skipped` there (the skips
+They give `11 passed, 8 skipped` and `14 passed, 12 skipped` there (the skips
 are gfx950's cases), in about 16 and 35 minutes with a cold JIT cache. A node
-of fewer GPUs skips these eleven as "needs 8 GPUs":
+of fewer GPUs skips these twelve as "needs 8 GPUs":
 
 - `test_mono_fast_build_matches_main_942`: the fast build against the
   256-CTA kernels on the same steps, digest by digest on every rank: every
@@ -208,12 +214,14 @@ of fewer GPUs skips these eleven as "needs 8 GPUs":
   rows with `--monokernel` on and off.
 - `test_largestep_in_padded_cuda_graphs[TP8-45req-padded-to-48]`: the
   large-step block in padded CUDA graphs against eager steps.
+- `test_mono_replay_batch_runs_by_parts[8]`: a prefill's replay batch as
+  decode-only steps on the mono path against vLLM's path, row by row.
 
 ## Step glue and fused LM head (gfx950; `amd/model_state.py`, `glue.py`, `lm_head/`)
 
 `DeepseekV41RocmModelState` (the model's own `get_model_state_cls`) attaches
 these to the model state's methods. Off gfx950, or without `--monokernel`,
-every override defers to the parent.
+each of them defers to the parent.
 
 - `_build_attn_metadata` writes the decode SWA metadata of every SWA group in
   one launch (`swa_group_meta.py`) in place of the builders' own launches.

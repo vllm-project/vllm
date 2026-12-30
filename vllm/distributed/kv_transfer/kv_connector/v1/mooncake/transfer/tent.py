@@ -97,6 +97,7 @@ class TentTransferBackend(TransferBackend):
         transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
         max_cached_segments: int = DEFAULT_MAX_CACHED_SEGMENTS,
         overrides: Mapping[str, Any] | None = None,
+        protocol_explicit: bool = False,
     ) -> None:
         self._timeout_s = parse_transfer_timeout_s(transfer_timeout_s)
         self._timeout_ms = (
@@ -109,11 +110,12 @@ class TentTransferBackend(TransferBackend):
             )
         self._max_cached_segments = max_cached_segments
         self._tent = _import_tent_module()
-        config = build_tent_config(
+        config, self.caller_sources, self.rdma_whitelist = build_tent_config(
             hostname=hostname,
             protocol=protocol,
             device_name=device_name,
             overrides=overrides,
+            protocol_explicit=protocol_explicit,
         )
         advertised_hostname = str(config["rpc_server_hostname"])
         socket.getaddrinfo(advertised_hostname, None)
@@ -162,6 +164,18 @@ class TentTransferBackend(TransferBackend):
         self._drain = threading.Condition()
         self._closing = False
         self._inflight = 0
+
+    @property
+    def config_report_reader(self) -> Callable[[], object] | None:
+        getter = getattr(self._engine, "get_config_report", None)
+        if not callable(getter):
+            logger.warning(
+                "Mooncake TENT has no callable get_config_report(). Skipping "
+                "native checks and the startup report. Upgrade to a Mooncake "
+                "build that supports get_config_report()."
+            )
+            return None
+        return getter
 
     @property
     def rpc_port(self) -> int:

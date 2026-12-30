@@ -588,6 +588,23 @@ def test_factory_builds_tent_backend(engine) -> None:
     assert backend._max_cached_segments == 3
 
 
+@pytest.mark.parametrize("max_cached_segments", [None, 3])
+def test_factory_rejects_disabled_explicit_protocol(
+    engine, max_cached_segments
+) -> None:
+    with pytest.raises(RuntimeError, match="mooncake_protocol=tcp"):
+        create_transfer_backend(
+            "tent",
+            engine_cls=None,
+            hostname="127.0.0.1",
+            protocol="tcp",
+            protocol_explicit=True,
+            device_name="",
+            max_cached_segments=max_cached_segments,
+            overrides={"transports": {"tcp": {"enable": False}}},
+        )
+
+
 @pytest.mark.parametrize(
     "env,enabled",
     [
