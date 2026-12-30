@@ -136,6 +136,143 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
         tl.store(gate_out_base + head_offs, g, mask=head_mask)
 
 
+@triton.jit
+def _fused_qk_rmsnorm_rope_gate_batched_kernel(
+    q_gate_ptr,
+    k_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    gate_out_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    cos_sin_cache_ptr,
+    positions_ptr,
+    q_gate_stride_t,
+    k_stride_t,
+    q_out_stride_t,
+    k_out_stride_t,
+    gate_out_stride_t,
+    cache_stride_p,
+    positions_stride_m,
+    positions_stride_t,
+    num_q_heads: tl.constexpr,
+    num_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    rotary_dim: tl.constexpr,
+    half_rotary: tl.constexpr,
+    eps: tl.constexpr,
+    norm_beta: tl.constexpr,
+    INPUT_DTYPE: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    ROT_HALF_BLOCK: tl.constexpr,
+    BLOCK_HEADS: tl.constexpr,
+    Q_HEAD_BLOCKS: tl.constexpr,
+    HAS_PASS: tl.constexpr,
+    HAS_MROPE: tl.constexpr,
+    MROPE_SECTION_H: tl.constexpr,
+    MROPE_SECTION_W: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    block_id = tl.program_id(1)
+    is_k = block_id >= Q_HEAD_BLOCKS
+
+    head_offs = tl.arange(0, HEAD_BLOCK)
+    head_mask = head_offs < head_dim
+    rot_offs = tl.arange(0, ROT_HALF_BLOCK)
+    rot_mask = rot_offs < half_rotary
+
+    # Load RoPE cos/sin once per token-block and reuse across BLOCK_HEADS heads.
+    pos_t = tl.load(positions_ptr + token * positions_stride_t).to(tl.int64)
+    if HAS_MROPE:
+        pos_h = tl.load(
+            positions_ptr + positions_stride_m + token * positions_stride_t
+        ).to(tl.int64)
+        pos_w = tl.load(
+            positions_ptr + 2 * positions_stride_m + token * positions_stride_t
+        ).to(tl.int64)
+        is_h = (rot_offs % 3 == 1) & (rot_offs < 3 * MROPE_SECTION_H)
+        is_w = (rot_offs % 3 == 2) & (rot_offs < 3 * MROPE_SECTION_W)
+        pos = tl.where(is_h, pos_h, tl.where(is_w, pos_w, pos_t))
+    else:
+        pos = pos_t
+    cache_offset = pos * cache_stride_p
+    cos = tl.load(
+        cos_sin_cache_ptr + cache_offset + rot_offs, mask=rot_mask, other=0.0
+    ).to(tl.float32)
+    sin = tl.load(
+        cos_sin_cache_ptr + cache_offset + half_rotary + rot_offs,
+        mask=rot_mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    if is_k:
+        h_ids = (block_id - Q_HEAD_BLOCKS) * BLOCK_HEADS + tl.arange(0, BLOCK_HEADS)
+        h_mask = h_ids < num_kv_heads
+        in_base = k_ptr + token * k_stride_t + h_ids[:, None].to(tl.int64) * head_dim
+        out_base = (
+            k_out_ptr + token * k_out_stride_t + h_ids[:, None].to(tl.int64) * head_dim
+        )
+        w_ptr = k_weight_ptr
+    else:
+        h_ids = block_id * BLOCK_HEADS + tl.arange(0, BLOCK_HEADS)
+        h_mask = h_ids < num_q_heads
+        in_base = (
+            q_gate_ptr
+            + token * q_gate_stride_t
+            + h_ids[:, None].to(tl.int64) * (2 * head_dim)
+        )
+        out_base = (
+            q_out_ptr + token * q_out_stride_t + h_ids[:, None].to(tl.int64) * head_dim
+        )
+        w_ptr = q_weight_ptr
+
+    w = tl.load(w_ptr + head_offs, mask=head_mask, other=0.0).to(tl.float32) + norm_beta
+    full_mask = h_mask[:, None] & head_mask[None, :]
+    x = tl.load(in_base + head_offs[None, :], mask=full_mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=1) / head_dim
+    inv_rms = tl.rsqrt(var + eps)
+
+    if HAS_PASS:
+        x_norm = (x * inv_rms[:, None] * w[None, :]).to(INPUT_DTYPE).to(tl.float32)
+        pass_mask = full_mask & (head_offs[None, :] >= rotary_dim)
+        tl.store(out_base + head_offs[None, :], x_norm, mask=pass_mask)
+
+    rot_full_mask = h_mask[:, None] & rot_mask[None, :]
+    x_rot1 = tl.load(in_base + rot_offs[None, :], mask=rot_full_mask, other=0.0).to(
+        tl.float32
+    )
+    x_rot2 = tl.load(
+        in_base + half_rotary + rot_offs[None, :], mask=rot_full_mask, other=0.0
+    ).to(tl.float32)
+    w_rot1 = (
+        tl.load(w_ptr + rot_offs, mask=rot_mask, other=0.0).to(tl.float32) + norm_beta
+    )
+    w_rot2 = (
+        tl.load(w_ptr + half_rotary + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
+        + norm_beta
+    )
+    x_rot1 = (
+        (x_rot1 * inv_rms[:, None] * w_rot1[None, :]).to(INPUT_DTYPE).to(tl.float32)
+    )
+    x_rot2 = (
+        (x_rot2 * inv_rms[:, None] * w_rot2[None, :]).to(INPUT_DTYPE).to(tl.float32)
+    )
+
+    o1 = x_rot1 * cos[None, :] - x_rot2 * sin[None, :]
+    o2 = x_rot2 * cos[None, :] + x_rot1 * sin[None, :]
+    tl.store(out_base + rot_offs[None, :], o1, mask=rot_full_mask)
+    tl.store(out_base + half_rotary + rot_offs[None, :], o2, mask=rot_full_mask)
+
+    if not is_k:
+        gate_out_base = (
+            gate_out_ptr
+            + token * gate_out_stride_t
+            + h_ids[:, None].to(tl.int64) * head_dim
+        )
+        g = tl.load(in_base + head_dim + head_offs[None, :], mask=full_mask, other=0.0)
+        tl.store(gate_out_base + head_offs[None, :], g, mask=full_mask)
+
+
 def fused_qk_rmsnorm_rope_gate(
     q_gate: torch.Tensor,
     k: torch.Tensor,
@@ -239,6 +376,63 @@ def fused_qk_rmsnorm_rope_gate(
     half_rotary = rotary_dim // 2
     head_block = triton.next_power_of_2(head_dim)
     rot_half_block = triton.next_power_of_2(half_rotary)
+    input_dtype = tl.bfloat16 if q_gate.dtype == torch.bfloat16 else tl.float16
+
+    # Pack multiple heads per CTA when total work saturates SMs to amortize
+    # CTA launch overhead and reuse weights + cos/sin across heads.
+    block_heads = (
+        min(
+            max(2, 1024 // head_block),
+            triton.next_power_of_2(max(num_q_heads, num_kv_heads)),
+        )
+        if head_block <= 256 and max(num_q_heads, num_kv_heads) >= 2
+        else 1
+    )
+    q_head_blocks = triton.cdiv(num_q_heads, block_heads)
+    k_head_blocks = triton.cdiv(num_kv_heads, block_heads)
+    total_batched_blocks = n_tokens * (q_head_blocks + k_head_blocks)
+    if block_heads >= 2 and total_batched_blocks >= 512:
+        _fused_qk_rmsnorm_rope_gate_batched_kernel[
+            (n_tokens, q_head_blocks + k_head_blocks)
+        ](
+            q_gate,
+            k,
+            q_out,
+            k_out,
+            gate_out,
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            positions,
+            q_gate.stride(0),
+            k.stride(0),
+            q_out.stride(0),
+            k_out.stride(0),
+            gate_out.stride(0),
+            cos_sin_cache.stride(0),
+            positions_stride_m,
+            positions_stride_t,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            half_rotary,
+            eps,
+            norm_beta=norm_beta,
+            INPUT_DTYPE=input_dtype,
+            HEAD_BLOCK=head_block,
+            ROT_HALF_BLOCK=rot_half_block,
+            BLOCK_HEADS=block_heads,
+            Q_HEAD_BLOCKS=q_head_blocks,
+            HAS_PASS=rotary_dim < head_dim,
+            HAS_MROPE=has_mrope,
+            MROPE_SECTION_H=mrope_section_h,
+            MROPE_SECTION_W=mrope_section_w,
+            num_warps=4,
+            num_stages=2,
+        )
+        return q_out, k_out, gate_out
+
     num_warps = max(1, head_block // 64)
 
     grid = (n_tokens, num_q_heads + num_kv_heads)
