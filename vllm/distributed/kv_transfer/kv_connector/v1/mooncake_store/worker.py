@@ -1635,9 +1635,6 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
     return shared
 
 
-KVCacheMapping = KVCacheViews
-
-
 def _component_views(
     components: Sequence[torch.Tensor], num_blocks: int
 ) -> list[torch.Tensor]:
@@ -2440,10 +2437,7 @@ class MooncakeStoreWorker:
                 for g_idx in range(len(self.token_dbs))
             )
 
-    def register_kv_caches(
-        self,
-        kv_caches: KVCacheMapping,
-    ) -> None:
+    def register_kv_caches(self, kv_caches: KVCacheViews) -> None:
         """Register KV cache tensors and start transfer threads."""
         if self._capacity_only:
             return
@@ -2484,7 +2478,7 @@ class MooncakeStoreWorker:
                 group_tensors, num_blocks, layer_names=layer_names
             )
 
-            if not group_tensors or pool in registered_pools:
+            if not register_kv or not group_tensors or pool in registered_pools:
                 continue
             registered_pools.add(pool)
             for tensor in kv_caches.memory.registration_tensors[pool]:
@@ -2492,8 +2486,6 @@ class MooncakeStoreWorker:
                 if addr in regions:
                     continue
                 regions[addr] = group.host_resident
-                if not register_kv:
-                    continue
                 if (ret := self.store.register_buffer(addr, length)) != 0:
                     raise RuntimeError(
                         f"Mooncake register_buffer failed for {addr:#x} "
