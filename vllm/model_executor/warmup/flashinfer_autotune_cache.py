@@ -361,44 +361,17 @@ def shard_flashinfer_tuning_buckets(
     rank: int,
     world_size: int,
 ) -> tuple[int, ...]:
-    """Partition tuning buckets across ranks while keeping pow2 intervals intact.
+    """Stride-partition sorted tuning buckets across ranks (`[rank::world_size]`).
 
-    FlashInfer maps sizes within a power-of-2 interval to the interval ceiling
-    for power-of-2 ops, so all buckets sharing a power-of-2 ceiling remain on
-    the same rank to prevent duplicate profiling or overwriting ceiling keys
-    with a smaller token count.
+    Striding keeps each bucket on the same rank across multi-pass dummy runs
+    (where deferred-finalize passes use a prefix of the full bucket list) and
+    balances large-M token load evenly across ranks. Overflow ranks receive
+    the smallest bucket so every rank passes a non-empty `tuning_buckets`.
     """
-    unique_buckets = sorted(set(tuning_buckets))
+    unique_buckets = tuple(sorted(set(tuning_buckets)))
     if world_size <= 1 or not unique_buckets:
-        return tuple(unique_buckets)
-
-    groups_by_ceil: dict[int, list[int]] = {}
-    for bucket in unique_buckets:
-        pow2_ceil = 1 << (bucket - 1).bit_length() if bucket > 0 else 0
-        groups_by_ceil.setdefault(pow2_ceil, []).append(bucket)
-
-    # Greedy LPT assignment balances bucket count and token volume across ranks.
-    ordered_groups = sorted(
-        groups_by_ceil.values(),
-        key=lambda g: (len(g), max(g)),
-        reverse=True,
-    )
-    rank_loads: list[tuple[int, int, int]] = [(0, 0, r) for r in range(world_size)]
-    rank_buckets: list[list[int]] = [[] for _ in range(world_size)]
-    for group in ordered_groups:
-        num_buckets, total_tokens, target_rank = min(rank_loads)
-        rank_buckets[target_rank].extend(group)
-        rank_loads[target_rank] = (
-            num_buckets + len(group),
-            total_tokens + sum(group),
-            target_rank,
-        )
-    # When world_size exceeds the number of pow2 intervals, assign idle ranks
-    # the smallest interval so every rank passes a non-empty `tuning_buckets`
-    # and stays in `tune_mode=True` (nested `autotune(tune_mode=False)` is a
-    # refcounted no-op inside an outer `autotune(tune_mode=True)`).
-    selected = rank_buckets[rank] or ordered_groups[-1]
-    return tuple(sorted(selected))
+        return unique_buckets
+    return unique_buckets[rank::world_size] or (unique_buckets[0],)
 
 
 def _model_param_shape_digest(model: Any) -> str:
@@ -447,23 +420,6 @@ def can_shard_flashinfer_autotune(
     return all(sig == gathered[0] for sig in gathered)
 
 
-def _flashinfer_workload_key(raw_key: str, value: Any) -> str:
-    """Strip the winning runner class name (`value[0]`) from tuple index 1.
-
-    FlashInfer serializes legacy cache keys as `(<op>, '<RunnerClass>', ...)`
-    and stores `runner_name` at `value[0]` (`autotuner.py`). Stripping the
-    exact runner name at element 1 prevents runner-order shadowing when two
-    ranks pick different runner classes (including non-`*Runner` classes such
-    as `_BatchMLAPagedAttention*Backend`) for the same workload.
-    """
-    if isinstance(value, list) and value and isinstance(value[0], str):
-        sep = raw_key.find(", ")
-        token = f", {value[0]!r}, "
-        if sep != -1 and raw_key.startswith(token, sep):
-            return raw_key[:sep] + ", " + raw_key[sep + len(token) :]
-    return raw_key
-
-
 def merge_flashinfer_autotune_configs(
     gathered: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -471,7 +427,6 @@ def merge_flashinfer_autotune_configs(
     metadata: Any = None
     records: dict[str, Any] = {}
     entries: dict[str, Any] = {}
-    seen_workloads: set[str] = set()
     for cfg in gathered:
         if not isinstance(cfg, dict):
             continue
@@ -479,25 +434,33 @@ def merge_flashinfer_autotune_configs(
             metadata = cfg["_metadata"]
         cfg_records = cfg.get("_records")
         if isinstance(cfg_records, dict):
-            for rk, rv in cfg_records.items():
-                records.setdefault(rk, rv)
+            for namespace, ns_records in cfg_records.items():
+                if isinstance(ns_records, dict):
+                    merged_ns = records.setdefault(namespace, {})
+                    if isinstance(merged_ns, dict):
+                        for rk, rv in ns_records.items():
+                            merged_ns.setdefault(rk, rv)
+                else:
+                    records.setdefault(namespace, ns_records)
         for key, value in cfg.items():
             # FlashInfer reserves underscore-prefixed top-level keys (e.g.
-            # "_metadata", "_records", "_generation") for file-level metadata;
-            # tuned op keys are serialized tuple strings starting with "(".
+            # "_metadata", "_records", "_generation") for file-level metadata.
             if key.startswith("_"):
                 continue
-            workload = _flashinfer_workload_key(key, value)
-            if workload in seen_workloads:
-                continue
-            seen_workloads.add(workload)
-            entries[key] = value
+            entries.setdefault(key, value)
 
     merged: dict[str, Any] = {}
     if metadata is not None:
         merged["_metadata"] = metadata
     if records:
-        merged["_records"] = {k: records[k] for k in sorted(records)}
+        merged["_records"] = {
+            ns: (
+                {k: ns_val[k] for k in sorted(ns_val)}
+                if isinstance(ns_val, dict)
+                else ns_val
+            )
+            for ns, ns_val in sorted(records.items())
+        }
     for key in sorted(entries):
         merged[key] = entries[key]
     return merged
@@ -525,7 +488,9 @@ def merge_sharded_flashinfer_autotune_configs(
             gathered, local_cfg, group=tune_group.cpu_group
         )
         merged = merge_flashinfer_autotune_configs(gathered)
-        has_entries = any(not k.startswith("_") for k in merged)
+        has_entries = any(not k.startswith("_") for k in merged) or bool(
+            merged.get("_records")
+        )
         if not has_entries:
             return False
 
