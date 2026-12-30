@@ -60,6 +60,7 @@ def make_engine(handle: bool = True) -> tuple[EngineCoreProc, list[Any]]:
     engine = object.__new__(EngineCoreProc)
     engine.input_queue = queue.Queue()
     engine._deferred_inputs = deque()
+    engine._idle_state_callbacks = []
     engine.has_work = lambda: True
     handled: list[Any] = []
     if handle:
