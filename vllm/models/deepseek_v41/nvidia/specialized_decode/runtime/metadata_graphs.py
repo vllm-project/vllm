@@ -12,15 +12,10 @@ objects captured with it. A step of a shape without a recording builds its
 metadata eagerly. Under adaptive verification the requests of a step verify
 different numbers of drafts, split on the device: the shapes are then the
 steps' token counts.
-
-The specialized decode records the builds of its FlashInfer backends; SM80 and
-SM90 record those of their own SWA and indexer backends and of the stock
-FlashMLA and indexer builders they keep (`DeepseekV41MetadataGraphModelState`).
 """
 
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
-from functools import cache
 from typing import Any
 
 import torch
@@ -37,10 +32,8 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
     DeepseekSparseSWAFlashInferMetadataBuilder,
     DeepseekV4FlashInferSparseMLAMetadataBuilder,
 )
-from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
 from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerMetadataBuilder,
 )
@@ -49,9 +42,11 @@ from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
-# The recordable builders (see below) of the specialized decode, whose build() reads
-# how a varlen decode batch splits its tokens over its requests only from the device.
-_VARLEN_RECORDABLE_BUILDERS: frozenset[type] = frozenset(
+# Builders whose build() of a decode batch launches only capture-safe work (no
+# device-to-host reads, no pageable host-to-device copies) into persistent
+# buffers, with host arguments set by the batch shape. They read how a varlen
+# batch splits its tokens over its requests only from the device.
+_RECORDABLE_BUILDERS = frozenset(
     {
         CompressorMetadataBuilder,
         DeepseekSparseSWAFlashInferMetadataBuilder,
@@ -59,31 +54,6 @@ _VARLEN_RECORDABLE_BUILDERS: frozenset[type] = frozenset(
         DeepseekV4FlashInferSparseMLAMetadataBuilder,
     }
 )
-
-
-@cache
-def _recordable_builders() -> frozenset[type]:
-    """Builders whose build() of a uniform decode batch launches only
-    capture-safe work (no device-to-host reads, no pageable host-to-device
-    copies) into persistent buffers, with host arguments set by the batch shape.
-
-    The SM80 and SM90 builders are imported here, not at module load: their
-    modules load CuTe DSL kernels, which need `cuda.bindings` and `cutlass`.
-    """
-    from ..ampere.attention import AmpereSWAMetadataBuilder
-    from ..ampere.indexer_metadata import AmpereIndexerMetadataBuilder
-    from ..hopper.attention import HopperSWAMetadataBuilder
-    from ..hopper.indexer_metadata import HopperIndexerMetadataBuilder
-
-    return _VARLEN_RECORDABLE_BUILDERS | {
-        AmpereIndexerMetadataBuilder,
-        AmpereSWAMetadataBuilder,
-        DeepseekV32IndexerMetadataBuilder,
-        DeepseekV4FlashMLAMetadataBuilder,
-        HopperIndexerMetadataBuilder,
-        HopperSWAMetadataBuilder,
-    }
-
 
 # Recordable builders that only read their block table: on a table that other
 # builders clamp in place, they build on branches of their own once those have.
@@ -198,11 +168,8 @@ class AttnMetadataCudaGraphs:
     def can_record(self, attn_groups: list[list[AttentionGroup]]) -> bool:
         """Whether every metadata builder of `attn_groups` is recordable."""
         if self._recordable is None:
-            builders = (
-                _VARLEN_RECORDABLE_BUILDERS if self._varlen else _recordable_builders()
-            )
             self._recordable = all(
-                type(group.get_metadata_builder()) in builders
+                type(group.get_metadata_builder()) in _RECORDABLE_BUILDERS
                 for groups in attn_groups
                 for group in groups
             )
@@ -235,8 +202,8 @@ class AttnMetadataCudaGraphs:
         entry = self._graphs.get(key)
         if entry is None:
             logger.warning_once(
-                "DeepSeek-V4.1: a FULL decode step has no recorded "
-                "attention-metadata build; building it eagerly."
+                "DeepSeek-V4.1 specialized decode: a FULL decode step has no "
+                "recorded attention-metadata build; building it eagerly."
             )
             return None
         graph, attn_metadata = entry

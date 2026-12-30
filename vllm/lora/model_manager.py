@@ -1490,6 +1490,10 @@ class LoRAModelManager:
         self._registered_adapters.pop(adapter_id, None)
         return True
 
+    def has_adapter(self, adapter_id: int) -> bool:
+        """Check registration without changing LRU order."""
+        return adapter_id in self._registered_adapters
+
     def list_adapters(self) -> dict[int, LoRAModel]:
         return dict(self._registered_adapters.cache)
 
