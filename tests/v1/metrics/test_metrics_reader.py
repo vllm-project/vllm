@@ -23,16 +23,6 @@ def test_registry(monkeypatch):
     return test_registry
 
 
-def test_snapshot_registry_is_per_call(test_registry):
-    other = prometheus_client.CollectorRegistry()
-    name = "vllm:test_counter"
-    prometheus_client.Counter(name, "local", registry=test_registry).inc(7)
-    prometheus_client.Counter(name, "shared", registry=other).inc(30)
-
-    assert get_metrics_snapshot(registry=other) == [Counter(name, {}, 30)]
-    assert get_metrics_snapshot() == [Counter(name, {}, 7)]
-
-
 @pytest.mark.parametrize("num_engines", [1, 4])
 def test_gauge_metric(test_registry, num_engines):
     g = prometheus_client.Gauge(

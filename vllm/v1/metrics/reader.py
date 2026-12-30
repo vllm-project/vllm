@@ -77,10 +77,6 @@ class Histogram(Metric):
 def get_metrics_snapshot(*, registry: CollectorRegistry | None = None) -> list[Metric]:
     """An API for accessing in-memory Prometheus metrics.
 
-    Args:
-        registry: Registry to read for this snapshot. Defaults to the
-            process-local registry.
-
     Example:
         >>> for metric in llm.get_metrics():
         ...     if isinstance(metric, Counter):
