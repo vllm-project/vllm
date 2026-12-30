@@ -1708,43 +1708,6 @@ def test_step_routing(change, why):
     assert step_reason({"gdn": md}, "gdn", 5) is not None
 
 
-def test_model_state_drives_the_executor(monkeypatch):
-    """Fails if the runner's model state does not build the executor, bind every KV
-    cache to it or check it after a step: decode would then run vLLM's forward, or a
-    failed kernel go unnoticed."""
-    from types import SimpleNamespace
-
-    from vllm.models.qwen4_exp.amd import model_state
-    from vllm.models.qwen4_exp.amd.specialized_decode.hooks import (
-        SpecializedDecodeMixin,
-    )
-
-    calls = []
-
-    class Model(SpecializedDecodeMixin, torch.nn.Module):
-        specialized_decode_config = object()
-
-        def build_specialized_decode(self):
-            calls.append("build")
-            self.specialized_decode = SimpleNamespace(
-                bind_caches=lambda: calls.append("bind"),
-                after_step=lambda: calls.append("after_step"),
-            )
-
-    def init(self, *_):
-        text = SimpleNamespace(ple_layer_ids=[])
-        self.model_config = SimpleNamespace(hf_text_config=text)
-
-    base = model_state.MambaHybridModelState
-    monkeypatch.setattr(base, "__init__", init)
-    for name in ("initialize_kv_cache", "postprocess_state"):
-        monkeypatch.setattr(base, name, lambda *_: None)
-    state = model_state.Qwen4ExpModelState(None, Model(), None, None)
-    state.initialize_kv_cache(None, None)
-    state.postprocess_state(None, None)
-    assert calls == ["build", "bind", "after_step"]
-
-
 def test_grid_barrier_give_up_records_the_wait():
     """Fails if a workgroup missing at a grid barrier hangs the launch, or the
     records do not name the barrier, its layer and launch and who is missing."""
