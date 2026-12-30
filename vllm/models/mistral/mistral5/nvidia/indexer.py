@@ -10,9 +10,14 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -21,7 +26,10 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    get_fp8_min_max,
+    kMxfp8Dynamic,
+)
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
@@ -441,6 +449,120 @@ def _mistral5_indexer_k_norm_cache_write_fake(
     return None
 
 
+@triton.jit(do_not_specialize=["num_tokens"])
+def _fused_layernorm_mxfp8_quant_kernel(
+    x_ptr: tl.tensor,
+    x_row_stride: tl.tensor,
+    w_ptr: tl.tensor,
+    b_ptr: tl.tensor,
+    q_ptr: tl.tensor,
+    scale_ptr: tl.tensor,
+    num_tokens: tl.tensor,
+    eps: tl.tensor,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    launch_pdl: tl.constexpr,
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    valid = row < num_tokens
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
+    groups = tl.arange(0, BLOCK_SIZE // 32)
+    sf_offs = (
+        (groups % 4)
+        + (groups // 4) * 512
+        + (row % 32) * 16
+        + ((row % 128) // 32) * 4
+        + (row // 128) * 128 * (HIDDEN_SIZE // 32)
+    )
+    if not valid:
+        tl.store(
+            scale_ptr + sf_offs,
+            tl.zeros([BLOCK_SIZE // 32], dtype=tl.uint8),
+            mask=groups < HIDDEN_SIZE // 32,
+        )
+        return
+
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < HIDDEN_SIZE
+    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0)
+    b = tl.load(b_ptr + cols, mask=mask, other=0.0)
+
+    mean = tl.sum(x, axis=0) / HIDDEN_SIZE
+    diff = tl.where(mask, x - mean, 0.0)
+    var = tl.sum(diff * diff, axis=0) / HIDDEN_SIZE
+    normed = (
+        (x - mean) * tl.rsqrt(var + eps) * w.to(tl.float32) + b.to(tl.float32)
+    ).to(w.dtype)
+
+    offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+    y = tl.reshape(normed.to(tl.float32), (BLOCK_SIZE // 32, 32))
+    bits = (tl.max(tl.abs(y), axis=1) * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
+    e8m0 = tl.minimum(exponent + round_up.to(tl.int32), 254)
+    inv_scale = tl.where(
+        e8m0 == 0, 0.0, ((254 - e8m0) << 23).to(tl.float32, bitcast=True)
+    )
+    q = tl.maximum(tl.minimum(y * inv_scale[:, None], 448.0), -448.0)
+    tl.store(
+        q_ptr + row * HIDDEN_SIZE + offs,
+        q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
+        mask=offs < HIDDEN_SIZE,
+    )
+    tl.store(scale_ptr + sf_offs, e8m0.to(tl.uint8), mask=groups < HIDDEN_SIZE // 32)
+
+
+def _mistral5_indexer_layernorm_mxfp8_quant(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    num_tokens, hidden_size = x.shape
+    num_rows = (num_tokens + 127) // 128 * 128
+    q = x.new_empty((num_tokens, hidden_size), dtype=torch.float8_e4m3fn)
+    scales = x.new_empty((num_rows * (hidden_size // 32),), dtype=torch.uint8)
+    if num_tokens == 0:
+        return q, scales
+    block_size = triton.next_power_of_2(hidden_size)
+    _fused_layernorm_mxfp8_quant_kernel[(num_rows,)](
+        x,
+        x.stride(0),
+        weight,
+        bias,
+        q,
+        scales,
+        num_tokens,
+        float(eps),
+        HIDDEN_SIZE=hidden_size,
+        BLOCK_SIZE=block_size,
+        launch_pdl=current_platform.is_arch_support_pdl(),
+        num_warps=min(max(block_size // 512, 4), 8),
+        enable_fp_fusion=False,
+    )
+    return q, scales
+
+
+def _mistral5_indexer_layernorm_mxfp8_quant_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del weight, bias, eps
+    num_tokens, hidden_size = x.shape
+    num_rows = (num_tokens + 127) // 128 * 128
+    return (
+        x.new_empty((num_tokens, hidden_size), dtype=torch.float8_e4m3fn),
+        x.new_empty((num_rows * (hidden_size // 32),), dtype=torch.uint8),
+    )
+
+
 direct_register_custom_op(
     op_name="mistral5_indexer_q_quant_scale",
     op_func=_mistral5_indexer_q_quant_scale,
@@ -453,6 +575,12 @@ direct_register_custom_op(
     op_func=_mistral5_indexer_k_norm_cache_write,
     mutates_args=["indexer_k_cache"],
     fake_impl=_mistral5_indexer_k_norm_cache_write_fake,
+)
+
+direct_register_custom_op(
+    op_name="mistral5_indexer_layernorm_mxfp8_quant",
+    op_func=_mistral5_indexer_layernorm_mxfp8_quant,
+    fake_impl=_mistral5_indexer_layernorm_mxfp8_quant_fake,
 )
 
 
@@ -653,9 +781,35 @@ class Mistral5Indexer(nn.Module):
             skip_k_cache_insert=self.use_fused_fp8,
             skip_topk_buffer_clear=self.use_fused_fp8,
         )
+        self.use_fused_q_norm_mxfp8 = (
+            current_platform.is_cuda()
+            and not envs.VLLM_BATCH_INVARIANT
+            and hidden_size % 128 == 0
+            and get_input_quant_key(self.wq_b) == kMxfp8Dynamic
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        q_in = self.q_input_norm(hidden_states)
+        if (
+            self.use_fused_q_norm_mxfp8
+            and hidden_states.dtype == torch.bfloat16
+            and self.q_input_norm.weight is not None
+            and self.q_input_norm.bias is not None
+        ):
+            q_data, q_scale = torch.ops.vllm.mistral5_indexer_layernorm_mxfp8_quant(
+                hidden_states,
+                self.q_input_norm.weight,
+                self.q_input_norm.bias,
+                float(self.q_input_norm.eps),
+            )
+            q_in: torch.Tensor | QuantizedActivation = QuantizedActivation(
+                data=q_data,
+                scale=q_scale,
+                orig_dtype=self.q_input_norm.weight.dtype,
+                orig_shape=q_data.shape,
+                quant_key=kMxfp8Dynamic,
+            )
+        else:
+            q_in = self.q_input_norm(hidden_states)
         q, _ = self.wq_b(q_in)
         q = q.view(-1, self.n_heads, self.head_dim)
         kw, _ = self.wk_weights_proj(hidden_states)
