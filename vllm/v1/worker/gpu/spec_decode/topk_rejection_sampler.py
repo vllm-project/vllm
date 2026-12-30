@@ -325,10 +325,17 @@ def _reject_and_resample_topk_kernel(
     is_valid_rejected = rejected_draft >= 0
     row_vals = tl.load(kept_vals_ptr + resample_token_idx * K_PAD + kp)
     row_ids = tl.load(kept_ids_ptr + resample_token_idx * K_PAD + kp)
-    keep = row_vals > float("-inf")
+    target_keep = row_vals > float("-inf")
+    residual_keep = target_keep
     if not is_bonus and is_valid_rejected:
-        keep = keep & (row_ids != rejected_draft)
-    has_remaining = tl.sum(keep.to(tl.int32), axis=0) > 0
+        residual_keep = residual_keep & (row_ids != rejected_draft)
+    # Match _resample_kernel / _insert_resampled_kernel: when the residual
+    # support is empty (e.g. top_k=1 and the sole surviving token was rejected),
+    # fall back to drawing from the target support p; only fall back to token 0
+    # when the target support itself is empty (all -inf).
+    has_residual = tl.sum(residual_keep.to(tl.int32), axis=0) > 0
+    has_target = tl.sum(target_keep.to(tl.int32), axis=0) > 0
+    keep = tl.where(has_residual, residual_keep, target_keep)
     residual_logits = tl.where(keep, row_vals, float("-inf"))
     pos = tl.load(pos_ptr + resample_token_idx)
     _, win_lane = gumbel_noised_argmax(
@@ -343,7 +350,7 @@ def _reject_and_resample_topk_kernel(
         APPLY_TEMPERATURE=False,
     )
     resampled = tl.sum(tl.where(kp == win_lane, row_ids, 0), axis=0)
-    resampled = tl.where(has_remaining, resampled, 0)
+    resampled = tl.where(has_target, resampled, 0)
     tl.store(sampled_ptr + req_idx * sampled_stride + accepted_length, resampled)
 
 
@@ -357,6 +364,8 @@ def get_topk_first_n_keep(
     if not HAS_TRITON or not hasattr(tl, "topk"):
         return 0
     sampler = rej_sampler.sampler
+    # Intentionally exclude Sampler subclasses (e.g. GPUWatermarkSampler)
+    # that override sampling semantics.
     if type(sampler) is not Sampler:
         return 0
     if (
@@ -463,6 +472,9 @@ def topk_rejection_sample(
     kept_ids = logits.new_empty((num_logits, k_pad), dtype=torch.int64)
     kept_lse = logits.new_empty((num_logits,), dtype=torch.float32)
     argmax_id = logits.new_empty((num_logits,), dtype=torch.int64)
+    # K_PAD == 128 sorts K_PAD * GROUP = 4096 int64 keys per program; 8 warps
+    # reduces register pressure and spilling compared to 4 warps.
+    select_num_warps = 8 if k_pad >= 128 else 4
     _select_topk_topp_kernel[(num_logits,)](
         logits,
         lvl1,
@@ -483,7 +495,7 @@ def topk_rejection_sample(
         GROUPS_PER_SG=_GROUPS_PER_SG,
         K_PAD=k_pad,
         SG_BLOCK=sg_block,
-        num_warps=4,
+        num_warps=select_num_warps,
     )
 
     sampled = draft_sampled.new_empty(

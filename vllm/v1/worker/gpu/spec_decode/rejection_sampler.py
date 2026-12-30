@@ -295,8 +295,13 @@ class RejectionSampler:
         expanded_idx_mapping: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
+        topk_n_keep: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        n_keep = get_topk_first_n_keep(self, logits, draft_logits, idx_mapping_np)
+        n_keep = (
+            topk_n_keep
+            if topk_n_keep is not None
+            else get_topk_first_n_keep(self, logits, draft_logits, idx_mapping_np)
+        )
         if n_keep > 0:
             states = self.sampler.sampling_states
             sampled, num_sampled = topk_rejection_sample(
@@ -401,6 +406,7 @@ class RejectionSampler:
         num_reqs = input_batch.num_reqs
 
         skip_chunking = False
+        batch_topk_n_keep: int | None = None
         if (
             logits.shape[0] > max_chunk_logits
             and not self.enable_adaptive_verification
@@ -414,6 +420,8 @@ class RejectionSampler:
                 and topk_workspace_bytes(logits.shape[0], logits.shape[1], topk_n_keep)
                 <= max_chunk_logits * logits.shape[1] * _FP32_BYTES
             )
+            if skip_chunking:
+                batch_topk_n_keep = topk_n_keep
         if logits.shape[0] <= max_chunk_logits or skip_chunking:
             # One chunk covers the batch. Adaptive verification compacts the logits
             # without updating cu_num_logits_np (it keeps the pre-compacted layout),
@@ -453,6 +461,7 @@ class RejectionSampler:
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
+                topk_n_keep=batch_topk_n_keep,
             )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,

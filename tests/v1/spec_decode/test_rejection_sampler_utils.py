@@ -2658,3 +2658,60 @@ def test_rejection_sampler_topk_first_end_to_end_and_fallbacks(
     rej_block.sampler.add_request(0, SamplingParams(temperature=0.8, top_k=20))
     rej_block.sampler.apply_staged_writes()
     assert get_topk_first_n_keep(rej_block, logits[:5], None, one_idx) == 0
+
+
+def test_topk_rejection_residual_empty_falls_back_to_target_support():
+    """When the residual distribution has no remaining mass (e.g. a sole
+    surviving top-k=1 token is rejected), resampling falls back to the target
+    support rather than emitting token 0, matching _resample_kernel."""
+    from vllm.v1.worker.gpu.spec_decode.topk_rejection_sampler import (
+        _reject_and_resample_topk_kernel,
+    )
+
+    k_pad = 16
+    sole_token = 37
+    # Row 0: single finite token at `sole_token`, with artificially inflated LSE
+    # so the draft token `sole_token` is forced to be rejected, leaving an empty
+    # residual distribution.
+    # Row 1 (req 1): completely empty target support (all -inf), which must
+    # still fall back to token 0.
+    kept_vals = torch.full(
+        (4, k_pad), float("-inf"), device=DEVICE, dtype=torch.float32
+    )
+    kept_ids = torch.zeros((4, k_pad), device=DEVICE, dtype=torch.int64)
+    kept_vals[0, 0] = 5.0
+    kept_ids[0, 0] = sole_token
+    kept_lse = torch.tensor([100.0, 0.0, float("-inf"), 0.0], device=DEVICE)
+    argmax_id = torch.tensor([sole_token, 0, 0, 0], device=DEVICE, dtype=torch.int64)
+    draft_sampled = torch.tensor(
+        [0, sole_token, 0, 19], device=DEVICE, dtype=torch.int64
+    )
+    cu_num_logits = torch.tensor([0, 2, 4], device=DEVICE, dtype=torch.int32)
+    idx_mapping = torch.tensor([0, 1], device=DEVICE, dtype=torch.int32)
+    temps = torch.tensor([1.0, 1.0], device=DEVICE, dtype=torch.float32)
+    seeds = torch.tensor([123, 456], device=DEVICE, dtype=torch.int64)
+    pos = torch.tensor([0, 1, 0, 1], device=DEVICE, dtype=torch.int64)
+    sampled = torch.full((2, 2), -1, device=DEVICE, dtype=torch.int64)
+    num_sampled = torch.zeros((2,), device=DEVICE, dtype=torch.int32)
+
+    _reject_and_resample_topk_kernel[(2,)](
+        sampled,
+        sampled.stride(0),
+        num_sampled,
+        kept_vals,
+        kept_ids,
+        kept_lse,
+        argmax_id,
+        draft_sampled,
+        cu_num_logits,
+        idx_mapping,
+        temps,
+        seeds,
+        pos,
+        K_PAD=k_pad,
+        USE_FP64=False,
+        num_warps=1,
+    )
+    assert num_sampled.tolist() == [1, 1]
+    assert sampled[0, 0].item() == sole_token
+    assert sampled[1, 0].item() == 0
