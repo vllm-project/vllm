@@ -5,6 +5,7 @@
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,7 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.base import (
     LookupResult,
@@ -33,6 +34,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     ScheduleEndContext,
     StoreTrigger,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import SecondaryTierManager
@@ -65,9 +67,9 @@ def make_gqa_offloading_spec(
     total_kv_heads: int = 1,
     block_size: int = 64,
     head_size: int = 128,
+    sliding_window: int | None = None,
 ) -> TieringOffloadingSpec:
-    """Build a TieringOffloadingSpec for a GQA attention layer via
-    build_offloading_config."""
+    """Build a GQA spec with an optional second, sliding-window group."""
     extra_config: dict[str, int | bool] = {
         "canonical_layout": canonical,
         "cpu_bytes_to_use": 1 << 20,
@@ -91,23 +93,31 @@ def make_gqa_offloading_spec(
         head_size=head_size,
         dtype=torch.float16,
     )
+    groups = [make_kv_cache_group(["layer"], cache_spec)]
+    if sliding_window is not None:
+        swa = SlidingWindowManager.layer_config(
+            cache_spec, sliding_window=sliding_window
+        )
+        groups.append(make_kv_cache_group(["swa"], swa))
     kv_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer"], cache_spec)],
+        kv_cache_groups=groups,
     )
     return TieringOffloadingSpec(
         build_offloading_config(config, as_single_stage(kv_config))
     )
 
 
-def _gdn_config(tp: int, layout: str, window: int):
+def _gdn_config(tp: int, layout: str, window: int, padding: int = 0):
     config = _make_vllm_config(
         tensor_parallel_size=tp,
         extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 20},
     )
     config.cache_config.kv_cache_layout = "LBNHC"
     spec = make_gdn_spec(tp, layout, window, torch.float32)
+    if padding:
+        spec = replace(spec, page_size_padded=spec.page_size_bytes + padding)
     group = make_kv_cache_group(
         ["gdn"], spec, MambaManager, MambaManager.config(enable_prefix_caching=True)
     )
@@ -116,10 +126,10 @@ def _gdn_config(tp: int, layout: str, window: int):
 
 
 def make_gdn_offloading_spec(
-    tp: int, layout: str, window: int = 6
+    tp: int, layout: str, window: int = 6, padding: int = 0
 ) -> TieringOffloadingSpec:
     return TieringOffloadingSpec(
-        build_offloading_config(*_gdn_config(tp, layout, window))
+        build_offloading_config(*_gdn_config(tp, layout, window, padding))
     )
 
 
@@ -143,7 +153,7 @@ def _check_gdn_load(
     for rank in range(tp):
         config.parallel_config.rank = rank
         mapping = derive_canonical_mappings(config, cache, {"gdn": raw})["gdn"]
-        pages = load_canonical_pages(rows, load_spec, mapping)
+        pages = load_canonical_pages(rows, load_spec, mapping, rank)
         parts = [
             part.chunk(tp, dim=2)[rank] for part in conv.split((32, 32, 64), dim=2)
         ]
@@ -152,6 +162,37 @@ def _check_gdn_load(
             history = history.transpose(1, 2)
         reference = torch.cat((history.flatten(1), state.chunk(tp, dim=1)[rank]), dim=1)
         assert torch.equal(pages, reference), rank
+
+
+@pytest.fixture(
+    params=[
+        pytest.param((1, 2, None, None), id="full"),
+        pytest.param((1, 2, 128, None), id="full+swa-1to2"),
+        pytest.param((2, 1, 128, None), id="full+swa-2to1"),
+        pytest.param((2, 4, None, "ds"), id="gdn-ds-2to4"),
+        pytest.param((4, 2, None, "ds"), id="gdn-ds-4to2"),
+        pytest.param((2, 4, None, "sd"), id="gdn-sd-2to4"),
+        pytest.param((4, 2, None, "sd"), id="gdn-sd-4to2"),
+    ],
+)
+def cross_tp_restart(request):
+    writer_tp, reader_tp, sliding_window, layout = request.param
+
+    def spec(tp: int) -> TieringOffloadingSpec:
+        if layout is not None:
+            return make_gdn_offloading_spec(tp, layout)
+        return make_gqa_offloading_spec(
+            tp, total_kv_heads=4, sliding_window=sliding_window
+        )
+
+    writer, reader = spec(writer_tp), spec(reader_tp)
+    if sliding_window is None:
+        keys = [make_offload_key(h, 0) for h in (b"prefix-a", b"prefix-b")]
+    else:
+        # The same prefix has distinct KV bytes in the full and sliding groups.
+        assert len(writer.config.groups) == len(reader.config.groups) == 2
+        keys = [make_offload_key(b"prefix-a", group) for group in (0, 1)]
+    return writer, reader, keys, layout
 
 
 def _wait_tiering_idle(
@@ -205,8 +246,8 @@ def run_eviction_and_cross_tp_restart_promotion(
         [TieringOffloadingSpec, memoryview, threading.Lock], SecondaryTierManager
     ],
     alloc_tensor_fn: Callable[[int, int], torch.Tensor],
-    tp1_spec: TieringOffloadingSpec,
-    tp2_spec: TieringOffloadingSpec,
+    writer_spec: TieringOffloadingSpec,
+    reader_spec: TieringOffloadingSpec,
     manager_lock: threading.Lock,
     target_keys: list[OffloadKey],
     evict_keys: list[OffloadKey],
@@ -215,8 +256,8 @@ def run_eviction_and_cross_tp_restart_promotion(
 ) -> None:
     """Verify canonical blocks survive CPU eviction (promoted back on the same
     engine) and a cold-CPU restart at a different TP size."""
-    chunk_bytes = tp1_spec.kv_bytes_per_chunk
-    assert tp2_spec.kv_bytes_per_chunk == chunk_bytes
+    chunk_bytes = writer_spec.kv_bytes_per_chunk
+    assert reader_spec.kv_bytes_per_chunk == chunk_bytes
 
     def make_engine(spec: TieringOffloadingSpec):
         tensor = alloc_tensor_fn(2, chunk_bytes)
@@ -231,7 +272,7 @@ def run_eviction_and_cross_tp_restart_promotion(
 
     target_positions = positions_for(target_keys)
     evict_positions = positions_for(evict_keys)
-    tensor1, primary1, manager1 = make_engine(tp1_spec)
+    tensor1, primary1, manager1 = make_engine(writer_spec)
     try:
         store_ctx = ReqContext(req_id="store-target")
         with manager1.lock:
@@ -292,9 +333,9 @@ def run_eviction_and_cross_tp_restart_promotion(
         manager1.shutdown()
 
     # Simulated restart with a different TP size and cold CPU pool.
-    tensor2, primary2, manager2 = make_engine(tp2_spec)
+    tensor2, primary2, manager2 = make_engine(reader_spec)
     try:
-        restart_ctx = ReqContext(req_id="tp2-restart")
+        restart_ctx = ReqContext(req_id="restart")
         with manager2.lock:
             assert list(primary2.lookup(target_keys, restart_ctx)) == [
                 LookupResult.MISS
@@ -312,7 +353,7 @@ def run_eviction_and_cross_tp_restart_promotion(
                 tensor2,
                 load_spec2,
                 expected,
-                tp2_spec.config.parallel.tp_size,
+                reader_spec.config.parallel.tp_size,
                 gdn_layout,
             )
         with manager2.lock:

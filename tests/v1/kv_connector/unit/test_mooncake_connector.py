@@ -67,9 +67,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     TransferPlan,
     TransferRegion,
     _build_pending_block_slice,
-    _coalesce_copies,
-    _contiguous_runs,
-    _normalize_paired_block_order,
     get_mooncake_bootstrap_addr,
     should_launch_bootstrap_server,
 )
@@ -85,6 +82,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import 
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent_config import (
     build_tent_config,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
+    _coalesce_copies,
+    _contiguous_runs,
+    _normalize_paired_block_order,
 )
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend

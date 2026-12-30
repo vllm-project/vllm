@@ -129,7 +129,10 @@ class FakeCopyEngine(CopyEngine):
 
 
 def load_canonical_pages(
-    rows: torch.Tensor, spec: CPULoadStoreSpec, mapping: CanonicalPageMapping
+    rows: torch.Tensor,
+    spec: CPULoadStoreSpec,
+    mapping: CanonicalPageMapping,
+    worker_rank: int,
 ) -> torch.Tensor:
     """Run the worker on promoted rows with a synchronous CPU copy stream."""
     count = len(spec.block_ids)
@@ -154,6 +157,8 @@ def load_canonical_pages(
     class Endpoint(CPUEndpoint):
         cpu_rows = [TensorRows.of(canonical)]
         layer_refs_per_group = [[ref]]
+        store_layer_refs_per_group = layer_refs_per_group
+        rank = worker_rank
         blocks_per_chunk = 1
         canonical_layout = True
 

@@ -355,6 +355,15 @@ def _gdn_mapping(
         or raw.stride(0) % spec.dtypes[1].itemsize
     ):
         return None
+    if ctx.tp_size == 1:
+        return CanonicalPageMapping(
+            canonical_page_size_bytes=page,
+            local_page_size_bytes=page,
+            runs=(CopyRun(0, 0, page, 1, page, page),),
+            num_writers=1,
+            writer_index=0,
+            parallelism_agnostic=True,
+        )
     conv = spec.components["conv"]
     assert isinstance(conv, ConvComponentSpec)
     # DS shards contiguous channel histories. SD repeats the same sharding
