@@ -21,7 +21,7 @@ from vllm.distributed.device_communicators.pynccl_wrapper import (
     ncclRedOpTypeEnum,
     ncclUniqueId,
 )
-from vllm.distributed.utils import StatelessProcessGroup
+from vllm.distributed.utils import StatelessProcessGroup, all_reduce_int
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
 
@@ -128,15 +128,33 @@ class PyNcclCommunicator:
             self.available = False
             self.disabled = True
             return
+        nccl: NCCLLibrary | None = None
         try:
-            self.nccl = NCCLLibrary(library_path)
-        except Exception:
+            nccl = NCCLLibrary(library_path)
+        except Exception as exc:
             # disable because of missing NCCL library
             # e.g. in a non-GPU environment
+            logger.debug("Rank %d failed to load NCCL library: %s", self.rank, exc)
+
+        local_ok = nccl is not None
+        if not isinstance(group, StatelessProcessGroup):
+            all_ok = all_reduce_int(group, int(local_ok), ReduceOp.MIN) == 1
+        else:
+            all_ok = all(group.all_gather_obj(local_ok))
+
+        if not all_ok:
+            if local_ok:
+                logger.warning(
+                    "Disabling PyNcclCommunicator on rank %d because another "
+                    "rank failed to load the NCCL library.",
+                    self.rank,
+                )
             self.available = False
             self.disabled = True
             return
 
+        assert nccl is not None
+        self.nccl = nccl
         self.available = True
         self.disabled = False
         self._suspended = False

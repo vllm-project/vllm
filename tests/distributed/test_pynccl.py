@@ -721,3 +721,102 @@ def test_pynccl_suspend_noop_without_symbol():
     comm.nccl.ncclCommSuspend.assert_not_called()
     comm.nccl.ncclCommResume.assert_not_called()
     assert comm._suspended is False
+
+
+def _asymmetric_nccl_load_worker(
+    rank: int, port: int, use_stateless: bool, failing_rank: int, q
+):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from vllm.distributed.utils import StatelessProcessGroup
+
+    def fake_nccl_ctor(library_path=None):
+        if library_path is not None:
+            raise OSError(f"cannot open shared object file: {library_path}")
+        return object()
+
+    if use_stateless:
+        pg = StatelessProcessGroup.create(
+            host="127.0.0.1",
+            port=port,
+            rank=rank,
+            world_size=2,
+            store_timeout=3,
+        )
+    else:
+        os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+        torch.distributed.init_process_group(
+            "gloo",
+            init_method=f"tcp://127.0.0.1:{port}",
+            rank=rank,
+            world_size=2,
+            timeout=timedelta(seconds=3),
+        )
+        pg = torch.distributed.new_group(
+            [0, 1], backend="gloo", timeout=timedelta(seconds=3)
+        )
+
+    lib_path = "/nonexistent/libnccl.so.missing" if rank == failing_rank else None
+    try:
+        with patch(
+            "vllm.distributed.device_communicators.pynccl.NCCLLibrary",
+            side_effect=fake_nccl_ctor,
+        ):
+            comm = PyNcclCommunicator(
+                pg, device=torch.device("cpu"), library_path=lib_path
+            )
+            q.put((rank, "OK", comm.available, comm.disabled))
+    except Exception as exc:
+        q.put((rank, f"ERR:{type(exc).__name__}:{exc}", None, None))
+    finally:
+        if not use_stateless and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("use_stateless", [False, True])
+@pytest.mark.parametrize("failing_rank", [0, 1])
+def test_pynccl_init_asymmetric_nccl_load_failure_no_deadlock(
+    use_stateless: bool, failing_rank: int
+):
+    """All ranks must coordinate and disable PyNcclCommunicator when any rank
+    fails to load NCCLLibrary, instead of deadlocking in broadcast or init."""
+    import multiprocessing
+    import time
+
+    from vllm.utils.network_utils import get_open_port
+
+    ctx = multiprocessing.get_context("spawn")
+    q = ctx.Queue()
+    port = get_open_port()
+    procs = [
+        ctx.Process(
+            target=_asymmetric_nccl_load_worker,
+            args=(r, port, use_stateless, failing_rank, q),
+        )
+        for r in (0, 1)
+    ]
+    for p in procs:
+        p.start()
+
+    results = {}
+    deadline = time.monotonic() + 10.0
+    while len(results) < 2 and time.monotonic() < deadline:
+        try:
+            item = q.get(timeout=0.5)
+            results[item[0]] = item[1:]
+        except Exception:
+            pass
+
+    for p in procs:
+        p.join(timeout=5)
+        if p.is_alive():
+            p.terminate()
+            p.join()
+
+    assert set(results.keys()) == {0, 1}, f"Missing rank results: {results}"
+    for r in (0, 1):
+        status, available, disabled = results[r]
+        assert status == "OK", f"rank {r} failed: {status}"
+        assert available is False
+        assert disabled is True
