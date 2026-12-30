@@ -41,7 +41,6 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     get_speculator_config_class,
     registered_speculative_methods,
 )
-from vllm.v1.worker.gpu.spec_decode.suffix.config import SuffixSpeculatorConfig
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
@@ -2217,21 +2216,6 @@ class SpeculativeConfig:
             raise ValueError(
                 "masked_token_ids is not supported with "
                 f"rejection_sample_method={self.rejection_sample_method!r}."
-            )
-
-        if (
-            self.method == "suffix"
-            and self.rejection_sample_method in ("fly", "synthetic")
-            and SuffixSpeculatorConfig.corpus_enabled(self)
-        ):
-            raise ValueError(
-                f"rejection_sample_method={self.rejection_sample_method!r} can "
-                "accept draft tokens that the target model rejects. With "
-                "method='suffix', drafts can come from the cross-request corpus, "
-                "so content from other requests can appear in this request's "
-                "output. Set suffix_decoding_corpus_tokens=0 to disable the "
-                "corpus, or use a lossless rejection_sample_method "
-                "('standard' or 'block')."
             )
 
         self.verify_equal_vocab_size_if_draft_model()

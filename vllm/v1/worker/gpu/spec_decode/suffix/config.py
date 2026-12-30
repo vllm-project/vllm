@@ -46,6 +46,17 @@ class SuffixSpeculatorConfig(SpeculatorConfig):
                 f"suffix_decoding_max_cached_requests="
                 f"{spec.suffix_decoding_max_cached_requests} must be >= 0"
             )
+        lossy = spec.rejection_sample_method in ("fly", "synthetic")
+        if lossy and cls.corpus_enabled(spec):
+            raise ValueError(
+                f"rejection_sample_method={spec.rejection_sample_method!r} can "
+                "accept draft tokens that the target model rejects. With "
+                "method='suffix', drafts can come from the cross-request corpus, "
+                "so content from other requests can appear in this request's "
+                "output. Set suffix_decoding_corpus_tokens=0 to disable the "
+                "corpus, or use a lossless rejection_sample_method "
+                "('standard' or 'block')."
+            )
 
     @staticmethod
     def corpus_enabled(spec: "SpeculativeConfig") -> bool:
