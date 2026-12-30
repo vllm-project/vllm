@@ -163,16 +163,17 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
                 "expert parallel ranks on several hosts without multi-node NVLink "
                 "(needs one host, or a GB200 / GB300 / VR200 rack)"
             )
-        # Each external-LB or Ray launch only knows its own DP ranks, and an
-        # external launcher places the ranks itself: an explicit choice trusts
-        # that they share a host, `auto` does not.
+        # Each external-LB or Ray DP launch only knows its own DP ranks, and Ray
+        # or an external launcher places the workers itself: an explicit
+        # choice trusts that they share a host, `auto` does not.
         elif auto and (
             parallel.data_parallel_external_lb
             or parallel.data_parallel_backend == "ray"
+            or parallel.use_ray
             or parallel.distributed_executor_backend == "external_launcher"
         ):
             reasons.append(
-                "external DP load balancing, Ray DP or an external launcher without "
+                "external DP load balancing, Ray or an external launcher without "
                 "multi-node NVLink (needs one vLLM launch for all DP ranks, or a "
                 "GB200 / GB300 / VR200 rack)"
             )

@@ -403,6 +403,7 @@ _EXTERNAL_LB = {
     "data_parallel_rank": 1,
 }
 _EXTERNAL_LAUNCHER = {"distributed_executor_backend": "external_launcher"}
+_RAY = {"distributed_executor_backend": "ray"}
 _LOCALITY_DOMAINS = {"env": {"VLLM_USE_LOCALITY_DOMAINS": "1"}}
 _W4A16 = _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "W4A16_NVFP4"))
 # Quark's NVFP4 W4A4 has ModelOpt's quant keys but not its experts method.
@@ -466,6 +467,10 @@ _CHECKPOINT = {"enable_sleep_mode": True, "checkpoint_prepare_on_startup": True}
         (_EXTERNAL_LAUNCHER, ()),
         ({**_EXTERNAL_LAUNCHER, "auto": True}, ("an external launcher",)),
         ({**_EXTERNAL_LAUNCHER, "auto": True, "multi_node_nvlink": True}, ()),
+        # So does Ray's executor with local DP ranks, which places the workers.
+        (_RAY, ()),
+        ({**_RAY, "auto": True}, ("Ray",)),
+        ({**_RAY, "auto": True, "multi_node_nvlink": True}, ()),
         # The routed experts run as the checkpoint's NVFP4 W4A4 only without a
         # quantization_config that requantizes them or overrides their
         # activation.
@@ -556,6 +561,11 @@ def test_deployment_requirements(
         # The launcher's rank env; ParallelConfig also sets this one.
         monkeypatch.setenv("RANK", "0")
         monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    if change.get("distributed_executor_backend") == "ray":
+        # No Ray cluster runs: only the configs are built.
+        monkeypatch.setattr(
+            "vllm.v1.executor.ray_utils.assert_ray_available", lambda: None
+        )
     if slots := change.pop("eplb_plan_slots", None):
         # One MoE layer whose extra slots hold the first experts again.
         plan = str(tmp_path / "plan.npz")
