@@ -2126,12 +2126,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             or req_status.partial_tail_boundary == end_token
         ):
             return self._window_group_ids
-        committed = req_status.load_sources
         blocks_per_chunk = self.config.blocks_per_chunk
         loadable: list[int] = []
-        for group_config, group_state in zip(
-            self.config.kv_group_configs, req_status.group_states
-        ):
+        for group_config, _, hit_start_chunk in self._load_ranges(req_status, hit_end):
             if not issubclass(group_config.manager_cls, SlidingWindowManager):
                 continue
             tpb = group_config.tokens_per_block
@@ -2152,11 +2149,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             ):
                 continue
             start_chunk = first_block // blocks_per_chunk
-            num_chunks = cdiv(end_token, group_config.tokens_per_chunk)
-            offload_keys = group_state.offload_keys
-            if all(
-                offload_keys[i] in committed for i in range(start_chunk, num_chunks)
-            ):
+            if first_block >= end_block or start_chunk >= hit_start_chunk:
                 loadable.append(group_config.group_idx)
         return tuple(loadable)
 
@@ -2331,7 +2324,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             block_indices.append(load_start_gpu_block_idx)
 
         req_context = req_status.make_req_context()
-        if req_status.committed_plan is None:
+        if not keys_to_load:
+            self._release_plan(req_status)
+        elif req_status.committed_plan is None:
             # The hit was returned uncommitted. Commit it for its sources; the
             # load below takes over the pins.
             self._report_request_keys(req_status)

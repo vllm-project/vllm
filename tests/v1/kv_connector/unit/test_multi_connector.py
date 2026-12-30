@@ -1032,20 +1032,23 @@ def test_cpu_offload_hybrid_rejects_unsupported_range_layouts(layout):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("kind", ["swa", "mamba"])
 @pytest.mark.parametrize(
-    "cpu_idx,cpu_end,peer_end,peer_groups,cpu_range,owns_win",
+    "kind,cpu_idx,cpu_end,peer_end,peer_groups,cpu_range,owns_win,swa_window",
     [
-        (0, 64, 96, [0, 1], (0, 64), False),  # prefix-only on CPU
-        (1, 96, 80, [0], (80, 96), True),  # peer-first; SWA starts before 80
-        (1, 96, 96, [0], None, True),  # window-only on CPU
+        ("swa", 0, 64, 96, [0, 1], (0, 64), False, 32),  # prefix-only on CPU
+        ("mamba", 0, 64, 96, [0, 1], (0, 64), False, 32),
+        ("swa", 1, 96, 80, [0], (80, 96), True, 32),  # peer-first; SWA starts before 80
+        ("mamba", 1, 96, 80, [0], (80, 96), True, 32),
+        ("swa", 1, 96, 96, [0], None, True, 32),  # window-only on CPU
+        ("mamba", 1, 96, 96, [0], None, True, 32),
+        ("swa", 1, 96, 96, [0], None, True, 1),  # window-only, zero retained blocks
     ],
 )
 def test_cpu_offload_hybrid_range_loads(
-    kind, cpu_idx, cpu_end, peer_end, peer_groups, cpu_range, owns_win
+    kind, cpu_idx, cpu_end, peer_end, peer_groups, cpu_range, owns_win, swa_window
 ):
     cfg = _cpu_range_config({"endpoint": peer_end, "groups": peer_groups}, cpu_idx)
-    cache = _range_cache(kind, num_blocks=64)
+    cache = _range_cache(kind, num_blocks=64, sliding_window=swa_window)
     with _open_cpu_range(cfg, cache, cpu_idx) as (multi, _, manager):
         request = create_request(num_tokens=160)
         n = cpu_end // 16
@@ -1056,7 +1059,7 @@ def test_cpu_offload_hybrid_range_loads(
         )
         multi.on_new_request(request)
         assert multi.get_num_new_matched_tokens(request, 0) == (96, True)
-        w_start = 4 if kind == "swa" else 5
+        w_start = 6 if swa_window == 1 else (4 if kind == "swa" else 5)
         full_ids = list(range(10, 16))
         win_ids = [20 + i if i >= w_start else 0 for i in range(6)]
         blocks = KVCacheBlocks(
@@ -1078,7 +1081,7 @@ def test_cpu_offload_hybrid_range_loads(
         assert job.dst_spec.group_sizes == [len(exp_full), len(exp_win)]
         assert job.dst_spec.block_indices == [
             s_blk if exp_full else 0,
-            w_start if exp_win else 0,
+            w_start if owns_win else 0,
         ]
         assert job.dst_spec.block_ids.tolist() == exp_full + exp_win
         pinned = set(full_keys[s_blk:e_blk]) | (
@@ -1090,6 +1093,7 @@ def test_cpu_offload_hybrid_range_loads(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("commit_readable_hits", [True, False])
 @pytest.mark.parametrize(
     "kind,swa_window,bpc,hit_end,query_end,expected",
     [
@@ -1100,7 +1104,7 @@ def test_cpu_offload_hybrid_range_loads(
     ],
 )
 def test_cpu_offload_hybrid_window_ids_shortened_prefix(
-    kind, swa_window, bpc, hit_end, query_end, expected
+    commit_readable_hits, kind, swa_window, bpc, hit_end, query_end, expected
 ):
     cfg = _cpu_range_config({"endpoint": 128, "groups": [0, 1]}, blocks_per_chunk=bpc)
     cache = _range_cache(kind, num_blocks=64, sliding_window=swa_window)
@@ -1115,7 +1119,12 @@ def test_cpu_offload_hybrid_window_ids_shortened_prefix(
         ]
         _seed_offload_keys(manager, keys, [stride * (i + 1) for i in range(n)] * 2)
         cpu.on_new_request(request)
-        assert cpu.get_num_new_matched_tokens(request, 0) == (hit_end, True)
+        if commit_readable_hits:
+            assert cpu.get_num_new_matched_tokens(request, 0) == (hit_end, True)
+        else:
+            assert cpu.scheduler.get_num_new_matched_tokens(
+                request, 0, commit_readable_hits=False
+            ) == (hit_end, True)
         assert cpu.get_loadable_window_group_ids(request, query_end) == expected
 
 
