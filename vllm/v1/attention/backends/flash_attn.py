@@ -101,6 +101,9 @@ FA4_DENSE_MAX_SEQLEN_K = 8192
 FA4_DENSE_LONG_SEQLEN_K = 16384
 # One KV head of head size 512 over this many keys outgrows Hopper's L2.
 FA4_DENSE_KV_CLUSTER_SEQLEN_K = 65536
+# Upper bound on FA2 FULL CUDA graph decode KV splits. Avoids baking excessive
+# split counts (64+) from max_model_len capture while keeping 16K decode parity.
+_FA2_CUDA_GRAPH_MAX_NUM_SPLITS = 16
 
 
 class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"]):
@@ -955,6 +958,45 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         )
         self.max_cudagraph_size = self.compilation_config.max_cudagraph_capture_size
 
+        # FA2 has no AOT tile scheduler, so FULL CUDA graph capture passes
+        # max_seqlen_k=max_model_len with num_splits=0 and bakes excessive KV
+        # splits into the graph. For 1-token GQA decode without sliding window
+        # or ALiBi (where FA2 C++ enables seqlenq_ngroups_swapped and accepts
+        # explicit num_splits > 1), size splits by SM occupancy instead.
+        has_sliding_window = any(
+            (sw := getattr(layer.impl, "sliding_window", (-1, -1))) is not None
+            and (sw[0] >= 0 or sw[1] >= 0)
+            for layer in layers.values()
+        )
+        has_alibi = any(
+            getattr(layer.impl, "alibi_slopes", None) is not None
+            for layer in layers.values()
+        )
+        self._fa2_num_sm = (
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+            if (
+                fa_versions == {2}
+                and self.use_full_cuda_graph
+                and self.dcp_world_size == 1
+                and current_platform.is_cuda()
+                and self.device.type == "cuda"
+                and torch.cuda.is_available()
+                and self.num_heads_q > self.num_heads_kv
+                and self.headdim % 8 == 0
+                and not has_sliding_window
+                and not has_alibi
+                and not self.use_doc_segments
+                and self.model_config.rswa_window is None
+            )
+            else 0
+        )
+        cfg_max_splits = self.attention_config.flash_attn_max_num_splits_for_cuda_graph
+        self._fa2_max_num_splits = (
+            min(_FA2_CUDA_GRAPH_MAX_NUM_SPLITS, cfg_max_splits)
+            if cfg_max_splits > 0
+            else _FA2_CUDA_GRAPH_MAX_NUM_SPLITS
+        )
+
         if self.use_full_cuda_graph and self.aot_schedule:
             # FA3 scheduler_metadata size: 1 + round_up(batch_size, 4) * 4
             # The +1 is for the tile_count_semaphore (synchronization).
@@ -1070,11 +1112,16 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             and self.max_cudagraph_size is not None
             and num_actual_tokens <= self.max_cudagraph_size
         ):
-            # NOTE(woosuk): Setting num_splits > 1 may increase the memory
-            # usage, because the intermediate buffers of size [num_splits,
-            # num_heads, num_tokens, head_size] are allocated. Therefore,
-            # we only set num_splits when using cuda graphs.
-            max_num_splits = self.max_num_splits
+            if self._fa2_num_sm > 0 and max_query_len == 1 and num_reqs > 0:
+                base_ctas = num_reqs * self.num_heads_kv
+                target_splits = (self._fa2_num_sm + base_ctas // 2) // base_ctas
+                max_num_splits = min(max(1, target_splits), self._fa2_max_num_splits)
+            else:
+                # NOTE(woosuk): Setting num_splits > 1 may increase the memory
+                # usage, because the intermediate buffers of size [num_splits,
+                # num_heads, num_tokens, head_size] are allocated. Therefore,
+                # we only set num_splits when using cuda graphs.
+                max_num_splits = self.max_num_splits
 
         if envs.VLLM_BATCH_INVARIANT:
             max_num_splits = 1

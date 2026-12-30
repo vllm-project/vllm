@@ -85,3 +85,81 @@ def test_fa4_descale_layout(
             torch.testing.assert_close(actual, original, rtol=0, atol=0)
             if original.stride(1) == 1:
                 assert actual is original
+
+
+@pytest.mark.parametrize("paged", [True, False])
+def test_fa2_gqa_decode_allows_explicit_num_splits(
+    flash_attn_interface, monkeypatch, paged
+):
+    """FA2 forwards num_splits > 1 on 1-token GQA decode (paged and non-paged)."""
+    q = torch.empty(2, 16, 128, dtype=torch.bfloat16, device="cpu")
+    kv = (
+        torch.empty(4, 16, 2, 128, dtype=torch.bfloat16, device="cpu")
+        if paged
+        else torch.empty(8, 2, 128, dtype=torch.bfloat16, device="cpu")
+    )
+    out = torch.empty_like(q)
+    cu_seqlens_q = torch.tensor([0, 1, 2], dtype=torch.int32, device="cpu")
+    seqused_k = torch.tensor([4, 4], dtype=torch.int32, device="cpu")
+    block_table = (
+        torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device="cpu")
+        if paged
+        else None
+    )
+    varlen_fwd = Mock(return_value=(out, None))
+    fake_fa2_c = ModuleType("_vllm_fa2_C")
+    fake_fa2_c.varlen_fwd = varlen_fwd  # type: ignore[attr-defined]
+    monkeypatch.setattr(torch.ops, "_vllm_fa2_C", fake_fa2_c, raising=False)
+
+    flash_attn_interface.flash_attn_varlen_func(
+        q,
+        kv,
+        kv,
+        max_seqlen_q=1,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_k=16384,
+        seqused_k=seqused_k,
+        block_table=block_table,
+        causal=True,
+        num_splits=8,
+        fa_version=2,
+    )
+
+    varlen_fwd.assert_called_once()
+    assert varlen_fwd.call_args.args[-2] == 8
+
+
+@pytest.mark.parametrize(
+    "kwargs,num_heads_q,head_dim",
+    [
+        ({"max_seqlen_q": 2}, 16, 128),
+        ({}, 2, 128),  # MHA (num_heads_q == num_heads_k)
+        ({"window_size": [128, 0]}, 16, 128),
+        ({"dropout_p": 0.1}, 16, 128),
+        ({}, 16, 60),  # head_dim not divisible by 8
+        ({"alibi_slopes": torch.zeros(16, dtype=torch.float32)}, 16, 128),
+    ],
+)
+def test_fa2_num_splits_gt1_rejected_outside_gqa_decode(
+    flash_attn_interface, kwargs, num_heads_q, head_dim
+):
+    """FA2 rejects num_splits > 1 whenever C++ seqlenq_ngroups_swapped is false."""
+    q = torch.empty(2, num_heads_q, head_dim, dtype=torch.bfloat16, device="cpu")
+    kv = torch.empty(4, 16, 2, head_dim, dtype=torch.bfloat16, device="cpu")
+    cu_seqlens_q = torch.tensor([0, 1, 2], dtype=torch.int32, device="cpu")
+    seqused_k = torch.tensor([4, 4], dtype=torch.int32, device="cpu")
+    block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device="cpu")
+    call_kwargs = dict(
+        max_seqlen_q=1,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_k=16384,
+        seqused_k=seqused_k,
+        block_table=block_table,
+        causal=True,
+        num_splits=8,
+        fa_version=2,
+    )
+    call_kwargs.update(kwargs)
+
+    with pytest.raises(NotImplementedError, match="num_splits > 1"):
+        flash_attn_interface.flash_attn_varlen_func(q, kv, kv, **call_kwargs)
