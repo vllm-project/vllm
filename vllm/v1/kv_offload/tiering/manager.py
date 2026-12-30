@@ -301,7 +301,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
         *,
-        extra_protected: Iterable[OffloadKey] = (),
+        extra_protected: set[OffloadKey] | None = None,
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger.
 
@@ -326,6 +326,16 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             else None
         )
         self._complete_store(keys, event_positions, req_context, success)
+
+    def record_access(
+        self,
+        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+    ) -> None:
+        """Record the access of a load that still waits for other chunks, so that
+        eviction finds the older chunks first."""
+        self._record_request_cache_access(keys, positions, req_context)
 
     def prepare_read(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -584,8 +594,8 @@ class TieringOffloadingManager(OffloadingManager):
         # set of keys being promoted
         self._inflight_promotion_keys: set[OffloadKey] = set()
         # Evictable residents of the plans whose promotions have not claimed a
-        # primary slot, counted at most once per step after the last commit.
-        self._num_reserved_residents: int | None = None
+        # primary slot, collected at most once per step after the last commit.
+        self._waiting_residents: set[OffloadKey] | None = None
         # Keys of in-flight promotions that have not claimed a primary slot.
         self._unallocated_promotion_keys: set[OffloadKey] = set()
         # Requests whose promotion failed to allocate primary slots
@@ -1237,13 +1247,14 @@ class TieringOffloadingManager(OffloadingManager):
                 return None
 
         if to_promote or adds_keys_among_pending_promotions:
-            num_residents = self._count_pending_evictable_residents(to_pin)
+            waiting_residents = self._pending_evictable_residents(to_pin)
             if not self._admit_promotions(
-                state, [key for _, key in to_promote], num_residents
+                state, [key for _, key in to_promote], len(waiting_residents)
             ):
                 self._release_plan(req_id)
                 return None
-            self._num_reserved_residents = num_residents
+            self._waiting_residents = waiting_residents
+            self.primary_tier.record_access(to_pin, position_of, req_context)
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, position_of[key], req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
@@ -1354,8 +1365,8 @@ class TieringOffloadingManager(OffloadingManager):
             offload_keys,
             positions,
             req_context,
-            extra_protected=chain.from_iterable(
-                plan.plan_sources for plan in self._pending_promotion_plans()
+            extra_protected=set().union(
+                *(plan.plan_sources for plan in self._pending_promotion_plans())
             ),
         )
 
@@ -1447,30 +1458,25 @@ class TieringOffloadingManager(OffloadingManager):
             if (state := self._promotion_req_state(req_id, offload_keys)) is not None:
                 yield state
 
-    def _count_pending_evictable_residents(
+    def _pending_evictable_residents(
         self,
         residents: Collection[OffloadKey] = (),
-    ) -> int:
-        """Count evictable primary chunks that `residents` and plans with
+    ) -> set[OffloadKey]:
+        """The evictable primary chunks that `residents` and plans with
         unmaterialized promotions will pin before allocating."""
         pending_residents = set(residents)
         for state in self._pending_promotion_plans():
             pending_residents.update(state.plan_sources)
-        return sum(
-            bool(self.primary_tier.is_evictable(key)) for key in pending_residents
-        )
+        return {key for key in pending_residents if self.primary_tier.is_evictable(key)}
 
-    def _count_reserved_chunks(self, keys: Collection[OffloadKey]) -> int:
-        """Count the available chunks that a store of `keys` leaves for the
-        promotions that have not claimed a slot, as their admission counted on
-        them. One of them skips a key that the store writes."""
-        unallocated = self._unallocated_promotion_keys
-        if not unallocated:
-            return 0
-        if self._num_reserved_residents is None:
-            self._num_reserved_residents = self._count_pending_evictable_residents()
-        num_shared = sum(key in unallocated for key in keys)
-        return len(unallocated) - num_shared + self._num_reserved_residents
+    def _get_waiting_residents(self) -> set[OffloadKey]:
+        """The evictable residents of the plans whose promotions have not
+        claimed a slot. Their admission counted on these chunks."""
+        if not self._unallocated_promotion_keys:
+            return set()
+        if self._waiting_residents is None:
+            self._waiting_residents = self._pending_evictable_residents()
+        return self._waiting_residents
 
     def _admit_promotions(
         self,
@@ -1888,10 +1894,15 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = True
         self._process_finished_jobs()
         state = self._get_req_state(req_context)
+        waiting_residents = self._get_waiting_residents()
         num_reserved_chunks = 0
-        if trigger is StoreTrigger.ON_COMPUTE and not drain:
-            # A running request keeps its GPU blocks, so this store can wait.
-            num_reserved_chunks = self._count_reserved_chunks(keys)
+        if trigger in (StoreTrigger.ON_COMPUTE, StoreTrigger.ON_HIT) and not drain:
+            # A running request keeps its GPU blocks, so this store can wait and
+            # leaves the room that admitted promotions counted on. One of them
+            # skips a key that the store writes.
+            unallocated = self._unallocated_promotion_keys
+            num_shared = sum(key in unallocated for key in keys)
+            num_reserved_chunks = len(unallocated) - num_shared + len(waiting_residents)
 
         # Step 2: Store to primary tier (new chunks only).
         # Cascading of these newly-stored chunks to participating tiers
@@ -1912,6 +1923,7 @@ class TieringOffloadingManager(OffloadingManager):
             trigger=trigger,
             drain=drain,
             num_reserved_chunks=num_reserved_chunks,
+            extra_protected=waiting_residents,
         )
 
         if primary_result is None:
@@ -2147,7 +2159,7 @@ class TieringOffloadingManager(OffloadingManager):
         rejected: list[OffloadKey] = []
         # A key the primary tier cannot fit is rejected.
         num_pending_residents = (
-            self._count_pending_evictable_residents() if to_promote else 0
+            len(self._pending_evictable_residents()) if to_promote else 0
         )
         for source_tier, key in to_promote:
             if self._initiate_promotion(
@@ -2309,7 +2321,7 @@ class TieringOffloadingManager(OffloadingManager):
         Called once per scheduler step, as the last manager call of the step,
         from OffloadingConnectorScheduler.build_connector_meta().
         """
-        self._num_reserved_residents = None
+        self._waiting_residents = None
 
         # Catch-all poll: guarantees jobs are processed even on steps where
         # lookup()/prepare_store() were never called (e.g. no requests
