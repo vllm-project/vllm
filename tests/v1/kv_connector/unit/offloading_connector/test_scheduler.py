@@ -2609,7 +2609,8 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 
 
 @pytest.mark.cpu_test
-def test_refused_commit_loads_the_primary_tier_hit():
+@pytest.mark.parametrize("commit_readable_hits", [True, False])
+def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
     """A commit the manager refuses, for lack of room to promote its
     secondary-tier chunks, falls back to the primary-tier hit when no larger
     boundary commits."""
@@ -2639,8 +2640,14 @@ def test_refused_commit_loads_the_primary_tier_hit():
     commit = _as_mock(manager.commit_hits)
     commit.side_effect = commit_hits
 
-    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 28
+    hit = scheduler.get_num_new_matched_tokens(
+        request, 0, commit_readable_hits=commit_readable_hits
+    )
+    assert hit[0] == 28
     calls = commit.call_args_list
+    if not commit_readable_hits:
+        assert all(commit_hits(*call.args) is None for call in calls)
+        return
     assert len(calls) >= 3, "expected a refusal, the floor and a bisection probe"
     for attempt in calls:
         keys, positions, _ = attempt.args

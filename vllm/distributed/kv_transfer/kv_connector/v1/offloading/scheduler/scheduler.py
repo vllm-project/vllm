@@ -1668,7 +1668,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status: RequestOffloadState,
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
-        commit_readable_hits: bool = True,
+        commit_readable_hits: bool,
     ) -> int | None:
         """Commit a waiting plan again while its keys are pending; otherwise
         walk and commit a new one, as the tiers may have changed meanwhile.
@@ -1811,7 +1811,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         primary_only = _LookupProbe(
             scheduling=probe.scheduling, load_tier_filter=_PRIMARY_ONLY
         )
-        floor = self._plan_load(req_status, max_num_new_tokens, primary_only)
+        commit_readable_hits = req_status.last_commit_readable_hits
+        floor = self._plan_load(
+            req_status, max_num_new_tokens, primary_only, commit_readable_hits
+        )
         if floor is None:
             return None
         probe.readable_keys |= primary_only.readable_keys
@@ -1844,7 +1847,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         else:
             req_status.partial_tail_boundary = floor_tail
             num_cached_tokens = local_tokens + floor
-        if committed is None and num_cached_tokens > local_tokens:
+        if (
+            committed is None
+            and num_cached_tokens > local_tokens
+            and (commit_readable_hits or lo > floor_idx)
+        ):
             # The refused probe released the plan; commit the winner again.
             keys, positions = self._keys_to_commit(req_status, num_cached_tokens)
             committed = self.manager.commit_hits(keys, positions, req_context)
