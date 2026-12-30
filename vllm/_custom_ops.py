@@ -3247,7 +3247,10 @@ def swap_blocks_batch(
         is always safe.
     """
     if current_platform.is_xpu():
-        torch.ops._C_cache_ops.swap_blocks_batch(src_ptrs, dst_ptrs, sizes)
+        # XPU: copy pinned or registered sources directly instead of staging.
+        torch.ops._C_cache_ops.swap_blocks_batch(
+            src_ptrs, dst_ptrs, sizes, not is_src_access_order_any
+        )
     else:
         torch.ops._C_cache_ops.swap_blocks_batch(
             src_ptrs, dst_ptrs, sizes, is_src_access_order_any
