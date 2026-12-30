@@ -2345,6 +2345,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         Returns the pre-extend length of each sliding window group, which
         the drain check reads once the handlers record their chunks.
         """
+        # Only a handler that reads the step's block effects consumes the
+        # per-request block notifications, like the per-step block sets.
+        notify_blocks = any(
+            handler.uses_step_blocks for handler in self._store_handlers.values()
+        )
         # new_block_ids_end[req_id][i] = end of pre-existing block_ids for
         # the i-th group in _running_freed_groups (before this step's extend).
         # Used to detect freed blocks that got re-allocated.
@@ -2392,9 +2397,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     self._current_batch_write_candidate_block_ids.update(
                         bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                     )
-                self._notify_blocks_allocated(
-                    req_status, block_id_groups, start_block_idxs
-                )
+                if notify_blocks:
+                    self._notify_blocks_allocated(
+                        req_status, block_id_groups, start_block_idxs
+                    )
 
             if is_full_table and req_status.admission_pending:
                 # Only now is the hit final: Core can shorten it after the
@@ -2652,6 +2658,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             write_candidate_block_ids=write_candidates,
             zeroed_block_ids=zeroed,
             offers_stores=offers_stores,
+            records_chunks=self.access_mode.can_write,
         )
         for handler in self._store_handlers.values():
             handler.on_step_output(step_context)

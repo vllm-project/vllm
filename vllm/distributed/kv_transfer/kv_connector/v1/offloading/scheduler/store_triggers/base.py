@@ -109,6 +109,10 @@ class StepOutputContext(NamedTuple):
     zeroed_block_ids: frozenset[int]
     # Whether the scheduler will call build_store_jobs() this step.
     offers_stores: bool
+    # Whether handlers may record chunks to offer on a later step. True
+    # whenever the connector accepts stores, so also during async_init,
+    # when no store is offered yet.
+    records_chunks: bool
 
 
 class StoreTriggerHandler(ABC):
@@ -243,7 +247,9 @@ class StoreTriggerHandler(ABC):
 
         Called once per step, after the step's allocations (including
         on_request_blocks_allocated()) and before build_store_jobs(), which
-        only runs when `context.offers_stores` is true.
+        only runs when `context.offers_stores` is true. Recording hooks may
+        run whenever `context.records_chunks` is true, including the
+        async_init window that offers no stores.
 
         Args:
             context: the step's output, its write-candidate and zeroed block

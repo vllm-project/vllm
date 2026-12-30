@@ -208,11 +208,13 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         for bid in context.zeroed_block_ids:
             if bid in self._overwrite_map.by_block:
                 self._allocated_block_keys[bid] = None
-        if context.offers_stores:
+        if context.records_chunks:
             # A request that finishes in this step computed its last chunks
             # in a prior pass, so record them before the overwrites are
             # taken: the store must still read the block that this step
-            # gives away.
+            # gives away. Recording also runs during async_init, which
+            # offers no stores yet: the chunks wait in the map for the
+            # first step that does.
             self._record_finished_chunks(context.scheduler_output, context.req_states)
         # Take every step: a read-only connector never offers stores, and
         # the map would otherwise keep every loaded chunk and its event
@@ -223,6 +225,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         overwritten = self._overwrite_map.take_overwritten(self._allocated_block_keys)
         if context.offers_stores:
             self._pending_overwritten = tuple(overwritten)
+        if context.records_chunks:
             # A chunk that a scheduled request computes in this step is
             # recorded after the take, so it is not offered with the old
             # bytes that its reused block still holds.
@@ -479,6 +482,18 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
             for i, chunk in enumerate(chunks)
             if chunk.key in accepted_keys
         ]
+        declined = [chunk for chunk in chunks if chunk.key not in accepted_keys]
+        if declined:
+            # The tier admitted only part of the offer. A declined chunk's
+            # block was reallocated, so its bytes are gone and the key is
+            # never offered again.
+            logger.debug(
+                "Overwrite store declined %d of %d chunks: no room in the tier",
+                len(declined),
+                len(chunks),
+            )
+            sink.record_dropped_chunks(len(declined))
+            sink.record_allocation_failure()
         if not accepted:
             return
         for chunk, _ in accepted:
