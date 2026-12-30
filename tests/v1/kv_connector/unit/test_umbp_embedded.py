@@ -107,14 +107,30 @@ def test_mori_range_arguments_preserve_sparse_offsets_and_empty_objects(for_stor
     )
 
 
+def _as_lists(keys, pointers, sizes, offsets, takes_arrays):
+    """The nested lists that MORI builds from arrays. Older MORI refuses arrays."""
+    if not isinstance(pointers, np.ndarray):
+        return pointers, sizes, offsets
+    if not takes_arrays:
+        raise TypeError("incompatible function arguments")
+    for array in (pointers, sizes, offsets):
+        assert array.dtype == np.uint64 and array.flags.c_contiguous
+    assert pointers.shape == (len(keys), *sizes.shape) == (len(keys), *offsets.shape)
+    rows = len(keys)
+    return pointers.tolist(), [sizes.tolist()] * rows, [offsets.tolist()] * rows
+
+
 @pytest.fixture
 def bulk_worker(monkeypatch, socket_dir, request):
+    takes_arrays = getattr(request, "param", False)
     calls: list[
         tuple[list[str], list[int], list[list[int]], list[list[int]], list[list[int]]]
     ] = []
 
-    def get(keys, pointers, sizes, offsets):
-        calls.append((keys, [], pointers, sizes, offsets))
+    def get(keys, *ranges):
+        ranges = _as_lists(keys, *ranges, takes_arrays)
+        if keys:
+            calls.append((keys, [], *ranges))
         return [key != "missing" for key in keys]
 
     def put(keys, object_sizes, pointers, sizes, offsets):
@@ -134,10 +150,6 @@ def bulk_worker(monkeypatch, socket_dir, request):
         flush=lambda: True,
         close=lambda: None,
     )
-    if getattr(request, "param", False):
-        client.batch_get_ranges_from_arrays = lambda keys, p, s, o: get(
-            keys, p.tolist(), [s.tolist()] * len(keys), [o.tolist()] * len(keys)
-        )
     planner = KVLayoutPlanner(
         [
             KVRegion("a", 0, 64, 32, 0, 16),
@@ -201,25 +213,15 @@ def test_every_kv_cache_layout_restores_blocks_exactly(
             objects[key] = bytes(value)
         return [True] * len(keys)
 
-    def get(keys, pointers, sizes, offsets):
-        for key, *ranges in zip(keys, pointers, sizes, offsets):
+    row_calls: list[list[str]] = []
+
+    def get(keys, *args):
+        if keys and isinstance(args[0], np.ndarray):
+            row_calls.append(keys)
+        for key, *ranges in zip(keys, *_as_lists(keys, *args, path == "rows")):
             for pointer, length, offset in zip(*ranges):
                 ctypes.memmove(pointer, objects[key][offset : offset + length], length)
         return [True] * len(keys)
-
-    row_calls: list[list[str]] = []
-
-    def get_rows(keys, pointers, sizes, offsets):
-        for array in (pointers, sizes, offsets):
-            assert array.dtype == np.uint64 and array.flags.c_contiguous
-        assert (
-            pointers.shape == (len(keys), *sizes.shape) == (len(keys), *offsets.shape)
-        )
-        row_calls.append(keys)
-        rows = len(keys)
-        return get(
-            keys, pointers.tolist(), [sizes.tolist()] * rows, [offsets.tolist()] * rows
-        )
 
     monkeypatch.setitem(
         sys.modules,
@@ -234,8 +236,6 @@ def test_every_kv_cache_layout_restores_blocks_exactly(
         flush=lambda: True,
         close=lambda: None,
     )
-    if path == "rows":
-        client.batch_get_ranges_from_arrays = get_rows
     planner = KVLayoutPlanner.from_kv_cache_config(config)
     handle = _MoriWorkerHandle(
         client,
@@ -289,7 +289,7 @@ def test_bulk_load_preserves_group_order_failures_and_new_buffers(
     bulk_worker, batched, monkeypatch
 ):
     worker, buffers, calls = bulk_worker
-    rows = hasattr(worker.runtime.client, "batch_get_ranges_from_arrays")
+    rows = worker.runtime._load_by_rows
     plans = [
         BlockTransferPlan("group1", 3, group_id=1, request_id="r"),
         BlockTransferPlan("missing", 4, group_id=0, request_id="r"),

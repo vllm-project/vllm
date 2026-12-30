@@ -74,9 +74,6 @@ class _MoriClient(_LookupClient, Protocol):
 
     def batch_get_ranges_into_ptr(self, *args: Any) -> Sequence[bool]: ...
 
-    # Older MORI builds do not have it, so the handle checks first.
-    def batch_get_ranges_from_arrays(self, *args: Any) -> Sequence[bool]: ...
-
     def batch_put_ranges_from_ptr(self, *args: Any) -> list[bool]: ...
 
     def flush(self) -> bool: ...
@@ -360,6 +357,17 @@ def _coalesce_load_layout(
     return out_bases, out_strides, out_sizes, out_offsets
 
 
+def _takes_range_arrays(client: _MoriClient) -> bool:
+    """Older MORI builds only take nested sequences, so they refuse a row of
+    sizes and offsets that all keys share."""
+    row = np.zeros(1, dtype=np.uint64)
+    try:
+        client.batch_get_ranges_into_ptr([], np.empty((0, 1), np.uint64), row, row)
+    except TypeError:
+        return False
+    return True
+
+
 _LoadArgs = tuple[list[str], list[list[int]], list[list[int]], list[list[int]]]
 _StoreArgs = tuple[
     list[str], list[int], list[list[int]], list[list[int]], list[list[int]]
@@ -396,9 +404,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         self._timeout_s = timeout_s
         self._layout = layout
         self._load_layouts: dict[int, _BlockLoadLayout] = {}
-        self._load_by_rows = callable(
-            getattr(client, "batch_get_ranges_from_arrays", None)
-        )
+        self._load_by_rows = False
 
     def _create_executor(self, max_workers: int) -> Executor:
         return ThreadPoolExecutor(
@@ -500,6 +506,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
                     np.asarray(sizes, dtype=np.uint64),
                     np.asarray(offsets, dtype=np.uint64),
                 )
+        self._load_by_rows = _takes_range_arrays(self.client)
 
     def _bulk_load_args(
         self, plans: Sequence[BlockTransferPlan]
@@ -636,7 +643,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         failed: list[str] = []
         started_at = time.monotonic()
         for row in rows:
-            results = self.client.batch_get_ranges_from_arrays(
+            results = self.client.batch_get_ranges_into_ptr(
                 row.keys, row.pointers, row.sizes, row.offsets
             )
             for key, ok in zip(row.keys, results, strict=True):

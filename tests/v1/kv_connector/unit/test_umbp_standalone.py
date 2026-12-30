@@ -11,6 +11,7 @@ from concurrent.futures import Future
 from types import ModuleType, SimpleNamespace
 from weakref import ref
 
+import numpy as np
 import pytest
 import torch
 
@@ -159,6 +160,11 @@ class _Client:
 
     def batch_get_ranges_into_ptr(self, keys, pointers, sizes, offsets):
         self._rpc()
+        if isinstance(pointers, np.ndarray):
+            pointers, sizes, offsets = (
+                np.broadcast_to(array, pointers.shape).tolist()
+                for array in (pointers, sizes, offsets)
+            )
         results = []
         for key, ptrs, lengths, offs in zip(
             keys, pointers, sizes, offsets, strict=True
