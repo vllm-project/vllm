@@ -282,7 +282,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
         primary_kv_view=primary.get_kv_memoryview(),
         lock=manager_lock,
     )
-    keys = to_keys([100])
+    keys = to_keys([100, 101])
     manager = create(tier)
     with manager.lock:
         manager.on_new_request(_CTX)
@@ -292,7 +292,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
         assert output is not None and list(output.keys_to_store) == keys
         manager.on_request_finished(_CTX)
         if not ready_before_reset:
-            manager.reset_cache()
+            manager.reset_cache(keys)
         manager.on_workers_ready()
     tier._finish_background_init()
     with manager.lock:
@@ -302,22 +302,24 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
             TieringTransferJob(
                 0,
                 seed,
-                keys,
+                keys[:1],
                 kind=JobKind.STORE,
                 chunk_ids=np.array([0], dtype=np.int32),
             )
         )
         assert list(tier.get_finished_jobs())[0].success
         if ready_before_reset:
-            manager.reset_cache()
+            manager.reset_cache(keys)
         assert _CTX.req_id not in manager._req_state
         new = ReqContext(req_id="after-reset")
         manager.on_new_request(new)
-        assert manager.lookup([keys[0]], new)[0] is LookupResult.MISS
         assert primary.lookup([keys[0]], new)[0] is LookupResult.MISS
+        # All primary chunks are held for the flushed stores, so promotion
+        # cannot claim a slot until on_reset_flushed().
+        assert manager.commit_hits(keys[:1], positions_for(keys[:1]), new) is None
         manager.on_reset_flushed()
         assert manager.lookup([keys[0]], new)[0] is LookupResult.HIT_PENDING
-        assert manager.commit_hits(keys, positions_for(keys), new) is not None
+        assert manager.commit_hits(keys[:1], positions_for(keys[:1]), new) is not None
         for _ in range(2):
             manager.on_schedule_end(
                 ScheduleEndContext(
@@ -479,58 +481,8 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return stats
 
 
-class _BatchedTier(MetricsSecondaryTierManager):
-    commit_batch_size = 8
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.batch_size_at_init = self.commit_batch_size
-        self.received_override = "commit_batch_size" in kwargs
-
-
-def test_commit_batch_size_overrides_only_the_configured_tier(request):
-    custom = {"type": "_BatchedTier", "module_path": __name__}
-    configs = [
-        {"type": "example", "batch.size": 16},
-        {"type": "example", "batch.size": 4},
-        {"type": "example"},
-        {**custom, "batch.size": 1},
-        custom,
-    ]
-    spec = TieringOffloadingSpec(
-        make_offloading_config(extra_config={"secondary_tiers": configs})
-    )
-    parent = _parent_ctx(memoryview(bytearray(16)))
-    tiers = []
-    for config in spec.secondary_tier_configs:
-        tier = SecondaryTierFactory.create_secondary_tier(config, parent, spec)
-        request.addfinalizer(tier.shutdown)
-        tiers.append(tier)
-
-    assert [tier.commit_batch_size for tier in tiers] == [16, 4, 1, 1, 8]
-    overridden, default = tiers[-2:]
-    assert isinstance(overridden, _BatchedTier) and isinstance(default, _BatchedTier)
-    assert overridden.received_override and overridden.batch_size_at_init == 1
-    assert not default.received_override and default.batch_size_at_init == 8
-    assert configs[0]["batch.size"] == 16
-
-
-@pytest.mark.parametrize("size", [0, -1, 1.5, True, "2", None])
-def test_invalid_commit_batch_size(size):
-    config = make_offloading_config(
-        extra_config={"secondary_tiers": [{"type": "example", "batch.size": size}]}
-    )
-    with pytest.raises(ValueError, match=r"batch\.size must be a positive integer"):
-        TieringOffloadingSpec(config)
-
-
 @pytest.fixture
-def commit_batch_sizes():
-    return 1, 1, 1
-
-
-@pytest.fixture
-def recording_tiers(manager_lock, request, commit_batch_sizes):
+def recording_tiers(manager_lock, request):
     class RecordingPrimary(CPUPrimaryTierOffloadingManager):
         def __init__(self):
             super().__init__(num_chunks=getattr(request, "param", 3), mmap_region=None)
@@ -546,10 +498,8 @@ def recording_tiers(manager_lock, request, commit_batch_sizes):
             return super().lookup(keys, req_context, **kwargs)
 
     class RecordingTier(MetricsSecondaryTierManager):
-        def __init__(self, name, batch_size, locality=None):
-            super().__init__(
-                spec, parent_ctx, name, locality=locality, commit_batch_size=batch_size
-            )
+        def __init__(self, name):
+            super().__init__(spec, parent_ctx, name)
             self.batches: list[list[OffloadKey]] = []
             self.answers: dict[OffloadKey, LookupResult] = {}
 
@@ -563,9 +513,11 @@ def recording_tiers(manager_lock, request, commit_batch_sizes):
     primary = RecordingPrimary()
     spec = TieringOffloadingSpec(make_offloading_config())
     parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
-    first = RecordingTier("first", commit_batch_sizes[0], Locality.REMOTE)
-    second = DiskTier("second", commit_batch_sizes[1], Locality.LOCAL)
-    peer = RecordingTier("peer", commit_batch_sizes[2])
+    first, second, peer = (
+        RecordingTier("first"),
+        DiskTier("second"),
+        RecordingTier("peer"),
+    )
     manager = TieringOffloadingManager(manager_lock, primary, [first, second, peer])
     try:
         yield manager, primary, first, second, peer
@@ -573,128 +525,17 @@ def recording_tiers(manager_lock, request, commit_batch_sizes):
         manager.shutdown()
 
 
-@pytest.mark.parametrize("commit_batch_sizes", [(1, 1, 1), (2, 2, 1)])
 @pytest.mark.parametrize("answer", [LookupResult.MISS, LookupResult.RETRY])
-def test_commit_stops_at_unavailable_first_key(
-    recording_tiers, answer, commit_batch_sizes
-):
+def test_commit_stops_at_unavailable_first_key(recording_tiers, answer):
     manager, primary, first, second, peer = recording_tiers
-    keys = to_keys([1, 2, 3])
-    a, b, _ = keys
+    keys = to_keys([1, 2])
+    a, b = keys
     first.answers = {a: answer, b: LookupResult.HIT}
     manager.on_new_request(_CTX)
 
     assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
     assert primary.batches == [keys]
-    assert first.batches == [keys[: commit_batch_sizes[0]]]
-    assert second.batches == peer.batches == [[a]]
-
-
-@pytest.mark.parametrize("recording_tiers", [16], indirect=True)
-@pytest.mark.parametrize(
-    "commit_batch_sizes", [(1, 16, 1), (4, 16, 1), (16, 4, 16), (16, 1, 16)]
-)
-def test_commit_bounds_lookahead_at_each_tier(recording_tiers, commit_batch_sizes):
-    manager, _, first, second, peer = recording_tiers
-    keys = to_keys(range(16))
-    manager.on_new_request(_CTX)
-
-    assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
-    assert first.batches == [keys[: commit_batch_sizes[0]]]
-    assert second.batches == [keys[: min(commit_batch_sizes[:2])]]
-    assert peer.batches == [keys[: min(commit_batch_sizes)]]
-
-
-@pytest.mark.parametrize("recording_tiers", [16], indirect=True)
-@pytest.mark.parametrize("commit_batch_sizes", [(4, 16, 1)])
-def test_commit_batches_use_full_size_when_first_tier_is_filtered(recording_tiers):
-    manager, _, first, disk, _ = recording_tiers
-    keys = to_keys(range(16))
-    manager.on_new_request(_CTX)
-    assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
-    assert first.batches == disk.batches == [keys[:4]]
-
-    ctx = ReqContext(
-        req_id="local-only",
-        load_tier_filter=TierFilter(matchers=(TierMatcher(locality=Locality.LOCAL),)),
-    )
-    manager.on_new_request(ctx)
-    disk.answers = dict.fromkeys(keys, LookupResult.HIT)
-    assert manager.commit_hits(keys, positions_for(keys), ctx) is not None
-    assert first.batches == [keys[:4]]
-    assert disk.batches == [keys[:4], keys]
-
-
-@pytest.mark.parametrize("recording_tiers", [6], indirect=True)
-@pytest.mark.parametrize("commit_batch_sizes", [(4, 2, 1), (2, 4, 1)])
-def test_commit_batches_each_tier_independently(recording_tiers, commit_batch_sizes):
-    manager, primary, first, second, peer = recording_tiers
-    keys = to_keys(range(6))
-    a, b, c, d, e, f = keys
-    manager.on_new_request(_CTX)
-    first.answers = {a: LookupResult.HIT, d: LookupResult.RETRY}
-    second.answers = dict.fromkeys([b, c, d, e, f], LookupResult.HIT)
-
-    plan = manager.commit_hits(keys, positions_for(keys), _CTX)
-
-    assert plan is not None and not plan.readable
-    assert plan.sources[d] == CacheHitSource.DISK
-    assert primary.batches == [keys]
-    if commit_batch_sizes == (4, 2, 1):
-        assert first.batches == [[a, b, c, d], [e, f]]
-        assert second.batches == [[b, c], [d], [e, f]]
-    else:
-        assert first.batches == [[a, b], [c, d], [e, f]]
-        assert second.batches == [[b], [c, d], [e, f]]
-    assert not peer.batches
-
-
-@pytest.mark.parametrize("commit_batch_sizes", [(2, 1, 4)])
-@pytest.mark.parametrize("available", [True, False])
-def test_commit_batches_only_eligible_tiers(recording_tiers, available):
-    manager, _, first, disk, peer = recording_tiers
-    ctx = ReqContext(
-        req_id="filtered",
-        load_tier_filter=TierFilter(matchers=(TierMatcher(medium=Medium.CPU),)),
-    )
-    keys = to_keys(range(3))
-    manager.on_new_request(ctx)
-    if available:
-        peer.answers = dict.fromkeys(keys, LookupResult.HIT)
-    else:
-        # A sparse miss must not pull in the next batch from the first tier.
-        first.answers = {keys[1]: LookupResult.HIT}
-
-    plan = manager.commit_hits(keys, positions_for(keys), ctx)
-
-    assert not disk.batches
-    if available:
-        assert plan is not None
-        assert first.batches == [keys[:2], keys[2:]]
-        assert peer.batches == [keys[:2], keys[2:]]
-    else:
-        assert plan is None
-        assert first.batches == [keys[:2]]
-        assert peer.batches == [[keys[0]]]
-
-
-@pytest.mark.parametrize("recording_tiers", [6], indirect=True)
-@pytest.mark.parametrize("commit_batch_sizes", [(4, 1, 1)])
-def test_commit_stops_before_next_secondary_probe(recording_tiers):
-    manager, _, first, second, peer = recording_tiers
-    keys = to_keys(range(6))
-    a, b, c = keys[:3]
-    manager.on_new_request(_CTX)
-    first.answers = {a: LookupResult.HIT}
-    second.answers = {b: LookupResult.HIT}
-
-    assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
-    assert first.batches == [keys[:4]]
-    assert second.batches == [[b], [c]]
-    assert peer.batches == [[c]]
-    first.answers.clear()
-    second.answers.clear()
-    assert manager.lookup([a, b], _CTX) == [LookupResult.MISS] * 2
+    assert first.batches == second.batches == peer.batches == [[a]]
 
 
 def test_commit_continues_past_inflight_first_key(recording_tiers):
@@ -821,7 +662,6 @@ def test_commit_batches_residents_once(recording_tiers):
     assert not first.batches
 
 
-@pytest.mark.parametrize("commit_batch_sizes", [(1, 1, 1), (2, 1, 1)])
 def test_claim_batches_in_key_order_and_excludes_peer(recording_tiers):
     """With one free slot the first key wins even when found on a later tier."""
     manager, primary, first, second, peer = recording_tiers
@@ -948,26 +788,6 @@ def test_commit_checks_eviction_only_for_unpinned_hits(recording_tiers):
 
     assert plan is not None and not plan.readable
     assert primary.eviction_checks == [resident]
-
-
-@pytest.mark.parametrize("commit_batch_sizes", [(1, 1, 1), (1, 4, 1)])
-def test_lookup_stops_filtering_after_all_keys_hit(recording_tiers, commit_batch_sizes):
-    manager, _, first, _, _ = recording_tiers
-    checked = []
-
-    class RecordingFilter(TierFilter):
-        def allows(self, medium, locality):
-            checked.append(medium)
-            return True
-
-    keys = to_keys([1, 2])
-    first.answers = dict.fromkeys(keys, LookupResult.HIT)
-    ctx = ReqContext(req_id="lookup", load_tier_filter=RecordingFilter())
-    manager.on_new_request(ctx)
-
-    assert manager.lookup(keys, ctx) == [LookupResult.HIT_PENDING] * 2
-    assert first.batches == [keys]
-    assert checked == [first.medium]
 
 
 def test_discovery_and_rechecks_share_tier_order_without_double_counting(
@@ -2820,32 +2640,53 @@ class TestTieringOffloadingManager:
         tier1_submit_store.assert_not_called()
         tier2_submit_store.assert_not_called()
 
-    def test_held_promotions_keep_primary_hits(self, manager_setup):
-        chunks = to_keys(range(2))
+    def _hold_primary_chunks(self, count: int) -> set[int]:
+        """Leave `count` stores in flight and reset_cache() to hold their slots."""
+        flushed = to_keys(range(count))
         self._start_request()
-        self.manager.prepare_store(
-            chunks[:1], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        store = self.manager.prepare_store(
+            flushed, positions_for(flushed), _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
-        self.manager.complete_store(
-            chunks[:1], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
-        )
-        self.secondary_tier1.chunks[chunks[1]] = True
+        assert store is not None and isinstance(store.store_spec, CPULoadStoreSpec)
+        held_ids = set(store.store_spec.chunk_ids.tolist())
+        assert len(held_ids) == count
+        self.manager.reset_cache(flushed)
+        return held_ids
 
-        self.manager._promotions_held = True
+    def test_reset_held_chunks_keep_promotions_off_held_slots(self, manager_setup):
+        held_ids = self._hold_primary_chunks(4)
+        secondary = to_keys([10, 11])
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
 
-        assert self.manager.lookup([chunks[0]], _CTX)[0] is LookupResult.HIT
-        assert self.manager.lookup([chunks[1]], _CTX)[0] is LookupResult.MISS
+        # Only 1 of 5 primary slots is unheld: 2 promotions are refused, 1 fits.
+        assert self.manager.commit_hits(secondary, [16, 32], _CTX) is None
+        assert self.manager.commit_hits(secondary[:1], [16], _CTX) is not None
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        promoted_chunk = self.primary_tier._policy.get(secondary[0])
+        assert promoted_chunk is not None and promoted_chunk.is_ready
+        assert promoted_chunk.chunk_id not in held_ids
 
-    def test_reset_holds_promotions_until_flushed(self, manager_setup):
-        chunk = to_keys(range(1))[0]
-        self._start_request()
-        self.secondary_tier1.chunks[chunk] = True
+        # Once flushed, held slots return and both chunks promote.
+        self.manager.on_reset_flushed()
+        assert self.manager.commit_hits(secondary, [16, 32], _CTX) is not None
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self.manager.lookup(secondary, _CTX) == [
+            LookupResult.HIT,
+            LookupResult.HIT,
+        ]
 
-        self.manager.reset_cache()
-        assert self.manager.lookup([chunk], _CTX)[0] is LookupResult.MISS
+    def test_reset_holds_all_flushed_slots_until_flushed(self, manager_setup):
+        self._hold_primary_chunks(self.primary_tier._num_chunks)
+        secondary = to_keys([99])[0]
+        self.secondary_tier1.chunks[secondary] = True
+
+        assert self.manager.commit_hits([secondary], [16], _CTX) is None
 
         self.manager.on_reset_flushed()
-        assert self.manager.lookup([chunk], _CTX)[0] is not LookupResult.MISS
+        assert self.manager.commit_hits([secondary], [16], _CTX) is not None
 
     def test_commit_batches_submit_load_per_request(self, manager_setup, monkeypatch):
         """commit_hits() defers submit_load until on_schedule_end(), one per request.
@@ -2922,19 +2763,22 @@ class TestTieringOffloadingManager:
         assert list(job_metadata.keys) == [shared_chunk]
         assert job_metadata.req_context is ctx_a
 
-    def test_commit_accepts_residents_while_promotions_held(self, manager_setup):
+    def test_commit_accepts_residents_when_remaining_slots_reset_held(
+        self, manager_setup
+    ):
+        self._hold_primary_chunks(self.primary_tier._num_chunks - 1)
         resident, secondary = to_keys([45, 46])
-        self._start_request()
         assert self.primary_tier.prepare_write([resident], {}, _CTX) is not None
         self.primary_tier.complete_write([resident], {}, _CTX, success=True)
         self.secondary_tier1.chunks[secondary] = True
-        self.manager._promotions_held = True
 
+        # Pinning resident consumes the only non-held slot; secondary cannot
+        # promote alongside it while the rest are reset-held.
         sources = self.manager.commit_hits([resident], [16], _CTX).sources
 
         assert sources == {resident: CacheHitSource.HOST}
         assert resident in self.manager._req_state[_CTX.req_id].commit_pins
-        assert self.manager.commit_hits([secondary], [16], _CTX) is None
+        assert self.manager.commit_hits([resident, secondary], [16, 32], _CTX) is None
 
     def test_recommit_repins_readable_keys(self, manager_setup):
         chunk = to_keys([47])[0]
@@ -3605,13 +3449,15 @@ class TestTieringOffloadingManager:
         assert k1_chunk.ref_cnt == 0
         assert not self.manager._jobs
 
-    def test_claim_serves_residents_while_promotions_held(self, manager_setup):
+    def test_claim_serves_residents_when_remaining_slots_reset_held(
+        self, manager_setup
+    ):
+        self._hold_primary_chunks(self.primary_tier._num_chunks - 1)
         resident, secondary = to_keys([40, 41])
-        self._start_request()
         assert self.primary_tier.prepare_write([resident], {}, _CTX) is not None
         self.primary_tier.complete_write([resident], {}, _CTX, success=True)
-        self.secondary_tier1.chunks[secondary] = True
-        self.manager._promotions_held = True
+        # _claim excludes tier_idx=0; place the secondary-only key on tier 2.
+        self.secondary_tier2.chunks[secondary] = True
 
         claim = self.manager._claim(
             [resident, secondary], {}, _CTX, 0, kind=JobKind.SERVE
@@ -3619,7 +3465,7 @@ class TestTieringOffloadingManager:
 
         assert claim.job is not None
         assert list(claim.job.keys) == [resident]
-        assert claim.missing_keys == [secondary]
+        assert claim.rejected_keys == [secondary]
         resident_chunk = self.primary_tier._policy.get(resident)
         assert resident_chunk is not None
         assert resident_chunk.ref_cnt == 1
@@ -5596,6 +5442,84 @@ def test_shrinking_plan_drops_cancelled_promotion_positions():
     assert job.positions == {head: 16}
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+@pytest.mark.parametrize(
+    "tier_cls",
+    [ExampleSecondaryTierManager, MetricsSecondaryTierManager],
+    ids=["inline", "deferred"],
+)
+def test_concurrent_promotions_keep_resident_prefix(
+    manager_lock, policy, tier_cls, request
+):
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=3, mmap_region=None, cache_policy=policy
+    )
+    tier = tier_cls(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="example",
+    )
+    mgr = TieringOffloadingManager(manager_lock, primary, [tier])
+    request.addfinalizer(mgr.shutdown)
+    first, second = to_keys([3, 4])
+    if isinstance(tier, ExampleSecondaryTierManager):
+        tier.chunks.update({first: True, second: True})
+    else:
+        tier.lookup_result = LookupResult.HIT
+
+    a, b = ReqContext("a"), ReqContext("b")
+    mgr.on_new_request(a)
+    mgr.on_new_request(b)
+    resident = to_keys(range(3))
+    assert primary.prepare_write(resident, {}, a) is not None
+    primary.complete_write(resident, {}, a)
+    assert mgr.commit_hits([first], [16], a) is not None
+    assert mgr.commit_hits([resident[0], second], [16, 32], b) is not None
+    step = ScheduleEndContext((), (), ())
+    mgr.on_schedule_end(step)
+    if isinstance(tier, MetricsSecondaryTierManager):
+        for job in tier.submitted_loads:
+            assert job.materialize()
+            tier.finished_jobs.append(JobResult(job.job_id, success=True))
+    mgr.on_schedule_end(step)
+
+    assert primary.lookup([first], a) == [LookupResult.HIT]
+    assert primary.lookup([resident[0], second], b) == [LookupResult.HIT] * 2
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_promotion_evicts_pending_resident_when_no_other_chunk_is_idle(
+    manager_lock, policy, request
+):
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=4, mmap_region=None, cache_policy=policy
+    )
+    tier = ExampleSecondaryTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="example",
+    )
+    mgr = TieringOffloadingManager(manager_lock, primary, [tier])
+    request.addfinalizer(mgr.shutdown)
+    first, second = to_keys([4, 5])
+    tier.chunks.update({first: True, second: True})
+
+    a, b, c = ReqContext("a"), ReqContext("b"), ReqContext("c")
+    for ctx in (a, b, c):
+        mgr.on_new_request(ctx)
+    resident = to_keys(range(4))
+    assert primary.prepare_write(resident, {}, a) is not None
+    primary.complete_write(resident, {}, a)
+    assert mgr.commit_hits([first], [16], a) is not None
+    assert mgr.commit_hits([resident[0], second], [16, 32], b) is not None
+    assert mgr.commit_hits(resident[1:], [16, 32, 48], c) is not None
+    mgr.prepare_load(resident[1:], [16, 32, 48], c)
+    for _ in range(2):
+        mgr.on_schedule_end(ScheduleEndContext((), (), ()))
+
+    assert primary.lookup([first], a) == [LookupResult.HIT]
+
+
 def test_promotion_preserves_prefix_under_pressure():
     """A promotion must rank the tail for eviction before the head."""
     mgr, sec = _make_hint_tiering(2)
@@ -5681,6 +5605,94 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
 
     mgr.complete_store([k1], [16], req, trigger=trigger)
     assert sec.submitted_stores == []
+
+
+def test_invalidated_primary_chunk_not_treated_as_pending_promotion():
+    """An invalidated primary chunk must not look HIT_PENDING in _lookup_primary."""
+    mgr, sec = _make_hint_tiering(3)
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    resident, k1 = to_keys([1, 2])
+
+    # Populate an idle resident chunk in primary so we can test mixed waiting plans.
+    seeder = ReqContext("seeder")
+    mgr.primary_tier.on_new_request(seeder)
+    assert (
+        mgr.primary_tier.prepare_store([resident], [16], seeder, trigger=trigger)
+        is not None
+    )
+    mgr.primary_tier.complete_store([resident], [16], seeder, trigger=trigger)
+    mgr.primary_tier.on_request_finished(seeder)
+    assert mgr.primary_tier.is_evictable(resident)
+
+    # Queue a promotion for k1 (puts k1 in _inflight_promotion_keys) and let two
+    # waiters commit [resident, k1], pinning resident on their pending plans.
+    sec.lookup_result = LookupResult.HIT
+    promoter, waiter, unscheduled_waiter, other, peer = (
+        ReqContext("promoter"),
+        ReqContext("waiter"),
+        ReqContext("unscheduled_waiter"),
+        ReqContext("other"),
+        ReqContext("peer"),
+    )
+    for ctx in (promoter, waiter, unscheduled_waiter, other, peer):
+        mgr.on_new_request(ctx)
+    assert mgr.commit_hits([k1], [16], promoter) is not None
+    for ctx in (waiter, unscheduled_waiter):
+        plan = mgr.commit_hits([resident, k1], [16, 32], ctx)
+        assert plan is not None and not plan.readable
+    assert not mgr.primary_tier.is_evictable(resident)
+
+    # A writer with request-scoped cpu.invalidate starts storing k1 and finishes
+    # while the write is still pending, marking k1 invalidated in primary.
+    writer = _invalidate_request_ctx("writer")
+    mgr.on_new_request(writer)
+    assert mgr.prepare_store([k1], [16], writer, trigger=trigger) is not None
+    mgr.on_request_finished(writer)
+    assert mgr.primary_tier.is_invalidated(k1)
+
+    # New commit and pending_commit re-commit must reject k1; unscheduled_waiter
+    # still holds resident until on_schedule_end clears its doomed plan.
+    assert mgr.commit_hits([k1], [16], other) is None
+    assert mgr.commit_hits([resident, k1], [16, 32], waiter) is None
+    assert not mgr.primary_tier.is_evictable(resident)
+
+    mgr.on_schedule_end(step)
+    assert mgr.primary_tier.is_evictable(resident)
+
+    claim = mgr._claim([k1], {}, peer, None, kind=JobKind.SERVE)
+    assert claim.pending_keys == []
+    assert claim.rejected_keys == [k1]
+
+
+def test_commit_hits_skips_secondary_lookup_for_invalidated_primary_chunk(monkeypatch):
+    """commit_hits stops before probing secondary tiers for an invalidated key."""
+    mgr, sec = _make_hint_tiering(2)
+    trigger = StoreTrigger.ON_COMPUTE
+    k1, k2 = to_keys([1, 2])
+
+    writer = _invalidate_request_ctx("writer")
+    mgr.on_new_request(writer)
+    assert mgr.prepare_store([k1], [16], writer, trigger=trigger) is not None
+    mgr.on_request_finished(writer)
+    assert mgr.primary_tier.is_invalidated(k1)
+
+    probed: list[list[OffloadKey]] = []
+    orig_lookup = sec.lookup
+
+    def recording_lookup(keys, req_context):
+        probed.append(list(keys))
+        return orig_lookup(keys, req_context)
+
+    sec.lookup_result = LookupResult.HIT
+    monkeypatch.setattr(sec, "lookup", recording_lookup)
+
+    other = ReqContext("other")
+    mgr.on_new_request(other)
+    assert mgr.commit_hits([k1, k2], [16, 32], other) is None
+    assert probed == []
 
 
 def _commit_waiting_plan(primary):

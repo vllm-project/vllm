@@ -159,7 +159,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         client: str = "nixl-obj",
-        commit_batch_size: int | None = None,
     ):
         """Args:
         offloading_spec: Offloading configuration.
@@ -178,7 +177,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             does both.
         client: Object store client: nixl-obj, nixl-azure-blob, or
             nixl-infinia.
-        commit_batch_size: Maximum keys per commit lookup on this tier.
 
         """
         super().__init__(
@@ -187,7 +185,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             tier_type,
             backpressure_detector,
             access_mode=access_mode,
-            commit_batch_size=commit_batch_size,
             enable_kv_events=enable_kv_events,
             locality=locality,
         )

@@ -266,7 +266,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         ucx_backend_params: dict[str, Any] | None = None,
         unbound_store_timeout_s: float = _UNBOUND_STORE_TIMEOUT_S,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
-        commit_batch_size: int | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the P2P secondary tier manager.
@@ -323,7 +322,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 blocks for them; `write` stages blocks for peers but never
                 fetches. The tiering manager skips the directions the mode
                 disables.
-            commit_batch_size: Maximum keys per commit lookup on this tier.
             **kwargs: Reserved for future tier-specific options.
 
         Raises:
@@ -350,7 +348,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             parent_ctx,
             tier_type,
             access_mode=access_mode,
-            commit_batch_size=commit_batch_size,
         )
         if self.access_mode.can_write and any(
             t is not StoreTrigger.ON_COMPUTE for t in offloading_spec.store_triggers
@@ -1371,10 +1368,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     JobResult(
                         job_id=lr.job_id,
                         success=lr.success,
+                        successful_keys=lr.successful_keys,
                         deferred_release=lr.deferred_release,
                     )
                 )
-                if not lr.success and not lr.request_finished:
+                if (
+                    not lr.success
+                    and not lr.successful_keys
+                    and not lr.request_finished
+                ):
                     if owner_req_id is not None:
                         if owner_req_id in self._fetching:
                             self._failed_req_ids.add(owner_req_id)
