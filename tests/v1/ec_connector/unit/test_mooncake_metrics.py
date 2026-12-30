@@ -85,6 +85,9 @@ def _make_minimal_worker(*, is_producer: bool = True, is_consumer: bool = True):
     worker._is_receiving_rank = True
     worker._collecting_sources = False
     worker._output_store = None
+    worker._store_loader = None
+    worker._store_read_results = {}
+    worker._store_copy_done = set()
     worker._failed_saves = set()
     worker._completed_loads = set()
     worker._failed_loads = set()
@@ -116,6 +119,7 @@ def _make_minimal_scheduler():
     scheduler._dropped = []
     scheduler._needed_by = {}
     scheduler._store_candidates = []
+    scheduler._store_loading = None
     scheduler._pushes_to_prepare = {}
     scheduler._pending_cancels = {}
     scheduler._drain_pending = False

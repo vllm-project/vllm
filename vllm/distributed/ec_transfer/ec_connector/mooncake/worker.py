@@ -61,6 +61,8 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_ip
 
+from .store.store_client import EmbeddingStoreOperationError
+
 logger = init_logger(__name__)
 
 _T = TypeVar("_T")
@@ -68,7 +70,10 @@ _T = TypeVar("_T")
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-    from .store.backend import MooncakeEmbeddingStoreBackend
+    from .store.backend import (
+        MooncakeEmbeddingStoreBackend,
+    )
+    from .store.loading import StoreLoadWorker
 
 _RESERVATION_REFRESH_SECONDS = _RESERVATION_TTL_SECONDS / 2
 _MAX_CANCELLED_TRANSFER_IDS = 1 << 16
@@ -116,17 +121,22 @@ class ECMooncakeWorker:
     def __init__(self, vllm_config: VllmConfig) -> None:
         ensure_mooncake_available()
         config = MooncakeECConfig.from_vllm_config(vllm_config)
-        self._store_config = (
-            (
+        self._max_put_pool_bytes = config.store_max_put_pool_bytes
+        self._store_config = None
+        if config.cross_encoder_cache:
+            ec_config = vllm_config.ec_transfer_config
+            assert ec_config is not None
+            self._store_config = (
                 build_embedding_namespace(vllm_config),
                 config.store_max_pending_items,
                 config.store_max_pending_bytes,
                 config.store_read_buffer_bytes,
+                ec_config.get_from_extra_config("preferred_segment", None),
             )
-            if config.cross_encoder_cache
-            else None
-        )
         self._output_store: MooncakeEmbeddingStoreBackend | None = None
+        self._store_loader: StoreLoadWorker | None = None
+        self._store_read_results: dict[str, bool] = {}
+        self._store_copy_done: set[str] = set()
         self.is_producer = config.is_producer
         self.is_consumer = config.is_consumer
         self._buffer_device = config.buffer_device
@@ -261,13 +271,23 @@ class ECMooncakeWorker:
             from .store.backend import MooncakeEmbeddingStoreBackend
             from .store.store_client import create_mooncake_embedding_store_client
 
-            namespace, max_items, max_bytes, read_bytes = self._store_config
+            namespace, max_items, max_bytes, read_bytes, segment = self._store_config
             self._output_store = MooncakeEmbeddingStoreBackend(
-                create_mooncake_embedding_store_client(read_buffer_bytes=read_bytes),
+                create_mooncake_embedding_store_client(
+                    read_buffer_bytes=read_bytes,
+                    preferred_segment=segment,
+                ),
                 namespace,
                 max_pending_items=max_items,
                 max_pending_bytes=max_bytes,
+                max_put_pool_bytes=self._max_put_pool_bytes,
             )
+            if self.is_producer:
+                from .store.loading import StoreLoadWorker
+
+                self._store_loader = StoreLoadWorker(
+                    self._output_store.store_client, namespace
+                )
         if not self.is_consumer or self._control_server is not None:
             return
         self._resolve_consumer_rank()
@@ -420,14 +440,26 @@ class ECMooncakeWorker:
         results: list[_T | None] = [None] * len(tasks)
         error: BaseException | None = None
         for index, task in enumerate(tasks[1:], 1):
+            accepted: Future[bool] = Future()
+            ready = False
             try:
-                future = self._shard_executor().submit(task)
+                future = cast(
+                    Future[_T],
+                    self._shard_executor().submit(
+                        lambda task=task, accepted=accepted: (
+                            task() if accepted.result() else None
+                        )
+                    ),
+                )
+                futures.append((index, future))
+                if on_submit is not None:
+                    on_submit(index, future)
+                ready = True
             except Exception as exc:
                 error = exc
                 break
-            futures.append((index, future))
-            if on_submit is not None:
-                on_submit(index, future)
+            finally:
+                accepted.set_result(ready)
         if error is None:
             try:
                 results[0] = tasks[0]()
@@ -670,6 +702,14 @@ class ECMooncakeWorker:
             if tensor is not None:
                 self._bind_push_source(tensor, mm_hash)
         if self._output_store is not None:
+            self._output_store.prepare_saves(metadata.store_candidates)
+            if self._store_loader is not None:
+                for load_id, read_spec in metadata.store_loads.items():
+                    self._store_loader.submit(load_id, read_spec, self._buffer_device)
+                self._store_read_results, self._store_copy_done = (
+                    self._store_loader.progress(encoder_cache, self._bind_push_source)
+                )
+                return
             loaded = self._output_store.resolve_inputs(
                 metadata.store_candidates, encoder_cache, self._buffer_device
             )
@@ -1296,7 +1336,38 @@ class ECMooncakeWorker:
                     sources = tensors
                     registered_sources = self._transfer.acquire_sources(tensors)
                 addresses = [tensor.data_ptr() for tensor in sources]
+                shared_put = False
+                p2p_settled = False
                 try:
+                    if staged is not None and self._output_store is not None:
+                        backend = self._output_store
+                        try:
+                            backend.store_client.register_put_pool(
+                                self._producer_memory.tensor
+                            )
+                        except (EmbeddingStoreOperationError, OSError):
+                            pass  # The original PUT path remains available.
+                        else:
+                            pool = self._producer_memory
+
+                            def retain_put(indices):
+                                lease = pool.retain(staged, indices)
+
+                                def release_put(safe):
+                                    if safe:
+                                        pool.release(lease)
+                                    else:
+                                        pool.poison(lease)
+
+                                return release_put
+
+                            backend.submit_deferred(
+                                [push.spec.mm_hash for push in written_pushes.values()],
+                                sources,
+                                retain=retain_put,
+                                pool_region_bytes=[size for _, size in staged.regions],
+                            )
+                            shared_put = True
                     by_session: dict[str, list[tuple[int, int]]] = {}
                     session_records: dict[str, dict[str, ProducerPushRecord]] = {}
                     for push, shard in ready:
@@ -1329,12 +1400,23 @@ class ECMooncakeWorker:
                         partial(write, *session) for session in sessions
                     ]
                     write_started_at = time.monotonic() if collect_stats else 0.0
-                    self._run_fanout(writes, track_write)
+                    try:
+                        self._run_fanout(writes, track_write)
+                    except _FanoutError:
+                        # Every started write settled before the fanout failed.
+                        p2p_settled = True
+                        raise
+                    p2p_settled = True
                     if collect_stats:
                         write_duration_s = time.monotonic() - write_started_at
                         written_bytes = sum(int(shard["nbytes"]) for _, shard in ready)
                 finally:
                     if staged is not None:
+                        if shared_put and not p2p_settled:
+                            self._producer_memory.poison(staged)
+                            self._output_store.store_client._poison(
+                                [self._producer_memory, staged]
+                            )
                         self._producer_memory.release(staged)
                     self._transfer.release_sources(registered_sources)
 
@@ -1358,6 +1440,10 @@ class ECMooncakeWorker:
                     )
             self._abandon_pushes(pushes)
         finally:
+            if self._output_store is not None:
+                self._output_store.submit_deferred(
+                    [push.spec.mm_hash for push in pushes]
+                )
             if failure is not None:
                 self._producer_pushes.fail(pushes, failure)
 
@@ -1463,7 +1549,13 @@ class ECMooncakeWorker:
                 return partial(self._consumer_memory.release_cached, lease)
 
             acquire_release = acquire
-        self._producer_pushes.bind_source(mm_hash, tensor, ready_event, acquire_release)
+        if (
+            not self._producer_pushes.bind_source(
+                mm_hash, tensor, ready_event, acquire_release
+            )
+            and self._output_store is not None
+        ):
+            self._output_store.submit_deferred([mm_hash])
 
     def _cancel_orphaned_reservation(self, record: ProducerPushRecord) -> None:
         resolution_error: Exception | None = None
@@ -1520,9 +1612,9 @@ class ECMooncakeWorker:
         if not self.is_producer:
             return
         tensor = encoder_cache[mm_hash]
-        self._bind_push_source(tensor, mm_hash)
         if self._output_store is not None:
             self._output_store.save_output(mm_hash, tensor)
+        self._bind_push_source(tensor, mm_hash)
 
     def build_connector_worker_meta(self) -> ECMooncakeWorkerMetadata | None:
         if self.is_consumer and not self._is_receiving_rank:
@@ -1551,7 +1643,11 @@ class ECMooncakeWorker:
             reclaimed=reclaimed,
             pending_saves=self._producer_pushes.pending,
             failed_saves=self._failed_saves,
+            store_read_results=self._store_read_results,
+            store_copy_done=self._store_copy_done,
         )
+        self._store_read_results = {}
+        self._store_copy_done = set()
         self._failed_saves = set()
         self._completed_loads = set()
         self._failed_loads = set()
@@ -1574,6 +1670,10 @@ class ECMooncakeWorker:
         before the receive slab is prepared.
         """
         self._consumer_memory.invalidate_published()
+        if self._store_loader is not None:
+            self._store_loader.reset()
+            self._store_read_results = {}
+            self._store_copy_done = set()
 
     def close(self) -> None:
         if self._shutdown:
@@ -1623,8 +1723,10 @@ class ECMooncakeWorker:
                 "Timed out waiting for Mooncake EC writers; keeping the consumer "
                 "receive pool registered"
             )
-        self._producer_memory.close()
-        self._transfer.close()
         if self._output_store is not None:
+            if self._store_loader is not None:
+                self._store_loader.shutdown()
             self._output_store.shutdown()
             self._output_store = None
+        self._producer_memory.close()
+        self._transfer.close()
