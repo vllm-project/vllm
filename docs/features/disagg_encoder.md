@@ -657,10 +657,15 @@ Caller-supplied `prompt_embeds` stay local. When sending `ec_items` without
 followed by one image needs just one entry for the image. Token-level EPD
 still uses the full feature index for `transfer_id_prefix` (index 1 here).
 
-If the producer limits a modality to zero items, its embeddings still count
-as media in `ec_items`, but the producer skips the push. Send these embeddings
-directly to the consumer without `ec_transfer_params`. Otherwise, the consumer
-waits for the missing push until `push_wait_timeout_s` expires.
+If the producer limits a modality to zero items, it skips the push for that
+modality. Send the full embedding tensors directly to the consumer. If all
+items are local, omit `ec_transfer_params`.
+
+For mixed requests, list only remote items in `ec_items` and include both
+`mm_hash` and `transfer_id` for each entry. Items with only placeholder
+metadata still require a remote embedding. Listing a local item for which
+the producer skips the push can cause the consumer to wait until
+`push_wait_timeout_s` expires.
 
 ### 1E + 1P + 1D
 
