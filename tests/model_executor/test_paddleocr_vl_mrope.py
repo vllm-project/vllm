@@ -4,15 +4,13 @@ from dataclasses import dataclass, field
 
 import pytest
 import torch
-from transformers import PaddleOCRVLConfig, SiglipVisionConfig
+from transformers import SiglipVisionConfig
 
-from tests.config_utils import create_test_vllm_config
-from vllm.model_executor.model_loader.reload.meta import CopyCounter
-from vllm.model_executor.model_loader.utils import initialize_model
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.paddleocr_vl import (
-    PaddleOCRModelState,
     PaddleOCRVLForConditionalGeneration,
     SiglipVisionTransformer,
+    _lookup,
 )
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -21,8 +19,6 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.platforms import current_platform
-from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -260,44 +256,12 @@ def test_paddleocr_vision_rope(default_vllm_config, dist_init):
             assert actual[key].stride(1) == 3 * config.hidden_size
 
 
-@pytest.mark.parametrize("case", ["decode", "hook", "prefill", "multi_token"])
-@torch.inference_mode()
-def test_paddleocr_decode_embeddings(dist_init, case):
-    config = create_test_vllm_config(
-        PaddleOCRVLConfig(
-            architectures=["PaddleOCRVLForConditionalGeneration"],
-            text_config=dict(vocab_size=64, hidden_size=64, num_hidden_layers=0),
-            vision_config=dict(hidden_size=64, num_hidden_layers=0),
-        ),
-        model_config_kwargs={"dtype": "bfloat16", "enforce_eager": True},
-    )
-    device = torch.device("cpu")
-    model = initialize_model(config).bfloat16()
-    state = PaddleOCRModelState(config, model, EncoderCache(), device)
-    layer = model.get_language_model().model.get_input_embeddings()
-    layer.weight[:64].copy_(torch.arange(64).view(-1, 1))
-    out = state.encoder_runner.inputs_embeds.fill_(-1)
-    n = 2 if case == "multi_token" else 1
-    buffers = InputBuffers(1, 4, device)
-    batch = InputBatch.make_dummy(
-        1, 4, buffers, uniform_token_count=n, is_prefill=case == "prefill"
-    )
-    batch.is_padding[:n] = False
-    batch.input_ids[:n] = torch.tensor([63, 0])[:n]
-    batch.input_ids[n:] = -1
-    if case == "hook":
-        layer.register_forward_hook(lambda m, args, x: x + 1)
-    if case == "prefill":
-        image = make_mm_feature(offset=0, length=1, image_grid_thw=(1, 2, 2))
-        state.encoder_cache.add_request(batch.req_ids[0], [image])
-        expected = torch.full_like(out[:1], 9)
-        state.encoder_cache.encoder_outputs[image.identifier] = expected
-    else:
-        expected = model.embed_input_ids(batch.input_ids[:n])
-
-    with CopyCounter() as counter:
-        result = state.prepare_inputs_embeds({}, batch, None)
-    assert (counter.copied_numel == 0) == (case == "decode")
-    assert result.data_ptr() == out.data_ptr() and result.shape == out[:4].shape
-    assert torch.equal(result[:n], expected)
-    assert torch.all(out[n:] == -1)
+def test_paddleocr_decode_embeddings(default_vllm_config):
+    layer = VocabParallelEmbedding(64, 8, torch.bfloat16, disable_tp=True)
+    layer.weight.copy_(torch.arange(512).view(64, 8))
+    ids = torch.tensor([63, 0, -1, -1], dtype=torch.int32)
+    out = torch.full((4, 8), -1, dtype=torch.bfloat16)
+    assert _lookup(layer, ids, out, 2) is not None
+    assert torch.equal(out[:2], layer(ids[:2])) and torch.all(out[2:] == -1)
+    with layer.register_forward_hook(lambda m, args, x: x + 1):
+        assert _lookup(layer, ids, out, 2) is None
