@@ -357,7 +357,7 @@ class DecodeBenchConnectorScheduler:
         ) in enumerate(
             zip(
                 self.kv_cache_groups,
-                blocks.blocks,
+                blocks.get_block_ids(),
                 self.group_block_sizes,
                 strict=True,
             )
@@ -386,9 +386,7 @@ class DecodeBenchConnectorScheduler:
             else:
                 selected_blocks = group_blocks
 
-            block_ids = [
-                block.block_id for block in selected_blocks if not block.is_null
-            ]
+            block_ids = [bid for bid in selected_blocks if bid != 0]
             if not block_ids:
                 logger.warning(
                     "DecodeBenchConnector: No blocks selected for KV cache group "
@@ -414,7 +412,7 @@ class DecodeBenchConnectorScheduler:
             "DecodeBenchConnector: Selected %d total blocks across %d KV cache "
             "groups for request %s (per-group counts: %s)",
             sum(block_counts),
-            len(blocks.blocks),
+            len(block_counts),
             req_id,
             ", ".join(map(str, block_counts)),
         )
