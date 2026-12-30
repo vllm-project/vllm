@@ -129,6 +129,29 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+### Limiting long prefills during decode
+
+For models with Mamba layers, prefix caching and chunked prefill, you can
+reduce pauses in active streams when long text prompts arrive. Select the
+optional asynchronous scheduler at startup:
+
+```bash
+vllm serve "$MODEL" --enable-prefix-caching --enable-chunked-prefill \
+    --async-scheduling --scheduler-cls vllm.v1.core.sched.interleaved.InterleavedScheduler
+```
+
+While a decode request is eligible to run, text prompts longer than one third
+of the scheduling budget (rounded down to whole cache blocks, minimum one
+block) share that limit per step. For example, an 8192-token budget and
+832-token blocks give all long prompts together 2496 tokens per step.
+The usual per-request limits and cache alignment still apply. Smaller prompts
+and multimodal requests do not count against this additional limit.
+
+This can increase time to first token for long prompts under mixed load.
+With no eligible decode, the usual prefill budget applies. The additional
+limit only applies on the Mamba block-aligned path when the cache block size
+is a multiple of the required prefill alignment.
+
 ## Prefill Progress
 
 `--enable-prefill-progress` makes the engine report, per request, how much prefill work it has left, so a router can price a running request by what remains instead of by what it estimated at admission. It is off by default and requires the Rust frontend: the value travels on the request's gRPC stream, which the Python OpenAI server does not serve.

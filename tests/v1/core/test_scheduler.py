@@ -78,6 +78,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
     diffusion_canvas_width,
 )
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.interleaved import InterleavedScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -121,6 +122,7 @@ from .utils import (
     create_scheduler,
     mock_kv,
     new_kv_cache_group,
+    new_mamba_layer,
     new_sliding_window_layer,
 )
 
@@ -6242,6 +6244,44 @@ def test_scheduler_no_ec_connector_by_default():
     """Test scheduler doesn't have EC connector by default."""
     scheduler = create_scheduler()
     assert scheduler.ec_connector is None
+
+
+@pytest.fixture
+def interleaved_scheduler():
+    return create_scheduler(
+        async_scheduling=True,
+        scheduler_cls=InterleavedScheduler,
+        enable_prefix_caching=True,
+        max_model_len=512,
+        max_num_batched_tokens=128,
+        block_size=16,
+        mamba_layer_config=new_mamba_layer(
+            block_size=16, enable_prefix_caching=True, num_speculative_blocks=0
+        ),
+    )
+
+
+@pytest.mark.parametrize("max_tokens", [None, 1])
+def test_uncontended_prefill_uses_full_budget(interleaved_scheduler, max_tokens):
+    scheduler = interleaved_scheduler
+    if max_tokens:
+        scheduler.add_request(
+            create_requests(1, num_tokens=8, max_tokens=max_tokens, req_ids=["d"])[0]
+        )
+        assert scheduler.schedule().num_scheduled_tokens == {"d": 8}
+    scheduler.add_request(create_requests(1, num_tokens=300)[0])
+    assert scheduler.schedule().num_scheduled_tokens == {"0": 128}
+
+
+def test_interleaved_prefills_share_and_refresh_budget(interleaved_scheduler):
+    scheduler = interleaved_scheduler
+    scheduler.add_request(create_requests(1, num_tokens=8, req_ids=["d"])[0])
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 8}
+    first, second = create_requests(2, num_tokens=48)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "0": 32}
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "0": 16, "1": 16}
 
 
 def test_mamba_align_encoder_cache_cap_makes_progress():
