@@ -9,8 +9,8 @@ from vllm.distributed import parallel_state
 from vllm.model_executor.models import interfaces
 from vllm.model_executor.models.interfaces import EagleModelMixin
 from vllm.model_executor.models.mimo import MiMoModel
-from vllm.models.kimi_k3.amd import linear as kimi_k3_amd
 from vllm.models.minimax_m3.nvidia import model as minimax_m3
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
@@ -417,10 +417,16 @@ def _kimi_aux_value(tap):
     return torch.full((2, 4), 7.0 + tap * (tap + 1) // 2)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="AMD Kimi K3 requires ROCm-specific dependencies",
+)
 @pytest.mark.parametrize("taps", [(0, 3, 6), (0, 1, 3), (4, 5, 6), (2, 3)])
 def test_amd_kimi_k3_pp2_delivers_every_tap_once(monkeypatch, taps):
     """The AMD Kimi-K3 decoder takes its entry tap only on the first stage and
     sends its taps on, so a DSpark drafter on the last stage gets each once."""
+    from vllm.models.kimi_k3.amd import linear as kimi_k3_amd
+
     group = SimpleNamespace(world_size=2, is_first_rank=True, is_last_rank=False)
     monkeypatch.setattr(kimi_k3_amd, "get_pp_group", lambda: group)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
@@ -470,8 +476,14 @@ class _KimiAttnResLayer(torch.nn.Module):
         return hidden_states, residual, torch.full_like(hidden_states, self.index + 1)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="AMD Kimi K3 requires ROCm-specific dependencies",
+)
 def test_amd_kimi_k3_attn_res_stage_sends_its_taps(monkeypatch):
     """With attention residuals (Kimi-K3.1), a non-last stage sends its taps."""
+    from vllm.models.kimi_k3.amd import linear as kimi_k3_amd
+
     group = SimpleNamespace(world_size=2, is_first_rank=True, is_last_rank=False)
     monkeypatch.setattr(kimi_k3_amd, "get_pp_group", lambda: group)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
