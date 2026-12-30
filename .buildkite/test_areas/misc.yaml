@@ -185,6 +185,13 @@ steps:
     VLLM_WORKER_MULTIPROC_METHOD: "spawn"
   commands:
     - pytest -v -s tests/v1/ec_connector/integration/test_filesystem_tiering.py
+  mirror:
+    amd:
+      label: ":amd: (MI355 DPX) EC Filesystem Tiering"
+      dind: false
+      device: mi355_dpx
+      depends_on:
+      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) V1 KV Connectors"
   device: h200_35gb
