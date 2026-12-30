@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections.abc import Callable, Iterable, Sequence
-from itertools import groupby, islice
+from itertools import islice
 from operator import attrgetter
 from typing import Any
 
@@ -373,14 +373,7 @@ class BlockPool:
             if stored_indices is not None:
                 stored_indices.append(num_cached_blocks + i)
 
-        if stored_indices is not None and not self.use_block_based_apc:
-            # Snapshots report each contiguous run of blocks.
-            for _, run in groupby(enumerate(stored_indices), lambda x: x[1] - x[0]):
-                indices = [idx for _, idx in run]
-                self.emit_cached_block_events(
-                    request, len(indices), block_size, kv_cache_group_id, indices[0]
-                )
-        elif stored_indices is not None:
+        if stored_indices is not None:
             self.kv_event_queue.append(
                 build_block_stored_event(
                     request,
@@ -614,8 +607,7 @@ class BlockPool:
         if self.enable_caching:
             if self.metrics_collector:
                 for block in ret:
-                    if self.use_block_based_apc or block.block_hash is not None:
-                        self._maybe_evict_cached_block(block)
+                    self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
                     self.metrics_collector.on_block_allocated(block.block_id)
@@ -748,7 +740,6 @@ class BlockPool:
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
-        snapshots = not self.use_block_based_apc
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
@@ -762,11 +753,7 @@ class BlockPool:
                 self._num_free_blocks += 1
                 if block.cache_ref_cnt:
                     continue
-                if snapshots and block.block_id in self._reuse_watchers:
-                    blocks_to_evict_last.append(block)
-                elif block.block_hash is None or not self.enable_caching:
-                    if snapshots and self.metrics_collector and self.enable_caching:
-                        self.metrics_collector.on_block_evicted(block.block_id)
+                if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
                 else:
@@ -858,13 +845,8 @@ class BlockPool:
         """Count, up to `limit`, the leading uncached free blocks that
         `get_new_blocks` hands out before any cached prefix block."""
         count = 0
-        watchers = () if self.use_block_based_apc else self._reuse_watchers
         for block in self.free_block_queue.iter_blocks_after(None):
-            if (
-                count >= limit
-                or block.block_hash is not None
-                or block.block_id in watchers
-            ):
+            if count >= limit or block.block_hash is not None:
                 break
             count += 1
         return count

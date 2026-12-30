@@ -1435,13 +1435,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 
         # Skip chunks the consumer's per-group spec wouldn't populate
         # locally (e.g. SWA pre-window) even if the producer stored them.
-        # DFlash reads the window before the end of prefill, which can
-        # fall beyond the cached prefix. Use the same window as lookup.
-        load_mask_per_group = self.coord.load_mask(
-            req_meta.block_hashes,
-            token_len,
-            req_meta.prefill_end_tokens or req_meta.num_prompt_tokens,
-        )
+        load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
         tail_key_boundaries = {
             boundary.group_id: boundary.num_tokens
             for boundary in (
@@ -2875,7 +2869,6 @@ class MooncakeStoreWorker:
             block_hashes,
             token_len,
             cached_block_pool,
-            num_tokens,
         )
         if hit_length >= num_tokens:
             usable_length = self.coord.align_lookup_length(num_tokens - 1)
@@ -2885,7 +2878,6 @@ class MooncakeStoreWorker:
                 block_hashes,
                 usable_length,
                 cached_block_pool,
-                num_tokens,
             )
         return (
             MooncakeLookupResult(

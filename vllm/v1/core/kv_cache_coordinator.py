@@ -994,7 +994,7 @@ def get_kv_cache_coordinator(
     metrics_collector: KVCacheMetricsCollector | None = None,
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
-    enable_snapshot_cache: bool = True,
+    enable_snapshot_cache: bool = False,
 ) -> KVCacheCoordinator:
     unitary_cls, hybrid_cls = UnitaryKVCacheCoordinator, HybridKVCacheCoordinator
     if enable_snapshot_cache:
@@ -1004,10 +1004,6 @@ def get_kv_cache_coordinator(
         )
 
         unitary_cls, hybrid_cls = UnitarySnapshotCoordinator, HybridSnapshotCoordinator
-        enable_caching = enable_caching and any(
-            g.prefix_cacheable and not issubclass(g.manager_cls, CrossAttentionManager)
-            for g in kv_cache_config.kv_cache_groups
-        )
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,

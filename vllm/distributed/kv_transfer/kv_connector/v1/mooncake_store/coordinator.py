@@ -79,7 +79,6 @@ class MooncakeStoreCoordinator:
         retention_interval: int | None = None,
         enable_partial_hash_hits: bool = False,
         num_hash_lookahead_tokens: int = 0,
-        enable_snapshot_cache: bool = True,
     ) -> None:
         # Match core's alignment requirements for prefix-cacheable groups.
         assert all(
@@ -109,7 +108,6 @@ class MooncakeStoreCoordinator:
         self.enable_partial_hash_hits = enable_partial_hash_hits
         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
         self.retention_interval = retention_interval
-        self.enable_snapshot_cache = enable_snapshot_cache
         self._verify_and_split_kv_cache_groups()
 
     @classmethod
@@ -139,7 +137,6 @@ class MooncakeStoreCoordinator:
             ],
             scheduler_block_size,
             hash_block_size,
-            enable_snapshot_cache=vllm_config.cache_config.enable_snapshot_cache,
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             retention_interval=kv_cache_config.prefix_cache_retention_interval,
             enable_partial_hash_hits=(
@@ -172,20 +169,13 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
-        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[bool], ...], int]:
         """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
         recv-side callers skip False slots.
         """
-        # Keep the DFlash window anchored to the request as the hit shrinks.
-        # Opt-out keeps the block lookup's per-group default.
-        if self.enable_snapshot_cache:
-            num_request_tokens = num_request_tokens or max_length
-        else:
-            num_request_tokens = None
         blocks_per_group, hit_length = self._find_hit_blocks(
-            block_hashes, max_length, cached_block_pool, num_request_tokens
+            block_hashes, max_length, cached_block_pool
         )
         masks = tuple(
             [blk is not cached_block_pool.null_block for blk in blocks]
@@ -197,7 +187,6 @@ class MooncakeStoreCoordinator:
         self,
         block_hashes: Sequence[BlockHash],
         token_len: int,
-        num_request_tokens: int | None = None,
     ) -> tuple[list[bool], ...]:
         """Per-group load masks: `mask[g][i]` is True iff group `g`'s
         spec would populate physical block `i` at length `token_len`
@@ -207,7 +196,6 @@ class MooncakeStoreCoordinator:
             block_hashes,
             token_len,
             ExternalCachedBlockPool(self.hash_block_size),
-            num_request_tokens,
         )
         return masks
 
@@ -308,7 +296,6 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
-        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Converge registered managers' hits as in HybridKVCacheCoordinator."""
         alignment_tokens = (
@@ -327,7 +314,6 @@ class MooncakeStoreCoordinator:
                 block_size=block_size,
                 manager_config=manager_config,
                 alignment_tokens=alignment_tokens,
-                num_request_tokens=num_request_tokens,
             )
             num_groups = len(self.kv_cache_groups)
             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
@@ -361,7 +347,6 @@ class MooncakeStoreCoordinator:
                     block_size=block_size,
                     manager_config=manager_config,
                     alignment_tokens=alignment_tokens,
-                    num_request_tokens=num_request_tokens,
                 )
                 curr_hit_length = _new_hit_length
                 for gid, blocks in zip(group_ids, hit_blocks, strict=True):
