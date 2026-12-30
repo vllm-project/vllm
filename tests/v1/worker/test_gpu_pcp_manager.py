@@ -11,8 +11,10 @@ from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+from vllm.v1.attention.backends.mla.indexer import KpoolTailBackend
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops import pcp as attention_pcp
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
 from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -21,6 +23,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_c
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.utils import AttentionGroup
 
 
 def _copy_to_cpu(value, device=None, dtype=None, out=None):
@@ -49,9 +52,7 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
     )
 
 
-def _make_capture_manager(
-    block_table: torch.Tensor, *, pcp_rank=0, needs_global_context=False
-):
+def _make_capture_manager(block_table: torch.Tensor, *, pcp_rank=0, attn_groups=None):
     block_tables = SimpleNamespace(
         input_block_tables=(block_table,),
         num_kv_cache_groups=1,
@@ -65,9 +66,8 @@ def _make_capture_manager(
         shard_decode_requests=False,
         max_num_reqs=4,
         max_num_tokens=8,
-        block_tables=block_tables,
-        needs_global_context=needs_global_context,
     )
+    manager.set_block_tables(block_tables, attn_groups)
     return manager, block_tables
 
 
@@ -331,10 +331,13 @@ def test_capture_uses_pcp_persistent_inputs():
 
 @pytest.mark.parametrize("pcp_rank", [0, 1])
 def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pcp_rank):
+    spec = AttentionSpec(
+        block_size=2, num_kv_heads=2, head_size=1, dtype=torch.bfloat16
+    )
     manager, _ = _make_capture_manager(
         torch.ones((4, 2), dtype=torch.int32),
         pcp_rank=pcp_rank,
-        needs_global_context=True,
+        attn_groups=[[AttentionGroup(KpoolTailBackend, ["tail"], spec, 0)]],
     )
     buffers = InputBuffers(4, 8, torch.device("cpu"))
     dummy = InputBatch.make_dummy(4, 4, buffers, max_query_len=1)

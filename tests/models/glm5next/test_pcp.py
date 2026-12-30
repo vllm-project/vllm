@@ -140,20 +140,23 @@ TAIL = (
 )
 
 
-def _prepare(state, local, layers, tables=(), slots=None, mode=CUDAGraphMode.NONE):
+def _init_builders(state, groups):
     kv = KVCacheConfig(12, [], [])
-    groups = []
-    for i, (name, backend, spec) in enumerate(layers):
-        cache_group = new_kv_cache_group([name], spec)
+    for (group,) in groups:
+        cache_group = new_kv_cache_group(group.layer_names, group.kv_cache_spec)
         kv.kv_cache_groups.append(cache_group)
-        group = AttentionGroup(backend, [name], spec, i)
         group.create_metadata_builders(
             state.vllm_config,
             torch.device("cpu"),
-            kernel_block_size=128 if backend is Glm5NextIndexerBackend else None,
+            kernel_block_size=128 if group.backend is Glm5NextIndexerBackend else None,
             kv_cache_group=cache_group,
         )
-        groups.append([group])
+    return kv
+
+
+def _prepare(state, local, tables=(), slots=None, mode=CUDAGraphMode.NONE):
+    groups = local.pcp.global_view.groups.source
+    kv = _init_builders(state, groups)
     if slots is None:
         slots = torch.empty(0)
     return state.prepare_attn(local, mode, tables, slots, groups, kv)
@@ -184,22 +187,40 @@ def _partition(state, batch, layers, rank=0, mode=CUDAGraphMode.NONE):
     return local, local.pcp.global_view, manager
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-def test_tail_writes_use_global_requests_without_mamba(
-    hybrid_config, dist_init, monkeypatch, rank
-):
+@pytest.fixture
+def default_state(hybrid_config, dist_init, monkeypatch):
     monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
     device = torch.device("cpu")
     with set_current_vllm_config(hybrid_config):
-        state = DefaultModelState(hybrid_config, torch.nn.Identity(), None, device)
+        yield DefaultModelState(hybrid_config, torch.nn.Identity(), None, device)
+
+
+def test_global_tail_cache_does_not_require_prompt_rollback(default_state):
+    runner = _make_runner({"tail": (32, 33)}, decode_query_len=4)
+    runner.model_state = default_state
+    device = torch.device("cpu")
+    _, _, runner.pcp_manager = _partition(
+        default_state, InputBatch.make_dummy(1, 1, InputBuffers(2, 2, device)), [TAIL]
+    )
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = {"tail": 4}
+    output.total_num_scheduled_tokens = 4
+    output.scheduled_spec_decode_tokens = {"tail": [-1] * 3}
+    rows, _ = runner.gather_batch_req_state(output, False)
+    assert rows.prefill_runs_as_decode_np is None
+    assert not rows.decode_graph_eligible
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_tail_writes_use_global_requests_without_mamba(default_state, rank):
+    device = torch.device("cpu")
     batch = InputBatch.make_dummy(1, 1, InputBuffers(2, 2, device), max_query_len=1)
     batch.positions.fill_(9)
-    local, view, _ = _partition(state, batch, [TAIL], rank=rank)
+    local, view, _ = _partition(default_state, batch, [TAIL], rank=rank)
     view.block_tables[0][:, 0] = 5
     tail = _prepare(
-        state,
+        default_state,
         local,
-        [TAIL],
         (torch.zeros(1, 1, dtype=torch.int32),),
         torch.full((1, 2), -1),
     )["tail"]
@@ -216,7 +237,7 @@ def test_kda_idle_rank_updates_global_state(hybrid_config, state):
     local, ctx, _ = _partition(state, batch, [KDA], rank=1)
     ctx.block_tables[0].fill_(8)
     ctx.slot_mappings.fill_(-1)
-    metadata = _prepare(state, local, [KDA])
+    metadata = _prepare(state, local)
     assert metadata["kda"].non_spec_state_indices_tensor.tolist() == [8]
     assert metadata["kda"].non_spec_query_start_loc.tolist() == [0, 1]
 
@@ -226,13 +247,12 @@ def test_kda_idle_rank_updates_global_state(hybrid_config, state):
         assert torch.ops.vllm.pcp_causal_scatter(rows, 2, "kda").tolist() == [[0, 0]]
 
 
-def _hybrid_batch(requests, drafts=None, decode_query_len=4):
+def _hybrid_batch(state, requests, drafts=None, decode_query_len=4):
     # Request values are (computed prompt tokens, prompt length, scheduled).
     runner = _make_runner({r: v[:2] for r, v in requests.items()}, decode_query_len)
     device = torch.device("cpu")
-    runner.pcp_manager = PCPManager(
-        2, 0, device, True, 4, 16, needs_global_context=True
-    )
+    runner.model_state = state
+    runner.pcp_manager = PCPManager(2, 0, device, True, 4, 16)
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens = {r: v[2] for r, v in requests.items()}
     output.total_num_scheduled_tokens = sum(output.num_scheduled_tokens.values())
@@ -271,12 +291,12 @@ def test_pcp_prompt_tail_uses_rollback_states(state, prefix_hit):
     if prefix_hit:
         drafts["T"] = [-1] * 3
     batch = _hybrid_batch(
-        {"D": (16, 16, 4), "T": (32, 33, 4) if prefix_hit else (0, 1, 1)}, drafts
+        state, {"D": (16, 16, 4), "T": (32, 33, 4) if prefix_hit else (0, 1, 1)}, drafts
     )
     local, ctx, _ = _partition(state, batch, [KDA])
     ctx.block_tables[0].copy_(torch.arange(4, 12).view(2, 4))
     state.num_accepted_tokens_gpu[:2] = torch.tensor([4, 1])
-    kda = _prepare(state, local, [KDA])["kda"]
+    kda = _prepare(state, local)["kda"]
     if prefix_hit:
         assert kda.spec_query_start_loc.tolist() == [0, 4, 8]
         assert kda.spec_state_indices_tensor[1].tolist() == [8, 9, 10, 11]
@@ -320,7 +340,14 @@ def test_piecewise_pcp_updates_only_live_global_rows(state, monkeypatch):
     local_slots[1, :2] = torch.tensor([16, 24])
     local_tables[1][:, 0] = torch.tensor([4, 6])
 
-    metadata = _prepare(state, local, [KDA, INDEX], local_tables, local_slots, mode)
+    groups = ctx.groups.source
+    kv = _init_builders(state, groups)
+    # A profile pass skips KDA without dropping it from subsequent forwards.
+    profile = state.prepare_attn(
+        local, mode, local_tables, local_slots, [[], groups[1]], kv
+    )
+    assert set(profile) == {"index"}
+    metadata = state.prepare_attn(local, mode, local_tables, local_slots, groups, kv)
     kda, indexer = metadata["kda"], metadata["index"]
     assert kda.pcp is indexer.pcp is ctx.layout
     assert indexer.num_decode_tokens == 2
@@ -400,6 +427,7 @@ def test_kpool_writes_on_idle_rank(
     for count in chunks:
         requests["C"] = (start, 263, count)
         batch = _hybrid_batch(
+            state,
             {r: requests[r] for r in order},
             drafts={"T": [-1]} if "T" in order else None,
             decode_query_len=state.num_speculative_tokens + 1,
@@ -422,7 +450,6 @@ def test_kpool_writes_on_idle_rank(
         metadata = _prepare(
             state,
             local,
-            [INDEX, TAIL],
             (torch.zeros(1, 1, dtype=torch.int32),) * 2,
             torch.full((2, len(packet)), -1),
         )

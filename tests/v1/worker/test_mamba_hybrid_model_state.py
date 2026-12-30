@@ -35,8 +35,8 @@ from vllm.v1.attention.backends.recoverssm_metadata import (
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.model_states import mamba_hybrid
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridModelState,
 )
@@ -293,11 +293,13 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         positions=positions,
         prompt_lens=torch.tensor([1024], dtype=torch.int32),
         pcp=None,
+        fast_prefill=None,
+        idx_mapping_np=None,
         mamba_prefill_checkpoints=None,
     )
     expected_metadata = {"layer": object()}
     build_attn_metadata = Mock(return_value=expected_metadata)
-    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
+    monkeypatch.setattr(attn_utils, "build_attn_metadata", build_attn_metadata)
 
     metadata = state.prepare_attn(
         input_batch=input_batch,
@@ -372,10 +374,12 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         positions=torch.zeros(12, dtype=torch.int64),
         prompt_lens=None,
         pcp=None,
+        fast_prefill=None,
+        idx_mapping_np=None,
         mamba_prefill_checkpoints=None,
     )
     build_attn_metadata = Mock(return_value={})
-    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
+    monkeypatch.setattr(attn_utils, "build_attn_metadata", build_attn_metadata)
     state.prepare_attn(
         input_batch=input_batch,
         cudagraph_mode=CUDAGraphMode.NONE,
@@ -453,6 +457,8 @@ def _input_batch(
         positions=torch.zeros(num_tokens, dtype=torch.int64),
         prompt_lens=None,
         pcp=None,
+        fast_prefill=None,
+        idx_mapping_np=None,
         mamba_prefill_checkpoints=None,
     )
 
@@ -601,7 +607,7 @@ def _prepare_attn_metadata(
         return Mock()
 
     monkeypatch.setattr(
-        "vllm.v1.worker.gpu.model_states.mamba_hybrid.build_attn_metadata",
+        "vllm.v1.worker.gpu.attn_utils.build_attn_metadata",
         fake_build_attn_metadata,
     )
 

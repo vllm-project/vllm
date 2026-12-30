@@ -53,6 +53,7 @@ if TYPE_CHECKING:
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
+    from vllm.v1.worker.gpu.input_batch import InputBatch
 
 logger = init_logger(__name__)
 
@@ -494,17 +495,153 @@ def build_slot_mappings_by_layer(
     return slot_mappings_by_layer
 
 
-def split_pcp_attn_groups(
+class PCPAttentionGroups:
+    """Keep KV group IDs stable even when a group contains both layouts."""
+
+    def __init__(self, groups: list[list[AttentionGroup]]) -> None:
+        self.source = groups
+        self.local_groups: list[list[AttentionGroup]] = [[] for _ in groups]
+        self.global_groups: list[list[AttentionGroup]] = [[] for _ in groups]
+        for i, group_list in enumerate(groups):
+            for group in group_list:
+                if group.backend.uses_global_pcp_batch:
+                    self.global_groups[i].append(group)
+                else:
+                    self.local_groups[i].append(group)
+
+
+def get_request_batch(batch: "InputBatch") -> "InputBatch":
+    """Recurrent state follows original requests, including on idle ranks."""
+    if batch.pcp is not None and batch.pcp.global_view is not None:
+        return batch.pcp.global_view.batch
+    return batch
+
+
+def build_attn_metadata_for_batch(
+    input_batch: "InputBatch",
+    cudagraph_mode: CUDAGraphMode,
+    block_tables: tuple[torch.Tensor, ...],
+    slot_mappings: torch.Tensor,
     attn_groups: list[list[AttentionGroup]],
-) -> tuple[list[list[AttentionGroup]], list[list[AttentionGroup]]]:
-    """Preserve cache group ids even when a group contains both layouts."""
-    local: list[list[AttentionGroup]] = [[] for _ in attn_groups]
-    global_: list[list[AttentionGroup]] = [[] for _ in attn_groups]
-    for i, groups in enumerate(attn_groups):
-        for group in groups:
-            target = global_ if group.backend.uses_global_pcp_batch else local
-            target[i].append(group)
-    return local, global_
+    kv_cache_config: KVCacheConfig,
+    *,
+    capture_max_seq_len: int | None = None,
+    ubatch_idx: int = 0,
+    mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None,
+    model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+) -> dict[str, Any]:
+    view = input_batch.pcp.global_view if input_batch.pcp is not None else None
+    if view is not None:
+        groups = view.groups
+        if groups.source is not attn_groups:
+            # Profiling can omit recurrent layers.
+            groups = PCPAttentionGroups(attn_groups)
+        local_metadata = _build_attn_metadata_for_view(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            groups.local_groups,
+            kv_cache_config,
+            capture_max_seq_len,
+            ubatch_idx,
+            mm_prefix_ranges,
+            model_specific_attn_metadata=None,
+            pcp=view.layout,
+        )
+        input_batch = view.batch
+        block_tables = view.block_tables
+        slot_mappings = view.slot_mappings
+        attn_groups = groups.global_groups
+
+    metadata = _build_attn_metadata_for_view(
+        input_batch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        capture_max_seq_len,
+        ubatch_idx,
+        mm_prefix_ranges,
+        model_specific_attn_metadata=model_specific_attn_metadata,
+        pcp=view.layout if view is not None else None,
+    )
+    if view is not None:
+        metadata.update(local_metadata)
+    return metadata
+
+
+def _build_attn_metadata_for_view(
+    input_batch: "InputBatch",
+    cudagraph_mode: CUDAGraphMode,
+    block_tables: tuple[torch.Tensor, ...],
+    slot_mappings: torch.Tensor,
+    attn_groups: list[list[AttentionGroup]],
+    kv_cache_config: KVCacheConfig,
+    capture_max_seq_len: int | None,
+    ubatch_idx: int,
+    mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None,
+    model_specific_attn_metadata: ModelSpecificAttnMetadata | None,
+    pcp: "PCPTokenLayout | None",
+) -> dict[str, Any]:
+    if cudagraph_mode == CUDAGraphMode.FULL:
+        num_reqs = input_batch.num_reqs_after_padding
+        num_tokens = input_batch.num_tokens_after_padding
+    else:
+        num_reqs = input_batch.num_reqs
+        num_tokens = input_batch.num_tokens
+    query_start_loc_cpu = torch.from_numpy(
+        input_batch.query_start_loc_np[: num_reqs + 1]
+    )
+    query_start_loc_gpu = input_batch.query_start_loc[: num_reqs + 1]
+    max_query_len = input_batch.max_query_len
+    if max_query_len is None:
+        max_query_len = input_batch.num_scheduled_tokens.max().item()
+    seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
+    if capture_max_seq_len is not None:
+        # Capture with worst-case max_seq_len so the graph is valid at any replay.
+        max_seq_len = capture_max_seq_len
+    else:
+        max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
+    req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
+    if mm_prefix_ranges is not None:
+        req_doc_ranges = {
+            i: mm_prefix_ranges.get(req_id, [])
+            for i, req_id in enumerate(input_batch.req_ids)
+        }
+    dcp_local_seq_lens_cpu_upper_bound = None
+    if input_batch.pcp is not None:
+        dcp_local_seq_lens_cpu_upper_bound = (
+            input_batch.pcp.dcp_local_seq_lens_cpu_upper_bound
+        )
+    return build_attn_metadata(
+        attn_groups=attn_groups,
+        num_reqs=num_reqs,
+        num_tokens=num_tokens,
+        query_start_loc_gpu=query_start_loc_gpu,
+        query_start_loc_cpu=query_start_loc_cpu,
+        max_query_len=max_query_len,
+        seq_lens=input_batch.seq_lens,
+        max_seq_len=max_seq_len,
+        block_tables=block_tables,
+        slot_mappings=slot_mappings,
+        kv_cache_config=kv_cache_config,
+        seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+        dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
+        dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
+        positions=input_batch.positions,
+        is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
+        mm_req_doc_ranges=req_doc_ranges,
+        for_cudagraph_capture=capture_max_seq_len is not None,
+        rswa_prefix_lens=input_batch.prompt_lens,
+        req_idx=input_batch.idx_mapping_np,
+        pcp_partitioned=input_batch.pcp is not None,
+        pcp=pcp,
+        ubatch_idx=ubatch_idx,
+        fast_prefill=input_batch.fast_prefill,
+        model_specific_attn_metadata=model_specific_attn_metadata,
+    )
 
 
 def build_attn_metadata(

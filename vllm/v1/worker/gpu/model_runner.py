@@ -1543,7 +1543,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
         pcp = self.pcp_manager
-        if has_prefill and (pcp is None or pcp.needs_global_context):
+        if has_prefill and (
+            pcp is None or self.model_state.requires_prompt_tail_rollback
+        ):
             # A prompt tail with placeholder drafts needs rollback even when
             # PCP partitions it as a prefill and disallows decode graphs.
             num_new_tokens = num_scheduled_tokens
@@ -2734,6 +2736,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.aux_output_connector.close()
         set_offloader(None)
         self.cudagraph_manager = None
+        self.pcp_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
         if hasattr(self, "kv_caches"):
