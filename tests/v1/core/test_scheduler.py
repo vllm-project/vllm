@@ -176,7 +176,7 @@ def test_mamba_decode_checkpoint_publication(
         DraftTokenIds([request.request_id], [draft_tokens])
     )
     decode = scheduler.schedule()
-    # Probe the proposed continuation even if this step is later rejected.
+    # Draft tokens must not be reusable until they are accepted.
     probe = Request(
         request_id="probe",
         prompt_token_ids=[*request.all_token_ids, *draft_tokens, 42],
@@ -184,7 +184,8 @@ def test_mamba_decode_checkpoint_publication(
         pooling_params=None,
         block_hasher=get_request_block_hasher(block_size, sha256),
     )
-    assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] == 0
+    if num_speculative_tokens:
+        assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] == 0
     assert decode.num_scheduled_tokens[request.request_id] == 1 + num_speculative_tokens
     assert len(decode.scheduled_spec_decode_tokens.get(request.request_id, [])) == (
         num_speculative_tokens

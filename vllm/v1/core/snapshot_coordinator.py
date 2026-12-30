@@ -96,21 +96,18 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             start = max(start, request.num_prompt_tokens)
         return range(round_down(start, step), end + 1, step)
 
+    def _refresh_prompt_snapshot(self, request: Request, num_tokens: int) -> None:
+        """Keep a long decode from aging the latest prompt snapshot."""
+        if self.snapshot_cache is not None and self.retention_interval is not None:
+            pos = min(request.num_prompt_tokens, num_tokens)
+            node = self.snapshot_cache.find_snapshot(
+                request.block_hashes, round_down(pos, self.hit_granularity)
+            )
+            self.snapshot_cache.touch(node.key)
+
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """Cache the request's blocks and index the snapshots they complete."""
         tokens = self.get_num_cacheable_tokens(num_computed_tokens)
-        end = min(tokens, len(request.block_hashes) * self.hash_block_size)
-        boundaries = replay_boundaries(
-            request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
-        )
-        if self.snapshot_cache is not None and self.retention_interval is not None:
-            # Refresh the shared prefix or the resend boundary while in use.
-            pos = round_down(request.shared_prefix_boundary, self.hit_granularity)
-            pos = pos or round_down(boundaries[0], self.hit_granularity)
-            if 0 < pos <= end:
-                self.snapshot_cache.touch(
-                    request.block_hashes[pos // self.hash_block_size - 1]
-                )
 
         # Continue after the last cached block. Decode steps rarely fill another.
         smallest = self._smallest_block_manager
@@ -121,6 +118,11 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             and tokens < num_cached_tokens + smallest.block_size
         ):
             return
+        end = min(tokens, len(request.block_hashes) * self.hash_block_size)
+        self._refresh_prompt_snapshot(request, end)
+        boundaries = replay_boundaries(
+            request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
+        )
         steps = self._retained_steps(request, num_cached_tokens, tokens)
         for manager in self.single_type_managers:
             # Windows are only kept for the prompt, as in block-based caching.
@@ -202,6 +204,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 if pos:
                     self.snapshot_cache.insert(request, pos, kv_only=True)
 
+            self._refresh_prompt_snapshot(request, processed)
             # Only count completed requests that extended the shared prefix.
             prompt = min(request.num_prompt_tokens, processed)
             pos = round_down(prompt, self.hit_granularity)
