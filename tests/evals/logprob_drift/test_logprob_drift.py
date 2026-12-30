@@ -464,6 +464,8 @@ def test_server_args_compare_as_split_arguments(fake_server):
     assert result["passed"]
     fake_server.append(_scored())
     assert compare("http://unused", _reference(""), server_args=None)["passed"]
+    fake_server.append(_scored())
+    assert compare("http://unused", _reference(" "), server_args=None)["passed"]
 
 
 @pytest.mark.parametrize("gate", ["max_nll_rel_change", "max_kl_estimate"])

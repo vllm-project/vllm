@@ -843,9 +843,7 @@ def compare(
     # An empty string is the same as no arguments.
     ref_args = ref_meta.get("server_args") or None
     server_args = server_args or None
-    if (ref_args is None) != (server_args is None) or (
-        ref_args is not None and shlex.split(ref_args) != shlex.split(server_args)
-    ):
+    if shlex.split(ref_args or "") != shlex.split(server_args or ""):
         raise ValueError(
             f"the candidate's --server-args ({server_args!r}) differ from the "
             f"reference's ({ref_args!r}); give the same arguments to both, or to "
