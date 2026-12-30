@@ -218,16 +218,50 @@ def maybe_gather_mla_latent_cache_inputs(
             return kv_c_normed[:num_slots], k_pe[:num_slots], slot_mapping
         return kv_c_normed, k_pe, slot_mapping
     assert slot_mapping is not None
-    # NoPE has no positional keys to communicate.
-    tensors: tuple[torch.Tensor, ...] = (kv_c_normed,)
-    if k_pe.shape[-1]:
-        tensors += (k_pe.flatten(start_dim=1),)
-    gathered, cache_slot_mapping = _gather_prefill_cache_inputs(
-        tensors, slot_mapping, num_decode_tokens, pcp_shard_decode_requests
+    if k_pe.shape[-1] == 0:
+        # NoPE has no positional keys to communicate.
+        (cache_kv_c,), cache_slot_mapping = _gather_prefill_cache_inputs(
+            (kv_c_normed,), slot_mapping, num_decode_tokens, pcp_shard_decode_requests
+        )
+        cache_k_pe = k_pe.new_empty((cache_kv_c.shape[0], *k_pe.shape[1:]))
+        return cache_kv_c, cache_k_pe, cache_slot_mapping
+    num_tokens = kv_c_normed.shape[0]
+    k_pe_flat = k_pe.reshape(num_tokens, -1)
+    kv_dim = kv_c_normed.shape[-1]
+    pe_dim = k_pe_flat.shape[-1]
+    packed_dim = kv_dim + pe_dim
+    elem_size = kv_c_normed.element_size()
+    needed_bytes = (kv_c_normed.storage_offset() + num_tokens * packed_dim) * elem_size
+    # When kv_c_normed and k_pe are adjacent slices of one packed [N, kv + pe]
+    # buffer (and its storage covers the tail, unlike a sliced weak-ref view),
+    # gather the packed buffer in a single collective instead of two.
+    if (
+        kv_c_normed.stride(0) == packed_dim
+        and kv_c_normed.stride(1) == 1
+        and k_pe_flat.stride(0) == packed_dim
+        and k_pe_flat.stride(1) == 1
+        and k_pe_flat.data_ptr() == kv_c_normed.data_ptr() + kv_dim * elem_size
+        and kv_c_normed.untyped_storage().nbytes() >= needed_bytes
+    ):
+        packed = kv_c_normed.as_strided((num_tokens, packed_dim), (packed_dim, 1))
+        (gathered,), cache_slot_mapping = _gather_prefill_cache_inputs(
+            (packed,),
+            slot_mapping,
+            num_decode_tokens,
+            pcp_shard_decode_requests,
+        )
+        return (
+            gathered[:, :kv_dim],
+            gathered[:, kv_dim:].view(-1, *k_pe.shape[1:]),
+            cache_slot_mapping,
+        )
+    (cache_kv_c, cache_k_pe_flat), cache_slot_mapping = _gather_prefill_cache_inputs(
+        (kv_c_normed, k_pe_flat),
+        slot_mapping,
+        num_decode_tokens,
+        pcp_shard_decode_requests,
     )
-    cache_kv_c = gathered[0]
-    shape = (cache_kv_c.shape[0], *k_pe.shape[1:])
-    cache_k_pe = gathered[1].view(shape) if k_pe.shape[-1] else k_pe.new_empty(shape)
+    cache_k_pe = cache_k_pe_flat.view(-1, *k_pe.shape[1:])
     return cache_kv_c, cache_k_pe, cache_slot_mapping
 
 

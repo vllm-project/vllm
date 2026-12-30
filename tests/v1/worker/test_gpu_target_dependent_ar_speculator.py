@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from typing import cast
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -28,6 +30,7 @@ from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
+from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as ar_module
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
     prepare_input_buffers,
@@ -171,7 +174,8 @@ def _make_speculator(
     return speculator
 
 
-def _mtp_speculator(monkeypatch, hc_mult=None, dp_size=1):
+@pytest.mark.parametrize(("hc_mult", "expected"), [(None, 64), (4, 256)])
+def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected):
     # Qwen4Exp targets expose multi-stream HC residuals to the drafter.
     monkeypatch.setattr(base_spec_module, "_target_feeds_hc_residual", lambda _: True)
     hf_config = SimpleNamespace()
@@ -195,8 +199,8 @@ def _mtp_speculator(monkeypatch, hc_mult=None, dp_size=1):
     vllm_config = SimpleNamespace(
         speculative_config=speculative_config,
         scheduler_config=SimpleNamespace(
-            max_num_seqs=3,
-            max_num_batched_tokens=12,
+            max_num_seqs=2,
+            max_num_batched_tokens=8,
         ),
         model_config=SimpleNamespace(
             max_model_len=32,
@@ -204,61 +208,16 @@ def _mtp_speculator(monkeypatch, hc_mult=None, dp_size=1):
             use_fp64_gumbel=False,
         ),
         parallel_config=SimpleNamespace(
-            data_parallel_size=dp_size,
+            data_parallel_size=1,
             data_parallel_rank=0,
             decode_context_parallel_size=1,
             use_ubatching=False,
         ),
     )
 
-    return _TestSpeculator(vllm_config, torch.device("cpu"))
+    speculator = _TestSpeculator(vllm_config, torch.device("cpu"))
 
-
-@pytest.mark.parametrize(("hc_mult", "expected"), [(None, 64), (4, 256)])
-def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected):
-    assert _mtp_speculator(monkeypatch, hc_mult).hidden_size == expected
-
-
-@pytest.mark.parametrize(
-    "reqs,tokens,width", [(1, 4, 4), (2, 8, 4), (3, 12, 4), (2, 7, None), (2, 8, None)]
-)
-def test_pcp_draft_reuses_target_dp_sync(monkeypatch, reqs, tokens, width):
-    device = torch.device("cpu")
-    spec = _mtp_speculator(monkeypatch, dp_size=2)
-    manager = PCPManager(2, 1, device, True, 3, 12)
-    spec.pcp_manager = manager
-    batch = InputBatch.make_dummy(reqs, tokens, InputBuffers(3, 12, device))
-    local = manager.partition_batch(
-        batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, tokens, None)
-    )
-    padded = local.num_tokens_after_padding
-    sync = DPSyncState(torch.tensor([padded, padded]), width, width, True, reqs)
-    # Replace only GPU input preparation and model execution.
-    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", lambda *args: None)
-
-    def prefill(num_reqs, num_tokens, *args, **kwargs):
-        spec.draft_tokens[:num_reqs, 0] = num_tokens
-
-    monkeypatch.setattr(spec, "_prefill", prefill)
-    zeros = torch.zeros(3, dtype=torch.long)
-    drafts = spec.propose(
-        batch,
-        {},
-        {},
-        torch.zeros(padded, 64),
-        None,
-        zeros,
-        zeros,
-        zeros,
-        zeros,
-        zeros.float(),
-        zeros,
-        dp_sync_state=sync,
-        dummy_run=True,
-        skip_attn_for_dummy_run=True,
-        num_speculative_tokens=1,
-    )
-    assert drafts[:, 0].tolist() == [padded] * reqs
+    assert speculator.hidden_size == expected
 
 
 def test_mm_support_configured_after_model_load(monkeypatch):
@@ -927,3 +886,191 @@ def test_captured_draft_update_reads_reduced_max_model_len():
     graph.replay()
     assert input_buffers.positions.tolist() == [6, 7]
     assert input_buffers.seq_lens.tolist() == [7, 8]
+
+
+def _make_pcp_proposer(monkeypatch, partition=None) -> _TestSpeculator:
+    """A speculator whose `propose` runs with stand-ins for its GPU steps."""
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=64), parallel_config=None
+    )
+    speculator.hidden_states = torch.zeros(8, 3)
+    speculator.draft_tokens = torch.zeros(4, 3)
+    speculator.last_token_indices = torch.zeros(4, dtype=torch.int64)
+    speculator.current_draft_step = torch.zeros((), dtype=torch.int32)
+    speculator.input_buffers = InputBuffers(4, 8, torch.device("cpu"))
+    speculator.max_num_reqs = 4
+    speculator.prefill_cudagraph_manager = None
+    speculator.dp_size, speculator.dp_rank = 1, 0
+    speculator.pcp_manager = Mock(draft_prefill_batch=partition)
+    speculator.block_tables = Mock()
+    for name in (
+        "_copy_request_inputs",
+        "_prepare_eplb_forward",
+        "_build_drafter_attn_metadata",
+        "_prefill",
+        "_run_multi_step_decode",
+    ):
+        setattr(speculator, name, Mock(return_value=({}, {})))
+    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", Mock())
+    return speculator
+
+
+@pytest.mark.parametrize("dummy_run", [True, False])
+def test_pcp_draft_steps_do_not_read_an_older_batch(monkeypatch, dummy_run):
+    """The replicated draft steps read the global block tables, which the
+    target's rank-local ones do not refresh."""
+    batch = InputBatch.make_dummy(2, 8, InputBuffers(4, 8, torch.device("cpu")))
+    speculator = _make_pcp_proposer(monkeypatch)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 8, 2)
+    monkeypatch.setattr(
+        spec_module, "dispatch_cg_and_sync_dp", lambda *_, **__: (desc, None)
+    )
+
+    speculator.propose(
+        batch, {}, {}, torch.zeros(8, 3), *([None] * 7), dummy_run=dummy_run
+    )
+
+    tables = cast(Mock, speculator.block_tables)
+    assert tables.get_dummy_block_tables.called is dummy_run
+    assert tables.gather_block_tables.called is not dummy_run
+
+
+def test_pcp_draft_prefill_reuses_the_dp_sync(monkeypatch):
+    """The target's sync has the uniform query length of the whole batch, not
+    that of this rank's partition."""
+    buffers = InputBuffers(4, 8, torch.device("cpu"))
+    batch = replace(InputBatch.make_dummy(2, 8, buffers), decode_graph_eligible=True)
+    partition = InputBatch.make_dummy(1, 4, buffers)
+    speculator = _make_pcp_proposer(monkeypatch, partition)
+    speculator.dp_size = 2
+    speculator.prefill_cudagraph_manager = Mock()
+    sync = DPSyncState(
+        num_tokens_across_dp=torch.tensor([4, 4]),
+        uniform_token_count=4,
+        max_query_len=4,
+        eager=True,
+        num_reqs=2,
+    )
+
+    speculator.propose(
+        batch, {}, {}, torch.zeros(4, 3), *([None] * 7), dp_sync_state=sync
+    )
+
+    run_steps = cast(Mock, speculator._run_multi_step_decode)
+    assert run_steps.call_args.args[4] is sync
+
+
+def test_pcp_draft_prefill_graph_replays_the_partition(monkeypatch):
+    """A graph replay ignores its arguments and reads the captured addresses, so
+    they must be those of the partitioned batch."""
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.input_buffers = InputBuffers(2, 4, torch.device("cpu"))
+    speculator.prefill_cudagraph_manager = Mock()
+    run_graph = speculator.prefill_cudagraph_manager.run_pw_graph
+    run_graph.return_value = torch.zeros(4, 3)
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=1,
+        device=torch.device("cpu"),
+        shard_decode_requests=True,
+        max_num_reqs=2,
+        max_num_tokens=4,
+    )
+    speculator.pcp_manager = manager
+
+    # Capture runs without a partitioned batch, replay with one.
+    partition = InputBatch.make_dummy(1, 4, manager.input_buffers)
+    for batch in (None, partition):
+        manager.draft_prefill_batch = batch
+        speculator._run_model(4, None, None, None, CUDAGraphMode.PIECEWISE)
+
+    captured, replayed = (call.args[1] for call in run_graph.call_args_list)
+    for name in ("input_ids", "positions"):
+        assert captured[name].data_ptr() == replayed[name].data_ptr()
+
+
+@pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+@pytest.mark.parametrize("dummy_run", [True, False])
+def test_pcp_draft_steps_mask_only_padding(monkeypatch, dummy_run, cg_mode):
+    """Capture leaves the draft's padding mask all True. The later draft steps
+    must unmask the real rows, in the buffer a captured graph reads."""
+    device = torch.device("cpu")
+    batch = InputBatch.make_dummy(
+        2, 6, InputBuffers(4, 8, device), is_padding=dummy_run
+    )
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=64), parallel_config=None
+    )
+    speculator.hidden_states = torch.zeros(8, 3)
+    speculator.draft_tokens = torch.zeros(4, 3)
+    speculator.last_token_indices = torch.tensor([2, 5, 0, 0])
+    speculator.sample_src_positions = torch.zeros(4, dtype=torch.int64)
+    speculator.current_draft_step = torch.zeros((), dtype=torch.int32)
+    speculator.input_buffers = InputBuffers(4, 8, device)
+    speculator.input_buffers.is_padding.fill_(True)
+    speculator.idx_mapping = torch.arange(4)
+    speculator.max_num_reqs = 4
+    speculator.supports_decode_metadata_update = False
+    speculator.early_exit = None
+    speculator.prefill_cudagraph_manager = None
+    speculator.dp_size, speculator.dp_rank = 1, 0
+    speculator.pcp_manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=0,
+        device=device,
+        shard_decode_requests=True,
+        max_num_reqs=4,
+        max_num_tokens=8,
+    )
+    speculator.block_tables = Mock()
+    speculator.kv_cache_config = None
+    for name in (
+        "_copy_request_inputs",
+        "_prepare_eplb_forward",
+        "_build_drafter_attn_metadata",
+        "_build_uniform_attn_metadata",
+    ):
+        setattr(speculator, name, Mock(return_value=({}, {})))
+    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", Mock())
+    monkeypatch.setattr(spec_module, "_prepare_decode_inputs_kernel", MagicMock())
+    monkeypatch.setattr(ar_module, "build_slot_mappings_by_layer", Mock())
+    # Two requests in a decode graph of four rows.
+    prefill = BatchExecutionDescriptor(CUDAGraphMode.NONE, 6, 2)
+    decode = BatchExecutionDescriptor(cg_mode, 4, 4)
+    for module, desc in ((spec_module, prefill), (ar_module, decode)):
+        monkeypatch.setattr(
+            module, "dispatch_cg_and_sync_dp", lambda *_, desc=desc, **__: (desc, None)
+        )
+    # A graph keeps the mask tensor of its capture, taken before the step.
+    _, captured = speculator.pcp_manager.get_draft_input_buffers(
+        speculator.input_buffers, 4
+    )
+    seen = []
+
+    def run_decode(*args, **kwargs):
+        is_padding = captured
+        if cg_mode == CUDAGraphMode.NONE:
+            _, is_padding = speculator.pcp_manager.get_draft_input_buffers(
+                speculator.input_buffers, 4
+            )
+        seen.append(is_padding.tolist())
+
+    prefill_mask = []
+    speculator._prefill = lambda *_, **__: prefill_mask.extend(
+        speculator.input_buffers.is_padding.tolist()
+    )
+    speculator._decode = run_decode
+    speculator.decode_cudagraph_manager = SimpleNamespace(
+        run_fullgraph=run_decode, specialize_spec_tokens=lambda desc, _: desc
+    )
+
+    speculator.propose(
+        batch, {}, {}, torch.zeros(6, 3), *([None] * 7), dummy_run=dummy_run
+    )
+
+    assert prefill_mask == [dummy_run] * 6 + [True] * 2
+    assert seen == [[dummy_run, dummy_run, True, True]] * 2
