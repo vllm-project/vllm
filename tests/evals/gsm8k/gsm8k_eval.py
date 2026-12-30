@@ -176,6 +176,7 @@ def _build_gsm8k_prompts(
     num_questions: int = 1319,
     num_shots: int = 5,
     gen_prefix: str = "",
+    rotate_shots: int = 0,
 ) -> tuple[list[str], list[int]]:
     """Build few-shot GSM8K completion prompts and ground-truth labels."""
     if num_questions == 0:
@@ -193,9 +194,18 @@ def _build_gsm8k_prompts(
     prompts = []
     labels = []
     for i in range(num_questions):
+        examples = few_shot_examples
+        if rotate_shots:
+            # Questions of one group share their shots, so the prompt prefixes
+            # are as few as the tier that must hold them.
+            first = (i // rotate_shots) % (len(train_data) - num_shots)
+            examples = "".join(
+                f"Question: {shot['question']}\n"
+                f"Answer:{gen_prefix} {shot['answer']}\n\n"
+                for shot in train_data[first : first + num_shots]
+            )
         prompts.append(
-            few_shot_examples
-            + f"Question: {test_data[i]['question']}\nAnswer:{gen_prefix}"
+            examples + f"Question: {test_data[i]['question']}\nAnswer:{gen_prefix}"
         )
         labels.append(get_answer_value(test_data[i]["answer"]))
 
@@ -250,6 +260,7 @@ def evaluate_gsm8k(
     top_k: int | None = None,
     reasoning_effort: str | None = None,
     chat_template_kwargs: dict[str, object] | None = None,
+    rotate_shots: int = 0,
 ) -> dict[str, float | int]:
     """Evaluate GSM8K accuracy using vLLM serve endpoint.
 
@@ -270,7 +281,9 @@ def evaluate_gsm8k(
             "use_chat_completions=True"
         )
     base_url = f"{host}:{port}"
-    prompts, labels = _build_gsm8k_prompts(num_questions, num_shots, gen_prefix)
+    prompts, labels = _build_gsm8k_prompts(
+        num_questions, num_shots, gen_prefix, rotate_shots
+    )
     num_questions = len(prompts)
 
     async def run_async_evaluation():

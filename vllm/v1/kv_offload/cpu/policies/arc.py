@@ -136,9 +136,10 @@ class ARCCachePolicy(CachePolicy):
         return state
 
     def _track_running(
-        self, key: OffloadKey, position: int | None, req_context: ReqContext
+        self, key: OffloadKey, position: int | None, req_context: ReqContext | None
     ) -> None:
-        if position is None:
+        # A request-free store has no running position.
+        if position is None or req_context is None:
             return
         owners = self._running.get(key)
         if owners is not None and req_context.req_id in owners:
@@ -154,6 +155,17 @@ class ARCCachePolicy(CachePolicy):
         else:
             owners[req_context.req_id] = position
 
+    def _reuse_t1(self, key: OffloadKey) -> None:
+        """Apply one observed reuse of a T1 chunk.
+
+        The chunk leaves its running request (T2 holds no running order)
+        and moves to the frequent list.
+        """
+        self._release_running(key)
+        chunk = self.t1.pop(key)
+        self._t1_slots -= chunk.num_slots
+        self.t2[key] = chunk
+
     @override
     def get(self, key: OffloadKey) -> ChunkStatus | None:
         return self.t1.get(key) or self.t2.get(key)
@@ -164,7 +176,7 @@ class ARCCachePolicy(CachePolicy):
         key: OffloadKey,
         chunk: ChunkStatus,
         position: int | None,
-        req_context: ReqContext,
+        req_context: ReqContext | None,
     ) -> None:
         self.t1[key] = chunk
         self._t1_slots += chunk.num_slots
@@ -181,8 +193,21 @@ class ARCCachePolicy(CachePolicy):
         self,
         keys: Iterable[OffloadKey],
         positions: Mapping[OffloadKey, int],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
     ) -> None:
+        if req_context is None:
+            # The store runs after the request finished, so no position is
+            # available. A chunk that this tier already holds was in HBM again,
+            # so it was used again: promote it, as a request reuse does. The
+            # keys come deepest first, so the prefix keeps the newest rank.
+            for key in keys:
+                if key in self.t1:
+                    self._reuse_t1(key)
+                    self._bump_rank(key, in_t2=True)
+                elif key in self.t2:
+                    self.t2.move_to_end(key)
+                    self._bump_rank(key, in_t2=True)
+            return
         for key in keys:
             if key not in self.t1:
                 continue
@@ -217,11 +242,11 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def on_store_miss(
-        self, keys: Iterable[OffloadKey], req_context: ReqContext
+        self, keys: Iterable[OffloadKey], req_context: ReqContext | None
     ) -> None:
-        self._get_running_keys(req_context).ghost_hits.update(
-            key for key in reversed(list(keys)) if self._adapt_to_ghost_hit(key)
-        )
+        ghosts = [k for k in reversed(list(keys)) if self._adapt_to_ghost_hit(k)]
+        if req_context is not None:
+            self._get_running_keys(req_context).ghost_hits.update(ghosts)
 
     @override
     def on_request_finished(
@@ -255,10 +280,7 @@ class ARCCachePolicy(CachePolicy):
             # Ready chunks reused by this request count as one access, and so
             # do chunks it stored again after their eviction.
             if key in self.t1:
-                self._release_running(key)
-                chunk = self.t1.pop(key)
-                self._t1_slots -= chunk.num_slots
-                self.t2[key] = chunk
+                self._reuse_t1(key)
                 self._bump_rank(key, in_t2=True)
             elif key in self.t2:
                 self.t2.move_to_end(key)

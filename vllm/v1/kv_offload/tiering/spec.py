@@ -68,6 +68,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingMetricMetadata,
     OffloadingParent,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
@@ -112,6 +113,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     supports_canonical_layout = True
     # Secondary tiers store one copy per rank.
     supports_per_group_layout = False
+    # The CPU spec widened to ON_OVERWRITE; the lazy store needs a manager
+    # that can offer request-free chunks, which only the CPU tier has.
+    STORE_TRIGGERS_ALLOWED = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
         "secondary_tiers",
