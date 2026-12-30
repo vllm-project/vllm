@@ -690,16 +690,23 @@ def test_nan_confidences_do_not_affect_other_requests():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), 1.1])
-@pytest.mark.parametrize(("budget", "expected"), [(1, [1, 0]), (6, [5, 1])])
-def test_invalid_live_confidence_preserves_draft_budget(invalid, budget, expected):
-    confidence = torch.tensor([[0.3] * 5, [invalid] * 5], device="cuda")
-    capacities = torch.full((2,), 5, dtype=torch.int32, device="cuda")
-    survival = torch.empty(10, dtype=torch.int32, device="cuda")
-    assign_draft_token_budget(
-        confidence, torch.arange(2, device="cuda"), capacities, budget, survival
+@pytest.mark.parametrize(
+    "invalid", [float("nan"), -float("nan"), float("inf"), -float("inf"), -1.0, 1.1]
+)
+def test_draft_budget_kernel_admits_exact_budget_on_invalid_confidences(invalid):
+    """The step is sized for exactly draft_budget drafts: an invalid confidence
+    must neither take slots past the budget nor leave it short."""
+    confidence_probs = torch.tensor(
+        [[0.9] * 5, [invalid] * 5], dtype=torch.float32, device="cuda"
     )
-    assert capacities.tolist() == expected
+    idx_mapping = torch.arange(2, device="cuda")
+    survival = torch.empty(10, dtype=torch.int32, device="cuda")
+    for draft_budget in range(1, 10):
+        capacities = torch.full((2,), 5, dtype=torch.int32, device="cuda")
+        assign_draft_token_budget(
+            confidence_probs, idx_mapping, capacities, draft_budget, survival
+        )
+        assert capacities.tolist() == [min(draft_budget, 5), max(draft_budget - 5, 0)]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
