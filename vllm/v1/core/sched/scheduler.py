@@ -1348,6 +1348,15 @@ class Scheduler(SchedulerInterface):
                             ext_tokens -= ext_tokens % self.block_size
                             load_kv_async = load_kv_async and ext_tokens > 0
 
+                        if (
+                            self.aux_output_connector is not None
+                            and ext_tokens > partial_tail
+                        ):
+                            ext_tokens = self.aux_output_connector.cap_external_hit(
+                                request, block_aligned_local, ext_tokens
+                            )
+                            load_kv_async &= ext_tokens > 0
+
                         if partial_tail and ext_tokens > partial_tail:
                             # Remote strictly exceeds the full local hit: drop the
                             # sub-block tail so no CoW is needed, and let the load
@@ -1369,16 +1378,6 @@ class Scheduler(SchedulerInterface):
                             load_kv_async = False
                         else:
                             num_external_computed_tokens = ext_tokens
-
-                        if self.aux_output_connector is not None:
-                            num_external_computed_tokens = (
-                                self.aux_output_connector.cap_external_hit(
-                                    request,
-                                    num_new_local_computed_tokens,
-                                    num_external_computed_tokens,
-                                )
-                            )
-                            load_kv_async &= num_external_computed_tokens > 0
 
                         if hit_diverged and num_external_computed_tokens == 0:
                             # No external tokens back the deeper local hit, so its
@@ -3839,10 +3838,22 @@ class Scheduler(SchedulerInterface):
         )
 
     def _has_decode_awaiting_cadence(self) -> bool:
-        """Whether a running request still needs a decode but awaits the cadence."""
+        """Whether a running request awaits the cadence for another decode, or for
+        earlier PP stages to save its last Mamba state (speculative decoding)."""
+        saves_mamba_state = (
+            self.need_mamba_block_aligned_split and self.num_spec_tokens > 0
+        )
         return any(
-            self.current_step < r.next_decode_eligible_step
-            and not self._needs_no_more_steps(r)
+            (
+                self.current_step < r.next_decode_eligible_step
+                and not self._needs_no_more_steps(r)
+            )
+            # Stages save the state before freeing requests, so the eligible step
+            # may free this one. With one output token there are no decode steps.
+            or (
+                (saves_mamba_state and r.max_tokens > 1)
+                and self.current_step + 1 < r.next_decode_eligible_step
+            )
             for r in self.running
         )
 

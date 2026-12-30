@@ -1521,7 +1521,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_hashes: MultiModalHashes,
     ) -> tuple[MultiModalIsCached, MultiModalDataItems]:
         mm_is_cached = {
-            modality: cache.is_cached(hashes) for modality, hashes in mm_hashes.items()
+            modality: cache.pin_cached(hashes) for modality, hashes in mm_hashes.items()
         }
 
         mm_missing_idxs = {
@@ -1911,41 +1911,41 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         with timing_ctx.record("get_mm_hashes"):
             mm_hashes = inputs.mm_hashes_override or self._get_mm_hashes(inputs)
 
-        with timing_ctx.record("get_cache_missing_items"):
-            mm_is_cached, mm_missing_data_items = self._get_cache_missing_items(
-                cache=cache,
-                mm_data_items=inputs.mm_data_items,
-                mm_hashes=mm_hashes,
+        try:
+            with timing_ctx.record("get_cache_missing_items"):
+                mm_is_cached, mm_missing_data_items = self._get_cache_missing_items(
+                    cache=cache,
+                    mm_data_items=inputs.mm_data_items,
+                    mm_hashes=mm_hashes,
+                )
+
+            missing_processor_kwargs = self._get_cache_missing_processor_kwargs(
+                inputs, mm_is_cached
             )
 
-        missing_processor_kwargs = self._get_cache_missing_processor_kwargs(
-            inputs, mm_is_cached
-        )
+            # NOTE: The prompt does not correspond to `mm_missing_data_items`,
+            # so we can't apply prompt updates until the new multimodal
+            # items are combined with the cached multimodal items
+            with timing_ctx.record("apply_hf_processor"):
+                mm_missing_processed_data = self._apply_hf_processor_main(
+                    mm_items=mm_missing_data_items,
+                    hf_kwargs=missing_processor_kwargs,
+                )
 
-        # NOTE: The prompt does not correspond to `mm_missing_data_items`,
-        # so we can't apply prompt updates until the new multimodal
-        # items are combined with the cached multimodal items
-        with timing_ctx.record("apply_hf_processor"):
-            mm_missing_processed_data = self._apply_hf_processor_main(
-                mm_items=mm_missing_data_items,
-                hf_kwargs=missing_processor_kwargs,
+            mm_missing_kwargs = MultiModalKwargsItems.from_hf_inputs(
+                mm_missing_processed_data,
+                self._get_mm_fields_config(
+                    mm_missing_processed_data, missing_processor_kwargs
+                ),
             )
 
-        mm_missing_kwargs = MultiModalKwargsItems.from_hf_inputs(
-            mm_missing_processed_data,
-            self._get_mm_fields_config(
-                mm_missing_processed_data, missing_processor_kwargs
-            ),
-        )
+            mm_missing_prompt_updates = self._get_mm_prompt_updates(
+                mm_missing_data_items,
+                missing_processor_kwargs,
+                mm_missing_kwargs,
+            )
 
-        mm_missing_prompt_updates = self._get_mm_prompt_updates(
-            mm_missing_data_items,
-            missing_processor_kwargs,
-            mm_missing_kwargs,
-        )
-
-        with timing_ctx.record("merge_mm_kwargs"):
-            try:
+            with timing_ctx.record("merge_mm_kwargs"):
                 mm_kwargs, mm_prompt_updates = self._merge_mm_kwargs(
                     cache,
                     mm_hashes=mm_hashes,
@@ -1953,8 +1953,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                     mm_missing_kwargs=mm_missing_kwargs,
                     mm_missing_prompt_updates=mm_missing_prompt_updates,
                 )
-            finally:
-                cache.release_sender_touches()
+        finally:
+            cache.release_sender_touches()
 
         return MultiModalProcessingResult(
             prompt_ids=self._postprocess_prompt(inputs.prompt),
