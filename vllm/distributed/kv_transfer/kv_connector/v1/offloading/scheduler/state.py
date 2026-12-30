@@ -68,6 +68,8 @@ class GroupOffloadConfig(NamedTuple):
     requires_cow_source: bool = False
     # Blocks at the end of each stored chunk that must be readable by a hit.
     required_suffix_blocks: int = 0
+    # Tokens a sliding-window group attends back to; 0 for other groups.
+    sliding_window_reach: int = 0
 
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
@@ -217,12 +219,14 @@ class SchedulerOffloadConfig(NamedTuple):
             tokens_per_chunk = tokens_per_block * spec.blocks_per_chunk
             kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
             required_suffix_blocks = 0
+            sliding_window_reach = 0
             if issubclass(kv_cache_group.manager_cls, SlidingWindowManager):
                 # A shorter hit can end in any chunk, one token early for
                 # logits or at another group's chunk boundary.
                 max_hit_shift = max(1, tokens_per_chunk - chunk_size_gcd)
+                sliding_window_reach = kv_cache_group.sliding_window_reach
                 required_suffix_blocks = cdiv(
-                    kv_cache_group.sliding_window_reach + max_hit_shift,
+                    sliding_window_reach + max_hit_shift,
                     tokens_per_block,
                 )
             kv_group_configs_list.append(
@@ -232,6 +236,7 @@ class SchedulerOffloadConfig(NamedTuple):
                     tokens_per_chunk=tokens_per_chunk,
                     hashes_per_chunk=tokens_per_chunk // spec.tokens_per_hash,
                     required_suffix_blocks=required_suffix_blocks,
+                    sliding_window_reach=sliding_window_reach,
                     sliding_window_size_in_chunks=group.sliding_window_size_in_chunks,
                     block_size=kv_cache_group.block_size,
                     manager_config=kv_cache_group.manager_config,

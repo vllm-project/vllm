@@ -2102,6 +2102,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def get_loadable_window_group_ids(
         self, request: Request, end_token: int
     ) -> tuple[int, ...]:
+        """Return offloaded sliding-window or Mamba group IDs loadable at
+        `end_token`.
+
+        Mamba groups are offered only when `end_token` is the full offload hit
+        end (aligned or at `partial_tail_boundary`), never when shortened.
+        """
         req_status = self._req_status.get(request.request_id)
         if req_status is None or req_status.num_offload_hit_tokens == 0:
             return ()
@@ -2124,9 +2130,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if not issubclass(group_config.manager_cls, SlidingWindowManager):
                 continue
             tpb = group_config.tokens_per_block
-            reach = SlidingWindowManager.sliding_window_reach(
-                group_config.manager_config
-            )
+            reach = group_config.sliding_window_reach
             first_block = max(local, end_token - reach) // tpb
             end_block = cdiv(end_token, tpb)
             required_from = max(

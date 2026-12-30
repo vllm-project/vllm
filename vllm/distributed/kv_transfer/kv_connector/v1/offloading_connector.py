@@ -257,7 +257,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def get_loadable_window_group_ids(
         self, request: Request, end_token: int
     ) -> tuple[int, ...]:
-        return self.scheduler.get_loadable_window_group_ids(request, end_token)
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_loadable_window_group_ids(
+            request, end_token
+        )
 
     def update_state_after_alloc_for_range(
         self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
