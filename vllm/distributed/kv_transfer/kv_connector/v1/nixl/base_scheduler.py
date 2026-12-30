@@ -532,7 +532,9 @@ class NixlBaseConnectorScheduler:
             return expected
         if remote_num_tokens <= max_tokens or not self._has_mamba:
             # Attention KV is valid for any prefix of what P computed, and a
-            # recurrent state is valid exactly at P's count.
+            # recurrent state is valid exactly at P's count. Blocks are paired
+            # by position, so follow P past our own cut (MTP depths can
+            # differ), recomputing at least one token.
             logger.warning_once(
                 "Prefiller stopped at %d of %d prompt tokens, but this decoder "
                 "expected %d; outputs are correct but the transferred state may "
@@ -543,7 +545,7 @@ class NixlBaseConnectorScheduler:
                 num_prompt_tokens,
                 expected,
             )
-            return min(remote_num_tokens, max_tokens)
+            return min(remote_num_tokens, num_prompt_tokens - 1)
         # The recurrent state sits past the tokens this decoder must recompute
         # and can't be rewound.
         logger.warning_once(

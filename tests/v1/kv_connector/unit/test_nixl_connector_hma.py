@@ -1709,6 +1709,25 @@ def test_mamba_checkpoint_cut_d_follows_prefiller(remote_num_tokens, expected):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
+    "remote_num_tokens,expected",
+    [(319, 319), (320, 320), (321, 321), (322, 321)],
+    ids=["p_deeper", "agree", "p_shallower", "p_without_cut"],
+)
+def test_multi_module_mtp_cut_d_follows_prefiller(remote_num_tokens, expected):
+    """With different multi-module MTP depths, D ends where P did, so their
+    blocks pair up, and still recomputes the last prompt token."""
+    sched = make_nixl_scheduler()
+    sched.vllm_config.num_reprefillable_tokens = 2
+    req = create_request(num_tokens=322, do_remote_prefill=True)
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
+
+    count, _ = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert count == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
     "swa_enabled,mamba_enabled,expected_has_mamba,expected_is_hma",
     [
         (True, True, True, True),
