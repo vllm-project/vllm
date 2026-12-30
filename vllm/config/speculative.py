@@ -2119,15 +2119,10 @@ class SpeculativeConfig:
                 "speculative_config. Please pass 'draft_tensor_parallel_size' instead."
             )
 
-        if self.draft_context_window is not None:
-            if self.method != "eagle3":
-                raise ValueError(
-                    "draft_context_window is only supported with method='eagle3'."
-                )
-            if self.parallel_drafting:
-                raise ValueError(
-                    "draft_context_window does not support parallel_drafting."
-                )
+        if self.draft_context_window is not None and self.method != "eagle3":
+            raise ValueError(
+                "draft_context_window is only supported with method='eagle3'."
+            )
 
         if self.num_speculative_tokens is None:
             raise ValueError(

@@ -290,9 +290,7 @@ def init_attn_backend(
 
             # Split on per-rank num_heads_q so layers with different Q-head
             # counts (e.g. a spec-decode draft head and its target) get separate
-            # metadata builders. Likewise split on the sliding window, which a
-            # draft layer under draft_context_window does not share with its
-            # target and FlashInfer needs uniform.
+            # metadata builders. A builder also assumes one sliding window.
             num_heads_q = getattr(attn_layers[layer_name], "num_heads", 0)
             sliding_window = getattr(attn_layers[layer_name], "sliding_window", None)
             key = (
