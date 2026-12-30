@@ -815,8 +815,9 @@ def test_failed_sync_recving_ignores_requests_without_a_sync_load():
 
 
 @pytest.mark.parametrize("policy", ["recompute", "fail"])
-def test_grouped_load_failure_on_running_requests(policy: str):
-    """A later layerwise read can fail without a new external hit."""
+def test_multi_group_block_level_load_failure(policy: str):
+    """Requests sharing a failed block are recomputed or failed,
+    while unrelated requests remain unaffected."""
     loader = create_request(num_tokens=64, common_prefix_len=48)
     reader = create_request(num_tokens=80, common_prefix_len=48)
     other = create_request(num_tokens=64)
@@ -841,7 +842,7 @@ def test_grouped_load_failure_on_running_requests(policy: str):
     assert loader.num_output_tokens == reader.num_output_tokens == 1
     if policy == "fail":
         assert loader.status == reader.status == RequestStatus.FINISHED_ERROR
-    else:
+    elif policy == "recompute":
         assert loader.status == reader.status == RequestStatus.PREEMPTED
         assert scheduler.schedule().scheduled_new_reqs[0].num_computed_tokens == 16
 
