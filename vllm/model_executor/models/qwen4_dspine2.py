@@ -558,9 +558,9 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 states[..., :64], cos, sin, enable_fp32_compute=True
             )
         q = (q_norm.float() * lp["qsa_q_scale_1p"][None]).to(torch.bfloat16)
-        q = q.reshape(c, bsz, n_qh, 256)
-        k_blk = k_norm.reshape(c, bsz, n_kvh, 256)
-        v_blk = v_blk.reshape(c, bsz, n_kvh, 256)
+        q = q.reshape(c, bsz, n_kvh, g_per_kv, 256).float()
+        k_blk = k_norm.reshape(c, bsz, n_kvh, 256).float()
+        v_blk = v_blk.reshape(c, bsz, n_kvh, 256).float()
         gate = gate.reshape(c, bsz, n_qh, 256)
 
         qsa_lid = lp["qsa_lid"]
@@ -568,9 +568,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
         sel_counts = qsa_sel_counts[qsa_lid]
         k_hist, v_hist = qsa_kv_reader(qsa_lid, sel_positions, sel_counts)
         k_hist, v_hist = k_hist.float(), v_hist.float()
-        k_blk, v_blk = k_blk.float(), v_blk.float()
         columns = torch.arange(k_hist.shape[1], device=q.device)
-        padding = columns >= sel_counts[:, None, None, None]
+        padding = columns >= sel_counts[:, None, None, None, None]
         sink = lp["qsa_sink"].float()
 
         def attend(
@@ -579,32 +578,29 @@ class Qwen4DSpine2DraftModel(nn.Module):
             values: torch.Tensor,
             mask: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            scores = torch.einsum("chgd,ckhd->chgk", query, keys) * 0.0625
+            scores = torch.einsum("cshgd,ckhd->cshgk", query, keys) * 0.0625
             if mask is not None:
                 scores.masked_fill_(mask, -torch.inf)
             lse = scores.logsumexp(-1)
             # A fully masked prefix has zero mass and no softmax distribution.
             probs = scores.softmax(-1).masked_fill_(lse.isneginf()[..., None], 0)
-            output = torch.einsum("chgk,ckhd->chgd", probs, values)
-            return output.flatten(1, 2), lse.flatten(1, 2)
+            output = torch.einsum("cshgk,ckhd->cshgd", probs, values)
+            return output.flatten(2, 3), lse.flatten(2, 3)
 
-        # Bound scratch memory to one proposal's sparse scores. The GDN gate
-        # needs both the sink probability and the pre-sink log normalizer.
-        outputs, stats = [], []
-        for i in range(bsz):
-            query = q[:, i].view(c, n_kvh, g_per_kv, 256).float()
-            history, pre = attend(query, k_hist, v_hist, padding)
-            local, block = attend(query, k_blk[:, : i + 1], v_blk[:, : i + 1])
-            kv = torch.logaddexp(pre, block)
-            total = torch.logaddexp(kv, sink)
-            mixed = (pre - total).exp()[..., None] * history + (block - total).exp()[
-                ..., None
-            ] * local
-            outputs.append((mixed * gate[:, i].float().sigmoid()).bfloat16())
-            stats.append(torch.cat(((sink - kv).sigmoid(), (0.1 * kv).tanh()), dim=-1))
-
-        ao = F.linear(torch.stack(outputs, dim=1).flatten(2), lp["qsa_o_proj"])
-        return ao, torch.stack(stats, dim=1).flatten(0, 1)
+        history, pre = attend(q, k_hist, v_hist, padding)
+        causal = torch.arange(bsz, device=q.device).view(1, 1, 1, 1, bsz) > (
+            torch.arange(bsz, device=q.device).view(1, bsz, 1, 1, 1)
+        )
+        local, block = attend(q, k_blk, v_blk, causal)
+        kv = torch.logaddexp(pre, block)
+        total = torch.logaddexp(kv, sink)
+        mixed = (pre - total).exp()[..., None] * history + (block - total).exp()[
+            ..., None
+        ] * local
+        out = (mixed * gate.float().sigmoid()).bfloat16()
+        ao = F.linear(out.flatten(2), lp["qsa_o_proj"])
+        stats = torch.cat(((sink - kv).sigmoid(), (0.1 * kv).tanh()), dim=-1)
+        return ao, stats.flatten(0, 1)
 
     def _gdn_reader(
         self,
@@ -650,61 +646,61 @@ class Qwen4DSpine2DraftModel(nn.Module):
             v = projected[..., 2 * k_dim :].unflatten(-1, (n_hv, 128))
         z = z.unflatten(-1, (n_hv, 128))
 
+        # Batch all V heads on the leading head dimension. Each Q/K head is
+        # shared by two V heads, matching the checkpoint's grouping.
+        q_vec = q.repeat_interleave(2, dim=2).permute(0, 2, 1, 3).contiguous()
+        state = None
+        r_q = torch.zeros_like(q_vec)
+        if ssm_pool is not None:
+            safe_slot = state_slot.clamp_min(0).long()
+            state = ssm_pool[safe_slot].float()
+            state_valid = valid_prev & (state_slot > 0)
+            state = torch.where(state_valid[:, None, None, None], state, 0.0)
+            r_q = torch.einsum("chsk,chvk->chsv", q_vec, state)
+
         scale = 128.0**-0.5
-        out = torch.empty(
-            (c, bsz, n_hv, 128), device=hn_conv.device, dtype=torch.bfloat16
-        )
-        safe_slot = state_slot.clamp_min(0).long()
-        state_valid = valid_prev & (state_slot > 0)
-        eye = torch.eye(bsz, device=hn_conv.device, dtype=torch.float32)
-        # Gather one head at a time to bound the temporary state size.
-        for hv in range(n_hv):
-            q_vec = q[:, :, hv // 2]
-            state = None
-            if ssm_pool is not None:
-                state = ssm_pool[safe_slot, hv].float()  # [c, 128(V), 128(K)]
-                state = torch.where(state_valid[:, None, None], state, 0.0)
-                r_q = torch.einsum("csk,cvk->csv", q_vec, state)
-            else:
-                r_q = torch.zeros_like(q_vec)
-
-            if mode == "readonly":
-                o_s = r_q * scale
-            else:
-                assert k is not None and v is not None
-                assert decay is not None and beta is not None
-                k_vec = k[:, :, hv // 2]
-                v_vec = v[:, :, hv]
-                r_k = (
-                    torch.einsum("csk,cvk->csv", k_vec, state)
-                    if state is not None
-                    else torch.zeros_like(r_q)
-                )
-                beta_s = beta[:, :, hv]
-                cg = decay[:, :, hv].cumsum(dim=1)
-                exp_cg = torch.exp(cg)
-                pd = (cg[:, :, None] - cg[:, None, :]).exp().tril(-1)
-                kkT = torch.einsum("cik,cjk->cij", k_vec, k_vec)
-                qkT = torch.einsum("cik,cjk->cij", q_vec * scale, k_vec)
-                L_mat = kkT * beta_s[:, :, None] * pd
-                L2 = L_mat @ L_mat
-                L4 = L2 @ L2
-                inv_ut = (eye - L_mat) @ (eye + L2) @ (eye + L4)
-                rhs = (v_vec - r_k * exp_cg[:, :, None]) * beta_s[:, :, None]
-                delta = inv_ut @ rhs
-                qk_mat = qkT * (pd + eye)
-                intra = qk_mat @ delta
-                o_s = (r_q * scale) * exp_cg[:, :, None] + intra
-
-            out[:, :, hv] = RMSNormGated.forward_static(
-                o_s,
-                z[:, :, hv],
-                gd["norm_w"],
-                self.eps,
-                torch.bfloat16,
-                activation="sigmoid",
+        if mode == "readonly":
+            o_s = r_q * scale
+        else:
+            assert k is not None and v is not None
+            assert decay is not None and beta is not None
+            k_vec = k.repeat_interleave(2, dim=2).permute(0, 2, 1, 3).contiguous()
+            v_vec = v.permute(0, 2, 1, 3).contiguous()
+            decay_h = decay.permute(0, 2, 1)
+            beta_s = beta.permute(0, 2, 1)
+            r_k = (
+                torch.einsum("chsk,chvk->chsv", k_vec, state)
+                if state is not None
+                else torch.zeros_like(k_vec)
             )
-        return F.linear(out.flatten(-2), gd["out_proj"])
+            cg = decay_h.cumsum(dim=2)
+            exp_cg = torch.exp(cg)
+            eye = torch.eye(bsz, device=hn_conv.device, dtype=torch.float32).view(
+                1, 1, bsz, bsz
+            )
+            pd = (cg[:, :, :, None] - cg[:, :, None, :]).exp().tril(-1)
+            kkT = torch.einsum("chik,chjk->chij", k_vec, k_vec)
+            qkT = torch.einsum("chik,chjk->chij", q_vec * scale, k_vec)
+            L_mat = kkT * beta_s[:, :, :, None] * pd
+            L2 = L_mat @ L_mat
+            L4 = L2 @ L2
+            inv_ut = (eye - L_mat) @ (eye + L2) @ (eye + L4)
+            rhs = (v_vec - r_k * exp_cg[:, :, :, None]) * beta_s[:, :, :, None]
+            delta = inv_ut @ rhs
+            qk_mat = qkT * (pd + eye)
+            intra = qk_mat @ delta
+            o_s = (r_q * scale) * exp_cg[:, :, :, None] + intra
+
+        z_h = z.permute(0, 2, 1, 3)
+        out = RMSNormGated.forward_static(
+            o_s,
+            z_h,
+            gd["norm_w"],
+            self.eps,
+            torch.bfloat16,
+            activation="sigmoid",
+        )
+        return F.linear(out.permute(0, 2, 1, 3).flatten(-2), gd["out_proj"])
 
     def _qsp_hop(
         self,
