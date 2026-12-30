@@ -93,7 +93,7 @@ def test_mean_dim0_batch_invariance():
     x = torch.rand((rows, cols_big), dtype=torch.float32, device=device)
 
     batched = mean_batch_invariant(x, [0])
-    for cols in (8, 16, 32, 64):
+    for cols in (1, 2, 8, 16, 32, 64):
         single = mean_batch_invariant(x[:, :cols], [0])
         assert torch.equal(batched[:cols], single), (
             f"column mean changed when K went from {cols} to {cols_big}"

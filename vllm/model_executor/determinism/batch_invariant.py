@@ -861,12 +861,13 @@ def mean_dim(
     # CUDA (255 per thread). Neither BLOCK_SIZE_K nor BLOCK_SIZE may depend on K:
     # a reduction before the batch axis has K growing with the batch size, so a
     # K-dependent chunk width would change the FP32 summation order with batch.
-    if K == 1:
-        # K is structurally 1 for last-dim reductions; a 1-wide tile keeps the
+    if dim == input.ndim - 1:
+        # Last-dim reduction: K is structurally 1, so a 1-wide tile keeps the
         # common case from paying for 64 masked lanes.
         BLOCK_SIZE_K = 1
         BLOCK_SIZE = min(1024, max(1, triton.next_power_of_2(N)))
     else:
+        # K is a product of trailing dims and can be 1, or grow with the batch.
         BLOCK_SIZE_K = 64
         BLOCK_SIZE = min(64, max(1, triton.next_power_of_2(N)))
     k_tiles = triton.cdiv(K, BLOCK_SIZE_K)
