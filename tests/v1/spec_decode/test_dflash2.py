@@ -321,9 +321,9 @@ def test_fused_score_edges_match_reference(
     hidden = torch.randn(batch, steps, rank, device=device, dtype=torch.bfloat16)
     # Production anchors are a strided view of the query token buffer, and can
     # lie past the draft vocabulary.
-    anchors = torch.randint(
-        2 * vocab, (batch * 8,), device=device, dtype=anchor_dtype
-    )[::8]
+    anchors = torch.randint(2 * vocab, (batch * 8,), device=device, dtype=anchor_dtype)[
+        ::8
+    ]
     args = (predecessors, successors, candidates, unary, hidden, anchors, top_k)
     expected = _score_edges_reference(*args)
     actual = _score_edges(*args)
