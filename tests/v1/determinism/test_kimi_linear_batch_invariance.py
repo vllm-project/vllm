@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Batch invariance of the Kimi Linear (KDA + MLA hybrid) layers."""
 
+import contextlib
 import json
 import random
 
@@ -11,6 +12,7 @@ from safetensors.torch import save_file
 
 from vllm import LLM, SamplingParams
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 
 # A small Kimi Linear: three KDA layers and one MLA layer.
 CONFIG = {
@@ -98,10 +100,18 @@ def save_random_weights(path):
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
 @pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["nocache", "hit"])
 def test_kimi_linear_batch_invariance(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, enable_prefix_caching
+    tmp_path, monkeypatch: pytest.MonkeyPatch, request, enable_prefix_caching
 ):
     """A request returns the same logprobs alone, next to other requests'
     prefill chunks and decodes, and resumed from a prefix cache checkpoint."""
+    if not flash_attn_supports_mla():
+        # The MLA layers use TRITON_MLA.
+        if enable_prefix_caching:
+            pytest.skip("Startup requires prefix caching off with TRITON_MLA")
+        reason = "https://github.com/vllm-project/vllm/issues/60007"
+        request.applymarker(
+            pytest.mark.xfail(reason=reason, raises=AssertionError, strict=True)
+        )
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     (tmp_path / "config.json").write_text(json.dumps(CONFIG))
     save_random_weights(tmp_path)
@@ -116,49 +126,54 @@ def test_kimi_linear_batch_invariance(
         gpu_memory_utilization=0.4,
         enable_prefix_caching=enable_prefix_caching,
     )
-    rng = random.Random(0)
+    try:
+        rng = random.Random(0)
 
-    def prompt(num_tokens: int) -> dict:
-        ids = [rng.randrange(100, 4000) for _ in range(num_tokens)]
-        return {"prompt_token_ids": ids}
+        def prompt(num_tokens: int) -> dict:
+            ids = [rng.randrange(100, 4000) for _ in range(num_tokens)]
+            return {"prompt_token_ids": ids}
 
-    probes = [prompt(n) for n in (20, 300, 1500, 2100)]
-    others = [prompt(rng.randint(5, 600)) for _ in range(12)]
-    # Prompt logprobs see every prefill position, but skip the prefix cache.
-    sampling_params = SamplingParams(
-        temperature=0.0,
-        max_tokens=32,
-        logprobs=1,
-        prompt_logprobs=None if enable_prefix_caching else 1,
-        ignore_eos=True,
-        detokenize=False,
-    )
+        probes = [prompt(n) for n in (20, 300, 1500, 2100)]
+        others = [prompt(rng.randint(5, 600)) for _ in range(12)]
+        # Prompt logprobs see every prefill position, but skip the prefix cache.
+        sampling_params = SamplingParams(
+            temperature=0.0,
+            max_tokens=32,
+            logprobs=1,
+            prompt_logprobs=None if enable_prefix_caching else 1,
+            ignore_eos=True,
+            detokenize=False,
+        )
 
-    def generate(prompts: list[dict]) -> list:
-        return llm.generate(prompts, sampling_params, use_tqdm=False)
+        def generate(prompts: list[dict]) -> list:
+            return llm.generate(prompts, sampling_params, use_tqdm=False)
 
-    def steps(output) -> list[tuple[int, float]]:
-        completion = output.outputs[0]
-        positions = zip(completion.token_ids, completion.logprobs)
-        if output.prompt_logprobs:
-            prompt = zip(output.prompt_token_ids[1:], output.prompt_logprobs[1:])
-            positions = [*prompt, *positions]
-        return [(token, logprobs[token].logprob) for token, logprobs in positions]
+        def steps(output) -> list[tuple[int, float]]:
+            completion = output.outputs[0]
+            positions = zip(completion.token_ids, completion.logprobs)
+            if output.prompt_logprobs:
+                prompt = zip(output.prompt_token_ids[1:], output.prompt_logprobs[1:])
+                positions = [*prompt, *positions]
+            return [(token, logprobs[token].logprob) for token, logprobs in positions]
 
-    alone = []
-    for p in probes:
+        alone = []
+        for p in probes:
+            if enable_prefix_caching:
+                assert llm.reset_prefix_cache()
+            alone.append(steps(generate([p])[0]))
+
         if enable_prefix_caching:
             assert llm.reset_prefix_cache()
-        alone.append(steps(generate([p])[0]))
+        # The probes' prefills run next to the other requests' decodes.
+        mixed = generate(others[:6] + probes + others[6:])[6:10]
+        assert [steps(o) for o in mixed] == alone
 
-    if enable_prefix_caching:
-        assert llm.reset_prefix_cache()
-    # The probes' prefills run next to the other requests' decodes.
-    mixed = generate(others[:6] + probes + others[6:])[6:10]
-    assert [steps(o) for o in mixed] == alone
-
-    if enable_prefix_caching:
-        # Again, now resumed from the checkpoints written in the mixed batch.
-        again = generate(probes)
-        assert any(o.num_cached_tokens for o in again)
-        assert [steps(o) for o in again] == alone
+        if enable_prefix_caching:
+            # Again, now resumed from the checkpoints written in the mixed batch.
+            again = generate(probes)
+            assert any(o.num_cached_tokens for o in again)
+            assert [steps(o) for o in again] == alone
+    finally:
+        # Free the GPU memory before the next engine starts.
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
