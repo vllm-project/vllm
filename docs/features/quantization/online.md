@@ -165,6 +165,16 @@ MoE checkpoints where you can opt into e.g. FP8 activations:
 vllm serve openai/gpt-oss-20b --quantization-config.moe.activation mxfp8
 ```
 
+On ROCm gfx950, the AITER MegaMoE experts of DeepSeek-V4 and V4.1
+(`--moe-backend aiter_mega_moe`) run MXFP8 activations by default; `mxfp4`
+selects MXFP4 activations (A4W4) for the target model, and other values are
+rejected at startup. A speculative draft (MTP or DSpark) keeps MXFP8:
+
+```bash
+vllm serve <deepseek-v4.1-model> --moe-backend aiter_mega_moe \
+    --quantization-config.moe.activation mxfp4
+```
+
 Combine with `--moe-backend` to pin a specific kernel family.
 
 For MXFP4 linear layers on RDNA3/RDNA3.5 (gfx11), `int8_per_group_32` selects
@@ -174,6 +184,12 @@ quantization:
 
 ```bash
 vllm serve <mxfp4-model> --quantization-config.linear.activation int8_per_group_32
+```
+
+For NVFP4 checkpoints, `null` runs W4A4 linear layers weight-only:
+
+```bash
+vllm serve <nvfp4-model> --quantization-config '{"linear":{"activation":null}}'
 ```
 
 Likewise, for int4 (GPTQ, AWQ, compressed-tensors WNA16) MoE checkpoints on
@@ -323,11 +339,16 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
   a checkpoint-quantized lm_head raises `NotImplementedError`.
 - `targets` is mutually exclusive with `linear`, `moe` and `lm_head`; to also
   quantize the linear layers, add patterns for them to `targets`.
-- Models that read `lm_head.weight` directly (Gemma4 MTP, DiffusionGemma,
-  K2Horizon) or are converted to sequence classification raise an error.
-- Speculative-decoding drafters that share the target's lm_head (most MTP and
-  EAGLE drafters) use the quantized head; drafters that build their own lm_head
-  with the target's quantization config quantize it with the same value.
+- Models and drafters that read `lm_head.weight` directly (Gemma4 MTP,
+  DiffusionGemma, K2Horizon, DSpine, Inkling2 DSpark) or are converted to
+  sequence classification raise an error.
+- Models that build their lm_head without the quantization config (e.g.
+  DeepSeek-V4, gpt-oss, Qwen3-Next) keep it unquantized; a warning reports it
+  unless speculative decoding or pipeline parallelism is enabled.
+- Speculative-decoding drafters that share the target's lm_head (most MTP,
+  EAGLE, DSpark and DFlash drafters) use the quantized head. MTP drafters that
+  build their own lm_head quantize it with the same value; other drafters keep
+  their own lm_head unquantized.
 
 !!! warning
     An lm_head tied to the input embeddings (e.g. small Qwen3 and Gemma models)
@@ -363,6 +384,12 @@ leave room for it with `--kv-cache-memory-bytes`. `draft_lm_head` sets
 `draft_lm_head_quantization` in `--speculative-config`, which also takes
 `"fp8"` for `fp8_per_channel` and `"nvfp4"` for `nvfp4_weight_only`; set only
 one of them.
+
+For draft heads, `int8` is shorthand for `int8_per_channel_static`. The registered
+`online` configuration selects the implementation through `for_draft_lm_head`,
+independently of the target checkpoint format. On CUDA devices without FP8
+GEMMs, the default per-channel FP8 draft head uses weight-only W8A16.
+An explicit activation setting takes precedence.
 
 ### Separate Schemes for Dense and MoE Layers
 

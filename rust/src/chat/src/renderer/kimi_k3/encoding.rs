@@ -13,14 +13,13 @@ use vllm_tokenizer::Tokenizer;
 use super::super::MediaPartSource;
 use super::super::tool_reference::run_schema_lines;
 use super::KimiK3Variant;
-use crate::EffortValue;
-use crate::error::{Error, Result, invalid_messages};
+use crate::error::{Error, Result, bail_invalid_continue_final_message, invalid_messages};
 use crate::reasoning::ReasoningControl;
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
     ResolvedToolContext,
 };
-use crate::{AssistantContentBlock, AssistantToolCall};
+use crate::{AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, EffortValue};
 
 pub(super) const OPEN: &str = "<|open|>";
 pub(super) const CLOSE: &str = "<|close|>";
@@ -87,6 +86,18 @@ pub(super) fn render_request_with_media_order(
     let tools = request_tools(request);
     let tool_context = &request.tool_context;
     let mut out = K3TokenWriter::new(tokenizer);
+    let (preceding_messages, assistant_prefix) = if request.chat_options.continue_final_message()
+        && let [preceding @ .., ChatMessage::Assistant { content }] = request.messages.as_slice()
+    {
+        if content.has_tool_calls() {
+            bail_invalid_continue_final_message!(
+                "Continuing an assistant message with tool calls is not supported by Kimi K3"
+            );
+        }
+        (preceding, Some(content.as_slice()))
+    } else {
+        (request.messages.as_slice(), None)
+    };
 
     if !tools.is_empty() {
         write_tool_declare(&mut out, tools, false)?;
@@ -168,7 +179,7 @@ pub(super) fn render_request_with_media_order(
         Ok(())
     };
 
-    for (message_index, message) in request.messages.iter().enumerate() {
+    for (message_index, message) in preceding_messages.iter().enumerate() {
         match message {
             ChatMessage::ToolResponse { .. } => {
                 pending_tool_run.push((message_index, message.clone()));
@@ -181,25 +192,22 @@ pub(super) fn render_request_with_media_order(
 
         match message {
             // Python: role=system with a `tools` field renders a dynamic
-            // tool-declare (`## New Tools Available`). Map that to Developer
-            // messages that carry tools (OpenAI "developer" / system-tools).
-            ChatMessage::Developer {
-                content,
-                tools: Some(local_tools),
-            } if !local_tools.is_empty() => {
-                write_tool_declare(&mut out, local_tools, true)?;
-                if !content_is_empty(content) {
+            // tool-declare (`## New Tools Available`). Map that to tool
+            // declarations.
+            ChatMessage::ToolDeclaration { tools, text } => {
+                write_tool_declare(&mut out, tools, true)?;
+                if let Some(text) = text {
                     write_role_message(
                         &mut out,
                         tool_context,
                         "system",
                         None,
                         message_index,
-                        content,
+                        &text.content,
                     )?;
                 }
             }
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+            ChatMessage::System { content } | ChatMessage::Developer { content } => {
                 write_role_message(
                     &mut out,
                     tool_context,
@@ -214,15 +222,11 @@ pub(super) fn render_request_with_media_order(
             }
             ChatMessage::Assistant { content } => {
                 tool_call_id_index.clear();
-                let mut call_position = 0usize;
-                for block in content {
-                    if let AssistantContentBlock::ToolCall(call) = block {
-                        call_position += 1;
-                        if !call.id.is_empty() {
-                            tool_call_id_index
-                                .entry(call.id.clone())
-                                .or_insert((call_position, call.name.clone()));
-                        }
+                for (index, call) in content.tool_calls().enumerate() {
+                    if !call.id.is_empty() {
+                        tool_call_id_index
+                            .entry(call.id.clone())
+                            .or_insert((index + 1, call.name.clone()));
                     }
                 }
 
@@ -264,9 +268,10 @@ pub(super) fn render_request_with_media_order(
 
     write_response_format(&mut out, request)?;
 
-    if request.chat_options.add_generation_prompt() {
-        write_open_tag(&mut out, "message", &[("role", "assistant")])?;
-        write_open_tag(&mut out, if thinking { "think" } else { "response" }, &[])?;
+    if let Some(content) = assistant_prefix {
+        write_open_assistant_message(&mut out, content, thinking)?;
+    } else if request.chat_options.add_generation_prompt() {
+        write_open_assistant_message(&mut out, &[], thinking)?;
     }
 
     Ok(out.finish())
@@ -304,20 +309,6 @@ pub(super) fn resolve_reasoning(
     Ok(reasoning)
 }
 
-fn content_is_empty(content: &ChatContent) -> bool {
-    match content {
-        ChatContent::Text(text) => text.is_empty(),
-        ChatContent::Parts(parts) => parts.iter().all(|part| match part {
-            ChatContentPart::Text { text } => text.is_empty(),
-            ChatContentPart::ImageUrl { .. }
-            | ChatContentPart::VideoUrl { .. }
-            | ChatContentPart::InputAudio { .. }
-            | ChatContentPart::AudioUrl { .. }
-            | ChatContentPart::ToolReference { .. } => false,
-        }),
-    }
-}
-
 fn write_tool_declare(
     out: &mut K3TokenWriter<'_>,
     tools: &[ChatTool],
@@ -333,7 +324,10 @@ fn write_tool_declare(
             );
         }
         function.insert("name".to_string(), Value::String(tool.name.clone()));
-        function.insert("parameters".to_string(), sort_json(&tool.parameters));
+        // A tool sent without `parameters` reaches here as `null`.
+        if !tool.parameters.is_null() {
+            function.insert("parameters".to_string(), sort_json(&tool.parameters));
+        }
         if let Some(strict) = tool.strict {
             function.insert("strict".to_string(), Value::Bool(strict));
         }
@@ -427,35 +421,24 @@ fn write_assistant_message(
 ) -> Result<()> {
     write_open_tag(out, "message", &[("role", "assistant")])?;
 
-    let mut reasoning = String::new();
-    let mut response = String::new();
-    let mut tool_calls = Vec::new();
-    for block in content {
-        match block {
-            AssistantContentBlock::Reasoning { text } => reasoning.push_str(text),
-            AssistantContentBlock::Text { text } => response.push_str(text),
-            AssistantContentBlock::ToolCall(call) => tool_calls.push(call),
-        }
-    }
-
     // The think channel is structural: in thinking mode every assistant
     // message carries open/close tags even when there is no reasoning content.
     // In non-thinking mode the channel is dropped entirely.
     if thinking {
         write_open_tag(out, "think", &[])?;
-        if !reasoning.trim().is_empty() {
+        if let Some(reasoning) = content.reasoning().filter(|text| !text.trim().is_empty()) {
             out.ordinary(&reasoning)?;
         }
         write_close_tag(out, "think")?;
     }
 
     write_open_tag(out, "response", &[])?;
-    out.ordinary(&response)?;
+    out.ordinary(&content.text())?;
     write_close_tag(out, "response")?;
 
-    if !tool_calls.is_empty() {
+    if content.has_tool_calls() {
         write_open_tag(out, "tools", &[])?;
-        for (index, tool_call) in tool_calls.into_iter().enumerate() {
+        for (index, tool_call) in content.tool_calls().enumerate() {
             write_assistant_tool_call(out, tool_call, index + 1)?;
         }
         write_close_tag(out, "tools")?;
@@ -463,6 +446,30 @@ fn write_assistant_message(
 
     write_close_tag(out, "message")?;
     out.control(END_OF_MSG)
+}
+
+fn write_open_assistant_message(
+    out: &mut K3TokenWriter<'_>,
+    content: &[AssistantContentBlock],
+    thinking: bool,
+) -> Result<()> {
+    write_open_tag(out, "message", &[("role", "assistant")])?;
+    let response = content.text();
+    if thinking {
+        // Preserve whitespace in a continuation. Only empty reasoning is absent.
+        let reasoning = content.reasoning();
+        if response.is_empty() {
+            write_open_tag(out, "think", &[])?;
+            return out.ordinary(reasoning.as_deref().unwrap_or_default());
+        }
+        if let Some(reasoning) = reasoning {
+            write_open_tag(out, "think", &[])?;
+            out.ordinary(&reasoning)?;
+            write_close_tag(out, "think")?;
+        }
+    }
+    write_open_tag(out, "response", &[])?;
+    out.ordinary(&response)
 }
 
 fn write_assistant_tool_call(

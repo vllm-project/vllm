@@ -19,6 +19,7 @@ use llm_multimodal::{
 use ndarray::ArrayD;
 use serde_json::Value;
 
+use crate::multimodal::registry::ModelMetadataExt;
 use crate::renderer::{INKLING2_LOOP_MODEL_TYPE, INKLING2_MODEL_TYPE};
 
 const MODEL_TYPE: &str = INKLING2_MODEL_TYPE;
@@ -179,6 +180,11 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
 
     fn default_std(&self) -> [f64; 3] {
         CLIP_STD.map(f64::from)
+    }
+
+    /// Transparent images get a checkerboard here, not the usual white.
+    fn keeps_alpha(&self) -> bool {
+        true
     }
 
     fn preprocess(

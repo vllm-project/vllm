@@ -48,13 +48,13 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
     gathered_prefill_shards,
+    pcp_shard_rows,
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index as convert_req_index_with_workspace,
 )
 from vllm.v1.attention.backends.utils import (
-    get_dcp_local_seq_lens,
     split_prefill_chunks,
 )
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
@@ -277,9 +277,11 @@ def _use_rocm_sparse_triton(
     speculative verification rows have the same capability requirements as
     plain decode rows.
     """
+    from vllm.platforms.rocm import on_gfx1250
+
     return (
         not kv_cache_dtype.startswith("fp8")
-        and head_size == kv_lora_rank
+        and (head_size == kv_lora_rank or on_gfx1250())
         and (num_prefills > 0 or num_decodes > 0)
     )
 
@@ -677,10 +679,6 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         return "ROCM_AITER_MLA_SPARSE"
 
     @staticmethod
-    def get_metadata_cls() -> type["ROCMAiterMLASparseMetadata"]:
-        return ROCMAiterMLASparseMetadata
-
-    @staticmethod
     def get_builder_cls() -> type["ROCMAiterMLASparseMetadataBuilder"]:
         return ROCMAiterMLASparseMetadataBuilder
 
@@ -940,6 +938,14 @@ class ROCMAiterMLASparseMetadataBuilder(
         )
 
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)
+        # Allow for pending rejection corrections and draft steps across
+        # all in-flight batches before treating the clamped key as exact.
+        spec_config = vllm_config.speculative_config
+        self._seq_lens_ub_slack = (
+            2 * spec_config.num_speculative_tokens * vllm_config.max_concurrent_batches
+            if spec_config is not None
+            else 0
+        )
         attention_context = vllm_config.compilation_config.static_forward_context
         # Sink decode must use AITER's nonpersistent path. In particular,
         # gfx942 has no persistent+LSE kernel, and its metadata heuristic
@@ -965,9 +971,6 @@ class ROCMAiterMLASparseMetadataBuilder(
         )
         # Bounds the KV-split heuristic (see `_sparse_decode_max_split`).
         self._num_compute_units = current_platform.num_compute_units()
-        self.max_model_len_tensor = torch.tensor(
-            [self.model_config.max_model_len], device=device, dtype=torch.int32
-        )
         # this is ignored by `flash_mla_with_kvcache` if indices not None
         self.dummy_block_table = torch.empty(
             (1, 1), dtype=torch.int32, device=self.device
@@ -1085,6 +1088,35 @@ class ROCMAiterMLASparseMetadataBuilder(
         )
         return min(ideal_splits, self._num_compute_units)
 
+    def _metadata_key_seq_lens(
+        self, common_attn_metadata: CommonAttentionMetadata, query_lens: np.ndarray
+    ) -> np.ndarray:
+        """Host seq_lens for the persistent-metadata key, avoiding a D2H sync
+        when the host upper bound yields the same key.
+
+        The key only sees seq_lens and context lens clamped to
+        `topk_tokens`. The upper bound is exact without spec decode. With
+        it, every live request's context must be at least `topk_tokens`
+        after accounting for in-flight drafts. Rows without queries do not
+        affect the work metadata and are normalized to zero.
+        """
+        num_reqs = len(query_lens)
+        live = query_lens > 0
+        if not live.any():
+            return np.zeros(num_reqs, dtype=np.int32)
+        seq_lens_ub = common_attn_metadata.seq_lens_cpu_upper_bound
+        if seq_lens_ub is not None:
+            seq_lens_ub = np.where(live, seq_lens_ub[:num_reqs].numpy(), 0)
+            min_context = int((seq_lens_ub - query_lens)[live].min())
+            if (
+                self._seq_lens_ub_slack == 0
+                or min_context - self._seq_lens_ub_slack >= self.topk_tokens
+            ):
+                return seq_lens_ub
+        with gpu_sync_allowed():
+            seq_lens = common_attn_metadata.seq_lens[:num_reqs].cpu().numpy()
+        return np.where(live, seq_lens, 0)
+
     def build(
         self,
         common_prefix_len: int,
@@ -1190,8 +1222,9 @@ class ROCMAiterMLASparseMetadataBuilder(
                 self._mla_kv_dtype,
             )
         ):
-            with gpu_sync_allowed():
-                seq_lens_cpu = common_attn_metadata.seq_lens[:num_reqs].cpu().numpy()
+            seq_lens_cpu = self._metadata_key_seq_lens(
+                common_attn_metadata, seg_lengths
+            )
             clamped_seq_lens = np.minimum(
                 seq_lens_cpu,
                 self.topk_tokens,
@@ -1256,7 +1289,7 @@ class ROCMAiterMLASparseMetadataBuilder(
         metadata.reduce_indptr = reduce_indptr
         metadata.reduce_final_map = reduce_final_map
         metadata.reduce_partial_map = reduce_partial_map
-        if num_prefills > 0 and self.use_pcp and self.dcp_world_size > 1:
+        if num_prefills > 0 and metadata.pcp_partitioned and self.dcp_world_size > 1:
             metadata.pcp_dcp_prefill_chunks = self._build_pcp_dcp_prefill_chunks(
                 common_attn_metadata, num_decodes
             )
@@ -1272,22 +1305,11 @@ class ROCMAiterMLASparseMetadataBuilder(
         """Under PCP+DCP each rank holds different prefill rows, so they attend
         over the all-gather of every rank's KV shard rather than merging
         partial outputs. A request's rows share one gathered context."""
-        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-        assert seq_lens_cpu is not None
-        # A dummy batch bypasses the PCP manager: one row per request.
-        row_req_idx = common_attn_metadata.req_idx
-        if row_req_idx is None:
-            row_req_idx = np.arange(common_attn_metadata.num_reqs)
-        shard_rows_cpu = common_attn_metadata.dcp_local_seq_lens_cpu_upper_bound
-        if shard_rows_cpu is None:
-            shard_rows_cpu = get_dcp_local_seq_lens(
-                seq_lens_cpu,
-                self.dcp_world_size,
-                0,
-                self.cp_kv_cache_interleave_size,
-            )
+        row_req_idx, shard_rows_cpu = pcp_shard_rows(
+            common_attn_metadata, self.dcp_world_size, self.cp_kv_cache_interleave_size
+        )
         row_bounds, entry_rows = gathered_prefill_shards(
-            row_req_idx[num_decodes:], shard_rows_cpu[num_decodes:].numpy()
+            row_req_idx[num_decodes:], shard_rows_cpu[num_decodes:]
         )
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu.numpy()
         entry_token_starts = query_start_loc_cpu[num_decodes + row_bounds]
@@ -1341,35 +1363,6 @@ class ROCMAiterMLASparseMetadataBuilder(
         shard.paged_kv_last_page_len = self.paged_kv_last_page_len[:num_rows]
         shard.num_actual_tokens = num_rows
         shard.attn_out_dtype = self.model_dtype
-
-
-# Take from
-# https://github.com/deepseek-ai/FlashMLA/blob/main/tests/test_flash_mla_prefill.py#L72
-def reference_mla_sparse_prefill(
-    q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, sm_scale: float, d_v: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    import math
-
-    def log2sumexp2(a: torch.Tensor, dim: int) -> torch.Tensor:
-        return torch.logsumexp(a * math.log(2), dim=dim) * math.log2(math.e)
-
-    skv = kv.shape[0]
-    sq = q.shape[0]
-    topk = indices.shape[-1]
-    dqk = q.shape[-1]
-    indices = indices[:, 0, :]  # [s_q, topk]
-    invalid_indices_mask = (indices < 0) | (indices >= skv)
-    indices[invalid_indices_mask] = 0
-    qs = q  # [s_q, h_q, d_qk]
-    kvs = kv[:, 0, :][indices].view(sq, topk, dqk)  # [s_q, topk, d_qk]
-
-    attn_score = (qs @ kvs.transpose(1, 2)).float()  # [s_q, h_q, topk]
-    attn_score.masked_fill_(invalid_indices_mask.unsqueeze(1), float("-inf"))
-    attn_score *= sm_scale * math.log2(math.e)
-    lse = log2sumexp2(attn_score, dim=-1)  # [s_q, h_q]
-    attn_score = torch.exp2(attn_score - lse.unsqueeze(-1))  # [s_q, h_q, topk]
-    result = attn_score.to(q.dtype) @ kvs[:, :, :d_v]
-    return (result, lse)
 
 
 class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
@@ -1701,7 +1694,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     q.shape[1],
                     min(attn_metadata.max_seq_len, attn_metadata.topk_tokens),
                 )
+                # Split-K writes the full K row as V; only valid without rope.
                 if attn_metadata.num_decode_tokens == num_tokens
+                and q.shape[-1] == self.kv_lora_rank
                 else 1
             )
             if decode_num_splits > 1:

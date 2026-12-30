@@ -836,12 +836,6 @@ def _own_region_pairs(worker) -> list[bw.RegionPair]:
     return pairs
 
 
-def _own_pairs(worker) -> tuple[list[int], list[int]]:
-    """The (regions, groups) a worker reads when paired with an identical peer."""
-    pairs = _own_region_pairs(worker)
-    return pair_locals(pairs), pair_groups(pairs)
-
-
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("kda_only_tensor", [False, True])
 def test_mla_hybrid_groups_read_only_their_own_regions(kda_only_tensor):
@@ -3241,9 +3235,9 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
     )
     now = 100.0
     monkeypatch.setattr(bw.time, "perf_counter", lambda: now)
-    p_pool = prefill.kv_cache_manager.block_pool
-    d_pool = decode.kv_cache_manager.block_pool
-    p_free, d_free = p_pool.get_num_free_blocks(), d_pool.get_num_free_blocks()
+    p_manager = prefill.kv_cache_manager
+    d_manager = decode.kv_cache_manager
+    p_free, d_free = p_manager.get_num_free_blocks(), d_manager.get_num_free_blocks()
     p_req = create_request(request_id=1, num_tokens=32, do_remote_decode=True)
     prefill.add_request(p_req)
     step = prefill.schedule()
@@ -3251,7 +3245,7 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
         stage.start_load_kv(step.kv_connector_metadata)
     output = prefill.update_from_output(step, create_model_runner_output([p_req]))
     params = output[0].outputs[0].kv_transfer_params
-    p_reserved = p_pool.get_num_free_blocks()
+    p_reserved = p_manager.get_num_free_blocks()
     assert p_reserved < p_free
     aggregator = KVOutputAggregator.from_connector(
         prefill.connector, p_config.parallel_config.world_size
@@ -3288,16 +3282,16 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
     decode.add_request(d_req)
     d_step = decode.schedule()
     worker.start_load_kv(d_step.kv_connector_metadata)
-    d_reserved = d_pool.get_num_free_blocks()
+    d_reserved = d_manager.get_num_free_blocks()
     assert d_reserved < d_free
     assert len(nixl.reads) == 2
     results = worker.get_transfer_results()
     assert not results.finished_recving
     assert not results.failed_recving
-    assert d_pool.get_num_free_blocks() == d_reserved
+    assert d_manager.get_num_free_blocks() == d_reserved
     assert not poll_prefill().finished_sending
     assert p_req.request_id in prefill.requests
-    assert p_pool.get_num_free_blocks() == p_reserved
+    assert p_manager.get_num_free_blocks() == p_reserved
 
     # Even an observed error must keep renewing P while its sibling is in flight.
     decode.update_from_output(d_step, create_model_runner_output([]))
@@ -3316,7 +3310,7 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
         assert isinstance(d_step.kv_connector_metadata, NixlConnectorMetadata)
         assert not d_step.kv_connector_metadata.heartbeat_by_engine
         assert d_req.request_id in decode.requests
-        assert d_pool.get_num_free_blocks() == d_reserved
+        assert d_manager.get_num_free_blocks() == d_reserved
     nixl.states[remote_handles[1]] = "ERR" if failure == "abort" else "DONE"
     results = worker.get_transfer_results()
     assert results.finished_recving == {d_req.request_id}
@@ -3325,7 +3319,7 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
     )
     assert nixl.released == set(nixl.reads)
     assert not poll_prefill().finished_sending
-    assert p_pool.get_num_free_blocks() == p_reserved
+    assert p_manager.get_num_free_blocks() == p_reserved
     decode.update_from_output(
         d_step,
         create_model_runner_output(
@@ -3350,15 +3344,15 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
         assert d_step.num_scheduled_tokens[d_req.request_id] > 0
     elif failure != "notification":
         assert d_req.request_id not in decode.requests
-        assert d_pool.get_num_free_blocks() == d_free
+        assert d_manager.get_num_free_blocks() == d_free
     assert not poll_prefill().finished_sending
     assert p_req.request_id in prefill.requests
     assert prefill.has_requests()
-    assert p_pool.get_num_free_blocks() == p_reserved
+    assert p_manager.get_num_free_blocks() == p_reserved
     now = 142.0
     assert poll_prefill().finished_sending == {p_req.request_id}
     assert p_req.request_id not in prefill.requests
-    assert p_pool.get_num_free_blocks() == p_free
+    assert p_manager.get_num_free_blocks() == p_free
 
 
 @pytest.mark.cpu_test
