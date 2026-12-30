@@ -376,11 +376,13 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         return len(self._deferred_release_chunk_ids)
 
     @override
-    def reset_cache(self) -> None:
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
         assert not self._deferred_release_chunk_ids, (
             "reset_cache with deferred-release chunks: a tier may still write to them"
         )
-        super().reset_cache()
+        super().reset_cache(flushed_keys, reset_id=reset_id)
 
     def get_kv_memoryview(self) -> memoryview:
         """Return the primary KV view, or an empty view if the scheduler has no mapping.
@@ -522,8 +524,6 @@ class TieringOffloadingManager(OffloadingManager):
         # Finished promotions whose failed chunks await release until the tier
         # sets their JobResult.deferred_release event.
         self._deferred_releases: dict[JobId, _DeferredRelease] = {}
-        # Set by reset_cache() until on_reset_flushed(); see lookup().
-        self._promotions_held = False
         primary_chunk_size = 0
         if self.secondary_tiers:
             primary_view = self.primary_tier.get_kv_memoryview()
@@ -1031,10 +1031,9 @@ class TieringOffloadingManager(OffloadingManager):
                         flight on the primary tier, a promotion queued
                         or started, or a copy only on a secondary tier.
             RETRY     — a secondary tier has not converged.
-            MISS      — chunk not found in any tier, held only by a
+            MISS      — chunk not found in any tier, or held only by a
                         secondary tier for a request whose promotion
-                        failed, or promotions are held after a cache
-                        reset (see reset_cache()).
+                        failed.
 
         """
         # Poll first so a promotion that finished since the last call is
@@ -1060,7 +1059,7 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             if key in self._inflight_promotion_keys:
                 results[idx] = LookupResult.HIT_PENDING
-            elif not self._promotions_held:
+            else:
                 unresolved.append(idx)
 
         if unresolved:
@@ -1585,6 +1584,7 @@ class TieringOffloadingManager(OffloadingManager):
                 if (
                     result is LookupResult.MISS
                     and keys[idx] in self._inflight_promotion_keys
+                    and not self._promotion_cannot_hit(keys[idx])
                 ):
                     results[idx] = LookupResult.HIT_PENDING
         return results
@@ -1608,7 +1608,7 @@ class TieringOffloadingManager(OffloadingManager):
             return zip((), (), ())
         results = self._lookup_primary(keys, req_context)
         sources: list[int | None] = [None] * len(keys)
-        if promote and not self._promotions_held and LookupResult.MISS in results:
+        if promote and LookupResult.MISS in results:
             misses = (
                 idx for idx, result in enumerate(results) if result is LookupResult.MISS
             )
@@ -1619,6 +1619,8 @@ class TieringOffloadingManager(OffloadingManager):
             # A commit stops at the first unavailable key. Claims need every result.
             batches = ([idx] for idx in misses) if stop_on_miss else (list(misses),)
             for batch in batches:
+                if stop_on_miss and self._promotion_cannot_hit(keys[batch[0]]):
+                    break
                 remaining = self._lookup_secondary(
                     keys,
                     req_context,
@@ -1730,7 +1732,7 @@ class TieringOffloadingManager(OffloadingManager):
         the step-end flush, which runs after unscheduled pins are released.
         """
         parent = self._offloading_parent
-        if parent is None or self._promotions_held:
+        if parent is None:
             return
         if self._processing_ready_lookups:
             return
@@ -2365,7 +2367,9 @@ class TieringOffloadingManager(OffloadingManager):
             yield from tier.take_events()
 
     @override
-    def reset_cache(self) -> None:
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
         """Reset transfer bookkeeping and primary-tier cache.
 
         Called during sleep, weight update, or resume. Each secondary tier
@@ -2379,14 +2383,10 @@ class TieringOffloadingManager(OffloadingManager):
         retained so those requests can continue after the reset; finished
         requests are finalized and removed.
 
-        Promotions are then held until on_reset_flushed(): a worker may still
-        write a freed primary chunk for a job in flight at the reset (a late
-        DMA), so no promotion may fill one meanwhile. Promotions also start
-        from serve_external_requests() claims through each tier's
-        ParentManager, so the hold sits here rather than in the scheduler.
-        While held, a chunk missing from the primary tier is a MISS, so the
-        request recomputes it and a peer is told it is absent; RETRY would
-        instead stall both until the hold is released.
+        `flushed_keys` are passed to the primary tier so chunks of in-flight
+        worker transfers stay off its free list until on_reset_flushed(),
+        preventing both new stores and promotions from reusing them while a
+        worker may still read or write them.
         """
         for tier in self.secondary_tiers:
             tier.drain_jobs()
@@ -2432,7 +2432,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._metrics.on_request_finished(state.req_context)
             finished_req_ids.append(req_id)
 
-        self.primary_tier.reset_cache()
+        self.primary_tier.reset_cache(flushed_keys, reset_id=reset_id)
 
         for req_id in finished_req_ids:
             del self._req_state[req_id]
@@ -2441,11 +2441,12 @@ class TieringOffloadingManager(OffloadingManager):
         for tier in self.secondary_tiers:
             if tier.bp_detector is not None:
                 tier.bp_detector.reset()
-        self._promotions_held = bool(self.secondary_tiers)
 
     @override
-    def on_reset_flushed(self) -> None:
-        self._promotions_held = False
+    def on_reset_flushed(
+        self, fatal_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
+        self.primary_tier.on_reset_flushed(fatal_keys, reset_id=reset_id)
 
     def get_stats(self) -> OffloadingStats | None:
         stats = self.primary_tier.get_stats()
