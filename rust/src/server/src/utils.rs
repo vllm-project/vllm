@@ -334,7 +334,7 @@ mod tests {
 
     use axum::extract::Query;
     use axum::http::{HeaderName, HeaderValue, Uri};
-    use futures::{StreamExt as _, stream};
+    use futures::stream;
     use tokio::time::{Instant, sleep};
 
     use super::*;
