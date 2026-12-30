@@ -4559,7 +4559,7 @@ class TestFailedRequestIsolation:
         mgr.on_new_request(ctx)
         keys = [OffloadKey(b"z"), OffloadKey(b"a")]
         for key in keys:
-            assert mgr.lookup(key, ctx) is LookupResult.RETRY
+            assert mgr.lookup([key], ctx)[0] is LookupResult.RETRY
         session.flush_pending_lookups()
         _answer_lookup(session, conn, dict.fromkeys(keys, True))
         mgr.submit_load(_job_metadata(7, keys, kv_params=params))
@@ -4575,8 +4575,8 @@ class TestFailedRequestIsolation:
         assert list(mgr.get_finished_jobs()) == [
             JobResult(7, False, successful_keys=keys[:1])
         ]
-        assert mgr.lookup(keys[1], ctx) is LookupResult.MISS
-        assert mgr.lookup(OffloadKey(b"next"), ctx) is LookupResult.RETRY
+        assert mgr.lookup([keys[1]], ctx)[0] is LookupResult.MISS
+        assert mgr.lookup([OffloadKey(b"next")], ctx)[0] is LookupResult.RETRY
 
     def test_admission_failure_does_not_revive_or_collide_after_peer_recovery(
         self, monkeypatch
