@@ -373,31 +373,6 @@ def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
     )
 
 
-@pytest.mark.parametrize("range_load", [False, True])
-@pytest.mark.parametrize(
-    "hits", [(0, 32), (32, 16), (16, 32), (16, None), (None, 16), (0, 0)]
-)
-def test_lookahead_reports_what_admission_would(
-    mc: MultiConnector, hits: tuple[int | None, ...], range_load: bool
-):
-    request = MagicMock(request_id="request")
-    connectors = [MagicMock(spec_set=KVConnectorBase_V1) for _ in hits]
-    for connector, hit in zip(connectors, hits):
-        connector.supports_load_range = False
-        connector.get_num_new_matched_tokens.return_value = (hit, False)
-        connector.lookahead_num_new_matched_tokens.return_value = hit
-    mc._connectors = connectors
-    mc._range_load = range_load
-
-    known = mc.lookahead_num_new_matched_tokens(request, 16, may_start_lookup=True)
-
-    assert known == mc.get_num_new_matched_tokens(request, 16)[0]
-    for connector in connectors:
-        connector.lookahead_num_new_matched_tokens.assert_called_once_with(
-            request, 16, may_start_lookup=True
-        )
-
-
 class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     """Deterministic external transport; MultiConnector itself is real."""
 
@@ -430,6 +405,14 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
             None if endpoint is None else max(0, endpoint - num_computed_tokens),
             self.options.get("async", True),
         )
+
+    def lookahead_num_new_matched_tokens(
+        self, request, num_computed_tokens, *, may_start_lookup
+    ):
+        endpoint = self.options.get("endpoint", 0)
+        if endpoint is None or not may_start_lookup:
+            return None
+        return max(0, endpoint - num_computed_tokens)
 
     def get_loaded_kv_cache_group_ids(self, request):
         return tuple(self.options.get("groups", [0]))
@@ -996,6 +979,25 @@ def test_cpu_offload_failure_releases_split_load_blocks(range_scheduler):
     assert req.status == RequestStatus.FINISHED_ERROR
     assert req.request_id not in scheduler.requests
     assert scheduler.reset_prefix_cache(reset_connector=False)
+
+
+@pytest.mark.parametrize("policy", [None, "range_aware"])
+@pytest.mark.parametrize(
+    "endpoints", [(16, 48), (48, 32), (32, 48), (32, None), (None, 32), (16, 16)]
+)
+@pytest.mark.cpu_test
+def test_lookahead_reports_what_admission_would(endpoints, policy):
+    connector = _range_connector([{"endpoint": e} for e in endpoints], policy)
+    request = create_request(num_tokens=160)
+
+    assert (
+        connector.lookahead_num_new_matched_tokens(request, 16, may_start_lookup=False)
+        is None
+    )
+    known = connector.lookahead_num_new_matched_tokens(
+        request, 16, may_start_lookup=True
+    )
+    assert known == connector.get_num_new_matched_tokens(request, 16)[0]
 
 
 @pytest.mark.cpu_test

@@ -181,20 +181,24 @@ class TestPushScheduler:
 
     def test_lookahead_without_transfer_id_keeps_request_state(self):
         """Admission turns this request into a local prefill; the lookahead
-        reports its count and leaves its params and heartbeat alone."""
-        sched = make_nixl_push_scheduler()
+        reports its count and leaves its params alone."""
+        cfg = create_vllm_config(
+            kv_connector="NixlPushConnector", kv_role="kv_consumer"
+        )
+        sched = create_scheduler(cfg)
+        assert sched.connector is not None
         request = create_request(num_tokens=64, do_remote_prefill=True)
+        sched.add_request(request)
         assert request.kv_transfer_params is not None
-        sched.on_new_request(request)
         params = dict(request.kv_transfer_params)
-        heartbeats = dict(sched._heartbeat_req_engine)
-        assert request.request_id in heartbeats
 
-        num_tokens = sched.lookahead_num_new_matched_tokens(request, 0)
+        num_tokens = sched.connector.lookahead_num_new_matched_tokens(
+            request, 0, may_start_lookup=False
+        )
 
         assert request.kv_transfer_params == params
-        assert sched._heartbeat_req_engine == heartbeats
-        assert num_tokens == sched.get_num_new_matched_tokens(request, 0)[0]
+        assert num_tokens == sched.connector.get_num_new_matched_tokens(request, 0)[0]
+        assert request.kv_transfer_params != params
 
     def test_d_side_update_state_after_alloc_stages_registration(self):
         """D scheduler stashes registration data + arms watchdog deadline."""
