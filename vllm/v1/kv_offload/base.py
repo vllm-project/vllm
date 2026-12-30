@@ -158,6 +158,9 @@ class StoreTrigger(Enum):
 
     # The chunks are complete. The eager store.
     ON_COMPUTE = "on_compute"
+    # The chunks a request hit. Refreshes the ones the manager holds and
+    # stores the ones it lost. Internal: it accompanies ON_COMPUTE.
+    ON_HIT = "on_hit"
     # The KV cache manager hands off a state block that is about to be reused.
     # The source is short-lived, so the store cannot be postponed.
     ON_HANDOFF = "on_handoff"
@@ -935,6 +938,9 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    # Whether the spec can keep one CPU copy of TP-replicated groups next to
+    # per-rank copies of split groups.
+    supports_per_group_layout: ClassVar[bool] = False
     STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
         StoreTrigger.ON_COMPUTE,
     )
