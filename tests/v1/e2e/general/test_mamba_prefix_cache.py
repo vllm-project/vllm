@@ -1096,3 +1096,43 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
         del engine
         torch.accelerator.empty_cache()
         cleanup_dist_env_and_memory()
+
+
+def test_snapshot_mode_matches_block_mode(vllm_runner):
+    """Multi-turn sessions of a hybrid model through `LLM`. With room for all of them,
+    snapshot mode hits and generates exactly like block mode. With a small cache it
+    evicts, still hits, and keeps outputs close to a run without prefix caching."""
+    from tests.models.utils import check_logprobs_close
+
+    params = SamplingParams(temperature=0.0, max_tokens=32, logprobs=5)
+    turns, prompts = [], [[] for _ in range(4)]
+    for turn in range(3):
+        prompts = [
+            p + [1000 + 100 * s + turn] * (1200 if turn == 0 else 400) + [7] * 32
+            for s, p in enumerate(prompts)
+        ]
+        turns.append([TokensPrompt(prompt_token_ids=p) for p in prompts])
+
+    def run(**kwargs):
+        kwargs |= dict(max_model_len=4096, gpu_memory_utilization=0.4)
+        with vllm_runner("Qwen/Qwen3.5-0.8B", enforce_eager=True, **kwargs) as runner:
+            generate = runner.get_llm().generate
+            results = [o for t in turns for o in generate(t, params, use_tqdm=False)]
+        outs = [o.outputs[0] for o in results]
+        hits = [o.num_cached_tokens for o in results]
+        return [(list(o.token_ids), o.text, o.logprobs) for o in outs], hits
+
+    reference, _ = run(enable_prefix_caching=False)
+    block, block_hits = run(enable_prefix_caching=True, prefix_caching_mode="block")
+    snapshot, hits = run(enable_prefix_caching=True, prefix_caching_mode="snapshot")
+    assert [out[0] for out in snapshot] == [out[0] for out in block]
+    assert hits == block_hits and sum(hits) > 0
+    # Less than the four sessions need.
+    small, small_hits = run(
+        enable_prefix_caching=True,
+        prefix_caching_mode="snapshot",
+        num_gpu_blocks_override=36,
+    )
+    assert 0 < sum(small_hits) < sum(hits)
+    names = dict(name_0="no_prefix_caching", name_1="snapshot_under_pressure")
+    check_logprobs_close(outputs_0_lst=reference, outputs_1_lst=small, **names)

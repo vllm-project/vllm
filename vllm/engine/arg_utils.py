@@ -79,6 +79,7 @@ from vllm.config.cache import (
     MambaDType,
     MambaSSMDType,
     PrefixCachingHashAlgo,
+    PrefixCachingMode,
 )
 from vllm.config.device import Device
 from vllm.config.kernel import (
@@ -611,6 +612,7 @@ class EngineArgs:
     prefix_caching_hash_algo: PrefixCachingHashAlgo = (
         CacheConfig.prefix_caching_hash_algo
     )
+    prefix_caching_mode: PrefixCachingMode = CacheConfig.prefix_caching_mode
     prefix_cache_retention_interval: int | None = get_field(
         CacheConfig, "prefix_cache_retention_interval"
     )
@@ -1502,6 +1504,9 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--prefix-caching-hash-algo", **cache_kwargs["prefix_caching_hash_algo"]
+        )
+        cache_group.add_argument(
+            "--prefix-caching-mode", **cache_kwargs["prefix_caching_mode"]
         )
         cache_group.add_argument(
             "--prefix-cache-retention-interval",
@@ -2514,6 +2519,7 @@ class EngineArgs:
             sliding_window=sliding_window,
             enable_prefix_caching=self.enable_prefix_caching,
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
+            prefix_caching_mode=self.prefix_caching_mode,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
             kv_cache_dtype_per_layer=self.kv_cache_dtype_per_layer,

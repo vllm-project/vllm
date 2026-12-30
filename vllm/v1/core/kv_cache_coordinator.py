@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from itertools import chain
 from operator import itemgetter
 
+from vllm.config.cache import PrefixCachingMode
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -978,6 +979,7 @@ def get_kv_cache_coordinator(
     metrics_collector: KVCacheMetricsCollector | None = None,
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
+    prefix_caching_mode: PrefixCachingMode = "block",
 ) -> KVCacheCoordinator:
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
@@ -991,6 +993,13 @@ def get_kv_cache_coordinator(
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
+    snapshot_cls = None
+    if prefix_caching_mode == "snapshot":
+        from vllm.v1.core.snapshot_kv_cache_coordinator import (
+            select_snapshot_coordinator,
+        )
+
+        snapshot_cls = select_snapshot_coordinator(kv_cache_config.kv_cache_groups)
     if len(kv_cache_config.kv_cache_groups) == 1:
         return UnitaryKVCacheCoordinator(
             kv_cache_config,
@@ -1004,7 +1013,7 @@ def get_kv_cache_coordinator(
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
-    return HybridKVCacheCoordinator(
+    return (snapshot_cls or HybridKVCacheCoordinator)(
         kv_cache_config,
         max_model_len,
         max_in_flight_tokens,

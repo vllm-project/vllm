@@ -96,8 +96,9 @@ async def _wait_for_counters(
 
 @pytest.fixture(scope="module")
 def server(request):
-    args = ["--enable-prompt-tokens-details"]
-    if request.param:
+    mtp, mode = request.param
+    args = ["--enable-prompt-tokens-details", "--prefix-caching-mode", mode]
+    if mtp:
         args += [
             "--speculative-config",
             json.dumps({"method": "mtp", "num_speculative_tokens": 1}),
@@ -109,7 +110,8 @@ def server(request):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "server",
-    [pytest.param(False, id="base"), pytest.param(True, id="mtp")],
+    [(mtp, mode) for mtp in (False, True) for mode in ("block", "snapshot")],
+    ids=["base", "snapshot", "mtp", "snapshot-mtp"],
     indirect=["server"],
 )
 async def test_prefix_cache_hit_rate(server: RemoteOpenAIServer) -> None:
