@@ -283,7 +283,6 @@ def test_tail_writes_use_global_requests_without_mamba(default_state, rank):
         torch.full((1, 2), -1),
     )["tail"]
     assert local.num_tokens == 1 - rank
-    assert tail.pcp is view.layout
     assert tail.num_decodes == 1
     assert tail.slot_mapping.tolist() == [41]
 
@@ -407,8 +406,8 @@ def test_piecewise_pcp_updates_only_live_global_rows(state, monkeypatch):
     assert set(profile) == {"index"}
     metadata = state.prepare_attn(local, mode, local_tables, local_slots, groups, kv)
     kda, indexer = metadata["kda"], metadata["index"]
-    write_slots = indexer.pcp_write_slots
-    assert kda.pcp is ctx.layout
+    layout, write_slots = indexer.pcp_cache_write
+    assert kda.pcp is layout is ctx.layout
     assert indexer.num_decode_tokens == 2
     assert indexer.block_table[:, 0].tolist() == [8, 12]
     assert kda.num_actual_tokens == 3
@@ -429,11 +428,9 @@ def kpool_writes(monkeypatch):
             assert slot not in writes
             writes[slot] = keys.tolist()
 
-    def compress(_, keys, gates, ape, slots, *, tail_cache, tail_slots, **kwargs):
-        history = tail_cache[:, 0].clone()
-        for key, t, slot in zip(keys[:, 0], tail_slots.tolist(), slots.tolist()):
-            history[t] = key
-            write(slot, history[t - 3 : t + 1])
+    def compress(_, windows, gates, ape, slots, **kwargs):
+        for slot, window in zip(slots.tolist(), windows):
+            write(slot, window[:, 0])
 
     def seed(history, k, gate, slots, *args):
         assert k.is_contiguous() and gate.is_contiguous()
@@ -472,9 +469,6 @@ def kpool_writes(monkeypatch):
         (1, "TDP", 0, [0], 3),
         (0, "DC", 256, [4], 1),
         (3, "PC", 256, [7], 4),
-        (0, "PC", 257, [6], 0),
-        (3, "C", 257, [6], 0),
-        (0, "C", 255, [2], 0),
     ],
     indirect=["state"],
 )

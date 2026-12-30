@@ -79,30 +79,36 @@ def _kpool_compress_insert(
     kpool: int,
     head_dim: int,
     round_scale: bool,
-    tail_cache: torch.Tensor | None,
-    tail_slots: torch.Tensor | None,
 ) -> None:
-    """Complete pools from the previous tail before seeding the new one."""
-    if tail_cache is None or tail_slots is None:
-        # Profiling without a tail only has complete in-batch windows.
-        if slot_mapping.numel() < kpool:
-            return
-        k = k.unfold(0, kpool, 1).transpose(1, 2)
-        gate_score = gate_score.unfold(0, kpool, 1).transpose(1, 2)
-        slot_mapping = slot_mapping[kpool - 1 :]
-        tail_cache = None
+    """Pool `kpool` consecutive tokens into one fp8 K and write at pool slots.
+
+    `slot_mapping` is pool-granular (compress_ratio == kpool on the spec):
+    only the *last* token of each complete pool carries a valid (>=0) slot;
+    intra-pool tokens are -1. Every position is treated as a pool-completion
+    candidate and non-completions are masked off inside the kernel. Compacting
+    the valid rows first costs two device syncs on the eager prefill path and
+    buys nothing numerically. Assumes pool-aligned chunk starts.
+    """
+    n = slot_mapping.shape[0]
+    # No pool can complete in a batch smaller than one pool.
+    if n < kpool:
+        return
+    # The first kpool - 1 rows never write. Use overlapping read-only
+    # windows for the remaining rows; slot_mapping masks non-completions.
+    loc = slot_mapping[kpool - 1 :]
+    write_mask = loc >= 0
     kpool_ops.kpool_compress_and_write_cache(
         kv_cache,
-        k,
-        gate_score,
+        k[:n].unfold(0, kpool, 1).transpose(1, 2),
+        gate_score[:n].unfold(0, kpool, 1).transpose(1, 2),
         ape,
-        slot_mapping.to(torch.int64),
+        loc.to(torch.int64),
         pool_size=kpool,
         head_dim=head_dim,
-        write_mask=slot_mapping >= 0,
+        write_mask=write_mask,
         round_scale=round_scale,
-        tail_cache=tail_cache,
-        tail_slots=tail_slots,
+        write_cache=True,
+        return_compressed=False,
     )
 
 
@@ -122,19 +128,19 @@ def _write_kpool_cache(
 ) -> None:
     """Update pools and tails in request order before scoring local queries."""
     tail_slots = tail.slot_mapping if tail is not None else None
-    if metadata.pcp_partitioned:
-        # The tail owns request order, even on ranks without local queries.
-        assert tail is not None and tail.pcp is not None and tail_cache is not None
-        assert tail.positions is not None
-        slots = metadata.pcp_write_slots
-        assert slots is not None and slots.numel() == tail.pcp.num_tokens
-        packet = tail.pcp.gather(torch.cat((k, gate), dim=-1))
+    if metadata.pcp_cache_write is not None:
+        # Every rank participates, including ranks with no local queries.
+        layout, slots = metadata.pcp_cache_write
+        packet = layout.gather(torch.cat((k, gate), dim=-1))
+        # The tail kernel expects packed rows, not strided column slices.
         k, gate = (x.contiguous() for x in packet[: slots.numel()].chunk(2, dim=-1))
-        positions = tail.positions
-        ndecode = tail.num_decode_tokens
-        num_requests = tail.num_decodes
-        width = tail.max_decode_len
-        lens = tail.decode_lens
+        positions = tail.positions if tail is not None else None
+        ndecode = tail.num_decode_tokens if tail is not None else 0
+        if ndecode:
+            assert tail is not None
+            num_requests = tail.num_decodes
+            width = tail.max_decode_len
+            lens = tail.decode_lens
     else:
         slots = metadata.slot_mapping
         ndecode = metadata.num_decode_tokens
@@ -158,8 +164,6 @@ def _write_kpool_cache(
             kpool,
             head_dim,
             round_scale,
-            tail_cache,
-            tail_slots[prefill] if tail_slots is not None else None,
         )
         if tail_cache is not None and tail_slots is not None:
             kpool_ops.kpool_seed_tail_cache(
