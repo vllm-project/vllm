@@ -363,6 +363,22 @@ class _DeferredRoPEKVCache:
     num_padded_heads: int
 
 
+def _concat_dcp_query(ql_nope: torch.Tensor, q_pe: torch.Tensor) -> torch.Tensor:
+    """Pack the transposed BMM output and strided RoPE slice for DCP."""
+    if (
+        current_platform.is_cuda()
+        and ql_nope.shape[-1] == 512
+        and q_pe.shape[-1] == 64
+        and ql_nope.dtype == q_pe.dtype
+        and ql_nope.dtype in (torch.bfloat16, torch.float16)
+        and ql_nope.stride(-1) == q_pe.stride(-1) == 1
+    ):
+        q = ql_nope.new_empty((*ql_nope.shape[:-1], 576))
+        ops.concat_mla_q(ql_nope, q_pe, q)
+        return q
+    return torch.cat((ql_nope, q_pe), dim=-1)
+
+
 def _detect_output_quant_key(
     output: torch.Tensor,
     output_scale: torch.Tensor | None,
@@ -543,17 +559,26 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype = "auto"
         self.quant_config = quant_config
 
-        if cache_config is not None and cache_config.kv_cache_dtype_skip_layers:
+        if cache_config is not None and (
+            cache_config.kv_cache_dtype_skip_layers
+            or cache_config.resolved_kv_cache_dtype_per_layer
+        ):
             from vllm.model_executor.models.utils import extract_layer_index
 
-            layer_idx = extract_layer_index(prefix)
+            # KV-sharing readers follow the layer that owns the cache.
+            layer_idx = extract_layer_index(kv_sharing_target_layer_name or prefix)
             if str(layer_idx) in cache_config.kv_cache_dtype_skip_layers:
                 kv_cache_dtype = "auto"
-            logger.debug(
-                "Layer %s: kv_cache_dtype=%s",
-                prefix,
-                kv_cache_dtype,
-            )
+            elif override := cache_config.resolved_kv_cache_dtype_per_layer.get(
+                layer_idx
+            ):
+                if attn_backend and not attn_backend.supports_kv_cache_dtype(override):
+                    raise ValueError(
+                        f"Layer {prefix}: {attn_backend.get_name()} does not support "
+                        f"KV cache dtype {override!r}."
+                    )
+                kv_cache_dtype = override
+            logger.debug("Layer %s: kv_cache_dtype=%s", prefix, kv_cache_dtype)
 
         requested_kv_cache_dtype = kv_cache_dtype
         self._check_sliding_window_kv_cache_dtype(kv_cache_dtype, kv_cache_dtype)
@@ -584,7 +609,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             requested_kv_cache_dtype, normalized_kv_cache_dtype
         )
         if normalized_kv_cache_dtype != kv_cache_dtype:
-            if cache_config is not None:
+            if cache_config is not None and kv_cache_dtype == cache_config.cache_dtype:
                 cache_config.cache_dtype = normalized_kv_cache_dtype
             kv_cache_dtype = normalized_kv_cache_dtype
             logger.info_once(
@@ -1389,7 +1414,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # Only ranks attending sharded KV need the other TP ranks' heads.
             if dcp is not None and self.impl.dcp_world_size > self.impl.pcp_world_size:
                 if isinstance(local_q, tuple):
-                    local_q = torch.cat(local_q, dim=-1)
+                    local_q = _concat_dcp_query(*local_q)
                 if self.use_pcp:
                     local_q = get_tp_group().all_gather(local_q, dim=1)
                 elif local_q.shape[1] == self.num_heads:
