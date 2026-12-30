@@ -1336,6 +1336,43 @@ def test_hugetlbfs_allocation_with_env_path(iid, mountinfo_available, request):
         assert os.path.exists(r.mmap_path)
 
 
+def test_hugetlbfs_joiner_closes_fd_after_creator_unlinks(monkeypatch, tmp_path, iid):
+    config = CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS, path=str(tmp_path)
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=2M",)),
+    )
+    path = config.mmap_path(iid)
+    with open(path, "xb"):
+        pass
+
+    real_open = os.open
+    joiner_fd = -1
+
+    def open_then_unlink(name, flags, *args, **kwargs):
+        nonlocal joiner_fd
+        fd = real_open(name, flags, *args, **kwargs)
+        if name == path and flags == os.O_RDWR:
+            joiner_fd = fd
+            os.unlink(path)
+        return fd
+
+    monkeypatch.setattr(memory_module.os, "open", open_then_unlink)
+    try:
+        with pytest.raises(RuntimeError, match="creator failed"):
+            _make_region(iid, rank=1, memory_config=config)
+        assert joiner_fd >= 0
+        with pytest.raises(OSError) as exc_info:
+            os.fstat(joiner_fd)
+        assert exc_info.value.errno == errno.EBADF
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(joiner_fd)
+
+
 def test_hugetlbfs_sizing_failure_cleans_up_creator(monkeypatch, tmp_path, iid):
     """A hugetlbfs creator that cannot size the file unlinks it and raises a
     clear error mentioning the backend."""
