@@ -363,9 +363,7 @@ class SingleTypeKVCacheManager(ABC):
         skip = self._req_kv_pos_skip.get(request_id, 0)
         if skip > 0:
             floor = (
-                0
-                if request_id in self.num_cached_block
-                else num_local_computed_tokens
+                0 if request_id in self.num_cached_block else num_local_computed_tokens
             )
             num_tokens = max(floor, num_tokens - skip)
             total_computed_tokens = max(floor, total_computed_tokens - skip)

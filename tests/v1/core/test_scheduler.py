@@ -7701,6 +7701,9 @@ def test_remote_kv_promotion_drains_before_grammar_prefix():
     scheduler = create_scheduler(max_num_seqs=1)
     scheduler.connector = Mock()
     scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
+    scheduler.connector.validate_resolved_match.return_value = True
+    scheduler.connector.is_request_rejected.return_value = False
+    scheduler.connector.take_rejected_requests.return_value = {}
 
     requests = create_requests(num_requests=4)
     req_grammar_1, req_grammar_2, req_remote, req_tail = requests
@@ -7907,6 +7910,7 @@ def test_scheduler_kv_connector_stats():
             scheduler_stats if worker_stats is None else None
         )
         scheduler.connector.take_events.return_value = []
+        scheduler.connector.take_rejected_requests.return_value = {}
 
         def update_connector_output(
             kv_connector_output: KVConnectorOutput,
