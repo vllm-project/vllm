@@ -35,24 +35,19 @@ def resolve_device_pointers(
     vectorized lookup: base_ptr + block_id * row_stride.
     """
     block_ids = device_spec.block_ids.astype(np.uint64)
-    num_blocks = len(block_ids)
     data_refs = kv_caches.group_data_refs[group_idx]
+    tensors = [kv_caches.tensors[ref.tensor_idx].tensor for ref in data_refs]
+    base_ptrs = np.array([t.data_ptr() for t in tensors], dtype=np.uint64)
+    row_strides = np.array([t.stride(0) for t in tensors], dtype=np.uint64)
+    page_sizes = np.array([r.page_size_bytes for r in data_refs], dtype=np.uint64)
 
-    ptrs = np.empty(num_blocks * len(data_refs), dtype=np.uint64)
-    sizes = np.empty(num_blocks * len(data_refs), dtype=np.uint64)
-    for i, data_ref in enumerate(data_refs):
-        tensor = kv_caches.tensors[data_ref.tensor_idx].tensor
-        base_ptr = np.uint64(tensor.data_ptr())
-        row_stride = np.uint64(tensor.stride(0))
-        ops = slice(i * num_blocks, (i + 1) * num_blocks)
-        ptrs[ops] = base_ptr + block_ids * row_stride
-        sizes[ops] = data_ref.page_size_bytes
+    # One row per ref, one column per block
+    ptrs = base_ptrs[:, None] + row_strides[:, None] * block_ids
 
     return DevicePointers(
         group_idx=group_idx,
-        ptrs=ptrs,
-        sizes=sizes,
-        num_blocks=num_blocks,
-        num_data_refs=len(data_refs),
+        ptrs=ptrs.ravel(),
+        sizes=page_sizes.repeat(len(block_ids)),
+        num_blocks=len(block_ids),
         block_index=device_spec.block_index,
     )
