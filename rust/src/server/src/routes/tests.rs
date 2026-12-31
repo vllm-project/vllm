@@ -50,7 +50,7 @@ use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::stats::{
     PrefillStats, QueuedWorkload, SchedulerIterationDetails, SchedulerStats,
 };
-use vllm_engine_core_client::protocol::tensor::WireNdArray;
+use vllm_engine_core_client::protocol::tensor::{WireNdArray, WireTensor};
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task,
@@ -20209,6 +20209,26 @@ mod beam_search {
             .collect::<Vec<_>>();
         assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
         engine_task.abort_and_join().await;
+    }
+
+    #[test]
+    fn beam_search_rejects_prompt_embeds() {
+        let text = TextLlm::new(UnavailableLlm::new(), Arc::new(FakeChatBackend::new()));
+        let tensor = WireTensor::from_f32(vec![1, 1], vec![0.]).unwrap();
+        let request = vllm_text::TextRequest {
+            prompt: Prompt::Embeddings(vllm_llm::PromptEmbeds::pure(tensor).unwrap()),
+            ..vllm_text::TextRequest::for_test()
+        };
+        let params = vllm_text::BeamSearchParams {
+            beam_width: NonZeroU32::MIN,
+            length_penalty: 1.0,
+        };
+        assert!(matches!(
+            text.prepare_beam_search(request, params),
+            Err(vllm_text::Error::UnsupportedWithBeamSearch {
+                param: "prompt_embeds"
+            })
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

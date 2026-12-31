@@ -190,12 +190,13 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
 
 #[tokio::test]
 async fn pure_embeds_count_toward_admission_and_raw_usage_without_ids() {
+    let model_name = request_metrics_model_name("pure-embeds");
     let ipc = IpcNamespace::new().unwrap();
     let address = ipc.handshake_endpoint();
     let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
     let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
         address.clone(),
-        b"engine-pure-embeds".to_vec(),
+        EngineId::from_engine_index(0),
         EngineCoreReadyResponse {
             prompt_embeds_size: Some(4),
             ..default_ready_response()
@@ -225,7 +226,7 @@ async fn pure_embeds_count_toward_admission_and_raw_usage_without_ids() {
             })
         },
     );
-    let llm = connect_async_llm_with_ipc(address, 0, "test-model", &ipc)
+    let llm = connect_async_llm_with_ipc(address, 0, &model_name, &ipc)
         .await
         .with_admission_limits(AdmissionLimits {
             max_num_queued_tokens: Some(3),
@@ -246,6 +247,12 @@ async fn pure_embeds_count_toward_admission_and_raw_usage_without_ids() {
     let collected = first.collect_output().await.unwrap();
     assert!(collected.prompt_token_ids.is_empty());
     assert_eq!(collected.usage.prompt_token_count, 3);
+    let metrics = METRICS.render().unwrap();
+    for (stat, value) in [("count", 1), ("sum", 3)] {
+        assert!(metrics.contains(&format!(
+            "vllm:request_prompt_tokens_{stat}{{model_name=\"{model_name}\",engine=\"0\"}} {value}"
+        )));
+    }
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
     llm.shutdown().await.unwrap();
