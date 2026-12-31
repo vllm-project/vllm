@@ -108,6 +108,9 @@ def rdna4_mxfp4_moe(x, w1, w2, scales, b1, b2, routing, inverse):
         split = 2
         part = torch.empty((split, rows, 2880), device=x.device, dtype=torch.float32)
         ctrl = torch.zeros(2 + 32 + tiles2, device=x.device, dtype=torch.int32)
+        # The kernel resets `ctrl` back to zero on the last exiting CTA so that
+        # CUDA/HIP graph replay (which reuses the same `ctrl` buffer without
+        # re-running host zero-init) always starts from clean counters.
         grid = min(
             min(rows, 32) * (tiles1 + split * tiles2),
             num_compute_units(x.get_device()) * 5,
@@ -1199,7 +1202,6 @@ def _decode_w2_item(
                         other=0.0,
                         cache_modifier=".cv",
                     )
-                # per-expert contribution rounded like matmul_ogs' bf16 scratch
                 # per-expert contribution rounded to bf16 (RNE) like matmul_ogs' scratch
                 c = (g[:, None] * v).to(tl.uint32, bitcast=True)
                 c = (c + 0x7FFF + ((c >> 16) & 1)) & 0xFFFF0000
@@ -1395,6 +1397,7 @@ def _decode_moe_fused_kernel(
             )
         item = nxt
     tl.debug_barrier()
+    # Reset ctrl to zero from the last exiting CTA for CUDA/HIP graph replay.
     gone = tl.atomic_add(Ctrl + 1, 1, sem="acq_rel", scope="gpu")
     if gone == n_prog - 1:
         offs_c = tl.arange(0, PAD_BLOCK)
