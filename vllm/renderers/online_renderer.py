@@ -89,8 +89,6 @@ class _SupportsChatParams(Protocol):
 
 
 class _CompletionRequest(Protocol):
-    def build_mm_params(self) -> RawMMParams: ...
-
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams: ...
 
 
@@ -857,7 +855,7 @@ class OnlineRenderer:
         )
 
     def _validated_mm_params(self, request: _CompletionRequest) -> RawMMParams:
-        mm_params = request.build_mm_params()
+        mm_params = RawMMParams.from_request(request)
         self.renderer.validate_request_mm_params(mm_params)
         return mm_params
 

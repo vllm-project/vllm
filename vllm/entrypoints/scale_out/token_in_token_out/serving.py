@@ -76,7 +76,7 @@ from vllm.multimodal.tensor_transport import (
     validate_mm_tensor_request_size,
 )
 from vllm.outputs import RequestOutput
-from vllm.renderers import MMParams
+from vllm.renderers import MMParams, RawMMParams
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -366,7 +366,7 @@ class ServingTokens(GenerateBaseServing):
 
         mm_params = None
         if request.content_parts:
-            raw_mm_params = request.build_mm_params()
+            raw_mm_params = RawMMParams.from_request(request)
             try:
                 self.renderer.validate_request_mm_params(raw_mm_params)
             except VLLMValidationError as exc:
@@ -687,7 +687,9 @@ class ServingTokens(GenerateBaseServing):
             )
             renderer = self.online_renderer.renderer
             if mm_params is None:
-                mm_params = renderer.resolve_mm_params(request.build_mm_params())
+                mm_params = renderer.resolve_mm_params(
+                    RawMMParams.from_request(request)
+                )
             elif not isinstance(mm_params, MMParams):
                 raise TypeError("Expected resolved MMParams for content_parts.")
             tracker = AsyncMultiModalItemTracker(

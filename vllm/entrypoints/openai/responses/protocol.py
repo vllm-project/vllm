@@ -83,7 +83,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.renderers import (
     RawChatParams,
-    RawMMParams,
     TokenizeParams,
     merge_kwargs,
 )
@@ -764,12 +763,6 @@ class ResponsesRequest(OpenAIBaseModel):
             reasoning_effort=reasoning.effort if reasoning is not None else None,
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
-        )
-
-    def build_mm_params(self) -> RawMMParams:
-        return RawMMParams(
-            media_io_kwargs=self.media_io_kwargs,
-            mm_processor_kwargs=self.mm_processor_kwargs,
         )
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:

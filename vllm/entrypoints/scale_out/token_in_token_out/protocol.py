@@ -45,7 +45,7 @@ from vllm.logger import init_logger
 from vllm.logprobs import Logprob
 from vllm.multimodal.tensor_transport import ObjectStorageMMReference
 from vllm.outputs import WeightVersionSpan
-from vllm.renderers import RawMMParams, TokenizeParams
+from vllm.renderers import TokenizeParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils import random_uuid
 
@@ -562,12 +562,6 @@ class GenerateRequest(BaseModel):
         if self._sampling_params_provided_keys is None:
             return True
         return name in self._sampling_params_provided_keys
-
-    def build_mm_params(self) -> RawMMParams:
-        return RawMMParams(
-            media_io_kwargs=self.media_io_kwargs,
-            mm_processor_kwargs=self.mm_processor_kwargs,
-        )
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(

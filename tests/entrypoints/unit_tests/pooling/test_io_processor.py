@@ -22,7 +22,7 @@ from vllm.entrypoints.pooling.types import (
     PoolingServeContext,
 )
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers import TokenizeParams
+from vllm.renderers import RawMMParams, TokenizeParams
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.types import ChatTemplateConfig
 
@@ -83,7 +83,7 @@ def test_pooling_chat_uses_current_renderer_config(renderer: HfRenderer):
     request = ClassificationChatRequest(messages=[{"role": "user", "content": "Hi"}])
     ctx = PoolingServeContext(
         request=request,
-        raw_mm_params=request.build_mm_params(),
+        raw_mm_params=RawMMParams.from_request(request),
         model_name="test-model",
         request_id="test",
         pooling_params=request.to_pooling_params(),

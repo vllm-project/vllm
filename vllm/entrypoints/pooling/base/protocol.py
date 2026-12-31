@@ -10,7 +10,7 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import validate_cache_salt
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers import RawChatParams, RawMMParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tasks import check_removed_pooling_task
 from vllm.utils import random_uuid
@@ -55,12 +55,6 @@ class MultimodalRequestMixin(OpenAIBaseModel):
 
         validate_cache_salt(data.get("cache_salt"))
         return data
-
-    def build_mm_params(self) -> RawMMParams:
-        return RawMMParams(
-            media_io_kwargs=self.media_io_kwargs,
-            mm_processor_kwargs=self.mm_processor_kwargs,
-        )
 
     def build_prompt_extras(self) -> dict[str, Any]:
         return {"cache_salt": self.cache_salt} if self.cache_salt is not None else {}

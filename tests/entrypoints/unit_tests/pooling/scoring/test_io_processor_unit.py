@@ -727,7 +727,7 @@ def test_scoring_reuses_renderer_mm_processor(
     bi_encoder.get_request_factory_online(
         PoolingServeContext(
             request=request,
-            raw_mm_params=request.build_mm_params(),
+            raw_mm_params=RawMMParams.from_request(request),
             model_name="model",
             request_id="request-0",
             pooling_params=request.to_pooling_params("embed"),

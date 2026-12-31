@@ -257,7 +257,7 @@ class TestOnlineBuildPromptExtras:
 
         result = _call_online_build_prompt_extras(req)
         assert result == {"cache_salt": "salt-abc-123"}
-        assert req.build_mm_params() == RawMMParams(
+        assert RawMMParams.from_request(req) == RawMMParams(
             mm_processor_kwargs={"do_rescale": False},
             media_io_kwargs={"image": {"resize": [224, 224]}},
         )

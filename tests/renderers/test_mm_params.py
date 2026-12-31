@@ -5,8 +5,12 @@ import pytest
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
-from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
+from vllm.entrypoints.serve.tokenize.protocol import (
+    TokenizeChatRequest,
+    TokenizeCompletionRequest,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.params import MMParams, RawMMParams
 
@@ -114,6 +118,16 @@ def test_request_forwards_tools_and_mm_params(request_cls, payload):
     assert chat.tools == tools
     text_request = request_cls(model="test-model", **payload)
     assert chat == text_request.build_chat_params(tools=tools)
-    assert request.build_mm_params() == RawMMParams(
+    assert RawMMParams.from_request(request) == RawMMParams(
         media_io_kwargs=media, mm_processor_kwargs=processor
+    )
+
+
+@pytest.mark.parametrize("request_cls", [CompletionRequest, TokenizeCompletionRequest])
+def test_completion_mm_extras_preserve_empty_overrides(request_cls):
+    assert RawMMParams.from_request(request_cls(prompt="Hi")) == RawMMParams()
+    media = {"video": {"num_frames": 8}}
+    request = request_cls(prompt="Hi", media_io_kwargs=media, mm_processor_kwargs={})
+    assert RawMMParams.from_request(request) == RawMMParams(
+        media_io_kwargs=media, mm_processor_kwargs={}
     )

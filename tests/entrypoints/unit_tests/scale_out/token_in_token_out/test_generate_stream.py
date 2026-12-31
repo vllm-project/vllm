@@ -50,7 +50,7 @@ from vllm.multimodal.media.connector import MODALITY_IO_MAP
 from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import CompletionOutput, RequestOutput, SamplingMask
-from vllm.renderers import renderer_from_config
+from vllm.renderers import RawMMParams, renderer_from_config
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import MultiModalRequestPolicy
@@ -457,7 +457,7 @@ async def test_content_parts_reject_unresolved_mm_params(image_serving):
     )
     with pytest.raises(TypeError, match="resolved MMParams"):
         await image_serving.build_engine_input(
-            request, mm_params=request.build_mm_params()
+            request, mm_params=RawMMParams.from_request(request)
         )
 
 

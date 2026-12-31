@@ -29,6 +29,7 @@ from vllm.inputs import mm_input, tokens_input
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
+from vllm.renderers import RawMMParams
 
 
 class TestEmbeddingRequestParsing:
@@ -492,7 +493,7 @@ class TestChunkedEmbeddingProcessing:
         pooling_params = PoolingParams()
         return PoolingServeContext(
             request=request,
-            raw_mm_params=request.build_mm_params(),
+            raw_mm_params=RawMMParams.from_request(request),
             pooling_params=pooling_params,
             model_name="test",
             request_id="embd-client-prompt-999-chunk-888",
@@ -611,7 +612,7 @@ def _make_embed_serve_context(
     pooling_params = PoolingParams()
     return PoolingServeContext(
         request=request,
-        raw_mm_params=request.build_mm_params(),
+        raw_mm_params=RawMMParams.from_request(request),
         pooling_params=pooling_params,
         model_name="test",
         request_id="embd-test-req-1",
@@ -640,7 +641,7 @@ class TestEmbedPromptExtrasAndCache:
         )
         ctx = _make_embed_serve_context(request)
 
-        assert ctx.raw_mm_params == request.build_mm_params()
+        assert ctx.raw_mm_params == RawMMParams.from_request(request)
         assert ctx.prompt_extras == {"cache_salt": "embed-salt-01"}
 
 
@@ -689,7 +690,7 @@ class TestChatMediaIOOptions:
             cache_salt="salt-abc-123",
         )
 
-        mm_params = request.build_mm_params()
+        mm_params = RawMMParams.from_request(request)
         assert mm_params.media_io_kwargs == {"image": {"image_mode": None}}
         assert mm_params.mm_processor_kwargs == {"do_rescale": False}
         assert request.build_prompt_extras() == {"cache_salt": "salt-abc-123"}

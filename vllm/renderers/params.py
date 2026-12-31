@@ -124,6 +124,13 @@ class _BaseMMParams:
 class RawMMParams(_BaseMMParams):
     """Request overrides before applying model or per-prompt media defaults."""
 
+    @classmethod
+    def from_request(cls, request: object) -> "RawMMParams":
+        return cls(
+            media_io_kwargs=getattr(request, "media_io_kwargs", None),
+            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class MMParams(_BaseMMParams):
