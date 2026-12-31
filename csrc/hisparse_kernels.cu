@@ -50,8 +50,6 @@ static_assert(sizeof(vec16_t) == 16, "vec16_t must be a 16-byte vector");
 constexpr int32_t kHashEmpty = -1;
 
 // Device address of a pinned CPU tensor, or nullptr if it is not pinned.
-// CUDA UVA uses the host pointer as is; ROCm needs the mapping of the
-// registered range, which the same attribute query returns.
 const char* pinned_host_device_pointer(const torch::stable::Tensor& tensor) {
   if (!tensor.device().is_cpu()) {
     return nullptr;
@@ -66,11 +64,8 @@ const char* pinned_host_device_pointer(const torch::stable::Tensor& tensor) {
   if (attributes.type != cudaMemoryTypeHost) {
     return nullptr;
   }
-#ifdef USE_ROCM
+  // Registered host memory can have a distinct device address even with UVA.
   return static_cast<const char*>(attributes.devicePointer);
-#else
-  return static_cast<const char*>(tensor.const_data_ptr());
-#endif
 }
 
 __device__ __forceinline__ int32_t hash_slot(int32_t key, int size) {
@@ -1365,9 +1360,11 @@ void hisparse_gather_plan(torch::stable::Tensor const& host_cache,
                           torch::stable::Tensor const& global_indices,
                           torch::stable::Tensor const& hot_indices,
                           torch::stable::Tensor const& miss_mask) {
+  STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      hot_cache.get_device_index());
   const char* host_ptr = pinned_host_device_pointer(host_cache);
   STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
-  STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
   STD_TORCH_CHECK(
       global_indices.is_cuda() && hot_indices.is_cuda() && miss_mask.is_cuda(),
       "plan tensors must be on CUDA");
@@ -1413,8 +1410,6 @@ void hisparse_gather_plan(torch::stable::Tensor const& host_cache,
   const int64_t hot_rows = hot_cache.size(0) * hot_block_size;
   const int64_t hot_block_stride =
       hot_cache.stride(0) * hot_cache.element_size();
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      hot_cache.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
   hisparse_gather_plan_kernel<<<grid, kBlockSize, 0, stream>>>(
       host_ptr, static_cast<char*>(hot_cache.mutable_data_ptr()),
@@ -1429,9 +1424,11 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
                              torch::stable::Tensor const& miss_global_indices,
                              torch::stable::Tensor const& miss_hot_indices,
                              torch::stable::Tensor const& miss_counts) {
+  STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      hot_cache.get_device_index());
   const char* host_ptr = pinned_host_device_pointer(host_cache);
   STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
-  STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
   STD_TORCH_CHECK(
       miss_global_indices.is_cuda() && miss_hot_indices.is_cuda() &&
           miss_counts.is_cuda() &&
@@ -1469,8 +1466,6 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
   const int64_t hot_rows = hot_cache.size(0) * hot_block_size;
   const int64_t hot_block_stride =
       hot_cache.stride(0) * hot_cache.element_size();
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      hot_cache.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
   hisparse_gather_compact_kernel<<<grid, kBlockSize, 0, stream>>>(
       host_ptr, static_cast<char*>(hot_cache.mutable_data_ptr()),
