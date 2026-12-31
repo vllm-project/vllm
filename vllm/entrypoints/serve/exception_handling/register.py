@@ -14,6 +14,7 @@ status codes are recorded correctly.
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
+from jinja2 import TemplateError
 
 from vllm.exceptions import VLLMError
 
@@ -37,6 +38,10 @@ def init_exception_handler(app: FastAPI):
     app.exception_handler(TypeError)(exception_handler)
     app.exception_handler(OverflowError)(exception_handler)
     app.exception_handler(NotImplementedError)(exception_handler)
+    # jinja2.TemplateError (and subclasses) is reported as 400 by
+    # create_error_response; register it here so it is handled inside
+    # ExceptionMiddleware (before PrometheusInstrumentatorMiddleware).
+    app.exception_handler(TemplateError)(exception_handler)
 
     #   4. the raw ``Exception`` handler as a safety net
     app.exception_handler(Exception)(exception_handler)
