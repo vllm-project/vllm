@@ -8,8 +8,8 @@ from typing import Any, TypedDict, cast
 import torch
 from pydantic import TypeAdapter
 
+from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.ipc_backends.base import TensorKind
-from vllm.preload.protocol import WeightCacheKey
 
 _WEIGHT_CACHE_KEY_ADAPTER = TypeAdapter(WeightCacheKey)
 

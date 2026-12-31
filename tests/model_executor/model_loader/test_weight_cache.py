@@ -1113,7 +1113,7 @@ def _make_cache_key(
     kernel: Any = None,
     engram: Any = None,
 ):
-    from vllm.preload.protocol import (
+    from vllm.preload.fingerprint import (
         CacheKey,
         EngramKey,
         KernelKey,
@@ -1142,7 +1142,7 @@ def _make_cache_key(
 
 
 def test_weight_cache_key_distinguishes_dp_ranks():
-    from vllm.preload.protocol import EngramKey, ParallelKey
+    from vllm.preload.fingerprint import EngramKey, ParallelKey
 
     key = _make_cache_key(
         parallel=ParallelKey(
@@ -1168,14 +1168,14 @@ def test_weight_cache_key_round_trip_and_payload_validation():
 
     from pydantic import ValidationError
 
-    from vllm.preload.ipc_backends import serial_utils
-    from vllm.preload.protocol import (
+    from vllm.preload.fingerprint import (
         CacheKey,
         EngramKey,
         KernelKey,
         ModelKey,
         ParallelKey,
     )
+    from vllm.preload.ipc_backends import serial_utils
     from vllm.preload.weight_seed.utils import validate_weights_payload
 
     key = _make_cache_key(
@@ -1291,7 +1291,7 @@ def test_weight_cache_key_from_vllm_config_and_resolve_checkpoint(tmp_path):
         ParallelConfig,
         VllmConfig,
     )
-    from vllm.preload.protocol import (
+    from vllm.preload.fingerprint import (
         CacheKey,
         EngramKey,
         KernelKey,
@@ -1389,7 +1389,7 @@ def test_weight_cache_key_distinguishes_nvfp4_activation_override(
     import torch
 
     from vllm.config.quantization import QuantizationConfigArgs
-    from vllm.preload.protocol import ModelKey
+    from vllm.preload.fingerprint import ModelKey
     from vllm.utils.hashing import safe_hash
 
     model_config = SimpleNamespace(
@@ -1555,7 +1555,7 @@ def test_ipc_cache_key_tracks_skipped_mm_components(
     from transformers import Qwen3OmniMoeConfig
 
     from vllm.config import ModelConfig
-    from vllm.preload.protocol import ModelKey, WeightCacheKey
+    from vllm.preload.fingerprint import ModelKey, WeightCacheKey
 
     config = Qwen3OmniMoeConfig()
     config.architectures = ["Qwen3OmniMoeForConditionalGeneration"]

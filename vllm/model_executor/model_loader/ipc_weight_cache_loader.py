@@ -19,12 +19,12 @@ from vllm.model_executor.model_loader.utils import (
     get_draft_load_config,
 )
 from vllm.preload.daemon import VaultTarget, deposit_to_vault, vault_rpc
+from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
 from vllm.preload.protocol import (
     CacheConfigMismatchError,
     VaultEntry,
     VaultRequest,
-    WeightCacheKey,
     WeightCacheState,
     WeightCacheUnavailableError,
     check_weight_cache_loader_support,

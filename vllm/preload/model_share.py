@@ -16,9 +16,9 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
 from vllm.preload.protocol import (
-    WeightCacheKey,
     WeightCacheState,
     check_weight_cache_loader_support,
 )
