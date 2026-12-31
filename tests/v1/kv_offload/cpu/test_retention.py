@@ -816,6 +816,46 @@ def test_refreshed_lease_does_not_collect_evicted_keys(
     assert _store(mgr, [_key(20)]) == [_key(8)]
 
 
+def test_refreshed_lease_pruned_empty_releases_max_leases_slot(
+    clock: _FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(retention_module, "MAX_LEASES", 2)
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3, k4, k5, k6 = (_key(i) for i in range(1, 7))
+
+    _store(mgr, [k1], retain="L1")
+    _store(mgr, [k2], retain="L2")
+    assert _store(mgr, [k3], retain="L2") == [k1]
+    assert set(_store(mgr, [k4, k5])) == {k2, k3}
+    # L1 holds {k1} and L2 holds {k2, k3}: 3 missing keys > num_chunks=2.
+    # Refreshing L1 prunes k1, leaving room=0 so k6 is not admitted; L1 has no
+    # keys left and must not keep occupying a MAX_LEASES slot.
+    _report(mgr, [k6], _act("cpu.retain", lease_id="L1", ttl_s=600.0))
+    assert "L1" not in mgr._retention._leases
+
+    _report(mgr, [k4], _act("cpu.retain", lease_id="L3"))
+    assert _retained(mgr) == 1
+    assert ("cpu.retain", "lease_limit") not in _hint_keys(mgr)
+
+
+def test_refreshed_lease_pruned_empty_clears_has_leases(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3, k4, k5 = (_key(i) for i in range(1, 6))
+
+    _store(mgr, [k1], retain="L1")
+    _store(mgr, [k2], retain="L1")
+    assert _store(mgr, [k3], retain="L1") == [k1]
+    assert set(_store(mgr, [k4, k5])) == {k2, k3}
+    # L1 now tracks 3 evicted keys (> num_chunks=2). Refreshing with no new
+    # keys prunes all of them and must drop the empty lease.
+    _send(mgr, _act("cpu.retain", lease_id="L1", ttl_s=600.0))
+    assert not mgr._retention.has_leases
+    assert not mgr._retention._leases
+    assert not mgr._retention._key_to_leases
+
+
 def test_ended_lease_does_not_retain_a_late_chunk(clock: _FakeClock) -> None:
     mgr = CPUOffloadingManager(num_chunks=3)
     k1, k2, k3 = _key(1), _key(2), _key(3)
