@@ -9,6 +9,8 @@ meta:
     - text
     - multimodal
   performance_headline: "320B MoE with 18B active parameters and 1M-token context"
+  supported_variants:
+    bw1100_8x: [channel_fp8_w8a8]
   hardware:
     h100: verified
     h200: verified
@@ -18,6 +20,9 @@ meta:
     # on one 4×GB300 tray (vLLM #63102).
     gb300: verified
     mi355x: verified
+    # Channel FP8 W8A8 + 3-token MTP validated 2026-12-25 on one 8x Hygon
+    # BW1100 node (144 GiB/HCU, DP8 + EP, DTK 26.10 / vLLM 0.28.1).
+    bw1100_8x: verified
 
 model:
   model_id: "zai-org/GLM-5.3-Flash"
@@ -55,16 +60,26 @@ features:
     args:
       - "--reasoning-parser"
       - "glm47"
+    hardware_overrides:
+      hcu:
+        args:
+          - "--reasoning-parser"
+          - "glm45"
   spec_decoding:
     description: "Built-in MTP or an external DFlash2 drafter. Pick one method — only that --speculative-config is emitted."
     default_mode: mtp
     modes:
       mtp:
         label: "MTP"
-        description: "Use the checkpoint's MTP layer to draft 5 tokens."
+        description: "Use the checkpoint's MTP layer to draft 5 tokens; 3 on Hygon HCU."
         args:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":5}'
+        hardware_overrides:
+          hcu:
+            args:
+              - "--speculative-config"
+              - '{"method":"mtp","num_speculative_tokens":3,"use_local_argmax_reduction":true}'
       dflash:
         label: "DFlash2"
         description: "External DFlash2 drafter (incoai/GLM-5.3-Flash-DFlash2). method is dflash; DFlash2 is selected by the draft architecture. num_speculative_tokens must be 7 (block_size 8 minus one)."
@@ -119,6 +134,51 @@ variants:
     hardware_overrides:
       mi350x: *gfx950_aiter
       mi355x: *gfx950_aiter
+  channel_fp8_w8a8:
+    model_id: "hygon/GLM-5.3-Flash-Channel-FP8-w8a8"
+    hub: modelscope
+    precision: fp8
+    label: "Channel FP8 W8A8 · ModelScope"
+    # Measured checkpoint: 328,917,844,504 bytes of safetensors; x 1.2, rounded up.
+    vram_minimum_gb: 395
+    precision_hardware:
+      brand: Hygon
+    supported_hardware: [bw1100_8x]
+    supported_frontends: [python]
+    description: "Hygon's channel-wise FP8 W8A8 checkpoint for HCU, published on ModelScope. Serves under DTK 26.10 (vLLM 0.28.1, vllm_hcu plugin) with FLASHMLA_SPARSE attention, fp8_ds_mla KV cache and the AITER MoE backend. The glm5_next tokenizer mode is not registered in that build, so the variant pins --tokenizer-mode auto; the reasoning parser is glm45. The host ROCK driver must match the image's DTK release."
+    hardware_overrides:
+      # 8x Hygon BW1100 (1152 GiB total, 144 GiB/HCU): at 262,144 max model
+      # len the engine reports a 5,123,205-token KV cache, 19.5x concurrency
+      # for a full-context request.
+      bw1100_8x:
+        docker_image: "harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12"
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker:
+            vllm_version: "0.28.1"
+        extra_env:
+          VLLM_HCU_INDEXER_KCACHE_LAYOUT: "normal"
+        extra_args:
+          - "--tokenizer-mode"
+          - "auto"
+          - "--all2all-backend"
+          - "allgather_reducescatter"
+          - "--attention-backend"
+          - "FLASHMLA_SPARSE"
+          - "--kv-cache-dtype"
+          - "fp8_ds_mla"
+          - "--moe-backend"
+          - "aiter"
+          - "--enable-prefix-caching"
+          - "--max-model-len"
+          - "262144"
+          - "--max-num-batched-tokens"
+          - "8192"
+          - "--max-num-seqs"
+          - "64"
+          - "--compilation-config"
+          - '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
 
 compatible_strategies:
   - single_node_tp
@@ -157,6 +217,17 @@ hardware_notes:
     title: "Long-context indexer top-k opt-in"
     body: "When serving long contexts (>=64k), add `--sparse-indexer-topk-backend aiter` for improved decode performance."
   mi355x: *cdna4_indexer_topk_notes
+  bw1100_8x:
+    title: "DP8 + EP8 is the tuned layout"
+    body: >-
+      DP8 + EP8 is the layout Hygon publishes for the channel FP8 W8A8 checkpoint and the one
+      these figures come from, on a single 8x BW1100 node at 262,144 max model len: a
+      5,123,205-token KV cache; mean TTFT 62.5 s and mean TPOT 45.7 ms at 64K input / 3K output;
+      mean TTFT 126.7 s and mean TPOT 74.6 ms at 200K input / 3K output; about 31 output tok/s
+      for a single short request. Issuing 10 concurrent long-context requests sustained roughly 5
+      in flight on average. TP and TEP also serve on this node and are offered as alternatives,
+      without measured figures. The builder opens on Tensor Parallel because the default strategy
+      is recipe-wide — pick Data + Expert Parallel for the validated configuration.
   gb300:
     title: "Low-latency decode (TP4 or TP8)"
     body: >-
@@ -165,6 +236,16 @@ hardware_notes:
       GB300 section for the requirements.
 
 presets:
+  bw1100_8x_dp8ep8:
+    label: "DP8 EP8"
+    hardware: bw1100_8x
+    strategy: single_node_dep
+    variants: [channel_fp8_w8a8]
+    default: true
+    description: "DP8 + EP8 on one 8x BW1100 node, the layout Hygon's channel FP8 W8A8 checkpoint is tuned for. At 262,144 max model len the engine reports a 5,123,205-token KV cache, 19.5x concurrency for a full-context request."
+    source: { label: "Hygon vLLM cookbook", href: "https://github.com/HYGON-AI/inference-cookbook-das/blob/main/docs/model-deployment/vllm/glm-5.3.md" }
+    dp: 8
+    tp: 1
   h200_dep_mega_moe:
     label: "Mega MoE"
     hardware: h200
@@ -599,6 +680,7 @@ guide: |
   - [Model card](https://huggingface.co/zai-org/GLM-5.3-Flash)
   - [vLLM](https://github.com/vllm-project/vllm)
   - [ROCm MTP sparse-MLA fix](https://github.com/vllm-project/vllm/pull/55239)
+  - [Channel FP8 W8A8 checkpoint (Hygon, ModelScope)](https://www.modelscope.cn/models/hygon/GLM-5.3-Flash-Channel-FP8-w8a8)
   - **FlashInfer:** 0.6.17 or newer is required for NoPE sparse MLA
   - **Ascend 950PR:** native FP8 checkpoint (~306 GiB). On 950 the block
     scales are re-grouped to MXFP8 at load (weights stay 1 byte/element).
