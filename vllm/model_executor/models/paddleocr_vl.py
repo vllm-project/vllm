@@ -264,8 +264,11 @@ class PaddleOCRVLDummyInputsBuilder(BaseDummyInputsBuilder[PaddleOCRVLProcessing
 class PaddleOCRVLMultiModalProcessor(
     BaseMultiModalProcessor[PaddleOCRVLProcessingInfo]
 ):
-    def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
-        return self.dummy_inputs.get_dummy_text(mm_counts)
+    def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str | None:
+        # Only the Hub processor requires matching image placeholders.
+        if self.info.ctx.model_config.trust_remote_code:
+            return self.dummy_inputs.get_dummy_text(mm_counts)
+        return None
 
     def _call_hf_processor(
         self,
