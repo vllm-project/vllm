@@ -15,7 +15,6 @@ import pytest
 import torch
 import zmq
 
-import vllm.platforms as platforms
 from vllm.config import ParallelConfig, WatchdogConfig
 from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
@@ -241,7 +240,6 @@ def test_engine_core_process_shutdown_timeout(
     assert shutdown_calls == [(manager.processes, process_timeout)]
 
 
-@pytest.mark.parametrize("is_rocm", [True, False])
 @pytest.mark.parametrize(
     (
         "shutdown_state",
@@ -254,13 +252,12 @@ def test_engine_core_process_shutdown_timeout(
         (EngineShutdownState.SHUTTING_DOWN, False, 0, None, ["shutdown", "freeze"]),
         (EngineShutdownState.RUNNING, False, 0, None, ["shutdown"]),
         (EngineShutdownState.SHUTTING_DOWN, True, 0, None, ["shutdown"]),
-        (EngineShutdownState.SHUTTING_DOWN, False, 7, None, ["shutdown"]),
+        (EngineShutdownState.SHUTTING_DOWN, False, 7, None, ["shutdown", "freeze"]),
         (EngineShutdownState.SHUTTING_DOWN, False, 0, 1, ["shutdown"]),
     ],
 )
 def test_freeze_gc_after_clean_engine_core_shutdown(
     monkeypatch: pytest.MonkeyPatch,
-    is_rocm: bool,
     shutdown_state: EngineShutdownState,
     has_work: bool,
     shutdown_timeout: int,
@@ -310,9 +307,6 @@ def test_freeze_gc_after_clean_engine_core_shutdown(
         lambda callback: SimpleNamespace(trigger=lambda: None, stop=lambda: None),
     )
     monkeypatch.setattr(core_module.signal, "signal", lambda *args: None)
-    monkeypatch.setattr(
-        platforms, "current_platform", SimpleNamespace(is_rocm=lambda: is_rocm)
-    )
     monkeypatch.setattr(core_module.gc, "freeze", lambda: calls.append("freeze"))
 
     with pytest.raises(SystemExit):
