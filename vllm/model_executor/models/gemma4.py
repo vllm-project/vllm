@@ -67,6 +67,16 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.models.common.ops.sequence_parallel import (
+    sp_all_gather_packed,
+    sp_shard,
+)
+from vllm.models.gemma4.nvidia.ops.ag_gemm import ag_gemm
+from vllm.models.gemma4.nvidia.ops.gemm_rs import gemm_rs
+from vllm.models.gemma4.nvidia.sequence_parallel import (
+    init_fused_sp_min_tokens,
+    use_fused_sp,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
@@ -334,7 +344,12 @@ class Gemma4MLP(nn.Module):
         )
         self.act_fn = get_act_and_mul_fn(hidden_activation)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, *, sp_num_tokens: int | None = None
+    ) -> torch.Tensor:
+        if sp_num_tokens is not None:
+            gate_up = ag_gemm(self.gate_up_proj, x, sp_num_tokens)
+            return gemm_rs(self.down_proj, self.act_fn(gate_up))
         gate_up, _ = self.gate_up_proj(x)
         x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
@@ -651,9 +666,12 @@ class Gemma4Attention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        *,
+        sp_num_tokens: int | None = None,
         **kwargs,
     ) -> torch.Tensor:
         if self.is_kv_shared_layer or self.fast_prefill_reader_layer_name is not None:
+            assert sp_num_tokens is None
             if self.is_kv_shared_layer:
                 q, _ = self.q_proj(hidden_states)
             else:
@@ -668,7 +686,10 @@ class Gemma4Attention(nn.Module):
         else:
             # For k_eq_v, K weights are loaded into both K and V slots of
             # qkv_proj, so V == K automatically.
-            qkv, _ = self.qkv_proj(hidden_states)
+            if sp_num_tokens is None:
+                qkv, _ = self.qkv_proj(hidden_states)
+            else:
+                qkv = ag_gemm(self.qkv_proj, hidden_states, sp_num_tokens)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
             q = q.unflatten(-1, (self.num_heads, self.head_dim))
@@ -685,8 +706,9 @@ class Gemma4Attention(nn.Module):
             v = v.flatten(-2, -1)
             attn_output = self.attn(q, k, v)
 
+        if sp_num_tokens is not None:
+            return gemm_rs(self.o_proj, attn_output)
         output, _ = self.o_proj(attn_output)
-
         return output
 
 
@@ -849,6 +871,8 @@ class Gemma4DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         per_layer_input: torch.Tensor | None = None,
+        *,
+        sp_num_tokens: int | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Gemma4 residual pattern:
@@ -861,6 +885,7 @@ class Gemma4DecoderLayer(nn.Module):
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
+            sp_num_tokens=sp_num_tokens,
             **kwargs,
         )
 
@@ -870,7 +895,7 @@ class Gemma4DecoderLayer(nn.Module):
         hidden_states, residual = self.pre_feedforward_layernorm(
             hidden_states, residual
         )
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp(hidden_states, sp_num_tokens=sp_num_tokens)
 
         if self.enable_moe_block:
             assert self.post_feedforward_layernorm_1 is not None
@@ -1353,6 +1378,15 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             )
 
         self.fast_prefill_enabled = cache_config.kv_sharing_fast_prefill
+        self.fused_sp_min_tokens = (
+            init_fused_sp_min_tokens(vllm_config)
+            if current_platform.is_cuda()
+            and getattr(config, "num_experts", None) is None
+            and not self.hidden_size_per_layer_input
+            and first_kv_shared_layer_idx == config.num_hidden_layers
+            and not self.fast_prefill_enabled
+            else None
+        )
 
         if self.fast_prefill_enabled:
             # Allocate static buffers for CUDAGraph
@@ -1570,6 +1604,12 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             hidden_states = intermediate_tensors["hidden_states"]
             if "per_layer_inputs" in intermediate_tensors.tensors:
                 per_layer_inputs = intermediate_tensors["per_layer_inputs"]
+        num_tokens = hidden_states.shape[0]
+        sp_num_tokens = (
+            num_tokens if use_fused_sp(num_tokens, self.fused_sp_min_tokens) else None
+        )
+        if sp_num_tokens is not None:
+            hidden_states = sp_shard(hidden_states)
         residual = None
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         for layer_idx, layer in enumerate(
@@ -1588,6 +1628,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 hidden_states,
                 residual,
                 per_layer_input=layer_per_input,
+                sp_num_tokens=sp_num_tokens,
                 **kwargs,
             )
             self._maybe_add_hidden_state(
@@ -1608,6 +1649,10 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         else:
             hidden_states, _ = self.norm(hidden_states, residual)
 
+        if sp_num_tokens is not None:
+            hidden_states, *aux_hidden_states = sp_all_gather_packed(
+                [hidden_states, *aux_hidden_states], sp_num_tokens
+            )
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states

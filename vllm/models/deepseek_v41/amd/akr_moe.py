@@ -24,6 +24,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
@@ -277,12 +278,12 @@ def post_load(model, draft: bool) -> None:
             # any MoE route on: the shared expert runs serially (see above)
             mod.akr_serial_shared = True
             if ROUTES.on(route):
-                mod.akr_router = prepared(route, _router(mod))
+                refill_derived(mod, "akr_router", prepared(route, _router(mod)))
                 routers += mod.akr_router is not None
         elif isinstance(mod, DeepseekV4MLP) and ROUTES.on("shared_expert"):
             gate_up = prepared("shared_expert", _shared_gate_up(mod))
             if gate_up is not None:
-                mod.akr = SharedExpert(mod, gate_up)
+                refill_derived(mod, "akr", SharedExpert(mod, gate_up))
                 shared += 1
                 first_shared = first_shared or mod
     if first_shared is not None:

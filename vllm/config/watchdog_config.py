@@ -18,6 +18,9 @@ class WatchdogConfig:
     threads to a dump file for debugging.
     """
 
+    enable: bool = False
+    """Whether to enable timeout detection."""
+
     timeout: int = Field(default=_DEFAULT_TIMEOUT, gt=0)
     """Timeout in seconds after which the watchdog considers the process to be
     stuck and dumps stack traces. Must be greater than 0."""
@@ -26,5 +29,9 @@ class WatchdogConfig:
     """Interval in seconds at which the watchdog checks for feed timeouts."""
 
     dump_dir: str = ""
-    """Directory to save stack dump files. Empty string disables the watchdog
-    feature."""
+    """Optional directory to save stack dump files. Empty string writes no dump
+    file, but timeout detection still runs and registered handlers are called."""
+
+    dump_on_termination: bool = False
+    """Whether to dump stack traces on SIGTERM, parent-process exit, or fatal
+    errors. Stack dumps are only written when `dump_dir` is set."""

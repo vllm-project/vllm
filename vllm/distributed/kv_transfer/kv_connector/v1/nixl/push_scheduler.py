@@ -111,7 +111,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         self.far = ForwardAnchoredSends(
             kv_cache_config,
             enabled=not vllm_config.kv_transfer_config.is_kv_consumer
-            and not self._has_mamba
             and not self.use_host_buffer
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),
@@ -149,7 +148,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._stop_heartbeat(request.request_id)
             return 0, False
 
-        actual = self._get_remote_prefill_token_count(request)
+        actual = self._prefill_stop(request)
         count = actual - num_computed_tokens
         if count > 0:
             return count, True
