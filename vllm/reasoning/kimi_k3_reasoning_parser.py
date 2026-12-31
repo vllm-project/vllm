@@ -185,6 +185,7 @@ class KimiK3ReasoningParser(ReasoningParser):
         self._exit_kind = -1
         self.content_started = not self._thinking_enabled
         self._emitted_content_len = 0
+        self._response_opened = False
 
     def _first_think_exit(
         self, token_ids: Sequence[int], start: int = 0
@@ -686,13 +687,20 @@ class KimiK3ReasoningParser(ReasoningParser):
         Works from accumulated text (`previous_text` / `current_text`
         already contain only post-reasoning content).
         """
+        if not previous_text:
+            self._emitted_content_len = 0
+            self._response_opened = False
+        if (
+            not self._response_opened
+            and self._response_open_re.search(current_text) is not None
+        ):
+            self._response_opened = True
+            self._emitted_content_len = 0
         current_safe = self._content_ready_to_emit(
             current_text,
             finished=finished,
             preserve_trailing=preserve_trailing,
         )
-        if not previous_text:
-            self._emitted_content_len = 0
         if len(current_safe) <= self._emitted_content_len:
             return None
         delta = current_safe[self._emitted_content_len :]
