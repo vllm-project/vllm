@@ -1067,7 +1067,13 @@ class CompilationConfig:
     def validate_cudagraph_mode_before(cls, value: Any) -> Any:
         """Enable parsing of the `cudagraph_mode` enum type from string."""
         if isinstance(value, str):
-            return CUDAGraphMode[value.upper()]
+            mode_name = value.upper()
+            if mode_name not in CUDAGraphMode.__members__:
+                raise ValueError(
+                    f"Invalid cudagraph mode: {value}. "
+                    f"Valid modes are: {', '.join(CUDAGraphMode.__members__.keys())}"
+                )
+            return CUDAGraphMode[mode_name]
         return value
 
     @field_validator("pass_config", mode="before")

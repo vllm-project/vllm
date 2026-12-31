@@ -8,12 +8,13 @@ from dataclasses import replace
 from typing import Annotated, Literal
 
 import pytest
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
     CompilationConfig,
+    CUDAGraphMode,
     LoggingConfig,
     ModelConfig,
     config,
@@ -1297,3 +1298,18 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     tokens, seqs = EngineArgs.get_batch_defaults(1)
     assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
+
+
+@pytest.mark.parametrize("invalid_mode", ["invalid", "NONE ", ""])
+def test_invalid_cudagraph_mode_reports_valid_modes(invalid_mode: str):
+    """Unknown cudagraph_mode names should raise a descriptive validation
+    error listing the supported modes, not a bare KeyError."""
+    with pytest.raises(ValidationError, match="Invalid cudagraph mode") as exc_info:
+        CompilationConfig(cudagraph_mode=invalid_mode)
+    message = str(exc_info.value)
+    assert "cudagraph_mode" in message
+    for mode_name in CUDAGraphMode.__members__:
+        assert mode_name in message
+
+    with pytest.raises(ValidationError, match="Invalid cudagraph mode"):
+        EngineArgs(compilation_config={"cudagraph_mode": invalid_mode})
