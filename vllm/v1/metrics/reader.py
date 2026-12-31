@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 
-from prometheus_client import REGISTRY
+from prometheus_client import REGISTRY, CollectorRegistry
 from prometheus_client import Metric as PromMetric
 from prometheus_client.samples import Sample
 
@@ -74,7 +74,7 @@ class Histogram(Metric):
     buckets: dict[str, int]
 
 
-def get_metrics_snapshot() -> list[Metric]:
+def get_metrics_snapshot(*, registry: CollectorRegistry | None = None) -> list[Metric]:
     """An API for accessing in-memory Prometheus metrics.
 
     Example:
@@ -92,7 +92,9 @@ def get_metrics_snapshot() -> list[Metric]:
 
     """
     collected: list[Metric] = []
-    for metric in REGISTRY.collect():
+    if registry is None:
+        registry = REGISTRY
+    for metric in registry.collect():
         if not metric.name.startswith("vllm:"):
             continue
         if metric.type == "gauge":

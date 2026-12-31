@@ -87,6 +87,7 @@ from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
+    PlaceholderRange,
 )
 from vllm.multimodal.parse import (
     DictEmbeddingItems,
@@ -1473,6 +1474,8 @@ class CohereCompassForConditionalGeneration(
         multimodal_embeddings: MultiModalEmbeddings,
         mrope_positions: torch.LongTensor,
         num_computed_tokens: int,
+        *,
+        multimodal_ranges: Sequence[PlaceholderRange] | None = None,
     ) -> tuple[MultiModalEmbeddings, torch.Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -1488,6 +1491,7 @@ class CohereCompassForConditionalGeneration(
             mrope_positions: Existing mrope positions (3, N) for entire
                 sequence
             num_computed_tokens: A number of computed tokens so far.
+            multimodal_ranges: Unused. Media boundaries are inferred from input IDs.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,
@@ -1600,25 +1604,17 @@ class CohereCompassForConditionalGeneration(
         is_multimodal = _require_is_multimodal(is_multimodal)
 
         if self.use_deepstack:
-            (
-                deepstack_input_embeds,
+            multimodal_embeddings = self._merge_deepstack_embeds(
+                inputs_embeds.size(0),
                 multimodal_embeddings,
-            ) = self._compute_deepstack_embeds(
-                inputs_embeds=inputs_embeds,
-                multimodal_embeddings=multimodal_embeddings,
-                is_multimodal=is_multimodal,
+                is_multimodal,
             )
-        else:
-            deepstack_input_embeds = None
 
         inputs_embeds = _merge_multimodal_embeddings(
             inputs_embeds=inputs_embeds,
             multimodal_embeddings=multimodal_embeddings,
             is_multimodal=is_multimodal,
         )
-
-        if deepstack_input_embeds is not None:
-            self._set_deepstack_input_embeds(deepstack_input_embeds)
 
         return inputs_embeds
 

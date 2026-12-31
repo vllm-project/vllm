@@ -845,6 +845,7 @@ fn usage_chunk(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use futures::{StreamExt as _, stream};
@@ -926,7 +927,7 @@ mod tests {
 
     #[test]
     fn final_chunk_rejects_error_finish_reason() {
-        assert!(final_chunk(&stream_envelope(), FinishReason::Error(None), None, None).is_err());
+        final_chunk(&stream_envelope(), FinishReason::Error(None), None, None).unwrap_err();
     }
 
     #[tokio::test]
@@ -1944,6 +1945,7 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: b'H'.into(),
                     first_token: "H".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob::from_text(b'i'.into(), "i", -1.0, 1)],
                     }],
@@ -2016,6 +2018,7 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: b'H'.into(),
                     first_token: "H".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob::from_text(b'i'.into(), "i", -1.0, 1)],
                     }],
@@ -2139,6 +2142,7 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: b'H'.into(),
                     first_token: "H".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob::from_text(b'i'.into(), "i", -1.0, 1)],
                     }],
@@ -2169,7 +2173,7 @@ mod tests {
         )
         .await
         .expect_err("generated tokens without logprobs");
-        assert!(matches!(error, ApiError::ServerError { .. }), "{error:?}");
+        assert_matches!(error, ApiError::ServerError { .. }, "{error:?}");
     }
 
     #[tokio::test]
@@ -2217,7 +2221,7 @@ mod tests {
             Ok(CompletionSseChunk::Chunk(chunk)) => assert_eq!(chunk.choices[0].text, "Hello"),
             other => panic!("expected the earlier text chunk, got {other:?}"),
         }
-        assert!(matches!(&chunks[1], Err(ApiError::ServerError { .. })));
+        assert_matches!(&chunks[1], Err(ApiError::ServerError { .. }));
     }
 
     #[tokio::test]
@@ -2229,6 +2233,7 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 1,
                     first_token: "he".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob::from_text(2, "llo", -0.2, 1)],
                     }],

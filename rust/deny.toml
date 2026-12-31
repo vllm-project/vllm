@@ -12,4 +12,20 @@ deny = [
     { name = "s2n-tls-sys" },
     { name = "boring" },
     { name = "boring-sys" },
+    # Crypto primitives
+    # Use OpenSSL, so that its provider policy (e.g. FIPS) covers them.
+    { name = "sha2", wrappers = ["async-openai"] }, # dev-dependency only
+    { name = "hmac", wrappers = ["async-openai"] }, # dev-dependency only
+    { name = "md5" },
+    # The default multimodal hasher. Do not use it elsewhere.
+    { name = "blake3", wrappers = ["llm-multimodal"] },
+    # Trait crates that cover the other RustCrypto implementations.
+    { name = "digest", wrappers = ["sha2", "hmac"] },
+    { name = "aead" },
+    { name = "cipher" },
+    { name = "signature" },
+    # Versions held back because they break behavior in use. Remove an entry once
+    # its reason no longer applies.
+    { crate = "unicode-segmentation:>=1.14", reason = "Unicode 18 grapheme boundaries tokenize real Hindi and Bengali text differently from Python `tokenizers` on XLM-R tokenizers such as BAAI/bge-m3" },
+    { crate = "h2:>=0.4.16", reason = "one slow reader closes the gRPC connection that all remote generation requests share. Needs a release with hyperium/h2#1016 and per-request buffering in `GrpcLlm`. Holds back the fix for RUSTSEC-2026-0258" },
 ]
