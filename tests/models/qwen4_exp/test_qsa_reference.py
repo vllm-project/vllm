@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import SpeculativeConfig, VllmConfig
+from vllm.config import KVTransferConfig, SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -21,12 +21,15 @@ from vllm.models.qwen4_exp.nvidia import (
     model as _qwen4_exp_model,  # noqa: F401
 )
 from vllm.models.qwen4_exp.nvidia import qsa_hisparse, qsa_indexer
+from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
 from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
+from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSABackend
 from vllm.platforms import current_platform
+from vllm.platforms.interface import Platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -41,6 +44,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 from vllm.v1.worker.utils import clear_layer_kv_caches
 
+from ...config_utils import create_test_vllm_config
 from ...utils import create_new_process_for_each_test
 
 requires_qsa_kernels = pytest.mark.skipif(
@@ -245,12 +249,13 @@ def test_qsa_kv_cache_spec_ignores_language_model_only(
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("gdn_layers", [1, 0])
 def test_qsa_raw_key_rings_ride_in_a_gdn_state_group(
-    tmp_path, vllm_runner, enable_pickle
+    tmp_path, vllm_runner, enable_pickle, gdn_layers
 ):
     """The raw-key rings of the target and MTP layers share one state in a GDN
     state group, not a KV cache block per request, through prefix-cached MTP
-    decoding."""
+    decoding. A rank without GDN layers maps them too."""
     from transformers import Qwen4ExpTextConfig
 
     from vllm import SamplingParams
@@ -259,8 +264,8 @@ def test_qsa_raw_key_rings_ride_in_a_gdn_state_group(
         **_TINY_QSA_TEXT_CONFIG,
         architectures=["Qwen4ExpForCausalLM"],
         vocab_size=128,
-        num_hidden_layers=2,
-        layer_types=["linear_attention", "indexed_attention"],
+        num_hidden_layers=gdn_layers + 1,
+        layer_types=["linear_attention"] * gdn_layers + ["indexed_attention"],
         linear_num_key_heads=2,
         linear_num_value_heads=4,
         output_gate_type="sigmoid",
@@ -294,19 +299,31 @@ def test_qsa_raw_key_rings_ride_in_a_gdn_state_group(
             ]
         )
         assert "CircularBufferManager" not in [manager for manager, _ in groups]
-        ((manager, shapes),) = [
-            (manager, shapes)
+        ((manager, layers, shapes),) = [
+            (manager, list(specs), shapes)
             for manager, specs in groups
             for name, shapes in specs.items()
             if name.endswith(".rings")
         ]
         assert manager == "MambaManager"
+        assert ("model.layers.0.linear_attn" in layers) == bool(gdn_layers)
         # One ring per QSA layer: the target's and the MTP layer's.
         assert tuple(shapes[0][:2]) == (2, 8)
+
+        @torch.inference_mode()
+        def forget_ring_blocks(worker):
+            worker.model_runner.model_state.qsa_rings.block_table.zero_()
+
+        runner.llm.collective_rpc(forget_ring_blocks)
         outputs = runner.llm.generate(
             [{"prompt_token_ids": [1 + i % 127 for i in range(300)]}] * 2,
             SamplingParams(temperature=0, max_tokens=40, ignore_eos=True),
         )
+        assert runner.llm.collective_rpc(
+            lambda worker: (
+                worker.model_runner.model_state.qsa_rings.block_table.any().item()
+            )
+        ) == [True]
     assert [len(output.outputs[0].token_ids) for output in outputs] == [40, 40]
 
 
@@ -1434,6 +1451,76 @@ def test_qsa_ring_capacity_covers_one_speculative_step(
         )
     raw = _qsa_key_cache(block_size=48, compress_ratio=compress_ratio)
     assert raw.get_kv_cache_config(default_vllm_config).spec.block_size == expected
+
+
+def _tiny_qsa_vllm_config(**kwargs) -> VllmConfig:
+    from transformers import Qwen4ExpTextConfig
+
+    # With 32-dim linear-attention heads, the PLE state is larger than GDN's.
+    return create_test_vllm_config(
+        Qwen4ExpTextConfig(
+            **_TINY_QSA_TEXT_CONFIG,
+            architectures=["Qwen4ExpForCausalLM"],
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+        ),
+        model_config_kwargs={"dtype": "bfloat16"},
+        **kwargs,
+    )
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize(
+    ("num_spec", "num_layers"),
+    [
+        pytest.param(7, 1, id="ple-state-fills-the-page"),
+        pytest.param(4, 40, id="rings-are-the-largest-state"),
+    ],
+)
+def test_qsa_raw_key_rings_get_the_attention_page(
+    num_spec: int, num_layers: int
+) -> None:
+    """Only Mamba states of one page size share a cache group, so the block must
+    be sized for the rings too, and pad them even when it leaves the largest
+    state without padding."""
+    vllm_config = _tiny_qsa_vllm_config()
+    vllm_config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=num_spec
+    )
+    raws = [_qsa_key_cache(block_size=16, compress_ratio=4) for _ in range(num_layers)]
+    rings = qsa_common.QSARawKeyRings(raws, vllm_config)
+    Platform._align_hybrid_block_size(vllm_config, Qwen4ExpQSABackend)
+    # K and V of 2 heads x 64 dims in BF16.
+    attn_page = vllm_config.cache_config.block_size * 512
+    assert rings.get_kv_cache_spec(vllm_config).page_size_bytes == attn_page
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("enable_kv_checksum", [False, True])
+def test_qsa_raw_key_rings_stay_paged_with_kv_checksums(
+    enable_kv_checksum: bool,
+) -> None:
+    """A KV checksum covers a Mamba state whole, but the drafter writes its ring
+    after a P/D producer's checksum, so one state must not hold the rings."""
+    vllm_config = _tiny_qsa_vllm_config(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_producer",
+            enable_kv_checksum=enable_kv_checksum,
+        )
+    )
+    raw = qsa_common.QSARawKeyCache(
+        head_size=64,
+        dtype=torch.bfloat16,
+        cache_config=vllm_config.cache_config,
+        prefix="model.layers.0.raw_key_cache",
+        vllm_config=vllm_config,
+        compress_ratio=4,
+    )
+    Qwen4ExpModelState(vllm_config, torch.nn.Module(), None, torch.device("cuda"))
+    assert (raw.get_kv_cache_config(vllm_config) is not None) == enable_kv_checksum
 
 
 @requires_qsa_metadata_kernels

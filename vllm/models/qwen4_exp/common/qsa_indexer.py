@@ -1083,6 +1083,9 @@ class QSARawKeyRingsMetadataBuilder(AttentionMetadataBuilder[AttentionMetadata])
     """Builds nothing: the compressed-key caches' builders map the rings."""
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    # Declared so that the model state refreshes the state indices the rings are
+    # mapped with, even on a rank without other Mamba layers.
+    mamba_aligned_state_indices: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -1113,6 +1116,10 @@ class QSARawKeyRingsBackend(AttentionBackend):
 
     @classmethod
     def is_ssm(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         return True
 
 

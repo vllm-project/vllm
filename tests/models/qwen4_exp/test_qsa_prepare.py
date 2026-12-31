@@ -450,20 +450,32 @@ def test_qsa_fused_prepare_matches_unfused(
 
 
 @requires_qsa_kernels
-def test_qsa_prepare_ignores_a_ring_on_the_null_block():
-    """Every cache group shares the null block, so a ring there holds other
-    groups' data: cached positions read from it can index outside the RoPE
-    table. Both compression paths must read it as zeros."""
+@pytest.mark.parametrize(
+    ("ring_block", "stores_kv", "garbage_position"),
+    [
+        # In-range garbage, so that reading it changes the result, not faults.
+        pytest.param(0, True, 7, id="null-block"),
+        # Stores no result: only a fault can show that the garbage was read.
+        pytest.param(1, False, 1 << 40, id="batch-storing-no-kv"),
+    ],
+)
+def test_qsa_prepare_ignores_a_garbage_ring(ring_block, stores_kv, garbage_position):
+    """Every cache group shares the null block, and a dummy batch may name any
+    block, so a ring there holds other groups' data: cached positions read from
+    it can index outside the RoPE table. Both compression paths must read it as
+    zeros."""
     device = torch.device("cuda")
     # The group at positions 0-3 starts in the ring and ends in this step.
     logical_positions = torch.arange(2, 6, device=device)
     query_len = logical_positions.numel()
     query_start_loc = torch.tensor([0, query_len], dtype=torch.int32, device=device)
-    null_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    ring_table = torch.full((1, 1), ring_block, dtype=torch.int32, device=device)
     token_to_req = torch.zeros(query_len, dtype=torch.int32, device=device)
     compressed_slots = compressed_qsa_slot_mapping(
-        null_table + 1, token_to_req, logical_positions, COMP_PAGE, CR
+        torch.ones_like(ring_table), token_to_req, logical_positions, COMP_PAGE, CR
     )
+    if not stores_kv:
+        compressed_slots.fill_(-1)
     k_work = torch.tensor([[0, 0], [-1, -1]], dtype=torch.int32, device=device)
     projected_qk = torch.randn(
         query_len, (HQ + 1) * D, dtype=torch.bfloat16, device=device
@@ -493,7 +505,7 @@ def test_qsa_prepare_ignores_a_ring_on_the_null_block():
             torch.empty(query_len, HQ, D, dtype=torch.bfloat16, device=device),
             ring,
             torch.full_like(logical_positions, -1),
-            null_table,
+            ring_table,
             query_start_loc,
             logical_positions,
             compressed,
@@ -508,7 +520,7 @@ def test_qsa_prepare_ignores_a_ring_on_the_null_block():
             raw_keys.reshape(-1, 1, D),
             logical_positions.view(-1, 1, 1).expand(-1, 1, 3),
             ring[..., :D],
-            null_table,
+            ring_table,
             token_to_req,
             query_start_loc,
             logical_positions,
@@ -519,9 +531,8 @@ def test_qsa_prepare_ignores_a_ring_on_the_null_block():
         group_end = compressed_slots >= 0
         return compressed, pooled[group_end], first_positions[group_end]
 
-    # In-range garbage, so that reading it changes the result, not faults.
-    garbage = compress(ring_position=7, ring_key=3.0)
+    garbage = compress(ring_position=garbage_position, ring_key=3.0)
     zeros = compress(ring_position=0, ring_key=0.0)
-    assert zeros[0].any()
+    assert zeros[0].any() == stores_kv
     for actual, expected in zip(garbage, zeros):
         assert torch.equal(actual, expected)

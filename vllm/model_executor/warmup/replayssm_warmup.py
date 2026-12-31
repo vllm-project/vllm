@@ -157,7 +157,7 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
         ]
         if not mixers:
             continue
-        spec = group.kv_cache_specs[group.layer_names[0]]
+        spec = group.kv_cache_specs[mixers[0].prefix]
         assert isinstance(spec, MambaSpec)
         prefix_caching = is_mamba_prefix_caching_group(group)
         table = runner.block_tables.input_block_tables[group_id]

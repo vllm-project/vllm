@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.distributed.kv_transfer.kv_checksum.checksum import kv_checksum_enabled
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -37,9 +38,11 @@ class Qwen4ExpModelState(MambaHybridModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         # Built after the drafter is loaded and before the KV cache is planned.
         raw_caches = get_layers_from_vllm_config(vllm_config, QSARawKeyCache)
+        # A KV checksum covers a Mamba state whole, but the drafter writes its ring
+        # after a producer's checksum and short prompts leave rows unwritten.
         self.qsa_rings = (
             QSARawKeyRings(list(raw_caches.values()), vllm_config)
-            if raw_caches
+            if raw_caches and not kv_checksum_enabled(vllm_config)
             else None
         )
         config = self.model_config.hf_text_config

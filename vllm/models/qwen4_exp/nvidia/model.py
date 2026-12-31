@@ -10,7 +10,7 @@ from torch import nn
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -94,6 +94,7 @@ from ..common.hyperconnection import (
     is_hc_sequence_parallel_enabled,
     resolve_aux_hidden_state_source,
 )
+from ..common.qsa_indexer import QSARawKeyRings
 from .hyperconnection import (
     BlockOutput,
     GatedResidual,
@@ -1048,11 +1049,13 @@ class Qwen4ExpForCausalLM(
     def get_mamba_specs_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[MambaSpec, ...]:
-        """Return all MambaSpecs for this model (GDN layers + PLE layer).
+        """Return all MambaSpecs for this model (GDN layers + PLE layer, and the
+        QSA raw-key rings of a loaded model).
 
         The PLE layer uses a separate short_conv MambaSpec whose page_size_bytes
         may exceed the GDN spec; callers should take the maximum.
         """
+        rings = get_layers_from_vllm_config(vllm_config, QSARawKeyRings)
         return (
             MambaSpec(
                 shapes=cls.get_gdn_mamba_state_shape_from_config(vllm_config),
@@ -1064,6 +1067,15 @@ class Qwen4ExpForCausalLM(
                 dtypes=cls.get_ple_mamba_state_dtype_from_config(vllm_config),
                 block_size=-1,
                 tp_replicated=True,
+            ),
+            *(
+                MambaSpec(
+                    shapes=state.get_state_shape(),
+                    dtypes=state.get_state_dtype(),
+                    block_size=-1,
+                    tp_replicated=True,
+                )
+                for state in rings.values()
             ),
         )
 
