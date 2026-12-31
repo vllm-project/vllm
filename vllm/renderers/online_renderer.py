@@ -967,6 +967,8 @@ class OnlineRenderer:
                 parser.always_adjust_request
                 or parser.reasoning_parser_cls is not None
                 or request.tool_choice != "none"
+                # Needed even for "none": it keeps the framing this parser strips.
+                or (tool_parser is not None and tool_parser.parses_content)
                 or is_mistral_grammar_eligible
             ):
                 request_parser = self.make_parser(

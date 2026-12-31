@@ -465,3 +465,26 @@ def test_tool_choice_none_strips_message_framing():
 
     assert content == "Checking."
     assert not calls
+
+
+def test_auto_tool_choice_without_a_call_strips_message_framing():
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "Why is the sky blue?"}],
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        tool_choice="auto",
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="muse_glimmer",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    raw = (
+        "to=self<|message|>Just answer.<|eom|>"
+        "<|start|>assistant to=user<|message|>Scattering."
+    )
+
+    _, content, calls = parser_cls(object()).parse(raw, request, enable_auto_tools=True)
+
+    assert content == "Scattering."
+    assert not calls
