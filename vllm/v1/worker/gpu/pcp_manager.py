@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -25,8 +25,11 @@ from vllm.v1.worker.gpu.input_batch import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+    from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
     from vllm.v1.worker.utils import AttentionGroup
 
@@ -61,6 +64,50 @@ class PCPGlobalBatch:
     attn_groups: PCPAttentionGroups
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
+
+    def prepare_attn(
+        self,
+        state: "DefaultModelState",
+        local_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list["AttentionGroup"]],
+        kv_cache_config: "KVCacheConfig",
+        for_capture: bool,
+        ubatch_idx: int,
+        model_specific_attn_metadata: "ModelSpecificAttnMetadata | None" = None,
+    ) -> dict[str, Any]:
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+        groups = self.attn_groups.for_batch(attn_groups)
+        # Only the original requests may update recurrent state.
+        local = DefaultModelState.prepare_attn_for_batch(
+            state,
+            local_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            groups.local_groups,
+            kv_cache_config,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+            pcp_layout=self.layout,
+        )
+        metadata = state.prepare_attn_for_batch(
+            self.batch,
+            cudagraph_mode,
+            self.block_tables,
+            self.slot_mappings,
+            groups.global_groups,
+            kv_cache_config,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=model_specific_attn_metadata,
+            pcp_layout=self.layout,
+        )
+        metadata.update(local)
+        return metadata
 
 
 @dataclass(frozen=True, slots=True)
