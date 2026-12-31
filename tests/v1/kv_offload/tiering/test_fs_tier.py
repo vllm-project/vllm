@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -90,7 +91,9 @@ def _make_offloading_spec(
         extra_config={},
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test-model", dtype="float32"),
-        cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+        cache=OffloadingCacheConfig(
+            tokens_per_hash=16, blocks_per_chunk=1, hash_algo=TEST_HASH_ALGO
+        ),
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=world_size,
@@ -872,6 +875,63 @@ def test_finished_at_is_each_jobs_last_task():
         gate.set()
         pool.shutdown(wait=True)
     assert finished[2].finished_at < gate_opened_at < finished[1].finished_at
+
+
+@pytest.mark.parametrize(
+    ("n_read_threads", "n_write_threads"),
+    [(0, 0), (-1, 2), (2, -1), (1.5, 2), (2, True)],
+)
+def test_fs_tier_rejects_invalid_thread_counts(
+    tmp_path, n_read_threads, n_write_threads
+):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    mock_view = memoryview(tensor.numpy())
+    with pytest.raises(
+        ValueError,
+        match=f"n_read_threads={n_read_threads}, n_write_threads={n_write_threads}",
+    ):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(mock_view),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=n_read_threads,
+            n_write_threads=n_write_threads,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("root_dir", "message"),
+    [
+        (None, "root_dir must be specified"),
+        ("", "root_dir must be specified"),
+        (True, "root_dir must be a path, got True"),
+        (False, "root_dir must be a path, got False"),
+        (0, "root_dir must be a path, got 0"),
+        (123, "root_dir must be a path, got 123"),
+        ([], r"root_dir must be a path, got \[\]"),
+        (
+            np.array(["a", "b"]),
+            r"root_dir must be a path, got array\(\['a', 'b'\], dtype='<U1'\)",
+        ),
+        ("/tmp/kv\x00x", r"root_dir must be a path, got '/tmp/kv\\x00x'"),
+    ],
+)
+def test_fs_tier_rejects_invalid_root_dir(monkeypatch, root_dir, message):
+    monkeypatch.setattr(
+        os,
+        "makedirs",
+        MagicMock(side_effect=AssertionError("should not create directories")),
+    )
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match=message):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=root_dir,
+        )
 
 
 def test_batch_lookup_c_extension(tmp_path):
