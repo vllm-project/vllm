@@ -29,14 +29,14 @@ def _read_half(cache, scale_ptr, row, cols, valid, V: tl.constexpr, FP8: tl.cons
             .to(tl.float8e4nv, bitcast=True)
             .to(tl.float32)
         )
-        scale = tl.load(
-            scale_ptr.to(tl.pointer_type(tl.float32))
-            + row[:, None] // 4
-            + (2 * _D) // 4
-            + (part + cols[None, :]) // _GROUP,
-            valid[:, None],
-            0.0,
-        )
+        # Each K or V row has two 128-element groups. Load one scale per
+        # group and row, then broadcast it across the matching columns.
+        tl.static_assert(_D == 2 * _GROUP)
+        base = scale_ptr.to(tl.pointer_type(tl.float32)) + row // 4
+        base += (2 * _D) // 4 + part // _GROUP
+        lo = tl.load(base, valid, 0.0)
+        hi = tl.load(base + 1, valid, 0.0)
+        scale = tl.where(cols[None, :] < _GROUP, lo[:, None], hi[:, None])
         result = (x * scale).to(tl.bfloat16)
     else:
         result = tl.load(addr, valid[:, None], 0)

@@ -117,6 +117,34 @@ def test_sparse_mqa_packed_rows(heads: int, splits: int, fp8: bool):
     assert torch.isneginf(maxima[2]).all()
 
 
+def test_fp8_sparse_mqa_distinct_group_scales():
+    # Use four different powers of two. Swapping the two K scales changes
+    # the score, and swapping either V group changes the decoded output.
+    device = current_platform.device_type
+    q = torch.ones((1, 16, 256), device=device, dtype=torch.bfloat16)
+    q[..., 128:] = 2
+    k = torch.full((1, 256), 0.125, device=device, dtype=q.dtype)
+    k[:, 128:] = 0.25
+    v = k * 4
+    cache = torch.zeros((1, 64, FP8_ROW_BYTES), device=device, dtype=torch.uint8)
+    slot = torch.tensor([7], device=device)
+    write_fp8_rows(k, v, cache, slot)
+    out, maximum, lse = triton_sparse_mqa_fp8_fwd(
+        q,
+        cache.view(-1, 1, FP8_ROW_BYTES),
+        slot.int().view(1, 1, 1),
+        256**-0.5,
+        num_splits=1,
+    )
+
+    # One key gives a probability of one and a score of
+    # 128 * (0.125 + 2 * 0.25) / sqrt(256) = 5.
+    torch.testing.assert_close(out, v.expand_as(q), rtol=0, atol=0)
+    expected = torch.full_like(maximum, 5)
+    torch.testing.assert_close(maximum, expected, rtol=0, atol=0)
+    torch.testing.assert_close(lse, expected, rtol=0, atol=0)
+
+
 def test_fp8_indexer_block_flat_q_weight_scale_and_padding():
     torch.manual_seed(12)
     q = torch.randn((3, 8, 128), device="cuda", dtype=torch.bfloat16)
