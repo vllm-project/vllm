@@ -1822,3 +1822,58 @@ def test_gemma4_large_head_and_swa_attention(
         torch.testing.assert_close(
             output.float(), ref_output.float(), atol=2e-2, rtol=2e-2
         )
+
+
+@pytest.mark.parametrize(
+    "query_len,prefix_len,page_size",
+    [
+        (511, 0, 16),
+        (512, 65, 16),
+        (964, 127, 32),
+        (2048, 0, 16),
+        (512, 63, 64),
+        (964, 129, 64),
+        (2001, 0, 64),
+    ],
+)
+@torch.inference_mode()
+def test_fp16_single_sequence_gqa_prefill(query_len, prefix_len, page_size):
+    if not current_platform.is_cuda():
+        pytest.skip("CUDA prefill launch policy")
+    set_random_seed(0)
+    kv_len = query_len + prefix_len
+    num_pages = (kv_len + page_size - 1) // page_size
+    with torch.device("cuda"):
+        q = torch.randn(query_len, 14, 64, dtype=torch.float16)
+        k = torch.randn(num_pages, page_size, 2, 64, dtype=torch.float16)
+        v = torch.randn_like(k)
+        out = torch.empty_like(q)
+        table = torch.randperm(num_pages, dtype=torch.int32).unsqueeze(0)
+        unified_attention(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            cu_seqlens_q=torch.tensor([0, query_len], dtype=torch.int32),
+            max_seqlen_q=query_len,
+            seqused_k=torch.tensor([kv_len], dtype=torch.int32),
+            max_seqlen_k=kv_len,
+            softmax_scale=64**-0.5,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=table,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+        )
+        reference = ref_paged_attn(
+            q.float(),
+            k.float(),
+            v.float(),
+            [query_len],
+            [kv_len],
+            table,
+            64**-0.5,
+        )
+    torch.testing.assert_close(out.float(), reference, atol=2e-3, rtol=1e-2)

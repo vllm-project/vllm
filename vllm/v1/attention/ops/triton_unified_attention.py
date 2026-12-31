@@ -1701,6 +1701,35 @@ def unified_attention(
     ):
         launch_num_stages = 2
         launch_kwargs["maxnreg"] = 168
+    # Turing FP16, single-sequence GQA prefill: fewer warps reduce registers
+    # allocated per CTA for the small head-size tile.
+    if (
+        launch_num_warps is None
+        and not use_3d
+        and not is_batch_invariant
+        and num_seqs == 1
+        and 512 <= max_seqlen_q <= 2048
+        and (num_query_heads, num_kv_heads, head_size) == (14, 2, 64)
+        and (BLOCK_M, TILE_SIZE_PREFILL) == (16, 32)
+        and block_size in (16, 32, 64)
+        and q.dtype == k.dtype == v.dtype == out.dtype == torch.float16
+        and use_causal
+        and not use_per_seq_causal
+        and window_size == (-1, -1)
+        and softcap == 0
+        and alibi_slopes is None
+        and qq_bias is None
+        and sinks is None
+        and mm_prefix_range is None
+        and rswa_window is None
+        and kv_quant_mode == KVQuantMode.NONE
+        and output_scale is None
+        and chunk_lookback == -1
+        and not use_td
+        and current_platform.is_cuda()
+        and current_platform.get_device_capability(dev_idx) == (7, 5)
+    ):
+        launch_num_warps = 2
     if launch_num_warps is not None:
         launch_kwargs["num_warps"] = launch_num_warps
     if launch_num_stages is not None:
