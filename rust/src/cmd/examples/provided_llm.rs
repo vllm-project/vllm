@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use vllm_cmd::{ListenerArgs, ServerArgs, build_runtime, raise_nofile_limit, shutdown_signal};
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
-    GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, WeightVersions,
+    GenerateRequest, GenerationTask, Llm, LlmInfo, MmInputFormat, NotReady, WeightVersions,
 };
 use vllm_server::{LlmSource, ModelRegistry, Server, ServerConfig};
 use vllm_text::TextBackend as _;
@@ -105,7 +105,7 @@ impl ExampleLlm {
         Ok(Self {
             info: LlmInfo {
                 max_model_len: 32768,
-                model_dtype: None,
+                mm_input_format: MmInputFormat::Images,
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
                 is_kv_consumer: false,

@@ -159,7 +159,7 @@ and child ``i > 0`` appends ``#i``, so no child key equals another router id.
 Child 0 keeps the plain key, so it still pairs with a P that ran ``n = 1``.
 Every D child ``i > 0`` needs a P child ``i``, so the router must send the same
 ``n`` to both; otherwise those D children wait like any unpaired registration.
-``NIXL_CONNECTOR_VERSION`` 21 marks this rule, so the compatibility check
+``NIXL_CONNECTOR_VERSION`` 22 marks this rule, so the compatibility check
 refuses P and D on older versions.
 With ``enforce_handshake_compat`` off that check is skipped, and push mode
 does not support mixed versions.
