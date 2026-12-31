@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import flydsl.compiler as flyc
@@ -10,40 +11,43 @@ import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 
-from ...types import GROUP as GROUP
-from ..types import PersistentPanelConfig
-from .panel_ops import (
-    _at,
-    _base,
+from ..buffer_ops import (
     _buf_load_i32,
     _buf_load_v4,
     _buf_rsrc,
     _buf_store_v4,
-    _extra_smem_bytes,
-    _f32,
+    _load_v4_list,
+    _save_v4_list,
+    _select_f16_from_word,
+)
+from ..common import (
+    GROUP,
+    _accumulate_segment,
+    _at,
+    _at_segment_end,
+    _base,
     _fma,
     _gep,
     _lds_barrier,
     _load,
-    _load_v4_list,
-    _min_u32,
+    _min,
+    _permlanex16_i32,
     _raw,
-    _run_panel,
-    _save_v4_list,
+    _run,
     _seg_parts_for_n,
     _segment_ends,
     _stream,
+    _strix_extra_smem,
     _ty,
     _uniform,
     _vec,
+)
+from ..types import PersistentPanelConfig
+from .common import (
+    _unpack_2words,
+    _wmma_iu8_wx,
     _zeros_v8_i32,
 )
-
-_PERMLANE_LO = 0x76543210
-
-_PERMLANE_HI = 0xFEDCBA98 - (1 << 32)
-
-_builders: dict[tuple, tuple[Callable, int]] = {}
 
 
 def _sbuf_load_v4(rsrc, byte_off):
@@ -52,43 +56,13 @@ def _sbuf_load_v4(rsrc, byte_off):
     return _buf_load_v4(rsrc, fx.Uint32(0), u, 0)
 
 
-def _permlanex16_i32(val):
-    return fx.rocdl.permlanex16(
-        _ty("i32"),
-        val,
-        val,
-        _raw(fx.Int32(_PERMLANE_LO)),
-        _raw(fx.Int32(_PERMLANE_HI)),
-        True,
-        False,
-    )
-
-
-def _wmma_iu8_wx(w_a, x_b, acc):
-    """GFX11 A/B-swapped 16x16x16 IU8 WMMA: unsigned A=W cols, signed B=X rows."""
-    return fx.rocdl.wmma_i32_16x16x16_iu8_(
-        _vec(8, "i32"), w_a, x_b, acc, sign_a=False, sign_b=True, clamp=False
-    )
-
-
-def _unpack_2words(w0, w1):
-    mask = fx.Uint32(0x0F0F0F0F)
-    u0, u1 = fx.Uint32(w0), fx.Uint32(w1)
-    out = llvm.mlir_undef(_vec(4, "i32"))
-    out = llvm.insertelement(out, _raw(u0 & mask), _raw(fx.Int32(0)))
-    out = llvm.insertelement(out, _raw((u0 >> 4) & mask), _raw(fx.Int32(1)))
-    out = llvm.insertelement(out, _raw(u1 & mask), _raw(fx.Int32(2)))
-    out = llvm.insertelement(out, _raw((u1 >> 4) & mask), _raw(fx.Int32(3)))
-    return out
-
-
 def _select_f16_from_v4pair(lo_v4, hi_v4, idx: int, odd):
     v = lo_v4 if idx < 4 else hi_v4
     slot = idx if idx < 4 else (idx - 4)
-    pair = llvm.bitcast(_vec(2, "f16"), _at(v, slot))
-    return _f32(llvm.select(odd, _at(pair, 1), _at(pair, 0)))
+    return _select_f16_from_word(_at(v, slot), odd)
 
 
+@functools.cache
 def _build_persistent_panel(
     k: int,
     waves_n: int,
@@ -104,10 +78,6 @@ def _build_persistent_panel(
       weight prefetch (`0` K-loop `vmcnt(0)`), TWO `s_buffer_load_b128` for
       scales/offsets (`0` `s_load_b256`), `<= 96` VGPRs (`16 w/SIMD`).
     """
-    key = ("persistent_panel", k, waves_n, seg_parts, w_hint)
-    if key in _builders:
-        return _builders[key]
-
     groups = k // GROUP
     ends = _segment_ends(seg_parts, groups)
     THREADS = 32 * waves_n
@@ -167,7 +137,7 @@ def _build_persistent_panel(
         wg_id = u32(fx.block_idx.x)
         base_p = np_u // nw_u
         rem_p = np_u % nw_u
-        extra_before = _min_u32(wg_id, rem_p)
+        extra_before = _min(wg_id, rem_p)
         p_start = wg_id * base_p + extra_before
         p_cnt = base_p + (wg_id < rem_p).select(u32(1), u32(0))
 
@@ -178,14 +148,14 @@ def _build_persistent_panel(
             cid = tid + u32(it * THREADS)
             xr = cid >> u32(4)
             xc = cid & u32(15)
-            src_r = _min_u32(xr, last_row)
+            src_r = _min(xr, last_row)
             x_voffs.append(src_r * u32(k) + xc * u32(16))
             swiz_c = xc ^ (xr & u32(15))
             x_lds_offs.append((xr * u32(16) + swiz_c) * u32(16))
 
-        sx_voff = _min_u32(sub, last_row) * u32(groups * 4)
+        sx_voff = _min(sub, last_row) * u32(groups * 4)
         xs_v = fx.Float32(
-            _load(_gep(xs_base, _min_u32(sub, last_row) * u32(4)), _ty("f32"), 4)
+            _load(_gep(xs_base, _min(sub, last_row) * u32(4)), _ty("f32"), 4)
         )
         w_voff = half * u32(512) + sub * u32(16)
 
@@ -226,8 +196,8 @@ def _build_persistent_panel(
             return ws_lo, ws_hi, of_lo, of_hi
 
         def run_group_step(w_soff_base, f_byte_base, g_u, lds_slot: int, part, total):
-            g_nxt1 = _min_u32(g_u + u32(1), g_last)
-            g_nxt2 = _min_u32(g_u + u32(2), g_last)
+            g_nxt1 = _min(g_u + u32(1), g_last)
+            g_nxt2 = _min(g_u + u32(2), g_last)
             w_cur = _load_v4_list(w_q, 0, 4)
             x_pend = _load_v4_list(x_q, 0, X_ITERS)
             ws_lo, ws_hi, of_lo, of_hi = fetch_f(f_byte_base, g_u)
@@ -282,20 +252,10 @@ def _build_persistent_panel(
                 part[v] = _fma(w_sc, _fma(z_of, sx_f, dot_f), fx.Float32(part[v]))
 
             if const_expr(len(ends) > 1):
-                if g_u == u32(ends[0]):
-                    for cell in range_constexpr(8):
-                        total[cell] = fx.Float32(part[cell])
-                        part[cell] = fx.Float32(0.0)
-                else:
-                    is_end = g_u == u32(ends[1])
-                    for e_i in range_constexpr(2, len(ends)):
-                        is_end = is_end | (g_u == u32(ends[e_i]))
-                    if is_end:
-                        for cell in range_constexpr(8):
-                            total[cell] = fx.Float32(total[cell]) + fx.Float32(
-                                part[cell]
-                            )
-                            part[cell] = fx.Float32(0.0)
+                if g_u == ends[0]:
+                    _accumulate_segment(part, total, None, 0, 8, first=True)
+                elif _at_segment_end(g_u, ends[1:]):
+                    _accumulate_segment(part, total, None, 0, 8, first=False)
 
             fx.rocdl.sched_barrier(0)
             commit_x((lds_slot ^ 1) * X_BUF_BYTES, x_pend)
@@ -309,7 +269,7 @@ def _build_persistent_panel(
             panel = p_start + u32(_raw(p_i))
             raw_t16 = panel * u32(waves_n) + wave_n
             tile_ok = raw_t16 < max_tiles16
-            tile16 = _min_u32(raw_t16, max_tiles16 - u32(1))
+            tile16 = _min(raw_t16, max_tiles16 - u32(1))
             strip32 = tile16 >> u32(1)
             sub16 = tile16 & u32(1)
 
@@ -322,7 +282,7 @@ def _build_persistent_panel(
             # Prologue: g=0 into LDS[0] + w_q, g=1 into x_q.
             x0 = fetch_x(u32(0))
             w0 = fetch_w(w_soff_base, u32(0))
-            g1 = _min_u32(u32(1), g_last)
+            g1 = _min(u32(1), g_last)
             x1 = fetch_x(g1)
             fx.rocdl.sched_barrier(0)
             commit_x(0, x0)
@@ -391,7 +351,6 @@ def _build_persistent_panel(
             stream=stream,
         )
 
-    _builders[key] = (_launch_w4a8_persistent_panel, LDS_BYTES)
     return _launch_w4a8_persistent_panel, LDS_BYTES
 
 
@@ -404,7 +363,6 @@ def w4a8_persistent_panel(
     off: torch.Tensor,
     *,
     config: PersistentPanelConfig,
-    lds_cap_kb: int | None = None,
 ) -> torch.Tensor:
     """Stream N panels across persistent workgroups on gfx11."""
     (m, k), n = qx.shape, ws.shape[0]
@@ -414,30 +372,22 @@ def w4a8_persistent_panel(
 
     cfg = config
     seg_parts = _seg_parts_for_n(n)
-    arch = qx.device
-
-    if isinstance(cfg, PersistentPanelConfig):
-        assert m <= 16, f"PersistentPanelConfig requires M <= 16, got {m}"
-        launch, static_lds = _build_persistent_panel(
-            k, cfg.waves_n, seg_parts, cfg.w_hint
-        )
-        n_panels = (n + cfg.bn - 1) // cfg.bn
-        num_wgs = min(n_panels, cfg.persistent_wgs)
-        cap = cfg.lds_cap_kb if lds_cap_kb is None else int(lds_cap_kb)
-        extra_smem = _extra_smem_bytes(static_lds, cap)
-        key = ("persistent_panel", arch, k, cfg.waves_n, seg_parts, cfg.w_hint)
-        _run_panel(
-            key,
-            launch,
-            (
-                qx.reshape(-1).view(torch.int32),
-                xs.reshape(-1),
-                sx.reshape(-1),
-                qw.reshape(-1).view(torch.int32),
-                ws.reshape(-1).view(torch.int32),
-                off.reshape(-1).view(torch.int32),
-                y.reshape(-1),
-            ),
-            (int(m), int(n), int(n_panels), int(num_wgs), int(extra_smem), _stream(qx)),
-        )
-        return y
+    assert m <= 16, f"PersistentPanelConfig requires M <= 16, got {m}"
+    launch, static_lds = _build_persistent_panel(k, cfg.waves_n, seg_parts, cfg.w_hint)
+    n_panels = (n + cfg.bn - 1) // cfg.bn
+    num_wgs = min(n_panels, cfg.persistent_wgs)
+    extra_smem = _strix_extra_smem(static_lds, cfg.lds_cap_kb)
+    _run(
+        launch,
+        (
+            qx.reshape(-1).view(torch.int32),
+            xs.reshape(-1),
+            sx.reshape(-1),
+            qw.reshape(-1).view(torch.int32),
+            ws.reshape(-1).view(torch.int32),
+            off.reshape(-1).view(torch.int32),
+            y.reshape(-1),
+        ),
+        (int(m), int(n), int(n_panels), int(num_wgs), int(extra_smem), _stream(qx)),
+    )
+    return y

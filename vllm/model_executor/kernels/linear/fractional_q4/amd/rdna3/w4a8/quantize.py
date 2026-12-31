@@ -176,5 +176,5 @@ def act_quant(x, gate=None, sigmoid=None, *, peak=None):
         x if sigmoid is None else sigmoid,
         xs if peak is None else peak.view(-1),
     )
-    _run("act_quant", _launch_act_quant, tensors, range(7), args, {})
+    _run(_launch_act_quant, tensors, args, runtime=1)
     return qx, xs, sx

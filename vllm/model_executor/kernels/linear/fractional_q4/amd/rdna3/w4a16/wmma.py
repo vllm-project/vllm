@@ -10,73 +10,51 @@ import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 
-from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
-
-from ..types import W4A16WmmaConfig
-from .common import (
-    _CODE_BYTES,
-    GROUP,
-    _at,
-    _base,
+from ..buffer_ops import (
     _buf_load_v4,
     _buf_ptr,
     _buf_rsrc,
-    _fma,
-    _gep32,
-    _lds_barrier,
-    _load_v4,
-    _load_x_bf16_v4_64,
-    _min_u32,
-    _pack_two_v4_to_v16i16,
-    _raw,
-    _save_v4,
-    _seg_parts_for_n,
-    _segment_ends,
+    _buf_store_v4,
+    _load_v4_list,
+    _save_v4_list,
     _select_f16_from_word,
     _sload_f_pair,
-    _store_y_bf16_v4_64,
+)
+from ..common import (
+    GROUP,
+    _accumulate_segment,
+    _at,
+    _at_segment_end,
+    _base,
+    _fma,
+    _gep,
+    _lds_barrier,
+    _min,
+    _permlanex16_i32,
+    _raw,
+    _run,
+    _seg_parts_for_n,
+    _segment_ends,
+    _stream,
     _strix_extra_smem,
-    _sum8_bf16_v4,
     _ty,
+    _uniform,
     _uniform_i32,
-    _uniform_u32,
-    _unpack_2words_v16i16,
     _vec,
+)
+from ..types import W4A16WmmaConfig
+from .common import (
+    _CODE_BYTES,
+    _load_x_bf16_v4,
+    _load_x_bf16_v4_64,
+    _pack_two_v4_to_v16i16,
+    _store_y_bf16_v4_64,
+    _sum8_bf16_v4,
+    _unpack_2words_v16i16,
     _wmma_bf16_wx,
     _wmma_tensors,
     _zeros_v8_f32,
 )
-
-_PERMLANE_LO = 0x76543210
-
-_PERMLANE_HI = 0xFEDCBA98 - (1 << 32)
-
-
-def _buf_store_v4(vec4, rsrc, voffset, soffset):
-    llvm.call_intrinsic(
-        None,
-        "llvm.amdgcn.raw.ptr.buffer.store.v4i32",
-        [vec4, rsrc, _raw(voffset), _raw(soffset), _raw(fx.Int32(0))],
-        [],
-        [],
-    )
-
-
-def _load_x_bf16_v4(x_ptr, byte_offset):
-    """128-bit global load of 8 BF16 elements (alignment=2 safe for odd BF16 ptrs)."""
-    return llvm.load(_vec(4, "i32"), _gep32(x_ptr, byte_offset), alignment=2)
-
-
-def _permlanex16_i32(val):
-    return fx.rocdl.permlanex16(
-        _ty("i32"),
-        val,
-        val,
-        _raw(fx.Int32(_PERMLANE_LO)),
-        _raw(fx.Int32(_PERMLANE_HI)),
-        True,
-        False,
-    )
 
 
 def _zeros_v8_i32_fresh():
@@ -100,15 +78,6 @@ def _zeros_v8_f32_fresh():
     return llvm.bitcast(_vec(8, "f32"), _zeros_v8_i32_fresh())
 
 
-def _save_v4_list(rmem, offset, vecs):
-    for i, vec in enumerate(vecs):
-        _save_v4(rmem, offset + i * 4, vec)
-
-
-def _load_v4_list(rmem, offset, count):
-    return [_load_v4(rmem, offset + i * 4) for i in fx.range_constexpr(count)]
-
-
 def _save_words8(rmem, offset, words8):
     for j in fx.range_constexpr(8):
         rmem[offset + j] = fx.Int32(words8[j])
@@ -120,7 +89,7 @@ def _load_words8(rmem, offset):
 
 @functools.cache
 def _build_w4a16_wmma(
-    _device, k, seg_parts, stage_k, tm, tn, waves_m, waves_n, bulk, depth, w_hint
+    k, seg_parts, stage_k, tm, tn, waves_m, waves_n, bulk, depth, w_hint
 ):
     """Specialize the wave grid and pipeline once. M, N and LDS padding stay dynamic."""
     groups = k // GROUP
@@ -190,13 +159,13 @@ def _build_w4a16_wmma(
         sub = lane & fx.Uint32(15)
         half = lane >> fx.Uint32(4)
         odd = _raw(half == fx.Uint32(1))
-        wave = _uniform_u32(tid >> fx.Uint32(5))
+        wave = _uniform(tid >> fx.Uint32(5))
         if const_expr(waves_m == 1):
             wave_n = wave
             wave_m = fx.Uint32(0)
         else:
-            wave_n = _uniform_u32(wave & fx.Uint32(waves_n - 1))
-            wave_m = _uniform_u32(wave // fx.Uint32(waves_n))
+            wave_n = _uniform(wave & fx.Uint32(waves_n - 1))
+            wave_m = _uniform(wave // fx.Uint32(waves_n))
         row0 = fx.Uint32(fx.block_idx.y) * fx.Uint32(BM)
         w_row0 = wave_m * fx.Uint32(16 * tm)
         tile_base = fx.Uint32(fx.block_idx.x) * fx.Uint32(waves_n * tn)
@@ -209,17 +178,17 @@ def _build_w4a16_wmma(
         for jt in range_constexpr(tn):
             raw_t = tile_base + fx.Uint32(jt)
             t_ok.append(raw_t < (n_u >> fx.Uint32(4)))
-            t_c = _min_u32(raw_t, max_tiles16 - fx.Uint32(1))
+            t_c = _min(raw_t, max_tiles16 - fx.Uint32(1))
             t_idx.append(t_c)
             s32 = t_c >> fx.Uint32(1)
             s16 = t_c & fx.Uint32(1)
             # Bulk loads fetch distinct K blocks in the two half-waves.
             # Rolling loads duplicate the same sub-tile to avoid a lane exchange.
             if const_expr(bulk):
-                w_soff_bases.append(_uniform_u32(s32 * (16 * k) + s16 * 256))
+                w_soff_bases.append(_uniform(s32 * (16 * k) + s16 * 256))
                 w_voffs.append(half * 512 + sub * 16)
             else:
-                w_soff_bases.append(_uniform_u32(s32 * fx.Uint32(16 * k)))
+                w_soff_bases.append(_uniform(s32 * fx.Uint32(16 * k)))
                 w_voffs.append(sub * fx.Uint32(16) + s16 * fx.Uint32(256))
             f_dw_bases.append(
                 _uniform_i32(
@@ -240,8 +209,8 @@ def _build_w4a16_wmma(
         def fetch_x(g, stage: int, it: int):
             r = x_row + fx.Uint32(it * ROWS)
             if const_expr((it + 1) * ROWS > BM):
-                r = _min_u32(r, fx.Uint32(BM - 1))
-            src = _min_u32(row0 + r, last_row)
+                r = _min(r, fx.Uint32(BM - 1))
+            src = _min(row0 + r, last_row)
             col = (
                 g * fx.Uint32(GROUP)
                 + fx.Uint32(stage * stage_k)
@@ -276,12 +245,12 @@ def _build_w4a16_wmma(
             if const_expr((it + 1) * ROWS > BM):
                 valid = wave + fx.Uint32(it * WAVES) < fx.Uint32(BM // STAGES)
                 if valid:
-                    llvm.store(xv, _gep32(lds_ptr, addr), alignment=16)
+                    llvm.store(xv, _gep(lds_ptr, addr), alignment=16)
                 leader = leader & valid
             else:
-                llvm.store(xv, _gep32(lds_ptr, addr), alignment=16)
+                llvm.store(xv, _gep(lds_ptr, addr), alignment=16)
             if leader:
-                ptr = _gep32(lds_ptr, sx + r * fx.Uint32(4))
+                ptr = _gep(lds_ptr, sx + r * fx.Uint32(4))
                 if const_expr(STAGES == 4 and stage % 2 == 1):
                     s = fx.Float32(llvm.load(_ty("f32"), ptr, alignment=4)) + s
                 llvm.store(_raw(s), ptr, alignment=4)
@@ -296,7 +265,7 @@ def _build_w4a16_wmma(
             words = [
                 llvm.load(
                     _vec(4, "i32"),
-                    _gep32(lds_ptr, base + col * fx.Uint32(16)),
+                    _gep(lds_ptr, base + col * fx.Uint32(16)),
                     alignment=16,
                 )
                 for col in cols
@@ -311,7 +280,7 @@ def _build_w4a16_wmma(
                     ws_ptr,
                     of_ptr,
                     _uniform_i32(f_dw_bases[jt] + g_dw),
-                    interleave=not bulk,
+                    barrier=not bulk,
                 )
                 scales.append(ws_t)
                 offsets.append(of_t)
@@ -322,11 +291,11 @@ def _build_w4a16_wmma(
             for rm in range_constexpr(tm):
                 offset = (w_row0 + fx.Uint32(rm * 16) + sub) * fx.Uint32(4)
                 s = fx.Float32(
-                    llvm.load(_ty("f32"), _gep32(lds_ptr, lo + offset), alignment=4)
+                    llvm.load(_ty("f32"), _gep(lds_ptr, lo + offset), alignment=4)
                 )
                 if const_expr(not FULL_SUM):
                     s = s + fx.Float32(
-                        llvm.load(_ty("f32"), _gep32(lds_ptr, hi + offset), alignment=4)
+                        llvm.load(_ty("f32"), _gep(lds_ptr, hi + offset), alignment=4)
                     )
                 rows.append(s)
             return rows
@@ -337,24 +306,7 @@ def _build_w4a16_wmma(
             ACC_N if seg_parts > 1 and not LDS_TOTAL else 1, fx.Float32
         )
         total.fill(0)
-        tot_wave_base = fx.Uint32(TOTAL_LDS_BASE) + wave * fx.Uint32(32 * ACC_N * 4)
-
-        def save_segment(first: bool):
-            for v in range_constexpr(ACC_N):
-                val = fx.Float32(part[v])
-                if const_expr(LDS_TOTAL):
-                    ptr = _gep32(
-                        lds_ptr,
-                        tot_wave_base + (fx.Uint32(v * 32) + lane) * fx.Uint32(4),
-                    )
-                    if const_expr(not first):
-                        val = fx.Float32(llvm.load(_ty("f32"), ptr, alignment=4)) + val
-                    llvm.store(_raw(val), ptr, alignment=4)
-                else:
-                    if const_expr(not first):
-                        val = fx.Float32(total[v]) + val
-                    total[v] = val
-                part[v] = fx.Float32(0.0)
+        wave_base = fx.Uint32(TOTAL_LDS_BASE) + wave * (32 * ACC_N * 4)
 
         def accumulate(g_u, d_grid, sx_rows, ws_list, of_list):
             for jt in range_constexpr(tn):
@@ -371,14 +323,15 @@ def _build_w4a16_wmma(
                             fx.Float32(part[base_p + v]),
                         )
             if const_expr(seg_parts > 1):
-                if g_u == fx.Uint32(ends[0]):
-                    save_segment(True)
-                else:
-                    is_end = g_u == fx.Uint32(ends[1])
-                    for e_i in range_constexpr(2, len(ends)):
-                        is_end = is_end | (g_u == fx.Uint32(ends[e_i]))
-                    if is_end:
-                        save_segment(False)
+                storage = lds_ptr if fx.const_expr(LDS_TOTAL) else None
+                if g_u == ends[0]:
+                    _accumulate_segment(
+                        part, total, storage, wave_base, ACC_N, lane=lane, first=True
+                    )
+                elif _at_segment_end(g_u, ends[1:]):
+                    _accumulate_segment(
+                        part, total, storage, wave_base, ACC_N, lane=lane, first=False
+                    )
 
         def mma_step(dots, wa, buf, step: int):
             for rm in range_constexpr(tm):
@@ -447,9 +400,7 @@ def _build_w4a16_wmma(
             for pair in range(groups // UNROLL):
                 for u in range_constexpr(UNROLL):
                     g = fx.Uint32(_raw(pair)) * UNROLL + u
-                    gn = (
-                        g + 1 if const_expr(u + 1 < UNROLL) else _min_u32(g + 1, g_last)
-                    )
+                    gn = g + 1 if const_expr(u + 1 < UNROLL) else _min(g + 1, g_last)
                     bit = fx.Uint32(u) if const_expr(UNROLL == 2) else g & 1
                     for stage in range_constexpr(STAGES):
                         last = stage == STAGES - 1
@@ -511,7 +462,7 @@ def _build_w4a16_wmma(
                     _buf_load_v4(
                         qw_rsrc,
                         w_voffs[jt],
-                        _uniform_u32(w_soff_bases[jt] + g_off),
+                        _uniform(w_soff_bases[jt] + g_off),
                         w_hint,
                     )
                     for jt in range_constexpr(tn)
@@ -551,7 +502,7 @@ def _build_w4a16_wmma(
             for step in range(fx.Int32(groups)):
                 g = fx.Uint32(_raw(step))
                 bit = g & fx.Uint32(1)
-                gn = _min_u32(g + fx.Uint32(1), g_last)
+                gn = _min(g + fx.Uint32(1), g_last)
                 if const_expr(STAGES == 1):
                     lo = bit * fx.Uint32(SLOT_BYTES) + fx.Uint32(X_BYTES)
                     hi = lo + fx.Uint32(SUM_BYTES)
@@ -632,9 +583,9 @@ def _build_w4a16_wmma(
                 part[v] = fx.Float32(
                     llvm.load(
                         _ty("f32"),
-                        _gep32(
+                        _gep(
                             lds_ptr,
-                            tot_wave_base + (fx.Uint32(v * 32) + lane) * fx.Uint32(4),
+                            wave_base + (v * 32 + lane) * 4,
                         ),
                         alignment=4,
                     )
@@ -657,7 +608,7 @@ def _build_w4a16_wmma(
                     col_in_tile = fx.Uint32(2 * v) + half
                     llvm.store(
                         bf16_v,
-                        _gep32(lds_ptr, row_lds + col_in_tile * fx.Uint32(2)),
+                        _gep(lds_ptr, row_lds + col_in_tile * fx.Uint32(2)),
                         alignment=2,
                     )
         _lds_barrier()
@@ -670,7 +621,7 @@ def _build_w4a16_wmma(
                 tile_lds = wave_lds + fx.Uint32((rm * tn + jt) * 512)
                 v4_bf16 = llvm.load(
                     _vec(4, "i32"),
-                    _gep32(
+                    _gep(
                         lds_ptr, tile_lds + ep_r * fx.Uint32(32) + ep_hc * fx.Uint32(16)
                     ),
                     alignment=16,
@@ -727,7 +678,6 @@ def w4a16_wmma(
     if m == 0:
         return out
     launch, static_lds = _build_w4a16_wmma(
-        x.device,
         k,
         _seg_parts_for_n(n),
         config.stage_k,
@@ -742,14 +692,9 @@ def w4a16_wmma(
     extra_smem = _strix_extra_smem(static_lds, config.lds_cap_kb) if is_strix else 0
     grid_n = (n + config.bn - 1) // config.bn
     grid_m = (m + config.bm - 1) // config.bm
-    _run_compiled(
+    _run(
         launch,
-        *_wmma_tensors(x, qw, ws, off, out),
-        m,
-        n,
-        grid_n,
-        grid_m,
-        extra_smem,
-        torch.cuda.current_stream(),
+        _wmma_tensors(x, qw, ws, off, out),
+        (m, n, grid_n, grid_m, extra_smem, _stream(x)),
     )
     return out

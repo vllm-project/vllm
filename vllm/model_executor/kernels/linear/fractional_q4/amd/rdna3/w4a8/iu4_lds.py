@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import flydsl.compiler as flyc
@@ -10,111 +11,57 @@ import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 
-from ...types import GROUP as GROUP
-from .panel_ops import (
-    _at,
-    _base,
+from ..buffer_ops import (
+    _buf_load_f16,
     _buf_load_v4,
     _buf_rsrc,
-    _extra_smem_bytes,
-    _f32,
+    _load_v4_list,
+    _save_v4_list,
+)
+from ..common import (
+    GROUP,
+    _accumulate_segment,
+    _at,
+    _at_segment_end,
+    _base,
     _fma,
     _gep,
+    _gep64,
     _lds_barrier,
     _load,
-    _load_v4_list,
-    _min_u32,
+    _min,
     _raw,
-    _run_panel,
-    _save_v4_list,
+    _run,
     _seg_parts_for_n,
     _segment_ends,
     _stream,
+    _strix_extra_smem,
     _ty,
     _uniform,
     _vec,
+)
+from ..types import Iu4LdsConfig
+from .common import (
+    _MAGIC,
+    _MAGIC_BITS,
+    _pair_v2,
+    _wmma_iu4,
     _zeros_v8_i32,
 )
 from .planes import planes
 
-_MAGIC = 12582912.0
-_MAGIC_BITS = 0x4B400000
 
-_builders: dict[tuple, tuple[Callable, int]] = {}
-
-
-def _gep64(ptr, byte_off_i64):
-    flags = llvm.GEPNoWrapFlags.none
-    if isinstance(byte_off_i64, int):
-        return llvm.getelementptr(ptr.type, ptr, [], [byte_off_i64], _ty("i8"), flags)
-    return llvm.getelementptr(
-        ptr.type, ptr, [_raw(byte_off_i64)], [-(2**31)], _ty("i8"), flags
-    )
-
-
-def _buf_load_f16(rsrc, voffset, soffset, hint: int = 0):
-    return llvm.call_intrinsic(
-        _ty("f16"),
-        "llvm.amdgcn.raw.ptr.buffer.load.f16",
-        [rsrc, _raw(voffset), _raw(soffset), _raw(fx.Int32(hint))],
-        [],
-        [],
-    )
-
-
-def _wmma_iu4(a, b, acc, signed_a: bool):
-    """GFX11 native 16x16x16 IU4 WMMA (0 weight unpack, 0 permlanex16!)."""
-    return fx.rocdl.wmma_i32_16x16x16_iu4_(
-        _vec(8, "i32"), a, b, acc, sign_a=signed_a, sign_b=False, clamp=False
-    )
-
-
-def _pair_v2(v4, idx: int):
-    return llvm.shufflevector(_vec(2, "i32"), v4, v4, [2 * idx, 2 * idx + 1])
-
-
-def _build_iu4_lds(
-    k: int,
-    bm: int,
-    bn: int,
-    waves_m: int,
-    waves_n: int,
-    seg_parts: int,
-    both_planes: bool,
-    group_n: int,
-    w_hint: int,
-) -> tuple[Callable, int]:
-    """2D wave-tiled double-buffered A+B LDS `v_wmma_i32_16x16x16_iu4` W4A8.
-
-    - Consumes `(qp, sf)` from `planes` + raw `pack()` `(qw, ws,
-    off)`.
-    - Zero weight unpack, zero `permlanex16`, zero `s_load_b256`, zero K-loop
-    `vmcnt(0)`.
-    - 0-bank-conflict `ds_store_b128` / broadcast `ds_load_b128` for both `A` and `B`.
-    - ROCm/plasm PR #144 N-panel MALL swizzle (`group_n`) keeps each `~1.7-3.4 MB`
-      weight panel hot in Strix Halo's 32 MB MALL across ALL M-blocks.
-    """
-    key = (
-        "iu4_lds",
-        k,
-        bm,
-        bn,
-        waves_m,
-        waves_n,
-        seg_parts,
-        both_planes,
-        group_n,
-        w_hint,
-    )
-    if key in _builders:
-        return _builders[key]
-
+@functools.cache
+def _build_iu4_lds(k: int, cfg: Iu4LdsConfig, seg_parts: int) -> tuple[Callable, int]:
+    """Double-buffer activation planes and packed weights in LDS."""
+    bm, bn = cfg.bm, cfg.bn
+    waves_m, waves_n = cfg.waves_m, cfg.waves_n
+    group_n, w_hint, both_planes = cfg.group_n, cfg.w_hint, cfg.both_planes
     groups = k // GROUP
     ends = _segment_ends(seg_parts, groups)
-    WAVES = waves_m * waves_n
+    WAVES = cfg.waves
     THREADS = 32 * WAVES
-    TM = bm // (16 * waves_m)
-    TN = bn // (16 * waves_n)
+    TM, TN = cfg.tm, cfg.tn
     CELLS = TM * TN * 8
     N_A_TILES = bm // 16
     N_B_TILES = bn // 16
@@ -184,7 +131,7 @@ def _build_iu4_lds(
         gn_u = u32(group_n)
         panel_id = blk // (bm_cnt * gn_u)
         first_n = panel_id * gn_u
-        width_n = _min_u32(gn_u, bn_cnt - first_n)
+        width_n = _min(gn_u, bn_cnt - first_n)
         rem = blk - first_n * bm_cnt
         bn_idx = first_n + rem % width_n
         bm_idx = rem // width_n
@@ -212,7 +159,7 @@ def _build_iu4_lds(
                 c = idx
             else:
                 valid = idx < u32(A_CHUNKS)
-                c = _min_u32(idx, u32(A_CHUNKS - 1))
+                c = _min(idx, u32(A_CHUNKS - 1))
             if const_expr(both_planes):
                 # c in 0..(2*N_A_TILES*32 - 1): [plane(0..1), rt_loc, b_loc(0..1),
                 # line(0..15)]
@@ -221,7 +168,7 @@ def _build_iu4_lds(
                 rt_pl = c >> u32(5)
                 rt_loc = rt_pl % u32(N_A_TILES)
                 pl_i = rt_pl // u32(N_A_TILES)
-                rt_g = _min_u32(row_tile0 + rt_loc, last_tile_m)
+                rt_g = _min(row_tile0 + rt_loc, last_tile_m)
                 a_voffs.append(
                     rt_g * u32(16 * k)
                     + b_loc * u32(512)
@@ -236,7 +183,7 @@ def _build_iu4_lds(
                 ln = c & u32(15)
                 b_loc = (c >> u32(4)) & u32(1)
                 rt_loc = c >> u32(5)
-                rt_g = _min_u32(row_tile0 + rt_loc, last_tile_m)
+                rt_g = _min(row_tile0 + rt_loc, last_tile_m)
                 a_voffs.append(rt_g * u32(16 * k) + b_loc * u32(512) + ln * u32(16))
                 a_lds_offs.append(((rt_loc * u32(2) + b_loc) * u32(16) + ln) * u32(16))
             a_guards.append(valid)
@@ -254,11 +201,11 @@ def _build_iu4_lds(
                 c = idx
             else:
                 valid = idx < u32(B_CHUNKS)
-                c = _min_u32(idx, u32(B_CHUNKS - 1))
+                c = _min(idx, u32(B_CHUNKS - 1))
             ln = c & u32(15)
             b_loc = (c >> u32(4)) & u32(1)
             ct_loc = c >> u32(5)
-            ct_g = _min_u32(col_tile0 + ct_loc, max_tiles_n - u32(1))
+            ct_g = _min(col_tile0 + ct_loc, max_tiles_n - u32(1))
             st32 = ct_g >> u32(1)
             sb16 = ct_g & u32(1)
             b_soffs.append(st32 * u32(16 * k) + sb16 * u32(256))
@@ -275,7 +222,7 @@ def _build_iu4_lds(
         for tn_i in range_constexpr(TN):
             raw_ct = col_tile0 + wave_n * u32(TN) + u32(tn_i)
             tile_oks.append(raw_ct < max_tiles_n)
-            safe_ct = _min_u32(raw_ct, max_tiles_n - u32(1))
+            safe_ct = _min(raw_ct, max_tiles_n - u32(1))
             out_tiles.append(safe_ct)
             st32 = safe_ct >> u32(1)
             sb16 = safe_ct & u32(1)
@@ -283,7 +230,7 @@ def _build_iu4_lds(
 
         sf_ptrs = []
         for tm_i in range_constexpr(TM):
-            rt_g = _min_u32(row_tile0 + wave_m * u32(TM) + u32(tm_i), last_tile_m)
+            rt_g = _min(row_tile0 + wave_m * u32(TM) + u32(tm_i), last_tile_m)
             sf_ptrs.append(
                 _gep(sf_base, rt_g * u32((groups + 1) * 64) + half * u32(32))
             )
@@ -299,6 +246,7 @@ def _build_iu4_lds(
             for tn_i in range_constexpr(TN)
         ]
 
+        t_base = u32(TOTAL_LDS_OFF) + (wave * u32(CELLS * 32) + lane) * u32(4)
         part = fx.make_rmem_tensor(CELLS, fx.Float32)
         part.fill(0.0)
         total = fx.make_rmem_tensor(
@@ -426,7 +374,7 @@ def _build_iu4_lds(
 
         for step in range(g_eff):
             g_u = u32(_raw(step))
-            g_nxt = _min_u32(g_u + u32(1), g_last)
+            g_nxt = _min(g_u + u32(1), g_last)
 
             if const_expr(both_planes):
                 acc_hi = [[_zeros_v8_i32() for _ in range(TN)] for _ in range(TM)]
@@ -454,11 +402,11 @@ def _build_iu4_lds(
                     _lds_barrier()
                 # Exact dequant: ((acc_hi << 4) + _MAGIC_BITS) + acc_lo -> f32 - _MAGIC.
                 ws_f = [
-                    _f32(_buf_load_f16(ws_rsrc, f_voffs[tn_i], g_u * u32(64), 0))
+                    _buf_load_f16(ws_rsrc, f_voffs[tn_i], g_u * u32(64))
                     for tn_i in range_constexpr(TN)
                 ]
                 of_f = [
-                    _f32(_buf_load_f16(off_rsrc, f_voffs[tn_i], g_u * u32(64), 0))
+                    _buf_load_f16(off_rsrc, f_voffs[tn_i], g_u * u32(64))
                     for tn_i in range_constexpr(TN)
                 ]
                 xsums = [
@@ -526,11 +474,11 @@ def _build_iu4_lds(
                     _save_v4_list(b_n_buf, 0, bv_new)
                     _lds_barrier()
                 ws_f = [
-                    _f32(_buf_load_f16(ws_rsrc, f_voffs[tn_i], g_u * u32(64), 0))
+                    _buf_load_f16(ws_rsrc, f_voffs[tn_i], g_u * u32(64))
                     for tn_i in range_constexpr(TN)
                 ]
                 of_f = [
-                    _f32(_buf_load_f16(off_rsrc, f_voffs[tn_i], g_u * u32(64), 0))
+                    _buf_load_f16(off_rsrc, f_voffs[tn_i], g_u * u32(64))
                     for tn_i in range_constexpr(TN)
                 ]
                 xsums = [
@@ -557,56 +505,14 @@ def _build_iu4_lds(
                             )
 
             if const_expr(len(ends) > 1):
-                if const_expr(SPILL_TOTAL_LDS):
-                    t_base = u32(TOTAL_LDS_OFF) + (wave * u32(CELLS * 32) + lane) * u32(
-                        4
+                storage = lds_ptr if fx.const_expr(SPILL_TOTAL_LDS) else None
+                if g_u == ends[0]:
+                    _accumulate_segment(part, total, storage, t_base, CELLS, first=True)
+                elif _at_segment_end(g_u, ends[1:]):
+                    _accumulate_segment(
+                        part, total, storage, t_base, CELLS, first=False
                     )
-                    if g_u == u32(ends[0]):
-                        for cell in range_constexpr(CELLS):
-                            llvm.store(
-                                _raw(fx.Float32(part[cell])),
-                                _gep(lds_ptr, t_base + u32(cell * 128)),
-                                alignment=4,
-                            )
-                            part[cell] = fx.Float32(0.0)
-                    else:
-                        is_end = g_u == u32(ends[1])
-                        for e_i in range_constexpr(2, len(ends)):
-                            is_end = is_end | (g_u == u32(ends[e_i]))
-                        if is_end:
-                            for cell in range_constexpr(CELLS):
-                                prev = fx.Float32(
-                                    _load(
-                                        _gep(lds_ptr, t_base + u32(cell * 128)),
-                                        _ty("f32"),
-                                        4,
-                                    )
-                                )
-                                llvm.store(
-                                    _raw(prev + fx.Float32(part[cell])),
-                                    _gep(lds_ptr, t_base + u32(cell * 128)),
-                                    alignment=4,
-                                )
-                                part[cell] = fx.Float32(0.0)
-                else:
-                    if g_u == u32(ends[0]):
-                        for cell in range_constexpr(CELLS):
-                            total[cell] = fx.Float32(part[cell])
-                            part[cell] = fx.Float32(0.0)
-                    else:
-                        is_end = g_u == u32(ends[1])
-                        for e_i in range_constexpr(2, len(ends)):
-                            is_end = is_end | (g_u == u32(ends[e_i]))
-                        if is_end:
-                            for cell in range_constexpr(CELLS):
-                                total[cell] = fx.Float32(total[cell]) + fx.Float32(
-                                    part[cell]
-                                )
-                                part[cell] = fx.Float32(0.0)
 
-        # Epilogue: write exact BF16 outputs (100% coalesced across lanes 0..15!).
-        if const_expr(len(ends) > 1 and SPILL_TOTAL_LDS):
-            t_base = u32(TOTAL_LDS_OFF) + (wave * u32(CELLS * 32) + lane) * u32(4)
         for tm_i in range_constexpr(TM):
             xs_vecs = [
                 _load(
@@ -674,7 +580,6 @@ def _build_iu4_lds(
             stream=stream,
         )
 
-    _builders[key] = (_launch_w4a8_iu4_lds, LDS_BYTES)
     return _launch_w4a8_iu4_lds, LDS_BYTES
 
 
@@ -682,38 +587,13 @@ def w4a8_iu4_lds(qx, xs, sx, qw, ws, off, cfg):
     (m, k), n = qx.shape, ws.shape[0]
     y = torch.empty((m, n), dtype=torch.bfloat16, device=qx.device)
     seg_parts = _seg_parts_for_n(n)
-    arch = qx.device
     qp, sf = planes(qx, xs, sx)
-    launch, static_lds = _build_iu4_lds(
-        k,
-        cfg.bm,
-        cfg.bn,
-        cfg.waves_m,
-        cfg.waves_n,
-        seg_parts,
-        cfg.both_planes,
-        cfg.group_n,
-        cfg.w_hint,
-    )
+    assert sf is not None
+    launch, static_lds = _build_iu4_lds(k, cfg, seg_parts)
     blocks_m = (m + cfg.bm - 1) // cfg.bm
     blocks_n = (n + cfg.bn - 1) // cfg.bn
-    cap = cfg.lds_cap_kb
-    extra_smem = _extra_smem_bytes(static_lds, cap)
-    key = (
-        "iu4_lds",
-        arch,
-        k,
-        cfg.bm,
-        cfg.bn,
-        cfg.waves_m,
-        cfg.waves_n,
-        seg_parts,
-        cfg.both_planes,
-        cfg.group_n,
-        cfg.w_hint,
-    )
-    _run_panel(
-        key,
+    extra_smem = _strix_extra_smem(static_lds, cfg.lds_cap_kb)
+    _run(
         launch,
         (
             qp.reshape(-1).view(torch.int32),

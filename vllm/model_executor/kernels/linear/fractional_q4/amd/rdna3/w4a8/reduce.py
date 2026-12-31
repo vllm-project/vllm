@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import flydsl.compiler as flyc
@@ -10,29 +11,28 @@ import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import range_constexpr
 
-from .iu8_ops import (
-    _at,
-    _base,
+from ..buffer_ops import (
     _buf_load_v4f,
     _buf_rsrc,
     _buf_store_v2,
-    _builders,
+)
+from ..common import (
+    _at,
+    _base,
     _gep,
     _load,
     _raw,
-    _run_compiled,
+    _run,
     _stream,
     _ty,
-    _uniform_u32,
+    _uniform,
     _vec,
 )
 
 
+@functools.cache
 def _get_sk4_reduce_launcher() -> Callable:
     """Exact 4-segment FP32 -> BF16 split-K reducer (`(((p0+p1)+p2)+p3)*xs`)."""
-    key = ("gfx11_w4a8_reduce_split_k",)
-    if key in _builders:
-        return _builders[key][0]
 
     @flyc.kernel(name="gfx11_w4a8_reduce_split_k", known_block_size=[256, 1, 1])
     def _rdna3_w4a8_reduce(
@@ -58,9 +58,9 @@ def _get_sk4_reduce_launcher() -> Callable:
             plane_b = m_u * n_u * u32(4)
             voff = (row * n4 + col4) * u32(16)
             p0 = _buf_load_v4f(p_rsrc, voff, fx.Int32(0), 0)
-            p1 = _buf_load_v4f(p_rsrc, voff, _uniform_u32(plane_b), 0)
-            p2 = _buf_load_v4f(p_rsrc, voff, _uniform_u32(plane_b * u32(2)), 0)
-            p3 = _buf_load_v4f(p_rsrc, voff, _uniform_u32(plane_b * u32(3)), 0)
+            p1 = _buf_load_v4f(p_rsrc, voff, _uniform(plane_b), 0)
+            p2 = _buf_load_v4f(p_rsrc, voff, _uniform(plane_b * u32(2)), 0)
+            p3 = _buf_load_v4f(p_rsrc, voff, _uniform(plane_b * u32(3)), 0)
             xs_v = fx.Float32(_load(_gep(xs_base, row * u32(4)), _ty("f32"), 4))
             out_bf4 = llvm.mlir_undef(_vec(4, "bf16"))
             for c in range_constexpr(4):
@@ -86,7 +86,6 @@ def _get_sk4_reduce_launcher() -> Callable:
             grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream
         )
 
-    _builders[key] = (_launch_w4a8_reduce, 0)
     return _launch_w4a8_reduce
 
 
@@ -97,10 +96,10 @@ def reduce_split_k(partials: torch.Tensor, xs: torch.Tensor) -> torch.Tensor:
         return y
     launch = _get_sk4_reduce_launcher()
     grid_x = (m * (n // 4) + 255) // 256
-    _run_compiled(
-        ("gfx11_w4a8_reduce_split_k", partials.device),
+    _run(
         launch,
         (partials, xs, y),
         (fx.Int32(m), fx.Int32(n), fx.Int32(grid_x), _stream(partials)),
+        dynamic=(),
     )
     return y

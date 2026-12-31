@@ -65,12 +65,10 @@ def pack(qw, ws, off, centered=False):
     tensors = tuple(t.contiguous() for t in (qw, ws, off))
     result = [torch.empty_like(t) for t in tensors]
     _run(
-        "pack",
         _launch_pack,
         (*tensors, *result),
-        (),
         (*ws.shape, centered, _stream(qw)),
-        {},
+        dynamic=(),
         runtime=0,
     )
     return result

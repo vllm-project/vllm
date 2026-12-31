@@ -52,5 +52,5 @@ def group_sums(x):
     m, k = x.shape
     sx = torch.empty((m, k // GROUP), dtype=torch.float32, device=x.device)
     args = (m, k, _stream(x))
-    _run("group_sums", _launch_group_sums, (x, sx), range(2), args, {})
+    _run(_launch_group_sums, (x, sx), args, runtime=1)
     return sx

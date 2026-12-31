@@ -2,11 +2,26 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm
 
+from ..buffer_ops import (
+    _buf_load_i32,
+    _buf_load_v4,
+    _buf_ptr,
+    _buf_rsrc,
+    _buf_store_v4,
+    _load_v4,
+    _load_v4_list,
+    _save_v4,
+    _save_v4_list,
+    _select_f16_from_word,
+    _sload_f_pair,
+)
 from ..common import (
     GROUP,
     _at,
@@ -17,31 +32,19 @@ from ..common import (
     _lds_barrier,
     _load,
     _min,
+    _permlanex16_i32,
     _raw,
+    _run,
+    _seg_parts_for_n,
+    _segment_ends,
     _stream,
     _strix_extra_smem,
     _ty,
     _uniform,
+    _uniform_i32,
     _vec,
 )
-from .buffer_ops import (
-    _buf_load_i32,
-    _buf_load_v4,
-    _buf_ptr,
-    _buf_rsrc,
-    _buf_store_v4,
-    _builders,
-    _load_v4,
-    _load_v4_list,
-    _permlanex16_i32,
-    _run_compiled,
-    _save_v4,
-    _save_v4_list,
-    _seg_parts_for_n,
-    _segment_ends,
-    _select_f16_from_word,
-    _sload_f_pair,
-    _uniform_i32,
+from .common import (
     _unpack_2words,
     _wmma_iu8_wx,
     _zeros_v8_i32,
@@ -61,6 +64,7 @@ def _load_v8(rmem, offset):
     return vec
 
 
+@functools.cache
 def _get_lds_x_launcher(
     k: int,
     tiles_m: int,
@@ -69,9 +73,6 @@ def _get_lds_x_launcher(
     w_hint: int,
     rolling: bool,
 ):
-    key = ("lds_x", rolling, k, tiles_m, waves_n, seg_parts, w_hint)
-    if key in _builders:
-        return _builders[key]
 
     groups = k // GROUP
     ends = _segment_ends(seg_parts, groups)
@@ -432,7 +433,6 @@ def _get_lds_x_launcher(
             stream=stream,
         )
 
-    _builders[key] = (_launch_w4a8_prefetch, LDS_BYTES)
     return _launch_w4a8_prefetch, LDS_BYTES
 
 
@@ -451,16 +451,6 @@ def w4a8_prefetch(qx, xs, sx, qw, ws, off, cfg):
         k, cfg.tiles_m, cfg.waves_n, sp, cfg.w_hint, rolling
     )
     extra = _strix_extra_smem(static_lds, cfg.lds_cap_kb)
-    ckey = (
-        "lds_x",
-        rolling,
-        qx.device,
-        k,
-        cfg.tiles_m,
-        cfg.waves_n,
-        sp,
-        cfg.w_hint,
-    )
     tensors = (
         qx.reshape(-1).view(torch.int32),
         xs.reshape(-1).view(torch.int32),
@@ -470,11 +460,9 @@ def w4a8_prefetch(qx, xs, sx, qw, ws, off, cfg):
         off.reshape(-1).view(torch.int32),
         y.view(-1).view(torch.int32),
     )
-    _run_compiled(
-        ckey,
+    _run(
         launch,
         tensors,
-        range(len(tensors)),
         (m, n, grid_n, grid_m, extra, _stream(qx)),
     )
     return y

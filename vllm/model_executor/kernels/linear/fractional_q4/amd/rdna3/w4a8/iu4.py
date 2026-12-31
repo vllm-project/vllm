@@ -16,9 +16,22 @@ import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm
 
+from ..buffer_ops import (
+    _buf_load_i32,
+    _buf_load_v4,
+    _buf_ptr,
+    _buf_rsrc,
+    _buf_store_v4,
+    _load_v4_list,
+    _save_v4_list,
+    _select_f16_from_word,
+    _sload_f_pair,
+)
 from ..common import (
     GROUP,
+    _accumulate_segment,
     _at,
+    _at_segment_end,
     _base,
     _f32,
     _fma,
@@ -27,40 +40,26 @@ from ..common import (
     _load,
     _min,
     _raw,
+    _run,
+    _seg_parts_for_n,
+    _segment_ends,
     _stream,
     _ty,
     _uniform,
+    _uniform_i32,
     _vec,
 )
 from ..types import Iu4Config
-from .buffer_ops import (
+from .common import (
     _MAGIC,
     _MAGIC_BITS,
-    _accumulate_segment,
-    _buf_load_i32,
-    _buf_load_v4,
-    _buf_ptr,
-    _buf_rsrc,
-    _buf_store_v4,
-    _load_v4_list,
     _map8_i32,
     _pair_v2,
-    _run_compiled,
-    _save_v4_list,
-    _seg_parts_for_n,
-    _segment_ends,
-    _select_f16_from_word,
-    _sload_f_pair,
-    _uniform_i32,
+    _wmma_iu4,
     _wmma_iu4_wx,
     _zeros_v8_i32,
 )
 from .planes import planes
-
-
-def _iu4(a, b, acc, signed):
-    op = fx.rocdl.wmma_i32_16x16x16_iu4_
-    return op(_vec(8, "i32"), a, b, acc, sign_a=signed, sign_b=False, clamp=False)
 
 
 @functools.cache
@@ -304,7 +303,7 @@ def _build_iu4(k: int, cfg: Iu4Config, seg_parts: int, packed_n: int):
                 [_zeros_v8_i32() for _ in fx.range_constexpr(tiles_n)]
                 for _ in fx.range_constexpr(tiles_m)
             ]
-            sx_cur = None
+            sx_cur = []
 
             for stage in fx.range_constexpr(STAGES):
                 if fx.const_expr(stage == BLOCKS):
@@ -343,7 +342,9 @@ def _build_iu4(k: int, cfg: Iu4Config, seg_parts: int, packed_n: int):
                         xb_p = _pair_v2(a_now[r], t)
                         for j in fx.range_constexpr(tiles_n):
                             if fx.const_expr(packed):
-                                acc[r][j] = _iu4(xb_p, w_ps[j], acc[r][j], signed_x)
+                                acc[r][j] = _wmma_iu4(
+                                    xb_p, w_ps[j], acc[r][j], signed_x
+                                )
                             else:
                                 acc[r][j] = _wmma_iu4_wx(
                                     w_ps[j], xb_p, acc[r][j], signed_x
@@ -389,14 +390,10 @@ def _build_iu4(k: int, cfg: Iu4Config, seg_parts: int, packed_n: int):
                     _accumulate_segment(
                         part, total, storage, tot_lds_base, CELLS, first=True
                     )
-                else:
-                    is_end = g_u == ends[1]
-                    for e_i in fx.range_constexpr(2, len(ends)):
-                        is_end = is_end | (g_u == ends[e_i])
-                    if is_end:
-                        _accumulate_segment(
-                            part, total, storage, tot_lds_base, CELLS, first=False
-                        )
+                elif _at_segment_end(g_u, ends[1:]):
+                    _accumulate_segment(
+                        part, total, storage, tot_lds_base, CELLS, first=False
+                    )
 
         if fx.const_expr(TOTAL_IN_LDS):
             for cell in fx.range_constexpr(CELLS):
@@ -520,11 +517,9 @@ def w4a8_iu4(qx, xs, sx, qw, ws, off, cfg):
         off.reshape(-1).view(torch.int32),
         y.view(-1).view(torch.int32),
     )
-    _run_compiled(
-        (launch, qx.device),
+    _run(
         launch,
         tensors,
-        range(len(tensors)),
         (m, n, bands, grid_m, grid_n, cfg.extra_smem, _stream(qx)),
     )
     return y

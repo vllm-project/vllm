@@ -2,11 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm
 
+from ..buffer_ops import (
+    _buf_load_i32,
+    _buf_load_v4,
+    _buf_ptr,
+    _buf_rsrc,
+    _buf_store_v4,
+    _load_v4,
+    _save_v4,
+    _select_f16_from_word,
+    _sload_f_pair,
+)
 from ..common import (
     GROUP,
     _at,
@@ -15,35 +28,26 @@ from ..common import (
     _lds_barrier,
     _load,
     _min,
+    _permlanex16_i32,
     _raw,
+    _run,
+    _seg_parts_for_n,
+    _segment_ends,
     _share,
     _stream,
     _ty,
     _uniform,
+    _uniform_i32,
     _vec,
 )
-from .buffer_ops import (
-    _buf_load_i32,
-    _buf_load_v4,
-    _buf_ptr,
-    _buf_rsrc,
-    _buf_store_v4,
-    _builders,
-    _load_v4,
-    _permlanex16_i32,
-    _run_compiled,
-    _save_v4,
-    _seg_parts_for_n,
-    _segment_ends,
-    _select_f16_from_word,
-    _sload_f_pair,
-    _uniform_i32,
+from .common import (
     _unpack_2words,
     _wmma_iu8_wx,
     _zeros_v8_i32,
 )
 
 
+@functools.cache
 def _get_w4a8_reg_split_launcher(
     k: int,
     tiles_m: int,
@@ -57,18 +61,6 @@ def _get_w4a8_reg_split_launcher(
     Load activations directly for each 64-column step while prefetching the
     next weight block. This keeps the inner loop free of barriers.
     """
-    key = (
-        "gfx11_w4a8_register_split",
-        k,
-        tiles_m,
-        waves_n,
-        split,
-        seg_parts,
-        w_hint,
-    )
-    if key in _builders:
-        return _builders[key]
-
     assert tiles_m in (1, 2)
     assert split in (1, 4)
     assert not (split > 1 and seg_parts == 1)
@@ -178,7 +170,7 @@ def _get_w4a8_reg_split_launcher(
                 ws_ptr, of_ptr, _uniform_i32(f_dw_base + fx.Int32(_raw(g_u)) * 16)
             )
             dots = [_zeros_v8_i32() for _ in fx.range_constexpr(tiles_m)]
-            sx_cur = None
+            sx_cur = []
 
             for p in fx.range_constexpr(4):
                 w_pair = _load_v4(w_q, 0)
@@ -337,7 +329,6 @@ def _get_w4a8_reg_split_launcher(
             grid=(grid_n, grid_m, 1), block=(THREADS, 1, 1), stream=stream
         )
 
-    _builders[key] = _launch_w4a8_register_split
     return _launch_w4a8_register_split
 
 
@@ -355,16 +346,6 @@ def w4a8_register_split(qx, xs, sx, qw, ws, off, cfg):
     launch = _get_w4a8_reg_split_launcher(
         k, cfg.tiles_m, cfg.waves_n, split, sp, cfg.w_hint
     )
-    ckey = (
-        "gfx11_w4a8_register_split",
-        qx.device,
-        k,
-        cfg.tiles_m,
-        cfg.waves_n,
-        split,
-        sp,
-        cfg.w_hint,
-    )
     tensors = (
         qx.reshape(-1).view(torch.int32),
         xs.reshape(-1).view(torch.int32),
@@ -374,11 +355,9 @@ def w4a8_register_split(qx, xs, sx, qw, ws, off, cfg):
         off.reshape(-1).view(torch.int32),
         y.view(-1).view(torch.int32),
     )
-    _run_compiled(
-        ckey,
+    _run(
         launch,
         tensors,
-        range(len(tensors)),
         (m, n, grid_n, grid_m, _stream(qx)),
     )
     return y

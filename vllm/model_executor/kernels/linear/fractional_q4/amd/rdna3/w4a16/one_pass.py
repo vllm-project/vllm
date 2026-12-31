@@ -2,117 +2,45 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 
-from ...types import GROUP as GROUP
+from ..buffer_ops import (
+    _buf_load_f16,
+    _buf_load_v4,
+    _buf_rsrc,
+)
+from ..common import (
+    GROUP,
+    _at,
+    _base,
+    _fma,
+    _gep,
+    _lds_barrier,
+    _min,
+    _permlanex16_i32,
+    _raw,
+    _run,
+    _stream,
+    _strix_extra_smem,
+    _ty,
+    _uniform,
+    _vec,
+)
 from ..types import OnePassW4A16Config
-from .common import _lds_barrier, _unpack_2words_v16i16, _wmma_bf16_wx
+from .common import (
+    _load_x_bf16_v4,
+    _prepare_bf16_x,
+    _unpack_2words_v16i16,
+    _wmma_bf16_wx,
+)
 
 _FACTOR_BYTES = 64
-
-_PERMLANE_LO = 0x76543210
-
-_PERMLANE_HI = 0xFEDCBA98 - (1 << 32)
-
-_compiled: dict[tuple, Callable[..., None]] = {}
-
-_builders: dict[tuple, tuple[Callable, int]] = {}
-
-
-def _ty(name: str):
-    return {
-        "i8": lambda: ir.IntegerType.get_signless(8),
-        "i16": lambda: ir.IntegerType.get_signless(16),
-        "i32": lambda: ir.IntegerType.get_signless(32),
-        "i64": lambda: ir.IntegerType.get_signless(64),
-        "f16": ir.F16Type.get,
-        "bf16": ir.BF16Type.get,
-        "f32": ir.F32Type.get,
-    }[name]()
-
-
-def _vec(n: int, name: str):
-    return ir.VectorType.get([n], _ty(name))
-
-
-def _raw(value):
-    return value.ir_value() if hasattr(value, "ir_value") else value
-
-
-def _base(tensor):
-    return fx.to_llvm_ptr(fx.get_iter(tensor))
-
-
-def _gep(ptr, offset):
-    flags = llvm.GEPNoWrapFlags.none
-    if isinstance(offset, int):
-        return llvm.getelementptr(ptr.type, ptr, [], [offset], _ty("i8"), flags)
-    wide = llvm.zext(_ty("i64"), _raw(offset))
-    return llvm.getelementptr(ptr.type, ptr, [wide], [-(2**31)], _ty("i8"), flags)
-
-
-def _at(vector, index: int):
-    return llvm.extractelement(vector, _raw(fx.Int32(index)))
-
-
-def _fma(a, b, c):
-    return fx.Float32(llvm.intr_fma(_raw(a), _raw(b), _raw(c)))
-
-
-def _min_u32(a, b):
-    return fx.Uint32(fx.arith.minui(_raw(a), _raw(b)))
-
-
-def _uniform(value):
-    return fx.Uint32(fx.rocdl.readfirstlane(_ty("i32"), _raw(value)))
-
-
-def _buf_rsrc(tensor):
-    return fx.rocdl.get_buffer_rsrc(fx.get_iter(fx.rocdl.make_buffer_tensor(tensor)))
-
-
-def _buf_load_v4(rsrc, voffset, soffset, hint: int = 0):
-    return llvm.call_intrinsic(
-        _vec(4, "i32"),
-        "llvm.amdgcn.raw.ptr.buffer.load.v4i32",
-        [rsrc, _raw(voffset), _raw(soffset), _raw(fx.Int32(hint))],
-        [],
-        [],
-    )
-
-
-def _load_x_v4(x_ptr, byte_offset):
-    """128-bit global load of 8 BF16 activations (alignment=2 safe for odd ptrs)."""
-    return llvm.load(_vec(4, "i32"), _gep(x_ptr, byte_offset), alignment=2)
-
-
-def _buf_load_f16(rsrc, voffset, soffset, hint: int = 0):
-    half = llvm.call_intrinsic(
-        _ty("f16"),
-        "llvm.amdgcn.raw.ptr.buffer.load.f16",
-        [rsrc, _raw(voffset), _raw(soffset), _raw(fx.Int32(hint))],
-        [],
-        [],
-    )
-    return fx.Float32(llvm.fpext(_ty("f32"), half))
-
-
-def _permlanex16_i32(val):
-    return fx.rocdl.permlanex16(
-        _ty("i32"),
-        val,
-        val,
-        _raw(fx.Int32(_PERMLANE_LO)),
-        _raw(fx.Int32(_PERMLANE_HI)),
-        True,
-        False,
-    )
 
 
 def _permlanex16_f32(val: fx.Float32) -> fx.Float32:
@@ -153,13 +81,7 @@ def _pack_gfx11_a_v16i16(a_mine, is_half0):
     return llvm.bitcast(_vec(16, "i16"), out)
 
 
-def _strix_extra_smem(static_lds_bytes: int, lds_cap_kb: int) -> int:
-    if lds_cap_kb <= 0:
-        return 0
-    cap_bytes = min(lds_cap_kb, 64) * 1024
-    return max(0, cap_bytes - static_lds_bytes)
-
-
+@functools.cache
 def _get_w4a16_launcher(
     k: int,
     waves_m: int,
@@ -167,9 +89,6 @@ def _get_w4a16_launcher(
     kw: int,
     w_hint: int,
 ) -> tuple[Callable, int]:
-    key = ("w4a16_1pass", k, waves_m, waves_n, kw, w_hint)
-    if key in _builders:
-        return _builders[key]
 
     groups = k // GROUP
     assert groups % kw == 0, f"K={k} (G={groups}) must divide by KW={kw}"
@@ -216,11 +135,11 @@ def _get_w4a16_launcher(
 
         strip = fx.Uint32(fx.block_idx.x) * fx.Uint32(waves_n) + wave_n
         strip_ok = strip < n_strips
-        strip_clamped = _min_u32(strip, n_strips - fx.Uint32(1))
+        strip_clamped = _min(strip, n_strips - fx.Uint32(1))
         row0 = (fx.Uint32(fx.block_idx.y) * fx.Uint32(waves_m) + wave_m) * fx.Uint32(16)
 
         # Row clamped to [0, m-1] so tail lanes safely hit L0 cache.
-        x_row = _min_u32(row0 + pos, m_u - fx.Uint32(1))
+        x_row = _min(row0 + pos, m_u - fx.Uint32(1))
         x_voff = x_row * fx.Uint32(k * 2) + half * fx.Uint32(16)
 
         g0 = k_wave * fx.Uint32(g_per_wave)
@@ -265,7 +184,7 @@ def _get_w4a16_launcher(
         for g_step in range(fx.Int32(g_per_wave)):
             g_loc = fx.Uint32(_raw(g_step))
             g = g0 + g_loc
-            g_next = _min_u32(g + fx.Uint32(1), max_g)
+            g_next = _min(g + fx.Uint32(1), max_g)
             # Prefetch next group's scales and offsets right away.
             ws_nxt = _buf_load_f16(
                 ws_rsrc, f_voff, f_strip_base + g_next * fx.Uint32(64)
@@ -292,7 +211,7 @@ def _get_w4a16_launcher(
 
             for b_step in range(fx.Int32(8)):
                 b_u = fx.Uint32(_raw(b_step))
-                blk_pref = _min_u32(g * fx.Uint32(8) + b_u + fx.Uint32(2), max_blk)
+                blk_pref = _min(g * fx.Uint32(8) + b_u + fx.Uint32(2), max_blk)
                 w_pref = _buf_load_v4(
                     qw_rsrc,
                     w_voff,
@@ -317,7 +236,7 @@ def _get_w4a16_launcher(
                     x_soff = (
                         g * fx.Uint32(GROUP) + b_u * fx.Uint32(32) + fx.Uint32(s * 16)
                     ) * fx.Uint32(2)
-                    a_mine = _load_x_v4(x_ptr, x_voff + x_soff)
+                    a_mine = _load_x_bf16_v4(x_ptr, x_voff + x_soff)
                     sx_half = _accum_sx_v4(a_mine, sx_half)
 
                     wl = w0 if s == 0 else w2
@@ -426,41 +345,7 @@ def _get_w4a16_launcher(
             stream=stream,
         )
 
-    _builders[key] = (_launch_w4a16_one_pass, static_lds_bytes)
     return _launch_w4a16_one_pass, static_lds_bytes
-
-
-def _run_dynamic(key: tuple, launch: Callable, tensors: tuple, runtime_args: tuple):
-    from flydsl.utils import env as fly_env
-
-    if fly_env.compile.compile_only:
-        wrapped = [flyc.from_torch_tensor(t, use_32bit_stride=True) for t in tensors]
-        for idx in range(len(tensors)):
-            wrapped[idx].mark_shape_dynamic(0)
-        flyc.compile(launch, *wrapped, *runtime_args)
-        return
-
-    compiled = _compiled.get(key)
-    if compiled is not None:
-        compiled(*tensors, *runtime_args)
-        return
-    wrapped = [flyc.from_torch_tensor(t, use_32bit_stride=True) for t in tensors]
-    for idx in range(len(tensors)):
-        wrapped[idx].mark_shape_dynamic(0)
-    compiled = flyc.compile(launch, *wrapped, *runtime_args)
-    if compiled is not None:
-        _compiled[key] = compiled
-
-
-def _prepare_bf16_x(x: torch.Tensor) -> torch.Tensor:
-    m, k = x.shape
-    if x.stride(1) == 1 and (m == 1 or x.stride(0) == k):
-        return x.as_strided((m, k), (k, 1))
-    return x.contiguous()
-
-
-def _stream(tensor: torch.Tensor) -> fx.Stream:
-    return fx.Stream(torch.cuda.current_stream(tensor.device))
 
 
 def w4a16_one_pass(
@@ -488,20 +373,11 @@ def w4a16_one_pass(
     grid_n = (n // 32 + cfg.waves_n - 1) // cfg.waves_n
     grid_m = (m + 16 * cfg.waves_m - 1) // (16 * cfg.waves_m)
     tensors = (
-        x.reshape(-1),
+        x,
         qw.view(-1).view(torch.int32),
         ws.view(-1),
         off.view(-1),
         y.view(-1),
     )
-    ckey = (
-        "w4a16_1pass",
-        x.device,
-        k,
-        cfg.waves_m,
-        cfg.waves_n,
-        cfg.kw,
-        cfg.w_hint,
-    )
-    _run_dynamic(ckey, launch, tensors, (m, n, grid_n, grid_m, extra_smem, _stream(x)))
+    _run(launch, tensors, (m, n, grid_n, grid_m, extra_smem, _stream(x)))
     return y

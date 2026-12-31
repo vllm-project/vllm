@@ -9,35 +9,38 @@ import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm
 
-from ..common import (
-    GROUP,
-    _at,
-    _fma,
-    _gep,
-    _lds_barrier,
-    _load,
-    _min,
-    _raw,
-    _stream,
-    _ty,
-    _uniform,
-    _vec,
-)
-from ..types import Iu8WeightLdsConfig
-from .buffer_ops import (
-    _accumulate_segment,
+from ..buffer_ops import (
     _buf_load_i32,
     _buf_load_v2,
     _buf_load_v4,
     _buf_ptr,
     _buf_rsrc,
     _buf_store_v4,
-    _run_compiled,
-    _seg_parts_for_n,
-    _segment_ends,
     _select_f16_from_word,
     _sload_f_pair,
+)
+from ..common import (
+    GROUP,
+    _accumulate_segment,
+    _at,
+    _at_segment_end,
+    _fma,
+    _gep,
+    _lds_barrier,
+    _load,
+    _min,
+    _raw,
+    _run,
+    _seg_parts_for_n,
+    _segment_ends,
+    _stream,
+    _ty,
+    _uniform,
     _uniform_i32,
+    _vec,
+)
+from ..types import Iu8WeightLdsConfig
+from .common import (
     _unpack_2words,
     _wmma_iu8_wx,
     _zeros_v8_i32,
@@ -288,7 +291,7 @@ def _build_weight_lds(k: int, cfg: Iu8WeightLdsConfig, seg_parts: int):
                     k32 = k16_i // 2
                     k16 = k16_i % 2
                     p_off = cur_b + k32 * BN_TILES * PANEL_BYTES + k16 * 256
-                    rx_nxt = None
+                    rx_nxt = []
                     for j in fx.range_constexpr(TN):
                         bw = _load(
                             _gep(lds_ptr, p_off + w_rd_voff + j * PANEL_BYTES),
@@ -350,14 +353,10 @@ def _build_weight_lds(k: int, cfg: Iu8WeightLdsConfig, seg_parts: int):
                     _accumulate_segment(
                         part, total, storage, tot_lds_base, CELLS, first=True
                     )
-                else:
-                    is_end = g_u == ends[1]
-                    for e_i in fx.range_constexpr(2, len(ends)):
-                        is_end = is_end | (g_u == ends[e_i])
-                    if is_end:
-                        _accumulate_segment(
-                            part, total, storage, tot_lds_base, CELLS, first=False
-                        )
+                elif _at_segment_end(g_u, ends[1:]):
+                    _accumulate_segment(
+                        part, total, storage, tot_lds_base, CELLS, first=False
+                    )
 
         if fx.const_expr(TOTAL_IN_LDS):
             for cell in fx.range_constexpr(CELLS):
@@ -450,11 +449,9 @@ def w4a8_weight_lds(qx, xs, sx, qw, ws, off, cfg):
         off.reshape(-1).view(torch.int32),
         y.view(-1).view(torch.int32),
     )
-    _run_compiled(
-        (launch, qx.device),
+    _run(
         launch,
         tensors,
-        range(len(tensors)),
         (m, n, grid_m, grid_n, _stream(qx)),
     )
     return y

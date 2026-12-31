@@ -2,29 +2,37 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 
-from ..common import GROUP, _at, _base, _gep, _load, _raw, _stream, _ty, _vec
-from ..common import _min as _min_u32
-from .buffer_ops import (
+from ..buffer_ops import (
     _buf_load_i32,
     _buf_load_v4,
     _buf_rsrc,
     _buf_store_v4,
-    _run_compiled,
+)
+from ..common import (
+    GROUP,
+    _at,
+    _base,
+    _gep,
+    _load,
+    _min,
+    _raw,
+    _run,
+    _stream,
+    _ty,
+    _vec,
 )
 
-_builders = {}
 
-
+@functools.cache
 def _get_planes_launcher(k: int, metadata: bool):
-    key = ("planes", k, metadata)
-    if key in _builders:
-        return _builders[key]
 
     if k % GROUP != 0:
         raise ValueError(f"RDNA3 plane packing requires k % {GROUP} == 0, got k={k}")
@@ -51,7 +59,7 @@ def _get_planes_launcher(k: int, metadata: bool):
         line = tid & u32(15)
         grp_w = tid >> u32(4)
 
-        row = _min_u32(band * u32(16) + line, last_r)
+        row = _min(band * u32(16) + line, last_r)
         qx_rsrc = _buf_rsrc(qx)
         qp_rsrc = _buf_rsrc(qp)
         sx_rsrc = _buf_rsrc(sx)
@@ -131,7 +139,6 @@ def _get_planes_launcher(k: int, metadata: bool):
             grid=(grid_m, 1, 1), block=(threads, 1, 1), stream=stream
         )
 
-    _builders[key] = _launch_w4a8_planes
     return _launch_w4a8_planes
 
 
@@ -152,9 +159,7 @@ def planes(
     if m == 0:
         return qp, sf
     launch = _get_planes_launcher(k, metadata)
-    key = ("planes", qx.device, k, metadata)
-    _run_compiled(
-        key,
+    _run(
         launch,
         (
             qx.reshape(-1).view(torch.int32),
@@ -164,7 +169,6 @@ def planes(
             # The metadata-free specialization never touches this argument.
             (xs if sf is None else sf).reshape(-1),
         ),
-        range(5),
         (int(m), int(tiles), _stream(qx)),
     )
     return qp, sf

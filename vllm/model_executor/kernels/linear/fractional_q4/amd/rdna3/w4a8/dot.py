@@ -184,7 +184,6 @@ def dot(qx, xs, sx, qw, ws, off, rows, split, lds_cap_kb=None):
     static_lds = 0 if split == 1 else split * rows * 32 * 4
     extra = _strix_extra_smem(static_lds, lds_cap_kb or 0)
     return _gemm(
-        "dot",
         _launch_w4a8_dot,
         qx,
         xs,

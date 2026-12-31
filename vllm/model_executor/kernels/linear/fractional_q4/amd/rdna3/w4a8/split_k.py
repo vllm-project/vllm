@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import flydsl.compiler as flyc
@@ -10,44 +11,62 @@ import torch
 from flydsl._mlir.dialects import arith, llvm
 from flydsl.expr import const_expr, range_constexpr
 
-from ..types import Iu8KSplitConfig
-from .iu8_ops import (
-    GROUP,
-    _at,
-    _base,
+from ..buffer_ops import (
     _buf_load_i32,
     _buf_load_v4,
     _buf_ptr,
     _buf_rsrc,
     _buf_store_v4,
-    _builders,
+    _load_v4_list,
+    _save_v4_list,
+    _select_f16_from_word,
+    _sload_f_pair,
+)
+from ..common import (
+    GROUP,
+    _accumulate_segment,
+    _at,
+    _at_segment_end,
+    _base,
     _fma,
     _gep,
     _lds_barrier,
     _load,
-    _load_v4_list,
-    _min_u32,
-    _prefill_zeros,
+    _min,
     _raw,
-    _rmem_set,
-    _run_compiled,
-    _save_v4_list,
-    _segment_count,
+    _run,
+    _seg_parts_for_n,
     _segment_ends,
-    _select_f16_from_word,
-    _sload_f_pair,
-    _sload_prefill_pair,
     _stream,
     _ty,
+    _uniform,
     _uniform_i32,
-    _uniform_u32,
-    _unpack_2words,
     _vec,
+)
+from ..types import Iu8KSplitConfig
+from .common import (
+    _unpack_2words,
     _wmma_iu8_wx,
     _zeros_v8_i32,
 )
 
 
+def _rmem_set(rmem, idx: int, val) -> None:
+    # Keep the outer register tensor out of the nested scf.for iter_args.
+    rmem[idx] = val
+
+
+def _prefill_zeros():
+    """Runtime-opaque zero `<8 x i32>` preventing LLVM `V_WMMA_twoaddr` bug."""
+    # The selected prefill grids have fewer than 2**30 workgroups.
+    z = _uniform_i32(fx.Int32(_raw(fx.Uint32(fx.block_idx.x) >> fx.Uint32(30))))
+    vec = llvm.mlir_undef(_vec(8, "i32"))
+    for i in range_constexpr(8):
+        vec = llvm.insertelement(vec, _raw(z), _raw(fx.Int32(i)))
+    return vec
+
+
+@functools.cache
 def _build_split_k(
     k: int,
     tiles_m: int,
@@ -61,23 +80,6 @@ def _build_split_k(
     w_hint: int,
     w_depth: int = 1,
 ) -> tuple[Callable, int]:
-    key = (
-        "gfx11_w4a8_split_k",
-        k,
-        tiles_m,
-        tiles_n,
-        waves_m,
-        waves_n,
-        k_stage,
-        split_k,
-        group_n,
-        seg_parts,
-        w_hint,
-        w_depth,
-    )
-    if key in _builders:
-        return _builders[key]
-
     assert k % GROUP == 0 and k >= GROUP
     assert w_depth in (1, 4)
     assert k_stage in (64, 128)
@@ -161,19 +163,19 @@ def _build_split_k(
         grp_id = pid // grp_sz
         rem = pid - grp_id * grp_sz
         first_n = grp_id * u32(group_n)
-        gn_eff = _min_u32(u32(group_n), bn_tot - first_n)
-        blk_m = _uniform_u32(rem // gn_eff)
-        blk_n = _uniform_u32(first_n + (rem - blk_m * gn_eff))
+        gn_eff = _min(u32(group_n), bn_tot - first_n)
+        blk_m = _uniform(rem // gn_eff)
+        blk_n = _uniform(first_n + (rem - blk_m * gn_eff))
 
         tid = u32(fx.thread_idx.x)
-        wave = _uniform_u32(tid >> u32(5))
+        wave = _uniform(tid >> u32(5))
         lane = tid & u32(31)
         sub = lane & u32(15)
         half = lane >> u32(4)
         odd = arith.cmpi(arith.CmpIPredicate.ne, _raw(half), _raw(u32(0)))
 
-        wm = _uniform_u32(wave // u32(waves_n))
-        wn = _uniform_u32(wave - wm * u32(waves_n))
+        wm = _uniform(wave // u32(waves_n))
+        wn = _uniform(wave - wm * u32(waves_n))
 
         row0_wg = blk_m * u32(BM)
         row0_wave = row0_wg + wm * u32(BM_WAVE)
@@ -182,16 +184,16 @@ def _build_split_k(
         for j in range_constexpr(tiles_n):
             raw_t16 = (blk_n * u32(waves_n) + wn) * u32(tiles_n) + u32(j)
             tile_oks.append(raw_t16 < n_tiles16)
-            t16 = _min_u32(raw_t16, n_tiles16 - u32(1))
+            t16 = _min(raw_t16, n_tiles16 - u32(1))
             out_tiles.append(t16)
             strip32 = t16 >> u32(1)
             sub16 = t16 & u32(1)
-            w_soffs.append(_uniform_u32(strip32 * u32(16 * k) + sub16 * u32(256)))
+            w_soffs.append(_uniform(strip32 * u32(16 * k) + sub16 * u32(256)))
             f_dws.append(_uniform_i32(strip32 * u32(groups * 16) + sub16 * u32(8)))
 
         voff16 = sub * u32(16)
         sx_voffs = [
-            _min_u32(row0_wave + u32(r * 16) + sub, last_row) * u32(groups * 4)
+            _min(row0_wave + u32(r * 16) + sub, last_row) * u32(groups * 4)
             for r in range_constexpr(tiles_m)
         ]
 
@@ -206,12 +208,12 @@ def _build_split_k(
         a_step_valid = []
         for ri in range_constexpr(A_STEPS):
             rl = a_r0 + u32(ri * ROWS_PER_STEP)
-            rl_c = rl if EXACT_A else _min_u32(rl, u32(BM - 1))
+            rl_c = rl if EXACT_A else _min(rl, u32(BM - 1))
             a_step_valid.append(
                 None if (EXACT_A or ri < A_STEPS - 1) else (rl < u32(BM))
             )
             a_row_g_offs.append(
-                _min_u32(row0_wg + rl_c, last_row) * u32(k) + a_k16 * u32(16)
+                _min(row0_wg + rl_c, last_row) * u32(k) + a_k16 * u32(16)
             )
             if const_expr(k_stage == 64):
                 sw_w = (rl_c >> u32(1)) & u32(3)
@@ -228,10 +230,10 @@ def _build_split_k(
         else:
             a_rd_swiz = (wm * u32(BM_WAVE) + sub) & u32(7)
 
-        mask_s = _uniform_u32(u32(0x0F0F0F0F))
+        mask_s = _uniform(u32(0x0F0F0F0F))
 
         def fetch_a_stage(g_u: fx.Uint32, s_const: int):
-            g_off = _uniform_u32(g_u * u32(GROUP) + u32(s_const * k_stage))
+            g_off = _uniform(g_u * u32(GROUP) + u32(s_const * k_stage))
             return [
                 _buf_load_v4(qx_rsrc, a_row_g_offs[ri], g_off, 0)
                 for ri in range_constexpr(A_STEPS)
@@ -258,7 +260,7 @@ def _build_split_k(
             )
 
         def fetch_w(g_u: fx.Uint32, b32: int):
-            w_st = _uniform_u32(g_u * u32(4096) + u32(b32 * 512))
+            w_st = _uniform(g_u * u32(4096) + u32(b32 * 512))
             return [
                 _buf_load_v4(qw_rsrc, voff16, w_soffs[j] + w_st, w_hint)
                 for j in range_constexpr(tiles_n)
@@ -268,10 +270,13 @@ def _build_split_k(
             g_dw = fx.Int32(_raw(g_u)) * fx.Int32(16)
             ws_l, of_l = [], []
             for j in range_constexpr(tiles_n):
-                if const_expr(large_prefill):
-                    wv, ov = _sload_prefill_pair(ws_ptr, of_ptr, f_dws[j] + g_dw)
-                else:
-                    wv, ov = _sload_f_pair(ws_ptr, of_ptr, f_dws[j] + g_dw)
+                wv, ov = _sload_f_pair(
+                    ws_ptr,
+                    of_ptr,
+                    f_dws[j] + g_dw,
+                    interleave=large_prefill,
+                    barrier=large_prefill,
+                )
                 ws_l.append(wv)
                 of_l.append(ov)
             return ws_l, of_l
@@ -299,9 +304,9 @@ def _build_split_k(
 
             for step in range(g_cnt):
                 g_u = g_beg + u32(_raw(step))
-                g_nxt = _min_u32(g_u + u32(1), g_last)
-                ws_cur, of_cur = None, None
-                sx_cur = None
+                g_nxt = _min(g_u + u32(1), g_last)
+                ws_cur, of_cur = [], []
+                sx_cur = []
                 acc = [
                     [
                         _prefill_zeros()
@@ -332,7 +337,7 @@ def _build_split_k(
                                 _buf_load_i32(
                                     sx_rsrc,
                                     sx_voffs[r],
-                                    _uniform_u32(g_u * u32(4)),
+                                    _uniform(g_u * u32(4)),
                                     0,
                                 )
                                 for r in range_constexpr(tiles_m)
@@ -382,48 +387,22 @@ def _build_split_k(
                             )
 
                 if const_expr(split_k == 1 and len(ends) > 1):
-                    if g_u == u32(ends[0]):
-                        for cell in range_constexpr(CELLS):
-                            if const_expr(TOTAL_IN_LDS):
-                                llvm.store(
-                                    _raw(fx.Float32(part[cell])),
-                                    _gep(lds_ptr, tot_wave_base + u32(cell * 128)),
-                                    alignment=4,
-                                )
-                            else:
-                                _rmem_set(total, cell, fx.Float32(part[cell]))
-                            _rmem_set(part, cell, fx.Float32(0.0))
-                    else:
-                        is_end = g_u == u32(ends[1])
-                        for e_i in range_constexpr(2, len(ends)):
-                            is_end = is_end | (g_u == u32(ends[e_i]))
-                        if is_end:
-                            for cell in range_constexpr(CELLS):
-                                if const_expr(TOTAL_IN_LDS):
-                                    t_addr = _gep(
-                                        lds_ptr, tot_wave_base + u32(cell * 128)
-                                    )
-                                    prev_t = fx.Float32(_load(t_addr, _ty("f32"), 4))
-                                    llvm.store(
-                                        _raw(prev_t + fx.Float32(part[cell])),
-                                        t_addr,
-                                        alignment=4,
-                                    )
-                                else:
-                                    _rmem_set(
-                                        total,
-                                        cell,
-                                        fx.Float32(total[cell])
-                                        + fx.Float32(part[cell]),
-                                    )
-                                _rmem_set(part, cell, fx.Float32(0.0))
+                    storage = lds_ptr if fx.const_expr(TOTAL_IN_LDS) else None
+                    if g_u == ends[0]:
+                        _accumulate_segment(
+                            part, total, storage, tot_wave_base, CELLS, first=True
+                        )
+                    elif _at_segment_end(g_u, ends[1:]):
+                        _accumulate_segment(
+                            part, total, storage, tot_wave_base, CELLS, first=False
+                        )
 
         def store_partial_f32(seg_slot: fx.Uint32):
             wave_ep_base = wave * u32(1024)
             ep_r0 = lane >> u32(2)
             ep_c4 = lane & u32(3)
             row_stride_f32_b = n_u * u32(4)
-            slot_soff = _uniform_u32(seg_slot * m_u * row_stride_f32_b)
+            slot_soff = _uniform(seg_slot * m_u * row_stride_f32_b)
 
             for rm in range_constexpr(tiles_m):
                 for j in range_constexpr(tiles_n):
@@ -470,7 +449,7 @@ def _build_split_k(
             row_stride_b = n_u * u32(2)
 
             for rm in range_constexpr(tiles_m):
-                row_r = _min_u32(row0_wave + u32(rm * 16) + sub, last_row)
+                row_r = _min(row0_wave + u32(rm * 16) + sub, last_row)
                 xs_v = fx.Float32(_load(_gep(xs_base, row_r * u32(4)), _ty("f32"), 4))
                 out_row = row0_wave + u32(rm * 16) + ep_row
                 for j in range_constexpr(tiles_n):
@@ -507,9 +486,9 @@ def _build_split_k(
                             v4_bf, out_rsrc, out_row * row_stride_b + col_b, fx.Int32(0)
                         )
         else:
-            sk_id = _uniform_u32(u32(fx.block_idx.y))
+            sk_id = _uniform(u32(fx.block_idx.y))
             part.fill(0.0)
-            g_beg = sk_id * u32(short_sk) + _min_u32(sk_id, u32(extra_sk))
+            g_beg = sk_id * u32(short_sk) + _min(sk_id, u32(extra_sk))
             extra_flag = u32(llvm.zext(_ty("i32"), _raw(sk_id < u32(extra_sk))))
             g_cnt_u = u32(short_sk) + extra_flag
             run_k_range(g_beg, fx.Int32(_raw(g_cnt_u)))
@@ -541,7 +520,6 @@ def _build_split_k(
             stream=stream,
         )
 
-    _builders[key] = (_launch_w4a8_split_k, LDS_BYTES)
     return _launch_w4a8_split_k, LDS_BYTES
 
 
@@ -577,7 +555,7 @@ def w4a8_split_k(
     if m == 0:
         return torch.empty((0, n), dtype=torch.bfloat16, device=qx.device)
     cfg = config
-    sp = 1 if cfg.single_segment else _segment_count(n)
+    sp = 1 if cfg.single_segment else _seg_parts_for_n(n)
     sk = _effective_split_k(cfg, k, sp)
 
     launch, _ = _build_split_k(
@@ -595,14 +573,12 @@ def w4a8_split_k(
     )
     blocks_m = (m + cfg.bm - 1) // cfg.bm
     blocks_n = (n + cfg.bn - 1) // cfg.bn
-    ckey = ("w4a8_split_k", qx.device, k, cfg, sk, sp)
     out = (
         torch.empty((m, n), dtype=torch.bfloat16, device=qx.device)
         if sk == 1
         else torch.empty((4, m, n), dtype=torch.float32, device=qx.device)
     )
-    _run_compiled(
-        ckey,
+    _run(
         launch,
         (qx, xs, sx, qw, ws, off, out),
         (
@@ -614,6 +590,7 @@ def w4a8_split_k(
             fx.Int32(0),
             _stream(qx),
         ),
+        dynamic=(),
     )
     if sk == 1:
         return out

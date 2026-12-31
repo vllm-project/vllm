@@ -339,7 +339,6 @@ def wmma(x, xs, sx, qw, ws, off, tiles_m, split, waves_n, stage_k=64, lds_cap_kb
     static_lds = 0 if split == 1 else waves_n * split * (tiles_m * 16) * 32 * 4
     extra = _strix_extra_smem(static_lds, lds_cap_kb or 0)
     return _gemm(
-        "wmma",
         _launch_wmma,
         x,
         xs,

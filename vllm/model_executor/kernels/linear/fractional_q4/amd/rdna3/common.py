@@ -8,8 +8,12 @@ import flydsl.expr as fx
 import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
+from flydsl.utils import env as fly_env
 
 from ..types import GROUP as GROUP
+
+_PERMLANE_LO = 0x76543210
+_PERMLANE_HI = 0xFEDCBA98 - (1 << 32)
 
 _compiled: dict[tuple, Callable[..., None]] = {}
 
@@ -17,6 +21,7 @@ _compiled: dict[tuple, Callable[..., None]] = {}
 def _ty(name):
     return {
         "i8": lambda: ir.IntegerType.get_signless(8),
+        "i16": lambda: ir.IntegerType.get_signless(16),
         "i32": lambda: ir.IntegerType.get_signless(32),
         "i64": lambda: ir.IntegerType.get_signless(64),
         "f16": ir.F16Type.get,
@@ -52,6 +57,15 @@ def _gep(ptr, offset):
     return llvm.getelementptr(ptr.type, ptr, [wide], [-(2**31)], _ty("i8"), flags)
 
 
+def _gep64(ptr, byte_off_i64):
+    flags = llvm.GEPNoWrapFlags.none
+    if isinstance(byte_off_i64, int):
+        return llvm.getelementptr(ptr.type, ptr, [], [byte_off_i64], _ty("i8"), flags)
+    return llvm.getelementptr(
+        ptr.type, ptr, [_raw(byte_off_i64)], [-(2**31)], _ty("i8"), flags
+    )
+
+
 def _load(ptr, kind, align):
     return llvm.load(kind, ptr, alignment=align)
 
@@ -72,8 +86,24 @@ def _uniform(value):
     return fx.Uint32(fx.rocdl.readfirstlane(_ty("i32"), _raw(value)))
 
 
+def _uniform_i32(value) -> fx.Int32:
+    return fx.Int32(fx.rocdl.readfirstlane(_ty("i32"), _raw(value)))
+
+
+def _permlanex16_i32(val):
+    return fx.rocdl.permlanex16(
+        _ty("i32"),
+        val,
+        val,
+        _raw(fx.Int32(_PERMLANE_LO)),
+        _raw(fx.Int32(_PERMLANE_HI)),
+        True,
+        False,
+    )
+
+
 def _f32(half):
-    return fx.Float32(llvm.fpext(_ty("f32"), half))
+    return fx.Float32(llvm.fpext(_ty("f32"), _raw(half)))
 
 
 def _dot4(weight, act, acc):
@@ -98,6 +128,47 @@ def _share(groups, part, parts):
     return first, fx.Uint32(short) + fx.Uint32(more)
 
 
+def _seg_parts_for_n(n: int) -> int:
+    """FP32 reduction segment count shared by both activation precisions."""
+    return 1 if n > 16384 else 4
+
+
+def _segment_ends(seg_parts: int, groups: int) -> tuple[int, ...]:
+    """Exact group end indices matching `_share(groups, part, seg_parts)`."""
+    if seg_parts <= 1:
+        return (groups - 1,)
+    short, extra = divmod(groups, seg_parts)
+    ends, last = [], -1
+    for part in range(seg_parts):
+        last += short + (part < extra)
+        ends.append(last)
+    return tuple(ends)
+
+
+def _at_segment_end(group, ends):
+    match = group == ends[0]
+    for end in ends[1:]:
+        match = match | (group == end)
+    return match
+
+
+def _accumulate_segment(part, total, lds_ptr, base, cells, *, first, lane=0):
+    """Fold one FP32 segment in order, keeping cold totals in LDS on large tiles."""
+    for cell in range(cells):
+        value = fx.Float32(part[cell])
+        if lds_ptr is not None:
+            # Staged BF16 keeps the base uniform and indexes by lane here.
+            ptr = _gep(lds_ptr, base + (cell * 32 + lane) * 4)
+            if not first:
+                value = fx.Float32(_load(ptr, _ty("f32"), 4)) + value
+            llvm.store(_raw(value), ptr, alignment=4)
+        else:
+            if not first:
+                value = fx.Float32(total[cell]) + value
+            total[cell] = value
+        part[cell] = fx.Float32(0)
+
+
 def _shared_parts(elements, cap_kb):
     shared = fx.SharedAllocator()
     size = max(elements, cap_kb * 256)
@@ -114,18 +185,26 @@ def _pin_lds(allocation, size):
     )
 
 
-def _run(name, launch, tensors, dynamic, args, options, runtime=1):
-    """Launch, compiling once per (device, constants). `dynamic` tensors have M rows."""
-    key = (name, tensors[0].device, args[runtime:-1], tuple(options.items()))
+def _run(launch, tensors, args, *, dynamic=None, runtime=None, **options):
+    """Cache a factory launcher by device, or a generic launcher by its constants.
+
+    Flat tensor arguments have dynamic length by default. Generic launchers
+    place constants after the runtime arguments and before the stream.
+    """
+    key = (launch, tensors[0].device)
+    if runtime is not None:
+        key += (args[runtime:-1], tuple(options.items()))
     compiled = _compiled.get(key)
-    if compiled is not None:
+    if compiled is not None and not fly_env.compile.compile_only:
         compiled(*tensors, *args)
         return
     wrapped = [flyc.from_torch_tensor(t, use_32bit_stride=True) for t in tensors]
+    if dynamic is None:
+        dynamic = range(len(tensors))
     for index in dynamic:
         wrapped[index].mark_shape_dynamic(0)
     compiled = flyc.compile(launch, *wrapped, *args, **options)
-    if compiled is not None:
+    if compiled is not None and not fly_env.compile.compile_only:
         _compiled[key] = compiled
 
 
@@ -145,17 +224,16 @@ def _strix_extra_smem(static_lds_bytes: int, lds_cap_kb: int) -> int:
     return max(0, cap_bytes - static_lds_bytes)
 
 
-def _gemm(name, launch, qx, xs, sx, qw, ws, off, options, extra_smem=0):
+def _gemm(launch, qx, xs, sx, qw, ws, off, options, extra_smem=0):
     (m, k), n = qx.shape, ws.shape[0]
     y = torch.empty((m, n), dtype=torch.bfloat16, device=qx.device)
     tensors = (qx, xs, sx, qw, ws, off, y)
     _run(
-        name,
         launch,
         tensors,
-        (0, 1, 2, 6),
         (m, extra_smem, n, k, _stream(qx)),
-        options,
+        dynamic=(0, 1, 2, 6),
         runtime=2,
+        **options,
     )
     return y
