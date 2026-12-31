@@ -815,6 +815,7 @@ class DeepseekV4MoE(nn.Module):
         self.use_mega_moe = vllm_config.kernel_config.moe_backend == "aiter_mega_moe"
         fuse_mega_moe_shared_expert = (
             self.use_mega_moe
+            and not on_gfx942()
             and config.n_shared_experts == 1
             and resolve_layer_fused_shared_expert(
                 quant_config, prefix, moe_backend="aiter_mega_moe"

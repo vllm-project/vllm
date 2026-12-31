@@ -620,16 +620,36 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
 
         AITER's MXFP4 shuffles keep each expert's bytes contiguous, so an
         expert-major view moves a whole expert; the fused shared slot is left
-        out since it is not an EPLB expert.
+        out since it is not an EPLB expert. On gfx942, `prepare_weights()`
+        packs 1-D `fd2` scales as `[all experts' delta bytes | all experts'
+        int32 tail exponents]`, so those two regions are exposed separately.
         """
         views = []
-        for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
-            param = getattr(self, name)
-            assert param.is_contiguous(), f"MegaMoE EPLB {name} is not contiguous"
-            views.append(
-                param.view(self.num_local_experts, -1)[: self.num_routed_local_experts]
+        for prefix in ("w13", "w2"):
+            weight = getattr(self, f"{prefix}_weight")
+            scale = getattr(self, f"{prefix}_weight_scale")
+            assert weight.is_contiguous(), (
+                f"MegaMoE EPLB {prefix}_weight is not contiguous"
             )
-        return views
+            assert scale.is_contiguous(), (
+                f"MegaMoE EPLB {prefix}_weight_scale is not contiguous"
+            )
+            views.append(weight.view(self.num_local_experts, -1))
+            if scale.ndim == 1:
+                delta_nbytes = weight.numel() // 16
+                tail_nbytes = weight.shape[0] * weight.shape[1] * 4
+                assert scale.numel() == delta_nbytes + tail_nbytes
+                views.extend(
+                    (
+                        scale[:delta_nbytes].view(self.num_local_experts, -1),
+                        scale[delta_nbytes:]
+                        .view(torch.int32)
+                        .view(self.num_local_experts, -1),
+                    )
+                )
+            else:
+                views.append(scale.view(self.num_local_experts, -1))
+        return [view[: self.num_routed_local_experts] for view in views]
 
     def update_expert_map(self) -> None:
         pass

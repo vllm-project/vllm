@@ -627,7 +627,9 @@ def _gfx942_vllm_config(
             enable_eplb=enable_eplb,
             expert_placement_strategy="linear",
             world_size_across_dp=ep_size,
-            eplb_config=SimpleNamespace(num_redundant_experts=redundant),
+            eplb_config=SimpleNamespace(
+                num_redundant_experts=redundant, initial_placement=None
+            ),
         ),
     )
 
@@ -822,6 +824,128 @@ def test_gfx942_finalize_runtime_and_forward_binding(monkeypatch):
     assert len(bound_calls) == 1
     assert bound_calls[0][1] is experts.w13_weight_scale
     assert experts._runtimes[0][1].last_kwargs == {"max_tokens": 32}
+
+
+@pytest.mark.cpu_test
+def test_gfx942_eplb_expert_weights_split_fd2_deltas_and_tail_exponents(monkeypatch):
+    """MegaMoEGfx942 `prepare_weights()` stores 1-D `fd2` scales globally as
+    `[all experts' delta bytes | all experts' int32 tail exponents]`. Swapping
+    experts via `get_expert_weights()` must keep each expert's delta bytes and
+    int32 tail exponents intact without mixing across that boundary."""
+    experts = _make_experts(monkeypatch, ep_size=2, num_experts=4)
+    for prefix, rows, k_dim in (
+        ("w13", 2 * INTER, HIDDEN),
+        ("w2", HIDDEN, INTER),
+    ):
+        delta_per_expert = rows * (k_dim // 32)
+        deltas = torch.cat(
+            [
+                torch.full((delta_per_expert,), 11 + slot, dtype=torch.uint8)
+                for slot in range(2)
+            ]
+        )
+        tails = torch.cat(
+            [torch.full((rows,), 1000 + slot, dtype=torch.int32) for slot in range(2)]
+        )
+        fd2_scale = torch.cat([deltas, tails.view(torch.uint8)])
+        setattr(
+            experts,
+            f"{prefix}_weight_scale",
+            torch.nn.Parameter(fd2_scale, requires_grad=False),
+        )
+
+    views = experts.get_expert_weights()
+    assert len(views) == 6
+    for view in views:
+        assert view.shape[0] == 2
+        assert view.is_contiguous()
+        tmp = view[0].clone()
+        view[0].copy_(view[1])
+        view[1].copy_(tmp)
+
+    for prefix, rows, k_dim in (
+        ("w13", 2 * INTER, HIDDEN),
+        ("w2", HIDDEN, INTER),
+    ):
+        scale = getattr(experts, f"{prefix}_weight_scale")
+        delta_nbytes = 2 * rows * (k_dim // 32)
+        swapped_deltas = scale[:delta_nbytes].view(2, -1)
+        swapped_tails = scale[delta_nbytes:].view(torch.int32).view(2, rows)
+        assert torch.all(swapped_deltas[0] == 12)
+        assert torch.all(swapped_deltas[1] == 11)
+        assert torch.all(swapped_tails[0] == 1001)
+        assert torch.all(swapped_tails[1] == 1000)
+
+
+@pytest.mark.cpu_test
+def test_gfx942_disables_mega_moe_shared_expert_fusion(monkeypatch):
+    """MegaMoEGfx942 supports target `top_k=6`, not `top_k=7` fused shared
+    experts; `DeepseekV4MoE` must keep the shared expert unfused on gfx942."""
+    from vllm.config import CompilationConfig, KernelConfig, set_current_vllm_config
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    _install_gfx942_protocol_stub(monkeypatch)
+    monkeypatch.setenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "1")
+    monkeypatch.setattr(
+        model_module.rocm_aiter_ops, "is_fused_moe_enabled", lambda: True
+    )
+    monkeypatch.setattr(
+        model_module.rocm_aiter_ops,
+        "is_fusion_moe_shared_experts_enabled",
+        lambda: False,
+    )
+    monkeypatch.setattr(model_module, "on_gfx950", lambda: False)
+    monkeypatch.setattr(model_module, "on_gfx942", lambda: True, raising=False)
+    monkeypatch.setattr(mega_moe_module, "on_gfx942", lambda: True, raising=False)
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(rank_in_group=0, world_size=1),
+    )
+    monkeypatch.setattr(
+        model_module,
+        "get_ep_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=8, cpu_group="ep"),
+    )
+    monkeypatch.setattr(
+        mega_moe_module,
+        "get_ep_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=8, cpu_group="ep"),
+    )
+
+    monkeypatch.setattr(
+        model_module,
+        "resolve_layer_fused_shared_expert",
+        lambda *args, **kwargs: kwargs.get("moe_backend") == "aiter_mega_moe",
+    )
+    cfg = _gfx942_vllm_config(ep_size=8)
+    cfg.model_config.dtype = torch.bfloat16
+    cfg.model_config.quantization_config = None
+    cfg.quant_config = SimpleNamespace(
+        online_quantization_config=None,
+        get_quant_method=lambda layer, prefix: UnquantizedLinearMethod(),
+    )
+    cfg.kernel_config = KernelConfig(moe_backend="aiter_mega_moe")
+    cfg.scheduler_config = SimpleNamespace(max_num_batched_tokens=4096)
+    cfg.compilation_config = CompilationConfig(custom_ops=["none"])
+    hf = cfg.model_config.hf_config
+    hf.swiglu_limit = 10.0
+    hf.norm_topk_prob = True
+    hf.scoring_func = "sqrtsoftplus"
+    hf.routed_scaling_factor = 1.0
+    hf.n_shared_experts = 1
+    hf.hidden_act = "silu"
+    hf.num_hash_layers = 0
+    hf.topk_method = "noaux_tc"
+
+    with set_current_vllm_config(cfg), torch.device("meta"):
+        moe = DeepseekV4MoE(cfg, prefix="model.layers.3.ffn")
+
+    assert moe.experts.fuse_shared_expert is False
+    assert moe.experts.top_k == 6
+    assert moe.shared_experts is not None
 
 
 @pytest.mark.cpu_test
