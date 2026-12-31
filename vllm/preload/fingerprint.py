@@ -58,18 +58,6 @@ def hash_rope_parameters(model_config: "ModelConfig") -> str:
     return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
 
 
-def _safetensors_header(path: str) -> bytes:
-    """Return the raw safetensors header (length prefix + JSON) of a file.
-
-    The header carries tensor names, dtypes, shapes and byte offsets, so it is
-    a content fingerprint of the shard without reading any weight bytes.
-    """
-    with open(path, "rb") as f:
-        size_bytes = f.read(8)
-        (header_len,) = struct.unpack("<Q", size_bytes)
-        return size_bytes + f.read(header_len)
-
-
 def hash_checkpoint(model: str) -> str | None:
     """Fingerprint checkpoint content from local safetensors metadata.
 
@@ -94,7 +82,11 @@ def hash_checkpoint(model: str) -> str | None:
     hasher = safe_hash(b"", usedforsecurity=False)
     for path in sorted(files, key=os.path.basename):
         hasher.update(os.path.basename(path).encode())
-        hasher.update(_safetensors_header(path))
+        with open(path, "rb") as f:
+            size_bytes = f.read(8)
+            (header_len,) = struct.unpack("<Q", size_bytes)
+            hasher.update(size_bytes)
+            hasher.update(f.read(header_len))
     return hasher.hexdigest()
 
 
@@ -104,10 +96,7 @@ def resolve_checkpoint(model_config: "ModelConfig") -> str:
     return hash_checkpoint(path) or path
 
 
-_KEY_CONFIG = ConfigDict(extra="forbid")
-
-
-@dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
+@dataclass(frozen=True, slots=True, config=ConfigDict(extra="forbid"))
 class ModelKey:
     checkpoint: str
     arch: str
@@ -148,7 +137,7 @@ class ModelKey:
         )
 
 
-@dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
+@dataclass(frozen=True, slots=True, config=ConfigDict(extra="forbid"))
 class ParallelKey:
     tp_size: int
     tp_rank: int
@@ -181,7 +170,7 @@ class ParallelKey:
         )
 
 
-@dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
+@dataclass(frozen=True, slots=True, config=ConfigDict(extra="forbid"))
 class CacheKey:
     kv_cache_dtype: str
     kv_cache_dtype_skip_layers: tuple[str, ...]
@@ -210,7 +199,7 @@ class CacheKey:
         )
 
 
-@dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
+@dataclass(frozen=True, slots=True, config=ConfigDict(extra="forbid"))
 class KernelKey:
     """Kernel backends pick the processed weight layout (e.g. shuffled or
     repacked), so weights processed for one backend are wrong for another."""
@@ -233,7 +222,7 @@ class KernelKey:
         )
 
 
-@dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
+@dataclass(frozen=True, slots=True, config=ConfigDict(extra="forbid"))
 class EngramKey:
     cpu_offload: bool = False
     dp_shared_memory: bool = False
@@ -251,7 +240,7 @@ class EngramKey:
         )
 
 
-@dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
+@dataclass(frozen=True, slots=True, config=ConfigDict(extra="forbid"))
 class WeightCacheKey:
     """Fingerprint of the cached weights, grouped by owning config.
 
