@@ -17,6 +17,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    _TransferMetricName,
+)
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -409,18 +412,18 @@ class OffloadingConnectorWorker:
                 if load is not None:
                     finished_recving.add(self._finish_failed_load(job_id, load))
                 continue
-            if (
-                transfer_result.transfer_time is not None
-                and transfer_result.transfer_size is not None
-            ):
+            size = transfer_result.transfer_size
+            elapsed = transfer_result.transfer_time
+            if size is not None and elapsed is not None:
+                stats = self._connector_worker_meta.transfer_stats
                 if is_load:
-                    stats = self._connector_worker_meta.transfer_stats.load
+                    stats.increase_counter(_TransferMetricName.LOAD_BYTES, size)
+                    stats.increase_counter(_TransferMetricName.LOAD_TIME, elapsed)
+                    stats.observe_histogram(_TransferMetricName.LOAD_SIZE, size)
                 else:
-                    stats = self._connector_worker_meta.transfer_stats.store
-                stats.record(
-                    transfer_result.transfer_size,
-                    transfer_result.transfer_time,
-                )
+                    stats.increase_counter(_TransferMetricName.STORE_BYTES, size)
+                    stats.increase_counter(_TransferMetricName.STORE_TIME, elapsed)
+                    stats.observe_histogram(_TransferMetricName.STORE_SIZE, size)
 
             self._connector_worker_meta.mark_completed(job_id)
             load = self._load_jobs.pop(job_id, None)
