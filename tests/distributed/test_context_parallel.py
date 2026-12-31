@@ -747,8 +747,9 @@ def test_pcp_routed_expert_replay_with_mtp(
     reason="The sparse MLA replay fixture uses single-node Blackwell GPUs.",
 )
 @multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("dcp_size", [1, 2])
 def test_pcp_cached_prompt_tail_full_graph_with_mtp(
-    vllm_runner, pcp_mtp_checkpoint, sparse_pcp_args
+    vllm_runner, pcp_mtp_checkpoint, sparse_pcp_args, dcp_size
 ):
     """Isolate the cached step so a later decode cannot hide a graph miss."""
     prompt = TokensPrompt(prompt_token_ids=[2 + i % 997 for i in range(1025)])
@@ -756,15 +757,12 @@ def test_pcp_cached_prompt_tail_full_graph_with_mtp(
     with vllm_runner(
         pcp_mtp_checkpoint,
         **sparse_pcp_args,
+        decode_context_parallel_size=dcp_size,
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
             "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8],
         },
-        speculative_config={
-            "method": "mtp",
-            "num_speculative_tokens": 3,
-            "index_share_for_mtp_iteration": True,
-        },
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as runner:
         llm = runner.get_llm()
 

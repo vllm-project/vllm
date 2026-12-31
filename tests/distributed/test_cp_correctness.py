@@ -286,11 +286,23 @@ def _natural_dcp_prompts(
     return prompts
 
 
+def _generate_pcp_cases(llm, prompts):
+    single, batch, cold, hot = prompts
+    results = _generate(llm, [single])
+    results.extend(_generate(llm, batch))
+    # Replay two 257-token prompts with one uncached token each.
+    results.extend(_generate(llm, [single, batch[1]], cached=256))
+    results.extend(_generate(llm, batch[1:] + batch[:1]))
+    results.extend(_generate(llm, [cold], cached=0))
+    results.extend(_generate(llm, [hot], cached=512))
+    return results
+
+
 @_SM90
 @multi_gpu_test(num_gpus=2)
 def test_lite_pcp_owner_and_cache(vllm_runner, monkeypatch):
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    single, batch, cold, hot = _natural_pcp_prompts()
+    prompts = _natural_pcp_prompts()
     outputs = []
     for pcp in (1, 2):
         with _lite_runner(
@@ -298,16 +310,8 @@ def test_lite_pcp_owner_and_cache(vllm_runner, monkeypatch):
             CUDAGraphMode.FULL_AND_PIECEWISE,
             prefill_context_parallel_size=pcp,
         ) as runner:
-            llm = runner.get_llm()
             # One idle decode rank, then staggered prefills and rotated owners.
-            results = _generate(llm, [single])
-            results.extend(_generate(llm, batch))
-            # One uncached token per request, with a different PCP owner for each.
-            results.extend(_generate(llm, [single, batch[1]], cached=256))
-            results.extend(_generate(llm, batch[1:] + batch[:1]))
-            results.extend(_generate(llm, [cold], cached=0))
-            results.extend(_generate(llm, [hot], cached=512))
-            outputs.append(results)
+            outputs.append(_generate_pcp_cases(runner.get_llm(), prompts))
     _compare(*outputs)
 
 
@@ -341,19 +345,13 @@ def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int, dcp_size: 
 @multi_gpu_test(num_gpus=2)
 def test_glm53_sparse_pcp_dcp(vllm_runner):
     """GLM-5.3 sparse MLA matches between TP2 and PCP2-DCP2."""
-    single, batch, cold, hot = _natural_pcp_prompts(_GLM53_SMALL)
+    prompts = _natural_pcp_prompts(_GLM53_SMALL)
     outputs = []
     for tp_size, pcp_size, dcp_size in ((2, 1, 1), (1, 2, 2)):
         with _glm53_sparse_runner(
             vllm_runner, tp_size=tp_size, pcp_size=pcp_size, dcp_size=dcp_size
         ) as runner:
-            llm = runner.get_llm()
-            results = _generate(llm, [single])
-            results.extend(_generate(llm, batch))
-            results.extend(_generate(llm, batch[1:] + batch[:1]))
-            results.extend(_generate(llm, [cold], cached=0))
-            results.extend(_generate(llm, [hot], cached=512))
-            outputs.append(results)
+            outputs.append(_generate_pcp_cases(runner.get_llm(), prompts))
     _compare(outputs[0], outputs[1], name_0="TP2", name_1="PCP2-DCP2")
 
 

@@ -237,11 +237,6 @@ class PCPManager:
                 f"'{parallel_config.dcp_comm_backend}'."
             )
 
-    @property
-    def supports_prefill_as_decode(self) -> bool:
-        """Whether this PCP layout can run a one-token extension as decode."""
-        return self.shard_decode_requests
-
     def replicated_requests(
         self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> np.ndarray:
@@ -398,13 +393,12 @@ class PCPManager:
             padded_num_tokens = batch_desc.num_tokens
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 padded_num_reqs = batch_desc.num_reqs
-                if self.shard_decode_requests:
-                    # An idle owner cannot infer the captured width from its rows.
-                    max_query_len = (
-                        batch_desc.max_query_len
-                        or batch_desc.uniform_token_count
-                        or max_query_len
-                    )
+                # An idle rank cannot infer the captured width from its rows.
+                max_query_len = (
+                    batch_desc.max_query_len
+                    or batch_desc.uniform_token_count
+                    or max_query_len
+                )
 
         segments_by_rank, per_rank_num_tokens = self._build_batch_layout(
             num_scheduled_tokens,
@@ -540,18 +534,12 @@ class PCPManager:
             local_start_pos_np, local_prefill_len_np
         )
         local_is_prefilling_np = np.zeros(num_reqs_after_padding, dtype=np.bool_)
-        if global_batch.prefill_runs_as_decode_np is not None:
-            # Fragments inside draft slots inherit the request's attention phase.
-            # An idle rank's zero-length placeholder stays unmarked.
-            if num_local_tokens:
-                local_is_prefilling_np[:num_local_reqs] = is_prefilling[
-                    local_to_global_batch_req_idx_np
-                ]
-        else:
-            local_is_prefilling_np[:num_local_reqs] = (
-                local_num_computed_prefill_tokens_np < local_prefill_len_np
-            )
-        local_has_prefill = bool(local_is_prefilling_np.any())
+        # Even fragments inside draft slots inherit the request's attention phase.
+        # An idle rank's zero-length placeholder stays unmarked.
+        if num_local_tokens:
+            local_is_prefilling_np[:num_local_reqs] = is_prefilling[
+                local_to_global_batch_req_idx_np
+            ]
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_after_padding, dtype=np.int32)
         seq_lens_cpu_upper_bound_np[:num_local_reqs] = (
             local_start_pos_np + local_num_scheduled_tokens
@@ -609,12 +597,7 @@ class PCPManager:
             is_prefilling_np=local_is_prefilling_np,
             max_query_len=max_query_len,
             max_seq_len_np=None,
-            has_prefill=local_has_prefill,
-            decode_graph_eligible=(
-                global_batch.decode_graph_eligible
-                if global_batch.prefill_runs_as_decode_np is not None
-                else not local_has_prefill
-            ),
+            has_prefill=bool(local_is_prefilling_np.any()),
             prefill_runs_as_decode_np=None,
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],

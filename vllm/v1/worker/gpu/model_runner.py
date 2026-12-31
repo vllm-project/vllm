@@ -1549,11 +1549,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
-        if has_prefill and (
-            self.pcp_manager is None or self.pcp_manager.supports_prefill_as_decode
-        ):
+        if has_prefill:
             # One new prompt token over existing context (possibly padded with
-            # placeholder drafts) runs as a decode, including on a single PCP owner.
+            # placeholder drafts) runs as a decode.
             num_new_tokens = num_scheduled_tokens
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np

@@ -81,7 +81,7 @@ class InputBatch:
     prefill_len_np: np.ndarray
     # [num_reqs]
     num_computed_prefill_tokens_np: np.ndarray
-    # Global requests track prefill progress. Sharded PCP rows track attention phase.
+    # Global requests track prefill progress. Local PCP rows track attention phase.
     is_prefilling_np: np.ndarray
     # == np.any(is_prefilling_np)
     has_prefill: bool
