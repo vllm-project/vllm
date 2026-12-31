@@ -105,6 +105,30 @@ def test_llm_chat_tokenization_no_double_bos(text_llm):
     assert prompt_token_ids[1] != bos_token, "Double BOS"
 
 
+def test_chat_over_budget_preserves_cached_prompt(vllm_runner):
+    budget = 4500
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=5120,
+        enforce_eager=True,
+        enable_prompt_embeds=True,  # Tokenize inside the HF chat template.
+        renderer_prefix_token_cache_tokens=budget,
+    ) as runner:
+        llm = runner.llm
+        cache = llm.renderer._prefix_token_cache
+        assert cache is not None
+        params = SamplingParams(temperature=0, max_tokens=1)
+        # Both prompts clear the renderer's 16K character threshold.
+        (first,) = llm.chat([{"role": "user", "content": " the" * 4200}], params)
+        assert first.prompt_token_ids is not None
+        assert cache._tokens == len(first.prompt_token_ids) <= budget
+
+        (second,) = llm.chat([{"role": "user", "content": " dog" * 4800}], params)
+        assert second.prompt_token_ids is not None
+        assert len(second.prompt_token_ids) > budget
+        assert cache._tokens == len(first.prompt_token_ids)
+
+
 @pytest.fixture(scope="function")
 def thinking_llm(vllm_runner):
     with vllm_runner(

@@ -193,6 +193,8 @@ class PrefixTokenCache:
                     len(text),
                 )
                 return whole
+        if len(ids) > self._max_tokens:
+            return ids.tolist()
         with self._lock:
             for i in range(best + 1):  # the reused cuts now point at this prompt
                 old = self._by_digest.get(digests[i])
@@ -220,7 +222,7 @@ class PrefixTokenCache:
                         del self._by_digest[d]
                 del self._entries[hit_id]
                 self._tokens -= len(old_entry[0])
-            while self._tokens > self._max_tokens and len(self._entries) > 1:
+            while self._tokens > self._max_tokens:
                 old_id, (old_ids, old_digests) = self._entries.popitem(last=False)
                 self._tokens -= len(old_ids)
                 for d in old_digests:
