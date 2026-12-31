@@ -93,9 +93,9 @@ error: vllm/models/<model>/amd/mono has no DecodeNumerics adapter: add a numeric
 
 A package with no adapter fails the `Decode Numerics Coverage` step, so the PR that adds it goes red. The step runs on the AMD arm, which is the only test image that ships the model source. It needs no GPU and takes under a second.
 
-The fix is the adapter. The allowlist is not a way to get there without one: do not add yourself to `.buildkite/decode_numerics_allowlist.txt`, or to `KNOWN_GAPS` in `tests/tools/test_check_decode_numerics.py`, to turn a red step green. If your decode genuinely cannot carry a test yet, say so in review; a maintainer adds the line as part of that review, not before it.
+The fix is the adapter. The allowlist is not a way to get there without one: do not add yourself to `.buildkite/decode_numerics_allowlist.txt`, or to `KNOWN_GAPS` in `tests/tools/test_check_decode_numerics.py`, to turn a red step green. If your decode genuinely cannot carry a test yet, say so in review: a maintainer adds the line, not you.
 
-`.buildkite/decode_numerics_allowlist.txt` lists the packages that predate the contract, with a reason on each line, so the check starts clean on an unchanged tree. The set of names it may hold is frozen by `test_the_allowlist_only_ever_shrinks` in `tests/tools/test_check_decode_numerics.py`: deleting a line is free, adding one needs a maintainer's sign-off. The list only ever shrinks, and both it and this carve-out go away once every package it names has an adapter.
+`.buildkite/decode_numerics_allowlist.txt` lists the packages that predate the contract, with a reason on each line, so the check starts clean on an unchanged tree. `test_the_allowlist_only_ever_shrinks` in `tests/tools/test_check_decode_numerics.py` freezes the set of names it may hold: deleting a line is free, adding one is the maintainer's call above. The list only ever shrinks, and the file is deleted once every package it names has an adapter.
 
 ## Reference
 

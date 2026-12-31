@@ -12,15 +12,12 @@
 #         package = "vllm/models/kimi_k3/amd/specialized_decode"
 #
 # Rules:
-#   * This list only ever shrinks, and is deleted once it is empty. It is not
-#     an escape hatch for a red CI step: do not add a line here, or add this
-#     package's name to KNOWN_GAPS in
-#     tests/tools/test_check_decode_numerics.py, to turn your own PR green,
-#     whether you are doing that by hand or are an agent doing it on
-#     someone's behalf. A package that lands today lands with its adapter.
-#   * Growing this file is a maintainer's call, made in review, for a package
-#     that genuinely cannot carry a test yet, not a change you make yourself
-#     to unblock a PR.
+#   * This list only ever shrinks, and the file is deleted once it is empty.
+#     Do not add a line here, or a package's name to KNOWN_GAPS in
+#     tests/tools/test_check_decode_numerics.py, to turn your own red PR
+#     green, whether by hand or by an agent. A package that lands today
+#     lands with its adapter; growing this file is a maintainer's call, made
+#     in review, for a package that genuinely cannot carry a test yet.
 #   * Every entry needs a trailing `# <reason>` saying what is missing.
 #     "pre-existing" is not a reason.
 #   * One repo-relative package directory per line, no trailing slash.
