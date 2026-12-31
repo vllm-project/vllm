@@ -283,15 +283,10 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Iterable[OffloadKey],
         chunks: Iterable[ChunkStatus],
     ) -> CPULoadStoreSpec:
-        if not self._group_slot_layouts:
-            chunk_seq = chunks if isinstance(chunks, Sequence) else list(chunks)
-            if isinstance(keys, Collection):
-                assert len(keys) == len(chunk_seq)
-            return CPULoadStoreSpec([chunk.chunk_id for chunk in chunk_seq])
         keys, chunks = list(keys), list(chunks)
         assert len(keys) == len(chunks)
         rank_chunk_ids = None
-        if any(chunk.num_slots > 1 for chunk in chunks):
+        if self._group_slot_layouts and any(chunk.num_slots > 1 for chunk in chunks):
             rank_slots = [
                 self._group_slot_layouts[get_offload_group_idx(key)].rank_slot_ids
                 if chunk.num_slots > 1
@@ -405,38 +400,30 @@ class CPUOffloadingManager(OffloadingManager):
             else:
                 state.reused_keys.update(reused_keys)
 
-    def _mark_demand(
-        self,
-        chunk: ChunkStatus,
-        at: float,
-        first_demands: list[float] | None = None,
-    ) -> None:
-        if not chunk.ever_used:
-            chunk.ever_used = True
-            ttfd = at - chunk.ready_time
-            if first_demands is not None:
-                first_demands.append(ttfd)
-            else:
-                self._chunk_stats.observe_histogram(
-                    CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND,
-                    ttfd,
-                )
-        chunk.last_demand_time = max(chunk.last_demand_time, at)
+    def _mark_demand(self, chunks: Iterable[ChunkStatus], at: float) -> None:
+        first_demands: list[float] = []
+        for chunk in chunks:
+            if not chunk.ever_used:
+                chunk.ever_used = True
+                first_demands.append(at - chunk.ready_time)
+            chunk.last_demand_time = max(chunk.last_demand_time, at)
+        if first_demands:
+            self._chunk_stats.observe_histogram_batch(
+                CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND, first_demands
+            )
 
     def on_demand(self, keys: Iterable[OffloadKey], at: float) -> None:
         """Record that a consumer demanded these keys at monotonic time `at`.
 
         Keys that are no longer cached, or were stored again since, are skipped.
         """
-        first_demands: list[float] = []
+        chunks: list[ChunkStatus] = []
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is not None and chunk.is_ready and at >= chunk.ready_time:
-                self._mark_demand(chunk, at, first_demands)
-        if first_demands:
-            self._chunk_stats.observe_histogram_batch(
-                CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND, first_demands
-            )
+                chunks.append(chunk)
+        if chunks:
+            self._mark_demand(chunks, at)
 
     # --- CPUOffloadingManager interface ---
 
@@ -538,6 +525,15 @@ class CPUOffloadingManager(OffloadingManager):
         if pins:
             self._drop_refs(pins)
 
+    def _get_ready_chunks(self, keys: Iterable[OffloadKey]) -> list[ChunkStatus]:
+        chunks: list[ChunkStatus] = []
+        for key in keys:
+            chunk = self._policy.get(key)
+            assert chunk is not None, f"Chunk {key!r} not found in cache"
+            assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
+            chunks.append(chunk)
+        return chunks
+
     @override
     def prepare_load(
         self,
@@ -545,50 +541,22 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
+        chunks = self._get_ready_chunks(keys)
+        if chunks:
+            self._mark_demand(chunks, monotonic())
+        # Pop after the lookups so a failing assertion leaves commit pins intact.
         pins = self._commit_pins.pop(req_context.req_id, None)
-        spec = self._prepare_load(
-            keys,
-            key_positions(keys, positions),
-            req_context,
-            record_access=True,
-            transfer_pins=pins,
-        )
+        for key, chunk in zip(keys, chunks):
+            if pins is not None and key in pins:
+                pins.remove(key)
+            else:
+                self._pin(key, chunk)
         # Release any commit pins this load did not claim (e.g. a subset load).
         if pins:
             self._drop_refs(pins)
-        return spec
-
-    def _prepare_load(
-        self,
-        keys: Collection[OffloadKey],
-        positions: Mapping[OffloadKey, int],
-        req_context: ReqContext,
-        *,
-        record_access: bool,
-        transfer_pins: set[OffloadKey] | None = None,
-    ) -> LoadStoreSpec:
-        now = monotonic() if record_access and keys else 0.0
-        first_demands: list[float] | None = [] if record_access else None
-        chunks: list[ChunkStatus] = []
-        for key in keys:
-            chunk = self._policy.get(key)
-            assert chunk is not None, f"Chunk {key!r} not found in cache"
-            assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
-            if record_access:
-                self._mark_demand(chunk, now, first_demands)
-            if transfer_pins is not None and key in transfer_pins:
-                transfer_pins.remove(key)
-            else:
-                self._pin(key, chunk)
-            chunks.append(chunk)
-        if record_access:
-            if first_demands:
-                self._chunk_stats.observe_histogram_batch(
-                    CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND, first_demands
-                )
-            self._record_request_cache_access(
-                keys, positions, req_context, reused_keys=keys
-            )
+        self._record_request_cache_access(
+            keys, key_positions(keys, positions), req_context, reused_keys=keys
+        )
         return self._get_load_store_spec(keys, chunks)
 
     def complete_load(

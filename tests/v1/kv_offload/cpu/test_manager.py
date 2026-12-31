@@ -4803,8 +4803,7 @@ def test_prepare_load_and_on_demand_batch_first_demand_metrics(monkeypatch):
     assert manager._policy.get(k5).last_demand_time == 50.0
     assert manager._policy.get(k5).ever_used is False
 
-    # Direct single-chunk _mark_demand fallback path (first_demands=None).
-    manager._mark_demand(manager._policy.get(k5), 90.0)
+    manager.on_demand([k5], 90.0)
     assert manager._policy.get(k5).ever_used is True
     assert manager._policy.get(k5).last_demand_time == 90.0
 
