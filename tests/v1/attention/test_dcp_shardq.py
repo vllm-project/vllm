@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config import ParallelGroup
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
 from vllm.utils.import_utils import has_cutedsl
@@ -173,23 +174,17 @@ def _common_metadata(lens, block_table=None, dcp=None):
     )
 
 
-def _split(lens, world, num_decodes=0):
-    """ShardQ's token split over `world` ranks of the requests after the
-    first `num_decodes`."""
-    from vllm.v1.attention.ops.shardq import ShardQSplit, zigzag_split
+def _build_context(lens, mla_bytes, world, rank, max_pages=None, num_decodes=0):
+    from vllm.v1.attention.ops.dcp_shardq.context import build_dcp_shardq_context
+    from vllm.v1.attention.ops.pcp import segment_token_ids, zigzag_partition
 
     new = np.array([n for _, n in lens])
-    return ShardQSplit(
-        int(new[:num_decodes].sum()), *zigzag_split(new[num_decodes:], world)
-    )
-
-
-def _build_context(lens, mla_bytes, world, rank, max_pages=None, split=None):
-    from vllm.v1.attention.ops.dcp_shardq.context import build_dcp_shardq_context
-
+    prefill = new[num_decodes:]
+    segments = zigzag_partition(prefill, world)[rank]
     return build_dcp_shardq_context(
         _common_metadata(lens),
-        _split(lens, world) if split is None else split,
+        int(new[:num_decodes].sum()),
+        segment_token_ids(segments, np.cumsum(prefill) - prefill),
         mla_token_bytes=mla_bytes,
         index_token_bytes=INDEX_ENTRY,
         max_pages=_num_pages(lens) if max_pages is None else max_pages,
@@ -328,7 +323,7 @@ def test_plan_bounds_and_capacity():
     # The split's leading decodes keep the DCP path, their tokens scored in
     # place first; a later short request is a prefill request.
     lens = [(500, 4), (70, 1), *lens, (500, 4)]
-    plan = _build_context(lens, mla_bytes, 8, 3, split=_split(lens, 8, 2))
+    plan = _build_context(lens, mla_bytes, 8, 3, num_decodes=2)
     assert (plan.num_decodes, plan.num_decode_tokens) == (2, 5)
     np.testing.assert_array_equal(plan.gather_indices.cpu()[:5], np.arange(5))
 
@@ -531,10 +526,11 @@ def _dsa_layer(config, topk_buffer, layer_index=0):
     return attn
 
 
-def _layer_forward(layer, q, kv_c, k_pe, kv_cache, metadata, q_rep=None):
-    out = torch.empty(q.shape[0], q.shape[1] * 128, device="cuda", dtype=torch.bfloat16)
-    args = (q, kv_c, k_pe.unsqueeze(1), kv_cache, metadata, out)
-    return layer.forward_impl(*args, q_dcp_replicated=q_rep)
+def _layer_forward(layer, q, kv_c, k_pe, kv_cache, metadata):
+    out = torch.empty(
+        q.shape[0], layer.num_heads * 128, device="cuda", dtype=torch.bfloat16
+    )
+    return layer.forward_impl(q, kv_c, k_pe.unsqueeze(1), kv_cache, metadata, out)
 
 
 def _min_topk_recall(topk: torch.Tensor, ref: torch.Tensor) -> float:
@@ -591,7 +587,9 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
     config.parallel_config.dcp_comm_backend = comm_backend
     config.cache_config.cache_dtype = cache_dtype
     config.attention_config.backend = AttentionBackendEnum.FLASHINFER_MLA_SPARSE
-    config.attention_config.sparse_mla_shard_q = True
+    config.parallel_config.prefill_context_parallel_group_sizes = {
+        ParallelGroup.ATTENTION: world
+    }
     config.kernel_config.flashinfer_sparse_mla_kernel = kernel
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     # The profile run sizes the workspace once, for every step below.
@@ -792,7 +790,12 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
                 # A replicated query (DCP query replication) is left aside.
                 q_rep = get_tp_group().all_gather(q, dim=1)
-                assert torch.equal(forward(metadata, q_rep), out)
+                layer.dcp_q_replicate = True
+                replicated = _layer_forward(
+                    layer, q_rep, kv_c, k_pe, mla_cache, metadata
+                )
+                layer.dcp_q_replicate = False
+                assert torch.equal(replicated, out)
 
                 # The DCP path over the same keys: every rank's top-k.
                 topk = torch.zeros_like(dcp_topk)

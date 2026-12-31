@@ -158,6 +158,12 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
 
 NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
 
+### KV cache checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` on both the prefiller and the decoder to verify transferred KV blocks.
+`NixlConnector` pull mode carries checksums through `kv_transfer_params`, and `NixlPushConnector` carries them on its completion notifications.
+See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration details and limits.
+
 ## Environment Variables
 
 - `VLLM_NIXL_SIDE_CHANNEL_PORT`: Port for NIXL handshake communication
@@ -171,6 +177,7 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - Default: "localhost"
     - Set when prefiller and decoder are on different machines
     - Connection info is passed via KVTransferParams from prefiller to decoder for handshake
+    - After a [process checkpoint](../serving/online_serving/README.md#process-checkpoint-apis) restore, an interface address the restored pod lacks becomes its address on the same interface. Process checkpoints need `--checkpoint-prepare-on-startup` and pull mode, and a checkpoint taken after a restore cannot be restored.
 
 - `kv_lease_duration` (via `kv_connector_extra_config`): Lease duration (in seconds) for the prefiller's KV cache blocks. (Optional)
     - Default: 30

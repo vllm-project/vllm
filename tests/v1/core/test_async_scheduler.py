@@ -14,7 +14,14 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
 from vllm.v1.utils import ConstantList
 
-from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
+from .utils import (
+    EOS_TOKEN_ID,
+    create_requests,
+    create_scheduler,
+    mamba_layer,
+    mock_kv,
+    new_mamba_spec,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -303,6 +310,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.num_output_placeholders = 1
 
     scheduler.perf_metrics = None
+    scheduler.prefill_hold = None
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.structured_output_manager = Mock()
@@ -881,6 +889,56 @@ def test_should_schedule_skips_idle_steps(max_tokens: int):
         assert scheduler.should_schedule()
 
 
+@pytest.mark.parametrize("pp_size", [3, 4])
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_mamba_state_saved_before_request_is_freed(num_spec: int, pp_size: int):
+    """PP: earlier stages apply step T's sampled output at step T + pp_size. With
+    speculative decoding, that saves the Mamba state at a block boundary to its
+    cached block, so the request must not be freed before then. A batch slot must
+    stay free meanwhile, to admit a new request."""
+    scheduler = _create_async_pp_scheduler(
+        num_spec=num_spec,
+        pp_size=pp_size,
+        num_blocks=50,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            new_mamba_spec(),
+            enable_prefix_caching=True,
+            num_speculative_blocks=num_spec,
+        ),
+    )
+    (request,) = create_requests(1, 8, max_tokens=2, ignore_eos=True)
+    scheduler.add_request(request)
+
+    # Step like EngineCore.step_with_batch_queue: process the oldest output when
+    # the queue is full or no step is worth scheduling.
+    queue: deque[SchedulerOutput] = deque()
+    step = last_decode = num_in_flight = 0
+    while True:
+        if len(queue) <= pp_size and scheduler.should_schedule():
+            output = scheduler.schedule()
+            step += 1
+            queue.append(output)
+            if request.request_id in output.finished_req_ids:
+                break
+            if output.num_scheduled_tokens:
+                last_decode = step
+        else:
+            if queue[0].num_scheduled_tokens:
+                num_in_flight = len(queue)
+            output = queue.popleft()
+            scheduler.update_from_output(output, _make_model_runner_output(output))
+
+    assert request.num_output_tokens == 2
+    # While waiting for the last decode's output.
+    assert num_in_flight <= pp_size
+    if num_spec:
+        assert step >= last_decode + pp_size
+    else:
+        # Nothing to save: no empty steps.
+        assert step < last_decode + pp_size
+
+
 @pytest.mark.parametrize(
     "arrivals,expected",
     [
@@ -907,9 +965,9 @@ def test_pp_microbatch_cap(arrivals: list[list[int]], expected: list[int]):
 
 
 def test_pp_microbatch_cap_cached_backlog(monkeypatch: pytest.MonkeyPatch):
-    """Waiting requests count their uncached tokens (never below 0), each looked
-    up in the prefix cache again only if its num_tokens changes or more of its
-    prefix has been cached."""
+    """Waiting requests count their tokens not already computed, or else not
+    cached (never below 0), each looked up in the prefix cache again only if its
+    num_tokens changes or more of its prefix has been cached."""
     scheduler = _create_async_pp_scheduler(num_spec=0, pp_size=4, num_blocks=1000)
     cap = _pp_cap(scheduler, 16)
     ids = [f"r{i}" for i in range(6)]
@@ -945,6 +1003,17 @@ def test_pp_microbatch_cap_cached_backlog(monkeypatch: pytest.MonkeyPatch):
     )
     cap.apply(512)
     assert looked_up == ids + ["r2", "r3"]
+
+    # A KV connector load counts before its blocks are in the prefix cache.
+    scheduler.requests["r5"].num_computed_tokens = 384
+    # 16 + 0 + 17 + 16 + 16 + 16 = 81 tokens -> ceil(81 / 4).
+    assert cap.apply(512) == 21
+
+    # Computed tokens win over a larger prefix hit: the scheduler resumes from
+    # them without looking up the prefix cache again.
+    scheduler.requests["r0"].num_computed_tokens = 128
+    # 272 + 0 + 17 + 16 + 16 + 16 = 337 tokens -> ceil(337 / 4).
+    assert cap.apply(512) == 85
 
 
 def test_pp_microbatch_cap_skips_decode_only_steps():

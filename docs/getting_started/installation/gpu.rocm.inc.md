@@ -216,8 +216,9 @@ build:
   download the pre-compiled wheel.
 - `VLLM_PRECOMPILED_WHEEL_VARIANT`: specify the ROCm variant subdirectory, e.g.,
   `rocm72` or `rocm101`. If not specified, the variant is auto-detected based
-  on your system's ROCm version. An explicitly specified variant must match the
-  detected environment.
+  on your system's ROCm version. An explicitly specified ROCm variant must match
+  the detected environment. A non-ROCm variant, e.g., `cpu`, selects that wheel
+  even if ROCm is detected.
 
 You can find more information about vLLM's wheels in
 [Install the latest code](#install-the-latest-code).
@@ -246,8 +247,8 @@ You can find more information about vLLM's wheels in
 
     pip install --index-url ${ROCM_INDEX} \
         "rocm[libraries,devel,device-${GPU_ARCH}]==10.1.0" \
-        "torch[device-${GPU_ARCH}]==2.13.0+rocm10.1.0" \
-        "torchvision[device-${GPU_ARCH}]==0.28.0+rocm10.1.0"
+        "torch[device-${GPU_ARCH}]==2.14.0+rocm10.1.0" \
+        "torchvision[device-${GPU_ARCH}]==0.29.2+rocm10.1.0"
     rocm-sdk init
 
     # Point builds at the pip-installed ROCm SDK
@@ -309,7 +310,7 @@ You can find more information about vLLM's wheels in
 
     !!! note
         - You will need to config the `$AITER_BRANCH_OR_COMMIT` for your purpose.
-        - The validated `$AITER_BRANCH_OR_COMMIT` can be found in the [docker/Dockerfile.rocm_base](https://github.com/vllm-project/vllm/blob/main/docker/Dockerfile.rocm_base).
+        - The validated AITER release is tag `v$AITER_VERSION` in the [docker/Dockerfile.rocm_base](https://github.com/vllm-project/vllm/blob/main/docker/Dockerfile.rocm_base), which installs AMD's prebuilt wheel for that tag.
 
 4. Optionally, if you want to use MORI for EP or PD disaggregation, you can install [MORI](https://github.com/ROCm/mori) using the following steps:
 

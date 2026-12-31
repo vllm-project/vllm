@@ -85,9 +85,7 @@ Currently, the internal DP load balancing is done within the API server process(
 
 When deploying large DP sizes using this method, the API server process can become a bottleneck. In this case, the orthogonal `--api-server-count` command line option can be used to scale this out (for example `--api-server-count=4`). This is transparent to users - a single HTTP endpoint / port is still exposed. Note that this API server scale-out is "internal" and still confined to the "head" node.
 
-<figure markdown="1">
 ![DP Internal LB Diagram](../assets/deployment/dp_internal_lb.png)
-</figure>
 
 ## Hybrid Load Balancing
 
@@ -143,8 +141,35 @@ partitioned automatically between processes.
 
 The coordinator process also runs in this scenario, co-located with the DP rank 0 engine.
 
-<figure markdown="1">
 ![DP External LB Diagram](../assets/deployment/dp_external_lb.png)
-</figure>
 
 In the above diagram, each of the dotted boxes corresponds to a separate launch of `vllm serve` - these could be separate Kubernetes pods, for example.
+
+## Cross-DP Prefill Hold
+
+In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. Cross-DP prefill hold coordinates all ranks to briefly hold prefills and release them together in aligned mixed steps, improving decode interactivity (ITL) while bounding how long each hold lasts.
+
+Disabled by default. Enable it with `--enable-prefill-hold`:
+
+```bash
+vllm serve $MODEL --data-parallel-size 8 --enable-expert-parallel \
+                  --enable-prefill-hold
+```
+
+`--prefill-hold-ttft-weight` (default `1.0`) is the main control: it sets when a hold ends with a `cost` release. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
+
+`--prefill-hold-max-wait` (`T`, default `1.0`) is a backstop: a hold ends with a `deadline` release once it has lasted `T` seconds. Time spent running a released prefill step is not part of a hold. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
+
+Tuning:
+
+- **Tune the weight first.** Holds usually end on `cost` before `T`, so the weight alone trades TTFT against ITL.
+- **Lowering `T` far enough makes it the control instead**: once most releases are `deadline`, the weight has little effect, and TTFT falls at the cost of ITL and, at high load, throughput.
+- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`DP prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
+
+Notes and limitations:
+
+- Requires `--data-parallel-size > 1` on a MoE model and cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
+- Performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
+- The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
+- Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
+- Has no effect on prefill-only or decode-only instances of disaggregated serving.

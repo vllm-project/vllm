@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Copy of Kimi K3's
-`vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/host.py`,
-unchanged apart from imports.
+"""Host-side helpers for the prepared CuTe providers.
 
-Host-side helpers for the prepared CuTe providers."""
+Adapted from Kimi K3's
+`vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/host.py`.
+"""
 
 import ctypes
 import math
@@ -19,6 +19,12 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import to_cute
 
 _NAMES = ("BFloat16", "Float32", "Uint8", "Uint32", "Int32", "Int64")
 _DTYPES = {getattr(torch, name.lower()): getattr(cutlass, name) for name in _NAMES}
+
+
+def expert_unit_capacity(experts: int, top_k: int, tokens: int, unit_size: int) -> int:
+    """Upper bound on the number of shared and routed expert units."""
+    routes = tokens * top_k
+    return -(-tokens // unit_size) + min(routes, experts) + routes // unit_size
 
 
 def layout(tensor):

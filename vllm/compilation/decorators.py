@@ -50,11 +50,6 @@ IGNORE_COMPILE_KEY = "_ignore_compile_vllm"
 _T = TypeVar("_T", bound=nn.Module)
 
 
-def should_torch_compile_mm_encoder(vllm_config: VllmConfig) -> bool:
-    """Callable to be passed to `@support_torch_compile`'s `enable_if` argument."""
-    return vllm_config.compilation_config.compile_mm_encoder
-
-
 def ignore_torch_compile(cls: type[_T]) -> type[_T]:
     """A decorator to ignore support_torch_compile decorator
     on the class. This is useful when a parent class has
@@ -387,19 +382,6 @@ def _support_torch_compile(
 
         # NOTE: to support multimodal models (such as encoder),
         # we may not have vllm_config so we may need to patch it
-        # Check that any positional arguments match the old_init method signature
-        annotations = [p.annotation for p in sig.parameters.values()]
-        for arg, annotation in zip(args, annotations):
-            if annotation is inspect._empty:
-                continue
-            if not isinstance(arg, annotation):
-                init = f"'{type(self).__name__}.__init__'"
-                arg_type = f"'{type(arg).__name__}'"
-                raise TypeError(
-                    f"{init} received a positional argument of type {arg_type}, "
-                    "but no parameter of that type was found in the method signature. "
-                    f"Please either annotate {init} or pass it as a keyword argument."
-                )
         if "vllm_config" in sig.parameters:
             kwargs["vllm_config"] = vllm_config
         if "prefix" in sig.parameters:
@@ -706,6 +688,7 @@ def _support_torch_compile(
                     "run together took %.2f s in total",
                     is_encoder=self._is_encoder,
                     tag=self._compile_tag,
+                    discard_peak=False,
                 ):
                     output = TorchCompileWithNoGuardsWrapper.__call__(
                         self,  # type: ignore[arg-type]

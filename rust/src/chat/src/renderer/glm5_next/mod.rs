@@ -10,9 +10,14 @@ use serde_json::Value;
 use vllm_text::tokenizer::DynTokenizer;
 
 use super::prompt_writer::{PromptWriter, SpecialTokenizer};
-use super::{ChatRenderer, RenderedPrompt};
+use super::{ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext};
 use crate::error::Result;
 use crate::request::ChatRequest;
+
+/// Config `model_type` of the multimodal GLM-5.3 checkpoints.
+pub(crate) const GLM5_NEXT_MODEL_TYPE: &str = "glm5_next";
+/// Config `model_type` of GLM-5.4, which reuses the GLM-5.3 template.
+pub(crate) const GLM_LOOP_MODEL_TYPE: &str = "glm_loop";
 
 #[derive(Clone, Default)]
 pub struct Glm5NextChatRenderer {
@@ -45,6 +50,17 @@ impl Glm5NextChatRenderer {
         self.multimodal = enabled;
         self
     }
+
+    pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
+        Ok(Arc::new(
+            Self::new(ctx.default_chat_template_kwargs)
+                .with_multimodal(matches!(
+                    ctx.model_type,
+                    GLM5_NEXT_MODEL_TYPE | GLM_LOOP_MODEL_TYPE
+                ))
+                .with_tokenizer(ctx.tokenizer)?,
+        ))
+    }
 }
 
 impl ChatRenderer for Glm5NextChatRenderer {
@@ -56,7 +72,7 @@ impl ChatRenderer for Glm5NextChatRenderer {
             kwargs.insert("reasoning_effort".into(), serde_json::json!(effort));
         }
         let messages = encoding::messages(&request.messages);
-        let tools = encoding::tools(request.tools());
+        let tools = encoding::tools(request.listed_tools(), request.loaded_tools());
         let mut out = PromptWriter::new(self.tokenizer.as_deref());
         let media_order = encoding::render_into(
             &mut out,
@@ -71,6 +87,11 @@ impl ChatRenderer for Glm5NextChatRenderer {
             media_order: Some(media_order),
             effective_template_kwargs: kwargs,
         })
+    }
+
+    /// `none` renders as `Max`; `low` is the lowest effort.
+    fn none_effort_fallback(&self) -> Option<&'static str> {
+        Some("low")
     }
 }
 

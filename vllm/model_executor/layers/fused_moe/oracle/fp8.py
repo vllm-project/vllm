@@ -113,13 +113,16 @@ def _get_priority_backends(
     def _move_to_front(backends: list[Fp8MoeBackend], backend: Fp8MoeBackend) -> None:
         backends.insert(0, backends.pop(backends.index(backend)))
 
-    # With DeepEP v2 contiguous layout (do_expand=False), tensors are
+    # With DeepEP V2 or Mooncake EP V2 contiguous dispatch, tensors are
     # worst-case allocated with padding. TrtLLM's tile-level skipping
     # avoids wasted compute on padding rows; other backends process all rows.
     if (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(100)
-        and moe_config.moe_parallel_config.use_deepep_v2_kernels
+        and (
+            moe_config.moe_parallel_config.use_deepep_v2_kernels
+            or moe_config.moe_parallel_config.use_mooncake_ep_v2_kernels
+        )
         and activation_key == kFp8Dynamic128Sym
         and weight_key == kFp8Static128BlockSym
     ):
@@ -715,6 +718,12 @@ def make_fp8_moe_kernel(
     fp8_backend: Fp8MoeBackend,
     routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> mk.FusedMoEKernel:
+    expert_input_alignment = 1
+    if fp8_backend == Fp8MoeBackend.DEEPGEMM:
+        from vllm.utils.deep_gemm import get_mk_alignment_for_contiguous_layout
+
+        expert_input_alignment = get_mk_alignment_for_contiguous_layout()[0]
+
     return make_moe_kernel(
         moe_quant_config,
         moe_config,
@@ -729,5 +738,6 @@ def make_fp8_moe_kernel(
                 and moe_quant_config.is_block_quantized
                 else None
             ),
+            "expert_input_alignment": expert_input_alignment,
         },
     )
