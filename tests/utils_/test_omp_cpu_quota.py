@@ -53,7 +53,7 @@ def _make_manager(monkeypatch, num_nodes, cpus_per_node, world_size, dp_size=1):
     monkeypatch.setattr(
         ompmultiprocessing.cr_utils,
         "get_visible_memory_node",
-        lambda: list(range(num_nodes)),
+        lambda assigned_node_ids=None: list(range(num_nodes)),
     )
     monkeypatch.setattr(
         ompmultiprocessing.cr_utils,
@@ -73,6 +73,7 @@ def _make_manager(monkeypatch, num_nodes, cpus_per_node, world_size, dp_size=1):
             local_world_size=world_size,
             data_parallel_rank_local=0,
             _api_process_count=dp_size,
+            assigned_physical_gpu_ids=None,
         ),
         kv_transfer_config=None,
     )
