@@ -20,7 +20,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import Executor, Future, InvalidStateError
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import zmq
@@ -726,7 +726,7 @@ class ConsumerControlServer:
         reserve: Callable[[dict[str, Any]], dict[str, Any]],
         status: Callable[[str], dict[str, Any] | None],
         complete: Callable[[str, str], tuple[bool, bool]],
-        cancel: Callable[[str, str, bool, bool], bool],
+        cancel: Callable[[str, str, bool, bool], bool | Literal["ready"]],
         reap: Callable[[], int],
         peer_ports: list[int] | None = None,
         device: torch.device | None = None,
@@ -938,14 +938,15 @@ class ConsumerControlServer:
                                 else completions[0]
                             )
                         elif op == "cancel":
-                            result = {
-                                "cancelled": self._cancel(
-                                    str(request["transfer_id"]),
-                                    str(request.get("reservation_id", "")),
-                                    bool(request.get("abandon", False)),
-                                    bool(request.get("refresh", False)),
-                                )
-                            }
+                            outcome = self._cancel(
+                                str(request["transfer_id"]),
+                                str(request.get("reservation_id", "")),
+                                bool(request.get("abandon", False)),
+                                bool(request.get("refresh", False)),
+                            )
+                            result = {"cancelled": outcome is True}
+                            if outcome == "ready":
+                                result["ready"] = True
                             flush_reservation_events()
                         elif op == "fail":
                             transfer_id = str(request["transfer_id"])
