@@ -238,11 +238,19 @@ class MockOffloadingWorker(OffloadingWorker):
                 )
                 self.completed_transfers.append(result)
 
-    def wait(self, job_ids: set[int]) -> None:
-        self.flushed_jobs |= job_ids
-        self.complete_jobs(job_ids)
+    def wait_loads(self, job_ids: set[int]) -> None:
+        self._wait(job_ids)
 
-    def make_compute_wait(self, job_ids: set[int]) -> None:
+    def wait_stores(self, job_ids: set[int]) -> None:
+        self._wait(job_ids)
+
+    def make_compute_wait_loads(self, job_ids: set[int]) -> None:
+        self._wait(job_ids)
+
+    def make_compute_wait_stores(self, job_ids: set[int]) -> None:
+        self._wait(job_ids)
+
+    def _wait(self, job_ids: set[int]) -> None:
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
 

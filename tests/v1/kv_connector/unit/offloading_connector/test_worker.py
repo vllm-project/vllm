@@ -306,8 +306,8 @@ def test_handle_preemptions_non_writer_acks_flushed_store():
 
     assert worker.worker is not None
     worker.worker.submit_store.assert_not_called()
-    worker.worker.make_compute_wait.assert_called_once_with({10})
-    worker.worker.wait.assert_not_called()
+    worker.worker.make_compute_wait_stores.assert_called_once_with({10})
+    worker.worker.wait_stores.assert_not_called()
     assert metadata.store_jobs == {}
     meta = worker.build_connector_worker_meta()
     assert meta is not None
@@ -346,9 +346,9 @@ def test_load_completion(sync: bool):
     expedited = worker.worker.submit_load.call_args.kwargs.get("expedited", False)
     assert expedited == sync
     if sync:
-        worker.worker.wait.assert_called_once_with({11})
+        worker.worker.wait_loads.assert_called_once_with({11})
     else:
-        worker.worker.wait.assert_not_called()
+        worker.worker.wait_loads.assert_not_called()
 
     worker.worker.get_finished_loads.return_value = [
         TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
@@ -738,7 +738,7 @@ def test_store_flush_does_not_wait_for_an_unrelated_load_submit():
         assert finished.wait(timeout=1)
         thread.join(timeout=1)
         worker.worker.submit_store.assert_called_once()
-        worker.worker.make_compute_wait.assert_called_once_with({51})
+        worker.worker.make_compute_wait_stores.assert_called_once_with({51})
     finally:
         release.set()
         worker.shutdown()
@@ -777,7 +777,7 @@ def test_load_flush_waits_until_that_load_is_submitted():
         release.set()
         assert finished.wait(timeout=2)
         thread.join(timeout=1)
-        worker.worker.make_compute_wait.assert_called_once_with({11})
+        worker.worker.make_compute_wait_loads.assert_called_once_with({11})
     finally:
         release.set()
         worker.shutdown()
@@ -1518,24 +1518,25 @@ def _cpu_worker(worker, runtime=None):
     return CPUOffloadingWorker(endpoint=endpoint)
 
 
-def test_make_compute_wait_covers_every_direction_handler():
-    """Store, regular load and expedited load leave the host unblocked."""
+def test_make_compute_wait_stays_on_its_own_direction():
+    """Store and load fences must not enter the other direction's handlers."""
     from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 
     connector_worker, _ = _make_worker(_kv_cache_config(1))
     worker = _cpu_worker(connector_worker, runtime=MagicMock(spec=DeviceRuntime))
-    handlers = (
-        worker._store_handler,
-        worker._load_handler,
-        worker._expedited_load_handler,
-    )
-    for handler in handlers:
-        handler.make_compute_wait = MagicMock()
+    worker._store_handler.make_compute_wait = MagicMock()
+    worker._load_handler.make_compute_wait = MagicMock()
+    worker._expedited_load_handler.make_compute_wait = MagicMock()
 
-    worker.make_compute_wait({3})
+    worker.make_compute_wait_stores({3})
+    worker._store_handler.make_compute_wait.assert_called_once_with({3})
+    worker._load_handler.make_compute_wait.assert_not_called()
+    worker._expedited_load_handler.make_compute_wait.assert_not_called()
 
-    for handler in handlers:
-        handler.make_compute_wait.assert_called_once_with({3})
+    worker.make_compute_wait_loads({4})
+    worker._load_handler.make_compute_wait.assert_called_once_with({4})
+    worker._expedited_load_handler.make_compute_wait.assert_called_once_with({4})
+    worker._store_handler.make_compute_wait.assert_called_once_with({3})
 
 
 def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
@@ -1546,8 +1547,8 @@ def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
     worker.handle_preemptions(metadata)
 
     assert worker.worker is not None
-    worker.worker.make_compute_wait.assert_called_once_with({25})
-    worker.worker.wait.assert_not_called()
+    worker.worker.make_compute_wait_stores.assert_called_once_with({25})
+    worker.worker.wait_stores.assert_not_called()
 
 
 def test_the_flush_copy_goes_out_before_the_background_ones():
@@ -1574,7 +1575,8 @@ def test_no_flush_submits_the_deferred_stores_without_a_wait():
     assert worker.worker is not None
     assert [c.args[0] for c in worker.worker.submit_store.call_args_list] == [70]
     assert list(meta.store_jobs) == [71]
-    worker.worker.make_compute_wait.assert_not_called()
+    worker.worker.make_compute_wait_stores.assert_not_called()
+    worker.worker.make_compute_wait_loads.assert_not_called()
 
     worker.prepare_store_kv(meta)
     worker.handle_preemptions(_empty_metadata())
@@ -1592,8 +1594,8 @@ def test_a_flushed_load_job_makes_compute_wait():
     worker.handle_preemptions(metadata)
 
     assert worker.worker is not None
-    worker.worker.make_compute_wait.assert_called_once_with({77})
-    worker.worker.wait.assert_not_called()
+    worker.worker.make_compute_wait_loads.assert_called_once_with({77})
+    worker.worker.wait_loads.assert_not_called()
 
 
 def test_make_compute_wait_covers_only_the_flush_jobs():
@@ -1605,7 +1607,7 @@ def test_make_compute_wait_covers_only_the_flush_jobs():
     worker.handle_preemptions(metadata)
 
     assert worker.worker is not None
-    worker.worker.make_compute_wait.assert_called_once_with({51})
+    worker.worker.make_compute_wait_stores.assert_called_once_with({51})
 
 
 @pytest.mark.parametrize(
@@ -1627,9 +1629,12 @@ def test_flushed_loads_are_fenced_before_current_stores(
     worker.worker.submit_store.side_effect = lambda job_id, *_: (
         events.append(("submit", job_id)) or True
     )
-    worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
-        ("wait", set(job_ids))
-    )
+
+    def record_wait(job_ids: set[int]) -> None:
+        events.append(("wait", set(job_ids)))
+
+    worker.worker.make_compute_wait_loads.side_effect = record_wait
+    worker.worker.make_compute_wait_stores.side_effect = record_wait
 
     worker.submit_loads_in_background(_load_metadata(58, sync=True))
     worker.submit_loads_in_background(_load_metadata(59, sync=False))
@@ -1660,7 +1665,7 @@ def test_preemption_stores_submit_in_handle_preemptions(
     worker.worker.submit_store.side_effect = lambda job_id, *_: (
         events.append(("submit_store", job_id)) or True
     )
-    worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
+    worker.worker.make_compute_wait_stores.side_effect = lambda job_ids: events.append(
         ("compute_wait", set(job_ids))
     )
 
@@ -1737,7 +1742,7 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
         connector_worker.handle_preemptions(later)
         kv_tensor[2].fill_(88)
         torch.accelerator.current_stream().synchronize()
-        worker.wait({1, 2})
+        worker.wait_stores({1, 2})
         finished = worker.get_finished_stores()
         assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
 
@@ -1746,7 +1751,7 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
             connector_worker._kv_caches,
         )
         assert worker.submit_load(3, CPULoadStoreSpec([0, 1]), load_ptrs)
-        worker.wait({3})
+        worker.wait_loads({3})
         assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 33))
         assert torch.equal(kv_tensor[4], torch.full_like(kv_tensor[4], 44))
     finally:
@@ -1790,7 +1795,7 @@ def test_reset_flushed_store_is_not_overwritten_by_stale_deferred_store():
             connector_worker._kv_caches,
         )
         assert worker.submit_load(3, CPULoadStoreSpec([0]), load_ptrs)
-        worker.wait({3})
+        worker.wait_loads({3})
         assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 22))
     finally:
         worker.shutdown()
@@ -1810,7 +1815,7 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
     )
     assert worker.submit_store(1, device_ptrs, CPULoadStoreSpec([0]))
 
-    worker.make_compute_wait({1})
+    worker.make_compute_wait_stores({1})
     torch.accelerator.current_stream().synchronize()
 
     finished = worker.get_finished_stores()

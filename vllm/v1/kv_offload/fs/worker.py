@@ -74,17 +74,26 @@ class FSOffloadingWorker(OffloadingWorker):
         self._store_transfers: dict[int, _Transfer] = {}
         self._load_transfers: dict[int, _Transfer] = {}
 
-    def _completions(self, job_ids: set[int]) -> Generator[IOCompletion]:
+    def _completions(
+        self, transfers: dict[int, _Transfer], job_ids: set[int]
+    ) -> Generator[IOCompletion]:
         for job_id in job_ids:
-            transfer = self._store_transfers.get(job_id)
-            if transfer is None:
-                transfer = self._load_transfers.get(job_id)
+            transfer = transfers.get(job_id)
             if transfer is not None:
                 yield from transfer.completions
 
-    def make_compute_wait(self, job_ids: set[int]) -> None:
+    def make_compute_wait_loads(self, job_ids: set[int]) -> None:
         """The I/O runs on host threads, so the host waits out the copies."""
-        for completion in self._completions(job_ids):
+        self._make_compute_wait(self._load_transfers, job_ids)
+
+    def make_compute_wait_stores(self, job_ids: set[int]) -> None:
+        """The I/O runs on host threads, so the host waits out the copies."""
+        self._make_compute_wait(self._store_transfers, job_ids)
+
+    def _make_compute_wait(
+        self, transfers: dict[int, _Transfer], job_ids: set[int]
+    ) -> None:
+        for completion in self._completions(transfers, job_ids):
             with contextlib.suppress(Exception):
                 completion.result()  # get_finished reports the failure.
 
@@ -184,9 +193,15 @@ class FSOffloadingWorker(OffloadingWorker):
             del transfers[job_id]
         return results
 
-    def wait(self, job_ids: set[int]) -> None:
+    def wait_loads(self, job_ids: set[int]) -> None:
+        self._wait(self._load_transfers, job_ids)
+
+    def wait_stores(self, job_ids: set[int]) -> None:
+        self._wait(self._store_transfers, job_ids)
+
+    def _wait(self, transfers: dict[int, _Transfer], job_ids: set[int]) -> None:
         first_error: Exception | None = None
-        for completion in self._completions(job_ids):
+        for completion in self._completions(transfers, job_ids):
             try:
                 completion.result()
             except Exception as exc:

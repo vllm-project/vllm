@@ -334,7 +334,7 @@ def test_wait_drains_remaining_completions_before_raising(
         job_ids = {1}
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        wait_future: Future[None] = executor.submit(worker.wait, job_ids)
+        wait_future: Future[None] = executor.submit(worker.wait_loads, job_ids)
         try:
             assert pending_started.wait(timeout=10)
             assert not wait_future.done()

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import threading
 from collections import defaultdict
 from typing import NamedTuple
 
@@ -100,8 +99,6 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
-        # Store-direction calls, and worker methods that still touch store state.
-        self._store_worker_lock = threading.Lock()
         self._load_submitter: LoadSubmitter | None = None
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
@@ -264,8 +261,7 @@ class OffloadingConnectorWorker:
             for job in flushed:
                 self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
-                with self._store_worker_lock:
-                    self.worker.make_compute_wait(remaining)
+                self.worker.make_compute_wait_stores(remaining)
 
             for job in unflushed_deferred:
                 self._submit_store(job)
@@ -276,8 +272,7 @@ class OffloadingConnectorWorker:
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
-        with self._store_worker_lock:
-            submitted = self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec)
+        submitted = self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec)
         if not submitted:
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
@@ -290,9 +285,7 @@ class OffloadingConnectorWorker:
     def _ensure_load_submitter(self) -> LoadSubmitter:
         assert self.worker is not None
         if self._load_submitter is None:
-            self._load_submitter = LoadSubmitter(
-                self.worker, self._kv_caches, self._store_worker_lock
-            )
+            self._load_submitter = LoadSubmitter(self.worker, self._kv_caches)
         return self._load_submitter
 
     def submit_loads_in_background(self, metadata: OffloadingConnectorMetadata) -> None:
@@ -335,12 +328,7 @@ class OffloadingConnectorWorker:
             self._finished_recving.add(req_id)
         self._rejected_loads.clear()
         finished_recving, self._finished_recving = self._finished_recving, set()
-        if self._store_worker_lock.acquire(blocking=False):
-            try:
-                store_results = self.worker.get_finished_stores()
-            finally:
-                self._store_worker_lock.release()
-            self._apply_store_results(store_results)
+        self._apply_store_results(self.worker.get_finished_stores())
         return set(), finished_recving
 
     def _apply_load_reports(self) -> None:

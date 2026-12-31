@@ -783,15 +783,19 @@ class CPUOffloadingWorker(OffloadingWorker):
     def get_finished_stores(self) -> list[TransferResult]:
         return self._store_handler.get_finished()
 
-    def wait(self, job_ids: set[int]) -> None:
-        self._store_handler.wait(job_ids)
+    def wait_loads(self, job_ids: set[int]) -> None:
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
 
-    def make_compute_wait(self, job_ids: set[int]) -> None:
-        self._store_handler.make_compute_wait(job_ids)
+    def wait_stores(self, job_ids: set[int]) -> None:
+        self._store_handler.wait(job_ids)
+
+    def make_compute_wait_loads(self, job_ids: set[int]) -> None:
         self._load_handler.make_compute_wait(job_ids)
         self._expedited_load_handler.make_compute_wait(job_ids)
+
+    def make_compute_wait_stores(self, job_ids: set[int]) -> None:
+        self._store_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
         # Host setup must finish before the rows it touches are released.

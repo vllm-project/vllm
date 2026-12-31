@@ -55,11 +55,9 @@ class LoadSubmitter:
         self,
         worker: OffloadingWorker,
         kv_caches: CanonicalKVCaches,
-        store_worker_lock: threading.Lock,
     ):
         self._worker = worker
         self._kv_caches = kv_caches
-        self._store_worker_lock = store_worker_lock
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
         self._ready = threading.Event()
@@ -248,9 +246,7 @@ class LoadSubmitter:
         self._fence = None
         try:
             if active:
-                # make_compute_wait still looks up store jobs on some backends.
-                with self._store_worker_lock:
-                    self._worker.make_compute_wait(active)
+                self._worker.make_compute_wait_loads(active)
                 self._poll()
         finally:
             fence.done.set()
@@ -281,9 +277,7 @@ class LoadSubmitter:
                 raise RuntimeError(f"KV offload sync load job {job_id} failed")
             self._reports.put(LoadReport(job_id, load, False, False, True, None, None))
         if sync_job_ids:
-            # wait() still looks up store jobs on some backends.
-            with self._store_worker_lock:
-                self._worker.wait(sync_job_ids)
+            self._worker.wait_loads(sync_job_ids)
 
     def _poll(self) -> None:
         for transfer_result in self._worker.get_finished_loads():
