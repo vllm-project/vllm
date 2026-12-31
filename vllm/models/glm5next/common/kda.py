@@ -11,6 +11,9 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_source,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -1166,6 +1169,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             recurrent_state,
         )
         if num_fused_decodes and attn_metadata_narrowed.num_prefills == 0:
+            maybe_transfer_kv_source(self.prefix, save=True)
             return
 
         # Split projections / gating into spec (draft-verify) and non-spec token
@@ -1455,3 +1459,4 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             normed = self.o_norm(live_out, g2[num_fused_decodes:num_actual_tokens])
             if normed.data_ptr() != live_out.data_ptr():
                 live_out.copy_(normed)
+        maybe_transfer_kv_source(self.prefix, save=True)

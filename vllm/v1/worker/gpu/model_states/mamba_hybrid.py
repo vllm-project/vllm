@@ -10,6 +10,8 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsKVSourceTransfer
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -228,6 +230,11 @@ class MambaHybridModelState(DefaultModelState):
             MAMBA_BLOCK_SIZE=ctx.block_size,
         )
 
+        if has_kv_transfer_group():
+            connector = get_kv_transfer_group()
+            if isinstance(connector, SupportsKVSourceTransfer):
+                for name in connector.precopy_kv_layers:
+                    connector.wait_for_layer_load(name)
         ctx.run_fused_precopy(
             num_reqs,
             self._mamba_state_idx_gpu,

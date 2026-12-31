@@ -735,3 +735,123 @@ PYTHONHASHSEED=<shared-value> vllm serve ...
 Set `kv_load_failure_policy="recompute"` in the KV transfer configuration to
 recompute failed remote loads locally. The existing `"fail"` policy terminates
 affected requests. Transfer completion is reported after synchronous SDK return.
+
+## Optional layerwise prefill transfers
+
+The default remains asynchronous Bulk GET and ordinary Bulk PUT. For a
+memory-backed Mooncake Store with the range Session APIs (for example,
+Mooncake 0.3.14), a worker can start reading all relevant objects before
+prefill and wait just before each KV dependency. Example for a read-only
+consumer with a separate, already populated producer:
+
+```bash
+export PYTHONHASHSEED=1017
+vllm serve "$MODEL" --enable-prefix-caching --enforce-eager \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeStoreConnector",
+    "kv_role": "kv_consumer",
+    "kv_load_failure_policy": "fail",
+    "kv_connector_extra_config": {
+      "use_layerwise": true,
+      "layerwise_get": true,
+      "layerwise_put": false,
+      "cache_prefix": "example-shared-prefix"
+    }
+  }'
+```
+
+Use the same model, cache layout, TP, hash seed and prefix on the writer.
+The Store keys and order of bytes are unchanged. The prefix should be unique
+to compatible deployments. To enable both directions set `kv_role` to
+`kv_both` and set both direction flags to true.
+
+| Option | Default | Behavior |
+|---|---|---|
+| `use_layerwise` | `false` | Opt in to Session transfers. |
+| `layerwise_get` | `true` when enabled | Requires lookup. The connector requests same-step computation and transfers on a background reader. |
+| `layerwise_put` | `true` when enabled | Applies to prefill producers. A consumer without decode saves never writes. |
+
+A disabled direction retains its ordinary Bulk behavior. For a write-only
+test use `kv_producer` with `enable_lookup=false`. Leave `load_async` at
+its default. With only layerwise PUT enabled, GET still uses the scheduler's
+asynchronous load path. With layerwise GET the scheduler can spend token
+budget before remote data arrives. This can reduce latency on a cache hit
+but also delay unrelated requests. Benchmark mixed traffic and tails.
+
+The reader opens a step's sessions and proceeds in execution order. All
+destinations for a point must be ready before it is consumed. On partial
+physical pages the step waits before forward to prevent overwriting new
+suffix KV. Shared sources can produce several dependent tensors. Hybrid
+recurrent states must be loaded before the fused state copy. The sender
+observes producer events and defers a replayed source until forward ends.
+A synchronous GET that can affect a save requires approval across workers
+before publication. A late or exceptional tail save can still use Bulk.
+
+### Execution and restrictions
+
+Use a direct connector with NVIDIA, rank-local device KV, and an in-memory
+Store. The initial scope excludes composite connectors, PP, context
+parallelism, microbatch splitting, speculative decoding, auxiliary output,
+sleep mode, shared PD engines, selective leases, disk staging, HiSparse
+and decode-cache writes. Unsupported layouts and incompatible TP plans
+raise errors. Revert to the default by removing the layerwise options
+and restarting all workers.
+
+For shared KV, sparse MLA or recurrent checkpoints use eager execution or
+Breakable CUDA Graphs. For the latter remove `--enforce-eager`, set
+`VLLM_USE_BREAKABLE_CUDAGRAPH=1` and pass
+`--compilation-config '{"mode":"NONE","cudagraph_mode":"PIECEWISE"}'`.
+Sparse MLA requires `--additional-config '{"decode_backend":"stock"}'`.
+Hybrid checkpoints require prefix caching. FULL graphs are unsupported.
+Standard attention keeps its native callbacks. The stock DeepSeek V3.2
+attention path already wraps sparse selection. DeepSeek V4.1 sources call
+the same connector methods for both regular and KV-only forwards. The
+GLM-5.3-Flash kpool indexer waits by index name before accessing its cache.
+The worker resolves that name to the owner of both cache components.
+Pre-copy waits run before the hybrid state copy. KDA reports writes inside
+its existing eager region. No module forward hooks are registered.
+
+For registered Qwen/OLMo/Kimi GDN, Kimi KDA and Mamba2 snapshot
+operators the pre-copy deadline is shared. One logical GET covers their
+pinned state ranges, keeping all original Store keys and offsets. They
+share a final producer event after attention saves. A pure state model
+has little opportunity for layerwise overlap. Kimi dense MLA uses its
+existing callback. Kimi K3.1 DSA waits before both packed and regular
+paths. MiniMax M3 pairs the registered index with its attention.
+Step5 pairs the summary with its owner and excludes the local tail ring.
+Use these paths only with disjoint prefix and suffix pages or the partial
+page barrier. Keep KV-sharing fast prefill disabled for Gemma 4.
+
+The specialized paths require the matching model code. Arbitrary sparse
+indexers, other recurrent states, ReplaySSM and fast KV-sharing prefill
+are not enabled by this option. Verify device and graph execution before
+deployment. An attention callback alone cannot establish model compatibility.
+
+A completed short read or missing key invalidates affected requests. The
+worker initializes failed destinations to keep the ranks in the same
+forward. The scheduler discards affected outputs and applies the configured
+failure policy. A failed save does not advance its saved offset. A lost SDK
+response, a stuck operation or an invalid dependency order can require
+retiring the worker. A timeout cannot cancel a device transfer. Drain the
+engine and reconcile session state before reusing memory or restarting.
+
+With layerwise transfer enabled, use JSON booleans for lookup and save
+options. String booleans are normalized before constructing either side.
+Flint on the SM100 family with TP=1 must use Bulk. Its outer attention
+can bypass the registered layer. Unknown or mismatched bindings fail
+startup. DEBUG logging additionally checks for conflicting GET destinations
+before opening the read session. This check sorts the local address ranges.
+
+Only normally completed requests can register a finish-time save with
+layerwise GET. A failed validation can suppress other saves in the same
+step. An explicit reservation failure drops the job and revokes its
+successful reservations. Ambiguous I/O may require retiring the worker.
+
+For timing, use `load_get_range` and `save_put_range` for individual SDK
+range calls, including reply validation. Bytes are requested bytes.
+`save_session` includes producer and approval waits and can overlap
+other jobs. Do not sum it with range times or interpret it as wire time.
+
+A partial vote starts a 60-second deadline for that transaction. Later
+scheduler activity checks the deadline and raises on expiry. This does not
+poll an idle engine or detect a complete absence of worker replies.
