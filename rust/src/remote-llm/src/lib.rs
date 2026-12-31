@@ -27,8 +27,8 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
-    GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage, Result,
-    WeightVersions,
+    GenerateRequest, GenerationTask, Llm, LlmInfo, MmInputFormat, NotReady, PromptCacheUsage,
+    Result, WeightVersions,
 };
 
 use vllm_proto as pb;
@@ -76,7 +76,7 @@ impl GrpcLlm {
     pub fn new(channel: Channel, max_model_len: NonZeroU32) -> Self {
         let info = LlmInfo {
             max_model_len: max_model_len.get(),
-            model_dtype: None,
+            mm_input_format: MmInputFormat::Images,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,
@@ -211,11 +211,6 @@ impl Llm for GrpcLlm {
 }
 
 fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
-    if request.mm_features.is_some() {
-        return Err(Error::Unsupported {
-            field: "multimodal inputs",
-        });
-    }
     if request.lora_request.is_some() {
         return Err(Error::Unsupported {
             field: "lora_request",
@@ -361,7 +356,7 @@ async fn generate_outputs_from_proto(
                 terminal.and_then(|f| f.ec_transfer_params_json.as_deref()),
             )?,
             sampling_mask: None,
-            spec_decode_metrics: None,
+            spec_decode_chunks: Default::default(),
             routed_experts: Default::default(),
             aux_objects: None,
             remaining_prefill_tokens: None,
@@ -425,6 +420,8 @@ fn tokenizer_from_model_info(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use tonic_health::server::HealthReporter;
     use vllm_llm::GenerateOutputStreamExt as _;
 
@@ -589,9 +586,9 @@ mod tests {
     async fn terminal_count_must_match_streamed_tokens() {
         let frames = futures::stream::iter(terminal_frames(2));
         let mut decoded = generate_outputs_from_proto("test".into(), frames).boxed();
-        assert!(
-            matches!(decoded.next().await, Some(Err(Error::Remote { message }))
-            if message.contains("token count"))
+        assert_matches!(
+            decoded.next().await,
+            Some(Err(Error::Remote { message })) if message.contains("token count")
         );
     }
 
@@ -693,8 +690,9 @@ mod tests {
             .await
             .expect("status")
             .expect_err("terminal frame must wait for status");
-        assert!(
-            matches!(error, Error::Unavailable { message } if message.contains("worker stopped"))
+        assert_matches!(
+            error,
+            Error::Unavailable { message } if message.contains("worker stopped")
         );
     }
 }
