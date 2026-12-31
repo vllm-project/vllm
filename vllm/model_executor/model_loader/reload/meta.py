@@ -66,32 +66,32 @@ def _is_non_persistent_parameter_alias_buffer(
     layer: torch.nn.Module,
     name: str,
     buffer: torch.Tensor,
-    parameter_storage_ptrs: set[int],
+    parameter_storage_keys: set[int],
 ) -> bool:
     if name not in layer._non_persistent_buffers_set:
         return False
 
-    buffer_storage_ptr = _tensor_storage_ptr(buffer)
+    buffer_storage_key = _tensor_storage_key(buffer)
     return (
-        buffer_storage_ptr is not None and buffer_storage_ptr in parameter_storage_ptrs
+        buffer_storage_key is not None and buffer_storage_key in parameter_storage_keys
     )
 
 
-def _tensor_storage_ptr(tensor: torch.Tensor) -> int | None:
+def _tensor_storage_key(tensor: torch.Tensor) -> int | None:
     if isinstance(tensor, UninitializedParameter):
         return None
 
     try:
-        return tensor.untyped_storage().data_ptr()
+        return tensor.untyped_storage()._cdata
     except (RuntimeError, ValueError):
         return None
 
 
-def _parameter_storage_ptrs(layer: torch.nn.Module) -> set[int]:
+def _parameter_storage_keys(layer: torch.nn.Module) -> set[int]:
     return {
-        storage_ptr
+        storage_key
         for param in layer.parameters(recurse=True)
-        if (storage_ptr := _tensor_storage_ptr(param)) is not None
+        if (storage_key := _tensor_storage_key(param)) is not None
     }
 
 
@@ -102,7 +102,7 @@ def capture_layer_to_meta(layer: torch.nn.Module) -> LayerTensors:
         return ({}, {})
 
     params, buffers = get_layer_params_buffers(layer)
-    parameter_storage_ptrs = _parameter_storage_ptrs(layer)
+    parameter_storage_keys = _parameter_storage_keys(layer)
     return (
         {
             name: sanitize_layer_refs(to_meta_tensor(param), layer)
@@ -114,7 +114,7 @@ def capture_layer_to_meta(layer: torch.nn.Module) -> LayerTensors:
             for name, buffer in buffers.items()
             if name not in SKIP_TENSORS
             and not _is_non_persistent_parameter_alias_buffer(
-                layer, name, buffer, parameter_storage_ptrs
+                layer, name, buffer, parameter_storage_keys
             )
         },
     )
@@ -173,7 +173,7 @@ class CopyCounter(TorchDispatchMode):
         super().__init__()
         self.copied_numel = 0
 
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+    def __torch_dispatch__(self, func, types, args: tuple = (), kwargs=None):
         if kwargs is None:
             kwargs = {}
 
@@ -201,15 +201,8 @@ def get_numel_loaded(
     with CopyCounter() as counter:
         return_value = weight_loader(*args.args, **args.kwargs)
 
-    # A weight loader fills a single destination parameter, so the number of
-    # loaded elements is at most that parameter's size. Some loaders copy into
-    # the parameter more than once -- e.g. ``composed_weight_loader`` runs an
-    # in-place post-load transform (``param.copy_(fn(param))``) on top of the
-    # initial copy -- which would make CopyCounter report twice the parameter
-    # size. Over-counting inflates the layer's loaded-element total and can
-    # finalize the layer before every parameter is loaded, silently dropping
-    # the trailing parameter(s) (e.g. Mamba ``mixer.D``). Cap the count at the
-    # destination size to keep the per-layer accounting correct.
+    # Cap at the destination size: a loader that copies into the parameter more
+    # than once would otherwise finalize the layer before its last parameters.
     numel = counter.copied_numel
     param = args.arguments.get("param", None)
     if isinstance(param, torch.Tensor):

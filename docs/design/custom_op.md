@@ -8,7 +8,7 @@ This document will introduce how CustomOp works in vLLM and how to implement a n
 
 `CustomOp` manages two dictionaries of all custom ops (i.e., op classes, indexed by registered name) in its class, for vLLM and OOT plugins respectively.
 
-We can use `@CustomOp.register("op_name")` to register an op class to the `CustomOp` system. After this, the `op_name` and its class will be added into the `op_registry` dictionary. In addition, We can also register an OOT op by `@CustomOp.register_oot("op_name")`. We will introduce this mechanism in detail later.
+We can use `@CustomOp.register("op_name")` to register an op class to the `CustomOp` system. After this, the `op_name` and its class will be added into the `op_registry` dictionary. In addition, We can also register an OOT op by `@CustomOp.register_oot(name="OriginalClassName")`. We will introduce this mechanism in detail later.
 
 When a `CustomOp` is called (i.e., call its `forward()` method), if it is enabled (i.e., with `--compilation-config.custom_ops '["+op_name"]'`), it will automatically dispatch the forward method to the appropriate backend according to `current_platform`. Otherwise (i.e., it is disabled), it will only call the `forward_native()` method to use PyTorch-native implementation of this forward method.
 
@@ -116,8 +116,6 @@ For example:
 **7. Mamba:**
 
 ```python
---8<-- "vllm/model_executor/layers/mamba/mamba_mixer.py:mamba_mixer"
-
 --8<-- "vllm/model_executor/layers/mamba/mamba_mixer2.py:mamba_mixer2"
 
 --8<-- "vllm/model_executor/layers/mamba/mamba_mixer2.py:mixer2_gated_rms_norm"
@@ -280,7 +278,7 @@ Taking `MMEncoderAttention` as an example:
     from vllm.model_executor.custom_op import CustomOp
 
 
-    @CustomOp.register_oot("MMEncoderAttention")
+    @CustomOp.register_oot(name="MMEncoderAttention")
     class CustomMMEncoderAttention(MMEncoderAttention):
 
         def __init__(...):

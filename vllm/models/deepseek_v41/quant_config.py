@@ -16,12 +16,14 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    resolve_default_moe_activation_key,
+)
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    is_layer_skipped,
     kMxfp8Dynamic,
     kMxfp8Static,
 )
@@ -32,31 +34,19 @@ _EXPERTS_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.ffn\.experts$")
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.modelopt import (
-        ModelOptLinearMethod,
         ModelOptNvFp4Config,
     )
 
 
-def _mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
-    """The method of the MXFP8 linear layers; NVIDIA GPUs choose it in
-    `nvidia/quantization.py`."""
-    if current_platform.is_cuda():
-        from .nvidia.quantization import mxfp8_linear_method_cls
-
-        return mxfp8_linear_method_cls()
-    from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
-
-    return ModelOptLinearMethod
-
-
 def _mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
-    """The method of the MXFP4 routed experts; NVIDIA GPUs choose it in
-    `nvidia/quantization.py`."""
+    """The method of the MXFP4 routed experts."""
     if current_platform.is_cuda():
-        from .nvidia.quantization import mxfp4_moe_method
-
-        return mxfp4_moe_method(moe)
-    return Mxfp4MoEMethod(moe, activation_key=kMxfp8Dynamic)
+        return Mxfp4MoEMethod(moe, activation_key=kMxfp8Dynamic)
+    # The checkpoint does not serialize an activation scheme for its experts;
+    # MXFP8 is only a default the user may override.
+    return Mxfp4MoEMethod(
+        moe, activation_key=resolve_default_moe_activation_key(kMxfp8Dynamic)
+    )
 
 
 class DeepseekV4FP8Config(Fp8Config):
@@ -249,26 +239,20 @@ class DeepseekV4FP8Config(Fp8Config):
             and self.weight_block_size == [32, 32]
             and self.is_scale_e8m0
         ):
-            if is_layer_skipped(
-                prefix=prefix,
-                ignored_layers=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-                match_mode=self.ignored_layers_match_mode,
-            ):
+            if self.is_ignored(prefix):
                 return UnquantizedLinearMethod()
-            from vllm.model_executor.layers.quantization.modelopt import CkptCtx
+            from vllm.model_executor.layers.quantization.modelopt import (
+                CkptCtx,
+                ModelOptLinearMethod,
+            )
 
             rows, cols = self.weight_block_size
-            return _mxfp8_linear_method_cls()(
+            return ModelOptLinearMethod(
                 QuantSpec(weight=kMxfp8Static, activation=kMxfp8Dynamic),
                 CkptCtx(scale_block_size=(rows, cols)),
             )
         if isinstance(layer, RoutedExperts):
-            if is_layer_skipped(
-                prefix=prefix,
-                ignored_layers=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-            ):
+            if self.is_ignored(prefix):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             if self.expert_dtype == "fp4":
                 if self._is_nvfp4_expert_layer(prefix):

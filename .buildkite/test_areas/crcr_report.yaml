@@ -26,5 +26,6 @@ steps:
     # sends its partial report rather than being killed with nothing sent.
     timeout_in_minutes: 480
     device: cpu-small
+    working_dir: "/vllm-workspace/"
     commands:
       - bash /vllm-workspace/.buildkite/scripts/crcr-report.sh

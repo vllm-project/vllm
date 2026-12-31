@@ -12,7 +12,6 @@ a subclass sets their size. DeepSeek-V4.1's builder does, and with
 candidate consumers share.
 """
 
-import bisect
 from dataclasses import dataclass, field, fields, replace
 
 import torch
@@ -22,6 +21,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
@@ -29,6 +29,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV4IndexerBackend,
+    DeepseekV32IndexerBackend,
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerMetadataBuilder,
     DeepseekV32IndexerPrefillChunkMetadata,
@@ -230,7 +231,7 @@ def plan_prefill_chunks(
     plans = []
     for chunk in chunks:
         t0, t1 = chunk.token_start, chunk.token_end
-        first = bisect.bisect_right(query_start_loc, t0) - 1
+        first = chunk.req_start
         requests = []
         for req in range(chunk.num_reqs):
             lo = max(query_start_loc[first + req], t0) - t0
@@ -363,6 +364,25 @@ class DeepseekV4RocmMxfp4IndexerBackend(DeepseekV4IndexerBackend):
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_V4_ROCM_MXFP4_INDEXER"
+
+    @staticmethod
+    def get_builder_cls() -> type["RocmMxfp4IndexerMetadataBuilder"]:
+        return RocmMxfp4IndexerMetadataBuilder
+
+
+class DeepseekV32RocmMxfp4IndexerBackend(DeepseekV32IndexerBackend):
+    """The DeepSeek-V3.2 / GLM-5 indexer on the paged MXFP4 cache."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "DEEPSEEK_V32_ROCM_MXFP4_INDEXER"
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        # aiter's kernel reads 64-entry KV tiles that may not straddle a page.
+        return [64, 128]
 
     @staticmethod
     def get_builder_cls() -> type["RocmMxfp4IndexerMetadataBuilder"]:
@@ -565,15 +585,19 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             )
         if base.prefill is not None:
             assert cm.seq_lens_cpu_upper_bound is not None
+            qsl, qsl_cpu = cm.query_start_loc, cm.query_start_loc_cpu
+            if (shardq_qsl := base.prefill.shardq_query_start_loc_cpu) is not None:
+                # The chunks are over the ShardQ-gathered tokens.
+                qsl, qsl_cpu = async_tensor_h2d(shardq_qsl, self.device), shardq_qsl
             metadata.prefill_plans = plan_prefill_chunks(
                 base.prefill.chunks,
-                cm.query_start_loc_cpu.tolist(),
+                qsl_cpu.tolist(),
                 cm.seq_lens_cpu_upper_bound,
                 context_lens,
                 self.compress_ratio,
                 self.candidate_block_size,
                 self.min_gather_width,
-                cm.query_start_loc,
+                qsl,
             )
         return metadata
 

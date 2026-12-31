@@ -22,7 +22,7 @@ from typing import IO, Any, NoReturn, TypeAlias, TypedDict
 from urllib.parse import urlparse
 
 import aiohttp
-import orjson
+import meteorjson
 import pybase64 as base64
 import pydantic
 import torch
@@ -268,8 +268,8 @@ class BatchRequestOutput(OpenAIBaseModel):
         if self._raw_body is None:
             return self.model_dump_json()
         line = self.model_dump(mode="json")
-        line["response"]["body"] = orjson.Fragment(self._raw_body)
-        return orjson.dumps(line).decode()
+        line["response"]["body"] = meteorjson.Fragment(self._raw_body)
+        return meteorjson.dumps(line).decode()
 
 
 @config
@@ -588,7 +588,8 @@ async def download_bytes_from_url(
     elif parsed.scheme in ("http", "https"):
         if allowed_media_domains is not None:
             url_spec = parse_url(url)
-            if url_spec.hostname not in allowed_media_domains:
+            allowed_hosts = {domain.strip().lower() for domain in allowed_media_domains}
+            if url_spec.hostname not in allowed_hosts:
                 raise VLLMValidationError(
                     f"The URL must be from one of the allowed domains: "
                     f"{allowed_media_domains}. Input URL domain: "

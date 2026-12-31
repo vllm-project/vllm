@@ -23,6 +23,7 @@ from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.utils import (
     EncoderTimingStats,
+    clone_shared_storage_outputs,
     reserve_encoder_cache_residency,
     sanity_check_mm_encoder_outputs,
 )
@@ -132,11 +133,32 @@ class EncoderRunner:
 
         logger.info_once(
             "Encoder cache will be initialized with a budget of %s tokens, "
-            "and profiled with %s %s items of the maximum feature size.",
+            "and profiled with %s %s items.",
             encoder_budget,
             max_mm_items_per_batch,
             dummy_modality,
         )
+
+        if single_input := budget.get_dummy_encoder_profile_single_input(
+            dummy_mm_inputs
+        ):
+            logger.info_once(
+                "Encoder profiling also runs one %s item that fills the budget "
+                "of %s tokens.",
+                dummy_modality,
+                encoder_budget,
+            )
+            self.execute_mm_encoder(single_input)
+
+        for modality_inputs in budget.get_dummy_encoder_profile_modality_inputs(
+            dummy_mm_inputs
+        ):
+            logger.info_once(
+                "Encoder profiling also runs %s %s items.",
+                len(modality_inputs),
+                modality_inputs[0][0],
+            )
+            self.execute_mm_encoder(modality_inputs)
 
         dummy_encoder_outputs = self.execute_mm_encoder(dummy_mm_inputs)
 
@@ -185,7 +207,9 @@ class EncoderRunner:
                 else self.model.embed_multimodal(**mm_kwargs_batch)
             )
             sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
-            encoder_outputs.extend(batch_outputs)
+            encoder_outputs.extend(clone_shared_storage_outputs(batch_outputs))
+            # The originals may still pin the whole batch's storage.
+            del batch_outputs, cudagraph_output
         return [encoder_outputs[i] for i in np.argsort(order)]
 
     @contextmanager
@@ -258,6 +282,9 @@ class EncoderRunner:
 
             cur_query_start = query_start[i]
             cur_query_end = query_end[i]
+            # An idle PCP rank can retain a request with no local tokens.
+            if cur_query_start == cur_query_end:
+                continue
 
             mm_features = self.encoder_cache.mm_features[req_id]
             lo, hi = get_mm_features_in_window(

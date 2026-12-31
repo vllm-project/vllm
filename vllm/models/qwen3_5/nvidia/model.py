@@ -44,15 +44,12 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-    flashinfer_trtllm_fused_allreduce_norm,
-    fused_allreduce_gemma_rms_norm,
-)
+from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
+    get_input_scale_layout,
 )
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -70,8 +67,10 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
-    kFp8DynamicTokenSym,
+    ScaleLayout,
+    kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
+    kMxfp8Dynamic,
     kNvfp4Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -82,12 +81,14 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     HasInnerState,
     IsHybrid,
+    MambaStateShapes,
     MixtureOfExperts,
     MultiModalEmbeddings,
     SupportsEagle3,
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
+    SupportsReplaySSM,
     _require_is_multimodal,
 )
 from vllm.model_executor.models.qwen3_5 import (
@@ -119,9 +120,9 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
     sequence_parallel_chunk,
-    spec_decode_needs_target_embed,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.platforms import current_platform
@@ -130,34 +131,40 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.flashinfer import has_flashinfer
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
-from .ops.fused_allreduce_norm_quant import fused_allreduce_gemma_rms_norm_quant
+from .ops.ag_gemm import ag_gemm
 from .ops.fused_norm_quant import (
     FP8_DTYPE,
+    NORM_QUANT,
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
+from .ops.gemm_rs import gemm_rs
+from .sequence_parallel import init_fused_sp_min_tokens, use_fused_sp
 
-logger = init_logger(__name__)
 
-
-def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
-    """The input quant key of `linear` that the fused norms can produce.
+def _norm_quant_spec(
+    linear: nn.Module,
+) -> tuple[QuantKey, ScaleLayout | None] | None:
+    """The input quant key and scale layout of `linear` that the fused norms
+    can produce.
 
     Checked per call: keys are exposed after weight loading, and LoRA hides
     them (requires_unquantized_input).
     """
-    key = get_input_quant_key(linear)
-    if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym):
-        return key
-    # The norm writes block scales for exactly K = hidden_size, in whole
-    # 4-column scale tiles (weights only require K % 32 == 0).
-    if (
-        key == kNvfp4Dynamic
-        and nvfp4_weight_padding_bytes(linear) == 0
-        and linear.input_size_per_partition % 64 == 0
+    layout = get_input_scale_layout(linear)
+    key = get_input_quant_key(linear, layout)
+    if key is None or (key, layout) not in NORM_QUANT:
+        return None
+    if key in (kFp8Dynamic128Sym, kMxfp8Dynamic):
+        return (key, layout) if linear.input_size_per_partition % 128 == 0 else None
+    # The norm writes block scales for K = hidden_size in whole 4-column tiles;
+    # swizzled NVFP4 consumers also require unpadded weights.
+    if key == kNvfp4Dynamic and (
+        linear.input_size_per_partition % 64
+        or (layout is None and nvfp4_weight_padding_bytes(linear))
     ):
-        return key
-    return None
+        return None
+    return key, layout
 
 
 def _fused_gdn_gated_rms_norm_quant(
@@ -245,26 +252,35 @@ class Qwen3_5RMSNorm(nn.Module):
         `write_y`; else None) and the residual (x when `residual` is None).
         """
         allreduce = self.reduce_inputs and residual is not None
-        key = None if linear is None else _norm_quant_key(linear)
-        if key is None:
+        spec = None if linear is None else _norm_quant_spec(linear)
+        if spec is None:
             if allreduce:
                 assert residual is not None
+                from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                    fused_allreduce_gemma_rms_norm,
+                )
+
                 return None, *fused_allreduce_gemma_rms_norm(x, residual, self)
             if residual is None:
                 return None, self(x), x
             return None, *self(x, residual)
 
         assert linear is not None
-        if key == kFp8DynamicTokenSym:
-            scale = None
-        elif key == kNvfp4Dynamic:
+        key, layout = spec
+        if key == kNvfp4Dynamic:
             scale = linear.input_global_scale_inv
-        else:
+        elif key == kFp8StaticTensorSym:
             scale = linear.input_scale
+        else:
+            scale = None
         if allreduce:
             assert residual is not None
+            from .ops.fused_allreduce_norm_quant import (
+                fused_allreduce_gemma_rms_norm_quant,
+            )
+
             out = fused_allreduce_gemma_rms_norm_quant(
-                x, residual, self.weight, self.variance_epsilon, scale, key
+                x, residual, self.weight, self.variance_epsilon, scale, key, layout
             )
             if out is not None:
                 return out
@@ -272,7 +288,7 @@ class Qwen3_5RMSNorm(nn.Module):
             # budget): explicit all-reduce, then the Triton norm-quant.
             x = tensor_model_parallel_all_reduce(x)
         q, block_scale, y = gemma_add_rms_norm_quant(
-            x, residual, self.weight, self.variance_epsilon, scale, key, write_y
+            x, residual, self.weight, self.variance_epsilon, scale, key, write_y, layout
         )
         qa = QuantizedActivation(
             data=q,
@@ -280,6 +296,7 @@ class Qwen3_5RMSNorm(nn.Module):
             orig_dtype=x.dtype,
             orig_shape=x.shape,
             quant_key=key,
+            scale_layout=layout,
         )
         return qa, y, x if residual is None else residual
 
@@ -311,8 +328,15 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             get_tensor_model_parallel_world_size() > 1
             and parallel_config.pipeline_parallel_size == 1
             and not self.use_attn_reduce_scatter_for_moe
-            and flashinfer_trtllm_fused_allreduce_norm is not None
         )
+        if self.use_fused_allreduce_norm:
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                flashinfer_trtllm_fused_allreduce_norm,
+            )
+
+            self.use_fused_allreduce_norm = (
+                flashinfer_trtllm_fused_allreduce_norm is not None
+            )
         # Whether this layer's MLP/MoE leaves an un-reduced partial, i.e.
         # whether the *next* norm (or the final norm) must do the all-reduce.
         self.mlp_output_is_partial = self.use_fused_allreduce_norm
@@ -414,6 +438,65 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 ),
             )
 
+    def _gdn_sp_output(self, x: torch.Tensor) -> torch.Tensor:
+        return gemm_rs(self.linear_attn.out_proj, x)
+
+    def _fused_sp_attention(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        num_tokens = positions.shape[-1]
+        if self.layer_type == "linear_attention":
+            # Both GDN input projections consume the same gathered stream.
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+            hidden_states = self.linear_attn.forward_cuda(
+                hidden_states, output_projection=self._gdn_sp_output
+            )
+        else:
+            attn = self.self_attn
+            qkv = ag_gemm(attn.qkv_proj, hidden_states, num_tokens)
+            q, k, v, gate = attn._project_qkv_gate(qkv, positions)
+            hidden_states = attn.attn(q, k, v)
+            if gate is not None:
+                hidden_states, _ = fused_sigmoid_gate_mul(hidden_states, gate)
+            hidden_states = gemm_rs(attn.o_proj, hidden_states)
+
+        if self.layer_scale:
+            hidden_states = hidden_states * (
+                self.attn_layer_scale.to(hidden_states.dtype)[0] + 1
+            )
+        return hidden_states
+
+    def _forward_sp(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        positions: torch.Tensor,
+        fuse_sp: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
+        if fuse_sp:
+            hidden_states = self._fused_sp_attention(hidden_states, positions)
+        else:
+            hidden_states = self._forward_attention(hidden_states, positions)
+
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        if self.use_attn_reduce_scatter_for_moe:
+            hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
+        else:
+            assert isinstance(self.mlp, Qwen3NextMLP)
+            gate_up = ag_gemm(self.mlp.gate_up_proj, hidden_states, positions.shape[-1])
+            hidden_states = gemm_rs(self.mlp.down_proj, self.mlp.act_fn(gate_up))
+        if self.layer_scale:
+            hidden_states = hidden_states * (
+                self.ffn_layer_scale.to(hidden_states.dtype)[0] + 1
+            )
+        return hidden_states, residual
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -421,8 +504,9 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         positions: torch.Tensor,
         **kwargs: object,
     ):
-        if self.use_attn_reduce_scatter_for_moe:
-            return super().forward(hidden_states, residual, positions, **kwargs)
+        fuse_sp = kwargs.get("fuse_sp") is True
+        if self.use_attn_reduce_scatter_for_moe or fuse_sp:
+            return self._forward_sp(hidden_states, residual, positions, fuse_sp)
 
         # Each norm absorbs the preceding row-parallel linear's deferred
         # all-reduce (reduce_inputs) and quantizes for its consumer when it
@@ -510,10 +594,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
 
-        if (
-            get_pp_group().is_first_rank
-            or (config.tie_word_embeddings and get_pp_group().is_last_rank)
-            or spec_decode_needs_target_embed(vllm_config)
+        if get_pp_group().is_first_rank or (
+            config.tie_word_embeddings and get_pp_group().is_last_rank
         ):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size,
@@ -532,6 +614,12 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
+        # Dense can switch to SP dynamically. MoE requires an existing SP layout.
+        self.fused_sp_min_tokens = (
+            init_fused_sp_min_tokens(vllm_config)
+            if config.model_type == "qwen3_5_text" or self.use_sequence_parallel
+            else None
+        )
         # Mirror of the decoder layers' flag (uniform across layers): when
         # True, every layer returns its MLP/MoE output as an un-reduced TP
         # partial, so the final norm and eagle aux captures must all-reduce.
@@ -539,7 +627,9 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             self.layers[self.start_layer], "mlp_output_is_partial", False
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         if get_pp_group().is_last_rank:
@@ -562,6 +652,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         layer_idx: int,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        *,
+        use_sequence_parallel: bool = False,
     ) -> list[torch.Tensor]:
         if residual is None and layer_idx in self.aux_hidden_state_layers:
             # The layer-0 capture aliases the embeddings, which become the
@@ -571,6 +663,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         if (
             residual is not None
             and self.mlp_output_is_partial
+            and not use_sequence_parallel
             and layer_idx in self.aux_hidden_state_layers
         ):
             # hidden_states is an un-reduced TP partial; the aux capture needs
@@ -599,10 +692,10 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             residual = intermediate_tensors["residual"]
 
         full_num_tokens = positions.shape[-1]
-        if self.use_sequence_parallel:
+        fuse_sp = use_fused_sp(full_num_tokens, self.fused_sp_min_tokens)
+        use_sequence_parallel = self.use_sequence_parallel or fuse_sp
+        if use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
-            if residual is not None:
-                residual = sequence_parallel_chunk(residual)
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         for layer_idx, layer in enumerate(
@@ -613,29 +706,33 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
                 positions=positions,
                 hidden_states=hidden_states,
                 residual=residual,
+                fuse_sp=fuse_sp,
             )
             self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, residual
+                aux_hidden_states,
+                layer_idx + 1,
+                hidden_states,
+                residual,
+                use_sequence_parallel=use_sequence_parallel,
             )
 
         if not get_pp_group().is_last_rank:
-            if self.use_sequence_parallel:
-                # PP transport expects full-token tensors replicated across TP ranks.
-                packed = torch.cat([hidden_states, residual], dim=-1)
-                packed = tensor_model_parallel_all_gather(packed, 0)[:full_num_tokens]
-                hidden_states, residual = packed.chunk(2, dim=-1)
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
-        if self.mlp_output_is_partial:
+        if self.mlp_output_is_partial and not use_sequence_parallel:
             # The last layer's MLP/MoE output is an un-reduced TP partial;
             # fuse its all-reduce into the final norm.
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                fused_allreduce_gemma_rms_norm,
+            )
+
             hidden_states, _ = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.norm
             )
         else:
             hidden_states, _ = self.norm(hidden_states, residual)
-        if self.use_sequence_parallel:
+        if use_sequence_parallel:
             if aux_hidden_states:
                 hidden_size = hidden_states.shape[-1]
                 hidden_states = torch.cat([hidden_states, *aux_hidden_states], dim=-1)
@@ -664,6 +761,7 @@ class Qwen3_5ForCausalLMBase(
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
+    SupportsReplaySSM,
 ):
     packed_modules_mapping = {
         "qkv_proj": [
@@ -685,8 +783,16 @@ class Qwen3_5ForCausalLMBase(
     # Some community text-only checkpoints keep the extraneous
     # `model.language_model.` prefix inherited from the VL training stack.
     # Strip it so both prefixed and clean checkpoints load correctly.
+    # Pooling checkpoints saved from the VL classes also carry the vision tower,
+    # and the bare `Qwen3_5Model` layout has no leading `model.`.
     hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_prefix={"model.language_model.": "model.", "mtp.": None},
+        orig_to_new_prefix={
+            "model.language_model.": "model.",
+            "model.visual.": None,
+            "language_model.": "model.",
+            "visual.": None,
+            "mtp.": None,
+        },
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -728,10 +834,6 @@ class Qwen3_5ForCausalLMBase(
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = layers
 
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -750,17 +852,18 @@ class Qwen3_5ForCausalLMBase(
     def get_mamba_state_dtype_from_config(
         cls,
         vllm_config: "VllmConfig",
-    ) -> tuple[torch.dtype, torch.dtype]:
+    ) -> tuple[torch.dtype, ...]:
         return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
+            vllm_config.cache_config.use_replayssm,
         )
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    ) -> MambaStateShapes:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
         tp_size = parallel_config.tensor_parallel_size
@@ -769,6 +872,7 @@ class Qwen3_5ForCausalLMBase(
             if vllm_config.speculative_config
             else 0
         )
+        cache_config = vllm_config.cache_config
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
             hf_config.linear_num_key_heads,
@@ -777,6 +881,7 @@ class Qwen3_5ForCausalLMBase(
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
+            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
         )
 
     @classmethod
@@ -832,7 +937,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
     info=Qwen3_5ProcessingInfo,
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
-class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid):
+class Qwen3_5ForConditionalGeneration(
+    Qwen3VLForConditionalGeneration, IsHybrid, SupportsReplaySSM
+):
     supports_multimodal_pruning = True
 
     hf_to_vllm_mapper = (
@@ -858,10 +965,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        self.is_multimodal_pruning_enabled = (
-            multimodal_config.is_multimodal_pruning_enabled()
-        )
-        self.video_pruning_rate = self.multimodal_config.video_pruning_rate
+        self._init_video_pruning(multimodal_config)
         self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
 
         # attributes needed by EVS-related functions inherited from Qwen3-VL
@@ -887,6 +991,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
             self.language_model = Qwen3_5ForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
@@ -954,17 +1059,18 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
     def get_mamba_state_dtype_from_config(
         cls,
         vllm_config: "VllmConfig",
-    ) -> tuple[torch.dtype, torch.dtype]:
+    ) -> tuple[torch.dtype, ...]:
         return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
+            vllm_config.cache_config.use_replayssm,
         )
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    ) -> MambaStateShapes:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
         tp_size = parallel_config.tensor_parallel_size
@@ -973,6 +1079,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
             if vllm_config.speculative_config
             else 0
         )
+        cache_config = vllm_config.cache_config
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
             hf_config.linear_num_key_heads,
@@ -981,6 +1088,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
+            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
         )
 
     @classmethod
@@ -1064,10 +1172,7 @@ class Qwen3_5MoeForConditionalGeneration(
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        self.is_multimodal_pruning_enabled = (
-            multimodal_config.is_multimodal_pruning_enabled()
-        )
-        self.video_pruning_rate = self.multimodal_config.video_pruning_rate
+        self._init_video_pruning(multimodal_config)
         self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
 
         # attributes needed by EVS-related functions inherited from Qwen3-VL
@@ -1093,6 +1198,7 @@ class Qwen3_5MoeForConditionalGeneration(
             self.language_model = Qwen3_5MoeForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
