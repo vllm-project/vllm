@@ -818,15 +818,38 @@ def _init_parallel_groups(monkeypatch, config, rank=0):
     return groups
 
 
-@pytest.mark.parametrize("tp,pcp,dcp", [(2, 1, 1), (1, 2, 1), (2, 2, 1), (2, 2, 4)])
-def test_combined_group_stays_within_pipeline_stage(monkeypatch, tp, pcp, dcp):
+@pytest.mark.parametrize("override", [None, "tp", "pcp"])
+def test_unused_mamba_parallel_group(monkeypatch, override):
     from tests.config_utils import create_test_vllm_config
-    from vllm.distributed import (
-        combine_groups,
-        get_dcp_group,
-        get_pcp_group,
-        get_tp_group,
+    from vllm.distributed.parallel_state import check_parallel_groups_used
+    from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
+
+    config = create_test_vllm_config()
+    config.parallel_config = ParallelConfig(
+        distributed_executor_backend="mp",
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        tensor_parallel_group_sizes={"mamba": 4} if override == "tp" else {},
+        prefill_context_parallel_group_sizes={"mamba": 1} if override == "pcp" else {},
     )
+    HybridAttentionMambaModelConfig.verify_and_update_config(config)
+    groups = _init_parallel_groups(monkeypatch, config)
+    assert groups["tp.mamba"] == [[0, 1, 2, 3]]
+    assert groups["pcp.mamba"] == [[0], [1], [2], [3]]
+    model = torch.nn.Identity()
+    if override is None:
+        check_parallel_groups_used(model, config.parallel_config)
+    else:
+        with pytest.raises(ValueError, match="No layer uses -tp.mamba 4"):
+            check_parallel_groups_used(model, config.parallel_config)
+
+
+@pytest.mark.parametrize("tp,pcp", [(2, 1), (1, 2), (2, 2)])
+def test_mamba_group_stays_within_pipeline_stage(monkeypatch, tp, pcp):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import ParallelGroup
+    from vllm.distributed import get_pcp_group, get_tp_group
+    from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
 
     config = create_test_vllm_config()
     config.parallel_config = ParallelConfig(
@@ -834,23 +857,14 @@ def test_combined_group_stays_within_pipeline_stage(monkeypatch, tp, pcp, dcp):
         tensor_parallel_size=tp,
         pipeline_parallel_size=2,
         prefill_context_parallel_size=pcp,
-        decode_context_parallel_size=dcp,
     )
+    HybridAttentionMambaModelConfig.verify_and_update_config(config)
     size = tp * pcp
     _init_parallel_groups(monkeypatch, config, rank=size + 1)
-    group = combine_groups(get_pcp_group(), get_tp_group())
+    group = get_tp_group(ParallelGroup.MAMBA)
     assert group.ranks == list(range(size, 2 * size))
-    assert group.world_size == size
     assert group.rank_in_group == 1
-    if pcp == 1:
-        assert group is get_tp_group()
-    elif tp == 1:
-        assert group is get_pcp_group()
-    elif dcp == size:
-        assert group is get_dcp_group()
-        reverse = combine_groups(get_tp_group(), get_pcp_group())
-        assert reverse.ranks == [4, 6, 5, 7]
-        assert reverse.rank_in_group == 2
+    assert get_pcp_group(ParallelGroup.MAMBA).world_size == 1
 
 
 if __name__ == "__main__":

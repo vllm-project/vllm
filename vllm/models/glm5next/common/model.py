@@ -10,7 +10,12 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_ep_group,
@@ -1335,7 +1340,7 @@ class Glm5NextForCausalLM(
         )
         pc = vllm_config.parallel_config
         return MambaStateShapeCalculator.kda_state_shape(
-            pc.tensor_parallel_size * pc.prefill_context_parallel_size,
+            pc.for_group(ParallelGroup.MAMBA).tensor_parallel_size,
             hf_config.linear_num_heads,
             hf_config.linear_head_dim,
             conv_kernel_size=hf_config.linear_conv_kernel_dim,

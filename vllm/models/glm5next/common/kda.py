@@ -7,13 +7,13 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
-    TensorParallelGroup,
-    combine_groups,
+    GroupCoordinator,
     divide,
     get_pcp_group,
     get_tp_group,
+    get_tp_group_override,
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -108,7 +108,7 @@ class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
         input_size: int,
         output_sizes: list[int],
         replicated_shard_ids: tuple[int, ...],
-        tp_group: TensorParallelGroup,
+        tp_group: GroupCoordinator,
         **kwargs,
     ) -> None:
         self.replicated_shard_ids = set(replicated_shard_ids)
@@ -265,7 +265,7 @@ def _resolve_kda_prefill_conv(
 
 
 def _fused_qkv_conv1d(
-    conv_size: int, projection_size: int, tp_group: TensorParallelGroup, prefix: str
+    conv_size: int, projection_size: int, tp_group: GroupCoordinator, prefix: str
 ) -> ColumnParallelLinear:
     """The q|k|v short convs as one `[3 * C_local, 1, K]` parameter.
 
@@ -427,6 +427,7 @@ class Glm5NextLinearAttentionBackend(GDNAttentionBackend):
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    parallel_group = ParallelGroup.MAMBA
     pcp_size: int = 1
 
     def get_attn_backend(self):
@@ -473,10 +474,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         prefix: str = "",
     ) -> None:
         super().__init__(config, vllm_config, prefix)
-        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        tp = get_tp_group()
-        if self.pcp_size > 1:
-            tp = combine_groups(get_pcp_group(), tp)
+        tp = get_tp_group_override(self.parallel_group)
+        if tp is None:
+            tp = get_tp_group()
+        else:
+            self.pcp_size = (
+                get_pcp_group().world_size
+                // get_pcp_group(self.parallel_group).world_size
+            )
         self.tp_size, self.tp_rank = tp.world_size, tp.rank_in_group
 
         self.head_dim = config.linear_head_dim

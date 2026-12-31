@@ -1687,6 +1687,9 @@ def check_parallel_groups_used(
     pcp = {name: group.world_size for name, group in _PCP_BY_GROUP.items()}
     if parallel_config._pcp_attention_auto:
         pcp.pop("attention", None)
+    if parallel_config._mamba_group_auto:
+        tp.pop("mamba", None)
+        pcp.pop("mamba", None)
     model_dcp = parallel_config.decode_context_parallel_size
     dcp_sizes = parallel_config.decode_context_parallel_group_sizes
     dcp = {name: size for name, size in dcp_sizes.items() if size != model_dcp}
@@ -1839,62 +1842,6 @@ def get_pcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordin
         return _PCP
     _QUERIED_GROUPS.add(("pcp", parallel_group))
     return group
-
-
-@dataclass(frozen=True, slots=True)
-class GroupProduct:
-    """Tensor sharding over independent axes, with the inner rank varying fastest."""
-
-    outer: GroupCoordinator
-    inner: GroupCoordinator
-
-    @property
-    def ranks(self) -> list[int]:
-        # Add each inner-axis offset to every rank on the outer axis.
-        return [
-            i + j - self.inner.rank for i in self.outer.ranks for j in self.inner.ranks
-        ]
-
-    @property
-    def world_size(self) -> int:
-        return self.outer.world_size * self.inner.world_size
-
-    @property
-    def rank_in_group(self) -> int:
-        return (
-            self.outer.rank_in_group * self.inner.world_size + self.inner.rank_in_group
-        )
-
-    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
-        return self.outer.all_reduce(self.inner.all_reduce(x))
-
-    def all_gather(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        return self.outer.all_gather(self.inner.all_gather(x, dim), dim)
-
-
-TensorParallelGroup = GroupCoordinator | GroupProduct
-
-
-def combine_groups(
-    outer: GroupCoordinator, inner: GroupCoordinator
-) -> TensorParallelGroup:
-    """Flatten two independent axes of the model's row-major rank grid."""
-    if outer.world_size == 1:
-        return inner
-    if inner.world_size == 1:
-        return outer
-
-    from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
-
-    # Only reuse stable groups with the same shard order. Elastic EP can resize.
-    product = GroupProduct(outer, inner)
-    ranks = product.ranks
-    for group in (_DCP, _EP):
-        if group is None or isinstance(group, StatelessGroupCoordinator):
-            continue
-        if group.ranks == ranks:
-            return group
-    return product
 
 
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
@@ -2396,14 +2343,24 @@ def initialize_model_parallel(
     assert _TP is None, "tensor model parallel group is already initialized"
     _TP = init_group("tp", tp_ranks, tp, use_message_queue_broadcaster=True)
     for group, size in parallel_config.tensor_parallel_group_sizes.items():
-        if size < tp:
+        if size > tp:
+            # Flatten only the contiguous PCP x TP axes within this PP stage.
+            _TP_BY_GROUP[group] = init_group(f"tp.{group}", tp_ranks, size)
+        elif size < tp:
             # Adjacent ranks hold the same shard within each DCP group.
             ranks = tp_ranks.reshape(-1, size, tp // size).transpose(1, 2)
             _TP_BY_GROUP[group] = init_group(
                 f"tp.{group}", ranks, size, use_device_communicator=False
             )
     for group, size in parallel_config.prefill_context_parallel_group_sizes.items():
-        if size > 1:
+        if (
+            size == 1
+            and parallel_config.tensor_parallel_group_sizes.get(group, tp) > tp
+        ):
+            _PCP_BY_GROUP[group] = init_group(
+                f"pcp.{group}", tp_ranks, size, use_device_communicator=False
+            )
+        elif size > 1:
             _PCP_BY_GROUP[group] = (
                 _TP if size == tp else init_group(f"pcp.{group}", tp_ranks, size)
             )

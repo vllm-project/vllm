@@ -16,6 +16,7 @@ from vllm.config import (
     CompilationConfig,
     CUDAGraphMode,
     ParallelConfig,
+    ParallelGroup,
     SpeculativeConfig,
     set_current_vllm_config,
 )
@@ -158,6 +159,7 @@ def test_glm5next_pcp_disables_only_draft_graphs(hybrid_config, default_state):
 
 def test_hybrid_pcp_shards_state_within_each_stage(hybrid_config):
     pc = hybrid_config.parallel_config
+    assert pc.for_group(ParallelGroup.MAMBA) == GroupParallelConfig(4, 1, 1)
     assert pc.for_group(None) == GroupParallelConfig(2, 2, 1)
     assert pc.world_size == 8
     _, state = Glm5NextForCausalLM.get_mamba_state_shape_from_config(hybrid_config)
