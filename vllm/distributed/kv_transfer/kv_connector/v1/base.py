@@ -213,6 +213,10 @@ class KVConnectorWorkerMetadata(ABC):
 class KVConnectorBase_V1(ABC):
     """Base class for KV connectors."""
 
+    # Groups whose longer local hits this connector can complete. Allocation
+    # trims them to the prefix covered by the local and external hits.
+    retained_hit_group_ids: tuple[int, ...] = ()
+
     # Source label for this connector's external hits. Subclasses must set
     # HOST/DISK/P2P or override get_external_cache_hit_sources().
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED

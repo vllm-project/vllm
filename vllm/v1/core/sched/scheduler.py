@@ -405,6 +405,11 @@ class Scheduler(SchedulerInterface):
             hash_block_size=hash_block_size,
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
+            retained_hit_group_ids=(
+                self.connector.retained_hit_group_ids
+                if self.connector is not None
+                else ()
+            ),
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
