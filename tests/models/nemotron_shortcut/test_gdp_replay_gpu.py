@@ -796,7 +796,8 @@ def _publish_case(seed: int, device: str, shuffled: bool = False):
                 ints(0, 17, (num_blocks,)),
                 ints(0, 2, (num_blocks,)),
                 ints(0, 9, (num_blocks,)),
-            ]
+            ],
+            dim=1,
         )
     )
     slots = ids[0, rows, live_col]
@@ -917,6 +918,26 @@ def _packed_page(num_blocks: int, generator: torch.Generator, device: str, layou
     return raw, states(raw)
 
 
+def test_partial_hit_copies_cursors_with_the_page():
+    """A private copy inherits all four cursors, including after a cache shrink."""
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+
+    trackers = GdpReplayTrackers()
+    pages = torch.arange(8 * 32, device="cuda").view(8, 8, 4)
+    trackers.bind(pages)
+    trackers.bind(pages[:6])
+    trackers.trackers.fill_(-1)
+    trackers.trackers[1] = torch.arange(4, device="cuda", dtype=torch.int32)
+    before = trackers.trackers.clone()
+    copy_kv_cache_blocks_inplace(
+        [pages[:6], *trackers.block_copy_tensors()], 6, [KVCacheBlockCopy(1, 4)]
+    )
+    before[4].copy_(before[1])
+    assert torch.equal(trackers.trackers, before)
+    assert torch.equal(pages[4], pages[1])
+
+
 def _migrate_case(seed: int, device: str, *, scaled: bool = False):
     """A step of 300 batch rows (three 128-row chunks of the select kernel's
     one program), the last 12 padding, over 8 columns of six GDP layers in
@@ -955,7 +976,7 @@ def _migrate_case(seed: int, device: str, *, scaled: bool = False):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(num_blocks, 12, 1, device=device))
     trackers.initialize_kv_cache(_six_layers_in_three_groups())
-    trackers.trackers.copy_(ints(0, 50, (4, num_blocks)))
+    trackers.trackers.copy_(ints(0, 50, (num_blocks, 4)))
     layout = _PAGE_LAYOUT.copy()
     if scaled:
         # One-byte payload and separate per-row scales. No FP8 arithmetic.
@@ -1054,7 +1075,7 @@ def test_rejected_drafts_and_zero_draft_steps(forward_context, ssm_dtype):
     # A fresh prompt reuses the slot of a cancelled request.
     for state in mixer.kv_cache:
         state[2].fill_(7)
-    trackers.trackers[:, 1].fill_(3)
+    trackers.trackers[1].fill_(3)
     trackers.reset(slot)
 
     def rows(n):
@@ -1217,13 +1238,13 @@ def test_a_hit_prefills_from_the_published_block(forward_context, ssm_dtype):
         kept.append(window[:keep])
         position += keep
     assert int(trackers.ring_bank[1]) != bank, "the crossing window flushed"
-    assert trackers.trackers[:, 2].tolist() == [0, 0, 0, 0]
+    assert trackers.trackers[2].tolist() == [0, 0, 0, 0]
     assert int(trackers.hist_len[1]) > 0
     published = [state[2].clone() for state in mixer.kv_cache]
 
     # The hit was new, so its last block column is that of its 16th token.
     trackers.migrate(ints(0), ints(0), ints(1), [ints(2, 3).unsqueeze(0)], 1)
-    assert trackers.trackers[:, 3].tolist() == [0, 0, 0, 0]
+    assert trackers.trackers[3].tolist() == [0, 0, 0, 0]
     suffix = rows(11)
     has_state = torch.ones(1, dtype=torch.bool, device="cuda")
     out = mixer._replay_prefill(suffix.clone(), _loc([11]), ints(3), has_state, None)

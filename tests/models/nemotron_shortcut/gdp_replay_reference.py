@@ -108,7 +108,7 @@ class ReferenceTrackers(GdpReplayTrackers):
         for layer, table in enumerate(tables):
             buffers["src"][layer, published] = table[published_rows, live_col[go]]
             buffers["dst"][layer, published] = table[published_rows, dst_col[go]]
-        self.trackers[:, dst[go].long()] = 0
+        self.trackers[dst[go].long()] = 0
 
     def migrate(
         self,
@@ -130,9 +130,9 @@ class ReferenceTrackers(GdpReplayTrackers):
             if dst == NULL_BLOCK_ID or src == dst:
                 continue
             if src == NULL_BLOCK_ID:
-                self.trackers[:, dst] = 0
+                self.trackers[dst] = 0
                 continue
-            self.trackers[:, dst] = self.trackers[:, src]
+            self.trackers[dst] = self.trackers[src]
             for layer, pool in self.pools.items():
                 table = tables[self.layer_groups[layer]]
                 src, dst = (_block_at(table, row, column) for column in columns)

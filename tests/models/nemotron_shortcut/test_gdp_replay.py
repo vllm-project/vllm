@@ -63,7 +63,9 @@ def test_a_new_cache_binds_from_scratch():
     step_slots = trackers.step_slots
     trackers.bind(torch.zeros(NUM_BLOCKS - 2, 8, 4))
     assert trackers.step_slots is step_slots
-    assert all(t.numel() == NUM_BLOCKS - 2 for t in trackers.block_copy_tensors())
+    (cursors,) = trackers.block_copy_tensors()
+    assert cursors.shape == (NUM_BLOCKS - 2, 4)
+    assert cursors.is_contiguous()
 
 
 # --- The mixer -----------------------------------------------------------
@@ -402,10 +404,10 @@ def test_the_planner_resets_the_blocks_a_step_prefills(forward_context):
     prefilled block's start over from its new checkpoint."""
     first, _ = _replay_group(num_spec=3)
     trackers = first.gdp_replay_trackers
-    trackers.trackers[:, 5] = torch.tensor([1, 3, 1, 0], dtype=torch.int32)
-    trackers.trackers[:, 9] = torch.tensor([2, 6, 1, 0], dtype=torch.int32)
+    trackers.trackers[5] = torch.tensor([1, 3, 1, 0], dtype=torch.int32)
+    trackers.trackers[9] = torch.tensor([2, 6, 1, 0], dtype=torch.int32)
     metadata = _spec_metadata([5, 7], [4, 4], [1, 1], num_spec=3)
-    trackers.trackers[:, 11].fill_(3)
+    trackers.trackers[11].fill_(3)
     metadata.checkpoint = MambaPrefillCheckpointMetadata(
         torch.tensor([16]), torch.tensor([11])
     )
@@ -418,9 +420,9 @@ def test_the_planner_resets_the_blocks_a_step_prefills(forward_context):
 
     first.plan_replay_step()
 
-    assert trackers.trackers[:, 11].tolist() == [0, 0, 0, 0]
-    assert trackers.trackers[:, 9].tolist() == [0, 0, 0, 0]
-    assert trackers.trackers[:, 5].tolist()[:3] == [1, 3, 1]
+    assert trackers.trackers[11].tolist() == [0, 0, 0, 0]
+    assert trackers.trackers[9].tolist() == [0, 0, 0, 0]
+    assert trackers.trackers[5].tolist()[:3] == [1, 3, 1]
     step = trackers.step_of(metadata)
     assert step is not None and step.base.tolist()[:2] == [1, 0]
 
