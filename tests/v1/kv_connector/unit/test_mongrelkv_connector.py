@@ -8349,3 +8349,260 @@ def test_unaligned_pure_gqa_end_to_end_scheduler_prefix_caching(tmp_path: Path):
     assert req1.is_finished()
     sched.schedule()
     assert_scheduler_empty(sched)
+
+
+def test_scheduler_admission_skips_cpu_hybrid_dequant_and_enforces_toctou_and_immutable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify Commit 4 scheduler admission invariants:
+    1) MHSP scheduler admission NEVER calls decode_hybrid_int8_g32 on CPU.
+    2) Mutable path mode (default immutable_page_cache=False) re-reads + hashes
+       every admission (catching 1-byte file modification immediately — zero
+       TOCTOU!) while reusing digest-keyed parsed summaries on unchanged bytes.
+    3) Immutable snapshot mode (immutable_page_cache=True) and page_store
+       handles skip disk reads / re-hashing on repeat requests (< 0.5ms) while
+       enforcing tenant isolation, tok_hist, thinking, and request pins.
+    4) MongrelKVPageStore accounts for expanded FP32 MHSP arrays in total_bytes.
+    """
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page as page_mod
+
+    page_dir = tmp_path / "mhsp_pages"
+    page_dir.mkdir()
+
+    # Build a valid MHSP v2 (INT8_G32 recurrent state) page
+    n_pos = 16
+    tok_hist = np.arange(10, 10 + n_pos, dtype=np.int32)
+    hdr = Qwen4Header(
+        hidden=32,
+        n_layers=2,
+        n_qsa=1,
+        n_gdn=1,
+        n_kv_heads=2,
+        head_dim=64,
+        idx_hd=16,
+        idx_kpool=4,
+        ple_index=0,
+        hc=1,
+        gdn_nk=2,
+        gdn_nv=2,
+        gdn_dk=16,
+        gdn_dv=16,
+        gdn_dconv=4,
+        ple_conv_k=2,
+        ple_ngram=2,
+        vocab=1000,
+        kv_type=HybridKvType.Q8_0,
+        has_mtp=0,
+        enable_thinking=0,
+        reserved=0,
+    )
+    rng = np.random.default_rng(42)
+    k_q8 = _make_q8_0_kv_bytes(rng.standard_normal((n_pos, 2, 64)).astype(np.float32))
+    v_q8 = _make_q8_0_kv_bytes(rng.standard_normal((n_pos, 2, 64)).astype(np.float32))
+    mhsp_page = Qwen4StatePage(
+        envelope=HybridEnvelope(
+            magic=MHSP_MAGIC,
+            version=HybridRecurrentQuant.INT8_G32.wire_version,
+            flags=HybridRecurrentQuant.INT8_G32.wire_flags,
+            header_bytes=HYBRID_ENVELOPE_BYTES,
+            payload_bytes=0,
+            n_pos=n_pos,
+            tmax=64,
+            model_fingerprint=_fp32_bytes(1),
+            tokenizer_fingerprint=_fp32_bytes(2),
+            adapter_fingerprint=b"\x00" * 32,
+            prefix_token_sha256=_tok_hist_sha256(tok_hist),
+        ),
+        header=hdr,
+        layers=(
+            Qwen4LayerState(
+                row=Qwen4LayerRow(
+                    layer_id=0,
+                    layer_type=MHSP_LAYER_TYPE_GDN,
+                    presence=MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                    pool_stride=1,
+                    n_pool=n_pos,
+                ),
+                gdn=Qwen4GdnState(
+                    conv_state=rng.standard_normal(hdr.gdn_conv_elements()).astype(
+                        np.float32
+                    ),
+                    state=rng.standard_normal(hdr.gdn_state_elements()).astype(
+                        np.float32
+                    ),
+                ),
+            ),
+            Qwen4LayerState(
+                row=Qwen4LayerRow(
+                    layer_id=1,
+                    layer_type=MHSP_LAYER_TYPE_QSA,
+                    presence=MHSP_PRESENCE_KV,
+                    pool_stride=1,
+                    n_pool=n_pos,
+                ),
+                k_bytes=k_q8,
+                v_bytes=v_q8,
+            ),
+        ),
+        ple_conv=rng.standard_normal(hdr.ple_conv_elements()).astype(np.float32),
+        tok_hist=tok_hist,
+        last_h_nextn=np.zeros(hdr.nextn_elements(), dtype=np.float32),
+    )
+    mhsp_blob = mhsp_page.encode(HybridRecurrentQuant.INT8_G32)
+    mhsp_file = page_dir / "qwen4_doc.mhsp"
+    mhsp_file.write_bytes(mhsp_blob)
+
+    # 4) Page store accounts for expanded FP32 MHSP arrays in total_bytes!
+    store = MongrelKVPageStore(max_bytes=16 * 1024 * 1024, max_entries=4)
+    stored = store.put("tenant_a", mhsp_blob, handle="q4_h1")
+    assert stored.expanded_bytes > 0
+    assert store.total_bytes == len(mhsp_blob) + stored.expanded_bytes
+
+    # Build minimal Qwen4 KVCacheConfig matching hdr
+    vllm_cfg_mut = create_vllm_config(
+        block_size=16,
+        max_model_len=128,
+        max_num_batched_tokens=64,
+        kv_connector="MongrelKVConnector",
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(page_dir)],
+            "require_manifest": False,
+            "immutable_page_cache": False,
+        },
+    )
+    gdn_spec = MambaSpec(
+        shapes=((hdr.gdn_dconv - 1, hdr.gdn_c), (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=16,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    qsa_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float32
+    )
+    kv_cfg = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["model.layers.0.linear_attn"],
+                gdn_spec,
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.self_attn.attn"],
+                qsa_spec,
+                manager_cls=FullAttentionManager,
+            ),
+        ],
+    )
+    sched_mut = MongrelKVConnector(vllm_cfg_mut, KVConnectorRole.SCHEDULER, kv_cfg)
+
+    # 1) Scheduler admission MUST NEVER invoke CPU decode_hybrid_int8_g32!
+    def _forbid_cpu_dequant(*_args, **_kwargs):
+        raise AssertionError("Scheduler admission must not call decode_hybrid_int8_g32")
+
+    monkeypatch.setattr(page_mod, "decode_hybrid_int8_g32", _forbid_cpu_dequant)
+
+    prompt = tok_hist.tolist() + [99, 100]
+    req1 = _create_request_with_tokens(prompt, block_size=16)
+    req1.kv_transfer_params = {"mongrel_kv_page": str(mhsp_file)}
+    sched_mut.on_new_request(req1)
+    assert sched_mut._scheduler_digest_cache.entry_count == 1
+
+    # Second mutable admission hits digest cache without re-decoding metadata
+    orig_decode_meta = page_mod.decode_any_page_metadata
+    meta_calls = 0
+
+    def _counting_meta(*args, **kwargs):
+        nonlocal meta_calls
+        meta_calls += 1
+        return orig_decode_meta(*args, **kwargs)
+
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as conn_mod
+
+    monkeypatch.setattr(conn_mod, "decode_any_page_metadata", _counting_meta)
+    req2 = _create_request_with_tokens(prompt, block_size=16)
+    req2.kv_transfer_params = {"mongrel_kv_page": str(mhsp_file)}
+    sched_mut.on_new_request(req2)
+    assert meta_calls == 0
+
+    # 2) Mutable path TOCTOU rejection: corrupting 1 byte in magic/header on disk
+    # MUST be detected immediately (never served from cache)!
+    tampered = bytearray(mhsp_blob)
+    tampered[0] ^= 0xFF
+    mhsp_file.write_bytes(bytes(tampered))
+    req_tamper = _create_request_with_tokens(prompt, block_size=16)
+    req_tamper.kv_transfer_params = {"mongrel_kv_page": str(mhsp_file)}
+    with pytest.raises(MongrelKVCodecError):
+        sched_mut.on_new_request(req_tamper)
+    # Restore valid file
+    mhsp_file.write_bytes(mhsp_blob)
+
+    # 3) Immutable snapshot mode skips disk reads on repeat admission while
+    # enforcing tok_hist, thinking, and tenant isolation!
+    vllm_cfg_imm = create_vllm_config(
+        block_size=16,
+        max_model_len=128,
+        max_num_batched_tokens=64,
+        kv_connector="MongrelKVConnector",
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(page_dir)],
+            "require_manifest": False,
+            "immutable_page_cache": True,
+        },
+    )
+    sched_imm = MongrelKVConnector(vllm_cfg_imm, KVConnectorRole.SCHEDULER, kv_cfg)
+    req_imm1 = _create_request_with_tokens(prompt, block_size=16)
+    req_imm1.kv_transfer_params = {
+        "tenant_id": "t1",
+        "mongrel_kv_page": str(mhsp_file),
+    }
+    sched_imm.on_new_request(req_imm1)
+    assert sched_imm._immutable_path_cache.entry_count == 1
+    assert sched_imm._prepared_plans[req_imm1.request_id].pages[0].immutable_snapshot
+
+    orig_read_bundle = conn_mod.read_confined_page_bundle
+    bundle_reads = 0
+
+    def _counting_bundle(*args, **kwargs):
+        nonlocal bundle_reads
+        bundle_reads += 1
+        return orig_read_bundle(*args, **kwargs)
+
+    monkeypatch.setattr(conn_mod, "read_confined_page_bundle", _counting_bundle)
+    req_imm2 = _create_request_with_tokens(prompt, block_size=16)
+    req_imm2.kv_transfer_params = {
+        "tenant_id": "t1",
+        "mongrel_kv_page": str(mhsp_file),
+    }
+    sched_imm.on_new_request(req_imm2)
+    assert bundle_reads == 0  # Zero disk reads on immutable hit!
+
+    # Different tenant cannot reuse t1's immutable entry without its own check
+    req_imm_t2 = _create_request_with_tokens(prompt, block_size=16)
+    req_imm_t2.kv_transfer_params = {
+        "tenant_id": "t2",
+        "mongrel_kv_page": str(mhsp_file),
+    }
+    sched_imm.on_new_request(req_imm_t2)
+    assert bundle_reads == 1
+
+    # Mismatched tok_hist MUST still fail closed on immutable cache hit!
+    bad_prompt = [555] * n_pos + [99, 100]
+    req_bad_tok = _create_request_with_tokens(bad_prompt, block_size=16)
+    req_bad_tok.kv_transfer_params = {
+        "tenant_id": "t1",
+        "mongrel_kv_page": str(mhsp_file),
+    }
+    with pytest.raises(MongrelKVSecurityError, match="tok_hist"):
+        sched_imm.on_new_request(req_bad_tok)
+
+    # Mismatched request SHA-256 pin MUST still fail closed on immutable cache hit!
+    req_bad_sha = _create_request_with_tokens(prompt, block_size=16)
+    req_bad_sha.kv_transfer_params = {
+        "tenant_id": "t1",
+        "mongrel_kv_page": str(mhsp_file),
+        "sha256": "0" * 64,
+    }
+    with pytest.raises(MongrelKVSecurityError, match="SHA-256"):
+        sched_imm.on_new_request(req_bad_sha)

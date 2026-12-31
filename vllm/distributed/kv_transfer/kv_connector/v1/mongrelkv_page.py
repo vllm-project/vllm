@@ -2638,6 +2638,13 @@ class _HybridReader:
         self._pos += n
         return out
 
+    def skip(self, n: int, what: str) -> None:
+        if n < 0 or self._pos + n > len(self._buf):
+            raise MongrelKVCodecError(
+                f"{what} truncated: need {n} bytes, {self.remaining} remain"
+            )
+        self._pos += n
+
     def unpack(self, fmt: str, what: str) -> tuple[Any, ...]:
         size = struct.calcsize(fmt)
         return struct.unpack(fmt, self.take(size, what))
@@ -2906,8 +2913,11 @@ def dequantize_hybrid_kv_to_f32(
     blocks = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 34)
     if np.any((blocks[:, 1] & np.uint8(0x7C)) == np.uint8(0x7C)):
         raise MongrelKVCodecError(f"{what} Q8_0 contains non-finite FP16 scale")
-    scales = np.ascontiguousarray(blocks[:, :2]).view("<f2").reshape(n_blocks).astype(
-        np.float32
+    scales = (
+        np.ascontiguousarray(blocks[:, :2])
+        .view("<f2")
+        .reshape(n_blocks)
+        .astype(np.float32)
     )
     qs = blocks[:, 2:].view(np.int8).astype(np.float32)
     out = (qs * scales[:, None]).reshape(shape)
@@ -3213,6 +3223,7 @@ class Qwen4StatePage:
     ple_conv: np.ndarray
     tok_hist: np.ndarray
     last_h_nextn: np.ndarray
+    tensors_decoded: bool = True
 
     @property
     def recurrent_quant(self) -> HybridRecurrentQuant:
@@ -3239,6 +3250,7 @@ class Qwen4StatePage:
         ring_el = self.header.indexer_ring_elements()
         conv_el = self.header.gdn_conv_elements()
         state_el = self.header.gdn_state_elements()
+        check_tensors = self.tensors_decoded
 
         qsa_rows = 0
         gdn_rows = 0
@@ -3259,84 +3271,86 @@ class Qwen4StatePage:
                         f"MHSP layer {row.layer_id} indexer pool_stride "
                         f"{row.pool_stride} != header idx_kpool {self.header.idx_kpool}"
                     )
-            if bool(p & MHSP_PRESENCE_KV) != (layer.k_bytes is not None) or bool(
-                p & MHSP_PRESENCE_KV
-            ) != (layer.v_bytes is not None):
-                raise MongrelKVCodecError(
-                    f"MHSP layer {row.layer_id} KV presence mismatch"
-                )
-            if layer.k_bytes is not None and layer.v_bytes is not None:
-                if len(layer.k_bytes) != kv_bytes or len(layer.v_bytes) != kv_bytes:
+            if check_tensors:
+                if bool(p & MHSP_PRESENCE_KV) != (layer.k_bytes is not None) or bool(
+                    p & MHSP_PRESENCE_KV
+                ) != (layer.v_bytes is not None):
                     raise MongrelKVCodecError(
-                        f"MHSP layer {row.layer_id} K/V byte length mismatch"
+                        f"MHSP layer {row.layer_id} KV presence mismatch"
                     )
-                if validate_kv_numeric:
-                    _validate_hybrid_kv_bytes_finite(
-                        layer.k_bytes,
-                        self.header.kv_type,
-                        f"MHSP layer {row.layer_id} K",
-                    )
-                    _validate_hybrid_kv_bytes_finite(
-                        layer.v_bytes,
-                        self.header.kv_type,
-                        f"MHSP layer {row.layer_id} V",
-                    )
-            if bool(p & MHSP_PRESENCE_INDEXER) != (layer.indexer is not None):
-                raise MongrelKVCodecError(
-                    f"MHSP layer {row.layer_id} indexer presence mismatch"
-                )
-            if layer.indexer is not None:
-                pooled_el = _checked_byte_len(
-                    (row.n_pool, self.header.idx_hd), "MHSP pooled indexer keys"
-                )
-                if (
-                    layer.indexer.ring.size != ring_el
-                    or layer.indexer.pooled_keys.size != pooled_el
-                ):
-                    raise MongrelKVCodecError(
-                        f"MHSP layer {row.layer_id} indexer shape mismatch"
-                    )
-                if _validate_arrays_finite and (
-                    not np.all(np.isfinite(layer.indexer.ring))
-                    or not np.all(np.isfinite(layer.indexer.pooled_keys))
-                ):
-                    raise MongrelKVCodecError(
-                        f"MHSP layer {row.layer_id} indexer contains non-finite value"
-                    )
-            has_gdn_any = bool(p & (MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV))
-            if has_gdn_any != (layer.gdn is not None):
-                raise MongrelKVCodecError(
-                    f"MHSP layer {row.layer_id} GDN presence mismatch"
-                )
-            if layer.gdn is not None:
-                if bool(p & MHSP_PRESENCE_CONV) != (
-                    layer.gdn.conv_state is not None
-                ) or bool(p & MHSP_PRESENCE_GDN) != (layer.gdn.state is not None):
-                    raise MongrelKVCodecError(
-                        f"MHSP layer {row.layer_id} conv/state presence mismatch"
-                    )
-                if layer.gdn.conv_state is not None:
-                    if layer.gdn.conv_state.size != conv_el:
+                if layer.k_bytes is not None and layer.v_bytes is not None:
+                    if len(layer.k_bytes) != kv_bytes or len(layer.v_bytes) != kv_bytes:
                         raise MongrelKVCodecError(
-                            f"MHSP layer {row.layer_id} conv length mismatch"
+                            f"MHSP layer {row.layer_id} K/V byte length mismatch"
                         )
-                    if _validate_arrays_finite and not np.all(
-                        np.isfinite(layer.gdn.conv_state)
+                    if validate_kv_numeric:
+                        _validate_hybrid_kv_bytes_finite(
+                            layer.k_bytes,
+                            self.header.kv_type,
+                            f"MHSP layer {row.layer_id} K",
+                        )
+                        _validate_hybrid_kv_bytes_finite(
+                            layer.v_bytes,
+                            self.header.kv_type,
+                            f"MHSP layer {row.layer_id} V",
+                        )
+                if bool(p & MHSP_PRESENCE_INDEXER) != (layer.indexer is not None):
+                    raise MongrelKVCodecError(
+                        f"MHSP layer {row.layer_id} indexer presence mismatch"
+                    )
+                if layer.indexer is not None:
+                    pooled_el = _checked_byte_len(
+                        (row.n_pool, self.header.idx_hd), "MHSP pooled indexer keys"
+                    )
+                    if (
+                        layer.indexer.ring.size != ring_el
+                        or layer.indexer.pooled_keys.size != pooled_el
                     ):
                         raise MongrelKVCodecError(
-                            f"MHSP layer {row.layer_id} non-finite conv state"
+                            f"MHSP layer {row.layer_id} indexer shape mismatch"
                         )
-                if layer.gdn.state is not None:
-                    if layer.gdn.state.size != state_el:
-                        raise MongrelKVCodecError(
-                            f"MHSP layer {row.layer_id} state length mismatch"
-                        )
-                    if _validate_arrays_finite and not np.all(
-                        np.isfinite(layer.gdn.state)
+                    if _validate_arrays_finite and (
+                        not np.all(np.isfinite(layer.indexer.ring))
+                        or not np.all(np.isfinite(layer.indexer.pooled_keys))
                     ):
                         raise MongrelKVCodecError(
-                            f"MHSP layer {row.layer_id} non-finite GDN state"
+                            f"MHSP layer {row.layer_id} indexer contains "
+                            "non-finite value"
                         )
+                has_gdn_any = bool(p & (MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV))
+                if has_gdn_any != (layer.gdn is not None):
+                    raise MongrelKVCodecError(
+                        f"MHSP layer {row.layer_id} GDN presence mismatch"
+                    )
+                if layer.gdn is not None:
+                    if bool(p & MHSP_PRESENCE_CONV) != (
+                        layer.gdn.conv_state is not None
+                    ) or bool(p & MHSP_PRESENCE_GDN) != (layer.gdn.state is not None):
+                        raise MongrelKVCodecError(
+                            f"MHSP layer {row.layer_id} conv/state presence mismatch"
+                        )
+                    if layer.gdn.conv_state is not None:
+                        if layer.gdn.conv_state.size != conv_el:
+                            raise MongrelKVCodecError(
+                                f"MHSP layer {row.layer_id} conv length mismatch"
+                            )
+                        if _validate_arrays_finite and not np.all(
+                            np.isfinite(layer.gdn.conv_state)
+                        ):
+                            raise MongrelKVCodecError(
+                                f"MHSP layer {row.layer_id} non-finite conv state"
+                            )
+                    if layer.gdn.state is not None:
+                        if layer.gdn.state.size != state_el:
+                            raise MongrelKVCodecError(
+                                f"MHSP layer {row.layer_id} state length mismatch"
+                            )
+                        if _validate_arrays_finite and not np.all(
+                            np.isfinite(layer.gdn.state)
+                        ):
+                            raise MongrelKVCodecError(
+                                f"MHSP layer {row.layer_id} non-finite GDN state"
+                            )
             if row.layer_type == MHSP_LAYER_TYPE_QSA:
                 qsa_rows += 1
             elif row.layer_type == MHSP_LAYER_TYPE_GDN:
@@ -3369,10 +3383,11 @@ class Qwen4StatePage:
             raise MongrelKVCodecError(
                 f"MHSP MTP row count {mtp_rows} != has_mtp {self.header.has_mtp}"
             )
-        if self.ple_conv.size != self.header.ple_conv_elements():
-            raise MongrelKVCodecError("MHSP PLE conv length mismatch")
-        if _validate_arrays_finite and not np.all(np.isfinite(self.ple_conv)):
-            raise MongrelKVCodecError("MHSP PLE conv contains non-finite values")
+        if check_tensors:
+            if self.ple_conv.size != self.header.ple_conv_elements():
+                raise MongrelKVCodecError("MHSP PLE conv length mismatch")
+            if _validate_arrays_finite and not np.all(np.isfinite(self.ple_conv)):
+                raise MongrelKVCodecError("MHSP PLE conv contains non-finite values")
         if not isinstance(self.tok_hist, np.ndarray):
             raise MongrelKVCodecError("MHSP tok_hist must be an integer numpy array")
         if self.tok_hist.size != n_pos:
@@ -3399,10 +3414,13 @@ class Qwen4StatePage:
                 "MHSP envelope prefix_token_sha256 does not match "
                 "SHA-256(le32(tok_hist))"
             )
-        if self.last_h_nextn.size != self.header.nextn_elements():
-            raise MongrelKVCodecError("MHSP last_h_nextn length mismatch")
-        if _validate_arrays_finite and not np.all(np.isfinite(self.last_h_nextn)):
-            raise MongrelKVCodecError("MHSP last_h_nextn contains non-finite values")
+        if check_tensors:
+            if self.last_h_nextn.size != self.header.nextn_elements():
+                raise MongrelKVCodecError("MHSP last_h_nextn length mismatch")
+            if _validate_arrays_finite and not np.all(np.isfinite(self.last_h_nextn)):
+                raise MongrelKVCodecError(
+                    "MHSP last_h_nextn contains non-finite values"
+                )
 
     def encode(self, quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32) -> bytes:
         self.validate()
@@ -3553,8 +3571,15 @@ def decode_mhsp(
     data: bytes | bytearray | memoryview,
     *,
     validate_numeric: bool = True,
+    decode_tensors: bool = True,
 ) -> Qwen4StatePage:
-    """Decode and validate an ``MHSP`` v1 or v2 page (restoring GDN state to FP32)."""
+    """Decode and validate an ``MHSP`` v1 or v2 page.
+
+    When ``decode_tensors=False`` (scheduler admission fast path), validates
+    envelope, header, layer table, exact payload framing, 256 MiB expanded
+    ceiling, and ``tok_hist`` SHA-256 without running CPU FP32/int8 tensor
+    dequantization (``decode_hybrid_int8_g32``).
+    """
     raw = bytes(data) if not isinstance(data, bytes) else data
     if len(raw) < 4 or raw[:4] != MHSP_MAGIC:
         raise MongrelKVCodecError(
@@ -3651,6 +3676,30 @@ def decode_mhsp(
             f"MHSP expanded FP32 size {expanded_total} exceeds "
             f"{MAX_HYBRID_PAGE_BYTES} ceiling"
         )
+
+    if not decode_tensors:
+        # O(1) skip over KV, indexer, GDN, and PLE payloads; read only tok_hist
+        # to enforce prefix_token_sha256 provenance without CPU dequantization.
+        r.skip(expected_body - tok_hist_bytes - nextn_bytes, "MHSP tensor payload")
+        tok_raw = r.take(tok_hist_bytes, "MHSP tok_hist")
+        tok_hist = np.frombuffer(tok_raw, dtype="<i4").copy()
+        max_tok = min(int(header.vocab), 0x80000000)
+        if np.any(tok_hist < 0) or np.any(tok_hist >= max_tok):
+            raise MongrelKVCodecError(f"MHSP tok_hist token outside [0, {max_tok})")
+        r.skip(nextn_bytes, "MHSP last_h_nextn")
+        r.expect_end("MHSP payload")
+        layers = tuple(Qwen4LayerState(row=rows[i]) for i in range(expected_rows))
+        page = Qwen4StatePage(
+            envelope=env,
+            header=header,
+            layers=layers,
+            ple_conv=np.empty(0, dtype=np.float32),
+            tok_hist=tok_hist,
+            last_h_nextn=np.empty(0, dtype=np.float32),
+            tensors_decoded=False,
+        )
+        page.validate(validate_kv_numeric=False, _validate_arrays_finite=False)
+        return page
 
     k_list: list[bytes | memoryview | None] = [None] * expected_rows
     v_list: list[bytes | memoryview | None] = [None] * expected_rows
@@ -3931,6 +3980,7 @@ class CascadeStatePage:
     mamba_layers: tuple[CascadeMambaLayer, ...]
     attn_layers: tuple[CascadeAttnLayer, ...]
     last_hidden: np.ndarray
+    tensors_decoded: bool = True
 
     @property
     def recurrent_quant(self) -> HybridRecurrentQuant:
@@ -3946,6 +3996,8 @@ class CascadeStatePage:
         if self.envelope.magic != CHSP_MAGIC:
             raise MongrelKVCodecError("CHSP page envelope magic is not CHSP")
         self.header.validate()
+        if not self.tensors_decoded:
+            return
         if len(self.mamba_layers) != self.header.n_mamba:
             raise MongrelKVCodecError(
                 f"CHSP mamba layer count {len(self.mamba_layers)} "
@@ -4080,8 +4132,14 @@ def decode_chsp(
     data: bytes | bytearray | memoryview,
     *,
     validate_numeric: bool = True,
+    decode_tensors: bool = True,
 ) -> CascadeStatePage:
-    """Decode and validate a ``CHSP`` v1 or v2 page (restoring SSM state to FP32)."""
+    """Decode and validate a ``CHSP`` v1 or v2 page.
+
+    When ``decode_tensors=False`` (scheduler admission fast path), validates
+    envelope, header, layer pattern, exact payload framing, and 256 MiB
+    expanded ceiling without running CPU FP32/int8 tensor dequantization.
+    """
     raw = bytes(data) if not isinstance(data, bytes) else data
     if len(raw) < 4 or raw[:4] != CHSP_MAGIC:
         raise MongrelKVCodecError(
@@ -4135,6 +4193,18 @@ def decode_chsp(
             f"CHSP expanded FP32 size {expanded_total} exceeds "
             f"{MAX_HYBRID_PAGE_BYTES} ceiling"
         )
+
+    if not decode_tensors:
+        page = CascadeStatePage(
+            envelope=env,
+            header=header,
+            mamba_layers=(),
+            attn_layers=(),
+            last_hidden=np.empty(0, dtype=np.float32),
+            tensors_decoded=False,
+        )
+        page.validate(validate_kv_numeric=False, _validate_arrays_finite=False)
+        return page
 
     r = _HybridReader(payload)
     mamba_layers: list[CascadeMambaLayer] = []
@@ -4199,6 +4269,7 @@ def decode_any_page(
     *,
     strict_bolt_geometry: bool = False,
     validate_numeric: bool = True,
+    decode_tensors: bool = True,
 ) -> ParsedMongrelPage:
     """Dispatch and strictly decode an ``MKKV``, ``MHSP``, or ``CHSP`` binary page."""
     magic = detect_page_magic(data)
@@ -4206,11 +4277,30 @@ def decode_any_page(
         return decode_mkkv(
             data,
             strict_bolt_geometry=strict_bolt_geometry,
-            validate_numeric=validate_numeric,
+            validate_numeric=validate_numeric if decode_tensors else False,
         )
     if magic == MHSP_MAGIC:
-        return decode_mhsp(data, validate_numeric=validate_numeric)
-    return decode_chsp(data, validate_numeric=validate_numeric)
+        return decode_mhsp(
+            data, validate_numeric=validate_numeric, decode_tensors=decode_tensors
+        )
+    return decode_chsp(
+        data, validate_numeric=validate_numeric, decode_tensors=decode_tensors
+    )
+
+
+def decode_any_page_metadata(
+    data: bytes | bytearray | memoryview,
+    *,
+    strict_bolt_geometry: bool = False,
+) -> ParsedMongrelPage:
+    """Header/framing/tok_hist-only decode for scheduler admission (zero CPU
+    FP32/int8 tensor dequantization)."""
+    return decode_any_page(
+        data,
+        strict_bolt_geometry=strict_bolt_geometry,
+        validate_numeric=False,
+        decode_tensors=False,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -4679,6 +4769,48 @@ def verify_page_security(
 # ---------------------------------------------------------------------------
 
 
+def _estimate_parsed_page_expanded_bytes(page: ParsedMongrelPage) -> int:
+    """Return extra heap bytes retained by decoded NumPy arrays on ``page``.
+
+    ``MkkvPage`` layers reference ``blob`` via zero-copy ``memoryview`` slices
+    (0 extra bytes); ``Qwen4StatePage`` and ``CascadeStatePage`` hold expanded
+    FP32 recurrent / indexer / PLE arrays that MUST be accounted against memory
+    budgets to prevent amplification.
+    """
+    if isinstance(page, MkkvPage):
+        return 0
+    if isinstance(page, Qwen4StatePage):
+        total = (
+            int(page.ple_conv.nbytes)
+            + int(page.tok_hist.nbytes)
+            + int(page.last_h_nextn.nbytes)
+        )
+        for layer in page.layers:
+            if layer.indexer is not None:
+                total += int(layer.indexer.ring.nbytes) + int(
+                    layer.indexer.pooled_keys.nbytes
+                )
+            if layer.gdn is not None:
+                if layer.gdn.conv_state is not None:
+                    total += int(layer.gdn.conv_state.nbytes)
+                if layer.gdn.state is not None:
+                    total += int(layer.gdn.state.nbytes)
+        return total
+    total = int(page.last_hidden.nbytes)
+    for ml in page.mamba_layers:
+        total += int(ml.conv_state.nbytes) + int(ml.ssm_state.nbytes)
+    return total
+
+
+def _compute_manifest_digest(manifest: Mapping[str, Any] | None) -> str:
+    if manifest is None:
+        return ""
+    raw = json.dumps(
+        manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class StoredMongrelPage:
     tenant_id: str
@@ -4689,6 +4821,17 @@ class StoredMongrelPage:
     page: ParsedMongrelPage
     manifest: dict[str, Any] | None = None
     raw_sidecar_bytes: bytes | None = None
+    expanded_bytes: int = 0
+    manifest_sha256: str = ""
+    raw_sha256: str = ""
+
+    @property
+    def memory_bytes(self) -> int:
+        return (
+            len(self.blob)
+            + (len(self.raw_sidecar_bytes) if self.raw_sidecar_bytes is not None else 0)
+            + self.expanded_bytes
+        )
 
 
 class MongrelKVPageStore:
@@ -4708,6 +4851,7 @@ class MongrelKVPageStore:
         self._strict_bolt_geometry = strict_bolt_geometry
         self._lock = threading.Lock()
         self._cur_bytes = 0
+        self._generation = 0
         self._entries: dict[tuple[str, str], StoredMongrelPage] = {}
 
     @property
@@ -4719,6 +4863,11 @@ class MongrelKVPageStore:
     def entry_count(self) -> int:
         with self._lock:
             return len(self._entries)
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def put(
         self,
@@ -4762,8 +4911,15 @@ class MongrelKVPageStore:
             )
         resolved_handle = handle if handle else f"mkkv_{sha[:32]}"
         key = (tenant_id, resolved_handle)
-        entry_bytes = len(blob) + (
-            len(raw_sidecar_copy) if raw_sidecar_copy is not None else 0
+        expanded_bytes = _estimate_parsed_page_expanded_bytes(page)
+        manifest_sha = _compute_manifest_digest(manifest)
+        raw_sha = (
+            compute_sha256_hex(raw_sidecar_copy) if raw_sidecar_copy is not None else ""
+        )
+        entry_bytes = (
+            len(blob)
+            + (len(raw_sidecar_copy) if raw_sidecar_copy is not None else 0)
+            + expanded_bytes
         )
 
         with self._lock:
@@ -4791,6 +4947,9 @@ class MongrelKVPageStore:
                 page=page,
                 manifest=dict(manifest) if manifest is not None else None,
                 raw_sidecar_bytes=raw_sidecar_copy,
+                expanded_bytes=expanded_bytes,
+                manifest_sha256=manifest_sha,
+                raw_sha256=raw_sha,
             )
             self._entries[key] = stored
             self._cur_bytes += entry_bytes
@@ -4809,10 +4968,6 @@ class MongrelKVPageStore:
             removed = self._entries.pop((tenant_id, handle), None)
             if removed is None:
                 return False
-            removed_bytes = len(removed.blob) + (
-                len(removed.raw_sidecar_bytes)
-                if removed.raw_sidecar_bytes is not None
-                else 0
-            )
-            self._cur_bytes -= removed_bytes
+            self._cur_bytes -= removed.memory_bytes
+            self._generation += 1
             return True

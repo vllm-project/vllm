@@ -46,10 +46,12 @@ import json
 import os
 import secrets
 import stat
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import numpy as np
 import torch
@@ -112,13 +114,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     Qwen4LayerRow,
     Qwen4LayerState,
     Qwen4StatePage,
+    _compute_manifest_digest,
     _f16_scale_bytes_to_f32,
+    _normalize_hex_digest,
     _validate_canonical_mkkv_int8_g32,
     compute_combined_page_checksum,
     compute_crc32,
     compute_prefix_cache_isolation_salt,
     compute_sha256_hex,
+    compute_system_prompt_sha256,
     decode_any_page,
+    decode_any_page_metadata,
     dequantize_mkkv_tensor,
     encode_hybrid_kv_tensor,
     encode_mkkv_v1,
@@ -851,6 +857,7 @@ class MongrelKVPageLoadSpec:
     scheduler_policy_digest: str | None = None
     source_token_start: int = 0
     load_token_count: int | None = None
+    immutable_snapshot: bool = False
 
     @property
     def effective_load_tokens(self) -> int:
@@ -952,21 +959,157 @@ class _PreparedRequestPlan:
     deferred_error: str | None = None
 
 
+_CacheKeyT = TypeVar("_CacheKeyT")
+_CacheValT = TypeVar("_CacheValT")
+
+
+class _BoundedLruCache(Generic[_CacheKeyT, _CacheValT]):
+    """Thread-safe bounded LRU cache with strict entry-count and byte caps."""
+
+    def __init__(self, *, max_entries: int, max_bytes: int) -> None:
+        if max_entries < 0 or max_bytes < 0:
+            raise ValueError("max_entries and max_bytes must be non-negative")
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._cur_bytes = 0
+        self._entries: OrderedDict[_CacheKeyT, tuple[_CacheValT, int]] = OrderedDict()
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._cur_bytes
+
+    @property
+    def entry_count(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def get(self, key: _CacheKeyT) -> _CacheValT | None:
+        if self._max_entries == 0 or self._max_bytes == 0:
+            return None
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            self._entries.move_to_end(key)
+            return item[0]
+
+    def put(self, key: _CacheKeyT, value: _CacheValT, nbytes: int) -> bool:
+        if (
+            self._max_entries == 0
+            or self._max_bytes == 0
+            or nbytes < 0
+            or nbytes > self._max_bytes
+        ):
+            return False
+        with self._lock:
+            prev = self._entries.pop(key, None)
+            if prev is not None:
+                self._cur_bytes -= prev[1]
+            while self._entries and (
+                len(self._entries) >= self._max_entries
+                or self._cur_bytes + nbytes > self._max_bytes
+            ):
+                _, (_, ev_bytes) = self._entries.popitem(last=False)
+                self._cur_bytes -= ev_bytes
+            self._entries[key] = (value, nbytes)
+            self._cur_bytes += nbytes
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._cur_bytes = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedPageSummary:
+    """Compact validated scheduler metadata cached after digest + policy checks."""
+
+    magic: bytes
+    n_tokens: int
+    mkkv_layer_ids: tuple[int, ...] | None
+    mkkv_has_local_layers: bool
+    is_complete_global_coverage: bool
+    loaded_groups: frozenset[int]
+    has_manifest: bool
+    manifest_has_checksum: bool
+    manifest_captured_token_origin: int
+    manifest_system_prompt_sha256: str | None
+    manifest_base_fingerprint: str | None
+    manifest_principal_scope: tuple[int, int] | None
+    manifest_policy_generation: int | None
+    manifest_transaction_generation: int | None
+    manifest_valid_from_ts: int | None
+    manifest_valid_to_ts: int | None
+    mhsp_tok_hist: tuple[int, ...] | None
+    estimated_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ImmutablePathSnapshot:
+    """Tenant-scoped immutable file snapshot metadata registered when
+    ``immutable_page_cache=True`` is explicitly configured."""
+
+    resolved_path: str
+    manifest_path: str | None
+    raw_path: str | None
+    sha256: str
+    crc32: int
+    manifest_sha256: str
+    raw_sha256: str
+    summary: _VerifiedPageSummary
+    estimated_bytes: int
+
+
+def _parse_bool_extra(extra: Mapping[str, Any], key: str, default: bool) -> bool:
+    raw = extra.get(key, default)
+    if not isinstance(raw, bool):
+        raise ValueError(f"{key} must be a bool, got {type(raw).__name__}")
+    return raw
+
+
+def _parse_nonneg_int_extra(extra: Mapping[str, Any], key: str, default: int) -> int:
+    raw = extra.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"{key} must be a non-negative int, got {raw!r}")
+    return raw
+
+
 @dataclass(frozen=True, slots=True)
 class MongrelKVConnectorConfig:
     """Strict typed configuration flags parsed from ``kv_connector_extra_config``."""
 
     allow_partial_global_scopes: bool = False
+    immutable_page_cache: bool = False
+    immutable_page_cache_max_entries: int = 256
+    immutable_page_cache_max_bytes: int = 64 * 1024 * 1024
+    scheduler_digest_cache_max_entries: int = 512
+    scheduler_digest_cache_max_bytes: int = 64 * 1024 * 1024
 
     @classmethod
     def from_extra_config(cls, extra: Mapping[str, Any]) -> MongrelKVConnectorConfig:
-        raw_allow_partial = extra.get("allow_partial_global_scopes", False)
-        if not isinstance(raw_allow_partial, bool):
-            raise ValueError(
-                "allow_partial_global_scopes must be a bool, "
-                f"got {type(raw_allow_partial).__name__}"
-            )
-        return cls(allow_partial_global_scopes=raw_allow_partial)
+        return cls(
+            allow_partial_global_scopes=_parse_bool_extra(
+                extra, "allow_partial_global_scopes", False
+            ),
+            immutable_page_cache=_parse_bool_extra(
+                extra, "immutable_page_cache", False
+            ),
+            immutable_page_cache_max_entries=_parse_nonneg_int_extra(
+                extra, "immutable_page_cache_max_entries", 256
+            ),
+            immutable_page_cache_max_bytes=_parse_nonneg_int_extra(
+                extra, "immutable_page_cache_max_bytes", 64 * 1024 * 1024
+            ),
+            scheduler_digest_cache_max_entries=_parse_nonneg_int_extra(
+                extra, "scheduler_digest_cache_max_entries", 512
+            ),
+            scheduler_digest_cache_max_bytes=_parse_nonneg_int_extra(
+                extra, "scheduler_digest_cache_max_bytes", 64 * 1024 * 1024
+            ),
+        )
 
 
 @dataclass(slots=True)
@@ -1054,6 +1197,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._allow_partial_global_scopes: bool = (
             self._connector_config.allow_partial_global_scopes
         )
+        self._immutable_page_cache: bool = self._connector_config.immutable_page_cache
         self._strict_bolt_geometry: bool = bool(
             extra.get("strict_bolt_geometry", False)
         )
@@ -1197,10 +1341,23 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             strict_bolt_geometry=self._strict_bolt_geometry,
         )
 
-        # Scheduler-side per-request state
+        # Scheduler-side per-request state & bounded metadata caches
         self._prepared_plans: dict[str, _PreparedRequestPlan] = {}
         self._pending_loads: dict[str, MongrelKVLoadTask] = {}
         self._prepared_captures: dict[str, _PreparedCapturePlan] = {}
+        self._scheduler_digest_cache: _BoundedLruCache[
+            tuple[Any, ...], _VerifiedPageSummary
+        ] = _BoundedLruCache(
+            max_entries=self._connector_config.scheduler_digest_cache_max_entries,
+            max_bytes=self._connector_config.scheduler_digest_cache_max_bytes,
+        )
+        self._immutable_path_cache: _BoundedLruCache[
+            tuple[Any, ...], _ImmutablePathSnapshot
+        ] = _BoundedLruCache(
+            max_entries=self._connector_config.immutable_page_cache_max_entries,
+            max_bytes=self._connector_config.immutable_page_cache_max_bytes,
+        )
+        self._immutable_cache_generation: int = 0
 
         # Worker-side state
         self._kv_caches: KVCacheViews | None = None
@@ -1927,9 +2084,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             f"{[b.layer_name for b in unknown_idx]} (fail closed)"
                         )
                     if raw_idx_b is not None or comp_idx_b is not None:
-                        if (
-                            not (row.presence & MHSP_PRESENCE_INDEXER)
-                            or layer_state.indexer is None
+                        if not (row.presence & MHSP_PRESENCE_INDEXER) or (
+                            page.tensors_decoded and layer_state.indexer is None
                         ):
                             raise MongrelKVCodecError(
                                 f"MHSP QSA layer {row.layer_id} missing "
@@ -2108,6 +2264,285 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     f"(dcp_size={dcp}, pcp_size={pcp}; fail closed)"
                 )
 
+    def invalidate_immutable_page_cache(self) -> None:
+        """Invalidate all registered immutable path snapshots and bump the
+        cache generation counter."""
+        self._immutable_cache_generation += 1
+        self._immutable_path_cache.clear()
+        self._scheduler_digest_cache.clear()
+
+    def _build_verified_page_summary(
+        self,
+        page: ParsedMongrelPage,
+        manifest: Mapping[str, Any] | None,
+        loaded_groups: set[int],
+    ) -> _VerifiedPageSummary:
+        if isinstance(page, MkkvPage):
+            magic = MONGREL_KV_MAGIC
+            n_tokens = page.n_tokens
+            mkkv_layer_ids: tuple[int, ...] | None = page.layer_ids
+            mkkv_has_local = page.has_local_layers
+            cov_names = {
+                b.layer_name
+                for layer in page.layers
+                if (b := self._resolve_attention_binding(layer.layer_id)) is not None
+                and not b.is_sliding_window
+            }
+            complete_global = not self._find_missing_owning_global_layers(
+                cov_names, set()
+            )
+            tok_hist_tuple: tuple[int, ...] | None = None
+        elif isinstance(page, Qwen4StatePage):
+            magic = page.envelope.magic
+            n_tokens = page.envelope.n_pos
+            mkkv_layer_ids = None
+            mkkv_has_local = False
+            complete_global = False
+            tok_hist_tuple = tuple(int(t) for t in page.tok_hist.tolist())
+        else:
+            magic = page.envelope.magic
+            n_tokens = page.envelope.n_pos
+            mkkv_layer_ids = None
+            mkkv_has_local = False
+            complete_global = False
+            tok_hist_tuple = None
+
+        m_origin = 0
+        m_sys: str | None = None
+        m_bfp: str | None = None
+        m_pscope: tuple[int, int] | None = None
+        m_pg: int | None = None
+        m_tg: int | None = None
+        m_vf: int | None = None
+        m_vt: int | None = None
+        m_has_chk = False
+        if manifest is not None:
+            orig_val = manifest.get("captured_token_origin")
+            if orig_val is not None:
+                if type(orig_val) is not int or orig_val < 0:
+                    raise MongrelKVCodecError(
+                        f"Invalid captured_token_origin={orig_val!r}"
+                    )
+                m_origin = orig_val
+            raw_sys = manifest.get("system_prompt_sha256")
+            if isinstance(raw_sys, str) and raw_sys.strip():
+                m_sys = _normalize_hex_digest(raw_sys, "manifest.system_prompt_sha256")
+            raw_bfp = manifest.get("base_fingerprint")
+            if isinstance(raw_bfp, Mapping):
+                vo = raw_bfp.get("vo_basis_sha256")
+                if isinstance(vo, str) and vo.strip():
+                    m_bfp = _normalize_hex_digest(
+                        vo, "manifest.base_fingerprint.vo_basis_sha256"
+                    )
+            ps = manifest.get("principal_scope")
+            if isinstance(ps, (list, tuple)) and len(ps) == 2:
+                m_pscope = (int(ps[0]), int(ps[1]))
+            if manifest.get("policy_generation") is not None:
+                m_pg = int(manifest["policy_generation"])
+            if manifest.get("transaction_generation") is not None:
+                m_tg = int(manifest["transaction_generation"])
+            if manifest.get("valid_from_ts") is not None:
+                m_vf = int(manifest["valid_from_ts"])
+            if manifest.get("valid_to_ts") is not None:
+                m_vt = int(manifest["valid_to_ts"])
+            chk = manifest.get("checksum", "")
+            m_has_chk = isinstance(chk, str) and bool(chk.strip())
+
+        est_bytes = 512 + (len(tok_hist_tuple) * 8 if tok_hist_tuple else 0)
+        return _VerifiedPageSummary(
+            magic=magic,
+            n_tokens=n_tokens,
+            mkkv_layer_ids=mkkv_layer_ids,
+            mkkv_has_local_layers=mkkv_has_local,
+            is_complete_global_coverage=complete_global,
+            loaded_groups=frozenset(loaded_groups),
+            has_manifest=(manifest is not None),
+            manifest_has_checksum=m_has_chk,
+            manifest_captured_token_origin=m_origin,
+            manifest_system_prompt_sha256=m_sys,
+            manifest_base_fingerprint=m_bfp,
+            manifest_principal_scope=m_pscope,
+            manifest_policy_generation=m_pg,
+            manifest_transaction_generation=m_tg,
+            manifest_valid_from_ts=m_vf,
+            manifest_valid_to_ts=m_vt,
+            mhsp_tok_hist=tok_hist_tuple,
+            estimated_bytes=est_bytes,
+        )
+
+    def _verify_summary_request_constraints(
+        self,
+        summary: _VerifiedPageSummary,
+        *,
+        blob_sha: str,
+        blob_crc: int,
+        request_system_prompt_sha256: str | None,
+        request_base_fingerprint: str | None,
+        request_crc32: int | str | None,
+        request_sha256: str | None,
+        effective_system_prompt: str | None,
+    ) -> None:
+        """Re-enforce all per-request cryptographic pins, provenance overrides,
+        and authorization/temporal bounds on a cached ``_VerifiedPageSummary``."""
+        policy = self._security_policy
+        checked_any = (
+            summary.manifest_has_checksum
+            or policy.expected_crc32 is not None
+            or policy.expected_sha256 is not None
+        )
+        if request_crc32 is not None:
+            want_c = parse_crc32(request_crc32)
+            if not hmac.compare_digest(
+                format_crc32_hex(blob_crc), format_crc32_hex(want_c)
+            ):
+                raise MongrelKVSecurityError(
+                    f"MongrelKV CRC32 mismatch: got 0x{blob_crc:08x}, "
+                    f"expected 0x{want_c:08x}"
+                )
+            checked_any = True
+        if request_sha256 is not None:
+            want_s = _normalize_hex_digest(request_sha256, "request.sha256")
+            if not hmac.compare_digest(blob_sha, want_s):
+                raise MongrelKVSecurityError("MongrelKV request SHA-256 mismatch")
+            checked_any = True
+        if policy.require_checksum and not checked_any:
+            raise MongrelKVSecurityError(
+                "MongrelKV checksum/CRC32 verification required but none was provided"
+            )
+
+        # Re-check authorization & temporal validity on every admission.
+        if policy.expected_principal_scope is not None and (
+            not summary.has_manifest
+            or summary.manifest_principal_scope
+            != tuple(policy.expected_principal_scope)
+        ):
+            raise MongrelKVSecurityError(
+                f"Manifest principal_scope {summary.manifest_principal_scope!r} "
+                "does not match authorized scope "
+                f"{policy.expected_principal_scope!r}"
+            )
+        if policy.min_policy_generation is not None and (
+            not summary.has_manifest
+            or summary.manifest_policy_generation is None
+            or summary.manifest_policy_generation < policy.min_policy_generation
+        ):
+            raise MongrelKVSecurityError(
+                f"Manifest policy_generation {summary.manifest_policy_generation} "
+                f"< required {policy.min_policy_generation}"
+            )
+        if policy.min_transaction_generation is not None and (
+            not summary.has_manifest
+            or summary.manifest_transaction_generation is None
+            or summary.manifest_transaction_generation
+            < policy.min_transaction_generation
+        ):
+            raise MongrelKVSecurityError(
+                "Manifest transaction_generation "
+                f"{summary.manifest_transaction_generation} "
+                f"< required {policy.min_transaction_generation}"
+            )
+        if policy.current_unix_ts is not None:
+            if (
+                not summary.has_manifest
+                or summary.manifest_valid_from_ts is None
+                or summary.manifest_valid_to_ts is None
+            ):
+                raise MongrelKVSecurityError(
+                    "Manifest required for temporal validity check (fail closed)"
+                )
+            vf = summary.manifest_valid_from_ts
+            vt = summary.manifest_valid_to_ts
+            if policy.current_unix_ts < vf or (vt > 0 and policy.current_unix_ts > vt):
+                raise MongrelKVSecurityError(
+                    f"Manifest validity window [{vf}, {vt}] excludes timestamp "
+                    f"{policy.current_unix_ts}"
+                )
+
+        pol_sys_norm = (
+            _normalize_hex_digest(
+                policy.expected_system_prompt_sha256,
+                "policy.expected_system_prompt_sha256",
+            )
+            if policy.expected_system_prompt_sha256 is not None
+            else None
+        )
+        req_sys_norm = (
+            _normalize_hex_digest(
+                request_system_prompt_sha256, "request.system_prompt_sha256"
+            )
+            if request_system_prompt_sha256 is not None
+            else None
+        )
+        if (
+            pol_sys_norm is not None
+            or policy.require_system_prompt_sha256
+            or req_sys_norm is not None
+        ):
+            if summary.manifest_system_prompt_sha256 is None:
+                raise MongrelKVSecurityError(
+                    "Missing required system_prompt_sha256 in page manifest "
+                    "(fail closed)"
+                )
+            if pol_sys_norm is not None and not hmac.compare_digest(
+                summary.manifest_system_prompt_sha256, pol_sys_norm
+            ):
+                raise MongrelKVSecurityError("MongrelKV system_prompt_sha256 mismatch")
+            if req_sys_norm is not None and not hmac.compare_digest(
+                summary.manifest_system_prompt_sha256, req_sys_norm
+            ):
+                raise MongrelKVSecurityError(
+                    "Request system_prompt_sha256 conflicts with page manifest"
+                )
+        if effective_system_prompt is not None:
+            eff_sha = compute_system_prompt_sha256(effective_system_prompt)
+            if pol_sys_norm is not None and not hmac.compare_digest(
+                eff_sha, pol_sys_norm
+            ):
+                raise MongrelKVSecurityError(
+                    "Effective system prompt SHA-256 mismatches policy"
+                )
+            if (
+                summary.manifest_system_prompt_sha256 is not None
+                and not hmac.compare_digest(
+                    eff_sha, summary.manifest_system_prompt_sha256
+                )
+            ):
+                raise MongrelKVSecurityError(
+                    "Effective system prompt SHA-256 mismatches page manifest"
+                )
+
+        pol_base_norm = (
+            _normalize_hex_digest(
+                policy.expected_base_fingerprint, "policy.expected_base_fingerprint"
+            )
+            if policy.expected_base_fingerprint is not None
+            else None
+        )
+        req_base_norm = (
+            _normalize_hex_digest(request_base_fingerprint, "request.base_fingerprint")
+            if request_base_fingerprint is not None
+            else None
+        )
+        if (
+            pol_base_norm is not None
+            or policy.require_base_fingerprint
+            or req_base_norm is not None
+        ):
+            if summary.manifest_base_fingerprint is None:
+                raise MongrelKVSecurityError(
+                    "Missing required base_fingerprint in page manifest (fail closed)"
+                )
+            if pol_base_norm is not None and not hmac.compare_digest(
+                summary.manifest_base_fingerprint, pol_base_norm
+            ):
+                raise MongrelKVSecurityError("MongrelKV base_fingerprint mismatch")
+            if req_base_norm is not None and not hmac.compare_digest(
+                summary.manifest_base_fingerprint, req_base_norm
+            ):
+                raise MongrelKVSecurityError(
+                    "Request base_fingerprint conflicts with page manifest"
+                )
+
     def _prepare_request_plan(self, request: Request) -> _PreparedRequestPlan:
         params = request.kv_transfer_params
         assert isinstance(params, Mapping)
@@ -2234,23 +2669,153 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             source_kind: str
             file_path_str: str | None = None
             inline_blob: bytes | None = None
+            blob_sha: str
+            blob_crc: int
+            summary: _VerifiedPageSummary | None = None
+            use_immutable_snap = False
 
             if "path" in entry:
-                (
-                    blob,
-                    resolved_path,
-                    manifest,
-                    manifest_path_str,
-                    raw_sidecar,
-                    raw_path_str,
-                ) = read_confined_page_bundle(
-                    entry["path"],
-                    self._allowed_page_dirs,
-                    explicit_manifest_path=entry.get("manifest_path"),
-                    explicit_raw_path=entry.get("raw_path"),
-                )
                 source_kind = "file"
-                file_path_str = str(resolved_path)
+                raw_entry_path = str(entry["path"])
+                exp_manifest_arg = entry.get("manifest_path")
+                exp_raw_arg = entry.get("raw_path")
+                imm_key: tuple[Any, ...] | None = None
+                if self._immutable_page_cache:
+                    use_immutable_snap = True
+                    imm_key = (
+                        tenant_id,
+                        raw_entry_path,
+                        str(exp_manifest_arg) if exp_manifest_arg is not None else None,
+                        str(exp_raw_arg) if exp_raw_arg is not None else None,
+                        self._policy_digest,
+                        self._immutable_cache_generation,
+                        cursor,
+                    )
+                    snap = self._immutable_path_cache.get(imm_key)
+                    if snap is not None:
+                        file_path_str = snap.resolved_path
+                        manifest_path_str = snap.manifest_path
+                        raw_path_str = snap.raw_path
+                        blob_sha = snap.sha256
+                        blob_crc = snap.crc32
+                        summary = snap.summary
+                        self._verify_summary_request_constraints(
+                            summary,
+                            blob_sha=blob_sha,
+                            blob_crc=blob_crc,
+                            request_system_prompt_sha256=entry_sys,
+                            request_base_fingerprint=entry_bfp,
+                            request_crc32=entry_crc,
+                            request_sha256=entry_sha,
+                            effective_system_prompt=eff_sys_prompt,
+                        )
+                if summary is None:
+                    (
+                        blob,
+                        resolved_path,
+                        manifest,
+                        manifest_path_str,
+                        raw_sidecar,
+                        raw_path_str,
+                    ) = read_confined_page_bundle(
+                        entry["path"],
+                        self._allowed_page_dirs,
+                        explicit_manifest_path=exp_manifest_arg,
+                        explicit_raw_path=exp_raw_arg,
+                    )
+                    file_path_str = str(resolved_path)
+                    if self._require_manifest and manifest is None:
+                        raise MongrelKVSecurityError(
+                            "MongrelKV manifest required by policy but absent"
+                        )
+                    blob_sha = compute_sha256_hex(blob)
+                    blob_crc = compute_crc32(blob)
+                    manifest_sha = _compute_manifest_digest(manifest)
+                    raw_sha = (
+                        compute_sha256_hex(raw_sidecar)
+                        if raw_sidecar is not None
+                        else ""
+                    )
+                    digest_key = (
+                        "digest",
+                        blob_sha,
+                        blob_crc,
+                        manifest_sha,
+                        raw_sha,
+                        self._policy_digest,
+                        self._strict_bolt_geometry,
+                        self._allow_partial_global_scopes,
+                        cursor,
+                    )
+                    cached_summary = self._scheduler_digest_cache.get(digest_key)
+                    if cached_summary is not None:
+                        summary = cached_summary
+                        self._verify_summary_request_constraints(
+                            summary,
+                            blob_sha=blob_sha,
+                            blob_crc=blob_crc,
+                            request_system_prompt_sha256=entry_sys,
+                            request_base_fingerprint=entry_bfp,
+                            request_crc32=entry_crc,
+                            request_sha256=entry_sha,
+                            effective_system_prompt=eff_sys_prompt,
+                        )
+                    else:
+                        # Header/framing/tok_hist-only decode: zero CPU FP32/int8
+                        # tensor dequantization on scheduler admission.
+                        page = decode_any_page_metadata(
+                            blob,
+                            strict_bolt_geometry=self._strict_bolt_geometry,
+                        )
+                        verify_page_security(
+                            blob,
+                            page,
+                            self._security_policy,
+                            manifest=manifest,
+                            raw_sidecar_bytes=raw_sidecar,
+                            request_system_prompt_sha256=entry_sys,
+                            request_base_fingerprint=entry_bfp,
+                            request_crc32=entry_crc,
+                            request_sha256=entry_sha,
+                            effective_system_prompt=eff_sys_prompt,
+                            precomputed_sha256=blob_sha,
+                            precomputed_crc32=blob_crc,
+                        )
+                        if (
+                            isinstance(page, MkkvPage)
+                            and seen_mkkv_layer_ids is not None
+                            and page.layer_ids != seen_mkkv_layer_ids
+                        ):
+                            raise MongrelKVCodecError(
+                                "Multi-page MKKV request mixes mismatched layer_ids "
+                                f"({page.layer_ids} != {seen_mkkv_layer_ids})"
+                            )
+                        page_groups = self._validate_page_compatibility_with_config(
+                            page, pos_offset=cursor
+                        )
+                        summary = self._build_verified_page_summary(
+                            page, manifest, page_groups
+                        )
+                        self._scheduler_digest_cache.put(
+                            digest_key, summary, summary.estimated_bytes
+                        )
+                    if imm_key is not None:
+                        snap_bytes = summary.estimated_bytes + 256
+                        self._immutable_path_cache.put(
+                            imm_key,
+                            _ImmutablePathSnapshot(
+                                resolved_path=file_path_str,
+                                manifest_path=manifest_path_str,
+                                raw_path=raw_path_str,
+                                sha256=blob_sha,
+                                crc32=blob_crc,
+                                manifest_sha256=manifest_sha,
+                                raw_sha256=raw_sha,
+                                summary=summary,
+                                estimated_bytes=snap_bytes,
+                            ),
+                            snap_bytes,
+                        )
             elif "handle" in entry:
                 stored = self.page_store.get(tenant_id, str(entry["handle"]))
                 if stored is None:
@@ -2263,6 +2828,61 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 raw_sidecar = stored.raw_sidecar_bytes
                 source_kind = "bytes"
                 inline_blob = blob
+                use_immutable_snap = True
+                if self._require_manifest and manifest is None:
+                    raise MongrelKVSecurityError(
+                        "MongrelKV manifest required by policy but absent"
+                    )
+                blob_sha = stored.sha256
+                blob_crc = stored.crc32
+                handle_cache_key = (
+                    "handle",
+                    tenant_id,
+                    blob_sha,
+                    blob_crc,
+                    stored.manifest_sha256,
+                    stored.raw_sha256,
+                    self._policy_digest,
+                    self.page_store.generation,
+                    cursor,
+                )
+                cached_summary = self._scheduler_digest_cache.get(handle_cache_key)
+                if cached_summary is not None:
+                    summary = cached_summary
+                    self._verify_summary_request_constraints(
+                        summary,
+                        blob_sha=blob_sha,
+                        blob_crc=blob_crc,
+                        request_system_prompt_sha256=entry_sys,
+                        request_base_fingerprint=entry_bfp,
+                        request_crc32=entry_crc,
+                        request_sha256=entry_sha,
+                        effective_system_prompt=eff_sys_prompt,
+                    )
+                else:
+                    verify_page_security(
+                        blob,
+                        stored.page,
+                        self._security_policy,
+                        manifest=manifest,
+                        raw_sidecar_bytes=raw_sidecar,
+                        request_system_prompt_sha256=entry_sys,
+                        request_base_fingerprint=entry_bfp,
+                        request_crc32=entry_crc,
+                        request_sha256=entry_sha,
+                        effective_system_prompt=eff_sys_prompt,
+                        precomputed_sha256=blob_sha,
+                        precomputed_crc32=blob_crc,
+                    )
+                    page_groups = self._validate_page_compatibility_with_config(
+                        stored.page, pos_offset=cursor
+                    )
+                    summary = self._build_verified_page_summary(
+                        stored.page, manifest, page_groups
+                    )
+                    self._scheduler_digest_cache.put(
+                        handle_cache_key, summary, summary.estimated_bytes
+                    )
             elif "b64" in entry:
                 if not self._allow_inline_pages:
                     raise MongrelKVSecurityError(
@@ -2294,86 +2914,107 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         ) from exc
                 source_kind = "bytes"
                 inline_blob = blob
+                if self._require_manifest and manifest is None:
+                    raise MongrelKVSecurityError(
+                        "MongrelKV manifest required by policy but absent"
+                    )
+                blob_sha = compute_sha256_hex(blob)
+                blob_crc = compute_crc32(blob)
+                manifest_sha = _compute_manifest_digest(manifest)
+                raw_sha = (
+                    compute_sha256_hex(raw_sidecar) if raw_sidecar is not None else ""
+                )
+                digest_key = (
+                    "digest",
+                    blob_sha,
+                    blob_crc,
+                    manifest_sha,
+                    raw_sha,
+                    self._policy_digest,
+                    self._strict_bolt_geometry,
+                    self._allow_partial_global_scopes,
+                    cursor,
+                )
+                cached_summary = self._scheduler_digest_cache.get(digest_key)
+                if cached_summary is not None:
+                    summary = cached_summary
+                    self._verify_summary_request_constraints(
+                        summary,
+                        blob_sha=blob_sha,
+                        blob_crc=blob_crc,
+                        request_system_prompt_sha256=entry_sys,
+                        request_base_fingerprint=entry_bfp,
+                        request_crc32=entry_crc,
+                        request_sha256=entry_sha,
+                        effective_system_prompt=eff_sys_prompt,
+                    )
+                else:
+                    page = decode_any_page_metadata(
+                        blob,
+                        strict_bolt_geometry=self._strict_bolt_geometry,
+                    )
+                    verify_page_security(
+                        blob,
+                        page,
+                        self._security_policy,
+                        manifest=manifest,
+                        raw_sidecar_bytes=raw_sidecar,
+                        request_system_prompt_sha256=entry_sys,
+                        request_base_fingerprint=entry_bfp,
+                        request_crc32=entry_crc,
+                        request_sha256=entry_sha,
+                        effective_system_prompt=eff_sys_prompt,
+                        precomputed_sha256=blob_sha,
+                        precomputed_crc32=blob_crc,
+                    )
+                    page_groups = self._validate_page_compatibility_with_config(
+                        page, pos_offset=cursor
+                    )
+                    summary = self._build_verified_page_summary(
+                        page, manifest, page_groups
+                    )
+                    self._scheduler_digest_cache.put(
+                        digest_key, summary, summary.estimated_bytes
+                    )
             else:
                 raise MongrelKVCodecError(
                     "MongrelKV page entry must specify 'path', 'handle', or 'b64'"
                 )
 
-            if self._require_manifest and manifest is None:
-                raise MongrelKVSecurityError(
-                    "MongrelKV manifest required by policy but absent"
-                )
-
-            page = decode_any_page(
-                blob,
-                strict_bolt_geometry=self._strict_bolt_geometry,
-                validate_numeric=True,
-            )
-            blob_sha = compute_sha256_hex(blob)
-            blob_crc = compute_crc32(blob)
-            verify_page_security(
-                blob,
-                page,
-                self._security_policy,
-                manifest=manifest,
-                raw_sidecar_bytes=raw_sidecar,
-                request_system_prompt_sha256=entry_sys,
-                request_base_fingerprint=entry_bfp,
-                request_crc32=entry_crc,
-                request_sha256=entry_sha,
-                effective_system_prompt=eff_sys_prompt,
-                precomputed_sha256=blob_sha,
-                precomputed_crc32=blob_crc,
-            )
-
-            if (
-                isinstance(page, (Qwen4StatePage, CascadeStatePage))
-                and len(entries) > 1
-            ):
+            assert summary is not None
+            is_mkkv = summary.magic == MONGREL_KV_MAGIC
+            if not is_mkkv and len(entries) > 1:
                 raise MongrelKVCodecError(
                     "Multi-page concatenation is only supported for MKKV pages, "
                     "not hybrid recurrent-state MHSP/CHSP pages"
                 )
-            if isinstance(page, MkkvPage):
+            if is_mkkv:
+                assert summary.mkkv_layer_ids is not None
                 if (
                     seen_mkkv_layer_ids is not None
-                    and page.layer_ids != seen_mkkv_layer_ids
+                    and summary.mkkv_layer_ids != seen_mkkv_layer_ids
                 ):
                     raise MongrelKVCodecError(
                         "Multi-page MKKV request mixes mismatched layer_ids "
-                        f"({page.layer_ids} != {seen_mkkv_layer_ids})"
+                        f"({summary.mkkv_layer_ids} != {seen_mkkv_layer_ids})"
                     )
-                seen_mkkv_layer_ids = page.layer_ids
-                if page.has_local_layers:
+                seen_mkkv_layer_ids = summary.mkkv_layer_ids
+                if (
+                    summary.mkkv_has_local_layers
+                    or not summary.is_complete_global_coverage
+                ):
                     all_pages_complete_pure_attn_mkkv = False
-                elif all_pages_complete_pure_attn_mkkv:
-                    cov_names = {
-                        b.layer_name
-                        for layer in page.layers
-                        if (b := self._resolve_attention_binding(layer.layer_id))
-                        is not None
-                        and not b.is_sliding_window
-                    }
-                    if self._find_missing_owning_global_layers(cov_names, set()):
-                        all_pages_complete_pure_attn_mkkv = False
             else:
                 all_pages_complete_pure_attn_mkkv = False
 
-            page_groups = self._validate_page_compatibility_with_config(
-                page, pos_offset=cursor
-            )
-            loaded_groups.update(page_groups)
-
-            n_tokens = (
-                page.n_tokens if isinstance(page, MkkvPage) else page.envelope.n_pos
-            )
-            magic = (
-                MONGREL_KV_MAGIC if isinstance(page, MkkvPage) else page.envelope.magic
-            )
+            loaded_groups.update(summary.loaded_groups)
+            n_tokens = summary.n_tokens
+            magic = summary.magic
 
             # For MHSP, verify request.prompt_token_ids[:n_pos] matches tok_hist so
             # Qwen4ExpModelState PLE n-gram hashing always sees the exact prefix.
-            if isinstance(page, Qwen4StatePage):
+            if summary.magic == MHSP_MAGIC:
+                assert summary.mhsp_tok_hist is not None
                 prompt_ids = getattr(request, "prompt_token_ids", None)
                 if prompt_ids is not None:
                     if len(prompt_ids) < n_tokens:
@@ -2381,23 +3022,13 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             f"MHSP n_pos ({n_tokens}) exceeds request "
                             f"prompt_token_ids length ({len(prompt_ids)})"
                         )
-                    if list(prompt_ids[:n_tokens]) != page.tok_hist.tolist():
+                    if tuple(prompt_ids[:n_tokens]) != summary.mhsp_tok_hist:
                         raise MongrelKVSecurityError(
                             "MHSP tok_hist does not match request prompt_token_ids "
                             "prefix (fail closed)"
                         )
 
-            captured_origin = 0
-            if (
-                manifest is not None
-                and manifest.get("captured_token_origin") is not None
-            ):
-                orig_val = manifest["captured_token_origin"]
-                if type(orig_val) is not int or orig_val < 0:
-                    raise MongrelKVCodecError(
-                        f"Invalid captured_token_origin={orig_val!r}"
-                    )
-                captured_origin = orig_val
+            captured_origin = summary.manifest_captured_token_origin
             if "captured_token_origin" in entry:
                 orig_val = entry["captured_token_origin"]
                 if type(orig_val) is not int or orig_val < 0:
@@ -2405,10 +3036,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         f"Invalid captured_token_origin={orig_val!r}"
                     )
                 captured_origin = orig_val
-            if (
-                isinstance(page, (Qwen4StatePage, CascadeStatePage))
-                and captured_origin != 0
-            ):
+            if not is_mkkv and captured_origin != 0:
                 raise MongrelKVCodecError(
                     "MHSP/CHSP recurrent-state pages require "
                     f"captured_token_origin=0 (got {captured_origin})"
@@ -2416,16 +3044,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             page_sha256s.append(blob_sha)
 
-            eff_sys = entry_sys or (
-                manifest.get("system_prompt_sha256") if manifest else None
-            )
-            eff_bfp = entry_bfp
-            if eff_bfp is None and manifest is not None:
-                raw_bfp = manifest.get("base_fingerprint")
-                if isinstance(raw_bfp, Mapping):
-                    vo = raw_bfp.get("vo_basis_sha256")
-                    if isinstance(vo, str) and vo.strip():
-                        eff_bfp = vo
+            eff_sys = entry_sys or summary.manifest_system_prompt_sha256
+            eff_bfp = entry_bfp or summary.manifest_base_fingerprint
 
             if eff_sys is not None:
                 norm_sys = eff_sys.strip().lower()
@@ -2474,6 +3094,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     if entry.get("gdn_state_transpose") is not None
                     else gdn_transpose,
                     scheduler_policy_digest=self._policy_digest,
+                    immutable_snapshot=use_immutable_snap,
                 )
             )
             cursor += n_tokens
