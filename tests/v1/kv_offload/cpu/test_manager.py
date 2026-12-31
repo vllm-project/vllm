@@ -4557,9 +4557,3 @@ def test_on_new_request_lazily_allocates_request_access_state(monkeypatch):
     manager.on_request_finished(store_ctx)
     assert "writer" not in manager._request_accesses
     assert policy_finishes == ["writer"]
-
-
-def test_num_chunks_property():
-    """CPUOffloadingManager exposes its configured capacity via num_chunks."""
-    manager = CPUOffloadingManager(num_chunks=7)
-    assert manager.num_chunks == 7

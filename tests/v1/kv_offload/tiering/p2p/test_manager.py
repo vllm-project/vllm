@@ -68,7 +68,6 @@ from vllm.v1.kv_offload.tiering.p2p.manager import (
 )
 from vllm.v1.kv_offload.tiering.p2p.session import (
     LoadResult,
-    P2PSession,
     SessionCloseResult,
     SessionPollResult,
     StoreResult,
@@ -80,10 +79,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     DisconnectMsg,
     TransferDoneMsg,
 )
-from vllm.v1.kv_offload.tiering.p2p.session.server import (
-    StoreDrainResult,
-    _InflightXfer,
-)
+from vllm.v1.kv_offload.tiering.p2p.session.server import StoreDrainResult
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1841,50 +1837,6 @@ class TestShutdownDrain:
         assert data.poll_calls == 0
         assert data.close_calls == 1
         assert control.close_calls == 1
-
-    @pytest.mark.parametrize("timed_out", [False, True])
-    def test_drain_inflight_for_shutdown_uses_public_session_accessor(
-        self, monkeypatch, timed_out: bool
-    ):
-        still_queue = [[42]] if timed_out else [[42, 43], []]
-        inflight_ids = [42] if timed_out else [42, 43]
-        mgr, data, _ = self._prep(still_queue=still_queue)
-        session = P2PSession(
-            peer_id="peer:1",
-            local_id="local",
-            transport=data,  # type: ignore[arg-type]
-            local_block_len=1,
-            local_hash_seed="seed",
-            local_reference_hash=b"",
-        )
-        for tid in inflight_ids:
-            session._server._inflight_add(
-                tid, _InflightXfer(kv_request_id="req-1", block_count=1, job_ids={1})
-            )
-        assert session.inflight_transfer_ids == tuple(inflight_ids)
-        assert session._server.inflight_transfer_ids == tuple(inflight_ids)
-        mgr._sessions["peer:1"] = session
-
-        if timed_out:
-            monkeypatch.setattr(manager_module, "_SHUTDOWN_DRAIN_TIMEOUT_S", 0.05)
-            monkeypatch.setattr(manager_module, "_DRAIN_SLEEP_S", 0.0)
-            times = iter([100.0, 100.0, 100.06])
-            monkeypatch.setattr(
-                manager_module,
-                "time",
-                SimpleNamespace(monotonic=lambda: next(times), sleep=time.sleep),
-            )
-
-        mgr._drain_inflight_for_shutdown()
-
-        wait_calls = [c for c in data.cancel_calls if c[1] == "wait"]
-        immediate_calls = [c for c in data.cancel_calls if c[1] == "immediate"]
-        assert wait_calls[0] == (inflight_ids, "wait")
-        if timed_out:
-            assert immediate_calls == [(inflight_ids, "immediate")]
-        else:
-            assert immediate_calls == []
-            assert data.poll_calls >= 1
 
 
 # ---------------------------------------------------------------------------

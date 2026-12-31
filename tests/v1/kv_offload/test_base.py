@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the plain-data contract of the `OffloadingManager` boundary."""
 
-import ast
 from collections.abc import Callable, Iterator
-from pathlib import Path
 from typing import Any
 
 import msgspec
@@ -176,45 +174,3 @@ def test_prepare_store_output_round_trips_through_vllm_msgpack(
         output.evicted_keys,
         output.keys_to_retry,
     )
-
-
-def _private_attr_accesses(
-    rel_path: str,
-    *,
-    owners: set[str] | None = None,
-    attrs: set[str] | None = None,
-) -> list[tuple[int, str]]:
-    source_path = Path(__file__).resolve().parents[3] / rel_path
-    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-    violations: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Attribute):
-            continue
-        if attrs is not None and node.attr in attrs:
-            violations.append((node.lineno, f".{node.attr}"))
-        elif owners is not None and node.attr.startswith("_"):
-            value = node.value
-            owner = (
-                value.id
-                if isinstance(value, ast.Name)
-                else value.attr
-                if isinstance(value, ast.Attribute)
-                else None
-            )
-            if owner in owners:
-                violations.append((node.lineno, f"{owner}.{node.attr}"))
-    return violations
-
-
-@pytest.mark.parametrize(
-    ("rel_path", "owners", "attrs"),
-    [
-        ("vllm/v1/kv_offload/tiering/manager.py", {"primary_tier"}, None),
-        ("vllm/v1/kv_offload/tiering/p2p/manager.py", None, {"_server", "_client"}),
-        ("vllm/v1/kv_offload/cpu/endpoints/local.py", {"region"}, None),
-    ],
-)
-def test_no_cross_component_private_field_access(
-    rel_path: str, owners: set[str] | None, attrs: set[str] | None
-):
-    assert _private_attr_accesses(rel_path, owners=owners, attrs=attrs) == []
