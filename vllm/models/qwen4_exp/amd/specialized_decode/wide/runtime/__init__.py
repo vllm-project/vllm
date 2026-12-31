@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen3.8-Flash-Next specialized decode (`--monokernel`) at TP1 on MI355X and
-MI350P, and the steps of Qwen4-35B-A3B from `L.ONE_MIN_TOKENS` rows on MI355X (`one`).
+MI350P, and of Qwen4-35B-A3B without MTP on MI355X (`one`).
 The kernels also build for TP2 (`L.TPS`), which is refused (`SERVED_TPS`).
 
 `specialized_decode_config` runs before the weights load and raises with every
@@ -38,20 +38,19 @@ sizes the kernels are built for."""
 class DecodeConfig:
     """`widths`: the step widths (rows) the wide kernels are built for, the
     deployment's decode CUDA graph sizes in [MIN_TOKENS, `Shard.MAX_TOKENS`]
-    at its TP; a step of another width runs vLLM's decode. Qwen4-35B-A3B: its
-    decode graphs from `L.ONE_MIN_TOKENS` rows."""
+    at its TP; a step of another width runs vLLM's decode."""
 
     widths: tuple[int, ...]
     model: str = L.FLASH_NEXT
 
 
-def decode_widths(vllm_config) -> tuple[int, ...]:
-    """The capture sizes the kernels are built for; () at a TP outside
-    `L.TPS` (`unsupported` reports it)."""
+def decode_widths(vllm_config, model: str = L.FLASH_NEXT) -> tuple[int, ...]:
+    """The capture sizes the kernels of `model` are built for; () at a TP they are not
+    built for (`unsupported` reports it)."""
     tp = vllm_config.parallel_config.tensor_parallel_size
-    if tp not in L.TPS:
+    if tp not in L.MODELS[model].MAX_TOKENS:
         return ()
-    cap = L.shard(tp).MAX_TOKENS
+    cap = L.shard(tp, model).MAX_TOKENS
     sizes = vllm_config.compilation_config.decode_cudagraph_capture_request_sizes or ()
     return tuple(sorted(s for s in set(sizes) if L.MIN_TOKENS <= s <= cap))
 
@@ -95,13 +94,11 @@ def _one_config(vllm_config) -> DecodeConfig | None:
     model = L.QWEN4_35B
     if text_shapes(vllm_config.model_config.hf_text_config) != L.MODELS[model].SHAPES:
         return None  # `specialized_decode.runtime` refuses it
-    cap = L.shard(1, model).MAX_TOKENS
-    sizes = vllm_config.compilation_config.decode_cudagraph_capture_request_sizes
-    least = L.ONE_MIN_TOKENS
-    widths = tuple(s for s in sorted(set(sizes or ())) if least <= s <= cap)
+    widths = decode_widths(vllm_config, model)
     reasons = unsupported(vllm_config, model)
     if len(widths) == 0 and full_decode_graphs(vllm_config):
-        reasons.append(f"no decode CUDA graph size in {least}-{cap}")
+        cap = L.shard(1, model).MAX_TOKENS
+        reasons.append(f"no decode CUDA graph size in {L.MIN_TOKENS}-{cap}")
     # a launch's first run loads its code and writes its table of pointers
     if envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME:
         reasons.append(
@@ -110,9 +107,8 @@ def _one_config(vllm_config) -> DecodeConfig | None:
         )
     if reasons:
         logger.info(
-            "--monokernel: %s steps from %d rows do not run the wide kernels: %s",
+            "--monokernel: %s steps do not run the wide kernels: %s",
             model,
-            least,
             "; ".join(reasons),
         )
         return None

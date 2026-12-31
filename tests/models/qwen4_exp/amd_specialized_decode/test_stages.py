@@ -602,7 +602,7 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr, sh=SH)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr, sh=sh)
         prologue(g)
         w = gdn.Bufs(
             **sh._asdict(),
@@ -634,7 +634,7 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
         # polls the projection's tagged outputs, as the layer kernels do
         pre = tiled.resident(rows)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
-        weights = tiled.Fp4Weights(wo, wo_scale, HIDDEN, sh.VALUE_DIM, False)
+        weights = gdn.out_weights(sh, wo, wo_scale, False)
         if fx.const_expr(pre):
             gtag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 9
             gdn.proj(g, gemm, w, b, rows, 0, gdn.proj_issue(g, w), gtag)
@@ -741,19 +741,39 @@ def test_gated_delta_net(harness, rows):
     _check_gated_delta_net(harness, L.shard(1), rows, pads)
 
 
-def _check_gated_delta_net(harness, sh, rows, pads):
+@pytest.mark.parametrize("rows", (1, 2, 4, 8))
+def test_gated_delta_net_35b(harness, rows):
+    """Fails if Qwen4-35B-A3B's bf16 projections are misread, or if a thread waits
+    for a third value head a key head, which this model does not have."""
+    pads = [rows - 1] if rows > 1 else []
+    _check_gated_delta_net(harness, L.shard(1, L.QWEN4_35B), rows, pads, out=False)
+
+
+def _gdn_projection(sh, rows, k, gen, low):
+    """Random weights of a GDN projection in shard `sh`'s format: (as the kernel
+    reads them, their MXFP4 scales, the reference's)."""
+    if not sh.BF16_GDN:
+        return mxfp4(rows, k, gen, low, 121)
+    w = (torch.randn(rows, k, generator=gen) * 0.02).to(torch.bfloat16)
+    return w, torch.zeros(1, 1, dtype=torch.uint8), w.double()
+
+
+def _check_gated_delta_net(harness, sh, rows, pads, out=True):
+    """`out`: with out_proj, whose exchange the harness sizes for
+    Qwen3.8-Flash-Next."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
 
+    HIDDEN = sh.HIDDEN
     gen = torch.Generator().manual_seed(2)
     slots = rows + 9
     x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
-    wq_data, wq_scale, wq = mxfp4(sh.QKVZ, HIDDEN, gen, 115, 121)
+    wq_data, wq_scale, wq = _gdn_projection(sh, sh.QKVZ, HIDDEN, gen, 115)
     wba = (torch.randn(sh.BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
     wconv = (torch.randn(sh.CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
     a_log = torch.randn(sh.NV, generator=gen) * 0.5
     dt_bias = (torch.randn(sh.NV, generator=gen) * 0.5).to(torch.bfloat16)
     normw = (1 + torch.randn(128, generator=gen) * 0.1).to(torch.bfloat16)
-    wo_data, wo_scale, wo = mxfp4(HIDDEN, sh.VALUE_DIM, gen, 116, 121)
+    wo_data, wo_scale, wo = _gdn_projection(sh, HIDDEN, sh.VALUE_DIM, gen, 116)
     st_idx = (torch.randperm(slots - 1, generator=gen)[:rows] + 1).to(torch.int32)
     st_idx[pads] = 0
     conv_state = torch.randn(slots, 3, sh.CONV_DIM, generator=gen).to(torch.bfloat16)
@@ -791,7 +811,7 @@ def _check_gated_delta_net(harness, sh, rows, pads):
         device="cuda",
     )
     harness.mbox_t.zero_()
-    _gdn_kernel(sh, rows)(
+    _gdn_kernel(sh, rows, out)(
         *[
             d[n].data_ptr()
             for n in (
@@ -838,7 +858,8 @@ def _check_gated_delta_net(harness, sh, rows, pads):
     assert rel(core, core_r) < GDN_RTOL
     for p in pads:
         assert core[p].abs().max().item() == 0
-    assert rel(harness.exchange_y(rows, 0), y_r) < GDN_OUT_RTOL
+    if out:
+        assert rel(harness.exchange_y(rows, 0), y_r) < GDN_OUT_RTOL
 
 
 def _gdn_weights(sh, gen):

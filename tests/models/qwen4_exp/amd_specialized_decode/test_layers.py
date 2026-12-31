@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Model-level tests of the specialized decode at TP1: a GDN, GDN, QSA model's steps,
 eager and as padded CUDA graphs, against vLLM's forward and a float64 reference on the
-same weights and caches, for Qwen3.8-Flash-Next and, with a PLE block, for the wide
-steps of Qwen4-35B-A3B (`wide.runtime.one`)."""
+same weights and caches, for Qwen3.8-Flash-Next and, with a PLE block, for
+Qwen4-35B-A3B (`wide.runtime.one`)."""
 
 import os
 from contextlib import contextmanager
@@ -44,7 +44,7 @@ T2_EXACT_RTOL = 7e-2
 T2_TWO_SIDED_SLACK = 1.05  # mono error <= 1.05x stock error vs exact f64
 SLOT_PADDING = 4096  # bytes after a GDN slot's states
 T2_GRAPH_RTOL = 2e-3  # measured ~9e-4 (within 1 bf16 ulp across 3 layers)
-ONE_SIZES = [16, 17, 32, 64, 128]  # Qwen4-35B-A3B's decode graphs
+ONE_SIZES = [1, 2, 4, 8, 16, 17, 32, 64, 128]  # Qwen4-35B-A3B's decode graphs
 
 
 def _row_errors(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> torch.Tensor:
@@ -1214,7 +1214,7 @@ def _one_worker(_index: int, port: int) -> None:
             model.build_specialized_decode()
         decode = model.specialized_decode
         assert isinstance(decode, OneDecode)
-        assert decode.config.widths == (16, 17, 32, 64, 128)
+        assert decode.config.widths == tuple(ONE_SIZES)
         decode.bind_caches()
 
         def inputs(rows, **kwargs):
@@ -1282,7 +1282,7 @@ def _one_worker(_index: int, port: int) -> None:
             assert errors["launches"].max() < T2_EXACT_RTOL, width
             assert rms["launches"] <= T2_TWO_SIDED_SLACK * rms["their formats"], width
 
-        # Steps without a wide graph: 8 rows are `MonoDecode`'s, the others vLLM's
+        # Steps without a wide graph: 7 rows are `MonoDecode`'s, the others vLLM's
         narrow = []
 
         def narrow_forward(self, step, input_ids, *args):
@@ -1290,15 +1290,15 @@ def _one_worker(_index: int, port: int) -> None:
             return torch.zeros(len(input_ids), sh.HIDDEN, device="cuda")
 
         with patch.object(MonoDecode, "forward", narrow_forward):
-            for rows in (8, 12, 24, 129):
+            for rows in (7, 12, 24, 129):
                 out, launched = run(*inputs(rows))
                 assert (len(out), launched) == (rows, 0)
-        assert narrow == [8]
+        assert narrow == [7]
 
         with pytest.raises(RuntimeError, match="does not support reloading"):
             model.load_weights([])
 
-        for real_rows, width in ((9, 16), (20, 32), (100, 128)):
+        for real_rows, width in ((3, 4), (9, 16), (20, 32), (100, 128)):
             step, ple = inputs(width, real_rows=real_rows)
             _check_padded_graph(model, cfg, gdn_caches, step, real_rows, **ple)
 
@@ -1306,7 +1306,7 @@ def _one_worker(_index: int, port: int) -> None:
 @pytest.mark.skipif(L.BLOCKS < 256, reason=f"Qwen4-35B-A3B on {L.BLOCKS} CUs")
 def test_qwen4_35b_wide_steps():
     """Three layers of Qwen4-35B-A3B on vLLM's modules, a GDN layer, one behind the
-    PLE block and a QSA layer: its wide steps on one GPU."""
+    PLE block and a QSA layer: its steps on the wide kernels on one GPU."""
     from vllm.utils.network_utils import get_open_port
 
     mp.spawn(_one_worker, args=(get_open_port(),), nprocs=1, join=True)

@@ -52,6 +52,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
     BLOCKS,
     GDN_DK,
     GDN_DV,
+    THREADS,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex_
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import tagged, tiled
@@ -126,7 +127,16 @@ def handoff_words(sh, rows: int) -> tuple[int, int, int]:
 
 
 def proj_weights(w):
+    if w.BF16_GDN:
+        return tiled.Bf16Weights(w.qkvz, w.QKVZ, w.HIDDEN)
     return tiled.Fp4Weights(w.qkvz, w.qkvz_s, w.QKVZ, w.HIDDEN, w.shuffled)
+
+
+def out_weights(sh, addr, scale, shuffled: bool):
+    """A GDN layer's out_proj; `scale` and `shuffled` are its MXFP4 weights'."""
+    if sh.BF16_GDN:
+        return tiled.Bf16Weights(addr, sh.HIDDEN, sh.VALUE_DIM)
+    return tiled.Fp4Weights(addr, scale, sh.HIDDEN, sh.VALUE_DIM, shuffled)
 
 
 def ba_weights(w):
@@ -136,9 +146,10 @@ def ba_weights(w):
 def proj(g, gemm, w, b, rows: int, fold0: int, pending=None, tag=None):
     """The input projection and its conv.
 
-    `w`: `qkvz` / `qkvz_s` (MXFP4, `shuffled` its layout), `ba` (bf16), `conv`
-    ([CONV_DIM, 4] bf16); `b`: `x`, `qkv`, `z`, `ba` (partials), `part`, `st_idx`,
-    `conv_state` (slots of [3, CONV_DIM] bf16, `conv_stride` elements apart).
+    `w`: `qkvz` (`BF16_GDN`: bf16, else MXFP4 with the scales `qkvz_s`, `shuffled` its
+    layout), `ba` (bf16), `conv` ([CONV_DIM, 4] bf16); `b`: `x`, `qkv`, `z`, `ba`
+    (partials), `part`, `st_idx`, `conv_state` (slots of [3, CONV_DIM] bf16,
+    `conv_stride` elements apart).
     `pending`: the first unit's weights, `proj_issue`'s at the resident widths, else
     `tiled.unit_preload`'s.
 
@@ -717,6 +728,7 @@ def stage_tagged(g, w, b, lds, rows: int, row, kh, tag):
     thread polls its four q | k, v or z values and its gate partial together."""
     heads = g.sh.HEADS_PER_K
     z0 = 64 + 32 * heads  # the first thread of z
+    z1 = z0 + 32 * heads  # past its last: the threads from it on have no value
     bplan = ba_plan(b)
     t = g.tid
     scale = fx.Float32(1.0 / math.sqrt(GDN_DK))
@@ -730,6 +742,8 @@ def stage_tagged(g, w, b, lds, rows: int, row, kh, tag):
             ),
         ),
     )
+    if const_expr(z1 < THREADS):
+        qrow = (t < z1).select(qrow, kh * GDN_DK)  # a pair that is published
     live = t < 2 * heads * bplan.splits
     gate_at = live.select(_gate_partial(g, b, rows, row, kh), i32(0))
     got = tagged.poll(
@@ -746,7 +760,11 @@ def stage_tagged(g, w, b, lds, rows: int, row, kh, tag):
         )
     else:
         at = (t < z0).select(V_AT + (t - 64) * 4, Z_AT + (t - z0) * 4)
-        lds_st(lds + at, fx.Vector.from_elements(x, fx.Float32))
+        if const_expr(z1 < THREADS):
+            if t < z1:
+                lds_st(lds + at, fx.Vector.from_elements(x, fx.Float32))
+        else:
+            lds_st(lds + at, fx.Vector.from_elements(x, fx.Float32))
     if live:
         lds_st(lds + P_AT + t, got[1][0].bitcast(fx.Float32))
     _gates(g, w, lds, kh)

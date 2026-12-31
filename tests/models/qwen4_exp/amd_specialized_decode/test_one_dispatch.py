@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which deployments, models, KV caches and steps of Qwen4-35B-A3B run on the wide
-decode's single launch (`wide.runtime.one`), and what a step launches. The launches are
-recorded, not run: `test_one.py` runs them."""
+kernels (`wide.runtime.one`), on which of the two, and what a step launches. The
+launches are recorded, not run: `test_one.py` and `test_layers.py` run them."""
 
 from types import SimpleNamespace
 
@@ -25,6 +25,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
     MonoDecode,
     request_range,
 )
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, runtime, squares
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
@@ -48,7 +49,7 @@ pytestmark = pytest.mark.skipif(
 BF = torch.bfloat16
 SH = L.shard(1, L.QWEN4_35B)
 SIZES = [1, 2, 4, 8, 16, 17, 32, 64, 128, 192]
-WIDTHS = (16, 17, 32, 64, 128)
+WIDTHS = (1, 2, 4, 8, 16, 17, 32, 64, 128)
 
 
 # --------------------------------------------------------------------------
@@ -85,7 +86,7 @@ def _instance(cls, **attributes):
 
 
 def _w(*shape, dtype=BF):
-    return SimpleNamespace(weight=torch.empty(shape, dtype=dtype))
+    return SimpleNamespace(weight=torch.empty(shape, dtype=dtype), quant_method=None)
 
 
 def _hc():
@@ -114,12 +115,12 @@ def _mlp():
     experts.w13_weight.is_shuffled = True
     return _instance(
         Qwen4ExpSparseMoeBlock,
-        gate=_w(SH.EXPERTS, hidden),
-        shared_expert_gate=_w(1, hidden),
+        gate=SimpleNamespace(weight=torch.zeros(SH.EXPERTS, hidden, dtype=BF)),
+        shared_expert_gate=SimpleNamespace(weight=torch.ones(1, hidden, dtype=BF)),
         shared_expert=SimpleNamespace(
             gate_up_proj=_w(2 * ri, hidden), down_proj=_w(hidden, ri)
         ),
-        experts=SimpleNamespace(routed_experts=experts),
+        experts=SimpleNamespace(routed_experts=experts, _combined_gate_weight=None),
     )
 
 
@@ -194,7 +195,7 @@ class _Model(SimpleNamespace):
             embed_tokens=_w(8, SH.HIDDEN),
             embed_input_ids=lambda ids: torch.ones(len(ids), SH.HIDDEN, dtype=BF),
             hyper_connection_mixer=SimpleNamespace(
-                use_combine=False, mix=lambda state: (state, "one", None)
+                use_combine=False, mix=lambda state: (state, "wide", None)
             ),
         )
         # the requests that `MonoDecode.build` sets with MXFP4 experts, without MTP
@@ -229,7 +230,8 @@ class _Model(SimpleNamespace):
 
 def one_rank(monkeypatch):
     group = SimpleNamespace(rank_in_group=0, world_size=1, cpu_group=None)
-    monkeypatch.setattr(D, "get_tp_group", lambda: group)
+    for module in (D, R):
+        monkeypatch.setattr(module, "get_tp_group", lambda: group)
 
 
 @pytest.fixture
@@ -237,17 +239,17 @@ def model(monkeypatch):
     """The model, with every launch and its arguments in `model.calls`."""
     model = _Model()
 
+    kinds = {id(one.ABI): "one", id(squares.ABI): "squares", id(K.ABI): "layer"}
+
     def run(abi, launch, values):
-        kind = "one" if abi is one.ABI else "squares"
-        model.calls.append((kind, launch, values))
+        model.calls.append((kinds[id(abi)], launch, values))
 
     monkeypatch.setattr(KernelAbi, "run", run)
     monkeypatch.setattr(KernelAbi, "compile_only", lambda abi, launch: None)
-    monkeypatch.setattr(one, "build", lambda key: key)
-    monkeypatch.setattr(squares, "build", lambda key: key)
-    monkeypatch.setattr(
-        R, "shared_expert_mxfp4", lambda e: [torch.empty(1) for _ in range(4)]
-    )
+    for module in (one, squares, K):
+        monkeypatch.setattr(module, "build", lambda key: key)
+    model.appended = []
+    monkeypatch.setattr(R, "append_shared_expert", model.appended.append)
     one_rank(monkeypatch)
     return model
 
@@ -256,10 +258,13 @@ CONFIG = runtime.DecodeConfig(WIDTHS, L.QWEN4_35B)
 
 
 @pytest.fixture
-def lm(model):
-    """`Qwen4ExpForCausalLM` over the model, with a KV cache bound."""
+def lm(model, request):
+    """`Qwen4ExpForCausalLM` over the model, with a KV cache bound; a test's own widths
+    through `indirect`."""
+    widths = getattr(request, "param", WIDTHS)
+    config = runtime.DecodeConfig(widths, L.QWEN4_35B)
     lm = _instance(Qwen4ExpForCausalLM, model=model)
-    lm.__dict__.update(specialized_decode_config=CONFIG, specialized_decode=None)
+    lm.__dict__.update(specialized_decode_config=config, specialized_decode=None)
     model.bind()
     lm.build_specialized_decode()
     lm.specialized_decode.bind_caches()
@@ -291,7 +296,10 @@ def step(monkeypatch, lm):
         lm.model.calls.clear()
         ids = torch.zeros(rows, dtype=torch.int64)
         out = lm.forward(ids, ids.expand(3, -1))
-        return out if isinstance(out, str) else "one"
+        if out != "wide":
+            return out
+        (kernel,) = {c[0] for c in lm.model.calls} & {"one", "layer"}
+        return kernel
 
     return run
 
@@ -311,7 +319,7 @@ def _log(monkeypatch, level):
 
 
 def test_config_takes_the_wide_decode_graphs(monkeypatch):
-    """The widths are the FULL decode graphs of 9 to 128 rows; a 192-row one stays
+    """The widths are the FULL decode graphs of 1 to 128 rows; a 192-row one stays
     vLLM's. Another model is refused elsewhere, so nothing is logged."""
     lines = _log(monkeypatch, "info")
     config = _config()
@@ -327,7 +335,7 @@ def test_config_takes_the_wide_decode_graphs(monkeypatch):
         ("mtp", "speculative decoding"),
         ("bf16 state", "GDN cache dtypes"),
         ("sleep", "sleep mode"),
-        ("narrow", "no decode CUDA graph size in 9-128"),
+        ("too wide", "no decode CUDA graph size in 1-128"),
         ("piecewise", "decode without FULL CUDA graphs"),
         ("no warm-up", "without a warm-up"),
     ],
@@ -335,7 +343,7 @@ def test_config_takes_the_wide_decode_graphs(monkeypatch):
 def test_config_falls_back(monkeypatch, change, reason):
     """A deployment that `MonoDecode` may serve but the wide steps do not is logged,
     not refused."""
-    config = _config(SIZES[:4] if change == "narrow" else SIZES)
+    config = _config(SIZES[-1:] if change == "too wide" else SIZES)
     if change == "mtp":
         config.speculative_config = SimpleNamespace(method="mtp")
     elif change == "bf16 state":
@@ -349,7 +357,7 @@ def test_config_falls_back(monkeypatch, change, reason):
     lines = _log(monkeypatch, "info")
     assert runtime.specialized_decode_config(config) is None
     (line,) = lines
-    assert reason in line and "from 9 rows do not run the wide kernels" in line
+    assert reason in line and "steps do not run the wide kernels" in line
 
 
 @pytest.mark.parametrize(
@@ -376,6 +384,35 @@ def test_model_falls_back(monkeypatch, model, change, reason):
     lines = _log(monkeypatch, "warning")
     assert R.build(model, CONFIG) is None
     assert reason in lines[0]
+    assert not model.appended  # the weights are as they were
+
+
+def test_the_shared_expert_joins_the_routed_ones(monkeypatch):
+    """VLLM's parameters keep the routed experts' values and views, and the copy is
+    where the launches look for expert `EXPERTS`."""
+    names = "w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"
+    sizes = (8, 6), (8, 2), (4, 10), (4, 3)
+    own = [torch.randint(0, 256, size, dtype=torch.uint8) for size in sizes]
+    monkeypatch.setattr(R, "shared_expert_mxfp4", lambda expert: own)
+    routed = SimpleNamespace(
+        **{
+            name: torch.nn.Parameter(
+                torch.randint(0, 256, (3, *size), dtype=torch.uint8), False
+            )
+            for name, size in zip(names, sizes)
+        }
+    )
+    routed.w13_weight.is_shuffled = True
+    before = {name: getattr(routed, name).clone() for name in names}
+    experts = SimpleNamespace(routed_experts=routed)
+    R.append_shared_expert(SimpleNamespace(experts=experts, shared_expert=None))
+    for name, copy in zip(names, own):
+        weight = getattr(routed, name)
+        assert torch.equal(weight, before[name])
+        at = R._shared(weight) - weight.untyped_storage().data_ptr()
+        stored = torch.empty(0, dtype=torch.uint8).set_(weight.untyped_storage())
+        assert torch.equal(stored[at:].view_as(copy), copy)
+    assert routed.w13_weight.is_shuffled
 
 
 def test_cache_falls_back(monkeypatch, lm, step):
@@ -399,9 +436,11 @@ def test_cache_falls_back(monkeypatch, lm, step):
 @pytest.mark.parametrize(
     "rows, fields, taker",
     [
-        (1, {}, "stock"),
-        (2, {}, "mono"),
-        (8, {}, "mono"),
+        (1, {}, "layer"),
+        (2, {}, "layer"),
+        (4, dict(num_decodes=3), "layer"),
+        (8, {}, "layer"),
+        (5, {}, "mono"),  # no graph of this width, so no build
         (16, {}, "one"),
         (16, dict(num_decodes=9), "one"),
         (17, {}, "one"),
@@ -433,6 +472,25 @@ def test_requests_of_a_narrow_step(verify, moe_fmt, requests):
     """Without MTP `MonoDecode` leaves 9 to 16 requests to `OneDecode` or vLLM's
     decode, and one request with MXFP4 experts to vLLM's."""
     assert request_range(verify, moe_fmt) == requests
+
+
+@pytest.mark.parametrize(
+    "lm, rows, taker",
+    [
+        ((1, 2, 4, 8), 8, "layer"),
+        ((1, 2, 4, 8), 16, "stock"),
+        ((16, 32), 32, "one"),
+        ((16, 32), 8, "mono"),
+    ],
+    indirect=["lm"],
+)
+def test_graphs_of_one_kernel_only(lm, step, rows, taker):
+    """A deployment of at most 8 requests, or without decode graphs that small, has
+    only the launcher its graphs need."""
+    decode = lm.specialized_decode
+    assert (decode.few is None) == (min(decode.config.widths) > 8)
+    assert (decode.many is None) == (max(decode.config.widths) <= 8)
+    assert step(rows) == taker
 
 
 def _entries(table) -> dict:
@@ -492,6 +550,39 @@ def test_launches_of_a_step(lm, step):
                 "gate": gate,
             }
         assert {n: at[n] for n in want} == {n: v.data_ptr() for n, v in want.items()}
+
+
+def test_launches_of_a_step_of_few_rows(lm, step):
+    """The launches around vLLM's parts, their builds, layers and barrier slots, and
+    what they read. The state after vLLM's embedding or PLE block is a new one, so its
+    launch computes the rows' statistics."""
+    assert step(4) == "layer"
+    decode, layers, calls = lm.specialized_decode, lm.model.layers, lm.model.calls
+    assert [c[0] for c in calls] == ["layer", "ple", "layer", "layer", "qsa", "layer"]
+    launches = [c for c in calls if c[0] == "layer"]
+    common = dict(tokens=4, tp=1, rip=SH.RI, model=L.QWEN4_35B)
+    assert [c[1] for c in launches] == [
+        K.LayerBuild(kind="gdn", stats=True, **common),
+        K.LayerBuild(kind="gdn", stats=True, **common),
+        K.LayerBuild(kind="qsa_front", **common),
+        K.LayerBuild(kind="qsa_back", **common),
+    ]
+    args = [c[2] for c in launches]
+    assert [a["layer"] for a in args] == [0, 1, 2, 2]
+    assert [a["sync"] for a in args] == [*decode.few.slots] * 2
+    for a in args:
+        layer = layers[a["layer"]]
+        assert a["w13"] is layer.mlp.experts.routed_experts.w13_weight
+        gates = layer.mlp.gate.weight, layer.mlp.shared_expert_gate.weight
+        assert torch.equal(a["w_gate"], torch.cat(gates))
+    gdn = layers[1].linear_attn
+    assert args[1]["w_qkvz"] is gdn.in_proj_qkvz.weight
+    assert args[1]["w_out"] is gdn.out_proj.weight
+    assert args[1]["ssm"] == gdn.kv_cache[1].data_ptr()
+    assert args[1]["st_idx"].data_ptr() == STATES.data_ptr()
+    # a step of either kernel counts, and its fail-stop sees both kernels' waits
+    assert decode.few.epoch is decode.many.epoch is decode.launch.epoch
+    assert decode.few.health is decode.many.health is decode.failstop.health
 
 
 def test_a_wait_that_gave_up_is_named():

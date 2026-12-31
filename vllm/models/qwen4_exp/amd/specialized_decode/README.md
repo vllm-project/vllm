@@ -5,8 +5,8 @@ Two implementations, chosen by `wide.runtime.serves_wide`:
 - **wide**: Qwen3.8-Flash-Next at TP1 (MI355X and MI350P); TP2 is refused at
   startup (`wide.runtime.SERVED_TPS`);
 - **mono**: Qwen4-35B-A3B at TP1 (`runtime.py`), steps of up to 16 rows with MTP
-  and up to 8 without it; without MTP, its steps of 9 to 128 rows run the wide
-  kernels as one launch a layer (`wide/runtime/one.py`, "Wide steps" below).
+  and up to 8 without it. Without MTP its steps of 1 to 128 rows run the wide
+  kernels where they can (`wide/runtime/one.py`, "Steps without MTP" below).
 
 ## Qwen3.8-Flash-Next specialized decode (wide)
 
@@ -152,7 +152,7 @@ of the rank's CTAs.
 - `wide/runtime/`: config refusals and widths (`__init__`), step routing
   (`routing`), model and cache refusals and `FailStop` (`guards`), the per-rank
   launch state and the layer launches (`layers`), the executor (`decode`), peer
-  memory (`peer`, as the Kimi-K3 decode's); Qwen4-35B-A3B's wide steps (`one`).
+  memory (`peer`, as the Kimi-K3 decode's); Qwen4-35B-A3B's executor (`one`).
 - `wide/`: the build key, ABI and scratch layout (`layer`), the shapes
   (`layout`), the health words (`abi`), Qwen4-35B-A3B's kernels (`one`,
   `squares`); `common/`: device primitives (`ops`),
@@ -188,7 +188,7 @@ vLLM's own modules run eagerly inside the same FULL graph for:
 - the final mixer.
 
 Prefill, mixed and PIECEWISE steps run the stock forward, and so do steps outside these limits
-that "Wide steps" below does not take.
+that "Steps without MTP" below does not take.
 
 The kernel (`mono/`) is built for this model's geometry, vLLM's caches and the BF16 checkpoint:
 
@@ -208,7 +208,8 @@ VLLM_ROCM_USE_AITER=1 vllm serve <Qwen4-35B-A3B> --monokernel \
 ```
 
 With MTP a step serves at most 16 rows (the full mode 20), 4 requests with 3 draft tokens; without
-MTP 1 to 8 requests, or 2 to 8 with MXFP4 experts (`request_range` in `runtime.py`). Outside these
+MTP these launches take 1 to 8 requests, or 2 to 8 with MXFP4 experts, in a deployment that the
+wide kernels below cannot serve (`request_range` in `runtime.py`). Outside these
 limits the stock path measured faster than these launches: at 32 rows (8 requests under MTP3), at
 10 to 16 requests without MTP, and at 1 with MXFP4 experts.
 
@@ -222,10 +223,15 @@ Unsupported deployments fail at startup and list every reason (`runtime.unsuppor
 - a GPU other than gfx950;
 - a GPU with fewer than 256 CUs (a partition such as DPX).
 
-### Wide steps
+### Steps without MTP
 
-Without MTP, pure decode steps of 9 to 128 rows run the wide kernels' phases as one kernel
-(`wide/one.py`), one launch a GDN layer and two a QSA layer:
+Without MTP, pure decode steps of 1 to 128 rows run the wide kernels, at this model's sizes and
+with its bf16 GDN projections, one launch a GDN layer and two a QSA layer:
+
+- **up to 8 rows**, Qwen3.8-Flash-Next's launches (`wide/layer.py`), whose small-step paths suit
+  them;
+- **9 to 128 rows**, the same phases as one kernel (`wide/one.py`), planned for this model on 256
+  CUs.
 
 | layer | launches | phases |
 | --- | --- | --- |
@@ -233,7 +239,7 @@ Without MTP, pure decode steps of 9 to 128 rows run the wide kernels' phases as 
 | QSA (10) | 2, vLLM's QSA attention between them | attn mix, qkv_proj + index_qk_proj; gated o_proj + combine and the MLP half |
 
 The embedding, the PLE block, the QSA attention from its indexer to its output gate and the
-final mixer are vLLM's. The kernel is built for every FULL decode graph of 9 to 128 requests
+final mixer are vLLM's. A kernel is built for every FULL decode graph of 1 to 128 requests
 (`--compilation-config.decode_cudagraph_capture_request_sizes`); a step runs in the smallest
 graph that holds it.
 
@@ -241,7 +247,7 @@ graph that holds it.
 starts all the same: the log names every reason, and the steps the launches above do not take run
 the stock forward.
 The reasons are those of the wide decode above (such as speculative decoding), no decode graph of
-9 to 128 requests, `VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME=1`, bf16 routed experts and a bf16
+1 to 128 requests, `VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME=1`, bf16 routed experts and a bf16
 recurrent state.
 
 **Numerics:** the shared expert runs from an MXFP4 copy of its bf16 weights, with MXFP4
@@ -254,8 +260,9 @@ Tests, in `tests/models/qwen4_exp/amd_specialized_decode/`:
 - `test_one.py`: both layer kinds, a step of three layers, a prefix-cache block boundary and a
   late workgroup, against float64 references;
 - `test_one_dispatch.py`: which deployments, models, KV caches and steps take the launches;
-- `test_layers.py`, `test_qwen4_35b_wide_steps`: three layers on vLLM's modules against a
-  float64 reference and the stock forward, and padded graphs.
+- `test_layers.py`, `test_qwen4_35b_wide_steps`: three layers on vLLM's modules at every width
+  against a float64 reference and the stock forward, and padded graphs;
+- `test_stages.py`, `test_gated_delta_net_35b`: the gated delta net of a step of up to 8 rows.
 
 ### Layout
 

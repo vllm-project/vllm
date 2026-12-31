@@ -70,7 +70,7 @@ class LayerBuild:
     tokens: int
     tp: int
     stats: bool = False  # the input state came from vLLM: compute its rrms first
-    qkvz_shuffled: bool = False  # in_proj_qkvz on AITER's ASM FP4 GEMM layout
+    qkvz_shuffled: bool = False  # an MXFP4 in_proj_qkvz on AITER's ASM GEMM layout
     out_shuffled: bool = False  # out_proj likewise
     rip: int = 640  # the experts' padded intermediate rows a rank
     hc_eps: float = 1e-6
@@ -507,9 +507,7 @@ def build(key: LayerBuild):
                 lambda: gdn.proj_issue(g, w),
                 (gdn.proj_weights(w), gdn.proj_plan(sh)),
             )
-            out_w = tiled.Fp4Weights(
-                w_out, w_out_s, sh.HIDDEN, sh.VALUE_DIM, key.out_shuffled
-            )
+            out_w = gdn.out_weights(sh, w_out, w_out_s, key.out_shuffled)
             if const_expr(tiled.resident(S)):
                 # one phase: the recurrence polls the projection's tagged
                 # outputs, out_proj the recurrence's (its weights issued

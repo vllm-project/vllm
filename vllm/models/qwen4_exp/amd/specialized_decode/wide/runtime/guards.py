@@ -67,7 +67,10 @@ def gdn_states(attn) -> tuple[torch.Tensor, torch.Tensor]:
 
 def router_gate(mlp) -> torch.Tensor:
     """The router gate with the shared expert's gate as its last row, [E + 1,
-    HIDDEN] bf16, as the MoE runner fuses it after loading."""
+    HIDDEN] bf16: the MoE runner's, which fuses it after loading with a fused shared
+    expert only, or a copy."""
+    if mlp.experts._combined_gate_weight is None:
+        return torch.cat([mlp.gate.weight, mlp.shared_expert_gate.weight])
     return mlp.experts._combined_gate_weight
 
 

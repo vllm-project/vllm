@@ -74,9 +74,9 @@ WAVES = THREADS // 64
 # rows a step: the CUDA graph capture sizes in `MIN_TOKENS .. Shard.MAX_TOKENS`
 # get a build
 MIN_TOKENS = 1
-# `one` starts at 9: at 16 it is faster than vLLM's decode, and `mono`'s launches
-# of one row a request are slower than it (with MXFP4 experts); up to 8 `mono` is
-# ahead
+# Qwen4-35B-A3B's steps run `layer`'s launches below it and `one` from it: at 8
+# requests `layer` gave 23 % more output tokens a second than vLLM with the launches of
+# `specialized_decode.runtime`, at 16 `one` gave 16 % more than `layer`
 ONE_MIN_TOKENS = 9
 # TP1 stops at 64 on 256 CUs: the gain over vLLM's TP1 decode falls with the
 # width, and an earlier TP1 build was slower than it above 64 rows; on 128 CUs
@@ -95,6 +95,7 @@ class Model(NamedTuple):
     EXPERTS: int
     TOPK: int
     MOE_INTER: int  # the shared expert's too: it runs as routed expert EXPERTS
+    BF16_GDN: bool  # the format of in_proj_qkvz and out_proj: bf16, else MXFP4
     MAX_TOKENS: dict[int, dict[int, int]]
 
     @property
@@ -120,7 +121,7 @@ class Model(NamedTuple):
 
 
 FLASH_NEXT = "Qwen3.8-Flash-Next"
-QWEN4_35B = "Qwen4-35B-A3B"  # served by `one`
+QWEN4_35B = "Qwen4-35B-A3B"  # served by `layer` and `one` (`ONE_MIN_TOKENS`)
 MODELS = {
     FLASH_NEXT: Model(
         HIDDEN=2560,
@@ -130,6 +131,7 @@ MODELS = {
         EXPERTS=512,
         TOPK=10,
         MOE_INTER=640,
+        BF16_GDN=False,
         MAX_TOKENS=_MAX_TOKENS,
     ),
     QWEN4_35B: Model(
@@ -140,6 +142,7 @@ MODELS = {
         EXPERTS=256,
         TOPK=8,
         MOE_INTER=512,
+        BF16_GDN=True,
         MAX_TOKENS={1: {128: 128, 256: 128}},
     ),
 }
@@ -171,6 +174,7 @@ class Shard(NamedTuple):
     E_ALL: int  # routed experts + the fused shared expert
     TOPK: int
     SLOTS: int  # a row's routed experts, then the shared one
+    BF16_GDN: bool
 
 
 @functools.cache
@@ -205,4 +209,5 @@ def shard(tp: int, model: str = FLASH_NEXT) -> Shard:
         E_ALL=m.EXPERTS + 1,
         TOPK=m.TOPK,
         SLOTS=m.TOPK + 1,
+        BF16_GDN=m.BF16_GDN,
     )

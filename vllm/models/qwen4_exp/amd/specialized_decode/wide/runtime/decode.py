@@ -74,19 +74,17 @@ class SpecializedDecode:
         agree(model_reasons(model, tp.world_size), tp.cpu_group, "the loaded model")
         dev = model.embed_tokens.weight.device
         launch = Launcher(
-            model, config.widths, tp.world_size, tp.rank_in_group, tp.cpu_group, dev
+            model, config, tp.world_size, tp.rank_in_group, tp.cpu_group, dev
         )
         self._start(model, config, launch)
-        builds = sorted({k for s in config.widths for k in self._keys(s)}, key=repr)
-        for key in builds:
-            K.compile_only(key)
+        builds = self._compile(config.widths)
         logger.info(
             "%s: %d layers, widths %s, %d builds, %d launches a step; other "
             "steps run vLLM's decode",
             NAME,
             len(model.layers),
             ",".join(map(str, config.widths)),
-            len(builds),
+            builds,
             launch.launches,
         )
 
@@ -113,14 +111,23 @@ class SpecializedDecode:
         self.counted_event: torch.cuda.Event | None = None
         self.counted_at = 0
 
-    def _keys(self, rows: int) -> list:
-        """Every layer's builds at `rows`, in step order."""
-        out, stats = [], True
-        for layer in self.model.layers:
-            stats |= layer.ple is not None
-            out += self.launch.keys(layer, rows, stats)
-            stats = False
-        return out
+    def layer_launcher(self) -> Launcher:
+        """The launcher of `wide.layer`'s kernels, which `run` and `_compile` use."""
+        return self.launch
+
+    def _compile(self, widths) -> int:
+        """Compiles every build of `wide.layer` that steps of `widths` rows launch;
+        their number."""
+        builds, la = set(), self.layer_launcher()
+        for rows in widths:
+            stats = True
+            for layer in self.model.layers:
+                stats |= layer.ple is not None
+                builds.update(la.keys(layer, rows, stats))
+                stats = False
+        for key in sorted(builds, key=repr):
+            K.compile_only(key)
+        return len(builds)
 
     def _kv_key(self) -> tuple[int, int] | None:
         """What the launches hold of the first GDN layer's recurrent state: its
@@ -206,7 +213,8 @@ class SpecializedDecode:
         hidden states [S, H]. `inputs_embeds`: the multimodal wrapper's
         embeddings of the step's tokens (decode rows are sampled text tokens,
         so the token embeddings), else None."""
-        model, la, md, rows = self.model, self.launch, step.attn_metadata, step.width
+        model, la, md = self.model, self.layer_launcher(), step.attn_metadata
+        rows = step.width
         la.epoch.add_(1)
         if inputs_embeds is None:
             inputs_embeds = model.embed_input_ids(input_ids)

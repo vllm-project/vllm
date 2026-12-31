@@ -20,6 +20,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
     SLOT_WORDS,
     sync_words,
 )
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import DecodeConfig
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
     experts_rip,
     gdn_states,
@@ -44,15 +45,27 @@ def _unused() -> dict:
 
 
 class Launcher:
-    """Per-rank launch state and the launches of every layer of a step."""
+    """Per-rank launch state and the launches of every layer of a step. `health` and
+    `epoch`: another launcher's of the same executor, whose steps then count as one."""
 
-    def __init__(self, model, widths, tp: int, rank: int, group, dev):
+    def __init__(
+        self,
+        model,
+        config: DecodeConfig,
+        tp: int,
+        rank: int,
+        group,
+        dev,
+        health: torch.Tensor | None = None,
+        epoch: torch.Tensor | None = None,
+    ):
         from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.peer import (
             PeerBuffer,
         )
 
-        self.model, self.widths, self.tp, self.rank = model, widths, tp, rank
-        self.shard = L.shard(tp)
+        self.model, self.name, self.tp, self.rank = model, config.model, tp, rank
+        widths = config.widths
+        self.shard = L.shard(tp, config.model)
         # zeroed: the MoE's split-unit marks are compared against step tags
         self.scratch = torch.zeros(
             K.scratch_bytes(self.shard, widths), dtype=torch.uint8, device=dev
@@ -66,8 +79,10 @@ class Launcher:
         )
         self.ixqk = torch.empty(max(widths), qsa_.IX, dtype=torch.bfloat16, device=dev)
         self.sync = torch.zeros(sync_words(), dtype=torch.int32, device=dev)
-        self.health = torch.zeros(health_words(L.BLOCKS), dtype=torch.int32, device=dev)
-        self.epoch = torch.zeros(4, dtype=torch.int32, device=dev)
+        if health is None or epoch is None:
+            health = torch.zeros(health_words(L.BLOCKS), dtype=torch.int32, device=dev)
+            epoch = torch.zeros(4, dtype=torch.int32, device=dev)
+        self.health, self.epoch = health, epoch
         # collective: every TP rank builds its executor at the same point
         self.peers = PeerBuffer(
             exchange.mailbox_bytes(self.shard), group, rank, tp, dev
@@ -115,15 +130,18 @@ class Launcher:
             g = layer.linear_attn
             a |= {
                 "w_qkvz": g.in_proj_qkvz.weight,
-                "w_qkvz_s": g.in_proj_qkvz.weight_scale,
                 "w_ba": g.in_proj_ba.weight,
                 "w_conv": g.conv1d.weight,
                 "a_log": g.A_log,
                 "dt_bias": g.dt_bias,
                 "gdn_norm": g.norm.weight,
                 "w_out": g.out_proj.weight,
-                "w_out_s": g.out_proj.weight_scale,
             }
+            if not self.shard.BF16_GDN:
+                a |= {
+                    "w_qkvz_s": g.in_proj_qkvz.weight_scale,
+                    "w_out_s": g.out_proj.weight_scale,
+                }
         else:
             attn = layer.self_attn
             a |= {
@@ -156,6 +174,7 @@ class Launcher:
             tp=self.tp,
             rip=self.rip,
             hc_eps=layer.attn_hyper_connection.config.rms_norm_eps,
+            model=self.name,
         )
         if layer.layer_type == "linear_attention":
             g = layer.linear_attn
@@ -163,6 +182,7 @@ class Launcher:
                 K.LayerBuild(
                     kind="gdn",
                     stats=stats,
+                    # None, so False, for bf16 projections
                     qkvz_shuffled=bool(mxfp4_shuffled(g.in_proj_qkvz)),
                     out_shuffled=bool(mxfp4_shuffled(g.out_proj)),
                     gdn_eps=g.norm.eps,

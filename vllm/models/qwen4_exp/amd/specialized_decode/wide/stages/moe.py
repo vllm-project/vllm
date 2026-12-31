@@ -831,6 +831,7 @@ LINE_OWNERS = ex_.COLS // TILE  # owners a line group
 DOWN_AHEAD = 4  # units a down wave loads ahead (deeper measured slower)
 MIN_KEY = -(1 << 31)
 # a descending sorting network of 8 (19 compare-exchanges)
+_SORT4 = ((0, 1), (2, 3), (0, 2), (1, 3), (1, 2))
 _SORT8 = (
     (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7), (0, 1),
     (2, 3), (4, 5), (6, 7), (2, 4), (3, 5), (1, 4), (3, 6), (1, 2), (3, 4), (5, 6),
@@ -1211,11 +1212,11 @@ def _route_loads(g, logits, rows: int):
 
 
 def _sort_desc(ks):
-    """8 or 16 keys descending: a sorting network of 8 on each 8, then a
-    bitonic merge of the two."""
+    """4, 8 or 16 keys descending: a sorting network on the 4 or on each 8, then
+    a bitonic merge of two 8s."""
     ks = list(ks)
     for base in range(0, len(ks), 8):
-        for a, b in _SORT8:
+        for a, b in _SORT4 if len(ks) == 4 else _SORT8:
             i, j = base + a, base + b
             ks[i], ks[j] = fx.max(ks[i], ks[j]), fx.min(ks[i], ks[j])
     if len(ks) == 16:

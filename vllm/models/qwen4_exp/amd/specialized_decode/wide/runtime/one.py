@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The decode steps of Qwen4-35B-A3B of 9 to 128 rows, one a request, on the wide
-kernels: `build` gives their executor, an `OneDecode`. A step runs
+"""The decode steps of Qwen4-35B-A3B of 1 to 128 rows, one a request, on the wide
+kernels: `build` gives their executor, an `OneDecode`. Up to 8 rows a step runs the
+launches of Qwen3.8-Flash-Next (`wide.layer`) at this model's sizes, as
+`SpecializedDecode` does. From `L.ONE_MIN_TOKENS` rows it runs
 
     the embedding, then `squares`                GDN layer   `one`
     layer 1's PLE block, then `squares`          QSA layer   `one`, QSA attention, `one`
@@ -12,11 +14,12 @@ one behind vLLM's own writes of the multi-stream state. The embedding, the PLE b
 the QSA attention from its indexer to its output gate, and the final mixer are vLLM's.
 
 The launches read vLLM's weights and update its GDN states in place. The checkpoint's
-shared expert is bf16: they run an MXFP4 copy of it, as one more expert, and vLLM's
-own steps keep the original."""
+shared expert is bf16: they run an MXFP4 copy of it, as one more routed expert
+(`append_shared_expert`), and vLLM's own steps keep the original."""
 
 import torch
 
+from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, squares
@@ -36,7 +39,9 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
     experts_rip,
     gdn_states,
     model_reasons,
+    router_gate,
 )
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.layers import Launcher
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
 
 logger = init_logger(__name__)
@@ -85,12 +90,34 @@ def shared_expert_mxfp4(expert) -> list[torch.Tensor]:
     return out
 
 
+def append_shared_expert(mlp) -> None:
+    """Puts an MXFP4 copy of the bf16 shared expert behind the routed experts' tensors,
+    of which vLLM's parameters then view the first `EXPERTS`."""
+    experts = mlp.experts.routed_experts
+    names = "w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"
+    for name, own in zip(names, shared_expert_mxfp4(mlp.shared_expert)):
+        weight = getattr(experts, name)
+        n = len(weight)
+        both = torch.empty(
+            (n + 1, *weight.shape[1:]), dtype=torch.uint8, device=weight.device
+        )
+        both[:n].copy_(weight.data.view(torch.uint8))
+        both[n].copy_(own.view(both[n].shape))
+        weight.data = both[:n].view(weight.dtype)
+
+
+def _shared(weight: torch.Tensor) -> int:
+    """The address of the expert that `append_shared_expert` put behind `weight`'s."""
+    return weight.data_ptr() + weight.nbytes
+
+
 class OneLauncher:
     """The launch state and the launches of a step (as `layers.Launcher`).
     A launch takes its pointers from a table in memory (`one.TABLE`), one a layer and
     KV cache."""
 
     def __init__(self, model, config: DecodeConfig, dev):
+        """`config.widths` are this launcher's, from `L.ONE_MIN_TOKENS` rows."""
         self.model, self.config = model, config
         sh = self.shard = L.shard(1, config.model)
         rows = max(config.widths)
@@ -122,8 +149,6 @@ class OneLauncher:
             layer.mlp_hyper_connection,
             layer.mlp.experts.routed_experts,
         )
-        own = shared_expert_mxfp4(layer.mlp.shared_expert)
-        a |= dict(zip(("shared_w13", "shared_w13s", "shared_w2", "shared_w2s"), own))
         a |= {
             "state": self.state,
             "x": self.x,
@@ -137,13 +162,15 @@ class OneLauncher:
             "m_norm": mhc.hc_norm.weight,
             "m_di": mhc.input_mix_weight_down_block_inject.weight,
             "m_up": mhc.input_mix_weight_up.weight,
-            "w_gate": torch.cat(
-                [layer.mlp.gate.weight, layer.mlp.shared_expert_gate.weight]
-            ),
+            "w_gate": router_gate(layer.mlp),
             "w13": ex.w13_weight,
             "w13s": ex.w13_weight_scale,
             "w2": ex.w2_weight,
             "w2s": ex.w2_weight_scale,
+            "shared_w13": _shared(ex.w13_weight),
+            "shared_w13s": _shared(ex.w13_weight_scale),
+            "shared_w2": _shared(ex.w2_weight),
+            "shared_w2s": _shared(ex.w2_weight_scale),
         }
         if _is_gdn(layer):
             g = layer.linear_attn
@@ -262,20 +289,44 @@ class OneLauncher:
 
 
 class OneDecode(SpecializedDecode):
-    """`SpecializedDecode` on `OneLauncher`."""
+    """`SpecializedDecode` with a launcher for each of the two kernels: `few` up to 8
+    rows, `many` from `L.ONE_MIN_TOKENS`. One of them is None in a deployment without
+    decode graphs of its widths."""
 
     name = NAME
 
     def __init__(self, model, config: DecodeConfig):
-        launch = OneLauncher(model, config, model.embed_tokens.weight.device)
-        self._start(model, config, launch)
+        dev, tp = model.embed_tokens.weight.device, get_tp_group()
+        for layer in model.layers:
+            append_shared_expert(layer.mlp)
+        torch.accelerator.empty_cache()  # no new tensor fits the freed blocks
+        few = tuple(s for s in config.widths if s < L.ONE_MIN_TOKENS)
+        many = config.widths[len(few) :]
+        self.few: Launcher | None = None
+        self.many: OneLauncher | None = None
+        health = epoch = None
+        builds = 0
+        if many:
+            self.many = OneLauncher(model, DecodeConfig(many, config.model), dev)
+            health, epoch = self.many.health, self.many.epoch
+            builds = self.many.compile()
+        if few:
+            of_few = DecodeConfig(few, config.model)
+            self.few = Launcher(
+                model, of_few, 1, 0, tp.cpu_group, dev, health=health, epoch=epoch
+            )
+        self._start(model, config, self.many or self.few)
         logger.info(
             "%s: %d layers, widths %s, %d builds",
             NAME,
             len(model.layers),
             ",".join(map(str, config.widths)),
-            launch.compile(),
+            builds + (self._compile(few) if few else 0),
         )
+
+    def layer_launcher(self) -> Launcher:
+        assert self.few is not None  # `plan` takes the widths of `config` only
+        return self.few
 
     def bind_caches(self) -> None:
         """As `SpecializedDecode.bind_caches`, but states the launches cannot
@@ -286,7 +337,9 @@ class OneDecode(SpecializedDecode):
         if reasons := cache_reasons(self.model, 1, self.config.model):
             _declined("the KV caches", reasons)
             return
-        self.launch.bind_caches()
+        for launch in (self.few, self.many):
+            if launch is not None:
+                launch.bind_caches()
         self._kv = self._kv_key()
 
     def run(
@@ -298,7 +351,17 @@ class OneDecode(SpecializedDecode):
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
     ) -> torch.Tensor:
-        model, la, rows = self.model, self.launch, step.width
+        if step.width < L.ONE_MIN_TOKENS:
+            return super().run(
+                step,
+                input_ids,
+                positions,
+                inputs_embeds,
+                query_start_loc,
+                ngram_context,
+            )
+        model, la, rows = self.model, self.many, step.width
+        assert la is not None
         if inputs_embeds is None:
             inputs_embeds = model.embed_input_ids(input_ids)
         state = la.state[:rows]
