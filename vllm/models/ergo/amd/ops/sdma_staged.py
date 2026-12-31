@@ -103,7 +103,7 @@ class SdmaStagedMoe:
         # sources the engines may still read: this layer's, and the layer's
         # before it until the peers have waited for every push of that layer
         self.held: list[torch.Tensor] = []
-        self.held_prev: list[torch.Tensor] = []
+        self.held_prev: list[torch.Tensor] = []  # unref: ignore[unused-attribute]
         z = torch.zeros(64, hidden, dtype=torch.bfloat16, device=device)
         sum4([z, z, z, z], torch.empty_like(z))
         logger.info(
