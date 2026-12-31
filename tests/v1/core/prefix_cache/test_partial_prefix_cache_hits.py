@@ -2458,6 +2458,18 @@ def test_kpool_tail_supports_128_token_partial_hash_hits():
     _, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == len(shared_prefix)
 
+    blocks, num_local, _, diverged = manager.get_computed_blocks_for_connector(req1)
+    assert num_local == len(shared_prefix)
+    assert not diverged
+
+    # Evicting the Mamba checkpoint must still report genuine divergence.
+    mamba_block_ids = {bid for bid in blocks.get_block_ids()[1] if bid != 0}
+    assert mamba_block_ids
+    manager.evict_blocks(mamba_block_ids)
+    _, num_local, _, diverged = manager.get_computed_blocks_for_connector(req1)
+    assert num_local == len(shared_prefix)
+    assert diverged
+
 
 @pytest.mark.parametrize("dcp_world_size", [1, 2, 4])
 def test_hybrid_partial_hash_hit_uses_cow_under_dcp(dcp_world_size: int):
