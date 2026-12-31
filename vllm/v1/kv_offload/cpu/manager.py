@@ -713,16 +713,11 @@ class CPUOffloadingManager(OffloadingManager):
             if protected and (
                 has_layouts or needed_slots > num_available - len(protected)
             ):
-                if has_layouts:
-                    num_evictable_protected_slots = sum(
-                        self._slots_per_key(key)
-                        for key in protected
-                        if self.is_evictable(key)
-                    )
-                else:
-                    num_evictable_protected_slots = sum(
-                        1 for key in protected if self.is_evictable(key)
-                    )
+                num_evictable_protected_slots = sum(
+                    self._slots_per_key(key)
+                    for key in protected
+                    if self.is_evictable(key)
+                )
             num_storable_slots = num_available - num_evictable_protected_slots
             if needed_slots > num_storable_slots:
                 # Store the lowest positions, so that the groups stay aligned.

@@ -77,8 +77,6 @@ class CachePolicy(ABC):
         """Add a newly allocated chunk with the storing request's context.
 
         `position` is the key's end-token position in that request, if known.
-
-        For ARC: also removes from ghost lists.
         """
 
     @abstractmethod
