@@ -21,8 +21,7 @@ from typing import TYPE_CHECKING
 
 import regex as re
 
-from vllm.entrypoints.generate.base.protocol import DeltaFunctionCall, DeltaToolCall
-from vllm.parser.engine.events import EventType
+from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
     ParserEngineConfig,
@@ -31,6 +30,7 @@ from vllm.parser.engine.parser_engine_config import (
 )
 
 if TYPE_CHECKING:
+    from vllm.entrypoints.generate.base.protocol import DeltaToolCall
     from vllm.entrypoints.openai.chat_completion.protocol import (
         ChatCompletionRequest,
     )
@@ -114,7 +114,7 @@ def kimi_k2_config(thinking: bool = True) -> ParserEngineConfig:
             ),
             (ParserState.TOOL_NAME, "ARG_START"): Transition(
                 ParserState.TOOL_ARGS,
-                (),
+                (EventType.ARG_VALUE_CHUNK,),
             ),
             (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
                 ParserState.TOOL_BETWEEN,
@@ -188,51 +188,41 @@ class KimiK2Parser(ParserEngine):
         tool_name = tool_id.split(":")[0].removeprefix("functions.")
         return tool_id, tool_name
 
-    def _emit_name_delta(
-        self,
-        idx: int,
-        deltas: list[DeltaToolCall],
-        name: str | None,
+    def _handle_arg_chunk(
+        self, event: SemanticEvent, deltas: list[DeltaToolCall]
     ) -> None:
-        tool_id, tool_name = self._extract_tool_id_and_name(name)
-        if not tool_name:
-            if 0 <= idx < len(self._tool_slots):
-                self._tool_slots[idx].name = ""
-            return
-
+        idx = event.tool_index
         slot = self._tool_slots[idx]
-        slot.id = tool_id or ""
-        super()._emit_name_delta(idx, deltas, tool_name)
-
-    def _handle_tool_end(self, event, deltas) -> None:
-        idx = event.tool_index
-        if 0 <= idx < len(self._tool_slots) and not self._tool_slots[idx].name_sent:
-            tool_id, tool_name = self._extract_tool_id_and_name(
-                self._tool_slots[idx].name
-            )
-            if tool_name:
-                self._tool_slots[idx].id = tool_id or ""
-                self._tool_slots[idx].name = tool_name
-        super()._handle_tool_end(event, deltas)
-
-    def _handle_arg_chunk(self, event, deltas) -> None:
-        idx = event.tool_index
-        name_sent_before = (
-            0 <= idx < len(self._tool_slots) and self._tool_slots[idx].name_sent
-        )
+        if not slot.name_sent:
+            if not slot.id and event.value == TOOL_ARG_START:
+                tool_id, tool_name = self._extract_tool_id_and_name(slot.name)
+                slot.id = tool_id or ""
+                slot.name = tool_name or ""
+                return
+            if not slot.name or event.value.isspace():
+                return
+            self._emit_name_delta(idx, deltas, slot.name)
         super()._handle_arg_chunk(event, deltas)
-        if (
-            event.value
-            and not name_sent_before
-            and 0 <= idx < len(self._tool_slots)
-            and self._tool_slots[idx].name_sent
-        ):
-            deltas.append(
-                DeltaToolCall(
-                    index=idx,
-                    function=DeltaFunctionCall(arguments=event.value),
+
+    def _handle_tool_end(
+        self, event: SemanticEvent, deltas: list[DeltaToolCall]
+    ) -> None:
+        idx = event.tool_index
+        if not 0 <= idx < len(self._tool_slots):
+            return
+        slot = self._tool_slots[idx]
+        if not slot.name_sent and slot.name:
+            if not slot.id:
+                # EOF before ARG_START left the raw header in the slot.
+                tool_id, tool_name = self._extract_tool_id_and_name(slot.name)
+                if tool_name:
+                    slot.id = tool_id or ""
+                    slot.name = tool_name
+            elif self._emit_arg_deltas:
+                self._handle_arg_chunk(
+                    SemanticEvent(EventType.ARG_VALUE_CHUNK, "{}", idx), deltas
                 )
-            )
+        super()._handle_tool_end(event, deltas)
 
     def _extract_args_json(self, raw_args: str, func_name: str) -> str:
         return raw_args.strip() or "{}"

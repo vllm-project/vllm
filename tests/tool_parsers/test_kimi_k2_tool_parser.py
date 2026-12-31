@@ -354,6 +354,44 @@ class TestStreamingHappyPath:
 
 
 class TestStreamingEdgeCases:
+    @pytest.mark.parametrize("body", ["", "  \n"])
+    @pytest.mark.parametrize("end", [TOOL_END + SECTION_END, SECTION_END, ""])
+    def test_blank_arguments_emit_empty_object(self, parser, body, end):
+        text = f"{SECTION_BEGIN}{TOOL_BEGIN}functions.ping:0{ARG_BEGIN}{body}{end}"
+        rec = run_tool_extraction_streaming(parser, text)
+        if final := parser.finish_streaming():
+            rec.append_delta(final)
+
+        (call,) = rec.tool_calls
+        assert call.id == "functions.ping:0"
+        assert call.function.name == "ping"
+        assert call.function.arguments == "{}"
+
+    @pytest.mark.parametrize(
+        "bodies", [("", '{"city": "Tokyo"}'), ('{"city": "Tokyo"}', "  \n")]
+    )
+    def test_parallel_blank_arguments_emit_empty_object(self, parser, bodies):
+        text = _wrap(
+            *(_tool(f"functions.ping:{i}", body) for i, body in enumerate(bodies))
+        )
+        # The nonblank call must stream arguments before its closing marker.
+        partial = run_tool_extraction_streaming(
+            KimiK2ToolParser(parser.model_tokenizer), text.split("Tokyo")[0]
+        )
+        assert partial.tool_calls[-1].function.arguments == '{"city": "'
+
+        rec = run_tool_extraction_streaming(parser, text)
+        if final := parser.finish_streaming():
+            rec.append_delta(final)
+
+        assert [
+            (call.id, call.function.name, call.function.arguments)
+            for call in rec.tool_calls
+        ] == [
+            (f"functions.ping:{i}", "ping", body.strip() or "{}")
+            for i, body in enumerate(bodies)
+        ]
+
     def test_marker_suppression(self, parser):
         """No special-token markers appear in reconstructed content."""
         deltas = _split_tool_output_to_deltas(
