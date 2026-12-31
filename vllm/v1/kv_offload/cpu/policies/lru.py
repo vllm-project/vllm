@@ -254,11 +254,14 @@ class LRUCachePolicy(CachePolicy):
         selected: list[OffloadKey] = []
         num_slots = 0
         for _, key in self._iter_evictable():
-            if num_slots >= n or key in keys:
+            if num_slots >= n:
                 break
-            if key not in protected:
-                selected.append(key)
-                num_slots += self.chunks[key].num_slots
+            if key in protected:
+                continue
+            if key in keys:
+                break
+            selected.append(key)
+            num_slots += self.chunks[key].num_slots
         return self._evict_keys(selected)
 
     def _evict_keys(

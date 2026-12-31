@@ -725,6 +725,24 @@ def test_store_ends_before_it_evicts_reused_chunks_with_arc():
     assert manager.lookup(to_keys([1, 2, 9]), ctx) == [LookupResult.HIT] * 3
 
 
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_store_passes_its_own_chunks_of_the_same_offer(cache_policy):
+    """An offer can hold chunks that the request has stored before. They are not
+    evicted for it, so the store goes on with the chunks of other requests."""
+    manager = CPUOffloadingManager(3, cache_policy, keep_request_prefix=True)
+    ctx, trigger = make_req_context("large"), StoreTrigger.ON_COMPUTE
+    manager.prepare_store(to_keys([1]), [16], ctx, trigger=trigger)
+    manager.complete_store(to_keys([1]), [16], ctx, trigger=trigger)
+    store_independent_keys(manager, to_keys([9]))
+
+    output = manager.prepare_store(
+        to_keys([1, 2, 3]), [16, 32, 48], ctx, trigger=trigger
+    )
+    assert output is not None
+    assert output.keys_to_store == to_keys([2, 3])
+    assert output.evicted_keys == to_keys([9])
+
+
 def test_store_is_retried_while_another_request_stores():
     """With keep_request_prefix, a store that is cut because of another
     request's transfer is offered again, as that room comes back."""
