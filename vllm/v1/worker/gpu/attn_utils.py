@@ -22,11 +22,13 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
     resolve_hisparse_specs,
 )
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
@@ -448,6 +450,60 @@ def get_varlen_cudagraph_unsupported_backend(
     return None
 
 
+_PERSISTENT_GROUP_SEQ_LENS_BACKENDS: frozenset[str] = frozenset({"TRITON_ATTN"})
+
+
+def get_persistent_group_seq_lens_groups(
+    kv_cache_config: KVCacheConfig,
+    attn_groups: list[list[AttentionGroup]],
+    vllm_config: VllmConfig,
+) -> tuple[int, ...]:
+    """Return compactable SWA KV cache group IDs eligible for persistent
+    ``group_seq_lens`` FULL & PIECEWISE CUDA/HIP graph capture.
+
+    Fail-closed scope: enabled only when a KV connector is configured, context
+    parallelism / RSWA / encoder-decoder / MM-prefix-LM are inactive, and every
+    metadata builder in the SWA group uses a verified backend
+    (``TRITON_ATTN``) over ordinary causal ``AttentionSpec``. Unverified
+    backends retain the ``need_eager`` guard.
+    """
+    if vllm_config.kv_transfer_config is None:
+        return ()
+    parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.max_dcp_size > 1
+        or parallel_config.prefill_context_parallel_size > 1
+    ):
+        return ()
+    model_config = vllm_config.model_config
+    if (
+        model_config.rswa_window is not None
+        or model_config.is_encoder_decoder
+        or model_config.is_mm_prefix_lm
+    ):
+        return ()
+
+    eligible: list[int] = []
+    for gid, kv_group in enumerate(kv_cache_config.kv_cache_groups):
+        if (
+            not issubclass(kv_group.manager_cls, SlidingWindowManager)
+            or kv_group.sliding_window_reach <= 0
+        ):
+            continue
+        if gid >= len(attn_groups):
+            continue
+        groups = groups_with_metadata_builders(attn_groups[gid])
+        if not groups:
+            continue
+        if all(
+            isinstance(g.kv_cache_spec, AttentionSpec)
+            and g.backend.get_name() in _PERSISTENT_GROUP_SEQ_LENS_BACKENDS
+            for g in groups
+        ):
+            eligible.append(gid)
+    return tuple(eligible)
+
+
 def init_kv_cache(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
@@ -599,6 +655,9 @@ def build_attn_metadata(
             )
         if group_seq_lens is not None and i in group_seq_lens:
             g_seq_lens, g_seq_lens_cpu_ub, g_max_seq_len = group_seq_lens[i]
+            g_seq_lens = g_seq_lens[:num_reqs]
+            if g_seq_lens_cpu_ub is not None:
+                g_seq_lens_cpu_ub = g_seq_lens_cpu_ub[:num_reqs]
         else:
             g_seq_lens = seq_lens
             g_seq_lens_cpu_ub = seq_lens_cpu_upper_bound

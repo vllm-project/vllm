@@ -120,6 +120,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
     build_slot_mappings_by_layer,
     get_kv_cache_layer_configs,
+    get_persistent_group_seq_lens_groups,
     init_attn_backend,
     init_kv_cache,
     warn_if_kv_cache_dtype_recipe_unused,
@@ -825,6 +826,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.adaptive_verification is not None and self.draft_early_exit is not None:
             self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
 
+        persistent_group_seq_lens_groups = get_persistent_group_seq_lens_groups(
+            self.kv_cache_config, self.attn_groups, self.vllm_config
+        )
         self.block_tables = BlockTables(
             block_sizes=[g.block_size for g in kv_cache_groups],
             max_num_reqs=self.max_num_reqs,
@@ -837,6 +841,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
+            persistent_group_seq_lens_groups=persistent_group_seq_lens_groups,
         )
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
@@ -2054,10 +2059,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             skip_compiled = True
 
         # Sparse KV connectors that compact unpopulated prefix groups supply
-        # per-group adjusted seq_lens. Force eager (non-FULL-cudagraph) and
-        # single-ubatch execution while active so FULL graph replay cannot read
-        # unshifted capture-time seq_lens against compacted SWA block tables.
-        has_sparse_kv_skips = not dummy_run and self.block_tables.has_sparse_kv_skips
+        # per-group adjusted seq_lens. Verified compact-SWA groups capture a
+        # persistent _group_seq_lens_buf for FULL & PIECEWISE graphs; any
+        # uncaptured sparse-skip group still forces eager (fail-closed), and
+        # microbatching stays disabled while sparse skips are active.
+        has_sparse_kv_skips = (
+            not dummy_run
+            and hasattr(self, "block_tables")
+            and self.block_tables.has_sparse_kv_skips
+        )
+        need_eager_for_sparse_kv = (
+            has_sparse_kv_skips and self.block_tables.has_uncaptured_sparse_kv_skips()
+        )
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
@@ -2067,7 +2080,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled or has_sparse_kv_skips,
+            need_eager=is_profile or skip_compiled or need_eager_for_sparse_kv,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -2248,20 +2261,49 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     for groups in attn_groups
                 ]
             for_capture = dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL
-            if has_sparse_kv_skips:
+            if need_eager_for_sparse_kv:
                 assert batch_desc.cg_mode != CUDAGraphMode.FULL, (
-                    "FULL cudagraph replay is unsupported with sparse_kv_group_skips"
+                    "FULL cudagraph replay is unsupported with uncaptured "
+                    "sparse_kv_group_skips"
                 )
+            if has_sparse_kv_skips:
                 assert batch_desc.num_ubatches == 1, (
                     "Microbatching (num_ubatches > 1) is unsupported with "
                     "sparse_kv_group_skips"
                 )
-                input_batch.group_seq_lens = self.block_tables.compute_group_seq_lens(
+            if dummy_run:
+                if self.block_tables.has_persistent_group_seq_lens:
+                    dummy_rows = (
+                        input_batch.num_reqs_after_padding
+                        if batch_desc.cg_mode == CUDAGraphMode.FULL
+                        else input_batch.num_reqs
+                    )
+                    dummy_max_seq_len = (
+                        self.max_model_len
+                        if for_capture
+                        else int(
+                            input_batch.seq_lens_cpu_upper_bound[:dummy_rows]
+                            .max()
+                            .item()
+                        )
+                    )
+                    input_batch.group_seq_lens = (
+                        self.block_tables.get_capture_group_seq_lens(
+                            input_batch.seq_lens,
+                            input_batch.seq_lens_cpu_upper_bound,
+                            dummy_rows,
+                            max_seq_len=dummy_max_seq_len,
+                        )
+                    )
+            elif self.block_tables.has_persistent_group_seq_lens or has_sparse_kv_skips:
+                input_batch.group_seq_lens = self.block_tables.prepare_group_seq_lens(
+                    input_batch.idx_mapping,
                     input_batch.idx_mapping_np,
                     input_batch.seq_lens,
                     input_batch.seq_lens_cpu_upper_bound,
                     input_batch.num_reqs,
-                    for_capture=for_capture,
+                    input_batch.num_reqs_after_padding,
+                    max_seq_len_upper_bound=self.max_model_len,
                 )
             attn_metadata = self.model_state.prepare_attn(
                 input_batch,

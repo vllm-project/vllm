@@ -1051,6 +1051,28 @@ def prepare_inputs_to_capture(
             num_reqs_padded=input_batch.num_reqs_after_padding,
         )
 
+    if block_tables.has_persistent_group_seq_lens:
+        capture_num_reqs = (
+            input_batch.num_reqs_after_padding
+            if full_cudagraph
+            else input_batch.num_reqs
+        )
+        capture_max_seq_len = (
+            model_state.max_model_len
+            if full_cudagraph
+            else int(
+                input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs]
+                .max()
+                .item()
+            )
+        )
+        input_batch.group_seq_lens = block_tables.get_capture_group_seq_lens(
+            input_batch.seq_lens,
+            input_batch.seq_lens_cpu_upper_bound,
+            capture_num_reqs,
+            max_seq_len=capture_max_seq_len,
+        )
+
     # NOTE(woosuk): Attention metadata is required not just by standard attention
     # kernels, but also by specialized attention-like operations (e.g., Inkling's sconv,
     # DSV4 compressor), which maintain their own states and require special metadata

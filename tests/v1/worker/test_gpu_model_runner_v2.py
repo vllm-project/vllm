@@ -8,6 +8,7 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -1230,3 +1231,355 @@ def test_aux_hidden_export_preserves_generation_and_cached_rows(
             )
             assert cached_positions.tolist() == positions.tolist()
             assert torch.equal(cached, hidden)
+
+
+def _make_cpu_block_tables(
+    *,
+    num_groups: int,
+    max_num_reqs: int,
+    max_num_tokens: int,
+    max_num_blocks: int = 16,
+    persistent_group_seq_lens_groups: tuple[int, ...] = (),
+) -> BlockTables:
+    """Create a CPU-testable BlockTables without UVA pinned-memory allocation."""
+    dev = torch.device("cpu")
+    bt = BlockTables.__new__(BlockTables)
+    bt.block_sizes = [16] * num_groups
+    bt.max_num_reqs = max_num_reqs
+    bt.max_num_batched_tokens = max_num_tokens
+    bt.device = dev
+    bt.cp_size = 1
+    bt.cp_rank = 0
+    bt.cp_interleave = 1
+    bt.num_kv_cache_groups = num_groups
+    bt.kv_pos_skip = SimpleNamespace(
+        np=np.zeros((num_groups, max_num_reqs), dtype=np.int32),
+        gpu=torch.zeros((num_groups, max_num_reqs), dtype=torch.int32, device=dev),
+    )
+    bt.has_sparse_kv_skips = False
+    bt._kv_pos_skip_dirty = False
+    bt._active_skip_groups = frozenset()
+    bt._persistent_group_seq_lens_groups = tuple(
+        sorted(set(persistent_group_seq_lens_groups))
+    )
+    bt._persistent_group_seq_lens_set = frozenset(bt._persistent_group_seq_lens_groups)
+    bt._group_seq_lens_buf = (
+        torch.zeros((num_groups, max_num_reqs), dtype=torch.int32, device=dev)
+        if bt._persistent_group_seq_lens_groups
+        else None
+    )
+    bt._persistent_group_ids_tensor = (
+        torch.tensor(
+            bt._persistent_group_seq_lens_groups, dtype=torch.int32, device=dev
+        )
+        if bt._persistent_group_seq_lens_groups
+        else None
+    )
+    bt.input_block_tables = [
+        torch.zeros((max_num_reqs, max_num_blocks), dtype=torch.int32, device=dev)
+        for _ in range(num_groups)
+    ]
+    bt._num_dirty_rows = 0
+    bt.slot_mappings = torch.zeros((num_groups, max_num_tokens), dtype=torch.int64)
+    return bt
+
+
+def test_persistent_group_seq_lens_eligibility_and_capture_refresh():
+    """Verify persistent group_seq_lens:
+    1) Fail-closed eligibility: TRITON_ATTN ordinary causal compact-SWA enabled;
+       excludes no-KV-connector, RSWA, ROCM_AITER_FA, FLASHINFER, and DCP/PCP.
+    2) Pre-allocated persistent buffer keeps identical data_ptr across
+       prepare_inputs_to_capture (including FULL seq_lens.fill_(1)) and runtime
+       steps.
+    3) prepare_group_seq_lens computes max(seq_lens - skip, 0), zeroes padding
+       rows, and refreshes ordinary-only batches after sparse requests finish.
+    """
+    from vllm.config import KVTransferConfig
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheGroup,
+        KVCacheLayerConfig,
+    )
+    from vllm.v1.worker.gpu.attn_utils import (
+        build_attn_metadata,
+        get_persistent_group_seq_lens_groups,
+    )
+    from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
+    from vllm.v1.worker.utils import AttentionGroup
+
+    def _make_hybrid_groups(swa_backend_cls):
+        global_spec = AttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+        )
+        swa_spec = AttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+        )
+        g_global = KVCacheGroup.from_layers(
+            {"layer.0": KVCacheLayerConfig(FullAttentionManager.config(), global_spec)}
+        )
+        g_swa = KVCacheGroup.from_layers(
+            {
+                "layer.1": KVCacheLayerConfig(
+                    SlidingWindowManager.config(sliding_window=128), swa_spec
+                )
+            }
+        )
+        kv_cfg = KVCacheConfig(
+            num_blocks=32, kv_cache_tensors=[], kv_cache_groups=[g_global, g_swa]
+        )
+
+        class _FakeBuilder:
+            supports_update_block_table = False
+
+            def __init__(self):
+                self.captured_seq_lens: list[torch.Tensor] = []
+
+            def build_for_cudagraph_capture(self, common_attn_metadata):
+                # Mirrors TritonAttentionMetadataBuilder.build_for_cudagraph_capture
+                common_attn_metadata.seq_lens.fill_(1)
+                self.captured_seq_lens.append(common_attn_metadata.seq_lens)
+                return common_attn_metadata
+
+            def build(self, _common_prefix_len, common_attn_metadata, **_kwargs):
+                return common_attn_metadata
+
+        ag_global = AttentionGroup(TritonAttentionBackend, ["layer.0"], global_spec, 0)
+        ag_global.metadata_builders = [_FakeBuilder()]
+        ag_swa = AttentionGroup(swa_backend_cls, ["layer.1"], swa_spec, 1)
+        ag_swa.metadata_builders = [_FakeBuilder()]
+        return kv_cfg, [[ag_global], [ag_swa]]
+
+    base_vllm_cfg = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", dtype="float32"),
+        device_config=DeviceConfig(device="cpu"),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=64,
+            max_model_len=1024,
+            is_encoder_decoder=False,
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MongrelKVConnector", kv_role="kv_both"
+        ),
+    )
+
+    kv_cfg, attn_groups = _make_hybrid_groups(TritonAttentionBackend)
+    assert get_persistent_group_seq_lens_groups(kv_cfg, attn_groups, base_vllm_cfg) == (
+        1,
+    )
+
+    # No KV connector -> disabled
+    no_conn_cfg = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", dtype="float32"),
+        device_config=DeviceConfig(device="cpu"),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=64,
+            max_model_len=1024,
+            is_encoder_decoder=False,
+        ),
+    )
+    assert get_persistent_group_seq_lens_groups(kv_cfg, attn_groups, no_conn_cfg) == ()
+
+    # Unverified backends (FLASHINFER, ROCM_AITER_FA) -> fail-closed ()
+    for bad_name in ("FLASHINFER", "ROCM_AITER_FA"):
+
+        class _UnverifiedBackend:
+            @staticmethod
+            def get_name(name: str = bad_name) -> str:
+                return name
+
+        _, bad_groups = _make_hybrid_groups(_UnverifiedBackend)
+        assert (
+            get_persistent_group_seq_lens_groups(kv_cfg, bad_groups, base_vllm_cfg)
+            == ()
+        )
+
+    # RSWA -> fail-closed ()
+    rswa_cfg = SimpleNamespace(
+        kv_transfer_config=base_vllm_cfg.kv_transfer_config,
+        parallel_config=ParallelConfig(),
+        model_config=SimpleNamespace(
+            rswa_window=256, is_encoder_decoder=False, is_mm_prefix_lm=False
+        ),
+    )
+    assert get_persistent_group_seq_lens_groups(kv_cfg, attn_groups, rswa_cfg) == ()
+
+    # Pre-allocated persistent buffer + capture binding + FULL fill_(1) isolation
+    dev = torch.device("cpu")
+    bt = _make_cpu_block_tables(
+        num_groups=2,
+        max_num_reqs=8,
+        max_num_tokens=64,
+        persistent_group_seq_lens_groups=(1,),
+    )
+    assert bt.has_persistent_group_seq_lens
+    assert bt._group_seq_lens_buf is not None
+    orig_ptr = bt._group_seq_lens_buf.data_ptr()
+
+    # Fake model_state forwarding to build_attn_metadata
+    class _StubModelState:
+        max_model_len = 1024
+
+        def prepare_attn(
+            self,
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture=False,
+        ):
+            num_reqs = (
+                input_batch.num_reqs_after_padding
+                if cudagraph_mode == CUDAGraphMode.FULL
+                else input_batch.num_reqs
+            )
+            return build_attn_metadata(
+                attn_groups=attn_groups,
+                num_reqs=num_reqs,
+                num_tokens=input_batch.num_tokens,
+                query_start_loc_gpu=input_batch.query_start_loc[: num_reqs + 1],
+                query_start_loc_cpu=torch.from_numpy(
+                    input_batch.query_start_loc_np[: num_reqs + 1]
+                ),
+                max_query_len=input_batch.max_query_len or 1,
+                seq_lens=input_batch.seq_lens,
+                max_seq_len=self.max_model_len if for_capture else 16,
+                block_tables=block_tables,
+                slot_mappings=slot_mappings,
+                kv_cache_config=kv_cache_config,
+                seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+                for_cudagraph_capture=for_capture,
+                group_seq_lens=input_batch.group_seq_lens,
+            )
+
+    input_buffers = InputBuffers(max_num_reqs=8, max_num_tokens=64, device=dev)
+    attn_state_full = prepare_inputs_to_capture(
+        num_reqs=4,
+        num_tokens=4,
+        model_state=_StubModelState(),  # type: ignore[arg-type]
+        input_buffers=input_buffers,
+        block_tables=bt,
+        attn_groups=attn_groups,
+        kv_cache_config=kv_cfg,
+        full_cudagraph=True,
+    )
+    swa_meta = attn_state_full.attn_metadata["layer.1"]
+    global_meta = attn_state_full.attn_metadata["layer.0"]
+    assert swa_meta.seq_lens.data_ptr() == bt._group_seq_lens_buf[1, :4].data_ptr()
+    assert global_meta.seq_lens.data_ptr() == input_buffers.seq_lens[:4].data_ptr()
+    assert swa_meta.seq_lens.tolist() == [1, 1, 1, 1]
+
+    # Sparse step: req 0 has skip=64 on SWA group 1, req 1 has skip=0; pad to 4 rows
+    bt.set_kv_pos_skip(0, {1: 64})
+    assert bt.has_sparse_kv_skips
+    assert not bt.has_uncaptured_sparse_kv_skips()
+
+    idx_np = np.array([0, 1], dtype=np.int64)
+    idx_t = torch.from_numpy(idx_np)
+    seq_lens = torch.tensor([100, 50, 999, 999], dtype=torch.int32)
+    seq_ub = torch.tensor([100, 50, 0, 0], dtype=torch.int32)
+    out_sparse = bt.prepare_group_seq_lens(
+        idx_t, idx_np, seq_lens, seq_ub, num_reqs=2, num_reqs_padded=4
+    )
+    assert out_sparse is not None
+    g_seq, g_ub, g_max = out_sparse[1]
+    assert bt._group_seq_lens_buf.data_ptr() == orig_ptr
+    assert g_seq.data_ptr() == swa_meta.seq_lens.data_ptr()
+    assert g_seq.tolist() == [36, 50, 0, 0]
+    assert g_ub is not None and g_ub.tolist() == [36, 50, 0, 0]
+    assert g_max == 50
+
+    # Ordinary-only batch AFTER sparse request finishes MUST still refresh buffer!
+    bt.set_kv_pos_skip(0, None)
+    assert not bt.has_sparse_kv_skips
+    seq_ord = torch.tensor([12, 24, 0, 0], dtype=torch.int32)
+    out_ord = bt.prepare_group_seq_lens(
+        idx_t, idx_np, seq_ord, seq_ord, num_reqs=2, num_reqs_padded=4
+    )
+    assert out_ord is not None
+    assert out_ord[1][0].tolist() == [12, 24, 0, 0]
+    assert out_ord[1][2] == 24
+
+    # Uncaptured group (group 0) with skip -> has_uncaptured_sparse_kv_skips() True!
+    bt.set_kv_pos_skip(1, {0: 32})
+    assert bt.has_uncaptured_sparse_kv_skips()
+
+
+def test_sparse_kv_skips_dispatch_allows_full_cudagraph_for_captured_swa(monkeypatch):
+    """GPUModelRunner.execute_model passes need_eager=False (enabling FULL &
+    PIECEWISE CUDA/HIP graphs) when sparse KV skips target only captured
+    persistent SWA groups, keeps allow_ubatching=False, and falls back to
+    need_eager=True when an uncaptured group has skips."""
+    import vllm.v1.worker.gpu.model_runner as mr_mod
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _fake_dispatch(*_args, **kwargs):
+        captured_calls.append(dict(kwargs))
+        # Return 0 tokens so execute_model returns immediately after dispatch.
+        return (
+            BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE, num_tokens=0, num_reqs=0
+            ),
+            None,
+        )
+
+    monkeypatch.setattr(mr_mod, "dispatch_cg_and_sync_dp", _fake_dispatch)
+
+    bt = _make_cpu_block_tables(
+        num_groups=2,
+        max_num_reqs=4,
+        max_num_tokens=16,
+        max_num_blocks=8,
+        persistent_group_seq_lens_groups=(1,),
+    )
+    bt.apply_staged_writes = lambda: None
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.kv_connector = NO_OP_KV_CONNECTOR
+    runner.draft_tokens_handler = SimpleNamespace(begin_step=lambda _so: None)
+    runner.update_pp_decode_requests = lambda _has: None
+    runner.finish_requests = lambda _so: None
+    runner.free_states = lambda _so: None
+    runner.add_requests = lambda _so: None
+    runner.update_requests = lambda _so: None
+    runner.encoder_cache = None
+    runner.aux_output_connector = None
+    runner.ec_connector = NO_OP_EC_CONNECTOR
+    runner.block_tables = bt
+    runner.gather_batch_req_state = lambda _so, _dummy: (
+        SimpleNamespace(num_tokens=1, decode_graph_eligible=True),
+        1,
+    )
+    runner.pcp_manager = None
+    runner.lora_config = None
+    runner.is_encoder_decoder = False
+    runner.cudagraph_manager = None
+    runner.parallel_config = ParallelConfig()
+    runner.ubatch_runner = object()
+    runner.decode_query_len = 1
+
+    so = SchedulerOutput.make_empty()
+    so.num_scheduled_tokens = {"r0": 1}
+    so.total_num_scheduled_tokens = 1
+
+    # Captured SWA group 1 skip -> need_eager=False, allow_ubatching=False
+    bt.set_kv_pos_skip(0, {1: 64})
+    runner.execute_model(so)
+    assert len(captured_calls) == 1
+    assert captured_calls[-1]["need_eager"] is False
+    assert captured_calls[-1]["allow_ubatching"] is False
+
+    # Uncaptured group 0 skip -> fail-closed need_eager=True
+    bt.set_kv_pos_skip(0, {0: 64})
+    runner.execute_model(so)
+    assert len(captured_calls) == 2
+    assert captured_calls[-1]["need_eager"] is True
+    assert captured_calls[-1]["allow_ubatching"] is False
