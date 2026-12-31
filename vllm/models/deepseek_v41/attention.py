@@ -56,7 +56,9 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.config.cache import CacheDType
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -414,6 +416,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         is_backbone = layer_id < config.num_hidden_layers
         self.is_kv_source = is_backbone and layer_id in self.kv_source_layers
+        transfer = vllm_config.kv_transfer_config
+        self._save_source_kv = (
+            self.is_kv_source
+            and transfer is not None
+            and transfer.kv_connector == "MooncakeConnector"
+            and transfer.kv_connector_module_path is None
+            and transfer.is_kv_producer
+            and transfer.get_from_extra_config("transfer_mode", None) == "layerwise"
+            # A hook publishes the whole batch, not a single microbatch.
+            and not vllm_config.parallel_config.use_ubatching
+            and current_platform.is_cuda()
+        )
         self.always_gathers_compressed_kv = self.is_kv_source
         self.is_index_source = is_backbone and layer_id in self.index_source_layers
         if self.compress_ratio > 0:
@@ -1107,6 +1121,22 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
+        # Both the compressor and index K writers have joined this stream.
+        # Notify once per owner, before top-k and MLA read the shared caches.
+        # The KV-only pass may still replay rows, so never notify in forward_kv.
+        if self._save_source_kv and has_kv_transfer_group():
+            ctx = get_forward_context()
+            connector = get_kv_transfer_group()
+            if (
+                ctx.cudagraph_runtime_mode != CUDAGraphMode.FULL
+                and isinstance(ctx.attn_metadata, dict)
+                and (metadata := ctx.attn_metadata.get(self.prefix)) is not None
+                and connector.has_connector_metadata()
+            ):
+                connector.save_kv_layer(
+                    self.prefix, self.kv_cache, metadata, full_attention_only=True
+                )
+
         if self.indexer is not None and index_q is not None:
             assert index_weights is not None
             q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q

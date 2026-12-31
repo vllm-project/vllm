@@ -336,6 +336,25 @@ def _descriptors(
 ) -> Iterator[_Descriptors]:
     src = np.asarray(src_ids, dtype=np.uint64)
     dst = np.asarray(dst_ids, dtype=np.uint64)
+    # Strided layers sharing a block table need no run coalescing. Emit their
+    # descriptors in copy-major order without allocating three arrays per layer.
+    if (
+        len(copies) >= 4
+        and len(src) == len(dst)
+        and (
+            len(src) == 1
+            or all(c.size != c.src_stride or c.size != c.dst_stride for c in copies)
+        )
+    ):
+        left, right, sizes, src_stride, dst_stride = np.asarray(
+            copies, dtype=np.uint64
+        ).T
+        sources = src_stride[:, None] * src
+        sources += left[:, None]
+        targets = dst_stride[:, None] * dst
+        targets += right[:, None]
+        yield sources.ravel(), targets.ravel(), np.repeat(sizes, len(src))
+        return
     runs = None
     for copy in copies:
         if copy.size == copy.src_stride == copy.dst_stride:
