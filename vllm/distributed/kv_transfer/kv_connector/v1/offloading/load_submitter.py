@@ -41,10 +41,6 @@ class _LoadFence(NamedTuple):
     done: threading.Event
 
 
-class _LoadReap(NamedTuple):
-    done: threading.Event
-
-
 _WAKE = object()
 
 
@@ -61,9 +57,9 @@ class LoadSubmitter:
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
         self._ready = threading.Event()
-        self._queue: queue.SimpleQueue[
-            OffloadingConnectorMetadata | _LoadReap | object | None
-        ] = queue.SimpleQueue()
+        self._queue: queue.SimpleQueue[OffloadingConnectorMetadata | object | None] = (
+            queue.SimpleQueue()
+        )
         self.idle = threading.Event()
         self.idle.set()
         # Queued load batches, used only to publish the idle flag.
@@ -81,6 +77,7 @@ class LoadSubmitter:
         # Load ids not yet submitted.
         self._unsubmitted_job_ids: set[int] = set()
         self._fence: _LoadFence | None = None
+        self._poll_done: threading.Event | None = None
 
     @property
     def outstanding_job_ids(self) -> set[int]:
@@ -161,9 +158,10 @@ class LoadSubmitter:
             return
         if not self.idle.is_set():
             return
-        reap = _LoadReap(threading.Event())
-        self._queue.put(reap)
-        reap.done.wait()
+        done = threading.Event()
+        self._poll_done = done
+        self._queue.put(_WAKE)
+        done.wait()
         self.raise_error()
 
     def take_reports(self) -> list[LoadReport]:
@@ -197,18 +195,12 @@ class LoadSubmitter:
         while True:
             item = self._queue.get()
             if item is None:
+                self._run_poll_request()
                 self._run_fence()
                 return
             if item is _WAKE:
+                self._run_poll_request()
                 self._run_fence()
-                continue
-            if isinstance(item, _LoadReap):
-                try:
-                    self._poll()
-                except BaseException as error:
-                    self._error = error
-                finally:
-                    item.done.set()
                 continue
             assert isinstance(item, OffloadingConnectorMetadata)
             try:
@@ -237,6 +229,18 @@ class LoadSubmitter:
             except queue.Empty:
                 return
             self._pending_job_ids.discard(job_id)
+
+    def _run_poll_request(self) -> None:
+        done = self._poll_done
+        if done is None:
+            return
+        self._poll_done = None
+        try:
+            self._poll()
+        except BaseException as error:
+            self._error = error
+        finally:
+            done.set()
 
     def _run_fence(self) -> None:
         fence = self._fence
