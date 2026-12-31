@@ -41,7 +41,7 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.base import (
@@ -3820,11 +3820,14 @@ class TestReconnectBackoff:
 
 
 # ---------------------------------------------------------------------------
-# Serving a peer while a cache reset holds promotions
+# Serving a peer while a cache reset holds primary chunks
 # ---------------------------------------------------------------------------
 
 
-def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch, manager_lock):
+@pytest.mark.parametrize("num_held", [4, 3])
+def test_reset_held_chunks_protect_peer_promotions(
+    monkeypatch, manager_lock, num_held: int
+):
     consumer, server = _build_paired_managers(manager_lock)
     region = _mock_mmap_region(4)
     example = ExampleSecondaryTierManager(
@@ -3870,19 +3873,47 @@ def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch, manager_lock
         return consumer.lookup([key], ctx)[0]
 
     try:
-        tiering.reset_cache()
-        assert peer_lookup("req-held") is LookupResult.MISS
-        assert promotions == []
+        local_ctx = ReqContext(req_id="local-store")
+        flushed = [OffloadKey(f"flushed-{i}".encode()) for i in range(num_held)]
+        tiering.on_new_request(local_ctx)
+        store = tiering.prepare_store(
+            flushed,
+            positions_for(flushed),
+            local_ctx,
+            trigger=StoreTrigger.ON_COMPUTE,
+        )
+        assert store is not None and isinstance(store.store_spec, CPULoadStoreSpec)
+        held_ids = set(store.store_spec.chunk_ids.tolist())
+        tiering.reset_cache(flushed)
 
-        tiering.on_reset_flushed()
-        assert peer_lookup("req-released") is LookupResult.HIT
-        assert promotions == []
-        params = _remote_kv_source_kv_params("B", 2, "req-released")
-        consumer.submit_load(_job_metadata(7, [key], [0], params))
+        assert peer_lookup("req-held") is LookupResult.HIT
+        held_params = _remote_kv_source_kv_params("B", 2, "req-held")
+        consumer.submit_load(
+            _job_metadata(6, [key], [0], held_params, req_id="req-held")
+        )
         tiering.on_schedule_end(step_end)
-        assert [job.keys for job in promotions] == [[key]]
-        tiering.on_schedule_end(step_end)
-        assert list(consumer.get_finished_jobs()) == [JobResult(7, True)]
+        if num_held == 4:
+            # All slots held: fetch fails cleanly with no promotion, then
+            # succeeds for a fresh request after on_reset_flushed().
+            assert list(consumer.get_finished_jobs()) == [JobResult(6, False)]
+            assert promotions == []
+
+            tiering.on_reset_flushed()
+            assert peer_lookup("req-released") is LookupResult.HIT
+            params = _remote_kv_source_kv_params("B", 2, "req-released")
+            consumer.submit_load(
+                _job_metadata(7, [key], [0], params, req_id="req-released")
+            )
+            tiering.on_schedule_end(step_end)
+            assert [job.keys for job in promotions] == [[key]]
+            tiering.on_schedule_end(step_end)
+            assert list(consumer.get_finished_jobs()) == [JobResult(7, True)]
+        else:
+            # Spare slot available: peer promotion uses only the unheld chunk.
+            assert [job.keys for job in promotions] == [[key]]
+            assert set(promotions[0].chunk_ids.tolist()).isdisjoint(held_ids)
+            tiering.on_schedule_end(step_end)
+            assert list(consumer.get_finished_jobs()) == [JobResult(6, True)]
     finally:
         tiering.shutdown()
 
@@ -3977,6 +4008,156 @@ def test_peer_hit_can_be_evicted_before_fetch(manager_lock):
         tiering.on_schedule_end(ScheduleEndContext([], (), ()))
         assert list(consumer.get_finished_jobs()) == [JobResult(7, False)]
         assert not producer.has_pending_work()
+    finally:
+        tiering.shutdown()
+        consumer.shutdown()
+
+
+def _peer_hits(
+    consumer: P2PSecondaryTierManager,
+    tiering: TieringOffloadingManager,
+    keys: list[OffloadKey],
+    req_id: str,
+) -> ReqContext:
+    step_end = ScheduleEndContext([], (), ())
+    ctx = ReqContext(
+        req_id=req_id,
+        kv_transfer_params=_remote_kv_source_kv_params("B", 2, req_id),
+    )
+    consumer.on_new_request(ctx)
+    for _ in range(3):
+        list(consumer.get_finished_jobs())
+        tiering.on_schedule_end(step_end)
+    assert consumer.lookup(keys, ctx) == [LookupResult.RETRY] * len(keys)
+    consumer.on_schedule_end(step_end)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        tiering.on_schedule_end(step_end)
+        list(consumer.get_finished_jobs())
+        if consumer.lookup(keys, ctx) == [LookupResult.HIT] * len(keys):
+            return ctx
+        time.sleep(0.001)
+    raise AssertionError(f"peer lookup for {keys} did not reach HIT")
+
+
+@pytest.mark.cpu_test
+def test_streaming_fetch_releases_resident_pin_before_pending_lands(manager_lock):
+    """Streaming a resident chunk unpins it before a landing sibling arrives."""
+    key_a, key_b = OffloadKey(b"resident"), OffloadKey(b"landing")
+    consumer, tiering = _producer_with_cpu_hit(
+        key_a, tier_poll_interval_s=0, manager_lock=manager_lock
+    )
+    primary = tiering.primary_tier
+    step_end = ScheduleEndContext([], (), ())
+    try:
+        # Park key_b as write-in-flight (1 slot); key_a takes 1 of 4 slots.
+        writer_ctx = ReqContext(req_id="writer-b")
+        assert primary.prepare_write([key_b], {key_b: 32}, writer_ctx) is not None
+        assert primary.lookup([key_b], writer_ctx) == [LookupResult.HIT_PENDING]
+
+        ctx = _peer_hits(consumer, tiering, [key_a, key_b], "req-stream")
+        consumer.submit_load(
+            _job_metadata(
+                7, [key_a, key_b], [0, 1], ctx.kv_transfer_params, req_id=ctx.req_id
+            )
+        )
+        tiering.on_schedule_end(step_end)
+        tiering.on_schedule_end(step_end)
+        assert list(consumer.get_finished_jobs()) == []
+        assert primary.is_evictable(key_a) is True
+
+        # Competing 3-slot write succeeds only because key_a unpinned early.
+        competing_keys = [OffloadKey(f"comp-{i}".encode()) for i in range(3)]
+        competing = primary.prepare_write(competing_keys, {}, ReqContext(req_id="comp"))
+        assert competing is not None
+        assert competing.evicted_keys == [key_a]
+
+        primary.complete_write([key_b], {key_b: 32}, writer_ctx, True)
+        tiering.on_schedule_end(step_end)
+        assert list(consumer.get_finished_jobs()) == [JobResult(7, True)]
+    finally:
+        tiering.shutdown()
+        consumer.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_streaming_fetch_reuses_resident_slot_for_async_secondary_promotion(
+    manager_lock,
+):
+    """On a 1-slot primary holding A with B on an async secondary tier,
+    streaming A frees its slot before B promotes to finish the 2-chunk fetch."""
+    from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
+
+    key_a, key_b = OffloadKey(b"resident-a"), OffloadKey(b"secondary-b")
+
+    class _AsyncSecondaryTier(ExampleSecondaryTierManager):
+        def __init__(self, parent_ctx: ParentContext) -> None:
+            super().__init__(
+                CPUOffloadingSpec(make_offloading_config()), parent_ctx, "async-sec"
+            )
+            chunks = self.chunks
+
+            class _Lookup(AsyncLookupManager):
+                def batch_lookup(self, keys):
+                    return [k in chunks for k in keys]
+
+            self._lookup_mgr = _Lookup(tier_type="async-sec")
+
+        def lookup(self, keys, req_context):
+            return [
+                LookupResult.RETRY
+                if r is None
+                else (LookupResult.HIT if r else LookupResult.MISS)
+                for r in self._lookup_mgr.lookup(keys, req_context)
+            ]
+
+        def on_schedule_end(self, context):
+            self._lookup_mgr.flush()
+
+        def on_request_finished(self, req_context):
+            self._lookup_mgr.cleanup(req_context.req_id)
+
+        def shutdown(self):
+            self._lookup_mgr.shutdown()
+
+    consumer, server = _build_paired_managers(manager_lock)
+    region = _mock_mmap_region(1)
+    secondary = _AsyncSecondaryTier(
+        ParentContext(manager_lock, region.create_kv_memoryview())
+    )
+    secondary.chunks[key_b] = True
+    tiering = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=CPUPrimaryTierOffloadingManager(num_chunks=1, mmap_region=region),
+        secondary_tiers=[secondary, server],
+        tier_poll_interval_s=0,
+    )
+    step_end = ScheduleEndContext([], (), ())
+    try:
+        seed_ctx = ReqContext(req_id="seed")
+        assert (
+            tiering.primary_tier.prepare_store(
+                [key_a], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        tiering.primary_tier.complete_store(
+            [key_a], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+        ctx = _peer_hits(consumer, tiering, [key_a, key_b], "req-one-slot")
+        consumer.submit_load(
+            _job_metadata(
+                7, [key_a, key_b], [0, 1], ctx.kv_transfer_params, req_id=ctx.req_id
+            )
+        )
+        results: list[JobResult] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not results:
+            tiering.on_schedule_end(step_end)
+            results = list(consumer.get_finished_jobs())
+            time.sleep(0.001)
+        assert results == [JobResult(7, True)]
     finally:
         tiering.shutdown()
         consumer.shutdown()

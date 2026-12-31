@@ -40,6 +40,9 @@ class HintKeyOutcomes(NamedTuple):
     retained: int = 0
 
 
+_NO_HINT_KEY_OUTCOMES = HintKeyOutcomes()
+
+
 @dataclass(slots=True)
 class _Lease:
     # Keys granted to this lease; some may have no chunk now.
@@ -262,7 +265,7 @@ class RetentionLeases:
         """
         pending = self._pending_retains.pop(req_context.req_id, None)
         if pending is None:
-            return HintKeyOutcomes()
+            return _NO_HINT_KEY_OUTCOMES
         now = time.monotonic()
         self.sweep_expired(now)
         num_keys = 0
