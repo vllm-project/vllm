@@ -151,9 +151,14 @@ class LoadSubmitter:
         self.raise_error()
 
     def reap_if_idle(self) -> None:
-        """Poll loads unless a submit is in flight."""
+        """Poll loads unless nothing is outstanding or a submit is in flight."""
         thread = self._thread
-        if thread is None or not thread.is_alive() or not self.idle.is_set():
+        if (
+            thread is None
+            or not thread.is_alive()
+            or not self.idle.is_set()
+            or not self._outstanding_job_ids
+        ):
             return
         poll = _Poll(threading.Event())
         self._queue.put(poll)

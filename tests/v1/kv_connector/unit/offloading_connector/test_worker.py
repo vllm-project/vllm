@@ -988,6 +988,22 @@ def test_async_load_failure_with_multiple_groups_uses_failed_recving():
     assert worker.get_block_ids_with_load_errors() == set()
 
 
+def test_get_finished_skips_the_poll_when_no_load_is_outstanding():
+    """A step with nothing left to reap must not wait for the submit thread."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.worker.get_finished_loads.return_value = [
+        TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
+    ]
+    worker.submit_loads_in_background(_load_metadata(11))
+    _wait_for_load_submit(worker)
+    assert worker.get_finished(set()) == (set(), {"req"})
+    polls = worker.worker.get_finished_loads.call_count
+
+    assert worker.get_finished(set()) == (set(), set())
+
+    assert worker.worker.get_finished_loads.call_count == polls
+
+
 def test_offloading_connector_worker_accepts_plugin_spec_default_layout():
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
         OffloadingConnectorWorker,
