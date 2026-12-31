@@ -332,7 +332,7 @@ def test_single_rank_lookup_ignores_other_ranks(tmp_path):
     _write_file(mapper, key)
     lookup = FsAsyncLookupManager(mapper, tier_type="fs")
     try:
-        assert list(lookup.batch_lookup([key], _CTX)) == [True]
+        assert list(lookup.batch_lookup([key])) == [True]
     finally:
         lookup.shutdown()
 
@@ -357,7 +357,7 @@ def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
     lookup = FsAsyncLookupManager(r0, tier_type="fs", all_ranks=True)
     try:
         keys = [only_r1, only_r0, both]
-        assert list(lookup.batch_lookup(keys, _CTX)) == [False, False, True]
+        assert list(lookup.batch_lookup(keys)) == [False, False, True]
         assert (only_r1, 1) not in mapped
     finally:
         lookup.shutdown()
@@ -374,3 +374,15 @@ def test_disk_hit_checks_this_engines_ranks(tmp_path):
         assert _resolve(manager, key) is LookupResult.MISS
     finally:
         manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    "trigger,stored", [(StoreTrigger.ON_HIT, False), (StoreTrigger.ON_COMPUTE, True)]
+)
+def test_hit_chunks_are_not_rewritten(manager, trigger, stored):
+    """The bounded index forgets files, so a miss there is no reason to write
+    a hit's chunks again."""
+    output = manager.prepare_store([_key(1)], [16], _CTX, trigger=trigger)
+    assert output is not None
+    assert output.keys_to_store == ([_key(1)] if stored else [])
+    assert not output.keys_to_retry
