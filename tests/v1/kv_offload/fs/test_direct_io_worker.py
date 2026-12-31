@@ -326,7 +326,7 @@ def test_write_block_publishes_ops_at_their_offsets(worker, tmp_path):
         FileOp(device_ptr=0x22, size_bytes=_PAGE_SIZE, file_offset=0),
     ]
 
-    worker.write_block(path, ops)
+    assert worker.write_block(path, ops) == 2 * _PAGE_SIZE
 
     with open(path, "rb") as f:
         assert f.read() == b"\x22" * _PAGE_SIZE + b"\x11" * _PAGE_SIZE
@@ -338,7 +338,7 @@ def test_write_block_skips_existing_file(worker, fake, tmp_path):
     path = tmp_path / "block.bin"
     path.write_bytes(b"existing")
 
-    worker.write_block(str(path), [FileOp(0x11, _PAGE_SIZE, 0)])
+    assert worker.write_block(str(path), [FileOp(0x11, _PAGE_SIZE, 0)]) == 0
 
     assert path.read_bytes() == b"existing"
     assert "Write" not in fake.op_names()
