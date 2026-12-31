@@ -22,6 +22,7 @@ and parses it into a single key in the output message dictionary. Functions are 
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import regex as re
@@ -50,6 +51,13 @@ _LAX_OPEN, _LAX_CLOSE = "\x01", "\x02"
 
 def _reject_non_rfc_constant(value: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {value!r} is not valid RFC 8259 JSON.")
+
+
+def _parse_finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite JSON number {value!r} is not valid RFC 8259 JSON.")
+    return number
 
 
 def _json(text: str, args: dict) -> Any:
@@ -82,10 +90,14 @@ def _json(text: str, args: dict) -> Any:
         working = re.sub(r"(?<=[{,])(\w+):", r'"\1":', working)
 
     for i, s in enumerate(captured):
-        working = working.replace(f"{_LAX_OPEN}{i}{_LAX_CLOSE}", json.dumps(s, allow_nan=False))
+        working = working.replace(f"{_LAX_OPEN}{i}{_LAX_CLOSE}", json.dumps(s))
 
     try:
-        return json.loads(working, parse_constant=_reject_non_rfc_constant)
+        return json.loads(
+            working,
+            parse_constant=_reject_non_rfc_constant,
+            parse_float=_parse_finite_float,
+        )
     except ValueError as e:
         if args.get("allow_non_json"):
             return _text(text, args)

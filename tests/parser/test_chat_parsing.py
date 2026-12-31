@@ -891,6 +891,10 @@ def _json_field_template(content_args: dict[str, Any]) -> dict[str, Any]:
         "[Infinity]",
         "[-Infinity]",
         '{"nested": {"values": [1, -Infinity, null]}}',
+        "1e999",
+        "-1e999",
+        '{"value": 1e999}',
+        "[1e999]",
     ],
 )
 @pytest.mark.parametrize("allow_non_json", [False, True])
@@ -936,6 +940,8 @@ def test_json_parser_accepts_valid_numeric_and_quoted_controls(
         '{"x": Infinity}',
         '{"x": -Infinity}',
         '{"x": {"y": [1, NaN]}}',
+        '{"x": 1e999}',
+        '{"x": -1e999}',
     ],
 )
 def test_tool_call_arguments_reject_non_rfc_constants(payload: str):
@@ -959,6 +965,22 @@ def test_tool_call_arguments_reject_non_rfc_constants(payload: str):
         parse_response(f"<call>{payload}</call>", template, prefix="")
     valid = parse_response('<call>{"x": 1.5, "label": "NaN"}</call>', template, prefix="")
     assert valid["tool_calls"][0]["function"]["arguments"] == {"x": 1.5, "label": "NaN"}
+
+
+@pytest.mark.parametrize(
+    "raw, types",
+    [
+        ('{"y": NaN}', ("object",)),
+        ('{"y": Infinity}', ("object",)),
+        ('{"y": 1e999}', ("object",)),
+        ("[Infinity]", ("array",)),
+        ("[1e999]", ("array",)),
+    ],
+)
+def test_coerce_rejects_non_rfc_constants_and_overflow_floats(raw: str, types: tuple[str, ...]):
+    assert _coerce(raw, types) == raw
+    assert _coerce('{"y": 1.5, "label": "NaN"}', ("object",)) == {"y": 1.5, "label": "NaN"}
+    assert _coerce('[1.5, "Infinity"]', ("array",)) == [1.5, "Infinity"]
 
 
 # Fixtures shared by the streaming tests: one representative input per template,
