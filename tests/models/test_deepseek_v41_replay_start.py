@@ -73,10 +73,10 @@ def _batch(query_lens, seq_lens, idx_mapping, is_prefilling):
     )
 
 
-def _prepare(state, batch):
+def _prepare(state, batch, kv_cache_config=KV_CACHE_CONFIG):
     slot_mappings = torch.arange(2 * batch.num_tokens, device=DEVICE).view(2, -1)
     state.prepare_attn(
-        batch, CUDAGraphMode.NONE, (), slot_mappings, [], KV_CACHE_CONFIG
+        batch, CUDAGraphMode.NONE, (), slot_mappings, [], kv_cache_config
     )
     swa_builder = MagicMock(spec=DeepseekSparseSWAMetadataBuilder)
     extra = state.seen["extra"]
@@ -97,6 +97,22 @@ def test_replayed_tokens_write_only_the_window_group(state):
     padded = [PAD_SLOT_ID] * WINDOW + [4, 5, 6, 7]
     assert slots[0].tolist() == padded  # compressed KV keeps its cached rows
     assert slots[1].tolist() == list(range(8, 16))  # the window is rebuilt
+
+
+def test_replay_uses_current_groups_after_kv_cache_reinit(state):
+    # Profiling and serving can have different group orders even at the same size.
+    state.initialize_kv_cache(KV_CACHE_CONFIG, MagicMock())
+    _prepare(state, _batch([1], [1], idx_mapping=[0], is_prefilling=[False]))
+
+    serving = SimpleNamespace(kv_cache_groups=KV_CACHE_CONFIG.kv_cache_groups[::-1])
+    state.initialize_kv_cache(serving, MagicMock())
+    state.add_request(0, SimpleNamespace(replay_start=16))
+    batch = _batch([6], [22], idx_mapping=[0], is_prefilling=[True])
+    _, slots = _prepare(state, batch, serving)
+
+    # Rebuild SWA in group 0. Preserve only the cached prefix in group 1.
+    assert slots[0].tolist() == list(range(6))
+    assert slots[1].tolist() == [PAD_SLOT_ID] * WINDOW + [10, 11]
 
 
 def test_only_prefills_carry_a_replay_start(state):
