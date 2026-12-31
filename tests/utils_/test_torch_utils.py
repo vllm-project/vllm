@@ -138,12 +138,12 @@ def test_common_broadcastable_dtype(dtypes, expected_result):
 def _test_stream_thread(main_expected_stream: torch.cuda.Stream):
     import threading
 
-    child_stream = torch.cuda.Stream()
+    child_stream = current_platform.Stream()
     thread_stream_ready = threading.Event()
     thread_can_exit = threading.Event()
 
     def child_thread_func():
-        with torch.cuda.stream(child_stream):
+        with current_platform.stream(child_stream):
             thread_stream_ready.set()
             thread_can_exit.wait(timeout=10)
 
@@ -174,14 +174,15 @@ def _test_stream_thread(main_expected_stream: torch.cuda.Stream):
 
 
 def test_current_stream_multithread():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
+    if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+        pytest.skip("needs CUDA, ROCm or XPU")
 
     main_dedicated_stream = current_stream()
 
-    assert main_dedicated_stream.cuda_stream != 0, (
-        "ROCm/CUDA should create a dedicated stream, not use default stream (0x0)"
-    )
+    if current_platform.is_cuda_alike():
+        assert main_dedicated_stream.cuda_stream != 0, (
+            "ROCm/CUDA should create a dedicated stream, not use default stream (0x0)"
+        )
 
     main_stream_again = current_stream()
     assert main_stream_again == main_dedicated_stream, (
