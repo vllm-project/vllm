@@ -28,7 +28,7 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
     GenerateRequest, GenerationTask, Llm, LlmInfo, MmInputFormat, NotReady, PromptCacheUsage,
-    Result, WeightVersions,
+    PromptContext, Result, WeightVersions,
 };
 
 use vllm_proto as pb;
@@ -281,7 +281,7 @@ async fn generate_outputs_from_proto(
         logprobs.positions.remove(0);
     }
     let mut prompt = Some(Box::new(GeneratePromptInfo {
-        prompt_token_ids: prompt.token_ids.into(),
+        context: PromptContext::TokenIds(prompt.token_ids.into()),
         prompt_logprobs,
         prompt_token_id_logprobs: None,
     }));

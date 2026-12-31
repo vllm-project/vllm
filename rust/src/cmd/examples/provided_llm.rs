@@ -21,8 +21,9 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vllm_cmd::{ListenerArgs, ServerArgs, build_runtime, raise_nofile_limit, shutdown_signal};
 use vllm_llm::{
-    BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
-    GenerateRequest, GenerationTask, Llm, LlmInfo, MmInputFormat, NotReady, WeightVersions,
+    BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePrompt,
+    GeneratePromptInfo, GenerateRequest, GenerationTask, Llm, LlmInfo, MmInputFormat, NotReady,
+    PromptContext, WeightVersions,
 };
 use vllm_server::{LlmSource, ModelRegistry, Server, ServerConfig};
 use vllm_text::TextBackend as _;
@@ -144,6 +145,11 @@ impl Llm for ExampleLlm {
         request: GenerateRequest,
         n: NonZeroU32,
     ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
+        let GeneratePrompt::TokenIds(ids) = request.prompt else {
+            return Err(Error::Unsupported {
+                field: "prompt_embeds",
+            });
+        };
         // Reject what a caller would otherwise miss in the output.
         let params = &request.sampling_params;
         for (field, requested) in [
@@ -163,7 +169,7 @@ impl Llm for ExampleLlm {
             FinishReason::stop_eos()
         };
         let mut prompt_info = Some(Box::new(GeneratePromptInfo {
-            prompt_token_ids: request.prompt_token_ids.into(),
+            context: PromptContext::TokenIds(ids.into()),
             prompt_logprobs: None,
             prompt_token_id_logprobs: None,
         }));
