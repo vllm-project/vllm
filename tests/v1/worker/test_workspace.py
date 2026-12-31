@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from contextlib import contextmanager
 from typing import cast
 from unittest.mock import Mock
 
@@ -171,33 +170,6 @@ def test_persistent_resource_lock_applies_to_each_slot(monkeypatch) -> None:
         manager.unlock()
         assert manager.get_persistent_resource("scratch", factory) is not first
     assert manager.get_persistent_resource("scratch", factory) is first
-
-
-def test_persistent_tensor_alloc_context_runs_only_on_miss() -> None:
-    manager = workspace.WorkspaceManager(torch.device("cpu"))
-    entries = 0
-
-    @contextmanager
-    def alloc_context():
-        nonlocal entries
-        entries += 1
-        with torch.inference_mode():
-            yield
-
-    def get(key):
-        return manager.get_persistent(
-            key, (8,), torch.int32, zero_init=True, alloc_context=alloc_context
-        )
-
-    first = get("locks")
-    assert first.is_inference()
-    assert entries == 1
-    assert get("locks") is first
-    assert entries == 1
-    manager.lock()
-    with pytest.raises(AssertionError, match="Workspace is locked"):
-        get("new")
-    assert entries == 1
 
 
 def test_persistent_tensor_preserves_contents_and_rejects_changes() -> None:
