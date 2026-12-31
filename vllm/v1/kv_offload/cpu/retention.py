@@ -164,6 +164,8 @@ class RetentionLeases:
         Returns how many of them `MAX_LEASES` admits. The `missing` keys join the
         leases without a chunk to retain, up to the limit of `num_chunks`:
         `on_key_inserted` retains the ones that are stored while a lease is live.
+        A refresh that prunes all evicted keys and leaves a lease with no keys
+        drops it instead of keeping an empty entry.
         """
         if self._num_missing > self._num_chunks:
             # An evicted chunk leaves a missing key without passing the limit, so
@@ -199,6 +201,9 @@ class RetentionLeases:
                     continue
                 lease = self._leases[lease_id] = _Lease(keys, 0.0)
                 num_new += 1
+            elif not lease.keys and not keys:
+                del self._leases[lease_id]
+                continue
             else:
                 # A refresh also covers keys this turn added to the session.
                 added.update(keys - lease.keys)

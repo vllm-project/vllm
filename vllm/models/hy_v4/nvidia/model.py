@@ -231,13 +231,13 @@ class HYV4DecoderLayer(nn.Module):
         if sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        hidden_states = self._deferred_reduce(hidden_states, sequence_parallel)
+        hidden_states = self._deferred_reduce_attn(hidden_states, sequence_parallel)
         residual, hidden_states, post_gates = self.ihc_mlp_boundary(
             residual, hidden_states, post_gates
         )
         if sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-        hidden_states = self._deferred_reduce(
+        hidden_states = self._deferred_reduce_mlp(
             self.mlp(hidden_states), sequence_parallel
         )
         return IHCCarry(hidden_states, residual, post_gates)
@@ -251,6 +251,16 @@ class HYV4DecoderLayer(nn.Module):
         if sequence_parallel:
             return sp_reduce_scatter(hidden_states)
         return tensor_model_parallel_all_reduce(hidden_states)
+
+    def _deferred_reduce_attn(
+        self, hidden_states: torch.Tensor, sequence_parallel: bool
+    ) -> torch.Tensor:
+        return self._deferred_reduce(hidden_states, sequence_parallel)
+
+    def _deferred_reduce_mlp(
+        self, hidden_states: torch.Tensor, sequence_parallel: bool
+    ) -> torch.Tensor:
+        return self._deferred_reduce(hidden_states, sequence_parallel)
 
     def forward(
         self,
@@ -304,7 +314,9 @@ class HYV4DecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
         )
-        hidden_states = self._deferred_reduce(hidden_states, use_ihc_sequence_parallel)
+        hidden_states = self._deferred_reduce_attn(
+            hidden_states, use_ihc_sequence_parallel
+        )
         hidden_states = self.hc_attn_layer.post(hidden_states, residual, post_gates)
 
         hidden_states = self.hc_mlp_layer.prepare_input(hidden_states)
@@ -313,7 +325,9 @@ class HYV4DecoderLayer(nn.Module):
         if use_ihc_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         hidden_states = self.mlp(hidden_states)
-        hidden_states = self._deferred_reduce(hidden_states, use_ihc_sequence_parallel)
+        hidden_states = self._deferred_reduce_mlp(
+            hidden_states, use_ihc_sequence_parallel
+        )
         hidden_states = self.hc_mlp_layer.post(hidden_states, residual, post_gates)
 
         # Under iHC the residual is carried inside hidden_states.
