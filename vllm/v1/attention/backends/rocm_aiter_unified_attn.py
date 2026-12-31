@@ -32,7 +32,6 @@ from vllm.v1.attention.backends.utils import set_triton_ptr_range
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
-    KVQuantMode,
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
@@ -390,7 +389,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 reshape_and_cache_shuffle_triton,
             )
 
-            if get_kv_quant_mode(self.kv_cache_dtype) == KVQuantMode.FP8_PER_TENSOR:
+            if get_kv_quant_mode(self.kv_cache_dtype).is_fp8_per_tensor:
                 key_cache = key_cache.view(self.fp8_dtype)
                 value_cache = value_cache.view(self.fp8_dtype)
             _dummy = torch.empty(1, dtype=torch.float32, device=key.device)

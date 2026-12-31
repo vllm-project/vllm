@@ -484,15 +484,14 @@ class FlashAttentionBackend(AttentionBackend):
             if vllm_config is None or vllm_config.model_config is None:
                 return None
             head_size = vllm_config.model_config.get_head_size()
-            uses_fp8_kv = (
-                get_kv_quant_mode(vllm_config.cache_config.cache_dtype)
-                == KVQuantMode.FP8_PER_TENSOR
-            )
+            uses_fp8_kv = get_kv_quant_mode(
+                vllm_config.cache_config.cache_dtype
+            ).is_fp8_per_tensor
         else:
             if not isinstance(kv_cache_spec, AttentionSpec):
                 return None
             head_size = kv_cache_spec.head_size
-            uses_fp8_kv = kv_cache_spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            uses_fp8_kv = kv_cache_spec.kv_quant_mode.is_fp8_per_tensor
 
         if (
             current_platform.is_device_capability_family(90)
@@ -895,9 +894,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 get_flash_attn_version(
                     head_size=self.headdim,
                     head_size_v=getattr(kv_cache_spec, "head_size_v", None),
-                    fp8_kv_cache=(
-                        kv_cache_spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
-                    ),
+                    fp8_kv_cache=kv_cache_spec.kv_quant_mode.is_fp8_per_tensor,
                 )
             }
         # FA3 layers need the AOT scheduler metadata under full CUDA graphs.
@@ -1334,7 +1331,7 @@ class FlashAttentionImpl(AttentionImpl):
             head_size=head_size,
             has_sinks=sinks is not None,
             requires_softcap=bool(self.logits_soft_cap),
-            fp8_kv_cache=self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR,
+            fp8_kv_cache=self.kv_quant_mode.is_fp8_per_tensor,
         )
         logger.info_once(
             "Using FlashAttention version %s",
@@ -1373,7 +1370,7 @@ class FlashAttentionImpl(AttentionImpl):
             self.vllm_flash_attn_version == 4
             and current_platform.is_device_capability_family(90)
             and head_size == 512
-            and self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            and self.kv_quant_mode.is_fp8_per_tensor
         )
         self.supports_quant_query_input = flash_attn_supports_quant_query_input() and (
             not uses_sm90_fa4_fp8_kv_dequant

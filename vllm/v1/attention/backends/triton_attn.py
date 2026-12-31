@@ -691,7 +691,7 @@ class TritonAttentionImpl(AttentionImpl):
             q_descale = (
                 layer._q_scale
                 if (
-                    self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+                    self._kv_quant_mode.is_fp8_per_tensor
                     and query.dtype == self.fp8_dtype
                 )
                 else None

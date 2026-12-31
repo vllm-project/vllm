@@ -52,7 +52,7 @@ class KVQuantMode(IntEnum):
     """
 
     NONE = 0
-    FP8_PER_TENSOR = 1  # per-tensor scales (current fp8 path)
+    FP8_PER_TENSOR = 1  # per-tensor scales (fp8 / fp8_e4m3)
     INT8_PER_TOKEN_HEAD = 2  # per-token-head dynamic scales for int8
     FP8_PER_TOKEN_HEAD = 3  # per-token-head dynamic scales for fp8
     INT4_PER_TOKEN_HEAD = 4  # packed 2×int4/byte, RHT + asymmetric zp
@@ -70,10 +70,27 @@ class KVQuantMode(IntEnum):
     OCTAVE_K3V3_COMPACT = 14
 
     # Backend self-manages kernel dispatch. Reads as quantized but matches no
-    # generic kernel mode (is_per_token_head / is_nvfp4 / is_turboquant all
-    # False). Registered handlers return this when they own kernel selection
-    # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
+    # generic kernel mode (is_fp8_per_tensor / is_per_token_head / is_nvfp4 /
+    # is_turboquant all False). Registered handlers return this when they own
+    # kernel selection rather than reusing an upstream kernel path. See
+    # KVCacheDTypeHandler.
     CUSTOM = 15
+
+    # Built-in encoding-specific modes (appended after 0..15 to preserve
+    # existing numeric values).
+    FP8_E5M2 = 16  # per-tensor scales (fp8_e5m2)
+    FP8_INC = 17  # per-tensor scales (fp8_inc, HPU)
+    FP8_DS_MLA = 18  # opaque-bytes FP8 DS-MLA layouts (block-scaled)
+    NVFP4_4OVER6 = 19  # packed fp4 data + fp8 block scales (4/6 search)
+
+    @property
+    def is_fp8_per_tensor(self) -> bool:
+        """True for any per-tensor FP8 quantization mode."""
+        return self in (
+            KVQuantMode.FP8_PER_TENSOR,
+            KVQuantMode.FP8_E5M2,
+            KVQuantMode.FP8_INC,
+        )
 
     @property
     def is_per_token_head(self) -> bool:
@@ -86,8 +103,8 @@ class KVQuantMode(IntEnum):
 
     @property
     def is_nvfp4(self) -> bool:
-        """True for NVFP4 packed quantization mode."""
-        return self == KVQuantMode.NVFP4
+        """True for NVFP4 packed quantization modes."""
+        return self in (KVQuantMode.NVFP4, KVQuantMode.NVFP4_4OVER6)
 
     @property
     def is_octave(self) -> bool:
@@ -132,6 +149,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         # Page size is keyed on cache_dtype_str in the MLA specs, not
         # nvfp4_kv_cache_full_dim.
         return KVQuantMode.NVFP4_DS_MLA
+    if kv_cache_dtype == "nvfp4_4over6":
+        return KVQuantMode.NVFP4_4OVER6
     if kv_cache_dtype.startswith("nvfp4"):
         return KVQuantMode.NVFP4
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("turboquant_"):
@@ -140,6 +159,12 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode[kv_cache_dtype.upper()]
     if kv_cache_dtype == "ultraquant_4bit":
         return KVQuantMode.ULTRAQUANT_4BIT
+    if kv_cache_dtype == "fp8_e5m2":
+        return KVQuantMode.FP8_E5M2
+    if kv_cache_dtype == "fp8_inc":
+        return KVQuantMode.FP8_INC
+    if kv_cache_dtype == "fp8_ds_mla":
+        return KVQuantMode.FP8_DS_MLA
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"):
         return KVQuantMode.FP8_PER_TENSOR
     return KVQuantMode.NONE

@@ -89,10 +89,12 @@ def _get_fp8_dtype(spec: KVCacheSpec, cache_dtype: str) -> torch.dtype | None:
     if (
         not isinstance(spec, AttentionSpec)
         or spec.dtype != torch.uint8
-        or spec.kv_quant_mode != KVQuantMode.FP8_PER_TENSOR
+        or not spec.kv_quant_mode.is_fp8_per_tensor
         or spec.state_content_bytes is not None
     ):
         return None
+    if spec.kv_quant_mode == KVQuantMode.FP8_E5M2:
+        return torch.float8_e5m2
     cache_dtype = getattr(spec, "cache_dtype_str", None) or cache_dtype
     if cache_dtype in ("fp8", "fp8_e4m3"):
         return current_platform.fp8_dtype()

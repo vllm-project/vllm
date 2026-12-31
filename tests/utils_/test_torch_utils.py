@@ -65,7 +65,8 @@ def test_nvfp4_4over6_cache_dtype() -> None:
     assert cache_config.cache_dtype == "nvfp4_4over6"
     assert get_kv_cache_torch_dtype(cache_config.cache_dtype) == torch.uint8
     assert is_quantized_kv_cache(cache_config.cache_dtype)
-    assert get_kv_quant_mode(cache_config.cache_dtype) == KVQuantMode.NVFP4
+    assert get_kv_quant_mode(cache_config.cache_dtype) == KVQuantMode.NVFP4_4OVER6
+    assert get_kv_quant_mode(cache_config.cache_dtype).is_nvfp4
 
 
 def test_set_default_torch_dtype_restores_dtype_after_exception() -> None:
