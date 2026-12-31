@@ -19,13 +19,17 @@ A package is covered when some test module under `tests/` declares it:
         package = "vllm/models/deepseek_v41/amd/mono"
 
 The declaration is read statically, so nothing here imports torch or the
-contract. A module-level `PACKAGE = "..."` constant is resolved; anything that
-does not resolve to a string, `None` included, declares nothing.
+contract. A module-level `PACKAGE = "..."` constant is resolved, annotated or
+not; anything that does not resolve to a string, `None` included, declares
+nothing.
 
-The reading is deliberately trusting rather than adversarial: it can credit a
-declaration that never actually runs, but it never rejects legitimate code,
-which is the side a blocking check must err on (the opposite choice cost
-#75707 2482 lines and still produced false rejections).
+The reading is deliberately trusting rather than adversarial: it credits a
+declaration it can see without proving pytest will run it, which is the side a
+blocking check should err on (the opposite choice cost #75707 2482 lines and
+still produced false rejections). The forms it cannot see are narrow, and the
+failure names them, so an adapter that spells its base differently or imports
+the constant from elsewhere reaches its author as a message rather than as a
+silent miss.
 
 Packages that predate the contract are listed in
 `.buildkite/decode_numerics_allowlist.txt` so the check starts clean, and
@@ -193,22 +197,36 @@ def _names_contract(node: ast.ClassDef) -> bool:
 
 
 def _module_constants(tree: ast.Module) -> dict[str, str]:
-    """Module-level `NAME = "..."` string constants, last assignment winning.
+    """Module-level `NAME = "..."` string constants, last binding winning.
 
     A real adapter names its package once and reuses it, so resolving these
     saves asking anyone to inline a literal they already have a constant for.
+    An annotated `NAME: str = "..."` reads the same way. Rebinding to anything
+    that is not a string drops the name rather than leaving the old value
+    behind, so the last binding is the one that counts, as it would at runtime.
     """
     constants: dict[str, str] = {}
     for stmt in tree.body:
-        if not isinstance(stmt, ast.Assign):
+        if isinstance(stmt, ast.Assign):
+            targets: list[ast.expr] = list(stmt.targets)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets = [stmt.target]
+        else:
             continue
-        if not isinstance(stmt.value, ast.Constant) or not isinstance(
-            stmt.value.value, str
-        ):
-            continue
-        for target in stmt.targets:
-            if isinstance(target, ast.Name):
-                constants[target.id] = stmt.value.value
+
+        value = stmt.value
+        text = (
+            value.value
+            if isinstance(value, ast.Constant) and isinstance(value.value, str)
+            else None
+        )
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if text is None:
+                constants.pop(target.id, None)
+            else:
+                constants[target.id] = text
     return constants
 
 
@@ -384,6 +402,15 @@ def run_check() -> int:
         print(
             f"error: {package} has no {BASE_CLASS} adapter: add a numerics "
             f"test for it, see {GUIDE_PATH}"
+        )
+    if pending:
+        print(
+            f'note: a declaration is read as `{DECLARATION_ATTR} = "<package>"`, '
+            "or a module-level string constant, in the body of a class whose "
+            f"base is spelled `{BASE_CLASS}`. An adapter that already exists "
+            "but names its package another way (an aliased base, an imported "
+            "constant, the name set on a shared base class) is not read, and "
+            "has to use one of these forms to count."
         )
     print(
         f"note: {len(covered & enforced)} of {len(enforced)} "

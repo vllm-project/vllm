@@ -247,6 +247,45 @@ def test_a_module_constant_declaration_covers_its_package(fake_repo):
     assert _covered() == {"vllm/models/deepseek_v41/amd/mono"}
 
 
+def test_an_annotated_module_constant_declaration_covers_its_package(fake_repo):
+    # `PACKAGE: str = "..."` is the same declaration with a type on it, and
+    # reading one but not the other would fail an adapter that already exists.
+    _write(fake_repo, "vllm/models/deepseek_v41/amd/mono/__init__.py")
+    _write(
+        fake_repo,
+        "tests/models/deepseek_v41/test_numerics.py",
+        _source("""
+            PACKAGE: str = "vllm/models/deepseek_v41/amd/mono"
+
+
+            class TestNumerics(DecodeNumerics):
+                package = PACKAGE
+        """),
+    )
+
+    assert _covered() == {"vllm/models/deepseek_v41/amd/mono"}
+
+
+def test_a_module_constant_rebound_to_a_non_string_declares_nothing(fake_repo):
+    # Last binding wins, as it would at runtime. Keeping the earlier string
+    # would credit a package whose adapter opted out one line later.
+    _write(fake_repo, "vllm/models/deepseek_v41/amd/mono/__init__.py")
+    _write(
+        fake_repo,
+        "tests/models/deepseek_v41/test_numerics.py",
+        _source("""
+            PACKAGE = "vllm/models/deepseek_v41/amd/mono"
+            PACKAGE = None
+
+
+            class TestNumerics(DecodeNumerics):
+                package = PACKAGE
+        """),
+    )
+
+    assert _covered() == set()
+
+
 def test_a_class_not_named_test_still_counts(fake_repo):
     # A multi-GPU decode builds its suite inside a worker, so the class that
     # declares the package is deliberately not named `Test...`.
@@ -677,9 +716,17 @@ def test_no_package_contains_another():
 
 @needs_the_source_tree
 def test_the_walk_ignores_the_test_tree_mirrors():
-    for mirror in TEST_TREE_MIRRORS:
-        assert (REPO_ROOT / mirror / "__init__.py").is_file(), (
-            f"{mirror} is gone, so this test no longer proves anything"
-        )
+    # Any one of these may be moved or renamed by a PR that has nothing to do
+    # with this check, and that must not turn the step red. One surviving
+    # mirror is enough for the assertion below to still mean something.
+    present = [
+        mirror
+        for mirror in TEST_TREE_MIRRORS
+        if (REPO_ROOT / mirror / "__init__.py").is_file()
+    ]
 
+    assert present, (
+        f"none of {list(TEST_TREE_MIRRORS)} is left, so this test no longer "
+        "proves anything. Name a test-tree package that still exists."
+    )
     assert not [p for p in _packages() if p.startswith("tests/")]

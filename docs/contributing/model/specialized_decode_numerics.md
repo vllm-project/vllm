@@ -36,18 +36,21 @@ Import `widths` and `max_width` from the kernel rather than copying the numbers,
 
 ### The declaration
 
-`declare` is the part that carries the argument. Every helper in `bounds` takes a `Bounded` and returns a `Bounded`, carrying the float64 value and the accumulated error bound together:
+`declare` is the part that carries the argument. A `Bounded` carries the float64 value and the accumulated error bound together: `Bounded.exact` and `Bounded.stored` start the chain from a tensor, and every helper in `bounds` takes a `Bounded` and returns one.
 
 ```python
 from tests.models.common.specialized_decode import bounds as B
+from tests.models.common.specialized_decode import reference as R
 
 def declare(self, inputs: FFNInputs) -> B.Bounded:
-    x = B.stored(inputs.hidden.double(), relative=2**-8)  # arrives already bf16
-    w = B.exact(inputs.weight.double())                   # arrives bit-exact
-    h = B.dot(x, w, depth=inputs.k)                       # one MFMA, K terms deep
+    x = B.Bounded.stored(inputs.hidden, R.bf16_rne)  # arrives already bf16
+    w = B.Bounded.exact(inputs.weight)               # arrives bit-exact
+    h = B.dot(x, w, depth=inputs.k)                  # one MFMA, K terms deep
     h = B.rms_norm(h, eps=1e-6)
-    return B.rounded(h, relative=2**-8)                   # stored back to bf16
+    return B.rounded(h, relative=2**-8)              # stored back to bf16
 ```
+
+`stored` takes the rounding rule from `reference` rather than a tolerance, because the rounding is emulated: the reference holds the rounded value, so arriving in bf16 costs no error at all. `rounded` is the other direction, a result stored back out, and that one does widen the bound.
 
 `depth` is what keeps the bound honest: a reduction over K terms can be off by roughly K times the per-step roundoff, so understating it fails loudly rather than buying slack. Overstating it buys slack silently, which is why the second test below exists.
 
@@ -58,7 +61,7 @@ from tests.models.common.specialized_decode import numerics as N
 
 PACKAGE = "vllm/models/<model>/amd/mono"
 
-class MyDecodeNumerics(N.DecodeNumerics):
+class TestMyDecodeNumerics(N.DecodeNumerics):
     package = PACKAGE
     widths = MERGE_WIDTHS
     max_width = MAX_TOKENS
@@ -68,7 +71,11 @@ class MyDecodeNumerics(N.DecodeNumerics):
         return MyDecodeSpec(...)
 ```
 
-`package` is what CI reads to decide your decode is covered. It is matched statically, without importing the file, so it has to be a string literal or a module-level string constant. Put the file at `tests/models/<model>/amd/mono/test_decode_numerics.py`.
+Name the class `Test...`, or pytest will not collect it and none of the four tests below will ever run. The CI check reads the declaration without importing the file, so it cannot tell a collected class from an uncollected one: a name pytest skips still turns the coverage step green, which is the one way to end up with a green step and no tests at all.
+
+The exception is a decode that needs more than one GPU. Its suite cannot be collected in the test process, so it is built inside the spawned workers and the declaring class is deliberately not named `Test...`. The check reads it the same way, which means nothing is checking that the workers really run it: if you take this route, make the entry point that spawns them a collected test of its own.
+
+`package` is what CI reads to decide your decode is covered. It has to be a string literal or a module-level string constant, since it is matched statically. Naming it on a shared base class, or deriving from a base spelled anything other than `DecodeNumerics`, is not read. Put the file at `tests/models/<model>/amd/mono/test_decode_numerics.py`.
 
 ## What you get
 
