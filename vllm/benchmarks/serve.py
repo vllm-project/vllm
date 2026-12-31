@@ -1077,6 +1077,7 @@ async def benchmark(
                 [random.choice(lora_modules_list) for _ in range(len(input_requests))]
             )
 
+    should_stop_profile = False
     if profile:
         print("Starting profiler...")
         profile_output = await async_request_profile(
@@ -1084,6 +1085,8 @@ async def benchmark(
             session,
             extra_headers=extra_headers,
         )
+        # A 409 means another session is active. A 502 can mean a partial start.
+        should_stop_profile = profile_output.status_code != 409
         if profile_output.success:
             print("Profiler started")
 
@@ -1642,7 +1645,7 @@ async def benchmark(
 
     print("=" * 50)
 
-    if profile:
+    if should_stop_profile:
         print("Stopping profiler...")
         profile_output = await async_request_profile(
             base_url + "/stop_profile",
