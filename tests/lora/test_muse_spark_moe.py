@@ -189,6 +189,7 @@ def test_expert_lora_matches_merged_weights(
         dtype="bfloat16",
         tensor_parallel_size=tp_size,
         enable_expert_parallel=use_ep,
+        moe_backend="marlin" if nvfp4 else "auto",
         language_model_only=True,
         skip_tokenizer_init=True,
         enforce_eager=True,
