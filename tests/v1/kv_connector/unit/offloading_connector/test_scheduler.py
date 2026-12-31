@@ -9989,6 +9989,8 @@ def test_offload_swa_decode_window_skips_reused_pages(reuse_while_running: bool)
         (False, False, 64, 10),
         (False, True, 64, 10),
         # Block 2 is a full block of the prompt, but the prompt stores no window.
+        (False, False, 0, 13),
+        (True, False, 0, 13),
         (False, False, 64, 13),
     ],
 )
