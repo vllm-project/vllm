@@ -45,8 +45,6 @@ class DecodeConfig:
             reasons.append("requires an FP8 KV cache")
         if cc.block_size != 128:
             reasons.append("requires KV cache block size 128")
-        if cc.kv_offloading_size is not None:
-            reasons.append("does not support KV cache offloading")
 
         index_dtype = config.attention_config.resolve_indexer_kv_dtype("bf16")
         if index_dtype != "fp8":
@@ -62,6 +60,13 @@ class DecodeConfig:
             connector_cls = KVConnectorFactory.get_connector_class(transfer)
             if not connector_cls.only_restores_canonical_kv(transfer):
                 reasons.append("does not support a KV connector with noncanonical KV")
+        from vllm.distributed.kv_transfer.kv_connector.utils import (
+            unsupported_kv_connector_for_fused_decode,
+        )
+
+        connector_reason = unsupported_kv_connector_for_fused_decode(config)
+        if connector_reason is not None:
+            reasons.append(connector_reason)
         speculative = config.speculative_config
         if speculative is not None and speculative.method != "eagle3":
             reasons.append("supports only EAGLE3 speculative decoding")

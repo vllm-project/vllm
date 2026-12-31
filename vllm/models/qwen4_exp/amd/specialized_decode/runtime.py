@@ -83,6 +83,9 @@ def gdn_groups(layer_types: list[str], ple_layers: set[int]) -> list[list[int]]:
 
 def unsupported(vllm_config: VllmConfig) -> list[str]:
     """Why `--monokernel` cannot serve this deployment (empty: it can)."""
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
     from vllm.platforms import current_platform
 
     from .mono import config as C
@@ -152,6 +155,9 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         reasons.append(f"GDN output gate {getattr(t, 'output_gate_type', None)}")
     if mc.dtype != torch.bfloat16:
         reasons.append(f"model dtype {mc.dtype}")
+    connector_reason = unsupported_kv_connector_for_fused_decode(vllm_config)
+    if connector_reason is not None:
+        reasons.append(connector_reason)
     return reasons
 
 

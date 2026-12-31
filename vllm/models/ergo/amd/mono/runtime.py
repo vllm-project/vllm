@@ -114,6 +114,9 @@ def config_refusals(vllm_config) -> list[str]:
     """Why this deployment cannot run the launch (every reason). `amd/` is
     imported on ROCm only (`vllm/models/ergo/__init__.py`)."""
     from vllm.config.quantization import user_activation_override
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
 
     from . import layout as L
 
@@ -177,6 +180,8 @@ def config_refusals(vllm_config) -> list[str]:
         # the launch keeps weights it derives once after loading (the MXFP8
         # shared expert, TP-sharded experts); an update would leave them stale
         reasons.append("no weight transfer (weights are not updatable)")
+    if reason := unsupported_kv_connector_for_fused_decode(vllm_config):
+        reasons.append(reason)
     return reasons
 
 

@@ -23,6 +23,7 @@ from vllm.config import (
     AttentionConfig,
     CacheConfig,
     CUDAGraphMode,
+    KVTransferConfig,
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
@@ -30,6 +31,9 @@ from vllm.config import (
     VllmConfig,
     WeightTransferConfig,
     set_current_vllm_config,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
+    ExampleConnector,
 )
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
@@ -366,6 +370,38 @@ def test_deployment_guard_accepts_only_tep8_with_dspark(checkpoints) -> None:
         "weight transfer on",
         "kv_cache_dtype=fp8_e5m2 (kernel: bf16, fp8_e4m3)",
     ]
+
+
+@pytest.mark.parametrize(
+    ("connector", "expected_reason"),
+    [
+        ("NixlConnector", "KV connector with noncanonical KV"),
+        ("OffloadingConnector", "KV connector with noncanonical KV"),
+        ("SimpleCPUOffloadConnector", "KV connector with noncanonical KV"),
+        ("UMBPStoreConnector", None),
+        (
+            ExampleConnector.__name__,
+            (
+                "KV connector ExampleConnector requires wait_for_layer_load and "
+                "save_kv_layer, which fused decode paths do not call"
+            ),
+        ),
+    ],
+)
+def test_deployment_guard_uses_kv_connector_capability(
+    checkpoints, connector, expected_reason
+) -> None:
+    tiny, dspark = checkpoints / "tiny", checkpoints / "dspark"
+    cfg = _vllm_config(tiny, dspark, tp=8)
+    cfg.kv_transfer_config = KVTransferConfig(
+        kv_connector=connector,
+        kv_role="kv_consumer",
+        kv_connector_module_path=(
+            __name__ if connector == ExampleConnector.__name__ else None
+        ),
+    )
+    reasons = deployment_refusals(cfg, 3, 8, _moe_parallel())
+    assert reasons == ([] if expected_reason is None else [expected_reason])
 
 
 # ------------------------------------------------- the tiny model on one GPU

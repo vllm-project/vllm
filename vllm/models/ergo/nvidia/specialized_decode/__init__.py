@@ -41,36 +41,6 @@ class DecodeConfig:
         return counts
 
 
-# KV connectors whose per-layer hooks on the attention op are no-ops: they
-# transfer whole steps outside the model forward.
-STEP_LEVEL_KV_CONNECTORS = (
-    "NixlConnector",
-    "NixlPullConnector",
-    "NixlPushConnector",
-    "MooncakeStoreConnector",
-    "DecodeBenchConnector",
-)
-
-
-def per_layer_kv_transfer(vllm_config) -> bool:
-    """Whether a KV connector may need the attention op's per-layer hooks,
-    which a path that bypasses the op would skip. Only connectors known to be
-    step-level (alone or combined) are exempt."""
-    kv = vllm_config.kv_transfer_config
-    if kv is None or not kv.is_kv_transfer_instance:
-        return False
-    connectors = [(kv.kv_connector, kv.kv_connector_module_path)]
-    if connectors == [("MultiConnector", None)]:
-        children = kv.kv_connector_extra_config.get("connectors", [])
-        connectors = [
-            (c.get("kv_connector"), c.get("kv_connector_module_path")) for c in children
-        ] or connectors
-    # A class from an external module may share a built-in connector's name.
-    return any(
-        module or name not in STEP_LEVEL_KV_CONNECTORS for name, module in connectors
-    )
-
-
 def decode_backend(vllm_config) -> str:
     """The requested `decode_backend` (`additional_config`), "auto" if unset."""
     extra = vllm_config.additional_config
@@ -127,6 +97,9 @@ def unsupported(vllm_config) -> str | None:
 
     from vllm import envs
     from vllm.config import CUDAGraphMode
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
     from vllm.platforms import current_platform
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
@@ -170,8 +143,6 @@ def unsupported(vllm_config) -> str | None:
             spec is not None and spec.enable_adaptive_verification,
             "adaptive verification",
         ),
-        # Some connectors work in hooks on the attention op, which the loop bypasses.
-        (per_layer_kv_transfer(vllm_config), "KV connector with per-layer work"),
         # The routing bypasses the router's routed-experts capture.
         (
             vllm_config.aux_output_config.enable_return_routed_experts,
@@ -179,4 +150,5 @@ def unsupported(vllm_config) -> str | None:
         ),
         (envs.VLLM_BATCH_INVARIANT, "batch-invariant mode"),
     )
-    return next((reason for failed, reason in checks if failed), None)
+    reason = next((reason for failed, reason in checks if failed), None)
+    return reason or unsupported_kv_connector_for_fused_decode(vllm_config)

@@ -87,6 +87,9 @@ def _unsupported_deployment(vllm_config) -> list[str]:
     import torch
 
     from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
     from vllm.utils.import_utils import has_cutedsl
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
@@ -141,4 +144,8 @@ def _unsupported_deployment(vllm_config) -> list[str]:
             "online quantization (--quantization-config)",
         ),
     )
-    return [reason for failed, reason in checks if failed]
+    reasons = [reason for failed, reason in checks if failed]
+    connector_reason = unsupported_kv_connector_for_fused_decode(vllm_config)
+    if connector_reason is not None:
+        reasons.append(connector_reason)
+    return reasons

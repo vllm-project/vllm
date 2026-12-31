@@ -870,6 +870,7 @@ def _config(monokernel=True, cache_dtype="auto", **parallel):
         parallel_config=SimpleNamespace(**parallel),
         kernel_config=SimpleNamespace(monokernel=monokernel),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        kv_transfer_config=None,
     )
 
 
