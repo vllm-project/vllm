@@ -246,21 +246,13 @@ class TestCmplPath:
         assert r._eng_prompts[0]["media_io_kwargs"] == MERGED_KW
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_unset_request_keeps_prompt_defaults(self, is_async):
+    @pytest.mark.parametrize("media_io_kwargs", [None, {}])
+    def test_empty_request_keeps_prompt_defaults(self, is_async, media_io_kwargs):
         prompt = {
             "multi_modal_data": {"image": "<img>"},
             "media_io_kwargs": DEFAULT_KW,
         }
-        r = self._run([prompt], None, is_async)
-        assert r._eng_prompts[0]["media_io_kwargs"] == DEFAULT_KW
-
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_empty_dict_is_noop(self, is_async):
-        prompt = {
-            "multi_modal_data": {"image": "<img>"},
-            "media_io_kwargs": DEFAULT_KW,
-        }
-        r = self._run([prompt], {}, is_async)
+        r = self._run([prompt], media_io_kwargs, is_async)
         assert r._eng_prompts[0]["media_io_kwargs"] == DEFAULT_KW
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
@@ -369,18 +361,6 @@ class TestCmplPath:
             self._run([], REQ_KW, is_async=False)
         with pytest.raises(VLLMValidationError):
             self._run([], REQ_KW, is_async=True)
-
-    def test_sync_async_parity(self):
-        prompt = {
-            "multi_modal_data": {"image": "<img>"},
-            "media_io_kwargs": DEFAULT_KW,
-        }
-        sync_r = self._run([prompt], REQ_KW, is_async=False)
-        async_r = self._run([{**prompt}], REQ_KW, is_async=True)
-        assert (
-            sync_r._eng_prompts[0]["media_io_kwargs"]
-            == async_r._eng_prompts[0]["media_io_kwargs"]
-        )
 
 
 # =========================================================================

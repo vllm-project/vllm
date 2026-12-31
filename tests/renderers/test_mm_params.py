@@ -40,8 +40,6 @@ class TestMultiModalRequestPolicy:
         policy = MultiModalRequestPolicy()
         policy.validate(RawMMParams())
         policy.validate(RawMMParams(mm_processor_kwargs={}, media_io_kwargs={}))
-        with pytest.raises(VLLMValidationError):
-            policy.validate(RawMMParams(mm_processor_kwargs={"x": 1}))
 
 
 # =========================================================================

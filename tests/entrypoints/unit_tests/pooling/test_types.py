@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from vllm import PoolingParams
 from vllm.entrypoints.pooling.base.protocol import (
     EmbeddingTokenizeParamsMixin,
     FixedMaxLenTokenizeParamsMixin,
@@ -47,12 +48,6 @@ class _OnlineEmbeddingRequest(PoolingBasicRequestMixin, EmbeddingTokenizeParamsM
 
 def _make_tokenize_params(**overrides: Any) -> _DummyTokenizeParams:
     return _DummyTokenizeParams(**overrides)
-
-
-def _make_pooling_params(extra_kwargs: dict[str, Any] | None = None) -> MagicMock:
-    pp = MagicMock(name="PoolingParams")
-    pp.extra_kwargs = extra_kwargs
-    return pp
 
 
 def _make_model_config(
@@ -264,7 +259,10 @@ class TestOnlineBuildPromptExtras:
 
 
 class TestOfflineBuildPromptExtras:
-    """Offline (`OfflineInputsContext.build_prompt_extras`) precedence tests."""
+    """Only omitted context fields fall back to pooling parameter extras."""
+
+    MEDIA = {"image": {"from_params": "yes"}}
+    PROCESSOR = {"from_params": 1}
 
     def test_empty_inputs_returns_empty_without_key_error(self):
         ctx = _make_offline_context()
@@ -273,7 +271,7 @@ class TestOfflineBuildPromptExtras:
         assert result == {}
 
     def test_context_fields_override_pooling_params_extra_kwargs(self):
-        params = _make_pooling_params(
+        params = PoolingParams(
             extra_kwargs={
                 "cache_salt": "from-params",
                 "mm_processor_kwargs": {"from_params": True},
@@ -294,26 +292,38 @@ class TestOfflineBuildPromptExtras:
             media_io_kwargs={"image": {"source": "context"}},
         )
 
-    def test_none_context_fields_fall_back_to_extra_kwargs(self):
-        params = _make_pooling_params(
+    @pytest.mark.parametrize(
+        ("media", "processor", "expected_media", "expected_processor"),
+        [
+            (None, None, MEDIA, PROCESSOR),
+            ({}, None, {}, PROCESSOR),
+            (None, {}, MEDIA, {}),
+            ({}, {}, {}, {}),
+        ],
+        ids=["inherit-both", "clear-media", "clear-processor", "clear-both"],
+    )
+    def test_only_none_fields_inherit_extra_kwargs(
+        self, media, processor, expected_media, expected_processor
+    ):
+        params = PoolingParams(
             extra_kwargs={
                 "cache_salt": "from-params",
-                "mm_processor_kwargs": {"from_params": 1},
-                "media_io_kwargs": {"image": {"from_params": "yes"}},
+                "mm_processor_kwargs": self.PROCESSOR,
+                "media_io_kwargs": self.MEDIA,
             }
         )
         ctx = _make_offline_context(
             cache_salt=None,
-            mm_processor_kwargs=None,
-            media_io_kwargs=None,
+            mm_processor_kwargs=processor,
+            media_io_kwargs=media,
         )
 
         result = _call_offline_build_prompt_extras(ctx, params=params)
 
         assert result == {"cache_salt": "from-params"}
         assert ctx.build_mm_params(params) == RawMMParams(
-            mm_processor_kwargs={"from_params": 1},
-            media_io_kwargs={"image": {"from_params": "yes"}},
+            mm_processor_kwargs=expected_processor,
+            media_io_kwargs=expected_media,
         )
 
 

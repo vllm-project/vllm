@@ -41,13 +41,9 @@ from vllm.entrypoints.pooling.scoring.protocol import (
 from vllm.entrypoints.pooling.scoring.serving import ServingScores
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
-    ScoreData,
     ScoringData,
 )
-from vllm.entrypoints.pooling.scoring.utils import (
-    compress_token_type_ids,
-    score_data_to_prompts,
-)
+from vllm.entrypoints.pooling.scoring.utils import compress_token_type_ids
 from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
@@ -58,7 +54,6 @@ from vllm.entrypoints.pooling.types import (
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.jina_vl import JinaVLForSequenceClassification
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
 from vllm.renderers import MMParams, RawMMParams, TokenizeParams
@@ -693,6 +688,19 @@ def test_string_scoring_templates_keep_model_placeholders(
     assert prompt == "a<|vision_start|><|image_pad|><|vision_end|>"
 
 
+def _make_online_bi_encoder_context(request: ScoreDataRequest):
+    return PoolingServeContext(
+        request=request,
+        raw_mm_params=RawMMParams.from_request(request),
+        model_name="model",
+        request_id="request-0",
+        pooling_params=request.to_pooling_params("embed"),
+        lora_request=None,
+        priorities=None,
+        prompt_extras=request.build_prompt_extras(),
+    )
+
+
 @pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
 def test_scoring_reuses_renderer_mm_processor(
     multimodal_reranker_processor, monkeypatch
@@ -724,18 +732,7 @@ def test_scoring_reuses_renderer_mm_processor(
         )
     )
     request = ScoreDataRequest(data_1={"content": [image]}, data_2={"content": [image]})
-    bi_encoder.get_request_factory_online(
-        PoolingServeContext(
-            request=request,
-            raw_mm_params=RawMMParams.from_request(request),
-            model_name="model",
-            request_id="request-0",
-            pooling_params=request.to_pooling_params("embed"),
-            lora_request=None,
-            priorities=None,
-            prompt_extras=None,
-        )
-    )
+    bi_encoder.get_request_factory_online(_make_online_bi_encoder_context(request))
     cross_encoder.get_score_prompt("a", [image], {}, chat_template=_BLOCK_TEMPLATE)
 
     # Without a usable chat template, the pair is parsed a second time
@@ -809,36 +806,126 @@ def _make_render_params_with_extras(
     )
 
 
-class TestBiEncoderVideoAudio:
-    """Validate requested audio before decoding query or document video."""
+def _make_rgba_image_part() -> ScoreContentPartParam:
+    image = Image.new("RGBA", (2, 2), (255, 0, 0, 128))
+    return {
+        "type": "image_url",
+        "image_url": {"url": encode_image_url(image, image_mode=None)},
+    }
 
-    @pytest.mark.parametrize(
-        "multimodal_reranker_processor", ["qwen3_vl"], indirect=True
+
+def _call_bi_encoder(
+    cross: CrossEncoderIOProcessor, role: str, part: ScoreContentPartParam, **kwargs
+) -> EncodeCMPLRenderParams:
+    processor = BiEncoderIOProcessor(
+        cross.vllm_config, cross.renderer, ChatTemplateConfig()
     )
-    @pytest.mark.parametrize("role", ["query", "document"])
-    def test_unsupported_audio_rejected_before_video_loading(
-        self, multimodal_reranker_processor, role
+    ctx = OfflineScoringInputsContext(
+        pooling_task="embed",
+        scoring_data=ScoringData(
+            data_1=[[part]] if role == "query" else ["query"],
+            data_2=[[part]] if role == "document" else ["document"],
+        ),
+        chat_template=None,
+        pooling_params=PoolingParams(task="embed"),
+        **kwargs,
+    )
+    factory, _ = processor.get_request_factory_offline(ctx)
+    query, document = factory()
+    return cast(EncodeCMPLRenderParams, query if role == "query" else document)
+
+
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+class TestBiEncoderImageMode:
+    """Decode with effective options and forward raw overrides for rendering."""
+
+    def test_online_overrides_reach_query_and_document(
+        self, multimodal_reranker_processor
     ):
         cross = multimodal_reranker_processor
         processor = BiEncoderIOProcessor(
             cross.vllm_config, cross.renderer, ChatTemplateConfig()
         )
+        expected = RawMMParams(
+            media_io_kwargs={"image": {"image_mode": None}},
+            mm_processor_kwargs={"do_resize": False},
+        )
+        request = ScoreDataRequest(
+            data_1={"content": [_make_rgba_image_part()]},
+            data_2={"content": [_make_rgba_image_part()]},
+            media_io_kwargs=expected.media_io_kwargs,
+            mm_processor_kwargs=expected.mm_processor_kwargs,
+        )
+        ctx = _make_online_bi_encoder_context(request)
+        query, document = processor.get_request_factory_online(ctx)
+
+        for item in (query, document):
+            assert item["mm_params"] == expected
+            prompt = cast(EncodeCMPLRenderParams, item)["prompts"]
+            (image,) = prompt["multi_modal_data"]["image"]
+            assert image.mode == "RGBA"
+
+    @pytest.mark.parametrize("role", ["query", "document"])
+    @pytest.mark.parametrize(
+        ("defaults", "overrides", "expected"),
+        [
+            ({}, None, "RGB"),
+            ({"image": {"image_mode": None}}, None, "RGBA"),
+            ({"image": {"image_mode": "RGB"}}, {"image": {"image_mode": None}}, "RGBA"),
+        ],
+        ids=["default-rgb", "inherit-original-mode", "override-rgb"],
+    )
+    def test_media_options_determine_decoded_image_mode(
+        self, multimodal_reranker_processor, role, defaults, overrides, expected
+    ):
+        cross = multimodal_reranker_processor
+        cross.model_config.get_multimodal_config().media_io_kwargs = defaults
+        request = _call_bi_encoder(
+            cross,
+            role,
+            _make_rgba_image_part(),
+            media_io_kwargs=overrides,
+            mm_processor_kwargs={"do_resize": False},
+        )
+        (image,) = request["prompts"]["multi_modal_data"]["image"]
+        assert image.mode == expected
+        assert request["mm_params"] == RawMMParams(
+            media_io_kwargs=overrides, mm_processor_kwargs={"do_resize": False}
+        )
+
+
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+class TestBiEncoderValidation:
+    """Reject invalid cache salts and unsupported audio before loading media."""
+
+    def test_invalid_cache_salt_rejected_before_image_loading(
+        self, multimodal_reranker_processor
+    ):
+        image: ScoreContentPartParam = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AA=="},
+        }
+        with pytest.raises(VLLMValidationError) as exc:
+            _call_bi_encoder(
+                multimodal_reranker_processor, "query", image, cache_salt="bad/salt"
+            )
+        assert exc.value.parameter == "cache_salt"
+
+    @pytest.mark.parametrize("role", ["query", "document"])
+    def test_unsupported_audio_rejected_before_video_loading(
+        self, multimodal_reranker_processor, role
+    ):
         video: ScoreContentPartParam = {
             "type": "video_url",
             "video_url": {"url": "data:video/mp4;base64,AA=="},
         }
-        ctx = OfflineScoringInputsContext(
-            pooling_task="embed",
-            scoring_data=ScoringData(
-                data_1=[[video]] if role == "query" else ["query"],
-                data_2=[[video]] if role == "document" else ["document"],
-            ),
-            chat_template=None,
-            pooling_params=PoolingParams(task="embed"),
-            mm_processor_kwargs={"load_audio_from_video": True},
-        )
         with pytest.raises(VLLMValidationError) as exc:
-            processor.get_request_factory_offline(ctx)
+            _call_bi_encoder(
+                multimodal_reranker_processor,
+                role,
+                video,
+                mm_processor_kwargs={"load_audio_from_video": True},
+            )
         assert exc.value.parameter == "audio"
 
 
@@ -964,68 +1051,3 @@ class TestOfflineScoreContextForwarding:
         assert ctx.cache_salt == "score-salt"
         assert ctx.media_io_kwargs == media_kwargs
         assert ctx.mm_processor_kwargs == mm_kwargs
-
-
-# =============================================================================
-# score data media IO kwargs
-# =============================================================================
-
-
-def _make_rgba_score_data():
-    image = Image.new("RGBA", (2, 2), (255, 0, 0, 128))
-    return [
-        {
-            "type": "image_url",
-            "image_url": {"url": encode_image_url(image, image_mode=None)},
-        }
-    ]
-
-
-def _call_score_data_to_prompts(
-    processor: CrossEncoderIOProcessor,
-    data: ScoreData,
-    role: str,
-    media_io_kwargs: dict[str, dict[str, object]] | None = None,
-    default_media_io_kwargs: dict[str, dict[str, object]] | None = None,
-):
-    merged_media_io_kwargs = merge_media_io_kwargs(
-        default_media_io_kwargs, media_io_kwargs
-    )
-    return score_data_to_prompts(
-        [data],
-        role,
-        processor.model_config,
-        mm_params=MMParams(media_io_kwargs=merged_media_io_kwargs),
-    )
-
-
-@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
-class TestScoreDataMediaIoKwargs:
-    """Request media options override model defaults before image loading."""
-
-    def test_default_image_mode_converts_rgba_to_rgb(
-        self, multimodal_reranker_processor
-    ):
-        (prompt,) = _call_score_data_to_prompts(
-            multimodal_reranker_processor,
-            _make_rgba_score_data(),
-            "document",
-        )
-
-        (loaded_image,) = prompt["multi_modal_data"]["image"]
-        assert loaded_image.mode == "RGB"
-
-    @pytest.mark.parametrize("role", ["query", "document"])
-    def test_request_none_overrides_default_rgb_for_both_roles(
-        self, multimodal_reranker_processor, role
-    ):
-        (prompt,) = _call_score_data_to_prompts(
-            multimodal_reranker_processor,
-            _make_rgba_score_data(),
-            role,
-            media_io_kwargs={"image": {"image_mode": None}},
-            default_media_io_kwargs={"image": {"image_mode": "RGB"}},
-        )
-
-        (loaded_image,) = prompt["multi_modal_data"]["image"]
-        assert loaded_image.mode == "RGBA"
