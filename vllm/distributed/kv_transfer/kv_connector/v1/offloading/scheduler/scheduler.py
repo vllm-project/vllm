@@ -398,6 +398,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Bound by the connector once the scheduler's KV cache manager exists.
         self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
         self._cached_block_ids: CachedBlockIds | None = None
+        self.reuse_attention = False
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
         # Groups whose blocks can be freed and reused while a request runs.
         self._running_freed_groups: tuple[int, ...] = tuple(
@@ -665,7 +666,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         max_for_group = min(max_hit_size_tokens, len(offload_keys) * tokens_per_chunk)
         if req_status.max_load_tokens is not None:
             max_for_group = round_down(max_for_group, tokens_per_chunk)
-        start_chunk_idx = req_status.num_locally_computed_tokens // tokens_per_chunk
+        start_chunk_idx = req_status.first_load_chunk(group_config)
         if max_for_group - req_status.num_locally_computed_tokens < tokens_per_chunk:
             # Less than a whole chunk remains: the walk loads nothing here.
             return _GroupScan(
@@ -1061,8 +1062,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 scan = self._group_scan_slice(
                     req_status, config_group_idx, max_hit_size_tokens
                 )
-                if not scan.keys:
-                    # We can only load less than a chunk, so skip.
+                # An empty attention scan can be covered entirely by GPU blocks.
+                if scan.max_hit_size_tokens - num_computed_tokens < tokens_per_chunk:
                     return 0, full_attention_hit_boundary
                 max_hit_size_tokens = scan.max_hit_size_tokens
 
@@ -1123,9 +1124,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         probe=probe,
                         results=results,
                     )
-                if num_hit_chunks == 0:
-                    return 0, full_attention_hit_boundary
-
                 if num_hit_chunks is None:
                     defer_lookup = True
                 else:
@@ -1588,6 +1586,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return None, False
 
         req_status.num_locally_computed_tokens = num_computed_tokens
+        if self.reuse_attention:
+            req_status.local_attention_tokens = request.shared_prefix_boundary
         req_status.last_max_num_new_tokens = max_num_new_tokens
         req_status.last_commit_readable_hits = commit_readable_hits
 
@@ -1906,7 +1906,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> Iterator[tuple[GroupOffloadConfig, RequestGroupState, int]]:
         """Yield each group with the first chunk a load to `num_cached_tokens`
         reads."""
-        local_tokens = req_status.num_locally_computed_tokens
         for group_config, group_state in zip(
             self.config.kv_group_configs, req_status.group_states
         ):
@@ -1916,7 +1915,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 group_config,
                 group_state,
                 max(
-                    local_tokens // group_config.tokens_per_chunk,
+                    req_status.first_load_chunk(group_config),
                     group_config.load_start_chunk(
                         num_cached_tokens, req_status.req.num_tokens
                     ),

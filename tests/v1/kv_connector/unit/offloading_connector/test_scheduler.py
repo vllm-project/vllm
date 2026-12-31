@@ -12470,6 +12470,70 @@ def test_sparse_mamba_decode_checkpoint_roundtrip(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "missing_group,load_limit,gpu_blocks,expected_load",
+    [
+        (0, None, 3, [0, 1]),
+        (None, None, 3, [0, 1]),
+        (None, None, 2, [1, 1]),
+        (1, None, 3, None),
+        (0, 32, 3, None),
+    ],
+)
+def test_mamba_load_reuses_gpu_attention(
+    missing_group, load_limit, gpu_blocks, expected_load
+):
+    """Reuse the GPU attention prefix when the tier has the recurrent state."""
+    engine = _make_sparse_mamba_offload_engine()
+    try:
+        cache = engine.kv_cache_manager
+        producer = create_request(num_tokens=48, common_prefix_len=48)
+        assert cache.allocate_slots(producer, 48) is not None
+        attention, state = cache.get_block_ids(producer.request_id)
+        cache.free(producer)
+        cache.evict_blocks({state[-1], *attention[gpu_blocks:]})
+
+        assert isinstance(engine.connector, OffloadingConnector)
+        manager = engine.connector.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        ctx = ReqContext(req_id=producer.request_id)
+        chunks = [(0, 16), (0, 32), (0, 48), (1, 48)]
+        if missing_group is not None:
+            chunks.remove((missing_group, 48))
+        keys = [
+            make_offload_key(producer.block_hashes[end // 16 - 1], group)
+            for group, end in chunks
+        ]
+        positions = [end for _, end in chunks]
+        trigger = StoreTrigger.ON_COMPUTE
+        assert manager.prepare_store(keys, positions, ctx, trigger=trigger) is not None
+        manager.complete_store(keys, positions, ctx, trigger=trigger)
+
+        req = create_request(num_tokens=68, common_prefix_len=48)
+        if load_limit is not None:
+            req.kv_transfer_params = {"max_load_tokens": load_limit}
+        assert cache.get_num_cached_tokens_per_group(req) == (16 * gpu_blocks, 0)
+        engine.add_request(req)
+        output = engine.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        if expected_load is None:
+            assert not meta.load_jobs
+            assert output.num_scheduled_tokens[req.request_id] > 0
+            return
+
+        [job] = meta.load_jobs.values()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.group_sizes == expected_load
+        assert job.dst_spec.block_indices[1] == 2
+        adopted = cache.get_block_ids(req.request_id)[0]
+        assert adopted[:gpu_blocks] == attention[:gpu_blocks]
+        assert req.num_computed_tokens == 48
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
 def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
     """A KV-pressure preemption must not discard the recovered finish checkpoint."""
     engine = _make_sparse_mamba_offload_engine(num_blocks=16)
