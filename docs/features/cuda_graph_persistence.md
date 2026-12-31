@@ -5,11 +5,11 @@ on each start. The first start saves the graphs. Later starts with the same
 configuration restore them without running capture forwards.
 
 Persistence requires [Foundry](https://github.com/foundry-org/foundry), pinned
-by the `foundry` extra (`foundry-core==0.2.0`, unreleased). Until that release, build Foundry from
+by the `foundry` extra (`foundry-core==0.1.1`, unreleased). Until that release, build Foundry from
 source with the [vLLM integration](https://github.com/foundry-org/foundry/pull/73).
 
 ```bash
-# Once foundry-core 0.2.0 is available
+# Once foundry-core 0.1.1 is available
 uv pip install 'vllm[foundry]'
 vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 --enable-cuda-graph-persistence
 ```
