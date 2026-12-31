@@ -7,6 +7,7 @@ until explicitly released, allowing precise control over when the manager
 observes store completions and their apparent latency.
 """
 
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -198,6 +199,78 @@ class TestDefaultConfig:
         assert cfg.get("failure_threshold") == expected
 
 
+@pytest.mark.parametrize(
+    "option",
+    ["high_water_s", "low_water_s", "alpha", "decay_half_life_s", "cooldown_s"],
+)
+@pytest.mark.parametrize("value", ["0.01", None, True, False])
+def test_ema_detector_float_options_must_be_numbers(option, value):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
+    with pytest.raises(ValueError, match=f"{option} must be a number, got {value!r}"):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["high_water_s", "low_water_s", "alpha", "decay_half_life_s", "cooldown_s"],
+)
+def test_ema_detector_float_options_must_fit_in_a_float(option):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: 10**400}
+    with pytest.raises(ValueError, match=f"{option} must fit in a float"):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize(
+    ("option", "minimum"), [("warmup_completions", 0), ("failure_threshold", 1)]
+)
+def test_ema_detector_count_options_reject_below_minimum(option, minimum):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: minimum - 1}
+    with pytest.raises(
+        ValueError, match=f"{option} must be >= {minimum}, got {minimum - 1}"
+    ):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize("option", ["warmup_completions", "failure_threshold"])
+@pytest.mark.parametrize("value", ["3", True, 2.5])
+def test_ema_detector_count_options_must_be_integers(option, value):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
+    with pytest.raises(ValueError, match=f"{option} must be an integer, got {value!r}"):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize("option", ["high_water_s", "low_water_s"])
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
+def test_ema_detector_water_marks_must_be_positive_and_finite(option, value):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
+    with pytest.raises(
+        ValueError, match=f"{option} must be > 0 and finite, got {value}"
+    ):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan")])
+def test_ema_detector_decay_half_life_must_be_positive(value):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"decay_half_life_s must be > 0 \(use inf to disable decay\), "
+            rf"got {value}"
+        ),
+    ):
+        EMABackpressureDetector(
+            high_water_s=0.010, low_water_s=0.002, decay_half_life_s=value
+        )
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_ema_detector_cooldown_must_be_non_negative_and_finite(value):
+    with pytest.raises(
+        ValueError, match=f"cooldown_s must be >= 0 and finite, got {value}"
+    ):
+        EMABackpressureDetector(high_water_s=0.010, low_water_s=0.002, cooldown_s=value)
+
+
 class TestIdleDecay:
     """Tests for EMA idle decay — recovery from pressure without completions."""
 
@@ -339,7 +412,7 @@ class TestBackpressure:
         """Eight stores at a 75% drop rate yield two submissions and six drops."""
         bp = self.tier.bp_detector
         assert isinstance(bp, EMABackpressureDetector)
-        bp._decay_half_life_s = 0.0
+        bp._decay_half_life_s = float("inf")
         bp._cooldown_s = 0.0
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 2.5
@@ -687,7 +760,7 @@ class TestBackpressure:
         stores are dropped instead of being submitted to it."""
         bp = self.tier.bp_detector
         assert isinstance(bp, EMABackpressureDetector)
-        bp._decay_half_life_s = 0.0
+        bp._decay_half_life_s = float("inf")
         # A healthy tier that starts failing must not keep bypassing the policy.
         bp._completions = _BP_WARMUP
         bp._healthy_streak = EMABackpressureDetector._HEALTHY_THRESHOLD
@@ -747,7 +820,7 @@ class TestStoreFailures:
         assert bp.is_under_pressure() is False
 
     def test_failure_pressure_drops_all_stores(self):
-        bp = self._make_detector(failure_threshold=1, decay_half_life_s=0.0)
+        bp = self._make_detector(failure_threshold=1, decay_half_life_s=float("inf"))
         bp._completions = _BP_WARMUP
         bp.on_store_failed()
         assert isinstance(bp.policy, ThrottledDropPolicy)
@@ -761,6 +834,19 @@ class TestStoreFailures:
         assert bp.is_under_pressure() is True
         with patch("time.monotonic") as mock_time:
             mock_time.return_value = bp._last_update + 60.0
+            assert bp.is_under_pressure() is False
+
+    def test_failure_pressure_with_huge_high_water_mark_decays(self):
+        """A huge but finite high-water mark must not push the EMA to inf,
+        which idle decay could never bring back below the low-water mark."""
+        bp = self._make_detector(
+            high_water_s=1e308, low_water_s=1.0, failure_threshold=1
+        )
+        bp.on_store_failed()
+        assert bp._ema <= sys.float_info.max
+        assert bp.is_under_pressure() is True
+        with patch("time.monotonic") as mock_time:
+            mock_time.return_value = bp._last_update + 1e6
             assert bp.is_under_pressure() is False
 
     @pytest.mark.parametrize("probe_succeeds", [False, True])
@@ -790,7 +876,7 @@ class TestThrottledDropPolicy:
             high_water_s=_BP_HIGH_WATER_S,
             low_water_s=_BP_LOW_WATER_S,
             cooldown_s=0.0,
-            decay_half_life_s=0.0,
+            decay_half_life_s=float("inf"),
         )
         defaults.update(kwargs)
         return EMABackpressureDetector(**defaults)
@@ -932,7 +1018,7 @@ class TestSharedDropAccounting:
             high_water_s=_BP_HIGH_WATER_S,
             low_water_s=_BP_LOW_WATER_S,
             cooldown_s=0.0,
-            decay_half_life_s=0.0,
+            decay_half_life_s=float("inf"),
         )
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 2.5
