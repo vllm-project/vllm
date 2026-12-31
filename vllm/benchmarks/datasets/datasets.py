@@ -2535,6 +2535,8 @@ class CustomDataset(BenchmarkDataset):
     'custom-output-len' argument is None or -1.
     """
 
+    REQUIRES_PROMPT = True
+
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self.load_data()
@@ -2557,9 +2559,12 @@ class CustomDataset(BenchmarkDataset):
                 path_or_buf=self.dataset_path, lines=True, dtype={"prompt": object}
             )
 
-            # check if the JSONL file has a 'prompt' column
             if "prompt" not in jsonl_data.columns:
-                raise ValueError("JSONL file must contain a 'prompt' column.")
+                if self.REQUIRES_PROMPT:
+                    raise ValueError("JSONL file must contain a 'prompt' column.")
+                jsonl_data["prompt"] = ""
+            elif not self.REQUIRES_PROMPT:
+                jsonl_data["prompt"] = jsonl_data["prompt"].fillna("")
 
             # Pooling accepts request objects. Other prompts are consumed as text.
             prompts = jsonl_data["prompt"]
@@ -2953,6 +2958,7 @@ class CustomAudioDataset(CustomDataset):
     """
 
     IS_MULTIMODAL = True
+    REQUIRES_PROMPT = False
 
     def sample(
         self,

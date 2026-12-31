@@ -372,7 +372,7 @@ You can skip applying chat template if your data already has it by using `--skip
 
 #### Custom Audio Dataset
 
-If the audio dataset you want to benchmark is not supported yet in vLLM, then you can benchmark on it using `CustomAudioDataset`. At inference time, use the option `--dataset-name custom_audio`. Your data needs to be in the `.jsonl` format and needs to have "prompt" and "audio" fields per entry, e.g., `audio_data.jsonl`:
+If the audio dataset you want to benchmark is not supported yet in vLLM, then you can benchmark on it using `CustomAudioDataset`. At inference time, use the option `--dataset-name custom_audio`. Your data needs to be in the `.jsonl` format with an "audio" field per entry. The "prompt" field is optional for dedicated ASR models, e.g., `audio_data.jsonl`:
 
 ```json
 {"prompt": "What does this audio say?", "audio": "/path/to/audio_1.wav"}
