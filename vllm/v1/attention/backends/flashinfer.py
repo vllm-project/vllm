@@ -196,7 +196,11 @@ def xqa_nvfp4_max_safe_blocks(block_stride_bytes: int, head_size: int) -> int | 
 
 
 def warn_if_xqa_nvfp4_kv_pool_overflows_32bit(
-    num_blocks: int, block_stride_bytes: int, head_size: int
+    num_blocks: int,
+    block_stride_bytes: int,
+    head_size: int,
+    *,
+    suggest_default_layout: bool = False,
 ) -> bool:
     """Warn if an NVFP4 KV pool decoded with XQA exceeds the 32-bit SF limit."""
     max_safe_blocks = xqa_nvfp4_max_safe_blocks(block_stride_bytes, head_size)
@@ -205,13 +209,19 @@ def warn_if_xqa_nvfp4_kv_pool_overflows_32bit(
     safe_bytes = max_safe_blocks * block_stride_bytes
     pool_gib = (num_blocks * block_stride_bytes) / (1024**3)
     safe_gib = safe_bytes / (1024**3)
+    layout_hint = (
+        " Alternatively, restart with VLLM_KV_CACHE_LAYOUT=LBNHC "
+        "(the default layout), which stores each layer's KV cache separately."
+        if suggest_default_layout
+        else ""
+    )
     logger.warning_once(
         "NVFP4 KV cache pool has %d blocks (%.2f GiB), exceeding the 32-bit "
         "scale-factor page offset limit (%d blocks, %.2f GiB) for FlashInfer "
         "XQA decode with head_size=%d (block_stride=%d bytes). Allocations past "
         "this limit can silently wrap and produce NaN/blank outputs "
         "(vllm#77946, flashinfer#11310). Until FlashInfer #11311 lands, cap the "
-        "pool with --kv-cache-memory-bytes %d.",
+        "pool with --kv-cache-memory-bytes %d.%s",
         num_blocks,
         pool_gib,
         max_safe_blocks,
@@ -219,6 +229,7 @@ def warn_if_xqa_nvfp4_kv_pool_overflows_32bit(
         head_size,
         block_stride_bytes,
         safe_bytes,
+        layout_hint,
     )
     return True
 
@@ -2568,7 +2579,6 @@ class FlashInferImpl(AttentionImpl):
         self.sinks: torch.Tensor | None = None
         # Keep the source so RL weight updates can refresh the runtime tensor.
         self._sinks_source = sinks
-        self._checked_xqa_nvfp4_pool_bounds = False
         if sinks is not None:
             if sinks.shape[0] != num_heads:
                 raise ValueError(
@@ -3335,20 +3345,6 @@ class FlashInferImpl(AttentionImpl):
 
                 bmm1_scale = self.get_bmm1_scale(layer, decode_query.dtype)
                 if decode_with_xqa:
-                    if (
-                        self.is_kvcache_nvfp4
-                        and not self._checked_xqa_nvfp4_pool_bounds
-                        and nvfp4_kv_block_scales is not None
-                    ):
-                        self._checked_xqa_nvfp4_pool_bounds = True
-                        k_sf = nvfp4_kv_block_scales[0]
-                        warn_if_xqa_nvfp4_kv_pool_overflows_32bit(
-                            num_blocks=int(k_sf.shape[0]),
-                            block_stride_bytes=int(
-                                k_sf.stride(0) * k_sf.element_size()
-                            ),
-                            head_size=self.head_size,
-                        )
                     q_len_per_req: int | None = attn_metadata.decode.q_len_per_req
 
                     flashinfer_xqa_batch_decode_with_kv_cache(
