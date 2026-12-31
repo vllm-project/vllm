@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from tests.quantization.utils import (
     is_quant_method_supported,
     load_model_without_vllm_runner,
@@ -153,11 +154,9 @@ def test_humming_fp8_matches_checkpoint_forward(
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_deepseek_v41_mxfp8_scale_loading(
-    default_vllm_config, monkeypatch, tmp_path, tp_rank, scale_dtype
+    default_vllm_config, monkeypatch, tp_rank, scale_dtype
 ):
     """Expand linear scales before TP slicing, including padded shared experts."""
-    from transformers import LlamaConfig
-
     from vllm.model_executor.layers import linear as linear_module
     from vllm.model_executor.layers.linear import (
         ColumnParallelLinear,
@@ -167,10 +166,7 @@ def test_deepseek_v41_mxfp8_scale_loading(
     from vllm.models.deepseek_v41 import quant_config as quant_module
     from vllm.models.deepseek_v41.nvidia import model as model_module
 
-    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
-    default_vllm_config.model_config = ModelConfig(
-        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
-    )
+    default_vllm_config.model_config = create_test_model_config(dtype=torch.bfloat16)
     quant_config = quant_module.DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[32, 32]
     )
@@ -498,6 +494,30 @@ def test_deepseek_v41_nvfp4_export_keeps_ignored_experts_mxfp4(
     assert config.get_quant_method(layer, prefix) == expected
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA E4M3 conversion")
+def test_ue8m0_requantization_preserves_rounding_before_quantization():
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        requant_weight_ue8m0_inplace,
+    )
+
+    # Block 0 changes only an E4M3 code; block 1 also crosses a scale boundary.
+    source = torch.zeros((128, 256), device="cuda")
+    source[0, ::128] = 1
+    source[0, 1::128] = 448
+    source = source.to(torch.float8_e4m3fn)
+    scales = torch.tensor([[1.063, 1.0001]], device="cuda", dtype=torch.float32)
+    w_fp32, s_fp32 = source.clone(), scales.clone()
+    w_bf16, s_bf16 = source.clone(), scales.clone()
+    requant_weight_ue8m0_inplace(w_fp32, s_fp32)
+    requant_weight_ue8m0_inplace(w_bf16, s_bf16, requant_input_dtype=torch.bfloat16)
+
+    columns = [0, 1, 128, 129]
+    assert w_fp32.view(torch.uint8)[0, columns].tolist() == [49, 119, 48, 118]
+    assert w_bf16.view(torch.uint8)[0, columns].tolist() == [48, 119, 56, 126]
+    assert s_fp32.tolist() == [[2.0, 2.0]]
+    assert s_bf16.tolist() == [[2.0, 1.0]]
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="DeepGEMM requires CUDA")
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
 @pytest.mark.parametrize(
@@ -588,7 +608,7 @@ def test_mxfp8_bmm_loads_and_projects_grouped_weights(
     ):
         pytest.skip("DeepGEMM MXFP8 BMM requires Blackwell")
 
-    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    default_vllm_config.model_config = create_test_model_config(dtype=torch.bfloat16)
     deepseek_config = DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[32, 32]
     )
