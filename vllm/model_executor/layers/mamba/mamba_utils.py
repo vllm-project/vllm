@@ -359,22 +359,46 @@ class MambaStateShapeCalculator:
 class ConvComponentSpec(MultiComponentSpec):
     """A conv state: `state_len` states of the channels of each of `parts`
     (e.g. Q, K and V), each part sharded across TP by its channels. Stored
-    `(dim, state_len)` if `dim_first`, else `(state_len, dim)`."""
+    `(dim, state_len)` if `dim_first`, else `(state_len, dim)`.
+
+    When speculative decoding allocates trailing rollback slots
+    (`num_spec_states > 0`), only the first `state_len - num_spec_states`
+    (`d_conv - 1`) rows hold the canonical prefill/running conv history.
+    Under SD layout, `slice_for_tp_transfer` exposes only those canonical
+    rows so peers with different `num_speculative_tokens` transfer identical
+    view shapes without post-processing. Under DS layout, slicing the inner
+    dim breaks per-channel contiguity, so all `state_len` rows stay exposed.
+    """
 
     parts: tuple[tuple[str, int], ...]
     state_len: int
     element_bytes: int
     dim_first: bool
     part_max_tp_shards: tuple[tuple[str, int], ...] = ()
+    num_spec_states: int = 0
+
+    def __post_init__(self):
+        super().__post_init__()
+        assert 0 <= self.num_spec_states < self.state_len, (
+            f"Expected 0 <= num_spec_states ({self.num_spec_states}) "
+            f"< state_len ({self.state_len})"
+        )
+
+    @property
+    def _transfer_state_len(self) -> int:
+        if self.dim_first or self.num_spec_states <= 0:
+            return self.state_len
+        return self.state_len - self.num_spec_states
 
     @property
     def components(self) -> dict[str, KVCacheSpec]:
         max_tp_shards = dict(self.part_max_tp_shards)
+        n_states = self._transfer_state_len
         return {
             name: ComponentSpec(
                 block_size=self.block_size,
                 num_heads=size,
-                num_kernel_states=self.state_len,
+                num_kernel_states=n_states,
                 state_content_bytes=self.element_bytes,
                 max_tp_shards=max_tp_shards.get(name),
             )
@@ -394,6 +418,7 @@ class ConvComponentSpec(MultiComponentSpec):
         if self.dim_first:
             return super().split(cache)
         # (state_len, dim): every state holds each part's channels in turn.
+        cache = cache[:, :, : self._transfer_state_len, :]
         sizes = [size * self.element_bytes for _, size in self.parts]
         parts = cache.squeeze(1).split(sizes, dim=-1)
         return {
@@ -407,6 +432,7 @@ def create_conv_temporal_state_spec(
     conv_parts: dict[str, int],
     dim_first: bool | None = None,
     conv_part_max_tp_shards: dict[str, int] | None = None,
+    num_spec_states: int = 0,
 ) -> MambaSpec:
     """`spec`, the spec of a (conv, temporal) page, with its states named as
     components that are each sharded across TP: the conv state by the
@@ -439,6 +465,7 @@ def create_conv_temporal_state_spec(
         element_bytes=spec.dtypes[0].itemsize,
         dim_first=dim_first,
         part_max_tp_shards=tuple((conv_part_max_tp_shards or {}).items()),
+        num_spec_states=num_spec_states,
     )
     temporal_spec = ComponentSpec(
         block_size=spec.block_size,

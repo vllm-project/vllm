@@ -836,6 +836,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 self.head_dim,
                 self.num_householder,
             ),
+            num_spec_states=self.num_spec,
         )
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:

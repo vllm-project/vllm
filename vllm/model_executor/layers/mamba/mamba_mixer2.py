@@ -1318,6 +1318,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             spec,
             {"x": x, "B": groups, "C": groups},
             conv_part_max_tp_shards=dict.fromkeys("BC", self.model_n_groups),
+            num_spec_states=self.num_spec,
         )
 
     @property

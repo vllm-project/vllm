@@ -702,6 +702,11 @@ def _make_mla_hybrid_worker(
     num_logical_blocks,
     worker_cls=None,
     kda_only_tensor=False,
+    *,
+    conv_layout="DS",
+    conv_rows=1,
+    num_spec=0,
+    engine_id="local-engine",
 ):
     """Build a real worker (pull by default) with a hybrid MLA + 2xKDA HMA
     layout.
@@ -728,11 +733,13 @@ def _make_mla_hybrid_worker(
         dtype=torch.float16,
     )
     unified_page = mla_spec.page_size_bytes
+    conv_shape = (24, conv_rows) if conv_layout == "DS" else (conv_rows, 24)
     kda_spec = gdn_spec(
+        conv_dim=0 if conv_layout == "DS" else 1,
+        num_spec=num_spec,
         block_size=local_block_size,
-        # Q|K|V = 8|8|8 conv rows and 8 heads (48 + 64 bytes), so the state
-        # shards evenly up to TP8.
-        shapes=((24, 1), (8, 1, 2)),
+        # Q|K|V = 8|8|8 conv rows and 8 heads, so the state shards evenly up to TP8.
+        shapes=(conv_shape, (8, 1, 2)),
         dtypes=(torch.float16, torch.float32),
         page_size_padded=unified_page,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
@@ -790,12 +797,12 @@ def _make_mla_hybrid_worker(
         patch.object(bw, "current_platform", fake_platform),
         patch(
             "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
-            return_value="DS",
+            return_value=conv_layout,
         ),
         set_current_vllm_config(vllm_config),
     ):
         worker = (worker_cls or NixlConnectorWorker)(
-            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+            vllm_config, engine_id, as_single_stage(kv_cache_config)
         )
         worker.use_mla = True
 
@@ -3507,3 +3514,83 @@ def test_pull_from_pp_stages_rejects_a_layer_no_stage_holds():
         decode.add_remote_agent(
             _pp_stage_metadata(stages[1], 1), remote_pp_rank=1, remote_pp_size=2
         )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("p_spec,d_spec", [(0, 3), (1, 3), (3, 1)])
+def test_mamba_asymmetric_num_spec_sd_handshake_succeeds(p_spec, d_spec):
+    """Under SD layout, P and D with different num_speculative_tokens handshake
+    cleanly: only the canonical d_conv - 1 conv rows transfer, and temporal
+    states map between each side's exact offsets."""
+    d_conv_minus_1 = 3
+    prefill = _make_mla_hybrid_worker(
+        64,
+        64,
+        4,
+        conv_layout="SD",
+        conv_rows=d_conv_minus_1 + p_spec,
+        num_spec=p_spec,
+        engine_id="prefill-engine",
+    ).worker
+    decode = _make_mla_hybrid_worker(
+        64,
+        64,
+        4,
+        conv_layout="SD",
+        conv_rows=d_conv_minus_1 + d_spec,
+        num_spec=d_spec,
+        engine_id="decode-engine",
+    ).worker
+    remote_meta = msgspec.msgpack.decode(
+        prefill.xfer_handshake_metadata.agent_metadata_bytes,
+        type=NixlAgentMetadata,
+    )
+    decode.add_remote_agent(remote_meta, remote_tp_rank=0, remote_tp_size=1)
+
+    from vllm.distributed.kv_transfer.kv_connector.utils import coalesce_byte_ranges
+
+    stage = decode._remote_stages["prefill-engine"][0]
+    kda_idx = next(
+        i
+        for i, (_, local, _) in enumerate(stage.pairs)
+        if decode.region_members[local][0].startswith("kda_")
+    )
+    # 24 channels * 2B = 48B/row; canonical conv is 3 * 48 = 144B at offset 0.
+    # Temporal (64B) sits immediately after each side's allocated conv rows.
+    p_conv_bytes = (d_conv_minus_1 + p_spec) * 24 * 2
+    d_conv_bytes = (d_conv_minus_1 + d_spec) * 24 * 2
+    assert stage.byte_ranges is not None
+    ranges = coalesce_byte_ranges(stage.byte_ranges[kda_idx][0])
+    assert ranges == [(0, 0, d_conv_minus_1 * 24 * 2), (d_conv_bytes, p_conv_bytes, 64)]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("p_spec,d_spec", [(0, 3), (1, 3)])
+def test_mamba_asymmetric_num_spec_ds_handshake_rejected(p_spec, d_spec):
+    """Under DS layout, mismatched conv_state rows fail closed at handshake
+    (including 3 -> 6, which must not be misread as block_size_ratio = 2)."""
+    d_conv_minus_1 = 3
+    prefill = _make_mla_hybrid_worker(
+        64,
+        64,
+        4,
+        conv_layout="DS",
+        conv_rows=d_conv_minus_1 + p_spec,
+        num_spec=p_spec,
+        engine_id="prefill-engine",
+    ).worker
+    decode = _make_mla_hybrid_worker(
+        64,
+        64,
+        4,
+        conv_layout="DS",
+        conv_rows=d_conv_minus_1 + d_spec,
+        num_spec=d_spec,
+        engine_id="decode-engine",
+    ).worker
+    remote_meta = msgspec.msgpack.decode(
+        prefill.xfer_handshake_metadata.agent_metadata_bytes,
+        type=NixlAgentMetadata,
+    )
+    with pytest.raises(NotImplementedError, match="SD conv-state layout"):
+        decode.add_remote_agent(remote_meta, remote_tp_rank=0, remote_tp_size=1)
