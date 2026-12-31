@@ -226,6 +226,26 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             self.initialize_weights(w1, w2, topk_ids.size(-1), activation, expert_map)
         assert self.fused_moe_impl is not None
         meta = expert_tokens_meta
+        if meta is not None and meta.expert_input_alignment is not None:
+            # Expanded dispatch: rows arrive grouped by local expert.
+            align = meta.expert_input_alignment
+            assert meta.expert_num_tokens is not None
+            # The grouped GEMM packs blocks back to back, so count the padding.
+            rows_per_expert = (
+                (meta.expert_num_tokens + align - 1) // align * align
+            ).to(torch.int32)
+            self.fused_moe_impl.apply_experts(
+                output=output,
+                remapped_hidden_states=hidden_states,
+                rows_per_expert=rows_per_expert,
+                num_tokens=hidden_states.size(0),
+                a1q_scale=a1q_scale,
+                a2_scale=a2_scale,
+            )
+            if not apply_router_weight_on_input:
+                # apply_experts stops before the weighted gather.
+                output.mul_(topk_weights.to(output.dtype))
+            return
         if (
             meta is not None
             and meta.psum_recv_per_rank is not None
