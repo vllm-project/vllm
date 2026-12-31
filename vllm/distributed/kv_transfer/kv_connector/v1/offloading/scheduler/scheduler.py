@@ -14,7 +14,7 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import Any, NamedTuple
 
@@ -786,11 +786,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status, self._lookup_groups[0], max_hit_size_tokens
             )
             capped_keys = list(first_scan.keys)
+            capped_ctx = (
+                replace(req_context, max_hit_tokens=max_hit_size_tokens)
+                if max_hit_size_tokens < req_status.req.num_prompt_tokens
+                else req_context
+            )
             _ensure_results(
                 self.manager,
                 results,
                 capped_keys,
-                req_context,
+                capped_ctx,
                 record_sync=probe.scheduling,
             )
             statuses = [results[key] for key in capped_keys]
@@ -821,11 +826,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for key in scans[group_idx].keys
         ]
         guess.extend(self._sliding_window_keys(req_status, max_hit_size_tokens))
+        guess_ctx = (
+            replace(req_context, max_hit_tokens=max_hit_size_tokens)
+            if max_hit_size_tokens < req_status.req.num_prompt_tokens
+            else req_context
+        )
         _ensure_results(
             self.manager,
             results,
             guess,
-            req_context,
+            guess_ctx,
             record_sync=probe.scheduling,
         )
 

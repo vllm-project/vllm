@@ -143,9 +143,13 @@ class RequestState:
     # cache reset start the count again.
     num_lost_attempts: int = 0
 
-    # Per-request latched lookup decisions for cost-aware recompute-vs-load gating.
+    # Per-request latched skip decisions for cost-aware recompute-vs-load gating.
     skip_lookup_tiers: set[int] | None = None
-    allow_lookup_tiers: set[int] | None = None
+    # Secondary tiers whose matched promotion passed the crossover this step,
+    # keeping _plan_largest_load bisection monotonic across capacity/tier splits.
+    admitted_promo_tiers_this_step: set[int] | None = None
+    # Per-tier keys already resolved by primary or earlier tiers for this request.
+    resolved_keys_before_tier: dict[int, set[OffloadKey]] | None = None
     # Per-tier first RETRY timestamp for live async lookup latency EMA.
     lookup_retry_since: dict[int, float] | None = None
 
@@ -1116,7 +1120,9 @@ class TieringOffloadingManager(OffloadingManager):
         if self._tier_store_pause_started_at[tier_idx] is None:
             self._tier_store_pause_started_at[tier_idx] = now
 
-    def _flush_paused_cascades_for_tier(self, tier_idx: int) -> None:
+    def _flush_paused_cascades_for_tier(
+        self, tier_idx: int, *, exclude_finalize_req_id: str | None = None
+    ) -> None:
         self._tier_store_pause_started_at[tier_idx] = None
         queue = self._paused_cascades[tier_idx]
         if not queue:
@@ -1139,7 +1145,8 @@ class TieringOffloadingManager(OffloadingManager):
             if ready_keys and self._should_store_to_tier(tier, len(ready_keys)):
                 positions = {k: p for k, p in key_pos.items() if p is not None}
                 self._store_to_tier(tier_idx, ready_keys, positions, state.req_context)
-            self._maybe_finalize_request(req_id)
+            if req_id != exclude_finalize_req_id:
+                self._maybe_finalize_request(req_id)
 
     def _flush_paused_cascades(self) -> None:
         if self._secondary_store_pause_after_read_s <= 0.0:
@@ -1167,15 +1174,20 @@ class TieringOffloadingManager(OffloadingManager):
             if self._is_secondary_read_active(tier_idx, now):
                 if self._is_secondary_store_starved(tier_idx, now):
                     # Anti-starvation cap elapsed under steady reads: flush
-                    # deferred cascades and allow this batch through.
-                    self._flush_paused_cascades_for_tier(tier_idx)
+                    # deferred cascades (without finalizing req_context early)
+                    # and allow this batch through.
+                    self._flush_paused_cascades_for_tier(
+                        tier_idx, exclude_finalize_req_id=req_context.req_id
+                    )
                 else:
                     self._park_paused_cascade(
                         tier_idx, keys, positions, req_context, now
                     )
                     return
             else:
-                self._flush_paused_cascades_for_tier(tier_idx)
+                self._flush_paused_cascades_for_tier(
+                    tier_idx, exclude_finalize_req_id=req_context.req_id
+                )
         if self._should_store_to_tier(tier, len(keys)):
             self._store_to_tier(tier_idx, keys, positions, req_context)
 
@@ -1307,6 +1319,25 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 unresolved.append(idx)
 
+        if self.secondary_tiers and (
+            self._secondary_min_load_tokens > 0
+            or self._recompute_ms_per_1k_tokens > 0.0
+        ):
+            req_state = self._req_state.get(req_context.req_id)
+            if req_state is not None:
+                pri_hits = [
+                    keys[idx]
+                    for idx, res in enumerate(results)
+                    if res is LookupResult.HIT or res is LookupResult.HIT_PENDING
+                ]
+                if pri_hits:
+                    if req_state.resolved_keys_before_tier is None:
+                        req_state.resolved_keys_before_tier = {}
+                    for tier_idx in range(len(self.secondary_tiers)):
+                        req_state.resolved_keys_before_tier.setdefault(
+                            tier_idx, set()
+                        ).update(pri_hits)
+
         if unresolved:
             failed = req_context.req_id in self._promotion_failed_requests
             self._lookup_secondary(
@@ -1372,44 +1403,87 @@ class TieringOffloadingManager(OffloadingManager):
         )
         self._tier_lookup_updated_at[tier_idx] = now
 
-    def _estimate_promoted_tokens(
+    def _estimate_keys_tokens(self, keys: Collection[OffloadKey]) -> int:
+        if not keys or not self._group_tokens_per_chunk:
+            return 0
+        counts: dict[int, int] = {}
+        for key in keys:
+            gidx = get_offload_group_idx(key)
+            if gidx < len(self._group_tokens_per_chunk):
+                counts[gidx] = counts.get(gidx, 0) + 1
+        if not counts:
+            return 0
+        return max(
+            count * self._group_tokens_per_chunk[gidx] for gidx, count in counts.items()
+        )
+
+    def _estimate_tokens_for_keys(
         self,
-        transfer_job: TieringTransferJob,
         keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
     ) -> int:
         if not keys:
             return 0
-        if self._group_tokens_per_chunk:
-            counts: dict[int, int] = {}
-            for key in keys:
-                gidx = get_offload_group_idx(key)
-                if gidx < len(self._group_tokens_per_chunk):
-                    counts[gidx] = counts.get(gidx, 0) + 1
-            if counts:
-                return max(
-                    count * self._group_tokens_per_chunk[gidx]
-                    for gidx, count in counts.items()
-                )
+        if (group_tokens := self._estimate_keys_tokens(keys)) > 0:
+            return group_tokens
         pos_vals = sorted(
-            {
-                pos
-                for key in keys
-                if (pos := transfer_job.positions.get(key)) is not None and pos > 0
-            }
+            {pos for key in keys if (pos := positions.get(key)) is not None and pos > 0}
         )
         if len(pos_vals) >= 2:
             min_step = min(b - a for a, b in zip(pos_vals, pos_vals[1:]))
             return (pos_vals[-1] - pos_vals[0]) + min(pos_vals[0], min_step)
         if len(pos_vals) == 1:
-            num_comp = transfer_job.req_context.num_computed_tokens or 0
+            num_comp = req_context.num_computed_tokens or 0
             if pos_vals[0] > num_comp:
                 return pos_vals[0] - num_comp
             return pos_vals[0]
-        num_prompt = transfer_job.req_context.num_prompt_tokens
-        num_comp = transfer_job.req_context.num_computed_tokens
+        num_prompt = req_context.num_prompt_tokens
+        num_comp = req_context.num_computed_tokens
         if num_prompt is not None and num_comp is not None:
             return max(0, num_prompt - num_comp)
         return 0
+
+    def _estimate_promoted_tokens(
+        self,
+        transfer_job: TieringTransferJob,
+        keys: Collection[OffloadKey],
+    ) -> int:
+        return self._estimate_tokens_for_keys(
+            keys, transfer_job.positions, transfer_job.req_context
+        )
+
+    def _should_skip_secondary_promotion(
+        self, tier_idx: int, promo_tokens: int
+    ) -> bool:
+        if (
+            self._secondary_min_load_tokens <= 0
+            and self._recompute_ms_per_1k_tokens <= 0.0
+        ):
+            return False
+        if promo_tokens <= 0:
+            return False
+        if (
+            self._secondary_min_load_tokens > 0
+            and promo_tokens < self._secondary_min_load_tokens
+        ):
+            return True
+        if self._recompute_ms_per_1k_tokens > self._h2d_ms_per_1k_tokens:
+            now = time.monotonic()
+            est_promo_s_per_1k = self._decayed_ema(
+                self._tier_promo_s_per_1k_ema[tier_idx],
+                self._tier_promo_updated_at[tier_idx],
+                now,
+            )
+            est_promo_s = (promo_tokens / 1000.0) * est_promo_s_per_1k
+            net_recomp_s = (
+                (promo_tokens / 1000.0)
+                * (self._recompute_ms_per_1k_tokens - self._h2d_ms_per_1k_tokens)
+                / 1000.0
+            )
+            if est_promo_s > net_recomp_s:
+                return True
+        return False
 
     def _observe_secondary_promo_latency(
         self,
@@ -1437,7 +1511,12 @@ class TieringOffloadingManager(OffloadingManager):
         self._tier_promo_updated_at[tier_idx] = now
 
     def _should_skip_secondary_lookup(
-        self, tier_idx: int, req_context: ReqContext
+        self,
+        tier_idx: int,
+        req_context: ReqContext,
+        keys: Sequence[OffloadKey],
+        results: Sequence[LookupResult],
+        sources: Sequence[int | None] | None = None,
     ) -> bool:
         if (
             self._secondary_min_load_tokens <= 0
@@ -1445,17 +1524,70 @@ class TieringOffloadingManager(OffloadingManager):
         ):
             return False
         state = self._req_state.get(req_context.req_id)
-        if state is not None:
-            if state.skip_lookup_tiers and tier_idx in state.skip_lookup_tiers:
-                return True
-            if state.allow_lookup_tiers and tier_idx in state.allow_lookup_tiers:
-                return False
+        if state is not None and (
+            state.skip_lookup_tiers and tier_idx in state.skip_lookup_tiers
+        ):
+            return True
+
+        # Exclude tokens already satisfied by primary or earlier secondary tiers
+        # (never this tier's own hits from an incremental _locate loop) so the
+        # gate weighs this tier's cost against what it can still supply.
+        resolved_in_call = [
+            keys[idx]
+            for idx, res in enumerate(results)
+            if (res is LookupResult.HIT or res is LookupResult.HIT_PENDING)
+            and (sources is None or sources[idx] is None or sources[idx] < tier_idx)
+        ]
+        known = (
+            state.resolved_keys_before_tier.get(tier_idx)
+            if state is not None and state.resolved_keys_before_tier
+            else None
+        )
+        known_grew = False
+        if state is not None and resolved_in_call:
+            if state.resolved_keys_before_tier is None:
+                state.resolved_keys_before_tier = {}
+            known = state.resolved_keys_before_tier.setdefault(tier_idx, set())
+            prev_len = len(known)
+            known.update(resolved_in_call)
+            known_grew = len(known) > prev_len
+        resolved_keys: Collection[OffloadKey] = (
+            known if known is not None else resolved_in_call
+        )
 
         num_prompt = req_context.num_prompt_tokens
         num_comp = req_context.num_computed_tokens
         if num_prompt is None or num_comp is None:
             return False
-        rem = max(0, num_prompt - num_comp)
+
+        upper_tokens = num_prompt
+        cap_narrowed = False
+        if (
+            req_context.max_hit_tokens is not None
+            and req_context.max_hit_tokens < upper_tokens
+        ):
+            upper_tokens = req_context.max_hit_tokens
+            cap_narrowed = True
+
+        if (
+            state is not None
+            and not known_grew
+            and not cap_narrowed
+            and state.lookup_retry_since
+            and tier_idx in state.lookup_retry_since
+        ):
+            # Let an already-issued async lookup finish unless newly resolved
+            # primary/earlier-tier hits or a post-sample cap narrowed the tail.
+            return False
+
+        prompt_rem = max(0, upper_tokens - num_comp)
+
+        if self._group_tokens_per_chunk:
+            rem = max(0, prompt_rem - self._estimate_keys_tokens(resolved_keys))
+        elif resolved_in_call and keys:
+            rem = int(prompt_rem * ((len(keys) - len(resolved_in_call)) / len(keys)))
+        else:
+            rem = prompt_rem
 
         skip = False
         if (
@@ -1484,15 +1616,12 @@ class TieringOffloadingManager(OffloadingManager):
             if est_load_overhead_s > net_recomp_s:
                 skip = True
 
-        if state is not None:
-            if skip:
-                if state.skip_lookup_tiers is None:
-                    state.skip_lookup_tiers = set()
-                state.skip_lookup_tiers.add(tier_idx)
-            else:
-                if state.allow_lookup_tiers is None:
-                    state.allow_lookup_tiers = set()
-                state.allow_lookup_tiers.add(tier_idx)
+        if skip and state is not None:
+            if state.skip_lookup_tiers is None:
+                state.skip_lookup_tiers = set()
+            state.skip_lookup_tiers.add(tier_idx)
+            if state.lookup_retry_since:
+                state.lookup_retry_since.pop(tier_idx, None)
         return skip
 
     def _lookup_secondary(
@@ -1514,7 +1643,9 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
-            if self._should_skip_secondary_lookup(i, req_context):
+            if self._should_skip_secondary_lookup(
+                i, req_context, keys, results, sources
+            ):
                 continue
             tier_keys = [keys[idx] for idx in unresolved]
             probe_start = time.monotonic()
@@ -1608,6 +1739,38 @@ class TieringOffloadingManager(OffloadingManager):
                 # The set needs a promotion of its own, besides any it waits on.
                 self._metrics.on_promotion_without_space(req_context)
             self._release_plan(req_id)
+            if wanted and (
+                self._secondary_min_load_tokens > 0
+                or self._recompute_ms_per_1k_tokens > 0.0
+            ):
+                avail_chunks = max(
+                    0,
+                    self.primary_tier.get_num_available_chunks()
+                    - len(self._unallocated_promotion_keys),
+                )
+                if avail_chunks > 0:
+                    est_wanted = self._estimate_tokens_for_keys(
+                        wanted, position_of, req_context
+                    )
+                    max_fit_tokens = int(
+                        est_wanted * min(1.0, avail_chunks / len(wanted))
+                    )
+                    admitted = state.admitted_promo_tiers_this_step
+                    for tier_idx, tier in enumerate(self.secondary_tiers):
+                        if not tier.access_mode.can_read:
+                            continue
+                        if admitted and tier_idx in admitted:
+                            continue
+                        if self._should_skip_secondary_promotion(
+                            tier_idx, max_fit_tokens
+                        ):
+                            if state.skip_lookup_tiers is None:
+                                state.skip_lookup_tiers = set()
+                            state.skip_lookup_tiers.add(tier_idx)
+                        else:
+                            if state.admitted_promo_tiers_this_step is None:
+                                state.admitted_promo_tiers_this_step = set()
+                            state.admitted_promo_tiers_this_step.add(tier_idx)
             return None
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
@@ -1639,14 +1802,79 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
+        promo_by_tier: dict[int, list[OffloadKey]] = {}
+        promo_tokens_by_tier: dict[int, int] = {}
+        gating_enabled = (
+            self._secondary_min_load_tokens > 0
+            or self._recompute_ms_per_1k_tokens > 0.0
+        )
+        if to_promote and gating_enabled:
+            for tier_idx, key in to_promote:
+                promo_by_tier.setdefault(tier_idx, []).append(key)
+            admitted_tiers = state.admitted_promo_tiers_this_step
+            rejected_tiers: list[int] = []
+            passed_tiers: list[int] = []
+            for tier_idx, tier_keys in promo_by_tier.items():
+                promo_tokens = self._estimate_tokens_for_keys(
+                    tier_keys, position_of, req_context
+                )
+                promo_tokens_by_tier[tier_idx] = promo_tokens
+                if admitted_tiers and tier_idx in admitted_tiers:
+                    passed_tiers.append(tier_idx)
+                elif self._should_skip_secondary_promotion(tier_idx, promo_tokens):
+                    rejected_tiers.append(tier_idx)
+                else:
+                    passed_tiers.append(tier_idx)
+            if rejected_tiers:
+                if state.skip_lookup_tiers is None:
+                    state.skip_lookup_tiers = set()
+                state.skip_lookup_tiers.update(rejected_tiers)
+                if passed_tiers:
+                    if state.admitted_promo_tiers_this_step is None:
+                        state.admitted_promo_tiers_this_step = set()
+                    state.admitted_promo_tiers_this_step.update(passed_tiers)
+                self._release_plan(req_id)
+                return None
+
+        num_pending_residents = (
+            self._count_pending_evictable_residents(to_pin)
+            if (to_promote or adds_keys_among_pending_promotions)
+            else 0
+        )
         if (
             to_promote or adds_keys_among_pending_promotions
         ) and not self._admit_promotions(
             state,
             [key for _, key in to_promote],
-            self._count_pending_evictable_residents(to_pin),
+            num_pending_residents,
         ):
             self._release_plan(req_id)
+            if to_promote and gating_enabled:
+                avail_chunks = max(
+                    0,
+                    self.primary_tier.get_num_available_chunks()
+                    - num_pending_residents
+                    - len(self._unallocated_promotion_keys),
+                )
+                if avail_chunks > 0:
+                    admitted = state.admitted_promo_tiers_this_step
+                    for tier_idx, tier_keys in promo_by_tier.items():
+                        if admitted and tier_idx in admitted:
+                            continue
+                        promo_tokens = promo_tokens_by_tier[tier_idx]
+                        max_fit_tokens = int(
+                            promo_tokens * min(1.0, avail_chunks / len(tier_keys))
+                        )
+                        if self._should_skip_secondary_promotion(
+                            tier_idx, max_fit_tokens
+                        ):
+                            if state.skip_lookup_tiers is None:
+                                state.skip_lookup_tiers = set()
+                            state.skip_lookup_tiers.add(tier_idx)
+                        else:
+                            if state.admitted_promo_tiers_this_step is None:
+                                state.admitted_promo_tiers_this_step = set()
+                            state.admitted_promo_tiers_this_step.add(tier_idx)
             return None
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, position_of[key], req_context)
@@ -2324,6 +2552,7 @@ class TieringOffloadingManager(OffloadingManager):
                     req_context,
                     request_level_tiers,
                 )
+                self._maybe_finalize_request(req_context.req_id)
 
         return primary_result
 
@@ -2710,6 +2939,7 @@ class TieringOffloadingManager(OffloadingManager):
         # submitted finds the space these pins held.
         live = context.live_plan_req_ids
         for req_id, req_state in self._req_state.items():
+            req_state.admitted_promo_tiers_this_step = None
             if req_id in live or not req_state.commit_pins:
                 continue
             if self._plan_has_pending_key(req_state):
@@ -2838,6 +3068,8 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
             state.pending_commit = None
             state.commit_pins.clear()
+            state.resolved_keys_before_tier = None
+            state.admitted_promo_tiers_this_step = None
             state.restart_promotion_attempts()
         self._promotion_failed_requests.clear()
         self._metrics.assert_idle()

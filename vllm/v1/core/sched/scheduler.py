@@ -1205,9 +1205,14 @@ class Scheduler(SchedulerInterface):
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
-            def skip_request(from_queue: RequestQueue) -> None:
+            def skip_request(
+                from_queue: RequestQueue, *, deferred: bool = True
+            ) -> None:
                 request_to_skip = from_queue.pop_request()
-                self.deferred_waiting.add(request_to_skip)
+                if deferred:
+                    self.deferred_waiting.add(request_to_skip)
+                else:
+                    self.deferred_waiting.discard(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
                     step_started_kv_loads.append(request_to_skip)
@@ -1597,7 +1602,11 @@ class Scheduler(SchedulerInterface):
                                 # token budget in this step.
                                 mamba_align_skips += 1
                                 mamba_skipped_req_ids.append(request_id)
-                                skip_request(request_queue)
+                                # Capacity-blocked (out of token budget), not
+                                # deferred on an external wait: keep it out of
+                                # deferred_waiting so prefill_capacity_bound
+                                # stays accurate.
+                                skip_request(request_queue, deferred=False)
                                 continue
                             # Defer cap reached (or cannot be skipped): clear
                             # deferred state so the request counts as

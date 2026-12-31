@@ -123,6 +123,9 @@ class ReqContext:
     num_prompt_tokens: int | None = None
     # Number of prompt and output tokens, excluding speculative tokens.
     num_tokens: int | None = None
+    # Upper bound on total prefix tokens this lookup can reach (e.g. narrowed
+    # after a geometric sample miss in OffloadingConnectorScheduler).
+    max_hit_tokens: int | None = field(default=None, kw_only=True)
 
 
 class LookupResult(Enum):

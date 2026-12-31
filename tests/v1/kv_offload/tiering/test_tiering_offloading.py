@@ -6964,5 +6964,210 @@ def test_promotion_latency_normalization_and_paused_eviction(manager_lock):
         manager.shutdown()
 
 
+def test_secondary_lookup_gate_subtracts_primary_hits(manager_lock):
+    """Cost-aware lookup gating weighs secondary latency against the tokens
+    that tier can still supply, excluding chunks already hit in primary."""
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=16, mmap_region=None)
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            extra_config={
+                "cpu_bytes_to_use": 1 << 20,
+                "recompute_ms_per_1k_tokens": 40.0,
+                "h2d_ms_per_1k_tokens": 2.0,
+                "secondary_latency_ema_alpha": 1.0,
+                "secondary_latency_decay_s": 5.0,
+            }
+        )
+    )
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+
+    class CountingSecondary(MetricsSecondaryTierManager):
+        def __init__(self):
+            super().__init__(spec, parent_ctx, "disk")
+            self.calls = 0
+            self.lookup_result = LookupResult.HIT
+
+        def lookup(self, keys, req_context):
+            self.calls += 1
+            return [self.lookup_result] * len(keys)
+
+    sec = CountingSecondary()
+    manager = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[sec],
+        recompute_ms_per_1k_tokens=40.0,
+        h2d_ms_per_1k_tokens=2.0,
+        secondary_latency_ema_alpha=1.0,
+        secondary_latency_decay_s=5.0,
+        group_tokens_per_chunk=(1000,),
+    )
+    try:
+        # Populate primary with 11 chunks (11k tokens) of a 12k prompt.
+        all_keys = to_keys(list(range(1, 13)))
+        seed_ctx = ReqContext(req_id="seed")
+        manager.on_new_request(seed_ctx)
+        assert (
+            manager.prepare_store(
+                all_keys[:11],
+                [1000 * (i + 1) for i in range(11)],
+                seed_ctx,
+                trigger=StoreTrigger.ON_COMPUTE,
+            )
+            is not None
+        )
+        manager.complete_store(
+            all_keys[:11],
+            [1000 * (i + 1) for i in range(11)],
+            seed_ctx,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=True,
+        )
+        manager.on_request_finished(seed_ctx)
+
+        # Observe 200 ms secondary lookup overhead: worth it for 12k tokens
+        # (12 * 38 = 456 ms > 200 ms), NOT worth it for only 1k remaining
+        # (1 * 38 = 38 ms < 200 ms).
+        now = time.monotonic()
+        manager._observe_secondary_lookup_latency(0, 0.200, now)
+
+        # 1) 11k already hit in primary -> only 1k left -> skip secondary.
+        hit_ctx = ReqContext(
+            req_id="mostly_primary", num_prompt_tokens=12000, num_computed_tokens=0
+        )
+        manager.on_new_request(hit_ctx)
+        res = manager.lookup(all_keys, hit_ctx)
+        assert res[:11] == [LookupResult.HIT] * 11
+        assert res[11] is LookupResult.MISS
+        assert sec.calls == 0
+
+        # 2) Same 12k prompt length with 0 primary hits -> probe secondary.
+        miss_keys = to_keys(list(range(101, 113)))
+        miss_ctx = ReqContext(
+            req_id="all_secondary", num_prompt_tokens=12000, num_computed_tokens=0
+        )
+        manager.on_new_request(miss_ctx)
+        res2 = manager.lookup(miss_keys, miss_ctx)
+        assert res2 == [LookupResult.HIT_PENDING] * 12
+        assert sec.calls == 1
+
+        # 3) Post-sample matched-token crossover in commit_hits(): if lookup
+        # was allowed for a 12k prompt (0 primary hits) with floor=2048, a
+        # partial 1k secondary hit is refused at commit_hits while a 3k
+        # secondary hit commits and queues promotion.
+        manager._secondary_min_load_tokens = 2048
+        partial_1k = to_keys([201])
+        p1_ctx = ReqContext(
+            req_id="partial_1k", num_prompt_tokens=12000, num_computed_tokens=0
+        )
+        manager.on_new_request(p1_ctx)
+        assert manager.commit_hits(partial_1k, [1000], p1_ctx) is None
+
+        partial_3k = to_keys([201, 202, 203])
+        p3_ctx = ReqContext(
+            req_id="partial_3k", num_prompt_tokens=12000, num_computed_tokens=0
+        )
+        manager.on_new_request(p3_ctx)
+        assert manager.commit_hits(partial_3k, [1000, 2000, 3000], p3_ctx) is not None
+    finally:
+        manager.shutdown()
+
+
+def test_flush_pending_and_paused_cascades_same_request(manager_lock):
+    """Flushing pending_cascade_keys while the same finished request also has
+    keys in _paused_cascades submits both before on_request_finished and never
+    raises KeyError."""
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=None)
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            extra_config={
+                "cpu_bytes_to_use": 1 << 20,
+                "secondary_store_pause_after_read_s": 2.0,
+            }
+        )
+    )
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+
+    class RequestLevelTrackingSecondary(MetricsSecondaryTierManager):
+        def __init__(self):
+            super().__init__(spec, parent_ctx, "disk")
+            self.events_log: list[tuple[str, str, list[OffloadKey]]] = []
+
+        def on_new_request(
+            self, req_context: ReqContext
+        ) -> SecondaryTierRequestContext:
+            return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
+
+        def submit_store(self, job_metadata):
+            self.events_log.append(
+                ("store", job_metadata.req_context.req_id, list(job_metadata.keys))
+            )
+            super().submit_store(job_metadata)
+
+        def on_request_finished(self, req_context: ReqContext) -> None:
+            self.events_log.append(("finish", req_context.req_id, []))
+
+    sec = RequestLevelTrackingSecondary()
+    manager = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[sec],
+        secondary_store_pause_after_read_s=2.0,
+    )
+    try:
+        # Activate read holdoff window.
+        manager._tier_last_promo_at[0] = time.monotonic()
+
+        # Request A starts storing k2 (leaving k2 HIT_PENDING in primary).
+        k1, k2 = to_keys([1, 2])
+        ctx_a = ReqContext(req_id="req_a")
+        manager.on_new_request(ctx_a)
+        assert (
+            manager.prepare_store([k2], [32], ctx_a, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+
+        # Request R stores k1 (parked in _paused_cascades due to read holdoff)
+        # and also references k2 which is HIT_PENDING -> parked in
+        # pending_cascade_keys.
+        ctx_r = ReqContext(req_id="req_r")
+        manager.on_new_request(ctx_r)
+        assert (
+            manager.prepare_store(
+                [k1, k2], [16, 32], ctx_r, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        manager.complete_store(
+            [k1], [16], ctx_r, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        assert "req_r" in manager._paused_cascades[0]
+        assert manager._req_state["req_r"].pending_cascade_keys == [k2]
+
+        # Finish R while k1 is paused and k2 is pending.
+        manager.on_request_finished(ctx_r)
+        assert "req_r" in manager._req_state
+        assert not any(ev[0] == "finish" and ev[1] == "req_r" for ev in sec.events_log)
+
+        # Complete A's primary write for k2, then expire the read holdoff so
+        # _flush_pending_cascades hits _cascade_to_tier with the window open.
+        manager.complete_store(
+            [k2], [32], ctx_a, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        manager._tier_last_promo_at[0] -= 3.0
+
+        # Must not raise KeyError; both k1 and k2 must store BEFORE finish.
+        manager.on_schedule_end(ScheduleEndContext((), (), ()))
+        assert "req_r" not in manager._req_state
+        assert not manager._paused_cascades[0]
+
+        r_events = [ev for ev in sec.events_log if ev[1] == "req_r"]
+        assert [ev[0] for ev in r_events] == ["store", "store", "finish"]
+        assert r_events[0][2] == [k1]
+        assert r_events[1][2] == [k2]
+    finally:
+        manager.shutdown()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

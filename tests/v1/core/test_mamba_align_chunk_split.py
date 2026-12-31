@@ -1219,3 +1219,31 @@ def test_mamba_align_skip_bounds_head_starvation():
         assert f"short_{_MAX_MAMBA_ALIGN_DEFER_STEPS}" not in out.num_scheduled_tokens
         scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
     assert admitted_long
+
+
+def test_mamba_align_skip_preserves_prefill_capacity_bound():
+    """A waiting request clipped to 0 by Mamba alignment is capacity-blocked
+    (not deferred), so prefill_capacity_bound stays True."""
+    spec = MambaSpec(block_size=64, shapes=((1, 1),), dtypes=(torch.float32,))
+    scheduler = create_scheduler(
+        max_num_batched_tokens=160,
+        max_model_len=2048,
+        block_size=64,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            spec,
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        ),
+    )
+    (prompt_a,) = create_requests(1, num_tokens=256, req_ids=["a"], block_size=64)
+    (prompt_b,) = create_requests(1, num_tokens=200, req_ids=["b"], block_size=64)
+    scheduler.add_request(prompt_a)
+    scheduler.add_request(prompt_b)
+
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens.get("a") == 128
+    assert "b" not in out.num_scheduled_tokens
+    assert prompt_b not in scheduler.deferred_waiting
+    assert scheduler.prefill_capacity_bound is True
