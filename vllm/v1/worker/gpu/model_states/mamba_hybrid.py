@@ -196,7 +196,9 @@ class MambaHybridModelState(DefaultModelState):
                 self.vllm_config.compilation_config.static_forward_context,
                 self._request_replay_trackers,
                 self._replay_indices,
-                self.max_num_reqs if self.vllm_config.use_request_replay else None,
+                self.max_num_reqs
+                if self.vllm_config.use_request_local_replay_ring
+                else None,
             )
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return

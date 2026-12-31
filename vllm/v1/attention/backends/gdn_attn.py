@@ -231,7 +231,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.num_speculative_blocks = get_mamba_num_speculative_blocks(vllm_config)
-        self.packed_replay = vllm_config.use_request_replay
+        self.use_request_local_replay_ring = vllm_config.use_request_local_replay_ring
         self.checkpoint_alignment = get_kv_cache_checkpoint_alignment(vllm_config)
         self.compilation_config = vllm_config.compilation_config
         self.speculative_config = vllm_config.speculative_config
@@ -297,7 +297,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 self.compilation_config.max_cudagraph_capture_size,
             )
 
-        self.num_state_columns = 1 if self.packed_replay else self.num_spec + 1
+        self.num_state_columns = (
+            1 if self.use_request_local_replay_ring else self.num_spec + 1
+        )
         self.spec_state_indices_tensor: torch.Tensor = torch.empty(
             (self.decode_cudagraph_max_bs, self.num_state_columns),
             dtype=torch.int32,
@@ -483,13 +485,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             # state; resumed one-token chunks can still use the decode kernels.
             assert m.seq_lens_cpu_upper_bound is not None
             query_lens_cpu = query_start_loc_cpu.diff()
-            if self.packed_replay and self.use_spec_decode:
+            if self.use_request_local_replay_ring and self.use_spec_decode:
                 # Without verify rows the runner clears all request trackers.
                 # Even one-token prefill tails must write canonical state.
                 prefill = query_lens_cpu > 0
             elif m.is_prefilling is None:
                 prefill = torch.zeros_like(query_lens_cpu, dtype=torch.bool)
-            elif self.packed_replay:
+            elif self.use_request_local_replay_ring:
                 # The runner already excluded final one-token prompt tails.
                 prefill = m.is_prefilling
             else:
@@ -998,7 +1000,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
 
         plan = m.replay_decode_plan
-        if self.packed_replay and plan is not None:
+        if self.use_request_local_replay_ring and plan is not None:
             # Each state group has its own planner, even with shared metadata.
             size = len(plan.write_pos)
             plan = plan._replace(

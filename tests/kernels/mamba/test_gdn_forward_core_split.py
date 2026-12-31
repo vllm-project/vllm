@@ -433,16 +433,17 @@ def _check_qwen35_spec(cfg, layer):
 @torch.inference_mode()
 def test_qwen35_moe_replay_layout_with_mtp(dist_init):
     cfg = _qwen35_config(multimodal=True, drafts=3)
-    assert cfg.use_request_replay and cfg.use_replayssm_trackers
+    assert cfg.use_request_local_replay_ring and cfg.use_replayssm_trackers
     layer = _new_layer(cfg)
     _check_qwen35_spec(cfg, layer)
     assert layer.replay_ring.spec.block_size == 1
     assert {s[1] for s in layer.replay_ring.shapes} == {20}
     cfg.scheduler_config.disable_hybrid_kv_cache_manager = True
-    assert not cfg.use_request_replay
+    assert cfg.model_config.supports_request_local_replay_ring
+    assert not cfg.use_request_local_replay_ring
     cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
     cfg.cache_config.use_replayssm = False
-    assert not cfg.use_request_replay and not cfg.use_replayssm_trackers
+    assert not cfg.use_request_local_replay_ring and not cfg.use_replayssm_trackers
     assert not hasattr(_new_layer(cfg), "replay_ring")
 
 
@@ -473,7 +474,7 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
     if prefix:
         cfg.cache_config.cache_hit_alignment_tokens = BLOCK_SIZE
         cfg.cache_config.prefix_match_unit = 4
-    assert cfg.use_request_replay and not cfg.use_replayssm_trackers
+    assert cfg.use_request_local_replay_ring and not cfg.use_replayssm_trackers
     layers = GDNStack([_new_layer(cfg) for _ in range(2)])
     spec = _check_qwen35_spec(cfg, layers[0])
     ctx = cfg.compilation_config.static_forward_context
@@ -508,7 +509,8 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
     assert tracker[:3, 0].tolist() == [0, 2, 2]
 
     ref_cfg = _qwen35_config(moe=False, prefix=prefix, window=3)
-    assert not ref_cfg.use_request_replay
+    assert not ref_cfg.model_config.supports_request_local_replay_ring
+    assert not ref_cfg.use_request_local_replay_ring
     ref = _new_layer(ref_cfg)
     ref.kv_cache = tuple(
         torch.zeros((60, *shape), dtype=dtype, device=device)

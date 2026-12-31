@@ -57,7 +57,7 @@ class _QwenGDNWarmupConfig:
     # verifies speculative tokens with strided tracker views.
     replayssm_verify: tuple[torch.Tensor, ...] | None = None
     replayssm_buffer_len: int = 0
-    packed_replay: bool = False
+    use_request_local_replay_ring: bool = False
     # Conv weights as the layer passes them to causal_conv1d_update.
     conv_weight: torch.Tensor | None = None
     conv_bias: torch.Tensor | None = None
@@ -161,16 +161,14 @@ def _qwen_gdn_warmup_config(
             post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
             replayssm_cache=replayssm_cache,
             replayssm_verify=(
-                (
-                    *replayssm_cache,
-                    layer._replayssm_ring_start,
-                    layer._replayssm_prev_num_accepted,
-                )
+                (*replayssm_cache, *layer._replayssm_tracker)
                 if replayssm_cache is not None
                 and getattr(layer, "use_replayssm_trackers", False)
                 else None
             ),
-            packed_replay=getattr(layer, "packed_replay", False),
+            use_request_local_replay_ring=getattr(
+                layer, "use_request_local_replay_ring", False
+            ),
             replayssm_buffer_len=int(getattr(layer, "replayssm_buffer_len", 0) or 0),
             conv_weight=layer.conv1d.weight.view(
                 layer.conv1d.weight.size(0), layer.conv1d.weight.size(2)
@@ -451,7 +449,9 @@ def _warm_replayssm_decode_kernel(
                     (num_reqs, 1, config.hv, config.v), dtype=x_dtype, device=device
                 ),
                 ssm_state_indices=slots,
-                ring_block_indices=slots if config.packed_replay else None,
+                ring_block_indices=slots
+                if config.use_request_local_replay_ring
+                else None,
                 write_pos=torch.zeros(num_reqs, dtype=torch.int32, device=device),
                 is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
                 use_qk_l2norm_in_kernel=True,
@@ -480,7 +480,7 @@ def _warm_gdn_replayssm_verify_kernel(
     )
     indices = (
         torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
-        if config.packed_replay
+        if config.use_request_local_replay_ring
         else None
     )
     state_fp32 = state.dtype == torch.float32

@@ -135,7 +135,7 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
     )
 
     # Use a separate scratch block for the rings during materialization.
-    ring_slots = int(config.use_request_replay)
+    ring_slots = int(config.use_request_local_replay_ring)
     num_slots = min(num_committable_kv_blocks(runner) - 1 - ring_slots, 2)
     if num_slots <= 0:
         return

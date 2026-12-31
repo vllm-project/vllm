@@ -726,20 +726,15 @@ class VllmConfig:
         )
 
     @property
-    def use_request_replay(self) -> bool:
-        """Keep replay history outside the prefix-cacheable state pages."""
-        parallel = self.parallel_config
+    def use_request_local_replay_ring(self) -> bool:
+        """Whether replay rings are managed per request."""
         return (
             self.cache_config.use_replayssm
             and self.model_config is not None
-            and self.model_config.use_request_replay_ring
-            and self.mamba_config.backend == MambaBackendEnum.TRITON
+            and self.model_config.supports_request_local_replay_ring
             and not self.scheduler_config.disable_hybrid_kv_cache_manager
-            and parallel.pipeline_parallel_size == 1
-            and parallel.max_dcp_size == 1
-            and parallel.prefill_context_parallel_size == 1
-            and not parallel.use_ubatching
-            and self.kv_transfer_config is None
+            and self.parallel_config.pipeline_parallel_size == 1
+            and self.parallel_config.max_dcp_size == 1
         )
 
     @property

@@ -90,7 +90,9 @@ def _rel(x, ref):
     return ((x.double() - ref).norm() / ref.norm()).item()
 
 
-def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0, packed=False):
+def _run_spec_decode(
+    state_dtype, T, v_scale, *, extra_capacity=0, use_request_local_replay_ring=False
+):
     """Worst relative errors of the outputs, the ring states and the
     materialized states over a run."""
     set_random_seed(0)
@@ -106,7 +108,7 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0, packed=False)
     d_cache = torch.randn(num_slots, HV, ring_len, V, device=device).to(state_dtype)
     k_cache = torch.randn(num_slots, H, ring_len, K, device=device).to(state_dtype)
     g_cache = torch.randn(num_slots, HV, ring_len, device=device)
-    num_trackers = batch if packed else num_slots
+    num_trackers = batch if use_request_local_replay_ring else num_slots
     trackers = torch.zeros(num_trackers, 6, device=device, dtype=torch.int32)
     trackers[:, 0] = torch.randint(0, ring_len, (num_trackers,), device=device)
     ring_start, num_committed = trackers[:, 0], trackers[:, 1]
@@ -116,8 +118,10 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0, packed=False)
         # The live slot can be a strided first column of the state table.
         slots = torch.stack((slots, torch.zeros_like(slots)), dim=1)[:, 0]
         assert slots.stride(0) == 2
-    requests = slots.new_tensor([2, 0, 3, 1, -1]) if packed else slots
-    rings = slots.new_tensor([7, 5, 9, 8, NULL_BLOCK_ID]) if packed else slots
+    requests = rings = slots
+    if use_request_local_replay_ring:
+        requests = slots.new_tensor([2, 0, 3, 1, -1])
+        rings = slots.new_tensor([7, 5, 9, 8, NULL_BLOCK_ID])
     true_state = {s: state[s].double() for s in slots[:batch].tolist()}
     out_err = state_err = 0.0
 
@@ -151,8 +155,8 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0, packed=False)
             slots,
             cu_seqlens,
             out,
-            request_indices=requests if packed else None,
-            ring_block_indices=rings if packed else None,
+            request_indices=requests if use_request_local_replay_ring else None,
+            ring_block_indices=rings if use_request_local_replay_ring else None,
             max_query_len=T,
             logical_window=WINDOW,
             scale=scale,
@@ -213,7 +217,9 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0, packed=False)
         ring_start[requests[:batch]],
         num_committed[requests[:batch]],
         active,
-        ring_tables=_cuda_i64_ptrs([slots, rings]) if packed else None,
+        ring_tables=_cuda_i64_ptrs([slots, rings])
+        if use_request_local_replay_ring
+        else None,
         num_reqs=batch,
         state_dtype=state_dtype,
         ring_dtype=state_dtype,
@@ -251,7 +257,7 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_request_replay_mtp3_matches_recurrence(state_dtype):
-    _run_spec_decode(state_dtype, T=4, v_scale=1.0, packed=True)
+    _run_spec_decode(state_dtype, T=4, v_scale=1.0, use_request_local_replay_ring=True)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA graphs")

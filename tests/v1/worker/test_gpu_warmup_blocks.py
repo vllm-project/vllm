@@ -102,7 +102,7 @@ def _make_runner(
         speculator=None,
         rejection_sampler=None,
         decode_query_len=num_spec_steps + 1,
-        use_request_replay=False,
+        use_request_local_replay_ring=False,
         is_pooling_model=False,
         is_encoder_decoder=False,
         is_last_pp_rank=True,
@@ -330,7 +330,7 @@ def test_context_prefill_warmup_stays_within_the_context_and_vocabulary(
     """A long model length must not inflate the context past what the step
     needs, nor its prompt ids past the vocabulary they embed from."""
     runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
-    runner.use_request_replay = alignment is not None
+    runner.use_request_local_replay_ring = alignment is not None
     runner.kv_cache_config.cache_hit_alignment_tokens = alignment
     runner.extensible_kv_cache = _StubExtensibleCache(1024)
     outputs: list[SchedulerOutput] = []

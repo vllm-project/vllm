@@ -858,7 +858,7 @@ class Qwen3_5ForCausalLMBase(
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
             vllm_config.cache_config.use_replayssm
-            and not vllm_config.use_request_replay,
+            and not vllm_config.use_request_local_replay_ring,
         )
 
     @classmethod
@@ -883,7 +883,8 @@ class Qwen3_5ForCausalLMBase(
             hf_config.linear_conv_kernel_dim,
             num_spec,
             cache_config.replayssm_buffer_len
-            if cache_config.use_replayssm and not vllm_config.use_request_replay
+            if cache_config.use_replayssm
+            and not vllm_config.use_request_local_replay_ring
             else None,
         )
 
@@ -923,7 +924,7 @@ class Qwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
 
 
 class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
-    use_request_replay_ring: ClassVar[bool] = True
+    supports_request_local_replay_ring: ClassVar[bool] = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -1065,39 +1066,13 @@ class Qwen3_5ForConditionalGeneration(
         cls,
         vllm_config: "VllmConfig",
     ) -> tuple[torch.dtype, ...]:
-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
-            vllm_config.model_config.dtype,
-            vllm_config.cache_config.mamba_cache_dtype,
-            vllm_config.cache_config.mamba_ssm_cache_dtype,
-            vllm_config.cache_config.use_replayssm
-            and not vllm_config.use_request_replay,
-        )
+        return Qwen3_5ForCausalLMBase.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
     ) -> MambaStateShapes:
-        parallel_config = vllm_config.parallel_config
-        hf_config = vllm_config.model_config.hf_text_config
-        tp_size = parallel_config.tensor_parallel_size
-        num_spec = (
-            vllm_config.speculative_config.num_speculative_tokens
-            if vllm_config.speculative_config
-            else 0
-        )
-        cache_config = vllm_config.cache_config
-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
-            tp_size,
-            hf_config.linear_num_key_heads,
-            hf_config.linear_num_value_heads,
-            hf_config.linear_key_head_dim,
-            hf_config.linear_value_head_dim,
-            hf_config.linear_conv_kernel_dim,
-            num_spec,
-            cache_config.replayssm_buffer_len
-            if cache_config.use_replayssm and not vllm_config.use_request_replay
-            else None,
-        )
+        return Qwen3_5ForCausalLMBase.get_mamba_state_shape_from_config(vllm_config)
 
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
@@ -1164,7 +1139,7 @@ class Qwen3_5_MoeMixtureOfExperts(MixtureOfExperts):
 class Qwen3_5MoeForConditionalGeneration(
     Qwen3_5ForConditionalGeneration, Qwen3_5_MoeMixtureOfExperts
 ):
-    use_request_replay_ring: ClassVar[bool] = True
+    supports_request_local_replay_ring: ClassVar[bool] = True
 
     # For MoE LoRA weights loading
     is_3d_moe_weight: ClassVar[bool] = True

@@ -2476,8 +2476,8 @@ class ModelConfig:
         return self._model_info.supports_replayssm
 
     @property
-    def use_request_replay_ring(self) -> bool:
-        return self._model_info.use_request_replay_ring
+    def supports_request_local_replay_ring(self) -> bool:
+        return self._model_info.supports_request_local_replay_ring
 
     @property
     def use_mla(self) -> bool:
