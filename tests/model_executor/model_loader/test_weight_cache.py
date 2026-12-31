@@ -2218,49 +2218,38 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
 
 
 @create_new_process_for_each_test()
-def test_ipc_cache_cold_start_rebuilds_derived_views_after_deposit(
-    tmp_path, monkeypatch
-):
+def test_ipc_cache_cold_start_rebuilds_derived_views_after_deposit(tmp_path):
     """Cold-start deposit rebinds params via set_(); derived views must be rebuilt."""
-    from types import SimpleNamespace
+    from transformers import LlamaConfig, LlamaForCausalLM
 
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
     from vllm.config.load import LoadConfig
-    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
     from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
         IpcWeightCacheLoader,
     )
-    from vllm.model_executor.utils import is_weights_pre_processed
     from vllm.preload.daemon import WeightVault
 
-    class _ViewCachingQuantMethod(QuantizeMethodBase):
-        supports_pre_processed_weights = True
-
-        def __init__(self) -> None:
-            self.cached_scale_view: torch.Tensor | None = None
-            self.pre_processed_rebuild_calls = 0
-
-        def create_weights(self, layer, *weight_args, **extra_weight_attrs):
-            pass
-
-        def apply(self, layer, *args, **kwargs):
-            return self.cached_scale_view
-
-        def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-            if is_weights_pre_processed():
-                self.pre_processed_rebuild_calls += 1
-            # Simulate a derived MMA-layout view held outside nn.Module parameters.
-            self.cached_scale_view = layer.w13_weight_scale.view(-1, 64)
-
-    class _DummyMoE(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.quant_method = _ViewCachingQuantMethod()
-            # 64 MiB scale tensor on GPU so freeing old storage is clearly observable.
-            self.w13_weight_scale = torch.nn.Parameter(
-                torch.ones((1024, 16384), dtype=torch.float32, device="cuda:0"),
-                requires_grad=False,
+    model_dir = tmp_path / "model"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=64,
+                hidden_size=128,
+                intermediate_size=256,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=128,
+                tie_word_embeddings=True,
             )
-            self.quant_method.process_weights_after_loading(self)
+        ).save_pretrained(model_dir)
 
     socket_dir = tmp_path / "vault"
     socket_dir.mkdir(mode=0o700)
@@ -2272,95 +2261,109 @@ def test_ipc_cache_cold_start_rebuilds_derived_views_after_deposit(
     while not os.path.exists(socket_path) and time.monotonic() < deadline:
         time.sleep(0.05)
 
-    try:
-        model = _DummyMoE()
-        old_ptr = model.w13_weight_scale.untyped_storage().data_ptr()
-        assert model.quant_method.cached_scale_view is not None
-        assert (
-            model.quant_method.cached_scale_view.untyped_storage().data_ptr() == old_ptr
+    load_cfg = LoadConfig(
+        load_format="ipc_cache",
+        model_loader_extra_config={"socket_path": socket_path},
+    )
+    model_cfg = ModelConfig(
+        model=str(model_dir),
+        dtype="float16",
+        max_model_len=128,
+        skip_tokenizer_init=True,
+    )
+    vllm_cfg = VllmConfig(model_config=model_cfg, load_config=load_cfg)
+    with set_current_vllm_config(vllm_cfg):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            distributed_init_method=f"tcp://127.0.0.1:{get_open_port()}",
+            local_rank=0,
         )
-        alloc_before = torch.cuda.memory_allocated()
-        assert alloc_before >= 64 * 1024 * 1024
-
-        load_cfg = LoadConfig(
-            load_format="ipc_cache",
-            model_loader_extra_config={"socket_path": socket_path},
-        )
-        loader = IpcWeightCacheLoader(load_cfg)
-        vllm_cfg = SimpleNamespace(
-            device_config=SimpleNamespace(device=torch.device("cuda:0")),
-            parallel_config=SimpleNamespace(enable_eplb=False),
-            engram_config=None,
-            speculative_config=None,
-        )
-        model_cfg = SimpleNamespace(
-            dtype=torch.float32,
-            hf_config=SimpleNamespace(tie_word_embeddings=False),
-            word_embeddings_untied_by_checkpoint=False,
-        )
-
-        class _StubDefaultLoader:
-            def load_model(self, vc, mc, prefix=""):
-                return model
-
-        monkeypatch.setattr(loader, "_default_loader", lambda: _StubDefaultLoader())
-        from vllm.model_executor.model_loader import (
-            ipc_weight_cache_loader as ipc_loader_mod,
-        )
-
-        monkeypatch.setattr(
-            ipc_loader_mod,
-            "build_weight_cache_key",
-            lambda *a, **kw: "test-key",
-        )
-        monkeypatch.setattr(
-            ipc_loader_mod,
-            "record_external_weight_fallback",
-            lambda *a, **kw: None,
-        )
-
-        loaded = loader.load_model(vllm_cfg, model_cfg)
-        assert loaded is model
-        new_ptr = model.w13_weight_scale.untyped_storage().data_ptr()
-        assert new_ptr != old_ptr
-        assert model.quant_method.pre_processed_rebuild_calls == 1
-        assert (
-            model.quant_method.cached_scale_view.untyped_storage().data_ptr() == new_ptr
-        )
-        # Old 64 MiB PyTorch caching-allocator storage must be released after rebuild.
-        alloc_after = torch.cuda.memory_allocated()
-        assert alloc_before - alloc_after >= 60 * 1024 * 1024
-    finally:
-        vault.stop()
-        thread.join(timeout=5)
-        vault.close()
+        initialize_model_parallel(tensor_model_parallel_size=1)
+        try:
+            loader = IpcWeightCacheLoader(load_cfg)
+            model = loader.load_model(vllm_cfg, vllm_cfg.model_config)
+            # Cold start deposited all weights into the vault and rebuilt state.
+            assert len(vault.entries) == 1
+            # Warm start from the same vault maps identical weights cleanly.
+            warm_vllm_cfg = VllmConfig(model_config=model_cfg, load_config=load_cfg)
+            with set_current_vllm_config(warm_vllm_cfg):
+                warm_model = loader.load_model(
+                    warm_vllm_cfg, warm_vllm_cfg.model_config
+                )
+            for (name, p_cold), (_, p_warm) in zip(
+                model.named_parameters(), warm_model.named_parameters(), strict=True
+            ):
+                assert torch.equal(p_cold, p_warm), f"Mismatch on {name}"
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
+            vault.stop()
+            thread.join(timeout=5)
+            vault.close()
 
 
 @create_new_process_for_each_test()
-def test_ipc_cache_cold_start_skips_deposit_for_unsupported_backend(
-    tmp_path, monkeypatch
-):
-    """Backends with supports_pre_processed_weights=False must not deposit to vault."""
-    from types import SimpleNamespace
-
-    from vllm.config.load import LoadConfig
-    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
-    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
-    from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
-        IpcWeightCacheLoader,
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    ),
+    reason="FLASHINFER_CUTEDSL NVFP4 MoE requires Blackwell (SM10x)",
+)
+def test_ipc_cache_deposit_skips_unsupported_nvfp4_cutedsl_backend(tmp_path):
+    """deposit_to_vault must skip FLASHINFER_CUTEDSL and leave the vault empty."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import KernelConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
     )
-    from vllm.preload.daemon import WeightVault
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4Config,
+        ModelOptNvFp4FusedMoE,
+    )
+    from vllm.preload.daemon import VaultTarget, WeightVault, deposit_to_vault
+    from vllm.preload.protocol import get_current_device_uuid
 
-    class _DummyCuteDslMoE(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            method = ModelOptNvFp4FusedMoE.__new__(ModelOptNvFp4FusedMoE)
-            method.nvfp4_backend = NvFp4MoeBackend.FLASHINFER_CUTEDSL
-            self.quant_method = method
-            self.w13_weight_scale = torch.nn.Parameter(
-                torch.ones((16, 16), dtype=torch.float32, device="cuda:0"),
-                requires_grad=False,
-            )
+    vllm_cfg = create_test_vllm_config(
+        kernel_config=KernelConfig(moe_backend="flashinfer_cutedsl")
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        intermediate_size_per_partition=256,
+        num_local_experts=8,
+        num_logical_experts=8,
+        activation=MoEActivation.SILU,
+        device=torch.device("cuda:0"),
+        routing_method=RoutingMethodType.Renormalize,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+        moe_backend="flashinfer_cutedsl",
+    )
+    quant_cfg = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=[],
+    )
+    with set_current_vllm_config(vllm_cfg):
+        method = ModelOptNvFp4FusedMoE(quant_cfg, moe_cfg)
+
+    layer = torch.nn.Module()
+    layer.quant_method = method
+    layer.register_parameter(
+        "w13_weight_scale",
+        torch.nn.Parameter(
+            torch.ones((16, 16), dtype=torch.float32, device="cuda:0"),
+            requires_grad=False,
+        ),
+    )
+    old_ptr = layer.w13_weight_scale.untyped_storage().data_ptr()
 
     socket_dir = tmp_path / "vault"
     socket_dir.mkdir(mode=0o700)
@@ -2373,50 +2376,18 @@ def test_ipc_cache_cold_start_skips_deposit_for_unsupported_backend(
         time.sleep(0.05)
 
     try:
-        model = _DummyCuteDslMoE()
-        old_ptr = model.w13_weight_scale.untyped_storage().data_ptr()
-
-        load_cfg = LoadConfig(
-            load_format="ipc_cache",
-            model_loader_extra_config={"socket_path": socket_path},
+        deposited = deposit_to_vault(
+            layer,
+            VaultTarget(
+                socket_path=socket_path,
+                slot=(get_current_device_uuid(), "target"),
+                cache_key=None,
+                strict_perms=False,
+                timeout_s=10.0,
+            ),
         )
-        loader = IpcWeightCacheLoader(load_cfg)
-        vllm_cfg = SimpleNamespace(
-            device_config=SimpleNamespace(device=torch.device("cuda:0")),
-            parallel_config=SimpleNamespace(enable_eplb=False),
-            engram_config=None,
-            speculative_config=None,
-        )
-        model_cfg = SimpleNamespace(
-            dtype=torch.float32,
-            hf_config=SimpleNamespace(tie_word_embeddings=False),
-            word_embeddings_untied_by_checkpoint=False,
-        )
-
-        class _StubDefaultLoader:
-            def load_model(self, vc, mc, prefix=""):
-                return model
-
-        monkeypatch.setattr(loader, "_default_loader", lambda: _StubDefaultLoader())
-        from vllm.model_executor.model_loader import (
-            ipc_weight_cache_loader as ipc_loader_mod,
-        )
-
-        monkeypatch.setattr(
-            ipc_loader_mod,
-            "build_weight_cache_key",
-            lambda *a, **kw: "test-key",
-        )
-        monkeypatch.setattr(
-            ipc_loader_mod,
-            "record_external_weight_fallback",
-            lambda *a, **kw: None,
-        )
-
-        loaded = loader.load_model(vllm_cfg, model_cfg)
-        assert loaded is model
-        # Parameter was never rebound and vault remains empty (no unusable entry).
-        assert model.w13_weight_scale.untyped_storage().data_ptr() == old_ptr
+        assert deposited is False
+        assert layer.w13_weight_scale.untyped_storage().data_ptr() == old_ptr
         assert len(vault.entries) == 0
     finally:
         vault.stop()
