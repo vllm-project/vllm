@@ -64,7 +64,7 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
-from vllm.v1.core import kv_cache_utils
+from vllm.v1.core import kv_cache_utils, pooling_kv
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
@@ -179,6 +179,9 @@ class EngineCore:
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
         self._weight_version = WeightVersionState()
+
+        if pooling_kv.enabled(vllm_config):
+            pooling_kv.require_single_pass(vllm_config)
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -1319,6 +1322,9 @@ class EngineCore:
             )
 
         # The sender cache has already been updated, even for rejected requests.
+        # Direct EngineCoreRequest inputs can bypass InputProcessor.
+        if pooling_kv.enabled(self.vllm_config):
+            pooling_kv.validate_request(self.vllm_config, request)
         if (pooling_params := request.pooling_params) is not None:
             supported_pooling_tasks = [
                 task for task in self.get_supported_tasks() if task in POOLING_TASKS

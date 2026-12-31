@@ -16,6 +16,7 @@ from vllm.utils.collection_utils import chunk_list
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core import pooling_kv
 from vllm.v1.core.kv_cache_config_builder import (
     KVCacheConfigBuilder,
     get_kv_cache_config_builder,
@@ -1338,6 +1339,17 @@ def plan_kv_cache(
 
     """
     builder = get_kv_cache_config_builder(vllm_config)
+    single_pass_tokens = None
+    if pooling_kv.enabled(vllm_config):
+        single_pass_tokens = pooling_kv.require_single_pass(vllm_config)
+        if (
+            type(builder) is not DefaultKVCacheConfigBuilder
+            or len(global_kv_cache_groups) != 1
+            or len(layer_configs) != 1
+        ):
+            raise ValueError(
+                "single_pass_pooling requires one group and the default builder"
+            )
     parallel_config = vllm_config.parallel_config
     workers_per_stage = len(layer_configs) // parallel_config.pipeline_parallel_size
     stage_layers = [frozenset(layers) for layers in layer_configs[::workers_per_stage]]
@@ -1352,6 +1364,11 @@ def plan_kv_cache(
     stage_memory = [
         min(chunk) for chunk in chunk_list(available_memory, workers_per_stage)
     ]
+
+    if single_pass_tokens is not None:
+        stage_memory[0] = pooling_kv.bounded_memory(
+            vllm_config, global_kv_cache_groups[0], bytes_per_block[0], stage_memory[0]
+        )
 
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect
@@ -1385,6 +1402,10 @@ def plan_kv_cache(
         if global_kv_cache_groups
         else 1
     )
+    if single_pass_tokens is not None:
+        num_blocks = pooling_kv.cap_blocks(
+            vllm_config, global_kv_cache_groups[0], num_blocks, single_pass_tokens
+        )
     stage_configs: list[KVCacheConfig] = []
     for layers, groups in zip(stage_layers, groups_per_stage):
         assert sum(len(group.layer_names) for group in groups) == len(layers), (
@@ -1611,7 +1632,10 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         num_blocks: int,
     ) -> KVCacheConfig:
         """See `KVCacheConfigBuilder.get_kv_cache_config_from_groups`."""
-        return get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+        plan = get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+        if pooling_kv.enabled(vllm_config):
+            return pooling_kv.place(vllm_config, plan)
+        return plan
 
 
 def finalize_extensible_kv_cache(

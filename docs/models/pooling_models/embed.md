@@ -172,6 +172,38 @@ print(f"Embeddings: {embeds!r} (size={len(embeds)})")
 
 A code example can be found here: [examples/basic/offline_inference/embed.py](../../../examples/basic/offline_inference/embed.py)
 
+#### Single-step KV storage for Qwen3 embeddings
+
+If the KV cache for a long context does not fit on one GPU, set `additional_config={"single_pass_pooling": True}` to share one KV allocation across attention layers. This experimental option is off by default. It keeps causal paged attention. Each sequence finishes in one scheduler step, so the next layer can overwrite the previous layer's keys and values. A list of inputs can still span multiple steps.
+
+```python
+from vllm import LLM
+
+llm = LLM(
+    model="Qwen/Qwen3-Embedding-0.6B",
+    runner="pooling",
+    dtype="bfloat16",
+    max_model_len=8192,
+    max_num_batched_tokens=8192,
+    max_num_seqs=64,
+    block_size=64,
+    kv_cache_memory_bytes=48 * 1024**2,
+    enable_prefix_caching=False,
+    enable_chunked_prefill=False,
+    async_scheduling=False,
+    attention_config={"backend": "FLASH_ATTN", "flash_attn_version": 2},
+    additional_config={"single_pass_pooling": True},
+)
+outputs = llm.embed(["What is vLLM?", "vLLM serves language models."])
+print([len(output.outputs.embedding) for output in outputs])
+```
+
+For this model, a 64-token BF16 block takes 256 KiB per layer. The 48 MiB KV budget holds 192 blocks, including one reserved null block. One 8192-token sequence needs 128 usable blocks. A larger budget cannot increase capacity beyond the maximum blocks needed in one step. Model weights and temporary buffers use additional memory.
+
+Use this option only for text-only Qwen3 sequence embeddings with `LAST` pooling, BF16, FlashAttention 2 on one CUDA GPU, and one uniform full-attention group. This mode requires `block_size=64` and the `LBNHC` KV cache layout. Set a positive KV budget and a fixed context length that fits in the step token budget. Leave prefix caching, chunked prefill, chunked embedding processing, and asynchronous scheduling disabled. The engine rejects incompatible configurations such as KV transfer, KV offloading, LoRA, and quantization. It accepts independent embedding requests only. Prompt embeddings and resumed requests require a different configuration.
+
+To restore normal KV allocation, omit `single_pass_pooling` and remove or adjust the KV budget. Batch composition can affect numerical results even when the attention backend stays the same.
+
 ### `LLM.encode`
 
 The [encode][vllm.entrypoints.pooling.offline.PoolingOfflineMixin.encode] method is available to all pooling models in vLLM.
