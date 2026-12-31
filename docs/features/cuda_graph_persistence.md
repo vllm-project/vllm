@@ -40,7 +40,7 @@ processes, which vLLM therefore starts with `spawn`; setting
 Persistence covers FULL decode CUDA graphs (`cudagraph_mode` `FULL` or
 `FULL_DECODE_ONLY`; other graphs are captured as usual) on CUDA; on other
 platforms vLLM turns the flag off with a warning. With weights from
-[`vllm preload`](preload.md), start the daemon with
+[`vllm preload`](fast_start.md), start the daemon with
 `--weight-cache-backend vmm_ipc`, which maps the weights at addresses Foundry
 keeps from SAVE to LOAD; with the default `torch_ipc` backend the engine starts
 natively. When Foundry is not
