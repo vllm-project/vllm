@@ -61,6 +61,7 @@ def select_store_candidates(
     start_chunk_idxs: Sequence[int],
     *,
     num_hit_tokens: int | None = None,
+    max_chunks: int | None = None,
 ) -> StoreCandidates | None:
     """Select the computed chunks of a request, from the given chunk of each group.
 
@@ -71,6 +72,8 @@ def select_store_candidates(
         start_chunk_idxs: for each group, the first chunk that the trigger did
             not store yet.
         num_hit_tokens: select only chunks of this cache hit, if given.
+        max_chunks: select at most this many chunks of each group that keeps
+            its running blocks, if given.
 
     Returns:
         Return None only for a running request when no group can advance.
@@ -176,6 +179,7 @@ def select_store_candidates(
                 reachable_boundaries=reachable_boundaries,
             )
 
+        num_selected = 0
         for abs_chunk_idx in iter_store_chunks(
             config,
             group_config,
@@ -196,6 +200,10 @@ def select_store_candidates(
             new_offload_keys.append(group_state.offload_keys[abs_chunk_idx])
             positions.append((abs_chunk_idx + 1) * group_config.tokens_per_chunk)
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
+            num_selected += 1
+            if num_selected == max_chunks and not group_config.frees_running_blocks:
+                group_store_ranges[-1] = (start_chunk_idx, abs_chunk_idx + 1)
+                break
 
     return StoreCandidates(
         new_offload_keys,

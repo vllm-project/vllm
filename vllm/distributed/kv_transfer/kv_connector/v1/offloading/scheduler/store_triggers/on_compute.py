@@ -82,6 +82,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._dropped_chunks: dict[ReqId, set[tuple[int, int]]] = {}
         # Per draining request, consecutive passes that made no store job.
         self._drain_declines: dict[ReqId, int] = {}
+        # Running requests whose last pass the tier declined.
+        self._declined: set[ReqId] = set()
 
     @override
     def on_request_admitted(
@@ -108,6 +110,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     def on_request_removed(self, req_id: ReqId) -> None:
         self._next_stored_chunk_idxs.pop(req_id, None)
         self._next_offer_tokens.pop(req_id, None)
+        self._declined.discard(req_id)
         self._forget_drain(req_id)
 
     @override
@@ -144,6 +147,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._draining.clear()
         self._dropped_chunks.clear()
         self._drain_declines.clear()
+        self._declined.clear()
 
     def _forget_drain(self, req_id: ReqId) -> None:
         self._draining.discard(req_id)
@@ -270,7 +274,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 < next_offer_tokens.get(req_id, 0)
             ):
                 continue
-            self._offer(req_status, scheduler_output, sink, drain=False)
+            self._offer_running(req_status, scheduler_output, sink)
 
     @override
     def draining_req_ids(self) -> Collection[ReqId]:
@@ -280,6 +284,26 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     def needs_write_candidates(self, scheduler_output: SchedulerOutput) -> bool:
         return bool(scheduler_output.finished_req_ids or self._draining)
 
+    def _offer_running(
+        self,
+        req_status: RequestOffloadState,
+        scheduler_output: SchedulerOutput,
+        sink: StoreJobSink,
+    ) -> None:
+        """Offer a running request's next chunks. After a pass that the tier
+        declined, offer one chunk first, and the rest once the tier takes it."""
+        req_id = req_status.req.request_id
+        if req_id in self._declined:
+            result = self._offer(
+                req_status, scheduler_output, sink, drain=False, max_chunks=1
+            )
+            if not (result.done or result.progressed):
+                return
+            self._declined.discard(req_id)
+        result = self._offer(req_status, scheduler_output, sink, drain=False)
+        if not (result.done or result.progressed):
+            self._declined.add(req_id)
+
     def _offer(
         self,
         req_status: RequestOffloadState,
@@ -287,6 +311,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         sink: StoreJobSink,
         *,
         drain: bool,
+        max_chunks: int | None = None,
     ) -> _OfferResult:
         """Offer the request's next chunks and make their store job.
 
@@ -303,7 +328,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             next_idxs = [0] * len(req_status.group_states)
             self._next_stored_chunk_idxs[req_id] = next_idxs
         candidates = select_store_candidates(
-            self._config, scheduler_output, req_status, next_idxs
+            self._config,
+            scheduler_output,
+            req_status,
+            next_idxs,
+            max_chunks=max_chunks,
         )
         result = self._store_candidates(
             req_status, next_idxs, candidates, sink, drain=drain
