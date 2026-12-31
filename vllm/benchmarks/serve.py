@@ -1908,8 +1908,8 @@ def add_cli_args(parser: FlexibleArgumentParser):
         help="If positive, send short text-only probes at this rate (req/s) "
         "alongside the main workload, bypassing --max-concurrency, and report "
         "their latency separately. Each vllm-rerank probe sends a query "
-        "and one document. Useful for measuring how the main workload "
-        "stalls unrelated requests.",
+        "and one document. The openai-audio backend does not support probes. "
+        "Useful for measuring how the main workload stalls unrelated requests.",
     )
     parser.add_argument(
         "--disable-tqdm",
@@ -2204,6 +2204,11 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     print(redact_sensitive_namespace(args, _SENSITIVE_ARG_FIELDS))
     if args.max_concurrency is not None and args.max_concurrency <= 0:
         raise ValueError("--max-concurrency must be greater than 0")
+    if args.backend == "openai-audio" and args.probe_request_rate > 0:
+        raise ValueError(
+            "--probe-request-rate is not supported with --backend openai-audio "
+            "because probes are text-only."
+        )
 
     random.seed(args.seed)
     np.random.seed(args.seed)

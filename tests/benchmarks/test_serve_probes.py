@@ -16,7 +16,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from vllm.benchmarks.datasets import SampleRequest
-from vllm.benchmarks.serve import TaskType, benchmark
+from vllm.benchmarks.serve import TaskType, add_cli_args, benchmark, main_async
+from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -144,3 +145,20 @@ async def test_rerank_probes_send_query_and_document():
         docs = probe["documents"]
         assert isinstance(docs, list) and len(docs) == 1
         assert isinstance(docs[0], str) and docs[0].strip()
+
+
+@pytest.mark.asyncio
+async def test_openai_audio_rejects_probes_before_model_discovery():
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    async with TestServer(web.Application()) as server:
+        args = parser.parse_args(
+            [
+                f"--base-url={str(server.make_url('')).rstrip('/')}",
+                "--backend=openai-audio",
+                "--endpoint=/v1/audio/transcriptions",
+                "--probe-request-rate=5",
+            ]
+        )
+        with pytest.raises(ValueError, match="--probe-request-rate.*openai-audio"):
+            await main_async(args)

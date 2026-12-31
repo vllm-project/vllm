@@ -829,6 +829,8 @@ occupies the frontend.
 Setting `--probe-request-rate` to a positive value sends short text-only probes
 at that rate (requests per second) alongside the main workload.
 With `--backend vllm-rerank`, each probe sends a query and one document.
+With `--backend openai-audio`, leave `--probe-request-rate` at its default of
+`0` because every request requires audio input.
 Probes bypass `--max-concurrency` and their latency is reported separately, so
 the probe percentiles directly measure the interference that the main workload
 inflicts on unrelated requests.
