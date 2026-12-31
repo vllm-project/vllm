@@ -29,6 +29,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_config
 from vllm.distributed.parallel_state import get_world_group
+from vllm.distributed.utils import all_reduce_int
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -152,10 +153,7 @@ def _all_ranks_accept(accept: bool) -> bool:
     collectives. The world group is used because expert parallelism runs those
     collectives across data-parallel engines.
     """
-    world_group = get_world_group()
-    votes = torch.tensor([int(accept)], dtype=torch.int32, device="cpu")
-    world_group.cpu_all_reduce_(votes)
-    return int(votes.item()) == world_group.world_size
+    return bool(all_reduce_int(get_world_group().cpu_group, int(accept)))
 
 
 def maybe_apply_startup_plan(worker: "Worker") -> None:
