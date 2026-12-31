@@ -146,7 +146,7 @@ class FSOffloadingManager(OffloadingManager):
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
         # The bounded index can forget a hit's files; do not rewrite them.
-        # Deduplicate while preserving order for SupportsChunkSelection.
+        # Deduplicate in order so unsplit stores match the deduped GPU spec.
         keys_to_store = list(
             dict.fromkeys(
                 k

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import time
+
 import pytest
 import torch
 
@@ -33,8 +35,10 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LoadStoreSpec,
     LookupResult,
+    OffloadingManager,
     OffloadKey,
     PrepareStoreOutput,
+    ScheduleEndContext,
     StoreTrigger,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
@@ -816,7 +820,7 @@ def _setup_two_req_preemption(
     num_chunks: int = 16,
     blocks_per_chunk: int = 1,
     async_scheduling: bool = False,
-    manager: CPUOffloadingManager | None = None,
+    manager: OffloadingManager | None = None,
 ):
     """Run step 1 with two 16-token requests filling the GPU pool so step 2
     preempts req1 and reallocates req1's tail block to req0 in the same step."""
@@ -838,6 +842,31 @@ def _setup_two_req_preemption(
     runner.new_request(token_ids=[2] * 16, req_id="req1")
 
     out1 = sched.schedule()
+    if not out1.scheduled_new_reqs:
+        # Drain async initial lookups until every waiting request settles so
+        # both enter prefill together instead of racing group publication.
+        deadline = time.monotonic() + 10.0
+        while True:
+            with manager.lock:
+                pending = any(
+                    LookupResult.RETRY
+                    in manager.lookup(
+                        list(
+                            conn._req_status[req.request_id]
+                            .group_states[0]
+                            .offload_keys
+                        ),
+                        conn._req_status[req.request_id].make_req_context(),
+                    )
+                    for req in sched.waiting
+                )
+                if not pending:
+                    break
+                manager.on_schedule_end(ScheduleEndContext((), (), ()))
+            assert time.monotonic() < deadline, "async lookup did not resolve"
+            time.sleep(0.005)
+        out1 = sched.schedule()
+    assert len(out1.scheduled_new_reqs) == 2
     assert not out1.preempted_req_ids
     _complete_step(sched, out1, token_id=10)
     req1_blocks = list(conn._req_status["req1"].group_states[0].block_ids[:4])
@@ -1133,6 +1162,57 @@ def test_preemption_split_interleaved_chunks(request_runner, spec_kind: str):
         ([(keys[2], 12), (keys[4], 20)], [blocks[2], blocks[4]], urgent_dst),
         ([(keys[1], 8), (keys[3], 16)], [blocks[1], blocks[3]], bg_dst),
     ]
+
+
+def test_preemption_fs_manager_spill_and_reload(request_runner, tmp_path):
+    """Real FSOffloadingManager drives a preemption spill, urgent/background
+    chunk split, and prefix reload after a GPU cache reset."""
+    fs_spec = FSOffloadingSpec(
+        make_offloading_config(
+            spec_name="FSOffloadingSpec",
+            cpu_bytes_to_use=None,
+            extra_config={"root_dir": str(tmp_path), "store_trigger": "on_preemption"},
+        )
+    )
+    fs_manager = fs_spec.get_manager(None)
+    try:
+        runner, _, req1_blocks, out2 = _setup_two_req_preemption(
+            request_runner, manager=fs_manager
+        )
+        sched = runner.scheduler
+        req1_keys = list(
+            runner.connector_scheduler._req_status["req1"]
+            .group_states[0]
+            .offload_keys[:4]
+        )
+        assert out2.preempted_req_ids == {"req1"}
+        assert _new_block_ids(out2) == {req1_blocks[3]}
+        meta2 = out2.kv_connector_metadata
+        assert isinstance(meta2, OffloadingConnectorMetadata)
+        (urgent_id,) = meta2.jobs_to_flush or ()
+        (bg_id,) = set(meta2.store_jobs) - {urgent_id}
+        urgent_job, bg_job = meta2.store_jobs[urgent_id], meta2.store_jobs[bg_id]
+        assert isinstance(urgent_job.src_spec, GPULoadStoreSpec)
+        assert isinstance(bg_job.src_spec, GPULoadStoreSpec)
+        assert isinstance(urgent_job.dst_spec, FSLoadStoreSpec)
+        assert isinstance(bg_job.dst_spec, FSLoadStoreSpec)
+        assert urgent_job.src_spec.block_ids.tolist() == [req1_blocks[3]]
+        assert bg_job.src_spec.block_ids.tolist() == req1_blocks[:3]
+        assert urgent_job.dst_spec.keys == [req1_keys[3]]
+        assert bg_job.dst_spec.keys == req1_keys[:3]
+
+        _complete_step(
+            sched, out2, token_id=11, completed_jobs={urgent_id: 1, bg_id: 1}
+        )
+        sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
+        assert sched.reset_prefix_cache()
+        resume_meta = sched.schedule().kv_connector_metadata
+        assert isinstance(resume_meta, OffloadingConnectorMetadata)
+        (load_job,) = resume_meta.load_jobs.values()
+        assert isinstance(load_job.src_spec, FSLoadStoreSpec)
+        assert load_job.src_spec.keys == req1_keys
+    finally:
+        fs_manager.shutdown()
 
 
 def test_preemption_split_partial_failure_cleans_up_fences(request_runner):
