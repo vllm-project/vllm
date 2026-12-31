@@ -16,7 +16,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
 if TYPE_CHECKING:
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.decode import (
         SpecializedDecode,
     )
 
@@ -78,6 +78,11 @@ class Qwen4ExpModelState(MambaHybridModelState):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         if self.specialized_decode is not None:
             self.specialized_decode.bind_caches()
+
+    def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
+        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+        if self.specialized_decode is not None:
+            self.specialized_decode.after_step()
 
     def _prepare_ngram_context(
         self,

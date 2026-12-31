@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which deployments, models, KV caches and steps of Qwen4-35B-A3B run on the wide
-decode's single launch (`runtime.one`), and what a step launches. The launches are
+decode's single launch (`wide.runtime.one`), and what a step launches. The launches are
 recorded, not run: `test_one.py` runs them."""
 
 from types import SimpleNamespace
@@ -21,22 +21,28 @@ from vllm.models.qwen4_exp.amd.model import (
     Qwen4ExpSparseMoeBlock,
 )
 from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
-from vllm.models.qwen4_exp.amd.specialized_decode import runtime
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode as D
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime import one as R
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import (
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
     MonoDecode,
     request_range,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, squares
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, runtime, squares
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
+    RECORD_WORDS,
+    SITE_GRID,
+    UNKNOWN_LAYER,
+    decode_records,
+    describe_records,
+    launch_id,
+)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.plan import KernelAbi
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import decode as D
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import one as R
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
 
-from .test_stages import _on_gfx950
-
 pytestmark = pytest.mark.skipif(
-    not _on_gfx950() or L.BLOCKS != 256, reason="the launch needs gfx950 with 256 CUs"
+    bool(runtime.platform_reasons(1)) or L.BLOCKS != 256,
+    reason="the launch needs gfx950 with 256 CUs",
 )
 
 BF = torch.bfloat16
@@ -128,7 +134,6 @@ def _gdn(i: int):
         disable_tp_for_ba_proj=False,
         qkvz_layout="flat",
         activation="silu",
-        beta_scale=1.0,
         in_proj_qkvz=_w(SH.QKVZ, SH.HIDDEN),
         in_proj_ba=_w(SH.BA, SH.HIDDEN),
         out_proj=_w(SH.HIDDEN, SH.VALUE_DIM),
@@ -180,11 +185,12 @@ class _Model(SimpleNamespace):
             else:
                 layer.self_attn = _attention(self.calls)
             layers.append(layer)
-        layers[1].ple = lambda state, *args, full_rows: self._call("ple", state + 1)
+        layers[1].ple = lambda state, *args: self._call("ple", state + 1)
         super().__init__(
             layers=layers,
             start_layer=0,
             end_layer=3,
+            aux_hidden_state_layers=(),
             embed_tokens=_w(8, SH.HIDDEN),
             embed_input_ids=lambda ids: torch.ones(len(ids), SH.HIDDEN, dtype=BF),
             hyper_connection_mixer=SimpleNamespace(
@@ -306,7 +312,7 @@ def _log(monkeypatch, level):
 
 def test_config_takes_the_wide_decode_graphs(monkeypatch):
     """The widths are the FULL decode graphs of 9 to 128 rows; a 192-row one stays
-    vLLM's. Another model is `runtime.mono`'s to refuse, so nothing is logged."""
+    vLLM's. Another model is refused elsewhere, so nothing is logged."""
     lines = _log(monkeypatch, "info")
     config = _config()
     assert runtime.specialized_decode_config(config) == CONFIG
@@ -321,14 +327,14 @@ def test_config_takes_the_wide_decode_graphs(monkeypatch):
         ("mtp", "speculative decoding"),
         ("bf16 state", "GDN cache dtypes"),
         ("sleep", "sleep mode"),
-        ("narrow", "no FULL decode graph of 9-128 requests"),
-        ("piecewise", "PIECEWISE-only CUDA graphs"),
+        ("narrow", "no decode CUDA graph size in 9-128"),
+        ("piecewise", "decode without FULL CUDA graphs"),
         ("no warm-up", "without a warm-up"),
     ],
 )
 def test_config_falls_back(monkeypatch, change, reason):
-    """A deployment that `runtime.mono` may serve but the wide steps do not is
-    logged, not refused."""
+    """A deployment that `MonoDecode` may serve but the wide steps do not is logged,
+    not refused."""
     config = _config(SIZES[:4] if change == "narrow" else SIZES)
     if change == "mtp":
         config.speculative_config = SimpleNamespace(method="mtp")
@@ -424,7 +430,7 @@ def test_which_steps(step, rows, fields, taker):
     ],
 )
 def test_requests_of_a_narrow_step(verify, moe_fmt, requests):
-    """Without MTP `runtime.mono` leaves 9 to 16 requests to `runtime.one` or vLLM's
+    """Without MTP `MonoDecode` leaves 9 to 16 requests to `OneDecode` or vLLM's
     decode, and one request with MXFP4 experts to vLLM's."""
     assert request_range(verify, moe_fmt) == requests
 
@@ -486,7 +492,18 @@ def test_launches_of_a_step(lm, step):
                 "gate": gate,
             }
         assert {n: at[n] for n in want} == {n: v.data_ptr() for n, v in want.items()}
-        assert at["alarm"] == 0
+
+
+def test_a_wait_that_gave_up_is_named():
+    """A launch's pieces share their code, so its records do not say the layer."""
+    words = [0] * RECORD_WORDS + [
+        *(1, SITE_GRID, 1, 2, 3, 950, UNKNOWN_LAYER, launch_id("one", 64)),
+        *[0] * (RECORD_WORDS - 8),
+    ]
+    text = describe_records(decode_records(words))
+    assert (
+        "CTA 3 at grid barrier, layer unknown (one s64): seen 1, waited for 2" in text
+    )
 
 
 def test_a_graph_s_warmup_runs_both(lm, step):

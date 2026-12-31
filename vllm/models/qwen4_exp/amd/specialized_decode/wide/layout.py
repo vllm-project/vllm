@@ -49,13 +49,27 @@ def device_cus() -> int | None:
     return current_platform.num_compute_units(torch.accelerator.current_device_index())
 
 
-# the grid of this process's GPU (256 without one, or for a CU count outside
-# GRIDS, which the runtime refuses); part of every build's JIT cache key
-BLOCKS = device_cus() or 256
-BLOCKS = BLOCKS if BLOCKS in GRIDS else 256
+@functools.cache
+def _blocks() -> int:
+    cus = device_cus()
+    return cus if cus in GRIDS else 256
+
+
+def __getattr__(name: str) -> int:
+    """`BLOCKS`, the grid of this process's GPU (256 for a CU count outside
+    `GRIDS`, which the runtime refuses), and `MAX_TOKENS`, the widest step of any
+    model and TP. Both read the GPU, so they are resolved on first use: every start
+    of the model imports this module, with or without `--monokernel`."""
+    if name == "BLOCKS":
+        return _blocks()
+    if name == "MAX_TOKENS":
+        grids = [g for m in MODELS.values() for g in m.MAX_TOKENS.values()]
+        return max(g[_blocks()] for g in grids)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 THREADS = 256
 WAVES = THREADS // 64
-LDS_BYTES = 160 * 1024
 
 # rows a step: the CUDA graph capture sizes in `MIN_TOKENS .. Shard.MAX_TOKENS`
 # get a build
@@ -67,12 +81,12 @@ ONE_MIN_TOKENS = 9
 # TP1 stops at 64 on 256 CUs: the gain over vLLM's TP1 decode falls with the
 # width, and an earlier TP1 build was slower than it above 64 rows; on 128 CUs
 # it stays ahead or level up to 128 rows
-_MAX_TOKENS = {1: 128 if BLOCKS == 128 else 64, 2: 192}
+_MAX_TOKENS = {1: {128: 128, 256: 64}, 2: {128: 192, 256: 192}}  # by TP and grid
 
 
 class Model(NamedTuple):
-    """The sizes in which the models differ, TP-independent, and by TP the
-    widest step the kernels run."""
+    """The sizes in which the models differ, TP-independent, and by TP and grid
+    the widest step the kernels run."""
 
     HIDDEN: int
     LOWRANK: int  # the gated residual's low-rank width
@@ -81,7 +95,7 @@ class Model(NamedTuple):
     EXPERTS: int
     TOPK: int
     MOE_INTER: int  # the shared expert's too: it runs as routed expert EXPERTS
-    MAX_TOKENS: dict[int, int]
+    MAX_TOKENS: dict[int, dict[int, int]]
 
     @property
     def SHAPES(self) -> tuple[int, ...]:
@@ -126,7 +140,7 @@ MODELS = {
         EXPERTS=256,
         TOPK=8,
         MOE_INTER=512,
-        MAX_TOKENS={1: 128},
+        MAX_TOKENS={1: {128: 128, 256: 128}},
     ),
 }
 
@@ -181,7 +195,7 @@ def shard(tp: int, model: str = FLASH_NEXT) -> Shard:
         QKV=(2 * m.QSA_HEADS + 2 * QSA_KV_HEADS) // tp * QSA_DIM,
         QSA_CORE=m.QSA_HEADS // tp * QSA_DIM,
         RI=m.MOE_INTER // tp,
-        MAX_TOKENS=m.MAX_TOKENS[tp],
+        MAX_TOKENS=m.MAX_TOKENS[tp][_blocks()],
         HIDDEN=m.HIDDEN,
         HC_HIDDEN=HC * m.HIDDEN,
         LOWRANK=m.LOWRANK,
@@ -192,8 +206,3 @@ def shard(tp: int, model: str = FLASH_NEXT) -> Shard:
         TOPK=m.TOPK,
         SLOTS=m.TOPK + 1,
     )
-
-
-# the widest step of any model and TP: it sizes the exchange mailbox and the
-# MoE's split marks, which every build shares
-MAX_TOKENS = max(n for m in MODELS.values() for n in m.MAX_TOKENS.values())

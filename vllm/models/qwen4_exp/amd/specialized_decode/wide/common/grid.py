@@ -1,23 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A launch's identity and its synchronization: the grid barrier between
-phases and the split-K fold's last-arriver count, both behind a bounded wait.
+"""A CTA's identity, the grid barrier between phases and the split-K fold's
+last-arriver count.
 
-Grid barrier (striped): a CTA adds one to its
-arrival stripe, one of `STRIPES` counters on separate 256-byte lines, four
-CTAs a stripe; wave 0's 64 lanes poll every stripe at once, one load each, and
-a ballot says when all reached the barrier's count. The counters are a launch
-slot's: the k-th barrier of a launch waits for `k * 4` on every stripe, so
-each launch must start from zeroed counters. Launches alternate between two
-slots, and each zeroes the slot the next one uses (the launch before it is
-done by then): `sync` is this launch's slot, `sync_next` the next one's.
-Every CTA must take every barrier of a launch: the kernels run one CTA per
-CU, all co-resident.
+The grid barrier counts arrivals on `STRIPES` counters, a cache line each. The k-th
+barrier of a launch waits for `PER_STRIPE * k` on every stripe, so a launch starts from
+zeroed counters: launches alternate between two slots, and each zeroes the other.
+Every CTA must take every barrier, one CTA a CU, all co-resident.
 
-Every wait gives up after `WAIT_TICKS`: the CTA records the site in its
-health record, raises its rank's flag on the output rank (`alarm`) and sets
-the rank's FAILED word, so its later waits, and every other CTA's, exit at
-once and the launch runs to its end. The host reads FAILED after the step.
+Every wait is bounded by `WAIT_TICKS`. A CTA that gives up records where and sets
+FAILED; all later waits then exit at once.
 """
 
 from __future__ import annotations
@@ -77,15 +69,12 @@ class TraceInvariant:
 
 
 class Grid(TraceInvariant):
-    """The CTA's identity and its synchronization words.
+    """A CTA's identity and its synchronization words (byte addresses).
 
-    `sync` / `sync_next`: this launch's barrier slot and the next launch's
-    (byte addresses); `folds`: the fold counters; `health`: the rank's
-    health words; `alarm`: this rank's flag word on the output rank (0:
-    none); `scratch`: an LDS word the CTA's threads share verdicts in;
-    `layer` and `launch` (`abi.launch_id`, a trace-time int) go into a
-    record; `sh`: the build's sizes (`layout.Shard`); `far_give_up`: a grid
-    barrier's give-up code goes behind the rest of the launch's."""
+    `sync` / `sync_next`: this launch's barrier slot and the next one's; `scratch`: an
+    LDS word for verdicts; `launch`: `abi.launch_id`, a trace-time int for the
+    records; `sh`: the build's sizes (`layout.Shard`); `far_give_up`: a grid barrier's
+    give-up code goes behind the rest of the launch's."""
 
     def __init__(
         self,
@@ -95,7 +84,6 @@ class Grid(TraceInvariant):
         sync_next,
         folds,
         health,
-        alarm,
         scratch,
         layer=0,
         launch=0,
@@ -111,7 +99,6 @@ class Grid(TraceInvariant):
         self.sync_next = fx.Int64(sync_next)
         self.folds = fx.Int64(folds)
         self.health = fx.Int64(health)
-        self.alarm = fx.Int64(alarm)
         self.scratch = scratch
         self.layer = fx.Int32(layer)
         self.launch = launch
@@ -123,12 +110,10 @@ class Grid(TraceInvariant):
         self.stripe = (self.bid % fx.Int32(8)) * fx.Int32(8) + (
             self.bid // fx.Int32(8)
         ) % fx.Int32(8)
-        # a phase of few independent items (a row, a (row, stream), a run of
-        # 64 items) takes item i on CTA i % BLOCKS, wave i // BLOCKS: one wave
-        # a CU first, so a CU's memory pipe queues one wave's loads where four
-        # waves of a quarter of the CUs did. ``mirror``: CTA BLOCKS - 1 - i %
-        # BLOCKS, wave WAVES - 1 - i // BLOCKS, for a phase that shares the
-        # CTAs with another. Loop ``range(g.spread, items, BLOCKS * WAVES)``.
+        # where a phase of few independent items runs item i: CTA i % BLOCKS, wave
+        # i // BLOCKS, so one wave a CU loads first. ``mirror`` counts from the other
+        # end, for a phase that shares the CTAs with another. Loop
+        # ``range(g.spread, items, BLOCKS * WAVES)``.
         self.spread = self.wave * fx.Int32(BLOCKS) + self.bid
         self.mirror = (fx.Int32(WAVES - 1) - self.wave) * fx.Int32(BLOCKS) + (
             fx.Int32(BLOCKS - 1) - self.bid
@@ -164,7 +149,7 @@ class Grid(TraceInvariant):
 @traced
 def give_up(g, site, seen, target, behind=None):
     """A wait that timed out: this CTA's record (once, `abi.RECORD_FIELDS`),
-    the alarm, FAILED. `behind`: a grid barrier's ballot of stripes behind."""
+    then FAILED. `behind`: a grid barrier's ballot of stripes behind."""
     rec = (g.bid + 1) * RECORD_WORDS
     lo = hi = fx.Int32(0)
     if const_expr(behind is not None):
@@ -178,8 +163,6 @@ def give_up(g, site, seen, target, behind=None):
         st(g.health, rec + 4, fx.Vector.from_elements(tail, fx.Int32), cm=CM_SYS)
         mask = [lo, hi, fx.Int32(0), fx.Int32(0)]
         st(g.health, rec + 8, fx.Vector.from_elements(mask, fx.Int32), cm=CM_SYS)
-    if g.alarm != fx.Int64(0):
-        st(g.alarm, 0, fx.Int32(1), cm=CM_SYS)
     rocdl.s_waitcnt(vmcnt=0)
     st(g.health, FAILED, fx.Int32(1), cm=CM_SYS)
 
@@ -217,14 +200,9 @@ def _poll_stripes(g, target):
 
 
 def grid_sync(g, between=None):
-    """Every CTA's stores so far visible to every CTA, then all CTAs past this
-    point: drain, CTA barrier, one arrival on the CTA's stripe, wave 0 polls
-    all stripes for this barrier's count. `between()`, when given, runs
-    after the arrival and before the wait: work that reads no other CTA's
-    stores and stores nothing another CTA reads, such as loads of data no CTA
-    writes (the next phase's weights) or LDS work of the CTA's own; its
-    result is returned. Wave 0's poll waits for its loads (`vmcnt` counts
-    in issue order)."""
+    """Make every CTA's stores visible to every CTA and wait for all of them.
+    `between()` runs after the arrival, before the wait, and its result is returned: it
+    may only load data no CTA writes, or work in the CTA's own LDS."""
     g.barriers += 1
     arrive(g)
     out = None if between is None else between()
@@ -261,8 +239,9 @@ def _wait(g, target):
 @traced
 def fold_arrive(g, counter, arrivals):
     """A split-K unit's arrival at fold counter `counter` after its partials:
-    True on the CTA that arrives last of `arrivals`, which resets the counter
-    for the next launch."""
+    True on the CTA that arrives last of `arrivals`, which resets the counter.
+    A later fold may reuse the counter and the partials only after a grid barrier:
+    folds of one phase need their own."""
     drain_stores()
     fx.barrier()
     if g.tid == 0:

@@ -18,18 +18,6 @@ own steps keep the original."""
 import torch
 
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime import DecodeConfig
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
-    SpecializedDecode,
-    Step,
-)
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
-    cache_reasons,
-    experts_rip,
-    gdn_states,
-    model_reasons,
-    router_gate,
-)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, squares
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import health_words
@@ -37,6 +25,17 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
     FOLD_BASE,
     SLOT_WORDS,
     sync_words,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import DecodeConfig
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.decode import (
+    SpecializedDecode,
+    Step,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
+    cache_reasons,
+    experts_rip,
+    gdn_states,
+    model_reasons,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
 
@@ -87,7 +86,7 @@ def shared_expert_mxfp4(expert) -> list[torch.Tensor]:
 
 
 class OneLauncher:
-    """The launch state and the launches of a step (as `runtime.layers.Launcher`).
+    """The launch state and the launches of a step (as `layers.Launcher`).
     A launch takes its pointers from a table in memory (`one.TABLE`), one a layer and
     KV cache."""
 
@@ -138,7 +137,9 @@ class OneLauncher:
             "m_norm": mhc.hc_norm.weight,
             "m_di": mhc.input_mix_weight_down_block_inject.weight,
             "m_up": mhc.input_mix_weight_up.weight,
-            "w_gate": router_gate(layer.mlp),
+            "w_gate": torch.cat(
+                [layer.mlp.gate.weight, layer.mlp.shared_expert_gate.weight]
+            ),
             "w13": ex.w13_weight,
             "w13s": ex.w13_weight_scale,
             "w2": ex.w2_weight,
@@ -167,15 +168,16 @@ class OneLauncher:
         }
 
     def bind_caches(self) -> None:
-        """The GDN states vLLM just bound, for the tables written from here on."""
+        """The GDN states vLLM just bound, for the tables written from here on: by
+        address, since a tensor here would keep the profiling KV cache alive."""
         self.tables.clear()
         for layer, a in zip(self.model.layers, self.args):
             if _is_gdn(layer):
                 conv_state, rstate = gdn_states(layer.linear_attn)
                 a |= {
-                    "conv_state": conv_state,
+                    "conv_state": conv_state.data_ptr(),
                     "conv_stride": conv_state.stride(0),
-                    "ssm": rstate,
+                    "ssm": rstate.data_ptr(),
                     "ssm_stride": rstate.stride(0),
                 }
 
@@ -295,9 +297,7 @@ class OneDecode(SpecializedDecode):
         inputs_embeds: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
-    ) -> torch.Tensor | None:
-        """`SpecializedDecode.run`; None in a graph's warm-up, where vLLM's forward
-        has to run as well (`MonoDecode.capture_warmup`)."""
+    ) -> torch.Tensor:
         model, la, rows = self.model, self.launch, step.width
         if inputs_embeds is None:
             inputs_embeds = model.embed_input_ids(input_ids)
@@ -307,11 +307,7 @@ class OneDecode(SpecializedDecode):
         seq = 0
         for i, layer in enumerate(model.layers):
             if layer.ple is not None:
-                state.copy_(
-                    layer.ple(
-                        state, input_ids, query_start_loc, ngram_context, full_rows=True
-                    )
-                )
+                state.copy_(layer.ple(state, input_ids, query_start_loc, ngram_context))
                 la.squares(rows, False)
             if _is_gdn(layer):
                 md = step.attn_metadata[layer.linear_attn.prefix]
@@ -322,4 +318,4 @@ class OneDecode(SpecializedDecode):
             la.attend(layer.self_attn, rows, positions)
             seq = la.launch(i, one.BACK, rows, seq)
         _, h, _ = model.hyper_connection_mixer.mix(state)
-        return None if model.mono.capture_warmup() else h
+        return h

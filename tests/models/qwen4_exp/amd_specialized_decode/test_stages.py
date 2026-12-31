@@ -1,29 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The wide decode's stages on MI355X against float64 references with the
-stock path's rounding points, at the shapes of Qwen3.8-Flash-Next at TP2 and
-TP1, one GPU (the TP exchange with one rank): the batch-tiled GEMM on each weight
-format, the gated residual (stats, mix, combine), the gated delta net (input
-projection + conv, recurrence + gated norm, out_proj into the exchange) and
-the MoE (router, routing, AITER-layout experts in place, combine).
+"""The wide decode's stages on one GPU against float64 references with the stock
+path's rounding points, at the shapes of Qwen3.8-Flash-Next, and the checks that
+refuse a deployment.
 
-Tolerances: an output rounded to bf16 is within one bf16 ulp (2^-8 relative)
-of the reference rounded at the same points, two where it follows another
-bf16-rounded value; a max-relative bound of 1e-2 covers that. Routing is
-compared as sets: bf16 logits tie at the top-k boundary, so a few rows may
-pick different experts; their outputs are excluded from the MoE bound."""
-
-import json
-import os
-from pathlib import Path
+Tolerances: an output rounded to bf16 is within one bf16 ulp (2^-8 relative) of
+the reference, two where it follows another bf16-rounded value; 1e-2 covers that.
+bf16 router logits tie at the top-k boundary, so a few rows may pick other
+experts: routing is compared as sets, and those rows leave the MoE bound."""
 
 import pytest
 import torch
 
 from vllm.platforms import current_platform
 
-from . import reference as ref
-from .reference import mxfp4, shuffle_data, shuffle_scale
+if not current_platform.is_rocm():
+    pytest.skip("the wide kernels need ROCm", allow_module_level=True)
+
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L  # noqa: E402
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (  # noqa: E402
+    platform_reasons,
+)
+
+if _why := platform_reasons(1):
+    pytest.skip("; ".join(_why), allow_module_level=True)
+
+from . import reference as ref  # noqa: E402
+from .reference import mxfp4, shuffle_data, shuffle_scale  # noqa: E402
+
+SH = L.shard(1)
+HIDDEN, HC_HIDDEN, LOWRANK, DOWN_ROWS = (
+    SH.HIDDEN,
+    SH.HC_HIDDEN,
+    SH.LOWRANK,
+    SH.DOWN_ROWS,
+)
+E_ALL, EXPERTS, SLOTS, TOPK = SH.E_ALL, SH.EXPERTS, SH.SLOTS, SH.TOPK
+
+
+def served(*cases):
+    """The cases (rows, or tuples that start with rows) this GPU serves at TP1."""
+    cap = SH.MAX_TOKENS
+    return [c for c in cases if (c[0] if isinstance(c, tuple) else c) <= cap]
+
 
 # Measured MI355X per-row worst-case relative L2 tolerances (~1.3-1.5x headroom).
 GEMM_BF16_RTOL = 1e-5  # measured ~1e-6 (f32 accumulation of bf16 products)
@@ -38,59 +57,7 @@ MOE_LOGIT_MARGIN = 1e-3  # non-tie logit gap above which routing must agree
 MOE_WS_ATOL = 1e-5  # measured ~2e-6
 MOE_MEDIAN_RTOL = 5e-3  # measured ~2e-3
 MOE_RTOL = 5e-2  # measured ~2e-2 (worst-row across active rows)
-EXCHANGE_INT4_MEDIAN_FACTOR = 1.5
-EXCHANGE_INT4_MEDIAN_ATOL = 5e-3
-EXCHANGE_INT4_MAX_RTOL = 0.25  # worst-row INT4 line codec + MoE error
-QSA_ATTN_RTOL = 1e-2  # measured ~5e-3 (fp32 softmax -> bf16)
-QSA_SCORE_RTOL = 1e-5  # measured ~2e-6 (f32 MFMA scores)
 QSA_PROJ_RTOL = 1e-2  # measured ~4e-3 (bf16 GEMM)
-QSA_PREP_RTOL = 1e-2  # measured ~5e-3 (GemmaRMSNorm + RoPE -> bf16)
-TWO_SIDED_SLACK = 1.08  # mono worst-row error <= 1.08x stock's error vs exact f64
-
-
-def _on_gfx950() -> bool:
-    if not current_platform.is_rocm():
-        return False
-    from vllm.platforms.rocm import on_gfx950
-
-    return on_gfx950()
-
-
-pytestmark = pytest.mark.skipif(
-    not _on_gfx950(), reason="the wide kernels need gfx950 (MI355X)"
-)
-
-ROWS = 128
-# the step widths each stage is checked at: every width 1-5, the partial
-# exchange lines of 12 and 129, and every new capture size through 192
-WIDTHS = [1, 2, 3, 4, 5, 8, 12, 16, 32, 128, 129, *range(136, 193, 8)]
-SMALL = [w for w in WIDTHS if w <= 16]
-CODECS = ["bf16", "int4"]
-
-
-def _tp2_skip():
-    """TP2 needs the full 256-CU grid (`runtime.platform_reasons`)."""
-    if not _on_gfx950():
-        return []
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS
-
-    return [pytest.mark.skipif(BLOCKS < 256, reason=f"TP2 on {BLOCKS} CUs")]
-
-
-def tp_cases(tp2, tp1):
-    """`pytest.param`s `(tp, *case)`: TP2's cases keep the ids they have
-    without `tp`, TP1's are `tp1-<case>`."""
-    params = []
-    for tp, cases, prefix in ((2, tp2, ""), (1, tp1, "tp1-")):
-        marks = _tp2_skip() if tp == 2 else []
-        for case in cases:
-            case = case if isinstance(case, tuple) else (case,)
-            params.append(
-                pytest.param(
-                    tp, *case, id=prefix + "-".join(map(str, case)), marks=marks
-                )
-            )
-    return params
 
 
 def row_rel_l2(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> torch.Tensor:
@@ -109,29 +76,38 @@ def rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return row_rel_l2(a, b).max().item()
 
 
+def _by_expert(ids: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
+    """A row's routing weights in the order of their expert ids."""
+    return ws.gather(1, ids.argsort(1))
+
+
 class Harness:
     """A one-GPU launch environment: sync slots, health, a one-rank mailbox."""
 
     def __init__(self):
         from aiter.ops.flydsl.quick_allreduce_int4_ipc import UncachedIpcHeap
 
-        from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import (
+        from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import grid
+        from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.peer import (
             _DeviceBytes,
         )
-        from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import grid
-        from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
         from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
 
         self.dev = torch.device("cuda")
         self.sync = torch.zeros(grid.sync_words(), dtype=torch.int32, device=self.dev)
         self.health = torch.zeros(8192, dtype=torch.int32, device=self.dev)
         self.epoch = torch.zeros(4, dtype=torch.int32, device=self.dev)
-        nbytes = exchange.mailbox_bytes(shard(1))
+        nbytes = exchange.mailbox_bytes(SH)
         self.mbox = UncachedIpcHeap.alloc_uncached(nbytes)
         self.mbox_t = torch.as_tensor(
             _DeviceBytes(self.mbox, nbytes), device=self.dev
         ).view(torch.int32)
-        self.mbox_t.zero_()
+        self.reset()
+
+    def reset(self):
+        """As built: a wait that gave up in one test must not fail the next."""
+        for words in (self.sync, self.health, self.epoch, self.mbox_t):
+            words.zero_()
         self.seq = 0
 
     def sync_args(self):
@@ -150,38 +126,27 @@ class Harness:
             self.health.data_ptr(),
         ]
 
-    def exchange_y(self, rows, slot, codec="bf16"):
+    def exchange_y(self, rows, slot):
         """The rank's partial in exchange slot `slot` as [rows, HIDDEN]."""
-        return exchange_lines(self.mbox_t, 1, slot, 0, rows, codec)
+        from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import (
+            exchange as ex,
+        )
 
-
-def exchange_lines(mbox, tp, slot, src, rows, codec):
-    """Source rank `src`'s lines in exchange slot `slot` of a mailbox (i32
-    words) as [rows, HIDDEN]."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import (
-        exchange as ex,
-    )
-
-    sh = shard(tp)
-    HIDDEN = sh.HIDDEN
-
-    words, lpg = ex.row_words(sh), ex.lines_per_group(rows)
-    at = (slot * tp + src) * words
-    row = mbox[at : at + ex.payload_words(sh, rows, codec)]
-    if codec == "int4":
-        return ref.int4_lines(row, rows, ex.groups(sh), lpg, HIDDEN)
-    y = (
-        row.contiguous()
-        .view(torch.bfloat16)
-        .view(ex.groups(sh), lpg, ex.TOKENS, ex.COLS)
-    )
-    return y.permute(1, 2, 0, 3).reshape(lpg * ex.TOKENS, HIDDEN)[:rows]
+        lpg, at = ex.lines_per_group(rows), slot * ex.row_words(SH)
+        y = self.mbox_t[at : at + ex.payload_words(SH, rows)].contiguous()
+        y = y.view(torch.bfloat16).view(ex.groups(SH), lpg, ex.TOKENS, ex.COLS)
+        return y.permute(1, 2, 0, 3).reshape(lpg * ex.TOKENS, HIDDEN)[:rows]
 
 
 @pytest.fixture(scope="module")
-def harness():
+def _harness():
     return Harness()
+
+
+@pytest.fixture
+def harness(_harness):
+    _harness.reset()
+    return _harness
 
 
 # --------------------------------------------------------------------------
@@ -234,7 +199,7 @@ def _gemm_kernel(rows, n, k, splits, fmt, fold):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr, sh=SH)
         prologue(g)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, k_total=k, chunks=plan.per)
         if fx.const_expr(not fold):
@@ -317,44 +282,22 @@ def _check_gemm(harness, rows, n, k, splits, fmt, fold):
 
 
 @pytest.mark.parametrize(
-    "rows, fmt",
-    [(ROWS, "fp4_triton"), (ROWS, "fp4_asm"), (1, "fp4_asm"), (12, "fp4_asm")]
-    + [(w, fmt) for w in (136, 160, 192) for fmt in ("fp4_triton", "fp4_asm")]
-    + [(w, "bf16") for w in WIDTHS],
+    "rows, n, k, splits, fmt, fold",
+    served(
+        *[(r, 352, 2560, 4, "bf16", True) for r in (1, 5, 12, 16, 32, 64, 128)],
+        *[(r, 352, 2560, 4, "bf16", False) for r in (5, 64)],
+        *[(r, 352, 2560, 4, "fp4_triton", True) for r in (12, 64)],
+        *[(r, 352, 2560, 4, "fp4_asm", True) for r in (12, 64)],
+        # whole K slices staged once: 10 chunks, 5 chunks, a ragged K
+        (16, 352, 2560, 2, "bf16", False),
+        (5, 256, 2560, 4, "fp4_asm", True),
+        (16, 192, 320, 1, "bf16", False),
+    ),
 )
-@pytest.mark.parametrize("fold", [False, True])
-def test_tiled_gemm(harness, rows, fmt, fold):
-    """`x @ W.T` of the gated residual's down shape (split K, summed in order
-    or folded by the last arriver), bf16 or MXFP4 weights in either AITER
-    layout: f32 accumulation of exact bf16 products."""
-    _check_gemm(harness, rows, 352, 2560, 4, fmt, fold)
-
-
-@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize(
-    "n, k, splits, fmt, fold",
-    [
-        (352, 2560, 2, "bf16", False),
-        (256, 2560, 4, "fp4_asm", True),
-        (192, 320, 1, "bf16", False),
-    ],
-)
-def test_tiled_gemm_resident(harness, rows, n, k, splits, fmt, fold):
-    """The resident stage of widths up to `tiled.RESIDENT_MAX`: a unit's
-    whole K slice (10 chunks, 5 chunks, a ragged K of 320) staged once."""
+def test_tiled_gemm(harness, rows, n, k, splits, fmt, fold):
+    """Fails if a split-K GEMM unit reads the wrong weights or rows, or a
+    partial is dropped or summed twice, on either MXFP4 layout or bf16."""
     _check_gemm(harness, rows, n, k, splits, fmt, fold)
-
-
-def test_fp4_shuffle_matches_aiter():
-    """The shuffled layout the kernels read is AITER's `shuffle_weight`."""
-    from aiter.ops.shuffle import shuffle_weight
-
-    gen = torch.Generator().manual_seed(1)
-    packed = torch.randint(0, 256, (2, 64, 128), generator=gen, dtype=torch.uint8)
-    assert torch.equal(
-        shuffle_weight(packed.cuda(), layout=(16, 16)).cpu().view(torch.uint8),
-        shuffle_data(packed),
-    )
 
 
 # --------------------------------------------------------------------------
@@ -364,7 +307,7 @@ def test_fp4_shuffle_matches_aiter():
 EPS = 1e-6
 
 
-def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
+def _hc_kernel(rows, cold):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int64
@@ -381,18 +324,11 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
         ld_i32x4,
         lds_st,
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BLOCKS,
-        THREADS,
-        shard,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, THREADS
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import hc, tiled
 
-    sh = shard(1)
-    HIDDEN, LOWRANK = sh.HIDDEN, sh.LOWRANK
-
-    chunks = max(hc.down_plan(sh, rows).per, hc.up_chunks(sh))
+    chunks = max(hc.down_plan(SH, rows).per, hc.up_chunks(SH))
     aux_words = max(hc.up_lds_words(rows), ex.GroupTile.words(rows))
 
     @fx.struct
@@ -402,7 +338,7 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
         word: fx.Array[fx.Int32, 4, 16]
 
     @flyc.kernel(
-        name=f"t_hc_{rows}_{codec}_{int(combine)}_{int(cold)}",
+        name=f"t_hc_{rows}_{int(cold)}",
         known_block_size=[THREADS, 1, 1],
     )
     def kern(
@@ -426,15 +362,15 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr, sh=SH)
         prologue(g)
         # past the resident widths the down weights issued during the stats, as
         # the layer kernels do up to ``tiled.PRELOAD_ROWS``
         pre = None
         if fx.const_expr(not tiled.resident(rows)):
-            down_w = hc.down_weights(sh, w_di)
+            down_w = hc.down_weights(SH, w_di)
             early = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
-            pre = tiled.unit_preload(early, down_w, hc.down_plan(sh, rows), g.bid)
+            pre = tiled.unit_preload(early, down_w, hc.down_plan(SH, rows), g.bid)
         hc.stats(g, state, rrms, rows, EPS)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
         up = tiled.Gemm(sm.stage.ptr, rows, tid, k_total=LOWRANK, chunks=chunks)
@@ -470,23 +406,22 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
             hc.mix_reduce(g, part, down, inj, rows, True)
             grid_sync(g)
             hc.mix_up(g, up, sm.aux.ptr, down, w_up, x_out, rows, pre_up)
-        if fx.const_expr(combine):
-            grid_sync(g)
-            # y through a one-rank exchange (a 64-column group a CTA), then the
-            # combine
-            tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 5
-            xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, shard(1), 1, tag, rows, codec)
-            tile = ex.GroupTile(sm.aux.ptr, rows)
-            for grp in range(bid, ex.groups(sh), BLOCKS):
-                for idx in range(tid, rows * 8, THREADS):
-                    token, piece = idx // 8, idx % 8
-                    at = (token * HIDDEN + grp * 64 + piece * 8) // 2
-                    w = ld_i32x4(y, at, CM_DEV)
-                    lds_st(tile.ptr + token * ex.GroupTile.STRIDE + piece * 4, w)
-                fx.barrier()
-                ex.push_tile(g, xch, tile, grp)
-                fx.barrier()
-            hc.combine(g, xch, state, inj, rrms2, rows, EPS)
+        grid_sync(g)
+        # y through a one-rank exchange (a 64-column group a CTA), then the
+        # combine
+        tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 5
+        xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, SH, 1, tag, rows)
+        tile = ex.GroupTile(sm.aux.ptr, rows)
+        for grp in range(bid, ex.groups(SH), BLOCKS):
+            for idx in range(tid, rows * 8, THREADS):
+                token, piece = idx // 8, idx % 8
+                at = (token * HIDDEN + grp * 64 + piece * 8) // 2
+                w = ld_i32x4(y, at, CM_DEV)
+                lds_st(tile.ptr + token * ex.GroupTile.STRIDE + piece * 4, w)
+            fx.barrier()
+            ex.push_tile(g, xch, tile, grp)
+            fx.barrier()
+        hc.combine(g, xch, state, inj, rrms2, rows, EPS)
 
     @flyc.jit
     def launch(
@@ -532,34 +467,22 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
     return launch
 
 
-@pytest.mark.parametrize("codec", CODECS)
-@pytest.mark.parametrize("rows", WIDTHS)
-def test_gated_residual(harness, rows, codec):
-    """The mix's normalized gated mean and injection scales, the combine's new
-    state and its rrms; with `int4` exchange lines the combine adds the
-    codec's round trip of the block output."""
-    _check_gated_residual(harness, rows, codec, True)
+@pytest.mark.parametrize(
+    "rows, cold",
+    served(
+        *[(r, False) for r in (1, 5, 8, 12, 16, 32, 64, 128)], (1, True), (16, True)
+    ),
+)
+def test_gated_residual(harness, rows, cold):
+    """Fails if the mix's output or injection scales, or the combine's new state
+    or its rrms, are wrong. `cold`: the one-phase mix (up to 16 rows) issues its
+    weights in the phase, not ahead of it."""
+    _check_gated_residual(harness, rows, cold)
 
 
-@pytest.mark.parametrize("cold", [False, True])
-@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
-def test_gated_residual_resident(harness, rows, cold):
-    """The one-phase mix of the resident widths, its weights issued ahead or
-    (`cold`) in the phase, then the combine."""
-    _check_gated_residual(harness, rows, "bf16", True, cold)
-
-
-def _check_gated_residual(harness, rows, codec, combine, cold=False):
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HC, shard
+def _check_gated_residual(harness, rows, cold):
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HC
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import hc
-
-    sh = shard(1)
-    DOWN_ROWS, HC_HIDDEN, HIDDEN, LOWRANK = (
-        sh.DOWN_ROWS,
-        sh.HC_HIDDEN,
-        sh.HIDDEN,
-        sh.LOWRANK,
-    )
 
     gen = torch.Generator().manual_seed(1)
     state = (torch.randn(rows, HC_HIDDEN, generator=gen) * 2).to(torch.bfloat16)
@@ -567,9 +490,8 @@ def _check_gated_residual(harness, rows, codec, combine, cold=False):
     w_di = (torch.randn(DOWN_ROWS, HC_HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
     w_up = (torch.randn(HC_HIDDEN, LOWRANK, generator=gen) * 0.1).to(torch.bfloat16)
     y = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
-    y_lines = ref.int4_roundtrip(y) if codec == "int4" else y
     mixed, inj_r, new, rrms_r, rrms2_r = ref.gated_residual(
-        state, norm_w, w_di, w_up, y_lines, HC, LOWRANK, EPS
+        state, norm_w, w_di, w_up, y, HC, LOWRANK, EPS
     )
 
     d = {
@@ -578,11 +500,11 @@ def _check_gated_residual(harness, rows, codec, combine, cold=False):
     }
     x_out = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
     inj, rrms, rrms2 = (torch.zeros(rows, HC, device="cuda") for _ in range(3))
-    words = max(hc.down_plan(sh, rows).partial_words(rows), hc.mix_words(sh, rows)[0])
+    words = max(hc.down_plan(SH, rows).partial_words(rows), hc.mix_words(SH, rows)[0])
     part = torch.zeros(words, device="cuda")
     down = torch.zeros(rows, 2 * LOWRANK, dtype=torch.bfloat16, device="cuda")
     harness.mbox_t.zero_()
-    _hc_kernel(rows, codec, combine, cold)(
+    _hc_kernel(rows, cold)(
         d["state"].data_ptr(),
         d["norm_w"].data_ptr(),
         d["w_di"].data_ptr(),
@@ -604,230 +526,8 @@ def _check_gated_residual(harness, rows, codec, combine, cold=False):
     assert rel(rrms, rrms_r) < HC_RRMS_RTOL
     assert rel(inj, inj_r) < HC_INJ_RTOL
     assert rel(x_out, mixed) < HC_RTOL
-    if combine:
-        assert rel(d["state"], new) < HC_RTOL
-        assert rel(rrms2, rrms2_r) < HC_INJ_RTOL
-
-
-# --------------------------------------------------------------------------
-# the TP exchange between two ranks, both mailboxes on this GPU
-# --------------------------------------------------------------------------
-
-SENTINEL = 0x5A5A5A5A  # a mailbox word no launch wrote
-
-
-@pytest.fixture(scope="module")
-def mailboxes():
-    """Two ranks' mailboxes (uncached, as the peer-mapped ones) on one GPU."""
-    from aiter.ops.flydsl.quick_allreduce_int4_ipc import UncachedIpcHeap
-
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import (
-        _DeviceBytes,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange
-
-    nbytes = exchange.mailbox_bytes(shard(2))
-    ptrs = [UncachedIpcHeap.alloc_uncached(nbytes) for _ in range(2)]
-    views = [
-        torch.as_tensor(_DeviceBytes(p, nbytes), device="cuda").view(torch.int32)
-        for p in ptrs
-    ]
-    return ptrs, views
-
-
-def _exchange_kernel(rows, codec):
-    """Rank `rank` of a two-rank exchange in slot 1: with `push`, its
-    partial `y` [rows, HIDDEN] into both mailboxes (a 64-column group a
-    CTA, as `gdn.out`'s last arrivers push); with `combine`, the combine
-    of both ranks' lines from its own mailbox into `state`."""
-    import flydsl.compiler as flyc
-    import flydsl.expr as fx
-    from flydsl.expr.typing import Int32, Int64
-
-    default_stream = fx.Stream(None)
-
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
-        Grid,
-        prologue,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import (
-        CM_DEV,
-        ld_i32x4,
-        lds_st,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BLOCKS,
-        THREADS,
-        shard,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import hc
-
-    sh = shard(2)
-    HIDDEN = sh.HIDDEN
-
-    @fx.struct
-    class Smem:
-        tile: fx.Array[fx.Int32, ex.GroupTile.words(rows), 16]
-        word: fx.Array[fx.Int32, 4, 16]
-
-    @flyc.kernel(name=f"t_xch_{rows}_{codec}", known_block_size=[THREADS, 1, 1])
-    def kern(
-        y: Int64,
-        mbox0: Int64,
-        mbox1: Int64,
-        state: Int64,
-        inj: Int64,
-        rrms: Int64,
-        epoch: Int64,
-        rank: Int32,
-        push: Int32,
-        combine: Int32,
-        s0: Int64,
-        s1: Int64,
-        folds: Int64,
-        health: Int64,
-    ):
-        tid, bid = fx.thread_idx.x, fx.block_idx.x
-        sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
-        prologue(g)
-        bases = [fx.Int64(mbox0), fx.Int64(mbox1)]
-        own = (rank == 1).select(bases[1], bases[0])
-        tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 7
-        xch = ex.Exchange(bases, own, rank, sh, 1, tag, rows, codec)
-        tile = ex.GroupTile(sm.tile.ptr, rows)
-        if push != 0:
-            for grp in range(bid, ex.groups(sh), BLOCKS):
-                for idx in range(tid, rows * 8, THREADS):
-                    token, piece = idx // 8, idx % 8
-                    w = ld_i32x4(
-                        y, (token * HIDDEN + grp * 64 + piece * 8) // 2, CM_DEV
-                    )
-                    lds_st(tile.ptr + token * ex.GroupTile.STRIDE + piece * 4, w)
-                fx.barrier()
-                ex.push_tile(g, xch, tile, grp)
-                fx.barrier()
-        if combine != 0:
-            hc.combine(g, xch, state, inj, rrms, rows, EPS)
-
-    @flyc.jit
-    def launch(
-        y: Int64,
-        mbox0: Int64,
-        mbox1: Int64,
-        state: Int64,
-        inj: Int64,
-        rrms: Int64,
-        epoch: Int64,
-        rank: Int32,
-        push: Int32,
-        combine: Int32,
-        s0: Int64,
-        s1: Int64,
-        folds: Int64,
-        health: Int64,
-        stream: fx.Stream = default_stream,
-    ):
-        kern(
-            y,
-            mbox0,
-            mbox1,
-            state,
-            inj,
-            rrms,
-            epoch,
-            rank,
-            push,
-            combine,
-            s0,
-            s1,
-            folds,
-            health,
-        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
-
-    return launch
-
-
-@pytest.mark.parametrize("codec", CODECS)
-@pytest.mark.parametrize("rows", WIDTHS)
-def test_exchange_two_ranks(harness, mailboxes, rows, codec):
-    """Rank 1 pushes, then rank 0 pushes and combines, then rank 1 combines:
-    both ranks' new states are the same bits (each decodes both copies, its
-    own included, and adds them in rank order) and match the reference; each
-    mailbox holds both ranks' lines and tagged flags, and nothing past a
-    partial line's rows, past the step's payload or past its flags."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HC, shard
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
-
-    sh = shard(2)
-    HC_HIDDEN, HIDDEN = sh.HC_HIDDEN, sh.HIDDEN
-
-    ptrs, views = mailboxes
-    gen = torch.Generator().manual_seed(4)
-    ys = [torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16) for _ in "01"]
-    state = (torch.randn(rows, HC_HIDDEN, generator=gen) * 2).to(torch.bfloat16)
-    inj = 0.5 + torch.rand(rows, HC, generator=gen)
-    lines = [ref.int4_roundtrip(y) if codec == "int4" else y.float() for y in ys]
-    y = ref.bf((lines[0] + lines[1]).double())
-    x = state.double().view(rows, HC, HIDDEN)
-    new = ref.bf(x + y[:, None, :] * inj[..., None]).view(rows, HC_HIDDEN)
-
-    for v in views:
-        v.fill_(SENTINEL)
-    yd = [y.cuda() for y in ys]
-    states = [state.cuda() for _ in "01"]
-    injd = inj.cuda()
-    rrms = [torch.zeros(rows, HC, device="cuda") for _ in "01"]
-    launch = _exchange_kernel(rows, codec)
-    for rank, push, combine in ((1, 1, 0), (0, 1, 1), (1, 0, 1)):
-        launch(
-            yd[rank].data_ptr(),
-            *ptrs,
-            states[rank].data_ptr(),
-            injd.data_ptr(),
-            rrms[rank].data_ptr(),
-            harness.epoch.data_ptr(),
-            rank,
-            push,
-            combine,
-            *harness.sync_args(),
-            torch.cuda.current_stream(),
-        )
-    torch.accelerator.synchronize()
-    assert harness.health[0].item() == 0
-    assert torch.equal(states[0], states[1])
-    assert torch.equal(rrms[0], rrms[1])
-    assert rel(states[0], new) < HC_RTOL
-
-    tag = harness.epoch[0].item() * 128 + 7
-    words, lpg, lw = ex.row_words(sh), ex.lines_per_group(rows), ex.line_words(codec)
-    live = torch.zeros(lpg * ex.TOKENS, dtype=torch.bool)
-    live[:rows] = True
-    for mbox in views:
-        for src in range(2):
-            got = exchange_lines(mbox, 2, 1, src, rows, codec).double().cpu()
-            if codec == "int4":
-                assert rel(got, lines[src]) < HC_RTOL
-            else:
-                assert torch.equal(got, ys[src].double())
-            row = mbox[(2 + src) * words : (3 + src) * words].cpu()
-            payload = row[: ex.payload_words(sh, rows, codec)].view(
-                ex.groups(sh), lpg, lw
-            )
-            if codec == "bf16":
-                dead = payload.view(ex.groups(sh), lpg * ex.TOKENS, 32)[:, ~live]
-            else:
-                codes = payload[..., :64].reshape(ex.groups(sh), lpg * ex.TOKENS, 8)
-                scales = payload[..., 64:].reshape(ex.groups(sh), lpg * ex.TOKENS, 2)
-                dead = torch.cat([codes[:, ~live], scales[:, ~live]], -1)
-            assert (dead == SENTINEL).all()
-            rest = row[ex.payload_words(sh, rows, codec) : ex.flags_at(sh)]
-            assert (rest == SENTINEL).all()
-            flags = row[ex.flags_at(sh) :]
-            assert (flags[: ex.flag_words(sh, rows)] == tag).all()
-            assert (flags[ex.flag_words(sh, rows) :] == SENTINEL).all()
+    assert rel(d["state"], new) < HC_RTOL
+    assert rel(rrms2, rrms2_r) < HC_INJ_RTOL
 
 
 # --------------------------------------------------------------------------
@@ -852,19 +552,13 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
         prologue,
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import ld_i32x4
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BLOCKS,
-        THREADS,
-        shard,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, THREADS
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import (
         gdn,
         tagged,
         tiled,
     )
-
-    HIDDEN = sh.HIDDEN
 
     chunks = max(gdn.proj_plan(sh).per, gdn.out_plan(sh, sh.VALUE_DIM).per)
 
@@ -908,7 +602,7 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr, sh=SH)
         prologue(g)
         w = gdn.Bufs(
             **sh._asdict(),
@@ -966,7 +660,7 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
                 grid_sync(g)
         if fx.const_expr(out):
             tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 3
-            xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, shard(1), 0, tag, rows)
+            xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, SH, 0, tag, rows)
             gdn.out(
                 g,
                 gemm,
@@ -1039,33 +733,16 @@ def _gdn_kernel(sh, rows, out=True, conv_stride=None, ssm_stride=None):
     return launch
 
 
-@pytest.mark.parametrize("tp, rows", tp_cases(WIDTHS, (32, 64, 96, 128)))
-def test_gated_delta_net(harness, tp, rows):
-    """Conv outputs and states, z, the recurrent states, the gated-norm core
-    and out_proj through the exchange; padding rows (slot 0: rows 3 and the
-    last, the last alone below five rows, none at one row) leave the states
-    alone and give a zero core."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-
+@pytest.mark.parametrize("rows", served(1, 2, 5, 16, 32, 64, 96, 128))
+def test_gated_delta_net(harness, rows):
+    """Fails if the conv, the recurrence, the gated norm or out_proj is wrong,
+    or a padding row (state slot 0) changes a state or gives a non-zero core."""
     pads = sorted({min(3, rows - 1), rows - 1}) if rows > 1 else []
-    _check_gated_delta_net(harness, shard(tp), rows, pads, True)
+    _check_gated_delta_net(harness, L.shard(1), rows, pads)
 
 
-@pytest.mark.parametrize("tp, rows", tp_cases([1, 2, 4, 8, 16], (1, 16)))
-def test_gated_delta_net_resident(harness, tp, rows):
-    """The gated delta net at the resident widths, out_proj through the
-    exchange; the last row of two or more pads."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-
-    _check_gated_delta_net(
-        harness, shard(tp), rows, [rows - 1] if rows > 1 else [], True
-    )
-
-
-def _check_gated_delta_net(harness, sh, rows, pads, out):
+def _check_gated_delta_net(harness, sh, rows, pads):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
-
-    HIDDEN = sh.HIDDEN
 
     gen = torch.Generator().manual_seed(2)
     slots = rows + 9
@@ -1114,7 +791,7 @@ def _check_gated_delta_net(harness, sh, rows, pads, out):
         device="cuda",
     )
     harness.mbox_t.zero_()
-    _gdn_kernel(sh, rows, out)(
+    _gdn_kernel(sh, rows)(
         *[
             d[n].data_ptr()
             for n in (
@@ -1161,15 +838,12 @@ def _check_gated_delta_net(harness, sh, rows, pads, out):
     assert rel(core, core_r) < GDN_RTOL
     for p in pads:
         assert core[p].abs().max().item() == 0
-    if out:
-        assert rel(harness.exchange_y(rows, 0), y_r) < GDN_OUT_RTOL
+    assert rel(harness.exchange_y(rows, 0), y_r) < GDN_OUT_RTOL
 
 
 def _gdn_weights(sh, gen):
     """Random GDN weights of one rank of shard `sh`: (kernel tensors by name,
     the reference's dequantized weights)."""
-    HIDDEN = sh.HIDDEN
-
     wq_data, wq_scale, wq = mxfp4(sh.QKVZ, HIDDEN, gen, 115, 121)
     wba = (torch.randn(sh.BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
     wconv = (torch.randn(sh.CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
@@ -1273,20 +947,18 @@ def _padded_states(sh, slots, gen, pad_conv, pad_ssm):
     return conv_raw, ssm_raw, conv, ssm
 
 
-@pytest.mark.parametrize("tp, rows", tp_cases([1, 4, 16, 32, 128], (1, 4, 16, 32, 128)))
-def test_gated_delta_net_prefix_cache_boundary(harness, tp, rows):
-    """GDN prefix caching (`--enable-prefix-caching`) across a block boundary,
-    on slots padded as vLLM pads them. Step 1 decodes every row on its old
-    block's slot. vLLM's pre-forward copy then moves each state to the new
-    block's slot (`MambaHybridModelState.preprocess_state`), and step 2
-    decodes on the new slot. Checks: the new slots end where two in-place
-    steps of the float64 reference end, the old slots still hold the state
-    after step 1 (the cached prefix), and no other slot or padding changed.
-    The last row of two or more is a graph pad row (slot 0) in both steps."""
+@pytest.mark.parametrize("rows", served(1, 4, 16, 64, 128))
+def test_gated_delta_net_prefix_cache_boundary(harness, rows):
+    """Fails if a step after a prefix-cache block boundary does not continue from
+    the copied state, or writes the old slot (the cached prefix), another slot
+    or the padding between slots.
+
+    Step 1 runs on the old block's slot, vLLM's pre-forward copy
+    (`MambaHybridModelState.preprocess_state`) moves the state to the new
+    block's slot, and step 2 runs there. The last row pads (slot 0)."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
 
-    sh = shard(tp)
-    HIDDEN = sh.HIDDEN
+    sh = shard(1)
     gen = torch.Generator().manual_seed(5)
     w, (wq, wba, wconv, a_log, dt_bias, normw, wo) = _gdn_weights(sh, gen)
     slots = 2 * rows + 9
@@ -1353,11 +1025,10 @@ def test_gated_delta_net_prefix_cache_boundary(harness, tp, rows):
 # the MoE: router, routing + activation quant, experts in place, combine
 # --------------------------------------------------------------------------
 
-# the experts' padded intermediate a rank, by TP (real: 320 at TP2, 640 at TP1)
-RIP = {1: 640, 2: 384}
+RIP = 640  # the experts' padded intermediate
 
 
-def _moe_kernel(sh, rows, codec="bf16"):
+def _moe_kernel(sh, rows):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int64
@@ -1373,16 +1044,12 @@ def _moe_kernel(sh, rows, codec="bf16"):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.plan import (
         source_digest,
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BLOCKS,
-        THREADS,
-        shard,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, THREADS
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe, tiled
 
     digest = source_digest()  # FlyDSL does not hash the stages' sources
-    rip = RIP[sh.TP]
+    rip = RIP
     shape = moe.Shape(rows, rip, sh)
     MoeLds = moe.lds_struct(shape)
 
@@ -1399,9 +1066,7 @@ def _moe_kernel(sh, rows, codec="bf16"):
     class Smem:
         word: fx.Array[fx.Int32, 4, 16]
 
-    @flyc.kernel(
-        name=f"t_moe_tp{sh.TP}_{rows}_{codec}", known_block_size=[THREADS, 1, 1]
-    )
+    @flyc.kernel(name=f"t_moe_{rows}", known_block_size=[THREADS, 1, 1])
     def kern(
         x: Int64,
         w_gate: Int64,
@@ -1428,7 +1093,7 @@ def _moe_kernel(sh, rows, codec="bf16"):
         alloc = fx.SharedAllocator()
         sm = alloc.allocate(Smem).peek()
         ph = alloc.allocate(PhaseLds)
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr, sh=SH)
         prologue(g)
         tag = fx.Int32(ld_i32x4(epoch, 0)[0]) * 128 + 9
         gemm = tiled.Gemm(ph.gemm.peek().stage.ptr, rows, tid)
@@ -1437,7 +1102,7 @@ def _moe_kernel(sh, rows, codec="bf16"):
         pre = None
         if fx.const_expr(not tiled.resident(rows)):
             router_w = moe.router_weights(sh, w_gate)
-            pre = tiled.unit_preload(gemm, router_w, moe.router_plan(sh), g.bid)
+            pre = tiled.unit_preload(gemm, router_w, moe.router_plan(SH), g.bid)
         moe.mlp(
             g,
             shape,
@@ -1446,8 +1111,8 @@ def _moe_kernel(sh, rows, codec="bf16"):
             x,
             moe.Weights(w_gate, w13, w13s, w2, w2s),
             moe.Bufs(part, route, x4, x4s, mpart, mpart2, flags),
-            ex.Exchange([fx.Int64(mbox)], mbox, 0, shard(1), 2, tag, rows, codec),
-            lambda name, between=None: grid_sync(g, between),
+            ex.Exchange([fx.Int64(mbox)], mbox, 0, SH, 2, tag, rows),
+            lambda between=None: grid_sync(g, between),
             pre,
         )
 
@@ -1500,41 +1165,11 @@ def _moe_kernel(sh, rows, codec="bf16"):
     return launch
 
 
-def _expert_weights(gen, experts, rows, k, rows_real, k_real):
-    """MXFP4 experts [experts, rows, k] in AITER's shuffled layouts, zero past
-    `rows_real` rows of each half (`rows` covers two) and past `k_real`:
-    (data, scales [experts, rows, pad8(k / 32)], dequantized f32)."""
-    codes = torch.randint(0, 16, (experts, rows, k), generator=gen, dtype=torch.uint8)
-    codes[:, :, k_real:] = 0
-    cols = (k // 32 + 7) // 8 * 8
-    sc = torch.full((experts, rows, cols), 127, dtype=torch.uint8)
-    sc[:, :, : k // 32] = torch.randint(
-        115, 128, (experts, rows, k // 32), generator=gen, dtype=torch.uint8
-    )
-    half = rows // 2 if rows_real < rows else rows
-    for h in range(rows // half):
-        codes[:, h * half + rows_real : (h + 1) * half] = 0
-    deq = ref.E2M1[codes.long()] * torch.pow(
-        2.0, sc[:, :, : k // 32].float() - 127
-    ).repeat_interleave(32, -1)
-    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
-    return (
-        shuffle_data(packed),
-        shuffle_scale(sc.view(experts * rows, cols)).view(experts, rows, cols),
-        deq,
-    )
-
-
 def _routed_inputs(gen, rows, picks):
     """`x` and a router gate whose top-k of row `b` is `picks[b]`: each
     expert has a near-orthogonal direction `u_e`; a row is the sum of its
     experts' directions (slightly unequal) plus noise, the gate rows `2
     u_e`."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-
-    sh = shard(1)
-    E_ALL, EXPERTS, HIDDEN = sh.E_ALL, sh.EXPERTS, sh.HIDDEN
-
     u = torch.randn(EXPERTS, HIDDEN, generator=gen)
     u = u / u.norm(dim=1, keepdim=True)
     x = 0.05 * torch.randn(rows, HIDDEN, generator=gen)
@@ -1551,10 +1186,7 @@ def _split_assignments(ids):
     units are (expert, <= 16 rows) in expert order, and a last round at most
     half full (every unit below 129 units, so every row of a narrow step)
     runs as two halves a unit."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, shard
-
-    sh = shard(1)
-    E_ALL = sh.E_ALL
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS
 
     counts = torch.bincount(ids.flatten().long(), minlength=E_ALL).tolist()
     sizes = [min(16, c - k) for c in counts for k in range(0, c, 16)]
@@ -1566,11 +1198,6 @@ def _split_assignments(ids):
 def _skewed_picks(rows, gen):
     """A real-checkpoint-like B128 routing: 20 hot experts of 24 rows and 280
     of about 3 (328 units with the shared expert's 8: 72 run as halves)."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-
-    sh = shard(1)
-    TOPK = sh.TOPK
-
     left = torch.zeros(512, dtype=torch.long)
     left[:20] = 24
     rest = rows * TOPK - 480
@@ -1585,50 +1212,26 @@ def _skewed_picks(rows, gen):
 
 
 @pytest.mark.parametrize(
-    "tp, rows, routing, codec",
-    tp_cases(
-        [
-            (32, "random", "bf16"),
-            (128, "random", "bf16"),
-            (32, "hot", "bf16"),
-            (128, "skewed", "bf16"),
-            (128, "random", "int4"),
-            (192, "hot", "bf16"),
-            (192, "skewed", "bf16"),
-        ]
-        + [(w, "random", c) for w in (129, 136, 160, 192) for c in CODECS]
-        + [(w, "random", c) for w in SMALL for c in CODECS]
-        + [(w, "hot", "bf16") for w in (1, 4, 12)],
-        [
-            (12, "random", "bf16"),
-            (16, "random", "int4"),
-            (32, "hot", "bf16"),
-            (64, "random", "bf16"),
-            (64, "skewed", "bf16"),
-            (96, "random", "bf16"),
-            (128, "random", "bf16"),
-            (128, "skewed", "bf16"),
-        ],
+    "rows, routing",
+    served(
+        (12, "random"),
+        (16, "random"),
+        (32, "hot"),
+        (64, "random"),
+        (64, "skewed"),
+        (96, "random"),
+        (128, "random"),
+        (128, "skewed"),
     ),
 )
-def test_moe(harness, tp, rows, routing, codec):
-    """Routing (as sets: bf16 logits tie at the top-k boundary) and weights,
-    then the rows whose routing agrees against the reference's MXFP4
-    activations; at most a few rows may route differently. Narrow `hot`
-    (every row on the same experts) and `skewed` (from 128 rows) routings run
-    split units as intermediate halves; 192 hot rows fill over half a grid, so
-    do not."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, shard
+def test_moe(harness, rows, routing):
+    """Fails if a row is routed to the wrong experts, an expert's output or weight
+    is wrong, or the last round's units are split wrongly. `hot`: every row on
+    the same experts; `skewed`: a few experts take most rows."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe
 
-    sh = shard(tp)
-    E_ALL, EXPERTS, HIDDEN, SLOTS, TOPK = (
-        sh.E_ALL,
-        sh.EXPERTS,
-        sh.HIDDEN,
-        sh.SLOTS,
-        sh.TOPK,
-    )
+    sh = shard(1)
     gen = torch.Generator().manual_seed(3)
     if routing == "random":
         x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
@@ -1637,7 +1240,7 @@ def test_moe(harness, tp, rows, routing, codec):
         x, w_gate = _routed_inputs(gen, rows, [list(range(TOPK))] * rows)
     else:
         x, w_gate = _routed_inputs(gen, rows, _skewed_picks(rows, gen))
-    rip = RIP[sh.TP]
+    rip = RIP
     w13, w13s, w13d = _lazy_expert_weights(gen, E_ALL, 2 * rip, HIDDEN, sh.RI, HIDDEN)
     w2, w2s, w2d = _lazy_expert_weights(gen, E_ALL, HIDDEN, rip, HIDDEN, sh.RI)
     y_r, ids_r, ws_r = ref.moe(x, w_gate, w13d, w2d, EXPERTS, TOPK, sh.RI, rip)
@@ -1649,7 +1252,7 @@ def test_moe(harness, tp, rows, routing, codec):
         n: v.cuda()
         for n, v in dict(x=x, w_gate=w_gate, w13=w13, w13s=w13s, w2=w2, w2s=w2s).items()
     }
-    part = torch.zeros(moe.router_plan(sh).partial_words(rows), device="cuda")
+    part = torch.zeros(moe.router_plan(SH).partial_words(rows), device="cuda")
     route = torch.zeros(2 * rows * SLOTS, dtype=torch.int32, device="cuda")
     x4 = torch.zeros(rows, HIDDEN // 8, dtype=torch.int32, device="cuda")
     x4s = torch.zeros(rows, HIDDEN // 32, dtype=torch.int32, device="cuda")
@@ -1657,7 +1260,7 @@ def test_moe(harness, tp, rows, routing, codec):
     mpart2 = torch.zeros(rows * SLOTS, HIDDEN, device="cuda")
     flags = torch.zeros(rows * SLOTS, dtype=torch.int32, device="cuda")
     harness.mbox_t.zero_()
-    _moe_kernel(sh, rows, codec)(
+    _moe_kernel(sh, rows)(
         *[d[n].data_ptr() for n in ("x", "w_gate", "w13", "w13s", "w2", "w2s")],
         part.data_ptr(),
         route.data_ptr(),
@@ -1679,9 +1282,8 @@ def test_moe(harness, tp, rows, routing, codec):
     assert agree.float().mean().item() >= MOE_ROUTE_AGREE_MIN
     if non_tie.any():
         assert agree[non_tie].all()
-    ws_err = (torch.sort(ws, 1).values - torch.sort(ws_r.float(), 1).values).abs()[
-        agree
-    ]
+    ws_err = _by_expert(ids, ws) - _by_expert(ids_r, ws_r.float())
+    ws_err = ws_err[agree].abs()
     assert ws_err.max().item() < MOE_WS_ATOL
     # Replay identical fixed router expert IDs and weights for expert output check.
     y_fixed_r, _, _ = ref.moe(
@@ -1692,35 +1294,22 @@ def test_moe(harness, tp, rows, routing, codec):
         EXPERTS,
         TOPK,
         sh.RI,
-        RIP[sh.TP],
+        RIP,
         ids=ids.long(),
         ws=ws.double(),
     )
-    y = harness.exchange_y(rows, 2, codec).double().cpu()
+    y = harness.exchange_y(rows, 2).double().cpu()
     err = row_rel_l2(y, y_fixed_r)
-    if codec == "int4":
-        q_err = row_rel_l2(ref.int4_roundtrip(y_fixed_r), y_fixed_r)
-        assert (
-            err.median().item()
-            < EXCHANGE_INT4_MEDIAN_FACTOR * q_err.median().item()
-            + EXCHANGE_INT4_MEDIAN_ATOL
-        )
-        assert err.max().item() < EXCHANGE_INT4_MAX_RTOL
-    else:
-        assert err.median().item() < MOE_MEDIAN_RTOL
-        assert err.max().item() < MOE_RTOL
+    assert err.median().item() < MOE_MEDIAN_RTOL
+    assert err.max().item() < MOE_RTOL
     tag = harness.epoch[0].item() * 128 + 9
     marked = (flags == tag).sum().item()
     if moe.small(rows):  # the small-batch path splits no units (test_moe_small)
         assert marked == 0
         return
     assert marked == _split_assignments(ids)
-    if (
-        routing == "skewed" and rows >= 128 and BLOCKS == 256
-    ):  # below, its units are whole
-        assert marked > 0
     if routing == "hot":
-        assert marked == (0 if rows == 192 else rows * SLOTS)
+        assert marked == rows * SLOTS
 
 
 class _LazyDequant:
@@ -1764,81 +1353,39 @@ def _lazy_expert_weights(gen, experts, rows, k, rows_real, k_real):
 
 @pytest.fixture(scope="module")
 def small_moe_weights():
-    """`weights(tp)`: the experts at `tp` on the device, with their
-    dequantized references, built on first use."""
+    """The experts on the device, and their dequantized references."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
 
-    built = {}
-
-    def weights(tp):
-        if tp not in built:
-            sh, rip = shard(tp), RIP[tp]
-            gen = torch.Generator().manual_seed(5)
-            w13, w13s, w13d = _lazy_expert_weights(
-                gen, sh.E_ALL, 2 * rip, sh.HIDDEN, sh.RI, sh.HIDDEN
-            )
-            w2, w2s, w2d = _lazy_expert_weights(
-                gen, sh.E_ALL, sh.HIDDEN, rip, sh.HIDDEN, sh.RI
-            )
-            dev = {
-                n: v.cuda() for n, v in dict(w13=w13, w13s=w13s, w2=w2, w2s=w2s).items()
-            }
-            built[tp] = dev, w13d, w2d
-        return built[tp]
-
-    return weights
+    ri = shard(1).RI
+    gen = torch.Generator().manual_seed(5)
+    w13, w13s, w13d = _lazy_expert_weights(gen, E_ALL, 2 * RIP, HIDDEN, ri, HIDDEN)
+    w2, w2s, w2d = _lazy_expert_weights(gen, E_ALL, HIDDEN, RIP, HIDDEN, ri)
+    dev = {n: v.cuda() for n, v in dict(w13=w13, w13s=w13s, w2=w2, w2s=w2s).items()}
+    return dev, w13d, w2d
 
 
 @pytest.mark.parametrize(
-    "tp, rows, routing, codec",
-    tp_cases(
-        [
-            (1, "picked", "bf16"),
-            (2, "picked", "bf16"),
-            (3, "picked", "bf16"),
-            (4, "picked", "bf16"),
-            (5, "picked", "bf16"),
-            (7, "shared", "bf16"),
-            (8, "picked", "bf16"),
-            (8, "random", "bf16"),
-            (8, "hot", "bf16"),
-            (8, "shared", "bf16"),
-            (8, "inactive", "bf16"),
-            (8, "picked", "int4"),
-            (12, "picked", "bf16"),
-            (12, "inactive", "bf16"),
-        ],
-        [
-            (1, "picked", "bf16"),
-            (8, "random", "bf16"),
-            (8, "hot", "bf16"),
-            (8, "picked", "int4"),
-            (12, "picked", "bf16"),
-            (12, "inactive", "bf16"),
-        ],
+    "rows, routing",
+    served(
+        (1, "picked"),
+        (7, "shared"),
+        (8, "random"),
+        (8, "hot"),
+        (12, "picked"),
+        (12, "inactive"),
     ),
 )
-def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
-    """The small-batch MoE path (rows <= `moe.SMALL_MAX`: GEMV router, local
-    routing, gate/up pieces, down by output owners into the exchange) against
-    the reference, as `test_moe`. `picked`: every row its own 10 experts
-    with clear logit margins; `hot`: every row the same 10; `shared`: rows
-    drawing 10 of 16 experts; `inactive`: the last three rows zero (padding),
-    which route to experts 0..9 (ties go to the lower expert) with equal
-    weights and give exactly zero. `int4`: the exchange's INT4 lines."""
+def test_moe_small(harness, small_moe_weights, rows, routing):
+    """Fails if the small-batch path (up to `moe.SMALL_MAX` rows) routes or computes
+    a row wrongly, or a padding row is not exactly zero. `picked`: every row its
+    own experts; `hot`: all the same; `shared`: 10 of 16; `inactive`: the last
+    three rows pad."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe
 
-    sh = shard(tp)
-    E_ALL, EXPERTS, HIDDEN, SLOTS, TOPK = (
-        sh.E_ALL,
-        sh.EXPERTS,
-        sh.HIDDEN,
-        sh.SLOTS,
-        sh.TOPK,
-    )
+    sh = shard(1)
     assert moe.small(rows)
-    dev, w13d, w2d = small_moe_weights(tp)
+    dev, w13d, w2d = small_moe_weights
     gen = torch.Generator().manual_seed(rows)
     idle = 3 if routing == "inactive" else 0
     if routing == "random":
@@ -1861,12 +1408,12 @@ def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
         x, w_gate = _routed_inputs(gen, rows, picks)
         if idle:
             x[rows - idle :] = 0
-    y_r, ids_r, ws_r = ref.moe(x, w_gate, w13d, w2d, EXPERTS, TOPK, sh.RI, RIP[sh.TP])
+    y_r, ids_r, ws_r = ref.moe(x, w_gate, w13d, w2d, EXPERTS, TOPK, sh.RI, RIP)
     logits_r = ref.bf(x[: rows - idle].double() @ w_gate.double().T)
     top_v_r, _ = torch.topk(logits_r[:, :EXPERTS], TOPK + 1, dim=-1)
     non_tie = (top_v_r[:, TOPK - 1] - top_v_r[:, TOPK]) > MOE_LOGIT_MARGIN
 
-    part = torch.zeros(moe.router_plan(sh).partial_words(rows), device="cuda")
+    part = torch.zeros(moe.router_plan(SH).partial_words(rows), device="cuda")
     route = torch.zeros(2 * rows * SLOTS, dtype=torch.int32, device="cuda")
     x4 = torch.zeros(rows, HIDDEN // 8, dtype=torch.int32, device="cuda")
     x4s = torch.zeros(rows, HIDDEN // 32, dtype=torch.int32, device="cuda")
@@ -1874,7 +1421,7 @@ def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
     mpart2 = torch.zeros(rows * SLOTS, HIDDEN, device="cuda")
     flags = torch.zeros(rows * SLOTS, dtype=torch.int32, device="cuda")
     harness.mbox_t.zero_()
-    _moe_kernel(sh, rows, codec)(
+    _moe_kernel(sh, rows)(
         x.cuda().data_ptr(),
         w_gate.cuda().data_ptr(),
         *[dev[n].data_ptr() for n in ("w13", "w13s", "w2", "w2s")],
@@ -1894,7 +1441,7 @@ def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
     assert harness.health[0].item() == 0
     ids = route[: rows * SLOTS].view(rows, SLOTS).cpu()
     ws = route[rows * SLOTS :].view(torch.float32).view(rows, SLOTS).cpu()
-    y = harness.exchange_y(rows, 2, codec).double().cpu()
+    y = harness.exchange_y(rows, 2).double().cpu()
     live = rows - idle
     if idle:
         expect = list(range(TOPK)) + [EXPERTS]
@@ -1911,9 +1458,8 @@ def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
             assert agree[non_tie].all()
     else:
         assert agree.all()
-    ws_err = (torch.sort(ws, 1).values - torch.sort(ws_r.float(), 1).values).abs()[
-        agree
-    ]
+    ws_err = _by_expert(ids, ws) - _by_expert(ids_r, ws_r.float())
+    ws_err = ws_err[agree].abs()
     assert ws_err.max().item() < MOE_WS_ATOL
     y_fixed_r, _, _ = ref.moe(
         x[:live],
@@ -1923,193 +1469,227 @@ def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
         EXPERTS,
         TOPK,
         sh.RI,
-        RIP[sh.TP],
+        RIP,
         ids=ids.long(),
         ws=ws.double(),
     )
     err = row_rel_l2(y, y_fixed_r)
-    if codec == "int4":
-        q_err = row_rel_l2(ref.int4_roundtrip(y_fixed_r), y_fixed_r)
-        assert (
-            err.median().item()
-            < EXCHANGE_INT4_MEDIAN_FACTOR * q_err.median().item()
-            + EXCHANGE_INT4_MEDIAN_ATOL
-        )
-        assert err.max().item() < EXCHANGE_INT4_MAX_RTOL
-    else:
-        assert err.median().item() < MOE_MEDIAN_RTOL
-        assert err.max().item() < MOE_RTOL
+    assert err.median().item() < MOE_MEDIAN_RTOL
+    assert err.max().item() < MOE_RTOL
     assert (flags != 0).sum().item() == 0  # no split marks on this path
 
 
-def test_decode_widths_take_every_capture_size():
-    """Every CUDA graph capture size in 1-192 at TP2, 1-64 at TP1 (128 CUs:
-    1-128), gets a
-    build (vLLM pads a step to the smallest captured width that holds it),
-    and a build of any width in that range is valid; a TP the kernels are not
-    built for has none."""
-    from vllm.config import CompilationConfig, VllmConfig
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode_widths
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layer import LayerBuild
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS
+def test_tag_words_hold_only_tags():
+    """Fails if a width stores plain data where a resident width compares tags, or
+    a resident width's tagged buffers move: a stale word could then pass as a
+    tag."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layer import (
+        scratch_layout,
+    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import tiled
 
-    widths = (1, 2, 3, 4, 8, 12, 16, 24, 32, 64, 128, 129, 136, 160, 184, 192)
-    config = VllmConfig()
+    tagged = ("split", "qkv", "ba", "core", "mixp", "mixd")
+    sh = L.shard(1)
+    one = scratch_layout(sh, 1)
+    end = max(sum(one[name]) for name in tagged)
+    for rows in range(1, sh.MAX_TOKENS + 1):
+        layout = scratch_layout(sh, rows)
+        fixed = tagged if tiled.resident(rows) else ("split",)
+        assert all(layout[name] == one[name] for name in fixed), rows
+        plain = [at for name, (at, _) in layout.items() if name not in fixed]
+        assert min(plain) >= end, rows
+
+
+@pytest.fixture
+def deployment(monkeypatch):
+    """A deployment `--monokernel` serves."""
+    from transformers import Qwen4ExpTextConfig
+
+    from tests.config_utils import create_test_model_config
+    from vllm.config import (
+        CacheConfig,
+        CompilationConfig,
+        CUDAGraphMode,
+        KernelConfig,
+        VllmConfig,
+    )
+
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
+    config = VllmConfig(
+        cache_config=CacheConfig(mamba_ssm_cache_dtype="float32"),
+        kernel_config=KernelConfig(monokernel=True),
+    )
     config.compilation_config = CompilationConfig(
-        cudagraph_capture_sizes=[*widths, 193, 200, 256]
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_cudagraph_capture_request_sizes=[1, 7, 64, 128, 129, 256],
     )
-    for tp, cap in ((2, 192), (1, 128 if BLOCKS == 128 else 64)):
-        config.parallel_config.tensor_parallel_size = tp
-        assert decode_widths(config) == tuple(w for w in widths if w <= cap)
-        for rows in range(1, cap + 1):
-            LayerBuild(kind="gdn", tokens=rows, tp=tp)
-        for rows in (0, cap + 1):
-            with pytest.raises(ValueError):
-                LayerBuild(kind="gdn", tokens=rows, tp=tp)
-    config.parallel_config.tensor_parallel_size = 4
-    assert decode_widths(config) == ()
+    text = Qwen4ExpTextConfig(  # type: ignore[call-arg]
+        architectures=["Qwen4ExpForCausalLM"],
+        num_hidden_layers=3,
+        output_gate_type="sigmoid",
+        **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES)),
+    )
+    config.model_config = create_test_model_config(text, dtype=torch.bfloat16)
+    return config
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_decode_widths(deployment, prefix_caching):
+    """Fails if a decode graph size this GPU serves gets no kernels, a wider one
+    does, or GDN prefix caching is refused."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layer import LayerBuild
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
+        specialized_decode_config,
+    )
+
+    deployment.cache_config.enable_prefix_caching = prefix_caching
+    cap = 128 if L.BLOCKS == 128 else 64
+    config = specialized_decode_config(deployment)
+    assert config.widths == tuple(w for w in (1, 7, 64, 128) if w <= cap)
+    LayerBuild(kind="gdn", tokens=cap, tp=1)
     with pytest.raises(ValueError):
-        LayerBuild(kind="gdn", tokens=1, tp=3)
+        LayerBuild(kind="gdn", tokens=cap + 1, tp=1)
 
 
-def test_unsupported_tp_is_refused_with_every_reason():
-    """TP4 under `--monokernel` gets the aggregated config-time refusal (the
-    TP and the other reasons, here expert parallelism), not `shard`'s
-    ValueError nor a capture-size reason (it has no cap)."""
-    from types import SimpleNamespace
-
-    from vllm.config import VllmConfig
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
-        specialized_decode_config,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-
-    config = VllmConfig()
-    config.kernel_config.monokernel = True
-    config.parallel_config.tensor_parallel_size = 4
-    config.parallel_config.enable_expert_parallel = True
-    config.model_config = SimpleNamespace(
-        enable_sleep_mode=False,
-        dtype=torch.bfloat16,
-        hf_text_config=SimpleNamespace(
-            **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
-        ),
-    )
-    with pytest.raises(ValueError) as refusal:
-        specialized_decode_config(config)
-    message = str(refusal.value)
-    assert "TP 4 (TP1 only)" in message
-    assert "expert parallelism" in message
-    assert "no CUDA graph capture size" not in message
-
-
-def test_tp2_is_refused():
-    """The kernels are built for TP2 (`L.TPS`), but `--monokernel` serves TP1
-    only (`SERVED_TPS`): TP2 gets the config-time refusal naming it, and no
-    capture-size reason."""
-    from types import SimpleNamespace
-
-    from vllm.config import CompilationConfig, VllmConfig
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
-        SERVED_TPS,
-        specialized_decode_config,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-
-    assert 2 in L.TPS and SERVED_TPS == (1,)
-    config = VllmConfig()
-    config.kernel_config.monokernel = True
+def _refuse_tp2(config, monkeypatch):
     config.parallel_config.tensor_parallel_size = 2
-    config.compilation_config = CompilationConfig(cudagraph_capture_sizes=[1, 8, 64])
-    config.model_config = SimpleNamespace(
-        enable_sleep_mode=False,
-        dtype=torch.bfloat16,
-        hf_text_config=SimpleNamespace(
-            **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
-        ),
+
+
+def _refuse_expert_parallel(config, monkeypatch):
+    config.parallel_config.enable_expert_parallel = True
+
+
+def _refuse_kv_connector(config, monkeypatch):
+    from vllm.config import KVTransferConfig
+
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
     )
-    with pytest.raises(ValueError) as refusal:
-        specialized_decode_config(config)
-    message = str(refusal.value)
-    assert "TP 2 (TP1 only)" in message
-    assert "no CUDA graph capture size" not in message
 
 
-def test_plan_accepts_the_cache_rebound_at_another_block_count(monkeypatch):
-    """An extensible KV cache re-binds its views at the same addresses with the
-    final block count; any other change still needs bind_caches."""
-    from types import SimpleNamespace
+def _refuse_batch_invariant(config, monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
 
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode as D
 
-    pool = torch.zeros(8, 2, 3)
-    gdn = SimpleNamespace(prefix="gdn", kv_cache=(None, pool))
-    layer = SimpleNamespace(layer_type="linear_attention", linear_attn=gdn)
-    decode = object.__new__(D.SpecializedDecode)
-    decode.model = SimpleNamespace(layers=[layer])
-    decode.config, decode.gdn_prefix = D.DecodeConfig(widths=(4,)), gdn.prefix
-    decode._kv = decode._kv_key()
-    md = SimpleNamespace(
+def _refuse_piecewise(config, monkeypatch):
+    from vllm.config import CUDAGraphMode
+
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+
+
+def _refuse_eager(config, monkeypatch):
+    from vllm.config import CUDAGraphMode
+
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+
+
+def _refuse_hidden_states(config, monkeypatch):
+    from vllm.config.aux_output import AuxOutputConfig
+
+    config.aux_output_config = AuxOutputConfig(
+        hidden_state_layer_ids=[1], object_key_prefix="test"
+    )
+
+
+def _refuse_speculation(config, monkeypatch):
+    from vllm.config import SpeculativeConfig
+
+    config.speculative_config = SpeculativeConfig(method="suffix")
+
+
+def _refuse_lora(config, monkeypatch):
+    from vllm.config import LoRAConfig
+
+    config.lora_config = LoRAConfig()
+
+
+def _refuse_weight_updates(config, monkeypatch):
+    from vllm.config import WeightTransferConfig
+
+    config.weight_transfer_config = WeightTransferConfig()
+
+
+def _refuse_scaled_beta(config, monkeypatch):
+    config.model_config.hf_text_config.linear_allow_neg_eigval = True
+
+
+def _refuse_two(config, monkeypatch):
+    _refuse_lora(config, monkeypatch)
+    _refuse_scaled_beta(config, monkeypatch)
+
+
+def _refuse_wide_graphs(config, monkeypatch):
+    config.compilation_config.decode_cudagraph_capture_request_sizes = [256]
+
+
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        (_refuse_tp2, r"TP 2 \(TP1 only\)"),
+        (_refuse_expert_parallel, "expert parallelism"),
+        (_refuse_kv_connector, "KV transfer connectors"),
+        (_refuse_batch_invariant, "VLLM_BATCH_INVARIANT"),
+        (_refuse_piecewise, "without FULL CUDA graphs"),
+        (_refuse_eager, "without FULL CUDA graphs"),
+        (_refuse_hidden_states, "intermediate hidden states"),
+        (_refuse_speculation, "speculative decoding"),
+        (_refuse_lora, "LoRA"),
+        (_refuse_weight_updates, "weight updates"),
+        (_refuse_scaled_beta, "linear_allow_neg_eigval"),
+        (_refuse_two, "LoRA; .*linear_allow_neg_eigval"),
+        (_refuse_wide_graphs, "no decode CUDA graph size"),
+    ],
+)
+def test_refusals(deployment, monkeypatch, change, why):
+    """Fails if `--monokernel` starts on a deployment the kernels would serve
+    wrongly or never run on, or if the error leaves out one of its reasons."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
+        specialized_decode_config,
+    )
+
+    change(deployment, monkeypatch)
+    with pytest.raises(ValueError, match=why):
+        specialized_decode_config(deployment)
+
+
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        ({}, None),
+        ({"num_prefills": 1, "num_decodes": 3}, "not pure decode"),
+        ({"num_spec_decodes": 1}, "spec-verify"),
+        ({"num_decodes": 0}, "no decode"),
+    ],
+)
+def test_step_routing(change, why):
+    """Fails if a prefill, mixed or spec-verify step whose token count is a built
+    width runs on the kernels, or a pure decode step does not."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.routing import (
+        step_reason,
+    )
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    counts = dict(
         num_prefills=0,
+        num_prefill_tokens=0,
         num_decodes=4,
+        num_decode_tokens=4,
         num_spec_decodes=0,
-        spec_sequence_masks=None,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=4,
+    )
+    md = GDNAttentionMetadata(
+        **(counts | change),
         non_spec_state_indices_tensor=torch.arange(4, dtype=torch.int32),
     )
-    ctx = SimpleNamespace(attn_metadata={gdn.prefix: md})
-    monkeypatch.setattr(D, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(D, "in_piecewise_cudagraph", lambda: False)
-    monkeypatch.setattr(D, "get_forward_context", lambda: ctx)
-    ids = torch.zeros(4)
-    gdn.kv_cache = (None, pool[:5])
-    assert decode.plan(ids, ids, None) is not None
-    gdn.kv_cache = (None, pool.view(8, 3, 2))
-    with pytest.raises(RuntimeError, match="without bind_caches"):
-        decode.plan(ids, ids, None)
-
-
-def test_give_up_records_decode():
-    """`decode_records` reads back the records `grid.give_up` writes, the
-    earliest first, and `describe_records` names each wait."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
-        RECORD_WORDS,
-        SITE_FOLD,
-        SITE_GRID,
-        UNKNOWN_LAYER,
-        decode_records,
-        describe_records,
-        launch_id,
-    )
-
-    words = [0] * (5 * RECORD_WORDS)
-    words[0] = 1
-    words[2 * RECORD_WORDS : 3 * RECORD_WORDS] = [
-        *(1, SITE_GRID, 8, 12, 1, 900, 7, launch_id("gdn", 16)),
-        *(1 << 3, 1 << 8, 0, 0),
-    ]
-    words[3 * RECORD_WORDS : 4 * RECORD_WORDS] = [
-        *(1, SITE_FOLD, 3, 5, 2, 800, 7, launch_id("qsa_back", 1)),
-        *(0, 0, 0, 0),
-    ]
-    words[4 * RECORD_WORDS :] = [
-        *(1, SITE_FOLD, 1, 2, 3, 950, UNKNOWN_LAYER, launch_id("one", 64)),
-        *(0, 0, 0, 0),
-    ]
-    records = decode_records(words)
-    assert [r["cta"] for r in records] == [2, 1, 3]
-    assert (records[0]["site"], records[0]["launch"]) == ("fold", "qsa_back s1")
-    assert records[1]["stripes_behind"] == [3, 40]
-    text = describe_records(records)
-    assert "CTA 2 at fold, layer 7 (qsa_back s1): seen 3, waited for 5" in text
-    assert "CTA 1 at grid barrier, layer 7 (gdn s16)" in text
-    assert "stripes behind [3, 40]" in text
-    assert "CTA 3 at fold, layer unknown (one s64): seen 1, waited for 2" in text
+    assert step_reason({"gdn": md}, "gdn", 4) == why
+    assert step_reason({"gdn": md}, "gdn", 5) is not None
 
 
 def test_grid_barrier_give_up_records_the_wait():
-    """A CTA that skips a grid barrier: every other CTA gives up after
-    `WAIT_SECONDS`, sets FAILED and records the barrier with the layer and
-    launch it was built with and the skipping CTA's stripe behind."""
+    """Fails if a workgroup missing at a grid barrier hangs the launch, or the
+    records do not name the barrier, its layer and launch and who is missing."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int32, Int64
@@ -2149,7 +1729,6 @@ def test_grid_barrier_give_up_records_the_wait():
             s1,
             folds,
             health,
-            fx.Int64(0),
             sm.word.ptr,
             layer,
             launch_id("gdn", 4),
@@ -2229,7 +1808,7 @@ def test_folds_of_a_phase_share_no_words(monkeypatch, first, second, barrier, sh
     @flyc.kernel(name="t_claims", known_block_size=[64, 1, 1])
     def kern(sync: Int64, a: Int64, b: Int64):
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        at = (fx.thread_idx.x, fx.block_idx.x, *[sync] * 4, fx.Int64(0))
+        at = (fx.thread_idx.x, fx.block_idx.x, *[sync] * 4)
         g = Grid(*at, sm.word.ptr)
         partials = dict(a=a, b=b)
         g.claim(partials.get(first[0], COUNTERS), *first[1:])
@@ -2247,560 +1826,26 @@ def test_folds_of_a_phase_share_no_words(monkeypatch, first, second, barrier, sh
         launch(0, 0, 0, torch.cuda.current_stream())
 
 
-@pytest.mark.parametrize(
-    "tp, level, min_mb, min_kb, rows, codec",
-    tp_cases(
-        [
-            ("NONE", 0, 0, 192, "bf16"),
-            ("INT3", 0, 0, 192, "bf16"),
-            ("FP", 0, 0, 192, "bf16"),
-            ("INT4", 2, 0, 1, "bf16"),
-            ("INT4", 2, 0, 192, "bf16"),
-            ("INT4", 0, 0, 1, "int4"),
-            ("INT4", 0, 0, 192, "int4"),
-            ("INT4", 0, 256, 51, "bf16"),
-            ("INT4", 0, 256, 52, "int4"),
-        ],
-        [("INT4", 0, 0, 192, "bf16")],
-    ),
-)
-def test_allreduce_codec_follows_quickreduce(
-    monkeypatch, tp, level, min_mb, min_kb, rows, codec
-):
-    """The TP exchange quantizes to INT4 only when QuickReduce is set to INT4
-    and the bf16 payload exceeds QuickReduce's TP2 byte thresholds; at TP1
-    nothing is reduced, so it is exact whatever the setting."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.layers import (
-        allreduce_codec,
-    )
-
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", level)
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", str(min_mb))
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", str(min_kb))
-    assert allreduce_codec(tp, rows) == codec
-
-
-def test_unsupported_rejects_batch_invariant(monkeypatch):
-    """`unsupported()` refuses `VLLM_BATCH_INVARIANT=1`."""
+@pytest.mark.parametrize("hidden, wide", [(2560, True), (2048, False)])
+def test_serves_wide_dispatch(hidden, wide):
+    """Fails if `--monokernel` sends Qwen4-35B (hidden 2048) to the wide kernels,
+    or Qwen3.8-Flash-Next (hidden 2560) to the Qwen4-35B ones."""
     from types import SimpleNamespace
 
-    from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
-    text_cfg = SimpleNamespace(
-        **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
-    )
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            dtype=torch.bfloat16,
-            enable_sleep_mode=False,
-            hf_text_config=text_cfg,
-        ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=2,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            enable_expert_parallel=False,
-            enable_eplb=False,
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            use_ubatching=False,
-            use_sequence_parallel_moe=False,
-        ),
-        cache_config=SimpleNamespace(
-            enable_prefix_caching=False,
-            use_replayssm=False,
-            mamba_cache_dtype="auto",
-            mamba_ssm_cache_dtype="auto",
-        ),
-        offload_config=SimpleNamespace(
-            uva=SimpleNamespace(cpu_offload_gb=0),
-            prefetch=SimpleNamespace(offload_group_size=0),
-        ),
-        lora_config=None,
-        kv_transfer_config=None,
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
-        weight_transfer_config=None,
-        speculative_config=None,
-        compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
-    )
-    reasons = unsupported(cfg)
-    assert any("VLLM_BATCH_INVARIANT" in r for r in reasons), reasons
-
-
-@pytest.mark.parametrize("prefix_caching", [False, True])
-def test_unsupported_allows_gdn_prefix_caching(monkeypatch, prefix_caching):
-    """`unsupported()` gives the same reasons with and without GDN prefix caching:
-    the kernels update the slot of the current block in place, which is what
-    vLLM prepares with prefix caching on."""
-    from types import SimpleNamespace
-
-    from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
-    text_cfg = SimpleNamespace(
-        **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
-    )
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            dtype=torch.bfloat16,
-            enable_sleep_mode=False,
-            hf_text_config=text_cfg,
-        ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=2,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            enable_expert_parallel=False,
-            enable_eplb=False,
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            use_ubatching=False,
-            use_sequence_parallel_moe=False,
-        ),
-        cache_config=SimpleNamespace(
-            enable_prefix_caching=prefix_caching,
-            use_replayssm=False,
-            mamba_cache_dtype="auto",
-            mamba_ssm_cache_dtype="auto",
-        ),
-        offload_config=SimpleNamespace(
-            uva=SimpleNamespace(cpu_offload_gb=0),
-            prefetch=SimpleNamespace(offload_group_size=0),
-        ),
-        lora_config=None,
-        kv_transfer_config=None,
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
-        weight_transfer_config=None,
-        speculative_config=None,
-        compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
-    )
-    reasons = unsupported(cfg)
-    assert not any("prefix caching" in r for r in reasons), reasons
-
-
-@pytest.mark.parametrize(
-    "tp, hidden, wide",
-    [(1, 2560, True), (1, 2048, False), (1, None, False), (2, 2560, True)],
-)
-def test_serves_wide_dispatch(tp, hidden, wide):
-    """`--monokernel` takes the wide kernels at TP != 1 and for TP1 of
-    Qwen3.8-Flash-Next (hidden 2560); TP1 of other shapes (Qwen4-35B, hidden
-    2048) goes to the Qwen4-35B monokernel, so the wide config is None there,
-    not a refusal."""
-    from types import SimpleNamespace
-
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
         serves_wide,
         specialized_decode_config,
     )
 
-    text = SimpleNamespace() if hidden is None else SimpleNamespace(hidden_size=hidden)
     cfg = SimpleNamespace(
         kernel_config=SimpleNamespace(monokernel=True),
-        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
-        model_config=SimpleNamespace(hf_text_config=text),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(hidden_size=hidden)
+        ),
     )
     assert serves_wide(cfg) is wide
     if not wide:
         assert specialized_decode_config(cfg) is None
-
-
-def _connector_names() -> list[str]:
-    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-
-    return sorted(KVConnectorFactory._registry)
-
-
-@pytest.mark.parametrize("connector", _connector_names())
-@pytest.mark.parametrize("tp", [1, 2])
-def test_unsupported_refuses_every_kv_connector(monkeypatch, tp, connector):
-    """Every registered KV connector adds the KV transfer refusal (and only it)
-    at both TPs: the kernels read and write the KV cache with no connector
-    hooks."""
-    from types import SimpleNamespace
-
-    from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
-
-    def cfg(kv_transfer_config):
-        return SimpleNamespace(
-            model_config=SimpleNamespace(
-                dtype=torch.bfloat16,
-                enable_sleep_mode=False,
-                hf_text_config=SimpleNamespace(
-                    **dict(zip(L.SHAPE_NAMES, L.MODELS[L.FLASH_NEXT].SHAPES))
-                ),
-            ),
-            parallel_config=SimpleNamespace(
-                tensor_parallel_size=tp,
-                pipeline_parallel_size=1,
-                data_parallel_size=1,
-                enable_expert_parallel=False,
-                enable_eplb=False,
-                decode_context_parallel_size=1,
-                prefill_context_parallel_size=1,
-                use_ubatching=False,
-                use_sequence_parallel_moe=False,
-            ),
-            cache_config=SimpleNamespace(
-                enable_prefix_caching=True,
-                use_replayssm=False,
-                mamba_cache_dtype="auto",
-                mamba_ssm_cache_dtype="auto",
-            ),
-            offload_config=SimpleNamespace(
-                uva=SimpleNamespace(cpu_offload_gb=0),
-                prefetch=SimpleNamespace(offload_group_size=0),
-            ),
-            lora_config=None,
-            kv_transfer_config=kv_transfer_config,
-            aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
-            weight_transfer_config=None,
-            speculative_config=None,
-            compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
-        )
-
-    base = unsupported(cfg(None))
-    connected = unsupported(
-        cfg(SimpleNamespace(kv_connector=connector, kv_role="kv_both"))
-    )
-    assert sorted(set(connected) - set(base)) == ["KV transfer connectors"]
-
-
-def test_qsa_invalid_inputs_raise_value_error():
-    """`indexer.score` and `attention.sparse_attention` raise `ValueError` on
-    invalid shapes or dtypes."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import attention, indexer
-
-    q_bad = torch.zeros(2, 4, 64, dtype=torch.bfloat16)
-    kc = torch.zeros(2, 64, 1, 128, dtype=torch.bfloat16)
-    tbl = torch.zeros(2, 1, dtype=torch.int32)
-    t2r = torch.zeros(2, dtype=torch.int32)
-    pos = torch.zeros(2, dtype=torch.int32)
-    seq = torch.zeros(2, dtype=torch.int32)
-    logits = torch.zeros(2, 64, dtype=torch.float32)
-    vis = torch.zeros(2, dtype=torch.int32)
-    with pytest.raises(ValueError):
-        indexer.score(q_bad, kc, tbl, t2r, pos, seq, 4, logits, vis)
-
-    q_f32 = torch.zeros(2, 4, 128, dtype=torch.float32)
-    with pytest.raises(ValueError):
-        indexer.score(q_f32, kc, tbl, t2r, pos, seq, 4, logits, vis)
-
-    aq_bad = torch.zeros(2, 12, 128, dtype=torch.bfloat16)
-    kv = torch.zeros(2, 1, 64, 512, dtype=torch.bfloat16)
-    sel = torch.zeros(2, 512, dtype=torch.int32)
-    attn_out = torch.zeros(2, 12, 128, dtype=torch.bfloat16)
-    with pytest.raises(ValueError):
-        attention.sparse_attention(aq_bad, kv, sel, tbl, t2r, seq, 4, attn_out)
-
-    aq_f32 = torch.zeros(2, 12, 256, dtype=torch.float32)
-    attn_out_f32 = torch.zeros(2, 12, 256, dtype=torch.float32)
-    with pytest.raises(ValueError):
-        attention.sparse_attention(aq_f32, kv, sel, tbl, t2r, seq, 4, attn_out_f32)
-
-
-@pytest.mark.parametrize("rows", WIDTHS)
-def test_qsa_sparse_attention(rows):
-    """`wide.attention` over a strided paged K | V pool against float64
-    softmax attention of each row's tokens: the selected compressed blocks
-    (all of a row's complete blocks in any order up to 512, else 512 of them)
-    and the open tail, from no context to past the 2048-token budget, with a
-    hole (-1) in a list and (from two rows) a padded row (request -1, zero
-    output)."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import attention
-
-    gen = torch.Generator().manual_seed(rows)
-    page, heads, hd, top, ratio = 96, 12, 256, 512, 4
-    contexts = [[5001, 0, 1, 37, 2048, 2051, 3003][r % 7] for r in range(rows)]
-    pages_per_row = -(-max(contexts) // page)
-    blocks = rows * pages_per_row + 1
-    stride = page * 2 * hd + 4096  # pages apart in the pool, as vLLM's hybrid pool
-    pool = torch.randn(blocks * stride, generator=gen).to(torch.bfloat16)
-    kv = pool.as_strided((blocks, 1, page, 2 * hd), (stride, page * 2 * hd, 2 * hd, 1))
-    table = (
-        torch.randperm(blocks - 1, generator=gen)[: rows * pages_per_row] + 1
-    ).view(rows, -1)
-    t2r = torch.arange(rows, dtype=torch.int32)
-    pad = 1 if rows > 1 else None
-    if pad is not None:
-        t2r[pad] = -1
-    sel = torch.full((rows, top), -1, dtype=torch.int32)
-    for r, c in enumerate(contexts):
-        sel[r, : min(c // ratio, top)] = torch.randperm(c // ratio, generator=gen)[
-            :top
-        ].int()
-    sel[4 if rows > 4 else 0, 3] = -1  # a hole
-    q = (torch.randn(rows, heads, hd, generator=gen) * 0.5).to(torch.bfloat16)
-
-    expect = torch.zeros(rows, heads, hd, dtype=torch.float64)
-    for r, c in enumerate(contexts):
-        chosen = sel[r][sel[r] >= 0].long()
-        t = torch.cat(
-            [
-                (chosen[:, None] * ratio + torch.arange(ratio)).flatten(),
-                torch.arange(c // ratio * ratio, c),
-            ]
-        )
-        if t2r[r] < 0 or not t.numel():
-            continue
-        rec = kv[table[r][t // page], 0, t % page].double()  # [tokens, 512]
-        k, v = rec[:, :hd], rec[:, hd:]
-        p = torch.softmax(q[r].double() @ k.T / hd**0.5, dim=-1)
-        expect[r] = p @ v
-
-    dev = torch.device("cuda")
-    out = torch.empty(rows, heads, hd, dtype=torch.bfloat16, device=dev)
-    attention.sparse_attention(
-        q.to(dev),
-        pool.to(dev).as_strided(kv.shape, kv.stride()),
-        sel.to(dev),
-        table.int().to(dev).contiguous(),
-        t2r.to(dev),
-        torch.tensor(contexts, dtype=torch.int32, device=dev),
-        ratio,
-        out,
-    )
-    if pad is not None:
-        assert out[pad].abs().max().item() == 0
-    assert rel(out.float(), expect) < QSA_ATTN_RTOL
-
-
-@pytest.mark.parametrize("rows", WIDTHS)
-def test_qsa_indexer_scores(rows):
-    """`wide.indexer.score` over a strided paged compressed-key pool
-    against float64 `sum_h relu(q_h . k_c) / sqrt(128)` on each row's
-    visible columns, and the visible counts exactly (a padded row, from three
-    rows, sees none)."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import indexer
-
-    gen = torch.Generator().manual_seed(rows)
-    page, width, heads, dim, ratio = 64, 40, 4, 128, 4
-    contexts = [[9001, 0, 3, 37, 2048, 4095, 6000][r % 7] for r in range(rows)]
-    stride = page * dim + 1024
-    pool_pages = rows * width + 1
-    pool = torch.randn(pool_pages * stride, generator=gen).to(torch.bfloat16)
-    kc = pool.as_strided((pool_pages, page, 1, dim), (stride, dim, dim, 1))
-    table = (
-        (torch.randperm(pool_pages - 1, generator=gen) + 1)[: rows * width]
-        .view(rows, width)
-        .int()
-    )
-    t2r = torch.arange(rows, dtype=torch.int32)
-    if rows > 2:
-        t2r[2] = -1
-    q = torch.randn(rows, heads, dim, generator=gen).to(torch.bfloat16)
-    seq = torch.tensor(contexts, dtype=torch.int32)
-    positions = (seq - 1).clamp(min=0).long()
-
-    dev = torch.device("cuda")
-    columns = width * page
-    logits = torch.full((rows, columns), float("nan"), device=dev)
-    visible = torch.full((rows,), -7, dtype=torch.int32, device=dev)
-    indexer.score(
-        q.to(dev),
-        pool.to(dev).as_strided(kc.shape, kc.stride()),
-        table.to(dev),
-        t2r.to(dev),
-        positions.to(dev),
-        seq.to(dev),
-        ratio,
-        logits,
-        visible,
-    )
-    visible, logits = visible.cpu(), logits.cpu()
-    for r, c in enumerate(contexts):
-        want = 0 if t2r[r] < 0 else min(c // ratio, columns)
-        assert visible[r].item() == want
-        if not want:
-            continue
-        cols = torch.arange(want)
-        keys = kc[table[r][cols // page].long(), cols % page, 0].double()  # [want, dim]
-        expect = (q[r].double() @ keys.T).clamp(min=0).sum(0) / dim**0.5
-        assert rel(logits[r, :want], expect) < QSA_SCORE_RTOL
-
-
-@pytest.mark.parametrize("rows", [1, 4, 8, 16, 128, 136, 192])
-def test_qsa_select(rows):
-    """`wide.indexer.score` with the in-kernel top-k (`selected`) against
-    vLLM's `top_k_per_row_decode` on the same scores, compared as sets: a
-    row within the budget lists all of its blocks in order (-1 after) without
-    scoring; a longer row picks stock's 512 but for ties at the boundary
-    (stock's pick among ties is arbitrary; ours takes the lowest blocks), in
-    ascending order. Rows from no context to the most keys the select stages
-    in LDS (`select.MAX_KEYS`) and past them, and a padded row."""
-    from vllm import _custom_ops as ops
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import indexer, select
-
-    gen = torch.Generator().manual_seed(rows)
-    page, heads, dim, ratio, top = 128, 4, 128, 4, 512
-    base = [9001, 0, 3, 2048, 2051, 2120, 37, 6000, 33000, 2600]
-    contexts = [base[r % len(base)] for r in range(rows)]
-    if rows >= 4:
-        # the most LDS-staged keys (page 128: the page table leaves the LDS
-        # room for them), then past them: the select re-reads the scores
-        contexts[rows // 2] = select.MAX_KEYS * ratio
-        contexts[rows // 2 + 1] = (select.MAX_KEYS + 300) * ratio
-    width = -(-max(contexts) // page)
-    need = [-(-c // page) for c in contexts]
-    stride = page * dim + 1024
-    pool_pages = sum(need) + 1
-    pool = torch.randn(pool_pages * stride, generator=gen).to(torch.bfloat16)
-    kc = pool.as_strided((pool_pages, page, 1, dim), (stride, dim, dim, 1))
-    order = (torch.randperm(pool_pages - 1, generator=gen) + 1).int()
-    table = torch.full((rows, width), -1, dtype=torch.int32)
-    at = 0
-    for r, n in enumerate(need):
-        table[r, :n] = order[at : at + n]
-        at += n
-    t2r = torch.arange(rows, dtype=torch.int32)
-    if rows > 1:
-        t2r[1] = -1
-    q = torch.randn(rows, heads, dim, generator=gen).to(torch.bfloat16)
-    seq = torch.tensor(contexts, dtype=torch.int32)
-    positions = (seq - 1).clamp(min=0).long()
-
-    ref_logits, ref_visible, ref_selected = ref.qsa_score_select(
-        q, kc, table, t2r, seq, ratio, top
-    )
-
-    dev = torch.device("cuda")
-    args = (
-        q.to(dev),
-        pool.to(dev).as_strided(kc.shape, kc.stride()),
-        table.to(dev),
-        t2r.to(dev),
-        positions.to(dev),
-        seq.to(dev),
-        ratio,
-    )
-    columns = width * page
-    logits = torch.zeros(rows, columns, device=dev)
-    visible = torch.empty(rows, dtype=torch.int32, device=dev)
-    indexer.score(*args, logits, visible)
-    stock = torch.empty(rows, top, dtype=torch.int32, device=dev)
-    ops.top_k_per_row_decode(
-        logits, 1, visible, stock, rows, logits.stride(0), logits.stride(1), top
-    )
-    mine_logits = torch.zeros(rows, columns, device=dev)
-    mine_visible = torch.empty(rows, dtype=torch.int32, device=dev)
-    mine = torch.full((rows, top), -7, dtype=torch.int32, device=dev)
-    for _ in range(2):  # the arrival counters reset themselves
-        indexer.score(*args, mine_logits, mine_visible, selected=mine)
-    assert torch.equal(mine_visible, visible)
-    assert torch.equal(mine_visible.cpu(), ref_visible)
-    logits, stock, mine, visible = logits.cpu(), stock.cpu(), mine.cpu(), visible.cpu()
-    for r in range(rows):
-        v = int(visible[r].item())
-        got = mine[r][mine[r] >= 0]
-        assert torch.equal(got, got.sort().values), r
-        assert (mine[r] >= 0).sum().item() == min(v, top), r
-        assert set(stock[r][stock[r] >= 0].tolist()) <= set(range(v)), r
-        if v <= top:
-            assert torch.equal(mine[r][:v], torch.arange(v, dtype=torch.int32)), r
-            assert (mine[r][v:] == -1).all(), r
-            assert torch.equal(mine[r], ref_selected[r]), r
-            assert set(stock[r][stock[r] >= 0].tolist()) == set(range(v)), r
-            continue
-        assert rel(logits[r, :v], ref_logits[r, :v]) < QSA_SCORE_RTOL, r
-        scores = logits[r, :v]
-        ours, theirs = set(got.tolist()), set(stock[r].tolist())
-        ref_set = set(ref_selected[r].tolist())
-        boundary = scores[got.long()].min().item()
-        assert scores[stock[r].long()].min().item() == boundary, r
-        # every score above the boundary is in mono, stock, and f64 reference
-        above = set(torch.nonzero(scores > boundary).flatten().tolist())
-        assert above <= ours and above <= theirs, r
-        ref_boundary = ref_logits[r, ref_selected[r].long()].min().item()
-        ref_above = set(
-            torch.nonzero(ref_logits[r, :v] > ref_boundary + 1e-4).flatten().tolist()
-        )
-        assert ref_above <= ref_set and ref_above <= ours, r
-        assert all(scores[i].item() == boundary for i in ours ^ theirs), r
-        ties = torch.nonzero(scores == boundary).flatten()
-        assert torch.equal(
-            got[scores[got.long()] == boundary], ties[: top - len(above)].int()
-        ), r
-
-
-@pytest.mark.parametrize("spread", [False, True])
-@pytest.mark.parametrize("rows", [1, 8, 16, 32, 128, 192])
-def test_qsa_sparse_attention_dense(rows, spread):
-    """`wide.attention` with `dense`: a row within the budget attends all
-    of its complete blocks and the tail whatever its list holds; a longer row
-    reads its list as before. `spread`: every split merges a slice of the
-    output. Twice (the arrival counters reset themselves), against float64
-    softmax attention."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import attention
-
-    gen = torch.Generator().manual_seed(100 + rows)
-    page, heads, hd, top, ratio = 96, 12, 256, 512, 4
-    contexts = [[1100, 0, 1, 37, 2048, 2051, 3003, 5001][r % 8] for r in range(rows)]
-    pages_per_row = -(-max(contexts) // page)
-    blocks = rows * pages_per_row + 1
-    stride = page * 2 * hd + 4096
-    pool = torch.randn(blocks * stride, generator=gen).to(torch.bfloat16)
-    kv = pool.as_strided((blocks, 1, page, 2 * hd), (stride, page * 2 * hd, 2 * hd, 1))
-    table = (
-        torch.randperm(blocks - 1, generator=gen)[: rows * pages_per_row] + 1
-    ).view(rows, -1)
-    t2r = torch.arange(rows, dtype=torch.int32)
-    if rows > 1:
-        t2r[1] = -1
-    sel = torch.full((rows, top), -3, dtype=torch.int32)  # unread for short rows
-    for r, c in enumerate(contexts):
-        if c // ratio > top:
-            sel[r] = torch.randperm(c // ratio, generator=gen)[:top].int()
-    if rows > 7:
-        sel[7, 3] = -1  # a hole in a long row's list
-    q = (torch.randn(rows, heads, hd, generator=gen) * 0.5).to(torch.bfloat16)
-
-    expect = torch.zeros(rows, heads, hd, dtype=torch.float64)
-    for r, c in enumerate(contexts):
-        if c // ratio > top:
-            chosen = sel[r][sel[r] >= 0].long()
-        else:
-            chosen = torch.arange(c // ratio)
-        t = torch.cat(
-            [
-                (chosen[:, None] * ratio + torch.arange(ratio)).flatten(),
-                torch.arange(c // ratio * ratio, c),
-            ]
-        )
-        if t2r[r] < 0 or not t.numel():
-            continue
-        rec = kv[table[r][t // page], 0, t % page].double()
-        k, v = rec[:, :hd], rec[:, hd:]
-        p = torch.softmax(q[r].double() @ k.T / hd**0.5, dim=-1)
-        expect[r] = p @ v
-
-    dev = torch.device("cuda")
-    args = (
-        q.to(dev),
-        pool.to(dev).as_strided(kv.shape, kv.stride()),
-        sel.to(dev),
-        table.int().to(dev).contiguous(),
-        t2r.to(dev),
-        torch.tensor(contexts, dtype=torch.int32, device=dev),
-        ratio,
-    )
-    for _ in range(2):
-        out = torch.full((rows, heads, hd), 3.0, dtype=torch.bfloat16, device=dev)
-        attention.sparse_attention(*args, out, dense=True, spread=spread)
-        if rows > 1:
-            assert out[1].abs().max().item() == 0
-        assert rel(out.float(), expect) < QSA_ATTN_RTOL
 
 
 def _qsa_proj_kernel(sh, rows):
@@ -2839,7 +1884,7 @@ def _qsa_proj_kernel(sh, rows):
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(tid, bid, s0, s1, folds, health, fx.Int64(0), sm.word.ptr, sh=sh)
+        g = Grid(tid, bid, s0, s1, folds, health, sm.word.ptr, sh=SH)
         prologue(g)
         gemm = tiled.Gemm(sm.stage.ptr, rows, tid, chunks=chunks)
         qsa.proj(g, gemm, sh, w_qkv, w_ix, x, qkv, ix, part, rows)
@@ -2865,20 +1910,14 @@ def _qsa_proj_kernel(sh, rows):
     return launch
 
 
-@pytest.mark.parametrize(
-    "tp, rows", tp_cases([1, 4, 8, 16, 128, 136, 192], (1, 16, 64, 128))
-)
-def test_qsa_proj(harness, tp, rows):
-    """qsa_front's projection phase: `x @ W_qkv.T` and `x @ W_ix.T` (bf16
-    weights in vLLM's row-major layout), f32 accumulation of exact bf16
-    products rounded to bf16 once, against float64 and against torch's bf16
-    GEMM (the stock `qkv_proj` / `index_qk_proj`); rows past the step
-    untouched."""
+@pytest.mark.parametrize("rows", served(1, 16, 64, 128))
+def test_qsa_proj(harness, rows):
+    """Fails if qsa_front's `qkv_proj` or `index_qk_proj` differs from the float64
+    product or from torch's bf16 one, or writes past the step's rows."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa
 
-    sh = shard(tp)
-    HIDDEN = sh.HIDDEN
+    sh = shard(1)
     gen = torch.Generator().manual_seed(rows)
     x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
     w_qkv = (torch.randn(sh.QKV, HIDDEN, generator=gen) * 0.05).to(torch.bfloat16)
@@ -2908,644 +1947,3 @@ def test_qsa_proj(harness, tp, rows):
             rel(out[:rows].float(), ref.bf(x.double() @ w.double().T)) < QSA_PROJ_RTOL
         )
         assert rel(out[:rows].float(), (xd @ wd.T).float()) < QSA_PROJ_RTOL
-
-
-@pytest.mark.parametrize("rows", [1, 4, 8, 16, 32])
-def test_qsa_score_prepare(rows):
-    """`wide.indexer.score` with vLLM's fused prepare in the launch
-    (`prep`) against `ops.qsa_prepare` and the plain score on its output:
-    the main queries, gates, K | V cache rows, the raw-key ring (keys and
-    MRoPE positions), the compressed keys of the rows that complete a group
-    (rotated at MRoPE positions read from the ring) and the scores, from
-    decode rows of the projections; then the selection of those scores. A
-    padded row writes no cache."""
-    from vllm.models.qwen4_exp.amd.ops.qsa_prepare import qsa_prepare
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import indexer
-
-    gen = torch.Generator().manual_seed(200 + rows)
-    dev = torch.device("cuda")
-    page, cpage, size, ratio, top = 64, 64, 4, 4, 512
-    seqs = [4096, 2052, 1031, 8, 3001, 2048, 37, 5000, 6]
-    seqs = [seqs[r % len(seqs)] for r in range(rows)]
-    lp = torch.tensor([s - 1 for s in seqs])
-    t2r = torch.arange(rows, dtype=torch.int32)
-    if rows > 2:
-        t2r[2] = -1
-    live = t2r >= 0
-
-    def rnd(*shape, scale=1.0):
-        return (torch.randn(*shape, generator=gen) * scale).to(torch.bfloat16)
-
-    qkv, ixqk = rnd(rows, indexer.QKV_ROW), rnd(rows, indexer.IX_ROW)
-    qn, kn, iqn, ikn = rnd(256, scale=0.2), rnd(256, scale=0.2), rnd(128), rnd(128)
-    cos_sin = (torch.rand(8192, 64, generator=gen) * 2 - 1).to(torch.bfloat16)
-    rope = torch.zeros(3, rows + 5, dtype=torch.int64)
-    rope[:, :rows] = lp  # a decode row's three axes agree
-    # main K | V: a page a row
-    kv = rnd(rows + 1, 1, page, 512)
-    main_slots = torch.tensor(
-        [(r + 1) * page + int(lp[r]) % page if live[r] else -1 for r in range(rows)]
-    )
-    # the raw-key rings: one a request, keys then (t, h, w) of an image-like
-    # position, so the compressed key's MRoPE axes differ
-    ring = rnd(rows + 1, size, 140)
-    for r in range(rows):
-        for j in range(size):
-            p = int(lp[r]) - ((int(lp[r]) - j) % size)
-            ring[r + 1, j, 128:].view(torch.int64)[:] = torch.tensor(
-                [p % 8000, (p + 3) % 8000, (p + 11) % 8000]
-            )
-    ring_table = torch.arange(1, rows + 1, dtype=torch.int32).view(rows, 1)
-    ring_slots = torch.tensor(
-        [(r + 1) * size + int(lp[r]) % size if live[r] else -1 for r in range(rows)]
-    )
-    # compressed keys: pages a row, then a padding page 0
-    width = -(-(max(seqs) // ratio) // cpage)
-    kc = rnd(rows * width + 1, cpage, 1, 128)
-    ctable = (torch.randperm(rows * width, generator=gen) + 1).int().view(rows, width)
-    comp_slots = torch.full((rows,), -1, dtype=torch.int64)
-    for r in range(rows):
-        b = int(lp[r]) // ratio
-        if live[r] and (int(lp[r]) + 1) % ratio == 0:
-            comp_slots[r] = int(ctable[r, b // cpage]) * cpage + b % cpage
-    seq = torch.tensor(seqs, dtype=torch.int32)
-    eps, ix_eps = 1e-6, 1e-6
-
-    # stock: the fused prepare, then the plain scores of its queries
-    d = dict(dev=dev)
-    s_kv, s_ring, s_kc = kv.to(dev), ring.to(dev), kc.to(dev)
-    s_ixq = torch.empty(rows, 4, 128, dtype=torch.bfloat16, device=dev)
-    s_gate = torch.empty(rows, 12, 256, dtype=torch.bfloat16, device=dev)
-    work = torch.stack([t2r.long(), torch.zeros(rows, dtype=torch.long)], 1)
-    ixqk_d, qkv_d = ixqk.to(dev), qkv.to(dev)
-    s_q, _ = qsa_prepare(
-        ixqk_d[:, :512],
-        ixqk_d[:, 512:],
-        rope.to(dev)[:, :rows],
-        cos_sin.to(dev),
-        iqn.to(dev),
-        ikn.to(dev),
-        ix_eps,
-        s_ixq,
-        s_ring,
-        ring_slots.to(dev),
-        ring_table.to(dev),
-        torch.arange(rows + 1, dtype=torch.int32, device=dev),
-        lp.to(dev),
-        s_kc,
-        comp_slots.to(dev),
-        work.int().to(dev),
-        compress_ratio=ratio,
-        mrope_section=(11, 11, 10),
-        rope_pos_offset=128,
-        main_qkv=qkv_d,
-        main_q_norm_weight=qn.to(dev),
-        main_k_norm_weight=kn.to(dev),
-        main_eps=eps,
-        main_kv_cache=s_kv.transpose(1, 2),
-        main_slot_mapping=main_slots.to(dev),
-        main_k_scale=1.0,
-        main_v_scale=1.0,
-        main_gate_out=s_gate,
-    )
-    columns = width * cpage
-    s_logits = torch.zeros(rows, columns, device=dev)
-    s_vis = torch.empty(rows, dtype=torch.int32, device=dev)
-    common = (ctable.to(dev), t2r.to(dev), lp.to(dev), seq.to(dev), ratio)
-    indexer.score(s_ixq, s_kc, *common, s_logits, s_vis)
-
-    # the score launch's own prepare
-    m_kv, m_ring, m_kc = kv.to(dev), ring.to(dev), kc.to(dev)
-    query = torch.empty(rows, 12, 256, dtype=torch.bfloat16, device=dev)
-    gate = torch.empty_like(query)
-    logits = torch.zeros(rows, columns, device=dev)
-    vis = torch.empty(rows, dtype=torch.int32, device=dev)
-    sel = torch.full((rows, top), -7, dtype=torch.int32, device=dev)
-    prep = indexer.Prep(
-        ixqk_d,
-        qkv_d,
-        query,
-        gate,
-        rope.to(dev),
-        cos_sin.to(dev),
-        qn.to(dev),
-        kn.to(dev),
-        iqn.to(dev),
-        ikn.to(dev),
-        eps,
-        ix_eps,
-        (11, 10),
-        m_kv,
-        main_slots.to(dev),
-        m_ring,
-        ring_slots.to(dev),
-        ring_table.to(dev),
-        comp_slots.to(dev),
-    )
-    indexer.score(None, m_kc, *common, logits, vis, selected=sel, prep=prep)
-    torch.accelerator.synchronize()
-    del d
-
-    assert torch.equal(vis, s_vis)
-    assert torch.equal(gate, s_gate)
-    assert rel(query.float(), s_q.float()) < QSA_PREP_RTOL
-    assert torch.equal(m_ring, s_ring)
-
-    # Pure-torch float64 ground truth for prepare + score
-    (
-        ref_mq,
-        ref_mgate,
-        ref_mk,
-        ref_mv,
-        _,
-        ref_comp_k,
-        ref_comp_valid,
-    ) = ref.qsa_prepare_ref(
-        ixqk,
-        qkv,
-        rope,
-        cos_sin,
-        qn,
-        kn,
-        iqn,
-        ikn,
-        eps,
-        ix_eps,
-        (11, 10),
-        ring,
-        ring_table,
-        t2r,
-        lp,
-        comp_slots,
-        ratio,
-    )
-    assert rel(query.cpu(), ref_mq) < QSA_PREP_RTOL
-    assert rel(gate.cpu(), ref_mgate) < QSA_PREP_RTOL
-    for r in range(rows):
-        if live[r]:
-            ms = int(main_slots[r])
-            got_kv = m_kv[ms // page, 0, ms % page].cpu()
-            assert rel(got_kv[:256], ref_mk[r]) < QSA_PREP_RTOL
-            assert rel(got_kv[256:], ref_mv[r]) < QSA_PREP_RTOL
-        if ref_comp_valid[r]:
-            cs = int(comp_slots[r])
-            got_ck = m_kc[cs // cpage, cs % cpage, 0].cpu()
-            assert rel(got_ck, ref_comp_k[r]) < QSA_PREP_RTOL
-
-    for mine, stock, init in ((m_kv, s_kv, kv), (m_kc, s_kc, kc)):
-        mine, stock = mine.cpu(), stock.cpu()
-        changed = (stock != init).flatten(1).any(1) | (mine != init).flatten(1).any(1)
-        assert torch.equal(mine[~changed], stock[~changed])
-        assert rel(mine.float(), stock.float()) < QSA_PREP_RTOL
-    logits, s_logits, vis, sel = logits.cpu(), s_logits.cpu(), vis.cpu(), sel.cpu()
-    for r in range(rows):
-        v = int(vis[r])
-        if v <= top:
-            assert torch.equal(sel[r][:v], torch.arange(v, dtype=torch.int32)), r
-            continue
-        assert rel(logits[r, :v], s_logits[r, :v]) < QSA_PREP_RTOL, r
-        got = sel[r][sel[r] >= 0].long()
-        assert got.numel() == top, r
-        boundary = logits[r, got].min()
-        rest = torch.ones(v, dtype=torch.bool)
-        rest[got] = False
-        assert (logits[r, :v][rest] <= boundary).all(), r
-
-
-def _stats(err: torch.Tensor) -> dict[str, float]:
-    return {
-        "median": float(err.median().item()),
-        "max": float(err.max().item()),
-    }
-
-
-def _two_sided_gemm(harness) -> dict:
-    from aiter import gemm_a4w4, per_1x32_f4_quant_hip
-
-    rows, n, k = 32, 352, 2560
-    gen = torch.Generator().manual_seed(11)
-    x = torch.randn(rows, k, generator=gen).to(torch.bfloat16)
-    packed, sc, wref = mxfp4(n, k, gen, lo=115, hi=128)
-    wd = shuffle_data(packed).cuda()
-    wsd = shuffle_scale(sc).cuda()
-    xd = x.cuda()
-
-    launch, plan = _gemm_kernel(rows, n, k, 4, "fp4_asm", True)
-    out = torch.zeros(rows, plan.padded, device="cuda")
-    part = torch.zeros(plan.partial_words(rows), device="cuda")
-    launch(
-        xd.data_ptr(),
-        wd.data_ptr(),
-        wsd.data_ptr(),
-        out.data_ptr(),
-        part.data_ptr(),
-        *harness.sync_args(),
-        torch.cuda.current_stream(),
-    )
-    torch.accelerator.synchronize()
-    assert harness.health[0].item() == 0
-
-    xq, xs = per_1x32_f4_quant_hip(xd, shuffle=True)
-    stock_y = gemm_a4w4(
-        xq,
-        wd.view(xq.dtype),
-        xs,
-        wsd.view(xs.dtype),
-        dtype=torch.bfloat16,
-        bpreshuffle=True,
-    )[:rows]
-
-    exact = x.double() @ wref.double().T
-    mono_err = row_rel_l2(out[:, :n], exact)
-    stock_err = row_rel_l2(stock_y, exact)
-    assert mono_err.max().item() < stock_err.max().item(), (
-        f"expected W4A16 mono ({mono_err.max().item():.3e}) < "
-        f"W4A4 stock ({stock_err.max().item():.3e})"
-    )
-    assert mono_err.max().item() < GEMM_MXFP4_RTOL
-    return {
-        "stage": "Dense MXFP4 GEMM (M=32, N=352, K=2560)",
-        "mono": _stats(mono_err),
-        "stock": _stats(stock_err),
-    }
-
-
-def _two_sided_gdn(harness, sh) -> dict:
-    from aiter import gemm_a4w4, per_1x32_f4_quant_hip
-
-    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
-        causal_conv1d_update,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
-    from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
-        fused_recurrent_gated_delta_rule,
-    )
-
-    HIDDEN = sh.HIDDEN
-
-    rows = 16
-    gen = torch.Generator().manual_seed(12)
-    slots = rows + 9
-    x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
-    wq_data, wq_scale, wq = mxfp4(sh.QKVZ, HIDDEN, gen, 115, 121)
-    wba = (torch.randn(sh.BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
-    wconv = (torch.randn(sh.CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
-    a_log = torch.randn(sh.NV, generator=gen) * 0.5
-    dt_bias = (torch.randn(sh.NV, generator=gen) * 0.5).to(torch.bfloat16)
-    normw = (1 + torch.randn(128, generator=gen) * 0.1).to(torch.bfloat16)
-    wo_data, wo_scale, wo = mxfp4(HIDDEN, sh.VALUE_DIM, gen, 116, 121)
-    st_idx = (torch.randperm(slots - 1, generator=gen)[:rows] + 1).to(torch.int32)
-    conv_state = torch.randn(slots, 3, sh.CONV_DIM, generator=gen).to(torch.bfloat16)
-    ssm = torch.randn(slots, sh.NV, 128, 128, generator=gen) * 0.05
-
-    _, _, _, _, _, y_exact = ref.gated_delta_net(
-        x, wq, wba, wconv, a_log, dt_bias, normw, wo, st_idx, conv_state, ssm, EPS
-    )
-
-    # Mono
-    d = {
-        n: v.cuda()
-        for n, v in dict(
-            x=x,
-            wq_data=wq_data,
-            wq_scale=wq_scale.T.contiguous(),
-            wba=wba,
-            wconv=wconv,
-            a_log=a_log,
-            dt_bias=dt_bias,
-            normw=normw,
-            wo_data=wo_data,
-            wo_scale=wo_scale.T.contiguous(),
-            st_idx=st_idx,
-            conv_state=conv_state,
-            ssm=ssm,
-        ).items()
-    }
-    qkv_words, ba_words, core_words = gdn.handoff_words(sh, rows)
-    qkv = torch.zeros(qkv_words, dtype=torch.int32, device="cuda")
-    z = torch.zeros(rows, sh.VALUE_DIM, dtype=torch.bfloat16, device="cuda")
-    ba = torch.zeros(ba_words, device="cuda")
-    core = torch.zeros(core_words, dtype=torch.int32, device="cuda")
-    part = torch.zeros(
-        gdn.proj_plan(sh).partial_words(rows)
-        + gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows),
-        device="cuda",
-    )
-    harness.mbox_t.zero_()
-    _gdn_kernel(sh, rows, True)(
-        *[
-            d[n].data_ptr()
-            for n in (
-                "x",
-                "wq_data",
-                "wq_scale",
-                "wba",
-                "wconv",
-                "a_log",
-                "dt_bias",
-                "normw",
-                "wo_data",
-                "wo_scale",
-            )
-        ],
-        qkv.data_ptr(),
-        z.data_ptr(),
-        ba.data_ptr(),
-        core.data_ptr(),
-        part.data_ptr(),
-        d["st_idx"].data_ptr(),
-        d["conv_state"].data_ptr(),
-        d["ssm"].data_ptr(),
-        harness.mbox,
-        harness.epoch.data_ptr(),
-        *harness.sync_args(),
-        torch.cuda.current_stream(),
-    )
-    torch.accelerator.synchronize()
-    assert harness.health[0].item() == 0
-    mono_y = harness.exchange_y(rows, 0).cpu()
-
-    # Stock AITER/vLLM ops path
-    xd = x.cuda()
-    wq_shuf = shuffle_data(wq_data).cuda()
-    wq_sc_shuf = shuffle_scale(wq_scale).cuda()
-    wo_shuf = shuffle_data(wo_data).cuda()
-    wos_shuf = shuffle_scale(wo_scale).cuda()
-    xq, xs = per_1x32_f4_quant_hip(xd, shuffle=True)
-    s_qkvz = gemm_a4w4(
-        xq,
-        wq_shuf.view(xq.dtype),
-        xs,
-        wq_sc_shuf.view(xs.dtype),
-        dtype=torch.bfloat16,
-        bpreshuffle=True,
-    )[:rows]
-    s_ba = xd @ wba.cuda().T
-    s_cs = conv_state.cuda().transpose(1, 2).contiguous()
-    s_conv_out = causal_conv1d_update(
-        s_qkvz[:, : sh.CONV_DIM],
-        s_cs,
-        wconv.squeeze(1).cuda(),
-        None,
-        "silu",
-        conv_state_indices=st_idx.cuda(),
-    )
-    sq = s_conv_out[:, : sh.KEY_DIM].view(1, rows, sh.NK, 128)
-    sk = s_conv_out[:, sh.KEY_DIM : 2 * sh.KEY_DIM].view(1, rows, sh.NK, 128)
-    sv = s_conv_out[:, 2 * sh.KEY_DIM :].view(1, rows, sh.NV, 128)
-    s_beta = torch.sigmoid(s_ba[:, : sh.NV].float()).view(1, rows, sh.NV)
-    s_g = (
-        -torch.exp(a_log.cuda().float())
-        * torch.nn.functional.softplus(
-            s_ba[:, sh.NV :].float() + dt_bias.cuda().float()
-        )
-    ).view(1, rows, sh.NV)
-    s_ssm = ssm.cuda().clone()
-    cu_seqlens = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
-    s_core, _ = fused_recurrent_gated_delta_rule(
-        sq,
-        sk,
-        sv,
-        g=s_g,
-        beta=s_beta,
-        initial_state=s_ssm,
-        inplace_final_state=True,
-        cu_seqlens=cu_seqlens,
-        ssm_state_indices=st_idx.cuda(),
-        use_qk_l2norm_in_kernel=True,
-    )
-    so = s_core.view(rows, sh.NV, 128).float()
-    so_n = so * torch.rsqrt((so * so).mean(-1, keepdim=True) + EPS) * normw.cuda()
-    sz = s_qkvz[:, sh.CONV_DIM :].view(rows, sh.NV, 128)
-    s_core_gated = (so_n * torch.sigmoid(sz.float())).to(torch.bfloat16).view(rows, -1)
-    cq, cs = per_1x32_f4_quant_hip(s_core_gated, shuffle=True)
-    stock_y = gemm_a4w4(
-        cq,
-        wo_shuf.view(cq.dtype),
-        cs,
-        wos_shuf.view(cs.dtype),
-        dtype=torch.bfloat16,
-        bpreshuffle=True,
-    )[:rows]
-
-    mono_err = row_rel_l2(mono_y, y_exact)
-    stock_err = row_rel_l2(stock_y, y_exact)
-    assert mono_err.max().item() < GDN_OUT_RTOL
-    return {
-        "stage": f"GDN block (M={rows})",
-        "mono": _stats(mono_err),
-        "stock": _stats(stock_err),
-    }
-
-
-def _two_sided_moe(harness, sh, rows: int) -> dict:
-    from aiter import ActivationType, QuantType
-    from aiter.fused_moe import fused_moe
-
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe
-
-    E_ALL, EXPERTS, HIDDEN, SLOTS, TOPK = (
-        sh.E_ALL,
-        sh.EXPERTS,
-        sh.HIDDEN,
-        sh.SLOTS,
-        sh.TOPK,
-    )
-
-    rip = RIP[sh.TP]
-    gen = torch.Generator().manual_seed(20 + rows)
-    x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
-    w_gate = (torch.randn(E_ALL, HIDDEN, generator=gen) * 0.05).to(torch.bfloat16)
-    w13, w13s, w13d = _expert_weights(gen, E_ALL, 2 * rip, HIDDEN, sh.RI, HIDDEN)
-    w2, w2s, w2d = _expert_weights(gen, E_ALL, HIDDEN, rip, HIDDEN, sh.RI)
-
-    d = {
-        n: v.cuda()
-        for n, v in dict(x=x, w_gate=w_gate, w13=w13, w13s=w13s, w2=w2, w2s=w2s).items()
-    }
-    part = torch.zeros(moe.router_plan(sh).partial_words(rows), device="cuda")
-    route = torch.zeros(2 * rows * SLOTS, dtype=torch.int32, device="cuda")
-    x4 = torch.zeros(rows, HIDDEN // 8, dtype=torch.int32, device="cuda")
-    x4s = torch.zeros(rows, HIDDEN // 32, dtype=torch.int32, device="cuda")
-    mpart = torch.zeros(rows * SLOTS, HIDDEN, device="cuda")
-    mpart2 = torch.zeros(rows * SLOTS, HIDDEN, device="cuda")
-    flags = torch.zeros(rows * SLOTS, dtype=torch.int32, device="cuda")
-    harness.mbox_t.zero_()
-    _moe_kernel(sh, rows, "bf16")(
-        *[d[n].data_ptr() for n in ("x", "w_gate", "w13", "w13s", "w2", "w2s")],
-        part.data_ptr(),
-        route.data_ptr(),
-        x4.data_ptr(),
-        x4s.data_ptr(),
-        mpart.data_ptr(),
-        mpart2.data_ptr(),
-        flags.data_ptr(),
-        harness.mbox,
-        harness.epoch.data_ptr(),
-        *harness.sync_args(),
-        torch.cuda.current_stream(),
-    )
-    torch.accelerator.synchronize()
-    assert harness.health[0].item() == 0
-    ids = route[: rows * SLOTS].view(rows, SLOTS).cpu()
-    ws = route[rows * SLOTS :].view(torch.float32).view(rows, SLOTS).cpu()
-    mono_y = harness.exchange_y(rows, 2, "bf16").cpu()
-
-    exact_y, _, _ = ref.exact_moe(
-        x,
-        w_gate,
-        w13d,
-        w2d,
-        EXPERTS,
-        TOPK,
-        sh.RI,
-        rip,
-        ids=ids.long(),
-        ws=ws.double(),
-    )
-
-    w13_d = d["w13"].view(torch.float4_e2m1fn_x2)
-    w2_d = d["w2"].view(torch.float4_e2m1fn_x2)
-    w13_d.is_shuffled = True  # type: ignore[attr-defined]
-    w2_d.is_shuffled = True  # type: ignore[attr-defined]
-    stock_y = fused_moe(
-        d["x"],
-        w13_d,
-        w2_d,
-        ws.float().cuda(),
-        ids.int().cuda(),
-        activation=ActivationType.Silu,
-        quant_type=QuantType.per_1x32,
-        w1_scale=d["w13s"].view(torch.float8_e8m0fnu),
-        w2_scale=d["w2s"].view(torch.float8_e8m0fnu),
-        intermediate_pad=rip - sh.RI,
-    )
-
-    mono_err = row_rel_l2(mono_y, exact_y)
-    stock_err = row_rel_l2(stock_y, exact_y)
-    kind = "small" if moe.small(rows) else "wide"
-    return {
-        "stage": f"MoE {kind} (M={rows})",
-        "mono": _stats(mono_err),
-        "stock": _stats(stock_err),
-    }
-
-
-def _two_sided_qsa_attn() -> dict:
-    from vllm.models.qwen4_exp.amd.ops.qsa import (
-        expand_qsa_block_indices_cuda,
-        qsa_sparse_paged_attention,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide import attention
-
-    rows, page, heads, hd, top, ratio = 16, 96, 12, 256, 512, 4
-    gen = torch.Generator().manual_seed(30)
-    contexts = [1100, 37, 2048, 2051, 3003, 5001, 256, 1500] * 2
-    pages_per_row = -(-max(contexts) // page)
-    blocks = rows * pages_per_row + 1
-    stride = page * 2 * hd + 4096
-    pool = torch.randn(blocks * stride, generator=gen).to(torch.bfloat16)
-    kv = pool.as_strided((blocks, 1, page, 2 * hd), (stride, page * 2 * hd, 2 * hd, 1))
-    table = (
-        torch.randperm(blocks - 1, generator=gen)[: rows * pages_per_row] + 1
-    ).view(rows, -1)
-    t2r = torch.arange(rows, dtype=torch.int32)
-    sel = torch.full((rows, top), -1, dtype=torch.int32)
-    for r, c in enumerate(contexts):
-        if c // ratio > top:
-            sel[r] = torch.randperm(c // ratio, generator=gen)[:top].int()
-        else:
-            sel[r, : c // ratio] = torch.arange(c // ratio, dtype=torch.int32)
-    q = (torch.randn(rows, heads, hd, generator=gen) * 0.5).to(torch.bfloat16)
-
-    expect = torch.zeros(rows, heads, hd, dtype=torch.float64)
-    for r, c in enumerate(contexts):
-        chosen = sel[r][sel[r] >= 0].long()
-        t = torch.cat(
-            [
-                (chosen[:, None] * ratio + torch.arange(ratio)).flatten(),
-                torch.arange(c // ratio * ratio, c),
-            ]
-        )
-        rec = kv[table[r][t // page], 0, t % page].double()
-        k, v = rec[:, :hd], rec[:, hd:]
-        p = torch.softmax(q[r].double() @ k.T / hd**0.5, dim=-1)
-        expect[r] = p @ v
-
-    dev = torch.device("cuda")
-    qd = q.to(dev)
-    kvd = pool.to(dev).as_strided(kv.shape, kv.stride())
-    seld = sel.to(dev)
-    tbld = table.int().to(dev).contiguous()
-    t2rd = t2r.to(dev)
-    seqd = torch.tensor(contexts, dtype=torch.int32, device=dev)
-
-    mono_out = torch.empty_like(qd)
-    attention.sparse_attention(
-        qd, kvd, seld, tbld, t2rd, seqd, ratio, mono_out, dense=True
-    )
-
-    qpos = (seqd - 1).clamp(min=0)
-    logical = expand_qsa_block_indices_cuda(seld, qpos, seqd, t2rd, ratio, top * ratio)
-    k_cache = kvd[..., :hd].transpose(1, 2).contiguous()
-    v_cache = kvd[..., hd:].transpose(1, 2).contiguous()
-    stock_out = qsa_sparse_paged_attention(qd, k_cache, v_cache, logical, tbld, t2rd)
-
-    mono_err = row_rel_l2(mono_out, expect)
-    stock_err = row_rel_l2(stock_out, expect)
-    assert mono_err.max().item() < QSA_ATTN_RTOL
-    return {
-        "stage": f"QSA sparse attention (M={rows})",
-        "mono": _stats(mono_err),
-        "stock": _stats(stock_err),
-    }
-
-
-@pytest.mark.parametrize(
-    "tp", [pytest.param(2, id="tp2", marks=_tp2_skip()), pytest.param(1, id="tp1")]
-)
-def test_two_sided_numerics_report(harness, monkeypatch, tp):
-    """Two-sided `mono` vs `stock vLLM/AITER` vs `exact float64` comparison
-    across dense MXFP4 GEMM, GDN, MoE (small and wide), and QSA sparse
-    attention, saving durable Markdown and JSON reports."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-
-    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
-    sh = shard(tp)
-    rows = [
-        _two_sided_gemm(harness),
-        _two_sided_gdn(harness, sh),
-        _two_sided_moe(harness, sh, 8),
-        _two_sided_moe(harness, sh, 32),
-        _two_sided_qsa_attn(),
-    ]
-    for r in rows:
-        assert r["mono"]["max"] <= max(
-            TWO_SIDED_SLACK * r["stock"]["max"], QSA_ATTN_RTOL
-        ), (
-            f"{r['stage']}: mono max {r['mono']['max']:.4e} vs "
-            f"stock {r['stock']['max']:.4e}"
-        )
-    report_env = os.environ.get("QWEN4_MONO_REPORT_DIR")
-    if report_env:
-        report_dir = Path(report_env)
-        report_dir.mkdir(parents=True, exist_ok=True)
-        (report_dir / "two_sided_errors.json").write_text(
-            json.dumps(rows, indent=2) + "\n"
-        )
-        lines = [
-            "# Two-Sided Stage Numerics vs Exact Float64 (MI355X)",
-            "",
-            (
-                "| Stage | Mono Median Rel L2 | Mono Max Rel L2 | "
-                "Stock Median Rel L2 | Stock Max Rel L2 |"
-            ),
-            "| --- | ---: | ---: | ---: | ---: |",
-        ]
-        for r in rows:
-            lines.append(
-                f"| {r['stage']} | {r['mono']['median']:.4e} | "
-                f"{r['mono']['max']:.4e} | {r['stock']['median']:.4e} | "
-                f"{r['stock']['max']:.4e} |"
-            )
-        (report_dir / "two_sided_errors.md").write_text("\n".join(lines) + "\n")

@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The wide decode's single launch (`wide/one.py`) at Qwen4-35B-A3B's sizes against
 the float64 references, on random weights (gfx950, 256 CUs): a GDN layer and a QSA
-layer's two launches, stage by stage; a step of three layers as `runtime.one` runs
-it; two steps across a prefix-cache block boundary; and a late workgroup."""
+layer's two launches, stage by stage; a step of three layers as `OneDecode` runs it;
+two steps across a prefix-cache block boundary; and a late workgroup."""
 
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -28,17 +28,17 @@ from tests.models.qwen4_exp.amd_specialized_decode.test_stages import (
     MOE_RTOL,
     MOE_WS_ATOL,
     _lazy_expert_weights,
-    _on_gfx950,
     _padded_states,
     _split_assignments,
     rel,
     row_rel_l2,
 )
-from vllm.models.qwen4_exp.amd.specialized_decode import runtime
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import runtime
 
 pytestmark = pytest.mark.skipif(
-    not _on_gfx950() or L.BLOCKS != 256, reason="the launch needs gfx950 with 256 CUs"
+    bool(runtime.platform_reasons(1)) or L.BLOCKS != 256,
+    reason="the launch needs gfx950 with 256 CUs",
 )
 
 MODEL = L.QWEN4_35B
@@ -375,17 +375,17 @@ def test_qsa_launches(rows, nans):
 
 
 # --------------------------------------------------------------------------
-# steps, as `runtime.one` runs them
+# steps, as `OneDecode` runs them
 # --------------------------------------------------------------------------
 
 
 class Step:
-    """`runtime.one`'s decode over three layers of random weights. In place of vLLM's
+    """`OneDecode` over three layers of random weights. In place of vLLM's
     parts: a PLE block that halves the state, an attention that hands two slices of
     its projections on, and a mixer that returns the state."""
 
     def __init__(self, rows: int):
-        from vllm.models.qwen4_exp.amd.specialized_decode.runtime import one as R
+        from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import one as R
 
         self.gen = gen = torch.Generator().manual_seed(11)
         self.rows, self.model = rows, _Model()
@@ -404,7 +404,7 @@ class Step:
             self.raw.append(raw)
             self.states.append(states)
             self.st_idx.append(states["st_idx"].cuda())
-        self.model.layers[1].ple = lambda state, *args, full_rows: state * 0.5
+        self.model.layers[1].ple = lambda state, *args: state * 0.5
         self.model.layers[2].self_attn.__dict__["_run_qsa"] = self._run_qsa
         self.model.hyper_connection_mixer.mix = lambda state: (
             None,
@@ -412,7 +412,6 @@ class Step:
             None,
         )
         self.model.embed_tokens.weight = torch.zeros(1, device="cuda")
-        self.model.mono.capture_warmup = lambda: False
         self.decode = R.build(self.model, runtime.DecodeConfig((rows,), MODEL))
         self.decode.bind_caches()
         self.seen: list = []

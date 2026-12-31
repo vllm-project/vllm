@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""(value, tag) hand-offs between the CTAs of one launch, without a grid
-barrier.
+"""(value, tag) hand-offs between the CTAs of one launch, without a grid barrier.
 
-A producer stores each 32-bit value next to a tag, a pair a 64-bit half of
-one store (`put`); a consumer re-loads its pairs until every tag is the
-hand-off's (`poll`). A hand-off then costs one round trip after the
-producer's store lands: no store drain, flag or grid barrier. A tag is unique
-to a step, a layer and a hand-off of that layer, so no pair from an earlier
-step or layer passes, and a buffer holds one hand-off's pairs at a time.
-Producers and consumers must not wait on each other in a cycle; every CTA of
-the grid is co-resident.
+A producer stores each 32-bit value next to a tag in one 64-bit half of a store
+(`put`); a consumer re-loads until every tag matches (`poll`). A tag is unique to a
+step, a layer and a block (attention, MLP), and a buffer takes one hand-off a tag. The
+buffers hold nothing but such pairs, at the same place for every width
+(`layer.scratch_layout`), so stale pairs never pass. Producers and consumers must not
+wait on each other in a cycle.
 """
 
 from __future__ import annotations
 
 import flydsl.expr as fx
 
-from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import SITE_FOLD, WAIT_TICKS
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
+    SITE_TAGGED,
+    WAIT_TICKS,
+)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
     failed,
     give_up,
@@ -74,8 +74,8 @@ def _stale(seen, tag):
 @traced
 def poll(g, specs, tag):
     """The values of every `(addr, first pair, pairs)` of `specs` (pairs 1, 2
-    or 4), all re-loaded together until every tag is `tag`; bounded, a
-    timeout recorded as a fold's. Returns per spec its value words (Int32)."""
+    or 4), all re-loaded together until every tag is `tag`; bounded. Returns per
+    spec its value words (Int32)."""
     seen = _loads(specs)
     t0 = memrealtime()
     pend = _stale(seen, tag)
@@ -86,7 +86,7 @@ def poll(g, specs, tag):
         late = memrealtime() - t0 > fx.Int64(WAIT_TICKS)
         why = late.select(i32(1), i32(0))
     if why == 1:
-        give_up(g, SITE_FOLD, seen[0][1], tag)
+        give_up(g, SITE_TAGGED, seen[0][1], tag)
     out, i = [], 0
     for _, _, n in specs:
         words = []

@@ -67,17 +67,8 @@ def gdn_states(attn) -> tuple[torch.Tensor, torch.Tensor]:
 
 def router_gate(mlp) -> torch.Tensor:
     """The router gate with the shared expert's gate as its last row, [E + 1,
-    HIDDEN] bf16: the MoE runner's own fused copy (the stock fused shared
-    expert path routes with it), made here if it does not exist yet."""
-    runner = mlp.experts
-    if getattr(runner, "_fse_fuse_gate", False):
-        if runner._combined_gate_weight is None:
-            # The loader fuses it (process_weights_after_loading, vllm#64692);
-            # before #64692 the runner fused it on first use.
-            fuse = getattr(runner, "process_weights_after_loading", None)
-            (fuse or runner._maybe_fuse_gate_weights)()
-        return runner._combined_gate_weight
-    return torch.cat([mlp.gate.weight, mlp.shared_expert_gate.weight], 0).contiguous()
+    HIDDEN] bf16, as the MoE runner fuses it after loading."""
+    return mlp.experts._combined_gate_weight
 
 
 def experts_rip(mlp) -> int:
@@ -119,6 +110,8 @@ def _layer_reasons(layer, sh, one: bool) -> list[str]:
         out.append("the shared expert fused")
     elif not one and not mlp.is_fused_shared_expert_enabled:
         out.append("the shared expert not fused")
+    elif not one and mlp.experts._combined_gate_weight is None:
+        out.append("the shared expert's gate not fused into the router's")
     else:
         experts = sh.EXPERTS if one else sh.E_ALL
         ex = mlp.experts.routed_experts
@@ -169,7 +162,6 @@ def _layer_reasons(layer, sh, one: bool) -> list[str]:
             and not a.disable_tp_for_ba_proj
             and a.qkvz_layout == "flat"
             and a.activation == "silu"
-            and a.beta_scale == 1.0
             and a.conv1d.bias is None
             and a.norm.activation == "sigmoid"
             and a.norm.group_size is None
@@ -276,14 +268,11 @@ def cache_reasons(model, tp: int, name: str = L.FLASH_NEXT) -> list[str]:
 
 
 class FailStop:
-    """Stops every TP rank at the same step once any of them gave up an in-kernel
-    wait (its health word FAILED, `wide.abi`). Each step queues a D2H copy of
-    this rank's word and keeps the newest copy that has landed, without blocking;
-    every CHECK_EVERY steps the ranks agree on those over the TP CPU group and all
-    raise together. A rank that raised alone would leave the others in the next
-    collective for ever. A failure is seen within about CHECK_EVERY steps; the
-    error names the waits this rank's CTAs gave up on (`wide.abi` records).
-    `name`: the decode's, for the error."""
+    """Stops every TP rank at the same step once an in-kernel wait gave up on any.
+    Each step queues a copy of this rank's FAILED word without blocking; every
+    CHECK_EVERY steps the ranks agree on the newest ones and raise together, since a
+    rank that raised alone would leave the others in the next collective. A single
+    rank raises as soon as it sees the word. `name`: the decode's, for the error."""
 
     CHECK_EVERY = 16
 
@@ -297,9 +286,7 @@ class FailStop:
         self.steps = 0
 
     def after_step(self) -> None:
-        """Once per step on every TP rank (compute_logits, itself collective)."""
-        if torch.cuda.is_current_stream_capturing():
-            return
+        """Once per sampled step on every TP rank."""
         if self.copied is None or self.copied.query():
             if self.copied is not None:
                 self.seen |= bool(self.host[0])
@@ -307,7 +294,10 @@ class FailStop:
             self.copied = torch.cuda.Event()
             self.copied.record()
         self.steps += 1
-        if self.steps % self.CHECK_EVERY:
+        if self.world == 1:
+            if not self.seen:
+                return
+        elif self.steps % self.CHECK_EVERY:
             return
         votes = torch.zeros(self.world, dtype=torch.int32)
         votes[self.rank] = int(self.seen)

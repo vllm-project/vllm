@@ -1,38 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen3.8-Flash-Next specialized decode at TP1 on MI355X and MI350P, enabled by
-`--monokernel` (`KernelConfig.monokernel`), and the steps of Qwen4-35B-A3B from
-`L.ONE_MIN_TOKENS` rows, on MI355X (`runtime.one`). The kernels are also built for
-TP2 (`L.TPS`), which is refused at startup (`SERVED_TPS`).
+"""Qwen3.8-Flash-Next specialized decode (`--monokernel`) at TP1 on MI355X and
+MI350P, and the steps of Qwen4-35B-A3B from `L.ONE_MIN_TOKENS` rows on MI355X (`one`).
+The kernels also build for TP2 (`L.TPS`), which is refused (`SERVED_TPS`).
 
-`specialized_decode_config` runs in the model's `__init__`, before the
-weights load. It returns None for the stock decode, and raises with every
-reason from `unsupported` when `--monokernel` is set for a deployment the
-kernels cannot serve (default-deny). Checks that need the loaded model run when
-the executor is built (`decode.SpecializedDecode`), those that need the GDN
-states at every KV cache bind (`decode.SpecializedDecode.bind_caches`). For
-Qwen4-35B-A3B each of these logs its reasons instead, and its steps run as
-without `runtime.one`: on `runtime.mono`, or vLLM's decode."""
+`specialized_decode_config` runs before the weights load and raises with every
+reason from `unsupported`. What needs the loaded model is checked in
+`decode.SpecializedDecode`, what needs the GDN states in its `bind_caches`. For
+Qwen4-35B-A3B each of these logs its reasons instead, and the steps run as without
+`one`: on `specialized_decode.runtime`'s launches or vLLM's decode."""
 
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import (
-    MonoDecode,
-    MonoDraft,
-    build_specialized_decode,
-)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 
 __all__ = [
     "NAME",
     "SERVED_TPS",
     "DecodeConfig",
-    "MonoDecode",
-    "MonoDraft",
-    "build_specialized_decode",
     "decode_widths",
-    "piecewise_graphs_only",
     "serves_wide",
     "specialized_decode_config",
     "unsupported",
@@ -50,9 +37,9 @@ sizes the kernels are built for."""
 @dataclass(frozen=True)
 class DecodeConfig:
     """`widths`: the step widths (rows) the wide kernels are built for, the
-    deployment's CUDA graph capture sizes in [MIN_TOKENS, `Shard.MAX_TOKENS`]
+    deployment's decode CUDA graph sizes in [MIN_TOKENS, `Shard.MAX_TOKENS`]
     at its TP; a step of another width runs vLLM's decode. Qwen4-35B-A3B: its
-    FULL decode graphs from `L.ONE_MIN_TOKENS` rows."""
+    decode graphs from `L.ONE_MIN_TOKENS` rows."""
 
     widths: tuple[int, ...]
     model: str = L.FLASH_NEXT
@@ -65,14 +52,13 @@ def decode_widths(vllm_config) -> tuple[int, ...]:
     if tp not in L.TPS:
         return ()
     cap = L.shard(tp).MAX_TOKENS
-    sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+    sizes = vllm_config.compilation_config.decode_cudagraph_capture_request_sizes or ()
     return tuple(sorted(s for s in set(sizes) if L.MIN_TOKENS <= s <= cap))
 
 
 def serves_wide(vllm_config) -> bool:
-    """`--monokernel` runs the wide kernels: TP2, or TP1 of Qwen3.8-Flash-Next."""
-    if vllm_config.parallel_config.tensor_parallel_size != 1:
-        return True
+    """`--monokernel` runs the wide kernels (Qwen3.8-Flash-Next), not the
+    Qwen4-35B ones (`specialized_decode.runtime`)."""
     text = vllm_config.model_config.hf_text_config
     return getattr(text, "hidden_size", None) == L.MODELS[L.FLASH_NEXT].HIDDEN
 
@@ -83,9 +69,6 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     every reason."""
     if not vllm_config.kernel_config.monokernel:
         return None
-    # TP1 of other model shapes is served by the Qwen4-35B monokernel
-    # (`runtime.mono`), validated in `Qwen4ExpModel.__init__` via
-    # `build_specialized_decode`, and its wider steps by `runtime.one`.
     if not serves_wide(vllm_config):
         return _one_config(vllm_config)
     reasons = unsupported(vllm_config)
@@ -93,7 +76,7 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     tp = vllm_config.parallel_config.tensor_parallel_size
     if not widths and tp in SERVED_TPS:
         reasons.append(
-            f"no CUDA graph capture size in {L.MIN_TOKENS}-{L.shard(tp).MAX_TOKENS} "
+            f"no decode CUDA graph size in {L.MIN_TOKENS}-{L.shard(tp).MAX_TOKENS} "
             f"at TP{tp}: the wide kernels serve FULL decode graphs of those widths"
         )
     if reasons:
@@ -101,32 +84,24 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
             f"{NAME} does not support: " + "; ".join(reasons) + " (without "
             "--monokernel, vLLM's decode runs)"
         )
-    if piecewise_graphs_only(vllm_config):
-        logger.warning(
-            "%s: PIECEWISE-only CUDA graphs capture every decode step as stock; "
-            "use FULL decode graphs",
-            NAME,
-        )
     return DecodeConfig(widths=widths)
 
 
 def _one_config(vllm_config) -> DecodeConfig | None:
-    """The settings of `runtime.one`; None, with every reason logged, for a
+    """The settings of `one`; None, with every reason logged, for a
     deployment it cannot serve."""
     from vllm import envs
 
     model = L.QWEN4_35B
     if text_shapes(vllm_config.model_config.hf_text_config) != L.MODELS[model].SHAPES:
-        return None  # `runtime.mono` refuses it
-    cap = L.MODELS[model].MAX_TOKENS[1]
+        return None  # `specialized_decode.runtime` refuses it
+    cap = L.shard(1, model).MAX_TOKENS
     sizes = vllm_config.compilation_config.decode_cudagraph_capture_request_sizes
     least = L.ONE_MIN_TOKENS
     widths = tuple(s for s in sorted(set(sizes or ())) if least <= s <= cap)
     reasons = unsupported(vllm_config, model)
-    if piecewise_graphs_only(vllm_config):
-        reasons.append("PIECEWISE-only CUDA graphs")
-    elif len(widths) == 0:
-        reasons.append(f"no FULL decode graph of {least}-{cap} requests")
+    if len(widths) == 0 and full_decode_graphs(vllm_config):
+        reasons.append(f"no decode CUDA graph size in {least}-{cap}")
     # a launch's first run loads its code and writes its table of pointers
     if envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME:
         reasons.append(
@@ -177,16 +152,18 @@ def unsupported(vllm_config, model: str = L.FLASH_NEXT) -> list[str]:
         (pc.prefill_context_parallel_size != 1, "prefill context parallelism"),
         # the kernels read one batch's attention metadata per step
         (pc.use_ubatching, "DBO (dual-batch overlap)"),
-        # the kernels take and return every token row on every rank. HC SP
-        # (--enable-hc-sp) passes: only vLLM's forward shards rows, a planned
-        # step bypasses it and runs the PLE layer on every row (full_rows).
-        # MoE SP runs the experts on each rank's own rows.
+        # vLLM ignores --enable-hc-sp at TP1, so only MoE SP is refused
         (pc.use_sequence_parallel_moe, "MoE sequence parallelism"),
         (vllm_config.lora_config is not None, "LoRA"),
         (vllm_config.kv_transfer_config is not None, "KV transfer connectors"),
         (
             vllm_config.aux_output_config.enable_return_routed_experts,
             "routed-expert capture",
+        ),
+        # the kernels do not return the layers' hidden states
+        (
+            bool(vllm_config.aux_output_config.intermediate_hidden_state_layers),
+            "intermediate hidden states (nonnegative hidden_state_layer_ids)",
         ),
         # the kernels read the loaded weights in place
         (mc.enable_sleep_mode, "sleep mode"),
@@ -197,14 +174,8 @@ def unsupported(vllm_config, model: str = L.FLASH_NEXT) -> list[str]:
         (vllm_config.weight_transfer_config is not None, "weight updates"),
         # the GDN phase runs plain decode rows, one token a request
         (vllm_config.speculative_config is not None, "speculative decoding"),
-        # The GDN phase reads and writes one state slot a request in place, the
-        # slot `non_spec_state_indices_tensor` names. With GDN prefix caching that
-        # is the slot of the request's current block: the GDN builder fills the
-        # captured index buffer from `mamba_aligned_state_indices`, and the model
-        # state copies every state to the new block's slot before the forward when
-        # a request crosses a block boundary, leaving the old slot as the cached
-        # prefix. A decode step then updates one slot in place, as without prefix
-        # caching, so prefix caching needs no refusal here.
+        # GDN prefix caching needs no refusal: vLLM copies the state to a new block's
+        # slot before the forward, and a step updates that one slot in place.
         (cc.use_replayssm, "ReplaySSM"),
         (
             MambaStateDtypeCalculator.gated_delta_net_state_dtype(
@@ -235,6 +206,10 @@ def unsupported(vllm_config, model: str = L.FLASH_NEXT) -> list[str]:
             vllm_config.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE,
             "torch.compile (compilation mode STOCK_TORCH_COMPILE)",
         ),
+        (
+            not full_decode_graphs(vllm_config),
+            "decode without FULL CUDA graphs (cudagraph_mode NONE or PIECEWISE)",
+        ),
         (envs.VLLM_BATCH_INVARIANT, "batch-invariant mode (VLLM_BATCH_INVARIANT=1)"),
     )
     reasons = [why for bad, why in checks if bad]
@@ -250,6 +225,8 @@ def unsupported(vllm_config, model: str = L.FLASH_NEXT) -> list[str]:
     gate = getattr(text, "output_gate_type", "sigmoid")
     if gate != "sigmoid":
         reasons.append(f"GDN output gate {gate!r} (sigmoid only)")
+    if getattr(text, "linear_allow_neg_eigval", False):
+        reasons.append("a scaled GDN beta (linear_allow_neg_eigval)")
     layers = getattr(text, "num_hidden_layers", 0)
     if layers > L.MAX_LAYERS:
         reasons.append(f"{layers} decoder layers (at most {L.MAX_LAYERS})")
@@ -261,30 +238,27 @@ def text_shapes(text) -> tuple:
 
 
 def platform_reasons(tp: int) -> list[str]:
-    from vllm.platforms import current_platform
+    from vllm.platforms.rocm import get_cdna_version
 
-    if not current_platform.is_rocm():
-        return ["this platform (ROCm only)"]
-    from vllm.platforms.rocm import on_gfx950
-
-    if not on_gfx950():
+    if get_cdna_version() != 4:
         return ["this GPU (gfx950 / MI355X or MI350P only)"]
-    # every CTA of a launch must be resident, one a CU: a partitioned GPU
-    # deadlocks
+    # a launch keeps one CTA resident on each CU of its grid: with fewer CUs its
+    # barriers would never complete
     cus = L.device_cus()
     if cus not in L.GRIDS:
         grids = " or ".join(str(n) for n in L.GRIDS)
-        return [f"{cus} CUs (a partitioned GPU; the kernels need {grids})"]
+        return [f"{cus} CUs (the kernels need {grids})"]
     if cus < 256 and tp != 1:
         return [f"TP{tp} on {cus} CUs (TP1 only below 256 CUs)"]
     return []
 
 
-def piecewise_graphs_only(vllm_config) -> bool:
-    """Decode steps captured as PIECEWISE graphs only: plan() runs them stock."""
+def full_decode_graphs(vllm_config) -> bool:
+    """Decode steps run as FULL graphs, or the mode is not resolved yet."""
     from vllm.config import CUDAGraphMode
 
+    # plain FULL, whose graphs also replay prefills, passes here but is never
+    # captured: GDN attention supports UNIFORM_BATCH only, so vLLM resolves it to
+    # FULL_AND_PIECEWISE or FULL_DECODE_ONLY
     mode = vllm_config.compilation_config.cudagraph_mode
-    if mode is None or mode == CUDAGraphMode.NONE:
-        return False
-    return mode.decode_mode() != CUDAGraphMode.FULL
+    return mode is None or mode.decode_mode() == CUDAGraphMode.FULL

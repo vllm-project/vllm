@@ -1,27 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The gated residual (`GatedResidual` of the AMD Qwen4Exp model) as grid
-phases over every row of the step, with the stock path's bf16 roundings.
+"""The gated residual (`GatedResidual`), with the stock path's bf16 roundings.
 
-The multi-stream state `[rows, HC * HIDDEN]` (bf16) is materialized at every
-kernel boundary: the block that consumes a pending combine writes it, with the
-reciprocal RMS of each (row, stream), `rrms` (`combine`); a kernel whose
-input state came from vLLM computes `rrms` first (`stats`). A mix is then
+- `stats`: the reciprocal RMS of each (row, stream), `rrms`, of a state from vLLM;
+  otherwise the last `combine` left them.
+- `mix_down`: `[down | inject] = xn @ W_di.T`, `xn = bf16(x rrms (1 + w))`, split K.
+- `mix_reduce`: the splits' sum; `down = bf16(silu(down / HC))` and the injection
+  scale `2 sigmoid(inject / HC)`.
+- `mix_up`: `gate = bf16(down @ W_up.T)`, `x = bf16(sum_s sigmoid(gate_s) xn_s / HC)`,
+  wave `s` stream `s`.
+- `combine`: the block's output `y` from the exchange into the state,
+  `bf16(x + y inj_s)`, and the new `rrms`.
 
-- `mix_down`: `[down | inject] = xn @ W_di.T` (K = HC * HIDDEN, split K),
-  `xn = bf16(x rrms (1 + w))` built as the activations are staged;
-- `mix_reduce`: the splits summed in order, rounded to bf16 (the GEMM's
-  output); `down = bf16(silu(down / HC))`, the injection scale `2
-  sigmoid(inject / HC)` for the block's combine;
-- `mix_up`: `gate = bf16(down @ W_up.T)` and the gated mean `x =
-  bf16(sum_s sigmoid(gate_s) xn_s / HC)`: a unit is 16 columns of every
-  stream, wave `s` stream `s`, the streams summed in order through LDS.
-
-Up to `tiled.RESIDENT_MAX` rows the three are one phase (`mix_resident`):
-the down GEMM's K-wave units hand their sums to mix_up through tagged pairs.
-
-`combine` takes the block's output `y` (the TP ranks' partials, summed in
-rank order through the exchange) into the state: `bf16(x + y inj_s)`.
+Up to `tiled.RESIDENT_MAX` rows the mix is one phase (`mix_resident`).
 """
 
 from __future__ import annotations
@@ -177,14 +168,10 @@ def mix_down(g, gemm, state, rrms, norm_w, w_di, part, pending=None):
 # the resident widths' mix: one phase, tagged hand-offs
 # --------------------------------------------------------------------------
 #
-# At the resident widths the down GEMM runs as K-wave units (``down_plan``)
-# and mix_up after it, on CTAs from ``_mix_ctas``; between them no grid
-# barrier. Every hand-off is a tagged pair (``tagged``, the tag the mix's): a
-# unit of split s > 0 publishes its partial sums, the unit of split 0 of the
-# same row tile (the tile's owner) polls them, adds them in split order and
-# publishes the tile's low-rank rows as (bf16 pair, tag) pairs (the injection
-# scales, read after the next grid barrier, as plain words), and the mix_up
-# units poll those as their activations.
+# No grid barrier between the down GEMM and mix_up: a unit of split s > 0 publishes
+# its partial sums as tagged pairs, the unit of split 0 adds them in split order and
+# publishes the tile's low-rank rows, and the mix_up units poll those. `inj` is a
+# plain store: readable after the next grid barrier.
 
 
 def mix_words(sh, rows: int) -> tuple[int, int]:
@@ -201,7 +188,7 @@ def _mix_ctas(sh, rows: int):
     a (row, stream)), the last to reach the barrier before a mix, where a CTA's
     issued weights would hold it. A down unit has a CTA of its own (an owner
     polls the other splits, which must not wait behind it on its CTA)."""
-    assert rows + down_plan(sh, rows).units <= BLOCKS, (rows, BLOCKS)
+    assert rows + down_plan(sh, rows, cold=True).units <= BLOCKS, (rows, BLOCKS)
     return rows, max(BLOCKS - up_units(sh), 0)
 
 
@@ -378,14 +365,10 @@ def mix_reduce(g, part, down, inj, rows: int, inject: bool):
 
 
 class UpLoads(TraceInvariant):
-    """The loads of the CTA's mix_up unit (a CTA has at most one) that do not
-    depend on `down`: the first chunks of its W_up rows (`Gemm.preload`)
-    and its epilogue's norm weight, state and rrms (final before mix_down,
-    which reads them too). `mix_up` waits only for `down`, so they are
-    issued early: up to `tiled.PRELOAD_ROWS` before mix_down, landing during
-    its GEMM, and above that as mix_reduce starts, landing while the grid waits
-    for the reduce. A CTA with no unit issues no request. Not at the resident
-    widths, whose mix is one phase (`mix_resident`)."""
+    """The loads of the CTA's mix_up unit that do not depend on `down`: the first
+    chunks of W_up, the norm weight, state and rrms. Issued before mix_down up to
+    `tiled.PRELOAD_ROWS`, above that as mix_reduce starts, so they land while the grid
+    waits. Not used at the resident widths."""
 
     def __init__(self, g, gemm, w_up, state, rrms, norm_w, rows: int):
         sh = g.sh

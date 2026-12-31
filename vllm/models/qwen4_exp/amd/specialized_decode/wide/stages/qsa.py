@@ -1,19 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The QSA layer's projections in `qsa_front`: vLLM's `qkv_proj` and the
-indexer's `index_qk_proj` (both bf16, read in place) on the launch's `x`,
-as one grid phase.
+"""The projections of `qsa_front` as one grid phase: vLLM's `qkv_proj` into `qkv_out`
+[rows, QKV] and the indexer's `index_qk_proj` into `ix_out` [rows, IX], on the CTAs
+after the `qkv` units.
 
-- `qkv`: `x @ W_qkv.T` ([q | gate] per head, then k, v: QKVParallelLinear's
-  rank shard, `Shard.QKV` rows) in `QKV_SPLITS` K slices a 64-row group,
-  folded by the group's last arriving unit, which stores the group's bf16
-  columns of `qkv_out` [rows, QKV].
-- `ix`: `x @ W_ix.T` (the replicated indexer Q heads then K, `IX` rows)
-  likewise in `IX_SPLITS` slices, on the CTAs after the `qkv` units, into
-  `ix_out` [rows, IX].
-
-Each output is the f32 sum of its splits' partials in split order, rounded
-to bf16 once, as the stock bf16 GEMMs round their f32 accumulators.
+Each is split along K a 64-row group and folded by the group's last arriving unit:
+the f32 partials are summed in split order and rounded to bf16 once, as in the stock
+GEMMs.
 
 `proj_wide` and `sum_wide` (`one`) are both projections as one GEMM of 192-row
 groups by `WIDE_SPLITS` K slices, summed behind a grid barrier by every CTA.

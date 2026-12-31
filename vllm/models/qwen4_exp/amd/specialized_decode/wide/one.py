@@ -81,7 +81,6 @@ TABLE = (
     "scratch",
     "folds",
     "health",
-    "alarm",
     "epoch",
     "st_idx",
     "a_norm",
@@ -169,21 +168,19 @@ def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
         *(p.partial_words(rows) for p in plans),
     )
     return place(
-        {
-            "split": MAX_TOKENS * sh.SLOTS * 4,
-            "rsq": rows * HC * direct.rsq_groups(sh) * 4,
-            "inj_a": rows * HC * 4,
-            "inj_m": rows * HC * 4,
-            "down": rows * sh.LOWRANK * 2,
-            "ba": gdn.ba_plan(sh).partial_words(rows) * 4,
-            "core": rows * sh.VALUE_DIM * 2,
-            "part": part * 4,
-            "route": 2 * rows * sh.SLOTS * 4,
-            "x4": rows * sh.HIDDEN // 8 * 4,
-            "x4s": rows * sh.HIDDEN // 32 * 4,
-            "mpart": rows * sh.SLOTS * sh.HIDDEN * 4,
-            "mpart2": rows * sh.SLOTS * sh.HIDDEN * 4,
-        }
+        ("split", MAX_TOKENS * sh.SLOTS * 4),
+        ("rsq", rows * HC * direct.rsq_groups(sh) * 4),
+        ("inj_a", rows * HC * 4),
+        ("inj_m", rows * HC * 4),
+        ("down", rows * sh.LOWRANK * 2),
+        ("ba", gdn.ba_plan(sh).partial_words(rows) * 4),
+        ("core", rows * sh.VALUE_DIM * 2),
+        ("part", part * 4),
+        ("route", 2 * rows * sh.SLOTS * 4),
+        ("x4", rows * sh.HIDDEN // 8 * 4),
+        ("x4s", rows * sh.HIDDEN // 32 * 4),
+        ("mpart", rows * sh.SLOTS * sh.HIDDEN * 4),
+        ("mpart2", rows * sh.SLOTS * sh.HIDDEN * 4),
     )
 
 
@@ -257,7 +254,7 @@ def build(key: Build):
             return [sld64(t, TABLE.index(n)) for n in names]
 
         def grid():
-            folds, health, alarm = of("folds", "health", "alarm")
+            folds, health = of("folds", "health")
             return Grid(
                 fresh(fx.Int32(fx.thread_idx.x), lane=True),
                 fresh(fx.Int32(fx.block_idx.x)),
@@ -265,7 +262,6 @@ def build(key: Build):
                 fresh(sync_next),
                 folds,
                 health,
-                alarm,
                 sm.word.ptr,
                 UNKNOWN_LAYER,
                 launch_id("one", S),

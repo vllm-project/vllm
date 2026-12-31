@@ -94,6 +94,7 @@ from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
 from .specialized_decode.hooks import SpecializedDecodeMixin
 from .specialized_decode.runtime import build_specialized_decode
+from .specialized_decode.wide.runtime import serves_wide
 
 
 def without_modelopt_fp4(
@@ -501,7 +502,11 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             self._mtp_hidden_buffer = None
         # --monokernel: the GDN layers of decode / MTP verify steps as persistent
         # launches (specialized_decode); None runs the stock forward only
-        self.mono = build_specialized_decode(self, vllm_config)
+        self.mono = (
+            None
+            if serves_wide(vllm_config)
+            else build_specialized_decode(self, vllm_config)
+        )
 
     def process_weights_after_loading(self) -> None:
         buffer = self._mtp_hidden_buffer
@@ -960,7 +965,6 @@ class Qwen4ExpForCausalLM(
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        self.after_specialized_decode_step()
         return self.logits_processor(self.lm_head, hidden_states)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
@@ -975,7 +979,7 @@ class Qwen4ExpForCausalLM(
         return positions.unsqueeze(0).expand(3, -1), 0
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        self.check_specialized_decode_weight_reload()
+        self.validate_weight_reload()
         mapper = self.hf_to_vllm_mapper | WeightsMapper(
             orig_to_new_substr={"mtp.": None}
         )

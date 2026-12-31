@@ -1,34 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The Qwen3.8-Flash-Next specialized decode executor (step mode): one routing
-decision per step, then the whole forward on the wide kernels.
+"""The Qwen3.8-Flash-Next specialized decode executor: `plan` decides once a step,
+`run` runs the whole forward on the wide kernels (`wide.layer`).
 
-Built by the model state once the weights are loaded (`Qwen4ExpModelState`):
-checks the loaded model, builds the per-rank launch state (`Launcher`) and
-compiles every kernel build of every width, before memory profiling and graph
-capture. `bind_caches` checks the GDN states vLLM binds (the CUDA-graph
-memory-profiling cache, then the real one). Each step `plan` returns a
-`Step` or None, and `run` runs a planned step's forward. Weight reloads are
-not supported.
+`Qwen4ExpModelState` builds it once the weights are loaded: every kernel of every
+width compiles before memory profiling and graph capture. Weight reloads are not
+supported.
 
-A planned step runs one persistent launch per GDN layer and two per QSA layer
-around vLLM's attention (`wide.layer`):
-
-    GDN layer   gdn        attn mix, GDN, out_proj + all-reduce + combine,
-                           MLP mix, MoE + all-reduce + combine
-    QSA layer   qsa_front  attn mix -> x, qkv_proj + index_qk_proj
-                (vLLM)     QSA attention -> attention output, gate
-                qsa_back   o_proj + all-reduce + combine, MLP half
-
-The PLE layer, the final mixer and the embedding stay vLLM's. The kernels keep
-the multi-stream state materialized (stock defers each combine to the next
-mix, with the same bf16 rounding), so the PLE layer and the final mixer read a
-plain state."""
+The embedding, the PLE layer, the QSA attention and the final mixer stay vLLM's. The
+kernels keep the multi-stream state materialized, where stock defers each combine to
+the next mix with the same bf16 rounding, so those read a plain state."""
 
 from typing import Any, NamedTuple
 
 import torch
 
+from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import (
     get_forward_context,
@@ -36,19 +23,21 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime import NAME, DecodeConfig
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import NAME, DecodeConfig
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.guards import (
     FailStop,
     cache_reasons,
     model_reasons,
 )
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.layers import (
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.layers import (
     Launcher,
     qsa_core,
 )
-from vllm.models.qwen4_exp.amd.specialized_decode.runtime.routing import step_reason
-from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
-from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.routing import (
+    step_reason,
+)
 
 logger = init_logger(__name__)
 
@@ -63,7 +52,7 @@ class Step(NamedTuple):
 def agree(reasons: list[str], group, what: str) -> None:
     """Raises on every TP rank if any rank has `reasons`: a rank that refused
     alone would leave the others spinning in-kernel."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import tp_agree
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.peer import tp_agree
 
     if not tp_agree(not reasons, group):
         why = "; ".join(reasons) if reasons else "another TP rank refused"
@@ -92,14 +81,13 @@ class SpecializedDecode:
         for key in builds:
             K.compile_only(key)
         logger.info(
-            "%s: %d layers, widths %s, %d builds, %d launches a step, %s TP "
-            "all-reduce lines; other steps run vLLM's decode",
+            "%s: %d layers, widths %s, %d builds, %d launches a step; other "
+            "steps run vLLM's decode",
             NAME,
             len(model.layers),
             ",".join(map(str, config.widths)),
             len(builds),
             launch.launches,
-            launch.allreduce,
         )
 
     def _start(self, model, config: DecodeConfig, launch) -> None:
@@ -118,7 +106,7 @@ class SpecializedDecode:
             tp.world_size,
             tp.cpu_group,
         )
-        self._kv: tuple | None = None
+        self._kv: tuple[int, int] | None = None
         self.steps = 0
         # the epoch at the last LOG_EVERY step, copied without blocking
         self.counted = torch.zeros(1, dtype=torch.int32, pin_memory=True)
@@ -134,20 +122,18 @@ class SpecializedDecode:
             stats = False
         return out
 
-    def _kv_key(self) -> tuple | None:
-        """The first GDN layer's recurrent state by all but its number of slots:
-        an extensible KV cache re-binds its views at the same addresses with the
-        final block count, which `cache_reasons` does not depend on."""
+    def _kv_key(self) -> tuple[int, int] | None:
+        """What the launches hold of the first GDN layer's recurrent state: its
+        address and slot stride. None before a KV cache is bound."""
         layer = next(
             ly for ly in self.model.layers if ly.layer_type == "linear_attention"
         )
         state = layer.linear_attn.kv_cache
         if not isinstance(state, (list, tuple)) or len(state) != 2:
             return None
-        s = state[1]
-        if s.numel() == 0:
+        if state[1].numel() == 0:
             return None
-        return s.data_ptr(), s.dtype, s.shape[1:], s.stride()
+        return state[1].data_ptr(), state[1].stride(0)
 
     def bind_caches(self) -> None:
         """Checks the GDN states vLLM just bound (the CUDA-graph memory
@@ -166,23 +152,17 @@ class SpecializedDecode:
         positions: torch.Tensor,
         intermediate_tensors,
     ) -> Step | None:
-        """This step's plan, or None to run vLLM's forward.
+        """This step's plan, or None to run vLLM's forward: for stage inputs, before a
+        KV cache is bound, for PIECEWISE steps (their graphs serve the prefills of that
+        size), at a width without a build, and for anything but a pure decode step.
 
-        Steps that run vLLM's forward:
-        - pipeline-parallel stage inputs, and steps before a KV cache is bound
-          (profiling, dummy runs);
-        - PIECEWISE steps: they run (or capture) the compiled stock model's
-          graphs, and taking one would leave them uncaptured for the prefills
-          of that size;
-        - widths without a build (`DecodeConfig.widths`);
-        - steps that are not pure decode steps (`step_reason`).
-
-        Eager steps of a built width run the kernels too. Every predicate is the
-        same on all TP ranks: the kernels' exchanges need every rank on one
-        path. Under FULL graphs this runs at capture only and the plan is baked
-        in; a replay with fewer requests than its graph pads rows with
-        NULL_BLOCK_ID state slots, whose GDN state the kernels leave alone."""
+        Every predicate is the same on all TP ranks. Under FULL graphs this runs at
+        capture only; a replay with fewer requests pads rows with NULL_BLOCK_ID state
+        slots, which the kernels leave alone."""
         if intermediate_tensors is not None or self._kv is None or input_ids is None:
+            return None
+        # the kernels do not return the layers' (auxiliary) hidden states
+        if self.model.aux_hidden_state_layers:
             return None
         if not is_forward_context_available() or in_piecewise_cudagraph():
             return None
@@ -192,8 +172,7 @@ class SpecializedDecode:
         md = get_forward_context().attn_metadata
         if step_reason(md, self.gdn_prefix, width) is not None:
             return None
-        if not isinstance(md, dict):
-            raise RuntimeError(f"Expected attn_metadata dict, got {type(md).__name__}")
+        assert isinstance(md, dict)  # by `step_reason`
         if self._kv_key() != self._kv:
             raise RuntimeError(
                 f"{self.name}: the KV cache was re-bound without bind_caches "
@@ -201,6 +180,18 @@ class SpecializedDecode:
             )
         logger.info_once("%s: first specialized step (%d rows)", self.name, width)
         return Step(width, md)
+
+    @staticmethod
+    def capture_warmup() -> bool:
+        """Whether this eager step warms up a CUDA graph capture (every row is
+        padding). A PIECEWISE graph of this size captures vLLM's forward, which
+        then has to run in the warm-up as well."""
+        ctx = get_forward_context()
+        return (
+            ctx.cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and ctx.is_padding is not None
+            and bool(ctx.is_padding.all())
+        )
 
     def run(
         self,
@@ -210,7 +201,7 @@ class SpecializedDecode:
         inputs_embeds: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
-    ) -> torch.Tensor | None:
+    ) -> torch.Tensor:
         """`Qwen4ExpModel.forward` of a planned step -> the final mixer's
         hidden states [S, H]. `inputs_embeds`: the multimodal wrapper's
         embeddings of the step's tokens (decode rows are sampled text tokens,
@@ -224,10 +215,7 @@ class SpecializedDecode:
         seq, stats = 0, True
         for i, layer in enumerate(model.layers):
             if layer.ple is not None:
-                # every row on every rank, also when --enable-hc-sp built it
-                state = layer.ple(
-                    state, input_ids, query_start_loc, ngram_context, full_rows=True
-                )
+                state = layer.ple(state, input_ids, query_start_loc, ngram_context)
                 stats = True
             keys = la.keys(layer, rows, stats)
             dyn = {"state": state, "x": x}
@@ -249,15 +237,12 @@ class SpecializedDecode:
     LOG_EVERY = 1024
 
     def after_step(self) -> None:
-        """Once per executed step, from compute_logits (eager on every rank,
-        also under graph replay). Raises on every rank once a rank gave up an
-        in-kernel wait; every LOG_EVERY steps logs how many of the steps up to
-        the previous LOG_EVERY ran on the kernels (the epoch counts
-        specialized steps, graph replays included; copied without a host
-        sync, so the count trails by LOG_EVERY steps)."""
+        """Once per sampled step, on every rank, also under graph replay
+        (`Qwen4ExpModelState.postprocess_state`). Raises on every rank once a
+        rank gave up an in-kernel wait. Every LOG_EVERY steps it logs how many
+        steps ran on the kernels: the epoch, copied without a host sync, so the
+        count is LOG_EVERY steps old."""
         self.failstop.after_step()
-        if torch.cuda.is_current_stream_capturing():
-            return
         self.steps += 1
         if self.steps % self.LOG_EVERY:
             return
