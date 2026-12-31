@@ -922,6 +922,55 @@ def test_preemption_fences_background_store_on_reuse(
     )
 
 
+@pytest.mark.parametrize(
+    "hybrid, job_sizes", [(False, [8, 16, 32, 8]), (True, [8, 16, 32, 26])]
+)
+def test_preemption_spill_jobs_follow_block_reuse(
+    request_runner, hybrid: bool, job_sizes: list[int]
+):
+    """The jobs of a spill hold the source blocks in the order in which Core
+    reuses them, so the next step that takes one waits for a small job."""
+    block_size, num_blocks = 4, 64
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=(2 if hybrid else 1) * (num_blocks + 3 * 4) + 3,
+        async_scheduling=False,
+        kv_cache_groups=_hybrid_swa_full_groups(block_size) if hybrid else None,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    runner.connector_scheduler.manager = CPUOffloadingManager(num_chunks=256)
+    sched = runner.scheduler
+    for num_tokens in (13, 14, 15):
+        runner.new_request(token_ids=[num_tokens] * num_tokens)
+    runner.new_request(token_ids=[7] * num_blocks * block_size, req_id="victim")
+
+    out = sched.schedule()
+    while not out.preempted_req_ids:
+        _complete_step(sched, out, token_id=20)
+        out = sched.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    meta = out.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert not meta.jobs_to_flush
+
+    free_queue = sched.kv_cache_manager.block_pool.free_block_queue
+    reuse_order = [block.block_id for block in free_queue.get_all_free_blocks()]
+    spilled: list[int] = []
+    for job, size in zip(meta.store_jobs.values(), job_sizes, strict=True):
+        assert isinstance(job.src_spec, GPULoadStoreSpec)
+        assert len(job.src_spec.block_ids) == size
+        spilled += sorted(job.src_spec.block_ids.tolist(), key=reuse_order.index)
+    assert spilled == sorted(spilled, key=reuse_order.index)
+
+    first_job_id = next(iter(meta.store_jobs))
+    while not meta.jobs_to_flush:
+        _complete_step(sched, out, token_id=20)
+        out = sched.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.jobs_to_flush == {first_job_id}
+
+
 def test_preemption_partial_capacity_keeps_earliest_prefix(request_runner):
     """Under tight CPU capacity with tail reuse, single-offer admission stores
     only the earliest contiguous prefix as one unsplit async job."""
@@ -1321,9 +1370,10 @@ def test_preemption_split_interleaved_chunks(request_runner):
 
     # Offered [k0..k4] with k0 already resident -> accepted [k1..k4] at CPU
     # slots [7, 2, 9, 4]; blocks[2], blocks[4] are urgent (accepted idx 1, 3).
+    # k1 and k2 are returned twice and stored once.
     store_output = PrepareStoreOutput(
-        keys_to_store=keys[1:],
-        store_spec=CPULoadStoreSpec([7, 2, 9, 4]),
+        keys_to_store=[*keys[1:], keys[1], keys[2]],
+        store_spec=CPULoadStoreSpec([7, 2, 9, 4, 5, 6]),
         evicted_keys=[],
     )
     add_store_job(
