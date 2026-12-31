@@ -1482,9 +1482,8 @@ def indexer_only_shardq_enabled(vllm_config: VllmConfig) -> bool:
     parallel = vllm_config.parallel_config
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
     return (
-        get_pcp_group(ParallelGroup.ATTENTION).world_size > 1
+        parallel.use_attention_pcp
         and parallel.decode_context_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
         and not envs.VLLM_DISABLE_PYNCCL
         and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
     )

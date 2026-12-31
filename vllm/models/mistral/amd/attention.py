@@ -44,10 +44,6 @@ class _MistralMLA(MLAAttention):
 _INDEXER_SHARDQ_MIN_AVG_CONTEXT = 13312
 
 
-def _indexer_only_shardq(vllm_config: VllmConfig, attn: MLAAttention) -> bool:
-    return not attn.use_shardq and indexer_only_shardq_enabled(vllm_config)
-
-
 class MistralMLAAttention(nn.Module):
     """Multi-head latent attention with optional sparse (DSA) selection.
 
@@ -179,7 +175,11 @@ class MistralMLAAttention(nn.Module):
             sliding_window=sliding_window,
             shardq_eligible=not non_causal,
         )
-        if self.indexer is not None and _indexer_only_shardq(vllm_config, self.attn):
+        if (
+            self.indexer is not None
+            and not self.attn.use_shardq
+            and indexer_only_shardq_enabled(vllm_config)
+        ):
             # Attention stays head-sharded: only the indexer takes the ShardQ split.
             k_cache = self.indexer.k_cache
             k_cache.use_shardq = k_cache.gather_shardq_topk = True
