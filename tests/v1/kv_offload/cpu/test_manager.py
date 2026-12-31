@@ -672,6 +672,26 @@ def test_drain_store_does_not_evict_the_requests_own_prefix(num_slots):
     assert manager.lookup([to_key(2)], ctx)[0] is LookupResult.MISS
 
 
+def test_hit_drain_keeps_unpositioned_chunks_and_chunks_spanning_the_hit():
+    manager = CPUPrimaryTierOffloadingManager(num_chunks=3, mmap_region=None)
+    ctx = make_req_context("drain")
+    unknown, tail = to_keys([1, 4])
+    overlap = make_offload_key(b"4", 1)
+    resident = [unknown, tail, overlap]
+    positions = {tail: 64, overlap: 64}
+    assert manager.prepare_write(resident, positions, ctx) is not None
+    manager.complete_write(resident, positions, ctx)
+
+    # Group 0 ends a chunk at 48. Group 1 still needs its 32-64 chunk there.
+    offer = [to_key(3), make_offload_key(b"2", 1)]
+    result = manager.prepare_store(
+        offer, [48, 32], ctx, trigger=StoreTrigger.ON_HIT, drain=True
+    )
+    assert result is not None and result.evicted_keys == [tail]
+    assert result.keys_to_store == offer[1:]
+    assert result.keys_to_retry == offer[:1]
+
+
 @pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
 def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
     """A drained request's prefix may be chunks it reused from the cache, by

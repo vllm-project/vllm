@@ -1100,11 +1100,12 @@ class TestTieringOffloadingManager:
     """Tests for TieringOffloadingManager."""
 
     @pytest.fixture
-    def manager_setup(self, manager_lock):
+    def manager_setup(self, manager_lock, request):
         # Create primary tier (CPU-based)
-        mock_region = _mock_mmap_region(5)
+        num_chunks = getattr(request, "param", 5)
+        mock_region = _mock_mmap_region(num_chunks)
         self.primary_tier = CPUPrimaryTierOffloadingManager(
-            num_chunks=5, mmap_region=mock_region
+            num_chunks=num_chunks, mmap_region=mock_region
         )
 
         mock_view = mock_region.create_kv_memoryview()
@@ -1612,6 +1613,60 @@ class TestTieringOffloadingManager:
             result is LookupResult.HIT
             for result in self.primary_tier.lookup(prefix, ctx)
         )
+
+    @pytest.mark.parametrize("manager_setup", [2], indirect=True)
+    def test_on_hit_drain_keeps_prefix_with_chunk_level_tiers(self, manager_setup):
+        self._start_request()
+        prefix, tail = to_keys([0, 1]), to_keys([2, 3])
+        self._store_ready(prefix, trigger=StoreTrigger.ON_HIT)
+        for tier in self.manager.secondary_tiers:
+            assert tier.lookup(prefix, _CTX) == [LookupResult.MISS] * 2
+
+        result = self.manager.prepare_store(
+            tail, [48, 64], _CTX, trigger=StoreTrigger.ON_HIT, drain=True
+        )
+        assert result is not None
+        assert self.primary_tier.lookup(prefix, _CTX) == [LookupResult.HIT] * 2
+        assert result.evicted_keys == []
+        assert result.keys_to_store == []
+        assert isinstance(result.store_spec, CPULoadStoreSpec)
+        assert result.store_spec.chunk_ids.size == 0
+        assert result.keys_to_retry == tail
+
+    @pytest.mark.parametrize("manager_setup", [2], indirect=True)
+    def test_on_hit_drain_reuses_prefix_slots_after_request_level_cascade(
+        self, manager_setup, monkeypatch
+    ):
+        ctx = self._make_request_level_request(monkeypatch, "drain")
+        prefix, tail = to_keys([0, 1]), to_keys([2, 3])
+        self._store_ready(prefix, ctx, trigger=StoreTrigger.ON_HIT)
+        assert self.secondary_tier1.lookup(prefix, ctx) == [LookupResult.HIT] * 2
+
+        result = self.manager.prepare_store(
+            tail, [48, 64], ctx, trigger=StoreTrigger.ON_HIT, drain=True
+        )
+        assert result is not None and result.keys_to_store == tail
+        assert set(result.evicted_keys) == set(prefix)
+        assert result.keys_to_retry == []
+
+    @pytest.mark.parametrize("manager_setup", [2], indirect=True)
+    def test_on_hit_drain_backfills_prefix_after_computed_tail(self, manager_setup):
+        self._start_request()
+        prefix, tail = to_keys([0, 1]), to_keys([2, 3])
+        compute = StoreTrigger.ON_COMPUTE
+        result = self.manager.prepare_store(tail, [48, 64], _CTX, trigger=compute)
+        assert result is not None and result.keys_to_store == tail
+        self.manager.complete_store(tail, [48, 64], _CTX, trigger=compute)
+        assert self.secondary_tier1.lookup(tail, _CTX) == [LookupResult.HIT] * 2
+
+        hit = StoreTrigger.ON_HIT
+        result = self.manager.prepare_store(
+            prefix, [16, 32], _CTX, trigger=hit, drain=True
+        )
+        assert result is not None and result.keys_to_store == prefix
+        assert set(result.evicted_keys) == set(tail)
+        self.manager.complete_store(prefix, [16, 32], _CTX, trigger=hit)
+        assert self.primary_tier.lookup(prefix, _CTX) == [LookupResult.HIT] * 2
 
     def test_lookup_from_primary(self, manager_setup):
         """Test lookup when chunks are in primary tier."""
@@ -2865,8 +2920,13 @@ class TestTieringOffloadingManager:
 
         assert chunk_state.ref_cnt == 0
 
-    def _store_ready(self, keys: list[OffloadKey], ctx: ReqContext = _CTX) -> None:
-        trigger = StoreTrigger.ON_COMPUTE
+    def _store_ready(
+        self,
+        keys: list[OffloadKey],
+        ctx: ReqContext = _CTX,
+        *,
+        trigger: StoreTrigger = StoreTrigger.ON_COMPUTE,
+    ) -> None:
         positions = positions_for(keys)
         self.manager.prepare_store(keys, positions, ctx, trigger=trigger)
         self.manager.complete_store(keys, positions, ctx, trigger=trigger, success=True)

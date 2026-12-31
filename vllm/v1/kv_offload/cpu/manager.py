@@ -601,7 +601,7 @@ class CPUOffloadingManager(OffloadingManager):
             req_context,
             allow_partial=True,
             record_stored=True,
-            drain=drain,
+            drain_trigger=trigger if drain else None,
         )
 
     def _prepare_store(
@@ -611,7 +611,7 @@ class CPUOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         allow_partial: bool = False,
-        drain: bool = False,
+        drain_trigger: StoreTrigger | None = None,
         record_stored: bool = False,
         extra_protected: Iterable[OffloadKey] = (),
     ) -> PrepareStoreOutput | None:
@@ -693,14 +693,30 @@ class CPUOffloadingManager(OffloadingManager):
 
         # Chunks from the original input are excluded from eviction candidates:
         # a chunk that was already stored must remain in the cache after this call.
-        if drain:
-            # A drain extends the request's prefix: inserted, reused, or pending
-            # when offered. Evicting that prefix would make the stored suffix
-            # unreachable.
-            if not has_invalidated and self.counts is None:
-                protected = state.seen_keys.copy()
+        if drain_trigger is not None:
+            if drain_trigger is StoreTrigger.ON_HIT:
+                # The computed suffix may already be resident; evict it before
+                # the hit. Only a group with a chunk ending at the offer's end
+                # has later chunks that cannot overlap the hit.
+                end = max(positions.get(k) or math.inf for k in keys)
+                end_groups = {
+                    get_offload_group_idx(k) for k, p in positions.items() if p == end
+                }
+                protected = set(keys)
+                protected.update(
+                    k
+                    for k in state.seen_keys
+                    if state.positions.get(k, end) <= end
+                    or get_offload_group_idx(k) not in end_groups
+                )
             else:
-                protected = state.seen_keys | set(keys)
+                # A drain extends the request's prefix: inserted, reused, or
+                # pending when offered. Evicting that prefix would make the
+                # stored suffix unreachable.
+                if not has_invalidated and self.counts is None:
+                    protected = state.seen_keys.copy()
+                else:
+                    protected = state.seen_keys | set(keys)
             num_evictable_protected_slots: int | None = None
         elif ready_existing_keys or pending_existing_keys:
             protected = set(keys)
