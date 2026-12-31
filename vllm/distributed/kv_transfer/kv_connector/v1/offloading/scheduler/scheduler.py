@@ -35,7 +35,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
-    _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventsTracker,
@@ -69,6 +68,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
@@ -418,6 +418,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for i, group_config in enumerate(self.config.kv_group_configs)
             if group_config.frees_running_blocks
         )
+        self._swa_reach = {
+            i: group.manager_cls.sliding_window_reach(group.manager_config)
+            for i, group in enumerate(self.config.kv_group_configs)
+            if group.manager_cls in (SlidingWindowManager, SparseSlidingWindowManager)
+        }
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
         )
@@ -669,7 +674,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         tokens_per_chunk = group_config.tokens_per_chunk
         offload_keys = group_state.offload_keys
         max_for_group = min(max_hit_size_tokens, len(offload_keys) * tokens_per_chunk)
-        if req_status.max_load_tokens is not None:
+        # Whole chunks only: a cap must not be exceeded, and a recurrent state is
+        # only valid at the end of its chunk.
+        if req_status.max_load_tokens is not None or group_config.requires_cow_source:
             max_for_group = round_down(max_for_group, tokens_per_chunk)
         start_chunk_idx = req_status.num_locally_computed_tokens // tokens_per_chunk
         if max_for_group - req_status.num_locally_computed_tokens < tokens_per_chunk:
@@ -2371,14 +2378,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self, req_status: RequestOffloadState, config_group_idx: int
     ) -> int:
         """The first block position a handler may still read."""
-        first_idxs = (
-            handler.first_live_chunk_idx(req_status, config_group_idx)
-            for handler in self._store_handlers.values()
-        )
-        return (
-            min((idx for idx in first_idxs if idx is not None), default=0)
-            * self.config.blocks_per_chunk
-        )
+        first = None
+        for handler in self._store_handlers.values():
+            idx = handler.first_live_chunk_idx(req_status, config_group_idx)
+            if idx is not None and (first is None or idx < first):
+                first = idx
+        return 0 if first is None else first * self.config.blocks_per_chunk
 
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""
@@ -2516,30 +2521,37 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     # ends is the pre-extend length: later positions are fresh
                     # allocations from this step.
                     ends = new_block_ids_end.get(req_id)
-                    limit = (
-                        None
-                        if req_status.req.resumable
-                        else req_status.offload_token_limit
-                    )
+                    req = req_status.req
+                    running = req.status is RequestStatus.RUNNING
+                    limit = None if req.resumable else req_status.offload_token_limit
                     for group_pos, config_group_idx in enumerate(
                         self._running_freed_groups
                     ):
                         group_state = req_status.group_states[config_group_idx]
-                        start = self._first_live_block_idx(req_status, config_group_idx)
                         end = (
                             len(group_state.block_ids)
                             if ends is None
                             else ends[group_pos]
                         )
+                        group_config = self.config.kv_group_configs[config_group_idx]
+                        reach = self._swa_reach.get(config_group_idx)
+                        if running and reach is not None:
+                            # Core frees only whole blocks before the retained
+                            # suffix. In-flight tokens can only delay that free.
+                            skipped = req.num_computed_tokens - reach
+                            end = min(end, skipped // group_config.tokens_per_block)
+                            if end <= 0:
+                                continue
                         if limit is not None:
-                            group_config = self.config.kv_group_configs[
-                                config_group_idx
-                            ]
                             limit_chunks = limit // group_config.tokens_per_chunk
                             end = min(end, limit_chunks * blocks_per_chunk)
+                        start = self._first_live_block_idx(req_status, config_group_idx)
+                        if start >= end:
+                            continue
+                        block_ids = group_state.block_ids
                         for j in range(start, end):
-                            if group_state.block_ids[j] in write_candidates:
-                                group_state.block_ids[j] = 0
+                            if block_ids[j] in write_candidates:
+                                block_ids[j] = 0
 
     def _track_store_job(
         self,
@@ -2854,35 +2866,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     "KV offloading enabled: all %d workers ready",
                     self.config.num_workers,
                 )
-        if not meta.transfer_stats.is_empty():
-            transfer_stats = OffloadingConnectorStats()
-            if not meta.transfer_stats.load.is_empty():
-                transfer_stats.increase_counter(
-                    _TransferMetricName.LOAD_BYTES,
-                    meta.transfer_stats.load.bytes,
-                )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.LOAD_TIME,
-                    meta.transfer_stats.load.time,
-                )
-                for size in meta.transfer_stats.load.sizes:
-                    transfer_stats.observe_histogram(
-                        _TransferMetricName.LOAD_SIZE, size
-                    )
-            if not meta.transfer_stats.store.is_empty():
-                transfer_stats.increase_counter(
-                    _TransferMetricName.STORE_BYTES,
-                    meta.transfer_stats.store.bytes,
-                )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.STORE_TIME,
-                    meta.transfer_stats.store.time,
-                )
-                for size in meta.transfer_stats.store.sizes:
-                    transfer_stats.observe_histogram(
-                        _TransferMetricName.STORE_SIZE, size
-                    )
-            self._connector_stats.aggregate(transfer_stats)
+        self._connector_stats.aggregate(meta.transfer_stats)
 
         transfers: list[CompletedTransfer] = []
         done_req_ids: list[ReqId] = []
