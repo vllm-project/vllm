@@ -5,7 +5,13 @@
 //! splicing, ref counts, secondary/partial hashes, CoW hash moves, and optional
 //! metrics tracking.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::num::NonZeroU32;
+
+use rustc_hash::{FxHashMap, FxHasher};
+use smallvec::SmallVec;
 
 use crate::error::{KVCacheError, Result, bail_invalid_config, bail_invariant};
 
@@ -13,18 +19,69 @@ pub(crate) const METRIC_ALLOCATED: u8 = 0;
 pub(crate) const METRIC_ACCESSED: u8 = 1;
 pub(crate) const METRIC_EVICTED: u8 = 2;
 
+// Block 0 is the null block and is never cached, so 0 unambiguously marks
+// overflow buckets that hold multiple block IDs under the same 64-bit fingerprint.
+const OVERFLOW_SENTINEL: u32 = 0;
+
+/// Compact block hash storing up to 32 bytes (SHA-256 / xxHash-128) inline
+/// without heap allocation, spilling to the heap only for longer keys.
+pub type BlockHash = SmallVec<[u8; 32]>;
+
+/// Compute the 64-bit fingerprint used to index `BlockPool::cached_blocks`.
+#[inline]
+pub(crate) fn fingerprint_block_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// No-op hasher for maps keyed by a precomputed `u64` fingerprint.
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = fingerprint_block_hash(bytes);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FingerprintMap<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CacheKey {
+    // Keep `fingerprint` first so derived `PartialEq` rejects mismatches in one u64 check.
+    fingerprint: u64,
     pub group_id: usize,
-    pub block_hash: Box<[u8]>,
+    pub block_hash: BlockHash,
 }
 
 impl CacheKey {
-    pub(crate) fn new(group_id: usize, block_hash: Box<[u8]>) -> Self {
+    #[inline]
+    pub(crate) fn new(group_id: usize, block_hash: BlockHash) -> Self {
+        let fingerprint = fingerprint_block_hash(block_hash.as_slice());
         Self {
+            fingerprint,
             group_id,
             block_hash,
         }
+    }
+
+    #[inline]
+    fn matches(&self, group_id: usize, fingerprint: u64, block_hash: &[u8]) -> bool {
+        self.fingerprint == fingerprint
+            && self.group_id == group_id
+            && self.block_hash.as_slice() == block_hash
     }
 }
 
@@ -43,20 +100,23 @@ pub enum RawKVCacheEvent {
     },
     Removed {
         group_id: usize,
-        block_hash: Box<[u8]>,
+        block_hash: BlockHash,
     },
     AllCleared,
 }
 
+/// Hot per-block metadata kept compact (32 bytes, half a cache line) so free-list
+/// and ref-count traversals avoid loading cold hash bytes.
 #[derive(Default)]
 struct BlockState {
     ref_count: u32,
     hash_clear_epoch: u32,
-    cache_key: Option<CacheKey>,
+    unmaterialized_epoch: u32,
+    previous_free: Option<NonZeroU32>,
+    next_free: Option<NonZeroU32>,
     block_hash_num_tokens: usize,
-    previous_free: Option<u32>,
-    next_free: Option<u32>,
     in_free_queue: bool,
+    has_cache_key: bool,
 }
 
 pub struct BlockPool {
@@ -64,16 +124,19 @@ pub struct BlockPool {
     track_metrics: bool,
     track_events: bool,
     blocks: Vec<BlockState>,
-    free_head: Option<u32>,
-    free_tail: Option<u32>,
-    cached_head: Option<u32>,
+    primary_cache_keys: Vec<Option<CacheKey>>,
+    free_head: Option<NonZeroU32>,
+    free_tail: Option<NonZeroU32>,
+    cached_head: Option<NonZeroU32>,
     num_free_blocks: usize,
-    cached_blocks: Vec<FxHashMap<Box<[u8]>, Vec<u32>>>,
+    /// Compact per-group fingerprint index (`fp -> block_id`, or `0` for overflow).
+    /// Full hash bytes live once in `primary_cache_keys` / `secondary_cache_keys`
+    /// and are verified on every hit to guarantee exact equality under collisions.
+    cached_blocks: Vec<FingerprintMap<u32>>,
+    overflow_blocks: Vec<FingerprintMap<Vec<u32>>>,
     secondary_cache_keys: FxHashMap<u32, Vec<CacheKey>>,
-    /// Physical blocks whose cached KV/state contents are populated by the
-    /// current step (via CoW or forward()) and therefore not yet materialized
-    /// on device before this step's forward pass starts.
-    unmaterialized_block_ids: FxHashSet<u32>,
+    /// Current step epoch for O(1) unmaterialized-block tracking and clearing.
+    step_epoch: u32,
     metrics_ops: Vec<(u8, u32)>,
     raw_events: Vec<RawKVCacheEvent>,
 }
@@ -91,12 +154,18 @@ impl BlockPool {
         }
         let mut blocks = (0..num_blocks).map(|_| BlockState::default()).collect::<Vec<_>>();
         for (block_id, state) in blocks.iter_mut().enumerate().skip(1) {
-            state.previous_free = (block_id > 1).then_some((block_id - 1) as u32);
-            state.next_free = (block_id + 1 < num_blocks).then_some((block_id + 1) as u32);
+            state.previous_free = NonZeroU32::new((block_id - 1) as u32);
+            state.next_free = (block_id + 1 < num_blocks)
+                .then(|| NonZeroU32::new((block_id + 1) as u32))
+                .flatten();
             state.in_free_queue = true;
         }
         let (free_head, free_tail, num_free_blocks) = if num_blocks > 1 {
-            (Some(1), Some((num_blocks - 1) as u32), num_blocks - 1)
+            (
+                NonZeroU32::new(1),
+                NonZeroU32::new((num_blocks - 1) as u32),
+                num_blocks - 1,
+            )
         } else {
             (None, None, 0)
         };
@@ -105,13 +174,15 @@ impl BlockPool {
             track_metrics,
             track_events,
             blocks,
+            primary_cache_keys: vec![None; num_blocks],
             free_head,
             free_tail,
             cached_head: None,
             num_free_blocks,
-            cached_blocks: (0..num_groups).map(|_| FxHashMap::default()).collect(),
+            cached_blocks: (0..num_groups).map(|_| FingerprintMap::default()).collect(),
+            overflow_blocks: (0..num_groups).map(|_| FingerprintMap::default()).collect(),
             secondary_cache_keys: FxHashMap::default(),
-            unmaterialized_block_ids: FxHashSet::default(),
+            step_epoch: 1,
             metrics_ops: Vec::new(),
             raw_events: Vec::new(),
         })
@@ -158,19 +229,20 @@ impl BlockPool {
         if !state.in_free_queue {
             bail_invariant!("block {block_id} is not in the free queue");
         }
+        let nz_id = NonZeroU32::new(block_id);
         let previous = state.previous_free;
         let next = state.next_free;
         if let Some(previous) = previous {
-            self.blocks[previous as usize].next_free = next;
+            self.blocks[previous.get() as usize].next_free = next;
         } else {
             self.free_head = next;
         }
         if let Some(next) = next {
-            self.blocks[next as usize].previous_free = previous;
+            self.blocks[next.get() as usize].previous_free = previous;
         } else {
             self.free_tail = previous;
         }
-        if self.cached_head == Some(block_id) {
+        if self.cached_head == nz_id {
             self.cached_head = next;
         }
         let state = &mut self.blocks[block_id as usize];
@@ -182,36 +254,42 @@ impl BlockPool {
     }
 
     fn pop_free(&mut self) -> Result<u32> {
-        let block_id = self.free_head.ok_or_else(KVCacheError::no_free_blocks)?;
+        let block_id = self.free_head.ok_or_else(KVCacheError::no_free_blocks)?.get();
         self.remove_free(block_id)?;
         Ok(block_id)
     }
 
-    fn link_free_slice(&mut self, block_ids: &[u32], before: Option<u32>, after: Option<u32>) {
+    fn link_free_slice(
+        &mut self,
+        block_ids: &[u32],
+        before: Option<NonZeroU32>,
+        after: Option<NonZeroU32>,
+    ) {
         if block_ids.is_empty() {
             return;
         }
         let mut previous = before;
         for &block_id in block_ids {
+            let nz_id = NonZeroU32::new(block_id);
             let state = &mut self.blocks[block_id as usize];
             state.previous_free = previous;
             state.next_free = None;
             state.in_free_queue = true;
             if let Some(prev) = previous {
-                self.blocks[prev as usize].next_free = Some(block_id);
+                self.blocks[prev.get() as usize].next_free = nz_id;
             }
-            previous = Some(block_id);
+            previous = nz_id;
         }
-        let first = block_ids[0];
-        let last = block_ids[block_ids.len() - 1];
+        let first = NonZeroU32::new(block_ids[0]);
+        let last = NonZeroU32::new(block_ids[block_ids.len() - 1]);
         if before.is_none() {
-            self.free_head = Some(first);
+            self.free_head = first;
         }
-        self.blocks[last as usize].next_free = after;
+        self.blocks[block_ids[block_ids.len() - 1] as usize].next_free = after;
         if let Some(next) = after {
-            self.blocks[next as usize].previous_free = Some(last);
+            self.blocks[next.get() as usize].previous_free = last;
         } else {
-            self.free_tail = Some(last);
+            self.free_tail = last;
         }
         self.num_free_blocks += block_ids.len();
     }
@@ -226,64 +304,120 @@ impl BlockPool {
         }
         self.link_free_slice(block_ids, self.free_tail, None);
         if self.cached_head.is_none() {
-            self.cached_head = Some(block_ids[0]);
+            self.cached_head = NonZeroU32::new(block_ids[0]);
         }
     }
 
     fn insert_before_cached(&mut self, block_ids: &[u32]) {
         let after = self.cached_head;
-        let before = after.map_or(self.free_tail, |t| self.blocks[t as usize].previous_free);
+        let before = after.map_or(self.free_tail, |t| {
+            self.blocks[t.get() as usize].previous_free
+        });
         self.link_free_slice(block_ids, before, after);
     }
 
-    fn remove_key_entry(&mut self, cache_key: &CacheKey, block_id: u32) -> bool {
-        let group_map = &mut self.cached_blocks[cache_key.group_id];
-        let mut removed = false;
-        let remove_entry = if let Some(block_ids) = group_map.get_mut(&cache_key.block_hash) {
-            if let Some(index) = block_ids.iter().position(|&id| id == block_id) {
-                block_ids.remove(index);
-                removed = true;
+    fn clear_unmaterialized_epochs(&mut self) {
+        self.step_epoch = self.step_epoch.wrapping_add(1);
+        if self.step_epoch == 0 {
+            for state in &mut self.blocks {
+                state.unmaterialized_epoch = 0;
             }
-            block_ids.is_empty()
-        } else {
-            false
+            self.step_epoch = 1;
+        }
+    }
+
+    fn remove_key_entry(&mut self, group_id: usize, fingerprint: u64, block_id: u32) -> bool {
+        let group_map = &mut self.cached_blocks[group_id];
+        match group_map.entry(fingerprint) {
+            Entry::Occupied(mut entry) => {
+                let stored = *entry.get();
+                if stored == block_id {
+                    entry.remove();
+                    return true;
+                }
+                if stored != OVERFLOW_SENTINEL {
+                    return false;
+                }
+                let overflow_map = &mut self.overflow_blocks[group_id];
+                let Some(ids) = overflow_map.get_mut(&fingerprint) else {
+                    return false;
+                };
+                let Some(index) = ids.iter().position(|&id| id == block_id) else {
+                    return false;
+                };
+                ids.remove(index);
+                match ids.len() {
+                    0 => {
+                        overflow_map.remove(&fingerprint);
+                        entry.remove();
+                    }
+                    1 => {
+                        *entry.get_mut() = ids[0];
+                        overflow_map.remove(&fingerprint);
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Entry::Vacant(_) => false,
+        }
+    }
+
+    fn set_primary_key(&mut self, idx: usize, key: CacheKey, num_tokens: usize) {
+        self.blocks[idx].has_cache_key = true;
+        self.blocks[idx].block_hash_num_tokens = num_tokens;
+        self.primary_cache_keys[idx] = Some(key);
+    }
+
+    fn take_primary_key(&mut self, idx: usize) -> Option<CacheKey> {
+        if !self.blocks[idx].has_cache_key {
+            return None;
+        }
+        self.blocks[idx].has_cache_key = false;
+        self.primary_cache_keys[idx].take()
+    }
+
+    fn remove_block_keys(
+        &mut self,
+        block_id: u32,
+        mut on_removed: impl FnMut(&mut Self, CacheKey),
+    ) -> bool {
+        let Some(primary) = self.take_primary_key(block_id as usize) else {
+            return false;
         };
-        if remove_entry {
-            group_map.remove(&cache_key.block_hash);
+        let mut removed = false;
+        if self.remove_key_entry(primary.group_id, primary.fingerprint, block_id) {
+            on_removed(self, primary);
+            removed = true;
+        }
+        if !self.secondary_cache_keys.is_empty()
+            && let Some(secondaries) = self.secondary_cache_keys.remove(&block_id)
+        {
+            for key in secondaries {
+                if self.remove_key_entry(key.group_id, key.fingerprint, block_id) {
+                    on_removed(self, key);
+                    removed = true;
+                }
+            }
         }
         removed
     }
 
     fn clear_cached_hashes(&mut self, block_id: u32) -> bool {
-        let Some(primary) = self.blocks[block_id as usize].cache_key.take() else {
+        let idx = block_id as usize;
+        if !self.blocks[idx].has_cache_key {
             return false;
-        };
-        let mut removed = false;
-        if self.remove_key_entry(&primary, block_id) {
-            removed = true;
-            if self.track_events {
-                self.raw_events.push(RawKVCacheEvent::Removed {
-                    group_id: primary.group_id,
-                    block_hash: primary.block_hash,
+        }
+        let removed = self.remove_block_keys(block_id, |pool, key| {
+            if pool.track_events {
+                pool.raw_events.push(RawKVCacheEvent::Removed {
+                    group_id: key.group_id,
+                    block_hash: key.block_hash,
                 });
             }
-        }
-        if let Some(secondaries) = self.secondary_cache_keys.remove(&block_id) {
-            for key in secondaries {
-                if self.remove_key_entry(&key, block_id) {
-                    removed = true;
-                    if self.track_events {
-                        self.raw_events.push(RawKVCacheEvent::Removed {
-                            group_id: key.group_id,
-                            block_hash: key.block_hash,
-                        });
-                    }
-                }
-            }
-        }
-        self.blocks[block_id as usize].block_hash_num_tokens = 0;
-        self.blocks[block_id as usize].hash_clear_epoch =
-            self.blocks[block_id as usize].hash_clear_epoch.wrapping_add(1);
+        });
+        self.blocks[idx].block_hash_num_tokens = 0;
+        self.blocks[idx].hash_clear_epoch = self.blocks[idx].hash_clear_epoch.wrapping_add(1);
         removed
     }
 
@@ -297,10 +431,10 @@ impl BlockPool {
     pub(crate) fn allocate(&mut self) -> Result<u32> {
         let block_id = self.pop_free()?;
         if self.enable_caching {
-            if self.track_metrics || self.blocks[block_id as usize].cache_key.is_some() {
+            if self.track_metrics || self.blocks[block_id as usize].has_cache_key {
                 self.maybe_evict_cached_block(block_id);
             }
-        } else if self.blocks[block_id as usize].cache_key.is_some() {
+        } else if self.blocks[block_id as usize].has_cache_key {
             self.clear_cached_hashes(block_id);
         }
         let state = &mut self.blocks[block_id as usize];
@@ -371,7 +505,7 @@ impl BlockPool {
         }
         self.blocks
             .get(block_id as usize)
-            .is_some_and(|s| s.ref_count == 1 && s.cache_key.is_none())
+            .is_some_and(|s| s.ref_count == 1 && !s.has_cache_key)
     }
 
     pub(crate) fn count_evictable(&self, block_ids: &[u32]) -> Result<usize> {
@@ -394,7 +528,7 @@ impl BlockPool {
         }
         state.ref_count -= 1;
         if state.ref_count == 0 {
-            if enable_caching && state.cache_key.is_some() {
+            if enable_caching && state.has_cache_key {
                 self.append_free(&[block_id]);
             } else {
                 self.prepend_free(&[block_id]);
@@ -433,7 +567,7 @@ impl BlockPool {
             state.ref_count -= 1;
             decremented.push(block_id);
             if state.ref_count == 0 {
-                if enable_caching && state.cache_key.is_some() {
+                if enable_caching && state.has_cache_key {
                     reuse_last.push(block_id);
                 } else {
                     reuse_first.push(block_id);
@@ -465,9 +599,7 @@ impl BlockPool {
                 continue;
             }
             let state = &self.blocks[block_id as usize];
-            if state.ref_count == 0
-                && state.in_free_queue
-                && (!cached_only || state.cache_key.is_some())
+            if state.ref_count == 0 && state.in_free_queue && (!cached_only || state.has_cache_key)
             {
                 self.remove_free(block_id)?;
                 moved.push(block_id);
@@ -477,39 +609,93 @@ impl BlockPool {
         Ok(())
     }
 
+    #[inline]
+    fn has_secondary_key(&self, block_id: u32, key: &CacheKey) -> bool {
+        !self.secondary_cache_keys.is_empty()
+            && self.secondary_cache_keys.get(&block_id).is_some_and(|keys| keys.contains(key))
+    }
+
+    #[inline]
+    fn block_matches_hash(
+        &self,
+        block_id: u32,
+        group_id: usize,
+        fingerprint: u64,
+        block_hash: &[u8],
+    ) -> bool {
+        if let Some(primary) = &self.primary_cache_keys[block_id as usize]
+            && primary.matches(group_id, fingerprint, block_hash)
+        {
+            return true;
+        }
+        !self.secondary_cache_keys.is_empty()
+            && self.secondary_cache_keys.get(&block_id).is_some_and(|keys| {
+                keys.iter().any(|k| k.matches(group_id, fingerprint, block_hash))
+            })
+    }
+
+    #[inline]
+    pub(crate) fn find_cached_with_fp(
+        &self,
+        block_hash: &[u8],
+        fingerprint: u64,
+        group_id: usize,
+    ) -> Option<u32> {
+        let &stored = self.cached_blocks.get(group_id)?.get(&fingerprint)?;
+        if stored != OVERFLOW_SENTINEL {
+            return self
+                .block_matches_hash(stored, group_id, fingerprint, block_hash)
+                .then_some(stored);
+        }
+        self.overflow_blocks[group_id]
+            .get(&fingerprint)?
+            .iter()
+            .copied()
+            .find(|&bid| self.block_matches_hash(bid, group_id, fingerprint, block_hash))
+    }
+
     pub fn find_cached(&self, block_hash: &[u8], group_id: usize) -> Option<u32> {
-        self.cached_blocks
-            .get(group_id)?
-            .get(block_hash)
-            .and_then(|block_ids| block_ids.first().copied())
+        self.find_cached_with_fp(block_hash, fingerprint_block_hash(block_hash), group_id)
     }
 
     pub fn new_step_starts(&mut self) {
-        self.unmaterialized_block_ids.clear();
+        self.clear_unmaterialized_epochs();
     }
 
     pub fn is_block_unmaterialized(&self, block_id: u32) -> bool {
-        self.unmaterialized_block_ids.contains(&block_id)
+        self.blocks
+            .get(block_id as usize)
+            .is_some_and(|state| state.unmaterialized_epoch == self.step_epoch)
     }
 
     fn insert_hash_key(&mut self, block_id: u32, cache_key: CacheKey, num_tokens: usize) {
-        let state = &mut self.blocks[block_id as usize];
-        if state.cache_key.is_none() {
-            state.cache_key = Some(cache_key.clone());
-            state.block_hash_num_tokens = num_tokens;
-        } else if state.cache_key.as_ref() == Some(&cache_key) {
+        let idx = block_id as usize;
+        let group_id = cache_key.group_id;
+        let fingerprint = cache_key.fingerprint;
+        if !self.blocks[idx].has_cache_key {
+            self.set_primary_key(idx, cache_key, num_tokens);
+        } else if self.primary_cache_keys[idx].as_ref() == Some(&cache_key) {
             return;
         } else {
-            let group_map = &self.cached_blocks[cache_key.group_id];
-            if group_map.get(&cache_key.block_hash).is_some_and(|ids| ids.contains(&block_id)) {
+            if self.has_secondary_key(block_id, &cache_key) {
                 return;
             }
-            self.secondary_cache_keys.entry(block_id).or_default().push(cache_key.clone());
+            self.secondary_cache_keys.entry(block_id).or_default().push(cache_key);
         }
-        self.cached_blocks[cache_key.group_id]
-            .entry(cache_key.block_hash)
-            .or_default()
-            .push(block_id);
+        match self.cached_blocks[group_id].entry(fingerprint) {
+            Entry::Vacant(entry) => {
+                entry.insert(block_id);
+            }
+            Entry::Occupied(mut entry) => {
+                let stored = *entry.get();
+                if stored == OVERFLOW_SENTINEL {
+                    self.overflow_blocks[group_id].entry(fingerprint).or_default().push(block_id);
+                } else {
+                    *entry.get_mut() = OVERFLOW_SENTINEL;
+                    self.overflow_blocks[group_id].insert(fingerprint, vec![stored, block_id]);
+                }
+            }
+        }
     }
 
     pub(crate) fn cache(
@@ -523,7 +709,7 @@ impl BlockPool {
             return Ok(());
         }
         let state = self.state(block_id)?;
-        if state.cache_key.is_some() {
+        if state.has_cache_key {
             // Partial -> full promotion of the same cache block.
             if state.block_hash_num_tokens == 0 || state.block_hash_num_tokens >= num_tokens {
                 bail_invariant!(
@@ -535,7 +721,7 @@ impl BlockPool {
         }
         self.insert_hash_key(block_id, cache_key, num_tokens);
         if !materialized {
-            self.unmaterialized_block_ids.insert(block_id);
+            self.blocks[block_id as usize].unmaterialized_epoch = self.step_epoch;
         }
         Ok(())
     }
@@ -551,14 +737,13 @@ impl BlockPool {
             return Ok(());
         }
         let state = self.state(block_id)?;
-        let already_cached = state.cache_key.as_ref() == Some(&cache_key)
-            || self.cached_blocks[cache_key.group_id]
-                .get(&cache_key.block_hash)
-                .is_some_and(|ids| ids.contains(&block_id));
+        let already_cached = state.has_cache_key
+            && (self.primary_cache_keys[block_id as usize].as_ref() == Some(&cache_key)
+                || self.has_secondary_key(block_id, &cache_key));
         let newly_populated =
             state.block_hash_num_tokens == 0 || state.block_hash_num_tokens < num_tokens;
         if !already_cached
-            && state.cache_key.is_some()
+            && state.has_cache_key
             && state.block_hash_num_tokens > 0
             && state.block_hash_num_tokens < num_tokens
         {
@@ -567,7 +752,7 @@ impl BlockPool {
         let group_id = cache_key.group_id;
         self.insert_hash_key(block_id, cache_key, num_tokens);
         if newly_populated {
-            self.unmaterialized_block_ids.insert(block_id);
+            self.blocks[block_id as usize].unmaterialized_epoch = self.step_epoch;
         }
         if self.track_events && !already_cached {
             self.raw_events.push(RawKVCacheEvent::PartialStored {
@@ -581,38 +766,28 @@ impl BlockPool {
     /// Re-point all prefix-cache entries from `src_block_id` to `dst_block_id`.
     pub(crate) fn move_block_hashes(&mut self, src_block_id: u32, dst_block_id: u32) -> Result<()> {
         let dst = self.state(dst_block_id)?;
-        if dst.cache_key.is_some() || self.secondary_cache_keys.contains_key(&dst_block_id) {
+        if dst.has_cache_key || self.secondary_cache_keys.contains_key(&dst_block_id) {
             bail_invariant!("destination block {dst_block_id} already has cached hashes");
         }
         self.state(src_block_id)?;
-        let Some(primary) = self.blocks[src_block_id as usize].cache_key.take() else {
+        let src_idx = src_block_id as usize;
+        if !self.blocks[src_idx].has_cache_key {
             return Ok(());
-        };
-        self.blocks[src_block_id as usize].hash_clear_epoch =
-            self.blocks[src_block_id as usize].hash_clear_epoch.wrapping_add(1);
-        let num_tokens =
-            std::mem::take(&mut self.blocks[src_block_id as usize].block_hash_num_tokens);
-        let mut moved_any = false;
-        if self.remove_key_entry(&primary, src_block_id) {
-            self.insert_hash_key(dst_block_id, primary, num_tokens);
-            moved_any = true;
         }
-        if let Some(secondaries) = self.secondary_cache_keys.remove(&src_block_id) {
-            for key in secondaries {
-                if self.remove_key_entry(&key, src_block_id) {
-                    self.insert_hash_key(dst_block_id, key, num_tokens);
-                    moved_any = true;
-                }
-            }
-        }
+        self.blocks[src_idx].hash_clear_epoch =
+            self.blocks[src_idx].hash_clear_epoch.wrapping_add(1);
+        let num_tokens = std::mem::take(&mut self.blocks[src_idx].block_hash_num_tokens);
+        let moved_any = self.remove_block_keys(src_block_id, |pool, key| {
+            pool.insert_hash_key(dst_block_id, key, num_tokens);
+        });
         if moved_any {
-            self.unmaterialized_block_ids.insert(dst_block_id);
+            self.blocks[dst_block_id as usize].unmaterialized_epoch = self.step_epoch;
         }
         Ok(())
     }
 
     pub fn cache_key(&self, block_id: u32) -> Option<&CacheKey> {
-        self.blocks.get(block_id as usize).and_then(|state| state.cache_key.as_ref())
+        self.primary_cache_keys.get(block_id as usize).and_then(Option::as_ref)
     }
 
     pub fn secondary_cache_keys(&self, block_id: u32) -> &[CacheKey] {
@@ -625,7 +800,7 @@ impl BlockPool {
     ) -> Result<(Option<&CacheKey>, &[CacheKey], usize)> {
         let state = self.state(block_id)?;
         Ok((
-            state.cache_key.as_ref(),
+            self.primary_cache_keys[block_id as usize].as_ref(),
             self.secondary_cache_keys(block_id),
             state.block_hash_num_tokens,
         ))
@@ -659,16 +834,27 @@ impl BlockPool {
         blocks
             .iter()
             .copied()
-            .filter(|&bid| (include_nulls || bid != 0) && self.cache_key(bid).is_none())
+            .filter(|&bid| {
+                (include_nulls || bid != 0)
+                    && !self.blocks.get(bid as usize).is_some_and(|s| s.has_cache_key)
+            })
             .collect()
     }
 
     pub fn unhashed_block_mask(&self, blocks: &[u32]) -> Vec<bool> {
-        blocks.iter().map(|&bid| bid != 0 && self.cache_key(bid).is_none()).collect()
+        blocks
+            .iter()
+            .map(|&bid| bid != 0 && !self.blocks.get(bid as usize).is_some_and(|s| s.has_cache_key))
+            .collect()
     }
 
     pub fn count_hashed_blocks(&self, blocks: &[u32]) -> usize {
-        blocks.iter().filter(|&&bid| bid != 0 && self.cache_key(bid).is_some()).count()
+        blocks
+            .iter()
+            .filter(|&&bid| {
+                bid != 0 && self.blocks.get(bid as usize).is_some_and(|s| s.has_cache_key)
+            })
+            .count()
     }
 
     pub(crate) fn reset_prefix_cache(&mut self) -> bool {
@@ -678,12 +864,16 @@ impl BlockPool {
         for group_map in &mut self.cached_blocks {
             group_map.clear();
         }
+        for overflow_map in &mut self.overflow_blocks {
+            overflow_map.clear();
+        }
         self.secondary_cache_keys.clear();
-        self.unmaterialized_block_ids.clear();
-        for state in &mut self.blocks {
-            state.cache_key = None;
+        self.clear_unmaterialized_epochs();
+        for (state, key) in self.blocks.iter_mut().zip(self.primary_cache_keys.iter_mut()) {
+            state.has_cache_key = false;
             state.block_hash_num_tokens = 0;
             state.hash_clear_epoch = state.hash_clear_epoch.wrapping_add(1);
+            *key = None;
         }
         self.cached_head = None;
         if self.track_events {
@@ -698,8 +888,11 @@ impl BlockPool {
 
     pub fn next_free_block_id(&self, cursor: Option<u32>) -> Option<u32> {
         match cursor {
-            None => self.free_head,
-            Some(block_id) => self.blocks.get(block_id as usize).and_then(|state| state.next_free),
+            None => self.free_head.map(NonZeroU32::get),
+            Some(block_id) => self
+                .blocks
+                .get(block_id as usize)
+                .and_then(|state| state.next_free.map(NonZeroU32::get)),
         }
     }
 
@@ -708,8 +901,9 @@ impl BlockPool {
         let mut out = Vec::with_capacity(self.num_free_blocks);
         let mut cursor = self.free_head;
         while let Some(block_id) = cursor {
-            out.push(block_id);
-            cursor = self.blocks[block_id as usize].next_free;
+            let id = block_id.get();
+            out.push(id);
+            cursor = self.blocks[id as usize].next_free;
         }
         out
     }
@@ -869,5 +1063,145 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(matches!(events[0], RawKVCacheEvent::FullStored { .. }));
         assert!(matches!(events[1], RawKVCacheEvent::Removed { .. }));
+    }
+
+    #[test]
+    fn block_state_fits_in_half_cache_line() {
+        assert_eq!(std::mem::size_of::<BlockState>(), 32);
+    }
+
+    #[test]
+    fn block_hash_handles_inline_and_heap_keys() {
+        let mut pool = BlockPool::new(4, 1, true, false, true).unwrap();
+        let blocks = pool.allocate_n(3).unwrap();
+        let h_empty: &[u8] = b"";
+        let h32 = [0xABu8; 32];
+        let h64 = [0xCDu8; 64];
+
+        pool.cache(
+            blocks[0],
+            CacheKey::new(0, BlockHash::from_slice(h_empty)),
+            16,
+            false,
+        )
+        .unwrap();
+        pool.cache(
+            blocks[1],
+            CacheKey::new(0, BlockHash::from_slice(&h32)),
+            16,
+            false,
+        )
+        .unwrap();
+        pool.cache(
+            blocks[2],
+            CacheKey::new(0, BlockHash::from_slice(&h64)),
+            16,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(pool.find_cached(h_empty, 0), Some(blocks[0]));
+        assert_eq!(pool.find_cached(&h32, 0), Some(blocks[1]));
+        assert_eq!(pool.find_cached(&h64, 0), Some(blocks[2]));
+        assert_eq!(pool.find_cached(&[0xCDu8; 32], 0), None);
+
+        pool.evict(vec![blocks[1], blocks[2]]).unwrap();
+        assert_eq!(pool.find_cached(&h32, 0), None);
+        assert_eq!(pool.find_cached(&h64, 0), None);
+        assert_eq!(pool.find_cached(h_empty, 0), Some(blocks[0]));
+
+        let removed: Vec<BlockHash> = pool
+            .take_raw_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                RawKVCacheEvent::Removed { block_hash, .. } => Some(block_hash),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            removed,
+            vec![BlockHash::from_slice(&h32), BlockHash::from_slice(&h64)]
+        );
+    }
+
+    #[test]
+    fn overflow_preserves_fifo_order_and_collapses_back_to_single() {
+        let mut pool = pool(5);
+        let blocks = pool.allocate_n(3).unwrap();
+        let (b1, b2, b3) = (blocks[0], blocks[1], blocks[2]);
+
+        for &bid in &[b1, b2, b3] {
+            pool.cache(bid, CacheKey::new(0, b"dup".as_slice().into()), 16, false).unwrap();
+        }
+        let fp = fingerprint_block_hash(b"dup");
+        assert_eq!(pool.cached_blocks[0].get(&fp), Some(&OVERFLOW_SENTINEL));
+        assert_eq!(pool.find_cached(b"dup", 0), Some(b1));
+
+        pool.evict(vec![b1]).unwrap();
+        assert_eq!(pool.find_cached(b"dup", 0), Some(b2));
+        assert_eq!(pool.cached_blocks[0].get(&fp), Some(&OVERFLOW_SENTINEL));
+
+        pool.evict(vec![b2]).unwrap();
+        assert_eq!(pool.find_cached(b"dup", 0), Some(b3));
+        assert_eq!(pool.cached_blocks[0].get(&fp), Some(&b3));
+        assert!(pool.overflow_blocks[0].is_empty());
+
+        pool.evict(vec![b3]).unwrap();
+        assert_eq!(pool.find_cached(b"dup", 0), None);
+        assert!(pool.cached_blocks[0].is_empty());
+    }
+
+    #[test]
+    fn fingerprint_collision_verifies_exact_hash_bytes() {
+        let mut pool = pool(4);
+        let blocks = pool.allocate_n(2).unwrap();
+        let (b1, b2) = (blocks[0], blocks[1]);
+        let forced_fp = 0x1234_5678_9ABC_DEF0;
+        let k1 = CacheKey {
+            group_id: 0,
+            block_hash: b"key_one".as_slice().into(),
+            fingerprint: forced_fp,
+        };
+        let k2 = CacheKey {
+            group_id: 0,
+            block_hash: b"key_two".as_slice().into(),
+            fingerprint: forced_fp,
+        };
+
+        pool.cache(b1, k1, 16, false).unwrap();
+        assert_eq!(pool.find_cached_with_fp(b"key_one", forced_fp, 0), Some(b1));
+        assert_eq!(pool.find_cached_with_fp(b"key_two", forced_fp, 0), None);
+
+        pool.cache(b2, k2, 16, false).unwrap();
+        assert_eq!(pool.find_cached_with_fp(b"key_one", forced_fp, 0), Some(b1));
+        assert_eq!(pool.find_cached_with_fp(b"key_two", forced_fp, 0), Some(b2));
+        assert_eq!(pool.find_cached_with_fp(b"key_three", forced_fp, 0), None);
+
+        pool.evict(vec![b1]).unwrap();
+        assert_eq!(pool.find_cached_with_fp(b"key_one", forced_fp, 0), None);
+        assert_eq!(pool.find_cached_with_fp(b"key_two", forced_fp, 0), Some(b2));
+    }
+
+    #[test]
+    fn unmaterialized_epoch_handles_step_clear_and_wraparound() {
+        let mut pool = pool(4);
+        let blocks = pool.allocate_n(2).unwrap();
+        let (b1, b2) = (blocks[0], blocks[1]);
+
+        pool.cache(b1, CacheKey::new(0, b"h1".as_slice().into()), 16, false).unwrap();
+        assert!(pool.is_block_unmaterialized(b1));
+        assert!(!pool.is_block_unmaterialized(0));
+
+        pool.new_step_starts();
+        assert!(!pool.is_block_unmaterialized(b1));
+
+        pool.step_epoch = u32::MAX;
+        pool.cache(b2, CacheKey::new(0, b"h2".as_slice().into()), 16, false).unwrap();
+        assert!(pool.is_block_unmaterialized(b2));
+
+        pool.new_step_starts();
+        assert_eq!(pool.step_epoch, 1);
+        assert!(!pool.is_block_unmaterialized(b2));
+        assert!(!pool.is_block_unmaterialized(b1));
     }
 }

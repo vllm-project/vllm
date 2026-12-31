@@ -9,7 +9,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::block_pool::{BlockPool, CacheKey};
+use crate::block_pool::{BlockHash, BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
 use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
@@ -21,7 +21,7 @@ use crate::managers::{
 
 pub type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
 
-type MambaTipMap = FxHashMap<Box<[u8]>, Option<Box<[u8]>>>;
+type MambaTipMap = FxHashMap<BlockHash, Option<BlockHash>>;
 
 #[derive(Default)]
 struct MambaReqState {
@@ -35,8 +35,8 @@ struct MambaReqState {
     decode_resume_block_idx: Option<usize>,
     mid_block_states: FxHashSet<usize>,
     producer_partial_tail: Option<(u32, usize)>,
-    req_hit: Option<Box<[u8]>>,
-    req_tip: Option<(usize, Box<[u8]>)>,
+    req_hit: Option<BlockHash>,
+    req_tip: Option<(usize, BlockHash)>,
 }
 
 fn is_mamba_prefill_checkpoint_valid(
@@ -183,7 +183,7 @@ impl MambaManager {
         Some(idx)
     }
 
-    fn record_tip(state: &mut MambaReqState, num_tokens: usize, block_hash: Box<[u8]>) {
+    fn record_tip(state: &mut MambaReqState, num_tokens: usize, block_hash: BlockHash) {
         if num_tokens == 0 {
             return;
         }
@@ -226,7 +226,7 @@ impl MambaManager {
             return Ok(());
         };
         let hash_idx = coord.token_hash_index(num_cacheable_tokens);
-        let block_hash = ctx.block_hashes.extract_boxed(hash_idx)?;
+        let block_hash = ctx.block_hashes.extract(hash_idx)?;
         let cache_key = CacheKey::new(self.group_id, block_hash.clone());
         pool.cache_partial(source_bid, cache_key, num_cacheable_tokens)?;
         let state = self.requests.get_mut(&ctx.req_id).expect("request exists");
@@ -259,7 +259,7 @@ impl MambaManager {
             && let Some(bh) = ctx.block_hashes
         {
             let j_idx = j_tokens / hash_bs - 1;
-            (j_idx < ctx.hash_len).then(|| bh.extract_boxed(j_idx)).transpose()?
+            (j_idx < ctx.hash_len).then(|| bh.extract(j_idx)).transpose()?
         } else {
             None
         };
@@ -286,7 +286,7 @@ impl MambaManager {
                     self.tips.insert(tip_hash, None);
                 }
                 Some(_) => {
-                    let prev = self.tips.insert(hh.clone(), Some(Box::new([]))).flatten();
+                    let prev = self.tips.insert(hh.clone(), Some(BlockHash::new())).flatten();
                     self.tips.insert(tip_hash, Some(hh));
                     if let Some(prev_hash) = prev
                         && self.tips.remove(&prev_hash).flatten().is_some()
@@ -659,7 +659,7 @@ impl SingleTypeManager for MambaManager {
                 && num_hashed_tokens >= (idx + 1) * self.block_size
             {
                 let hash_idx = coord.group_hash_index(self.block_size, idx);
-                let block_hash = bh.extract_boxed(hash_idx)?;
+                let block_hash = bh.extract(hash_idx)?;
                 pool.cache(
                     block_id,
                     CacheKey::new(self.group_id, block_hash.clone()),
@@ -1027,7 +1027,7 @@ impl MambaManager {
         let offset = ckpt_pos - total_computed_tokens;
         if let Some(block_hashes) = block_hashes {
             let hash_idx = coord.token_hash_index(ckpt_pos);
-            let block_hash = block_hashes.extract_boxed(hash_idx)?;
+            let block_hash = block_hashes.extract(hash_idx)?;
             let cache_key = CacheKey::new(self.group_id, block_hash.clone());
             pool.cache_partial(block_id, cache_key, ckpt_pos)?;
             if let Some(state) = self.requests.get_mut(&req_id) {

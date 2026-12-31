@@ -525,7 +525,7 @@ where
                 continue;
             }
             let hash_idx = coord.group_hash_index(block_size, index);
-            let block_hash = block_hashes.extract_boxed(hash_idx)?;
+            let block_hash = block_hashes.extract(hash_idx)?;
             pool.cache(
                 block_id,
                 CacheKey::new(group_id, block_hash),
