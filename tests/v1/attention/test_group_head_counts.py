@@ -462,3 +462,49 @@ def test_flashinfer_cudagraph_support_ignores_model_heads(monkeypatch, spec_kv_h
     )
     support = backend.FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
     assert support == backend.AttentionCGSupport.UNIFORM_BATCH
+
+
+@pytest.mark.parametrize(
+    ("q_tp", "tp", "expected_output_heads"),
+    [
+        pytest.param(1, 1, 32, id="no-q-replication-ignores-smaller-num-output-heads"),
+        pytest.param(1, 2, 16, id="q-replication-honors-num-output-heads"),
+    ],
+)
+def test_attention_num_output_heads_gated_on_replicates_q(
+    monkeypatch, q_tp: int, tp: int, expected_output_heads: int
+):
+    """num_output_heads only shrinks the output tensor when Q is replicated."""
+    from vllm.config import ParallelGroup
+    from vllm.model_executor.layers.attention import attention as attn_module
+
+    backend = MagicMock()
+    backend.get_name.return_value = "FLASH_ATTN"
+    backend.supports_alibi_sqrt.return_value = False
+    backend.get_impl_cls.return_value = lambda *a, **kw: SimpleNamespace(
+        supports_quant_query_input=False
+    )
+
+    parallel_config = SimpleNamespace(
+        tensor_parallel_size=tp,
+        for_group=lambda g: SimpleNamespace(
+            tensor_parallel_size=q_tp if g == ParallelGroup.Q_PROJ else tp
+        ),
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.bfloat16, is_hybrid=False),
+        parallel_config=parallel_config,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(attn_module, "get_current_vllm_config", lambda: vllm_config)
+
+    layer = attn_module.Attention(
+        num_heads=32,
+        head_size=128,
+        scale=1.0,
+        num_kv_heads=8,
+        num_output_heads=16,
+        prefix="model.layers.0.self_attn.attn",
+        attn_backend=backend,
+    )
+    assert layer.num_output_heads == expected_output_heads
