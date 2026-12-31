@@ -52,7 +52,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     get_kv_cache_kind,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpecKind
 from vllm.v1.kv_offload.base import (
     Medium,
     OffloadingEvent,
@@ -226,18 +226,17 @@ def _as_window_blocks(
 def _continues_run(last: _OffloadEventMetadata, meta: _OffloadEventMetadata) -> bool:
     """Whether the event that ends with `last` can also describe `meta`.
 
-    Only for chunks of one block: a larger chunk is found by its last hash
-    alone, so it keeps an event of its own. State checkpoints and window blocks
-    carry no tokens and stay apart too.
+    A state checkpoint is valid at its own hash only, so it keeps an event of
+    its own. In any other event, each block has the same number of tokens, none
+    if the group is windowed.
     """
     return (
-        len(last.block_hashes) == len(meta.block_hashes) == 1
-        and meta.parent_block_hash == last.block_hashes[0]
-        and bool(last.token_ids and meta.token_ids)
-        and meta.block_size == last.block_size
-        and meta.group_idx == last.group_idx
-        and meta.lora_id == last.lora_id
-        and meta.lora_name == last.lora_name
+        meta.parent_block_hash == last.block_hashes[-1]
+        and meta.kv_cache_spec.kv_cache_spec_kind != KVCacheSpecKind.MAMBA
+        and len(meta.token_ids) * len(last.block_hashes)
+        == len(last.token_ids) * len(meta.block_hashes)
+        and (meta.group_idx, meta.block_size, meta.lora_id, meta.lora_name)
+        == (last.group_idx, last.block_size, last.lora_id, last.lora_name)
     )
 
 
@@ -788,7 +787,7 @@ class OffloadingEventsTracker:
             if meta is not None and event.removal_expected:
                 meta.active_residencies |= residency_bit
             if run and (meta is None or not _continues_run(run[-1], meta)):
-                yield self._stored_event(run, event, locality)
+                yield self._described_stored(run, event, locality)
                 run = []
             if meta is None:
                 if self.self_describing_enabled:
@@ -807,9 +806,9 @@ class OffloadingEventsTracker:
 
             run.append(meta)
         if run:
-            yield self._stored_event(run, event, locality)
+            yield self._described_stored(run, event, locality)
 
-    def _stored_event(
+    def _described_stored(
         self,
         run: list[_OffloadEventMetadata],
         event: OffloadingEvent,
@@ -839,7 +838,7 @@ class OffloadingEventsTracker:
             lora_id=first.lora_id,
             medium=_MEDIUM_TO_EVENT_STR[event.medium],
             lora_name=first.lora_name,
-            extra_keys=[keys for meta in run for keys in meta.extra_keys],
+            extra_keys=[extra_keys for meta in run for extra_keys in meta.extra_keys],
             group_idx=first.group_idx,
             kv_cache_spec_kind=first.kv_cache_spec.kv_cache_spec_kind,
             kv_cache_spec_sliding_window=(
