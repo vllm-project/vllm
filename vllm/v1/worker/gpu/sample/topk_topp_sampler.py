@@ -80,6 +80,13 @@ def _flashinfer_jit_unsupported_reason(capability: DeviceCapability) -> str | No
     return reason
 
 
+def _flashinfer_supports_compute_capability(capability: DeviceCapability) -> bool:
+    # The attention backend imports flashinfer at module scope.
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    return FlashInferBackend.supports_compute_capability(capability)
+
+
 def flashinfer_sampler_supported() -> bool:
     """Decide whether FlashInfer's top-p/top-k sampler can be used.
 
@@ -88,9 +95,6 @@ def flashinfer_sampler_supported() -> bool:
     unsupported, when the GPU has 16 or fewer SMs, or when FlashInfer cannot
     JIT-compile for the current GPU/CUDA toolchain. Raises `RuntimeError` if
     the user explicitly opted in via the env var but FlashInfer is unavailable.
-
-    Assumes flashinfer is installed, as guaranteed by `requirements/cuda.txt`;
-    otherwise importing the FlashInfer backend below raises `ImportError`.
 
     Note: callers must additionally ensure `logprobs_mode` doesn't require
     post-top-k/top-p logits/logprobs for any request whose logprobs will be
@@ -104,14 +108,13 @@ def flashinfer_sampler_supported() -> bool:
             "VLLM_USE_FLASHINFER_SAMPLER=0."
         )
         return False
-    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
     capability = current_platform.get_device_capability()
     assert capability is not None
     unsupported_reason: str | None = None
     if not has_flashinfer():
         unsupported_reason = "FlashInfer kernels are disabled"
-    elif not FlashInferBackend.supports_compute_capability(capability):
+    elif not _flashinfer_supports_compute_capability(capability):
         unsupported_reason = (
             f"unsupported compute capability {capability.as_version_str()}"
         )
