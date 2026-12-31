@@ -49,6 +49,7 @@ from vllm.model_executor.models.radio import RadioModel, radio_config_from_args
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import MultiModalDataItems
@@ -472,6 +473,34 @@ class RadioMBartPrefixDummyInputsBuilder(
 class RadioMBartPrefixMultiModalProcessor(
     BaseMultiModalProcessor[NemotronParseProcessingInfo]
 ):
+    def validate_preprocessed_item(
+        self,
+        modality: str,
+        item: MultiModalKwargsItem,
+        *,
+        placeholder_length: int,
+        metadata_only: bool,
+        allow_metadata_only: bool,
+    ) -> None:
+        super().validate_preprocessed_item(
+            modality,
+            item,
+            placeholder_length=placeholder_length,
+            metadata_only=metadata_only,
+            allow_metadata_only=allow_metadata_only,
+        )
+        # The model rejects an image carrying both pixel values and embeddings
+        # during encode; catch it before admission so the engine stays alive.
+        if (
+            modality == "image"
+            and not metadata_only
+            and "pixel_values" in item
+            and "image_embeds" in item
+        ):
+            raise ValueError(
+                "Cannot provide both pixel_values and image_embeds for one image"
+            )
+
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,

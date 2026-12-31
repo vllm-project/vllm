@@ -15,6 +15,12 @@ from vllm.model_executor.models.nemotron_parse3_5 import (
     RadioMBartPrefixMultiModalProcessor,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
+    MultiModalFieldElem,
+    MultiModalFlatField,
+    MultiModalKwargsItem,
+)
 from vllm.multimodal.processing import BaseProcessingInfo
 
 from ...utils import build_model_context
@@ -103,3 +109,73 @@ def test_causal_prefix_fields_config_handles_empty_cached_hf_inputs() -> None:
     fields = processor._get_mm_fields_config(BatchFeature(), {})
 
     assert getattr(fields["pixel_values"].field, "slices") == []  # noqa: B009
+
+
+def _parse_processor_without_model() -> RadioMBartPrefixMultiModalProcessor:
+    processor = RadioMBartPrefixMultiModalProcessor.__new__(
+        RadioMBartPrefixMultiModalProcessor
+    )
+    processor.info = SimpleNamespace(
+        get_hf_config=lambda: SimpleNamespace(encoder=SimpleNamespace(patch_size=16))
+    )
+    return processor
+
+
+def _parse_image_item(*, with_image_embeds: bool) -> MultiModalKwargsItem:
+    item = {
+        "pixel_values": MultiModalFieldElem(
+            data=torch.zeros(2, 3 * 16**2),
+            field=MultiModalFlatField(slices=[slice(0, 2)]),
+        ),
+        "image_sizes": MultiModalFieldElem(
+            data=torch.tensor([32, 16]),
+            field=MultiModalBatchedField(),
+        ),
+        "content_sizes": MultiModalFieldElem(
+            data=torch.tensor([32, 16]),
+            field=MultiModalBatchedField(),
+        ),
+    }
+    if with_image_embeds:
+        item["image_embeds"] = MultiModalFieldElem(
+            data=torch.zeros(1, 4, 8),
+            field=MultiModalBatchedField(),
+        )
+    return MultiModalKwargsItem(item)
+
+
+def test_validate_rejects_image_with_pixel_values_and_image_embeds() -> None:
+    processor = _parse_processor_without_model()
+
+    with pytest.raises(ValueError, match="pixel_values and image_embeds"):
+        processor.validate_preprocessed_item(
+            "image",
+            _parse_image_item(with_image_embeds=True),
+            placeholder_length=1,
+            metadata_only=False,
+            allow_metadata_only=False,
+        )
+
+
+def test_validate_accepts_image_with_pixel_values_only() -> None:
+    processor = _parse_processor_without_model()
+
+    processor.validate_preprocessed_item(
+        "image",
+        _parse_image_item(with_image_embeds=False),
+        placeholder_length=1,
+        metadata_only=False,
+        allow_metadata_only=False,
+    )
+
+
+def test_validate_metadata_only_item_skips_conflict_check() -> None:
+    processor = _parse_processor_without_model()
+
+    processor.validate_preprocessed_item(
+        "image",
+        _parse_image_item(with_image_embeds=True),
+        placeholder_length=1,
+        metadata_only=True,
+        allow_metadata_only=True,
+    )
