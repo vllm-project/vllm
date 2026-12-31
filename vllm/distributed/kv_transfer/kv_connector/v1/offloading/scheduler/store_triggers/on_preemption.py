@@ -34,7 +34,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     StoreTrigger,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -76,8 +76,8 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         self, req_status: RequestOffloadState, config_group_idx: int
     ) -> int | None:
         req = req_status.req
-        if req.is_finished() or req.request_id not in self._last_computed_tokens:
-            # Only a scheduled request can be spilled.
+        if req.is_finished() or req.status is RequestStatus.PREEMPTED:
+            # A preempted request gets new blocks before the next spill.
             return None
         if self._config.supports_handoff:
             # The spill ends at a recurrent state, which can be much earlier.
