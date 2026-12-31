@@ -1512,6 +1512,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         z = z.reshape(z.size(0), -1, self.head_v_dim)
         b = b.reshape(b.size(0), self.num_v_heads // self.tp_size)
         a = a.reshape(a.size(0), self.num_v_heads // self.tp_size)
+        # With one value head per key head, both gates can retain stride 2.
+        if b.stride(-1) != 1 or a.stride(-1) != 1:
+            b, a = b.contiguous(), a.contiguous()
 
         return query, key, value, z, b, a
 
