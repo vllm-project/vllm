@@ -126,22 +126,28 @@ class MooncakeTransfer:
         ranges: dict[int, tuple[int, torch.Tensor]] = {}
         for tensor in tensors:
             address, nbytes = self._source_range(tensor)
-            ranges.setdefault(address, (nbytes, tensor))
+            expected_nbytes, _ = ranges.setdefault(address, (nbytes, tensor))
+            if expected_nbytes != nbytes:
+                raise RuntimeError(
+                    "Mooncake EC source storage changed size within one batch"
+                )
 
         engine = self._ensure_engine()
         acquired: list[int] = []
         new_addresses: list[int] = []
         new_lengths: list[int] = []
         with self._registration_lock:
+            for address, (nbytes, _) in ranges.items():
+                entry = self._source_registrations.get(address)
+                if entry is not None and entry.nbytes != nbytes:
+                    raise RuntimeError(
+                        "Mooncake EC source storage changed size while registered"
+                    )
             for address, (nbytes, tensor) in ranges.items():
                 if self._is_within_registered_region(address, nbytes):
                     continue
                 entry = self._source_registrations.get(address)
                 if entry is not None:
-                    if entry.nbytes != nbytes:
-                        raise RuntimeError(
-                            "Mooncake EC source storage changed size while registered"
-                        )
                     entry.users += 1
                     acquired.append(address)
                     continue
@@ -157,10 +163,9 @@ class MooncakeTransfer:
                 ret = engine.batch_register_memory(new_addresses, new_lengths)
                 if ret != 0:
                     for address in acquired:
-                        entry = self._source_registrations[address]
-                        entry.users -= 1
-                        if entry.users == 0:
-                            del self._source_registrations[address]
+                        self._source_registrations[address].users -= 1
+                    for address in new_addresses:
+                        del self._source_registrations[address]
                     raise RuntimeError("Mooncake EC source registration failed")
         return acquired
 

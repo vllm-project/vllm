@@ -447,6 +447,7 @@ def test_model_config_hash_ignores_renderer_and_quantization_validation():
     base_hash = key(dtype="float16")
     assert key(dtype="float16", renderer_num_workers=4) == base_hash
     assert key(dtype="float16", allow_deprecated_quantization=True) == base_hash
+    assert key(dtype="float16", allow_long_max_model_len=True) == base_hash
     assert key(dtype="float32") != base_hash
 
 
