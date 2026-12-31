@@ -1324,6 +1324,7 @@ class TieringOffloadingManager(OffloadingManager):
         # Internal housekeeping; prepare_load records the request access.
         self.primary_tier.prepare_read(to_pin, state.req_context)
         state.commit_pins.update(to_pin)
+        self._metrics.on_plan_pinned(to_pin)
 
     def _unpin(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Release the plan's commit pins on `keys`; a load's own pins are
@@ -1333,6 +1334,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
         state.pending_commit = None
         state.commit_pins.difference_update(to_release)
+        self._metrics.on_plan_unpinned(to_release)
         # Drops the one reference `_pin_hits`'s prepare_read took per key.
         self.primary_tier.complete_load(to_release, state.req_context)
 
@@ -2471,6 +2473,7 @@ class TieringOffloadingManager(OffloadingManager):
         for state in self._req_state.values():
             state.plan_sources.clear()
             state.pending_commit = None
+            self._metrics.on_plan_unpinned(state.commit_pins)
             state.commit_pins.clear()
             state.restart_promotion_attempts()
         self._promotion_failed_requests.clear()
