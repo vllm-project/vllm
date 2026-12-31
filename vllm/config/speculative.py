@@ -12,7 +12,12 @@ from pydantic import Field, SkipValidation, field_validator, model_validator
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
-from vllm.config.kernel import MoEBackend, validate_moe_backend
+from vllm.config.kernel import (
+    FLASHINFER_MOE_EP_BACKENDS,
+    PASSTHROUGH_ALL2ALL_BACKEND,
+    MoEBackend,
+    validate_moe_backend,
+)
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
@@ -108,6 +113,7 @@ MTPModelTypes = Literal[
     "inkling_mtp",
     "glm5_next_mtp",
     "mistral5_mtp",
+    "glm_loop_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
@@ -872,6 +878,24 @@ class SpeculativeConfig:
             ):
                 hf_config.dspark_target_layer_ids = hf_config.target_layer_ids
             return hf_config
+        if hf_config.model_type in ("glm_loop", "glm_loop_text"):
+            text_config = copy.deepcopy(hf_config.get_text_config())
+            n_predict = text_config.num_nextn_predict_layers
+            if n_predict < 1:
+                raise ValueError("GLM Loop MTP requires num_nextn_predict_layers > 0")
+            text_config.num_hidden_layers = (
+                text_config.loop_prelude_layers
+                + text_config.loop_layers
+                + text_config.loop_coda_layers
+            )
+            quantization_config = getattr(hf_config, "quantization_config", None)
+            if quantization_config is not None:
+                text_config.quantization_config = copy.deepcopy(quantization_config)
+            text_config.model_type = "glm_loop_mtp"
+            text_config.update(
+                {"n_predict": n_predict, "architectures": ["GlmLoopMTPModel"]}
+            )
+            return text_config
         if initial_architecture == "RadioMBartPrefixForCausalLM" and getattr(
             getattr(hf_config, "decoder", None), "causal_vision_prefix", False
         ):
@@ -2031,14 +2055,36 @@ class SpeculativeConfig:
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
         """Overlay this config's draft overrides onto a target VllmConfig.
 
-        Only non-None model overrides are applied. Draft EPLB settings are
-        applied separately, including the draft-specific redundant-expert count
-        from eplb_config.
+        Only non-None model overrides are applied. A draft that leaves the
+        target's self-dispatching MoE backend gets the all-gather/reduce-scatter
+        all2all instead of `passthrough`. Draft EPLB settings are applied
+        separately, including the draft-specific redundant-expert count from
+        eplb_config.
         """
+        overrides: dict[str, Any] = {}
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
             if (value := getattr(self, src)) is not None:
-                sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
-                vllm_config = replace(vllm_config, **{config_name: sub_config})
+                overrides[config_name] = replace(
+                    getattr(vllm_config, config_name), **{dst: value}
+                )
+        # Per-layer KV cache dtypes index target layers, not draft layers.
+        if vllm_config.cache_config.kv_cache_dtype_per_layer:
+            overrides["cache_config"] = replace(
+                overrides.get("cache_config", vllm_config.cache_config),
+                kv_cache_dtype_per_layer={},
+            )
+        if (
+            self.moe_backend is not None
+            and self.moe_backend not in FLASHINFER_MOE_EP_BACKENDS
+            and vllm_config.parallel_config.all2all_backend
+            == PASSTHROUGH_ALL2ALL_BACKEND
+        ):
+            # A copy, as replace() would rerun DP port selection.
+            parallel_config = copy.copy(vllm_config.parallel_config)
+            parallel_config.all2all_backend = "allgather_reducescatter"
+            overrides["parallel_config"] = parallel_config
+        if overrides:
+            vllm_config = replace(vllm_config, **overrides)
         return self.apply_draft_eplb_overrides(vllm_config)
 
     @field_validator("moe_backend")

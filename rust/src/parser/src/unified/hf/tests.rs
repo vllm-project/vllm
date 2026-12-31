@@ -8,6 +8,7 @@
 //! dict re-expressed as aggregated unified parser events (`thinking` becomes
 //! `reasoning`).
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -785,10 +786,7 @@ fn malformed_tool_arguments_fail_the_parser() {
     let template = compile(gemma4_template());
     let error =
         parse_events(&template, &[], "", &["<|tool_call>call:f{a:}<tool_call|>"]).unwrap_err();
-    assert!(
-        matches!(error, UnifiedParserError::ParsingFailed { .. }),
-        "{error:?}"
-    );
+    assert_matches!(error, UnifiedParserError::ParsingFailed { .. }, "{error:?}");
 }
 
 #[test]

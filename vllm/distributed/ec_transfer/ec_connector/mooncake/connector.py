@@ -28,6 +28,9 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.async_loading import (
+        ECAsyncLoadScheduler,
+    )
     from vllm.distributed.ec_transfer.ec_connector.metrics import (
         ECConnectorPromMetrics,
         ECConnectorStats,
@@ -102,6 +105,10 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         self._scheduler.on_new_request(request)
 
+    def on_streaming_inputs_added(self, request: Request, start_index: int) -> None:
+        assert self._scheduler is not None
+        self._scheduler.on_new_request(request, start_index)
+
     def ensure_cache_available(
         self, request: Request, num_computed_tokens: int
     ) -> bool:
@@ -111,6 +118,10 @@ class ECMooncakeConnector(ECConnectorBase):
     def update_state_after_alloc(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
         self._scheduler.update_state_after_alloc(request, index)
+
+    def get_async_load_scheduler(self) -> ECAsyncLoadScheduler | None:
+        assert self._scheduler is not None
+        return self._scheduler.get_async_load_scheduler()
 
     def take_evictable_items(self) -> list[str]:
         assert self._scheduler is not None
