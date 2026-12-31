@@ -359,14 +359,14 @@ kv_hints = KvHintsEnvelope(
 
 ### When to send the hints
 
-A `cpu.retain` on every request gains nothing over sending no hints, unless a `cpu.invalidate` or `cpu.release` ends the leases of finished sessions. Retained chunks are evicted after all others, and in the usual order among themselves. A chunk joins its lease only when its request finishes, so the new chunks of a running request are even evicted before the leased ones. The gain comes from telling the tier which sessions are over:
+A `cpu.retain` on every request gains little over sending no hints, and a large tier can even lose hits, unless a `cpu.invalidate` or `cpu.release` ends the leases of finished sessions. Retained chunks are evicted after all others, and in the usual order among themselves. A chunk joins its lease only when its request finishes, so a tier full of leased chunks evicts the new chunks of running requests first. Most of the gain comes from telling the tier which sessions are over:
 
 - Send `cpu.retain` with every turn of a session, under the session's `lease_id`.
 - Send `cpu.invalidate` with that `lease_id` once the session has ended or has compacted its context. You often know that only from its last response, so any later request can carry it. With data parallelism, it has to be a request to the engine that served the session, because each engine has its own leases.
 - Put the `cpu.invalidate` first in the envelope. It cancels an earlier `cpu.retain` of the same lease, which matters for the first request after a compaction.
 - The tier applies a `cpu.invalidate` when its request arrives, before it looks up the prompt of that request. A prefix that both sessions share is dropped too, unless another live lease retains it.
 - Only the CPU copies are dropped. Copies in secondary tiers are kept, so a session that comes back after all can be loaded from there. They are best effort: a store to a secondary tier can fail or be skipped. If there is no secondary tier and the session may come back, send `cpu.release`, and its chunks stay until a store needs the space.
-- If you cannot tell when a session ends, send `cpu.retain` only with follow-up turns. The gain is smaller.
+- If you cannot tell when a session ends, send `cpu.retain` only with follow-up turns. The gain is smaller, and there is none once the tier is large.
 - Set `ttl_s` longer than the wait for the next turn.
 
 ### Retaining a session across a tool call
