@@ -4195,7 +4195,8 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         assert scheduler.has_requests()
         # All 4 primary chunks are held for the flushed stores, so promoting
         # from the secondary tier cannot allocate a primary slot yet.
-        assert not manager.commit_hits([key], [4], ctx)
+        refusal = NoSpace(3, 0) if promotes else None
+        assert manager.commit_hits([key], [4], ctx) == refusal
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
@@ -4203,8 +4204,8 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         _report_jobs(scheduler, output, flushed)
 
         assert not scheduler.has_requests()
-        promoted = bool(manager.commit_hits([key], [4], ctx))
-        assert promoted is promotes
+        committed = manager.commit_hits([key], [4], ctx)
+        assert isinstance(committed, CommittedHits) is promotes
         manager.on_request_finished(ctx)
     finally:
         scheduler.shutdown()
@@ -4237,10 +4238,10 @@ def test_cache_reset_quarantines_fatal_chunks_from_promotions(
         _report_jobs(scheduler, scheduler.schedule(), flushed)
 
         assert not scheduler.has_requests()
-        assert not manager.commit_hits([key], [4], ctx)
+        assert manager.commit_hits([key], [4], ctx) == NoSpace(3, 0)
         assert scheduler.reset_prefix_cache(reset_connector=True)
         assert not scheduler.has_requests()
-        assert not manager.commit_hits([key], [4], ctx)
+        assert manager.commit_hits([key], [4], ctx) == NoSpace(3, 0)
         manager.on_request_finished(ctx)
     finally:
         scheduler.shutdown()

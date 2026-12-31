@@ -1305,11 +1305,11 @@ class TieringOffloadingManager(OffloadingManager):
     def _refuse_for_space(
         self, req_id: str, position_of: Mapping[OffloadKey, int]
     ) -> NoSpace:
-        """Release the request's plan, count the slots its keys lack and find
-        the first key that has no space.
+        """Release the request's plan and find its first key that has no space.
 
         Any load that reaches that key also reads the ones before it, so it
-        does not fit either. Without a key to promote, a load always fits.
+        does not fit either. Without a key to promote, a load always fits. If
+        each key needs a slot of its own, the free slots limit the next load.
         """
         self._release_plan(req_id)
         others = self._pending_evictable_residents()
@@ -1318,6 +1318,7 @@ class TieringOffloadingManager(OffloadingManager):
             - len(self._unallocated_promotion_keys)
             - len(others)
         )
+        num_needed = 0
         promotes = False
         only_new_promotions = True
         first_without_space = None
@@ -1329,12 +1330,12 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 takes_slot = evictable and key not in others
             only_new_promotions &= evictable is None and takes_slot
-            num_free -= takes_slot
-            if first_without_space is None and promotes and num_free < 0:
+            num_needed += takes_slot
+            if first_without_space is None and promotes and num_needed > num_free:
                 first_without_space = key
         return NoSpace(
             max_position=position_of[first_without_space or key] - 1,
-            num_missing_slots=-num_free if only_new_promotions else None,
+            max_num_keys=num_free if only_new_promotions else None,
         )
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:

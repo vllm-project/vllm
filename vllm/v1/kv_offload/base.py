@@ -11,7 +11,6 @@ from typing import (
     Any,
     ClassVar,
     Generic,
-    Literal,
     NamedTuple,
     NewType,
     Protocol,
@@ -209,16 +208,14 @@ class CommittedHits(NamedTuple):
 
 class NoSpace(NamedTuple):
     """A set that OffloadingManager.commit_hits() refused because it does not
-    fit. False, as nothing is committed."""
+    fit. Nothing is committed."""
 
-    # No load that ends past this token position fits.
+    # No shorter load that ends past this token position fits now.
     max_position: int
-    # How many slots the set lacks, if each of its keys has to be promoted. None
-    # otherwise, as a smaller set may then need just as many.
-    num_missing_slots: int | None
-
-    def __bool__(self) -> Literal[False]:
-        return False
+    # A hint: try at most this many keys next. None if the manager cannot tell.
+    # A shorter load can read earlier window keys that another request already
+    # pins, and those need no space.
+    max_num_keys: int | None
 
 
 class LoadStoreSpec:

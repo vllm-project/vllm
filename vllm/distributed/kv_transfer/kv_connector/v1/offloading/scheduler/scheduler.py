@@ -65,6 +65,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     CompletedTransfer,
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -1697,10 +1698,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if not self.config.supports_partial_tail:
                 groups = self.config.kv_group_configs
                 end = round_down(end, min(group.tokens_per_chunk for group in groups))
-            if result.num_missing_slots is not None:
-                # The windows below that chunk need slots too, one for each key.
-                max_num_keys = len(batch.keys) - result.num_missing_slots
-                end = self._largest_load_of(req_status, end, max_num_keys)
+            if result.max_num_keys is not None:
+                # The windows below that chunk need space too.
+                end = self._largest_load_of(req_status, end, result.max_num_keys)
             max_num_new_tokens = end - start
 
     def _recommit_pending_plan(
@@ -1716,11 +1716,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         committed = self.manager.commit_hits(
             plan.keys, plan.positions, req_status.make_req_context()
         )
-        self._set_load_sources(req_status, dict(committed.sources) if committed else {})
-        if not committed or committed.readable:
-            req_status.committed_plan = None
-            return False
-        return True
+        if isinstance(committed, CommittedHits):
+            self._set_load_sources(req_status, dict(committed.sources))
+            if not committed.readable:
+                return True
+        else:
+            self._set_load_sources(req_status, {})
+        req_status.committed_plan = None
+        return False
 
     def _commit_load(
         self,
@@ -1745,7 +1748,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         committed = self.manager.commit_hits(
             keys, positions, req_status.make_req_context()
         )
-        if not committed:
+        if not isinstance(committed, CommittedHits):
             logger.debug(
                 "Offloading manager refused to commit %d keys for %s: %s",
                 len(keys),
@@ -2150,7 +2153,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # load below takes over the pins.
             self._report_request_keys(req_status)
             committed = self.manager.commit_hits(keys_to_load, positions, req_context)
-            assert committed
+            assert isinstance(committed, CommittedHits)
             self._set_load_sources(req_status, dict(committed.sources))
         src_spec = self.manager.prepare_load(keys_to_load, positions, req_context)
         dst_spec = GPULoadStoreSpec(

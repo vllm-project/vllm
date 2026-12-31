@@ -925,8 +925,8 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     assert prefix_lookup() == pending
     # The primary takes two chunks: the whole prompt is refused, and its
     # prefix commits and issues the single PD fetch.
-    assert tiering.commit_hits(prompt, [16, 32, 48], ctx) == NoSpace(47, 1)
-    assert tiering.commit_hits(prompt[:2], [16, 32], ctx)
+    assert tiering.commit_hits(prompt, [16, 32, 48], ctx) == NoSpace(47, 2)
+    assert tiering.commit_hits(prompt[:2], [16, 32], ctx).sources
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
@@ -937,7 +937,7 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     primary.complete_write([filler], {}, other, success=False)
     assert primary._get_num_free_chunks() == 1
     assert prefix_lookup() == [*pending[:2], LookupResult.MISS]
-    assert tiering.commit_hits(prompt[:2], [16, 32], ctx)
+    assert tiering.commit_hits(prompt[:2], [16, 32], ctx).sources
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
