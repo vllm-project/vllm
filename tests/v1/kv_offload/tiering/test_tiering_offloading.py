@@ -1649,8 +1649,11 @@ class TestTieringOffloadingManager:
         with patch.object(
             self.secondary_tier1, "lookup", wraps=self.secondary_tier1.lookup
         ) as lookup:
-            assert self.manager.commit_hits(keys, positions_for(keys), _CTX) is None
-            lookup.assert_not_called()
+            for _ in range(2):
+                assert self.manager.commit_hits(keys, positions_for(keys), _CTX) is None
+            # One batched lookup tells that the set needs a promotion, which
+            # counts the request.
+            lookup.assert_called_once()
         assert not self.manager._pending_load_submissions
         fitting = keys[:5] + keys[:1]
         assert (
@@ -1772,6 +1775,54 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(first, [16, 32, 48], _CTX) is not None
         assert self.manager.commit_hits(second, [16, 32, 48], other) is None
         assert self.manager.commit_hits(second[:2], [16, 32], other) is not None
+
+    def test_request_without_promotion_space_counts_once(self, manager_setup):
+        """A request whose promotions have no space counts once, however often it
+        asks and also if admitted ones lose their space later. One that only waits
+        on another request's promotions does not count."""
+        failed_requests = TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS
+
+        def take_counters() -> tuple[float, float]:
+            """Requests without space and admitted promotions that lost theirs."""
+            stats = self.manager.get_stats()
+            values = {} if stats is None else flatten_stats(stats)
+            return (
+                values.get(f"{failed_requests}:{('no_space',)}", 0),
+                values.get(TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES, 0),
+            )
+
+        resident, secondary = to_keys(range(3)), to_keys(range(3, 9))
+        absent = to_keys([20])
+        late, waiting = ReqContext(req_id="late"), ReqContext(req_id="waiting")
+        for ctx in (_CTX, late, waiting):
+            self._start_request(ctx)
+        self._write_primary(resident, waiting)
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
+
+        # The primary has 5 slots, so six promotions never fit.
+        positions = positions_for(secondary)
+        assert self.manager.commit_hits(secondary, positions, _CTX) is None
+        assert self.manager.commit_hits(secondary, positions, _CTX) is None
+        assert self.manager.commit_hits(secondary[:3], positions[:3], _CTX) is not None
+        # The three queued promotions leave space for two more.
+        assert self.manager.commit_hits(secondary[3:], positions[3:], late) is None
+        # Neither a set that fits nor one that never does needs its own promotion,
+        # also if no tier has one of its keys.
+        for plan in (
+            secondary[:2] + resident,
+            secondary[:3] + resident,
+            secondary[:3] + resident + absent,
+        ):
+            assert self.manager.commit_hits(plan, positions_for(plan), waiting) is None
+        assert take_counters() == (2, 0)
+
+        # Writes take the slots that _CTX's promotions were admitted for.
+        writes = to_keys(range(9, 14))
+        assert self.primary_tier.prepare_write(writes, {}, waiting) is not None
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert take_counters() == (0, 1)
 
     def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
         """A refused re-commit drops the promotions the plan queued, so their
@@ -5969,6 +6020,55 @@ def test_live_commit_closes_hints_even_when_the_retry_does_not_fit():
     mgr.on_new_request(live)
     assert mgr.commit_hits(to_keys([5, 6]), [16, 32], live) is None
     assert mgr._prefetch_jobs == {}
+
+
+def _take_failed_requests(mgr):
+    stats = mgr.get_stats()
+    assert stats is not None
+    return stats.data["data"].get(
+        TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS, {}
+    )
+
+
+def test_hint_without_space_adds_no_failed_request():
+    """A request that gets its space by closing a hint has no failed promotion,
+    and a hint without space leaves the count to the request it precedes."""
+    mgr, sec = _make_hint_tiering(4)
+    sec.lookup_result = LookupResult.HIT
+    mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    live = ReqContext("live")
+    mgr.on_new_request(live)
+    assert mgr.commit_hits(to_keys([3, 4, 5]), [16, 32, 48], live) is not None
+    assert mgr._prefetch_jobs == {}
+
+    # One chunk is left: neither two keys nor more than the tier holds fit.
+    for hint in (to_keys([6, 7]), to_keys(range(6, 11))):
+        mgr.prefetch(hint, positions_for(hint), _prefetch_ctx())
+        mgr.on_schedule_end(_PREFETCH_STEP)
+        assert mgr._prefetch_jobs == {}
+    assert _take_failed_requests(mgr) == {}
+
+    other = ReqContext("other")
+    mgr.on_new_request(other)
+    assert mgr.commit_hits(to_keys([6, 7]), [16, 32], other) is None
+    assert _take_failed_requests(mgr) == {("no_space",): 1}
+
+
+def test_failed_hint_transfer_adds_no_failed_request():
+    mgr, sec = _make_hint_tiering(2)
+    sec.lookup_result = LookupResult.HIT
+    mgr.prefetch(to_keys([1]), [16], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    (job,) = sec.submitted_loads
+    assert job.materialize()
+    sec.finished_jobs.append(JobResult(job_id=job.job_id, success=False))
+
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    assert mgr._prefetch_jobs == {}
+    assert _take_failed_requests(mgr) == {}
 
 
 def test_live_commit_keeps_hints_when_an_invalidated_chunk_blocks_promotion():

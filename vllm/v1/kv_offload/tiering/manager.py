@@ -491,9 +491,6 @@ class _SecondaryTierFacingParent(ParentManager):
             keys, {}, req_context, self._origin_idx, kind=JobKind.SERVE, promote=promote
         )
 
-    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        return self._m._is_landing(key, req_context)
-
     def on_request_finished(self, req_context: ReqContext) -> None:
         return self._m.on_request_finished(
             req_context, exclude_tier_idx=self._origin_idx
@@ -712,6 +709,8 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             stalled_since = None
             try:
+                if self._tier_poll_stop.is_set():
+                    return
                 self.poll_tiers()
                 failing_since = None
                 failures = 0
@@ -1275,6 +1274,12 @@ class TieringOffloadingManager(OffloadingManager):
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
         if not wanted or len(wanted) > self.primary_tier._num_chunks:
+            if not self._metrics.has_promotion_without_space(req_context) and any(
+                source_tier is not None
+                for _, _, source_tier in self._locate(list(wanted), req_context)
+            ):
+                # The set needs a promotion of its own, besides any it waits on.
+                self._metrics.on_promotion_without_space(req_context)
             self._release_plan(req_id)
             return None
         for key in [k for k in state.plan_sources if k not in wanted]:
@@ -1407,7 +1412,7 @@ class TieringOffloadingManager(OffloadingManager):
                 positions=tuple(positions),
                 retry_deadline=time.monotonic() + _PREFETCH_RETRY_TIMEOUT_S,
             )
-            self._metrics.on_prefetch_hint_accepted()
+            self._metrics.on_prefetch_hint_accepted(job_context)
         except BaseException:
             self._prefetch_jobs.pop(job_context.req_id, None)
             try:
@@ -1579,7 +1584,7 @@ class TieringOffloadingManager(OffloadingManager):
             # Primary tier is full
             if state is not None:
                 self._unpin(state, list(state.commit_pins))
-            self._metrics.on_promotion_allocation_failure()
+            self._metrics.on_promotion_allocation_failure(req_context)
             return None
 
         store_spec = primary_write_result.store_spec
@@ -1626,15 +1631,6 @@ class TieringOffloadingManager(OffloadingManager):
             return False
         self._queue_promotion(tier_idx, key, position, req_context)
         return True
-
-    def _is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        """Whether `key` is queued or being promoted, or written into the
-        primary, so it lands without another claim."""
-        return (
-            key in self._inflight_promotion_keys
-            or self.primary_tier.lookup([key], req_context)[0]
-            is LookupResult.HIT_PENDING
-        )
 
     def _promotion_cannot_hit(self, key: OffloadKey) -> bool:
         """An invalidated chunk stays in primary until its transfers finish
@@ -1705,11 +1701,14 @@ class TieringOffloadingManager(OffloadingManager):
         is non-empty."""
         if self._promotion_blocked_without_capacity(state.req_context.req_id, keys):
             return False
-        unallocated = len(self._unallocated_promotion_keys)
-        return (
-            len(keys) + num_pending_residents + unallocated
-            <= self.primary_tier.get_num_available_chunks()
+        num_needed = (
+            len(keys) + num_pending_residents + len(self._unallocated_promotion_keys)
         )
+        has_space = num_needed <= self.primary_tier.get_num_available_chunks()
+        if keys and not has_space and not self._prefetch_jobs:
+            # While hint jobs are open, the caller closes them and asks again.
+            self._metrics.on_promotion_without_space(state.req_context)
+        return has_space
 
     def _queue_promotion(
         self,
@@ -1953,6 +1952,7 @@ class TieringOffloadingManager(OffloadingManager):
                     )
                 if popped is not None:
                     self._metrics.on_job_unregistered(popped)
+                    self._metrics.on_promotion_transfer_failure(job_metadata)
                     self._maybe_update_plan_sources(popped, job_metadata.requested_keys)
                 # Drop this batch: its keys are no longer in flight, so the
                 # request reports them missing and recomputes instead of

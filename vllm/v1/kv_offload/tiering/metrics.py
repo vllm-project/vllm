@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 TierLabel = tuple[str]
 PRIMARY_TIER_LABEL: TierLabel = ("0:primary",)
 
+# Why a request's promotion failed.
+NO_SPACE = "no_space"
+TRANSFER_ERROR = "transfer_error"
+
 
 class _JobMetadataLike(Protocol):
     @property
@@ -42,6 +46,10 @@ class _RequestMetricsState:
     observed_lookups: dict[TierLabel, dict[OffloadKey, float | None]] | None = field(
         default_factory=dict
     )
+    # The reasons that PROMOTION_FAILED_REQUESTS has counted the request for.
+    promotion_failures: set[str] = field(default_factory=set)
+    # A prefetch hint's job, which is not a request.
+    is_prefetch_hint: bool = False
 
 
 @dataclass(slots=True)
@@ -78,7 +86,8 @@ class TieringMetricsTracker:
     def on_new_request(self, req_context: ReqContext) -> None:
         self._request_states[req_context.req_id] = _RequestMetricsState()
 
-    def on_prefetch_hint_accepted(self) -> None:
+    def on_prefetch_hint_accepted(self, req_context: ReqContext) -> None:
+        self._request_states[req_context.req_id].is_prefetch_hint = True
         self._stats.increase_counter(
             CPUOffloadingMetrics.HINT_ACTIONS,
             labelvalues=(PREFETCH_ACTION_TYPE, OUTCOME_APPLIED),
@@ -186,6 +195,9 @@ class TieringMetricsTracker:
             assert state.active_cascade_count > 0
             state.active_cascade_count -= 1
 
+        if transfer_job.is_promotion and not result.success:
+            self.on_promotion_transfer_failure(transfer_job)
+
         if not transfer_job.is_materialized():
             # Job not materialized. No further stats to update
             return
@@ -217,9 +229,42 @@ class TieringMetricsTracker:
             self.tier_label(tier_idx),
         )
 
-    def on_promotion_allocation_failure(self) -> None:
+    def has_promotion_without_space(self, req_context: ReqContext) -> bool:
+        """Whether `on_promotion_without_space` has counted the request."""
+        state = self._request_states.get(req_context.req_id)
+        return state is not None and NO_SPACE in state.promotion_failures
+
+    def on_promotion_without_space(self, req_context: ReqContext) -> None:
+        """Count a request whose promotion found no space in the primary tier."""
+        self._count_promotion_failure(req_context, NO_SPACE)
+
+    def on_promotion_allocation_failure(self, req_context: ReqContext) -> None:
+        """Count an admitted promotion that lost its space."""
         self._stats.increase_counter(
             TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES
+        )
+        self.on_promotion_without_space(req_context)
+
+    def on_promotion_transfer_failure(self, transfer_job: TieringTransferJob) -> None:
+        """Count a promotion that failed, unless it was cancelled or had no
+        space, which counted already."""
+        if transfer_job.is_materialized() or transfer_job.is_pending_alloc:
+            self._count_promotion_failure(transfer_job.req_context, TRANSFER_ERROR)
+
+    def _count_promotion_failure(self, req_context: ReqContext, reason: str) -> None:
+        """Count the request once per reason. A caller may ask again for fewer
+        keys, or on a later step. A request that is over no longer counts. A
+        hint never does: the request it precedes counts itself."""
+        state = self._request_states.get(req_context.req_id)
+        if (
+            state is None
+            or state.is_prefetch_hint
+            or reason in state.promotion_failures
+        ):
+            return
+        state.promotion_failures.add(reason)
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS, labelvalues=(reason,)
         )
 
     def on_promotion_allocated(self, tier_idx: int, chunk_count: int) -> None:

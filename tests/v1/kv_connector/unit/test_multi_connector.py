@@ -1132,7 +1132,7 @@ def test_cpu_offload_hybrid_window_ids_shortened_prefix(
 
 @pytest.mark.cpu_test
 def test_cpu_offload_hybrid_misaligned_mamba_not_advertised():
-    """SWA shortening a 3-group hit off Mamba's grid must not advertise Mamba."""
+    """A hit that SWA ends inside a Mamba chunk falls back to the previous state."""
     cache = _range_cache("swa", num_blocks=64)
     full = AttentionSpec(
         block_size=32, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
@@ -1150,13 +1150,14 @@ def test_cpu_offload_hybrid_misaligned_mamba_not_advertised():
         request = create_request(num_tokens=128)
         keys = (
             [make_offload_key(request.block_hashes[i], 0) for i in (1, 3, 5)]
-            + [make_offload_key(request.block_hashes[i], 1) for i in (3, 4)]
-            + [make_offload_key(request.block_hashes[5], 2)]
+            + [make_offload_key(request.block_hashes[i], 1) for i in (2, 3, 4)]
+            + [make_offload_key(request.block_hashes[i], 2) for i in (3, 5)]
         )
-        _seed_offload_keys(manager, keys, [32, 64, 96, 64, 80, 96])
+        _seed_offload_keys(manager, keys, [32, 64, 96, 48, 64, 80, 64, 96])
         cpu.on_new_request(request)
-        assert cpu.get_num_new_matched_tokens(request, 0) == (80, True)
-        assert cpu.get_loadable_window_group_ids(request, 80) == (1,)
+        assert cpu.get_num_new_matched_tokens(request, 0) == (64, True)
+        assert cpu.get_loadable_window_group_ids(request, 64) == (1, 2)
+        assert 2 not in cpu.get_loadable_window_group_ids(request, 48)
 
 
 @pytest.mark.cpu_test
