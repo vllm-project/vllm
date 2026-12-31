@@ -197,9 +197,26 @@ def _matches_prefix(module: str, forbidden_prefixes: tuple[str, ...]) -> bool:
     )
 
 
+def _resolve_import_from(
+    module: str | None,
+    level: int,
+    package: str,
+) -> str | None:
+    if level == 0:
+        return module
+    if not package:
+        return None
+    parts = package.split(".")
+    if level > len(parts):
+        return None
+    base = ".".join(parts[: len(parts) - level + 1])
+    return f"{base}.{module}" if module else base
+
+
 def _find_forbidden_imports(
     tree: ast.AST,
     forbidden_prefixes: tuple[str, ...],
+    package: str = "",
 ) -> list[tuple[int, str]]:
     """Return `(lineno, imported_name)` pairs matching forbidden module prefixes."""
     violations: list[tuple[int, str]] = []
@@ -208,14 +225,17 @@ def _find_forbidden_imports(
             for alias in node.names:
                 if _matches_prefix(alias.name, forbidden_prefixes):
                     violations.append((node.lineno, alias.name))
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if _matches_prefix(node.module, forbidden_prefixes):
-                violations.append((node.lineno, node.module))
+        elif isinstance(node, ast.ImportFrom):
+            resolved = _resolve_import_from(node.module, node.level, package)
+            if not resolved:
+                continue
+            if _matches_prefix(resolved, forbidden_prefixes):
+                violations.append((node.lineno, resolved))
                 continue
             for alias in node.names:
                 if alias.name == "*":
                     continue
-                full_name = f"{node.module}.{alias.name}"
+                full_name = f"{resolved}.{alias.name}"
                 if _matches_prefix(full_name, forbidden_prefixes):
                     violations.append((node.lineno, full_name))
     return violations
@@ -227,9 +247,12 @@ def test_kv_offload_does_not_import_forbidden_modules():
     repo_root = _KV_OFFLOAD_ROOT.parents[2]
     violations: list[str] = []
     for path in py_files:
+        rel_path = path.relative_to(repo_root)
+        package = ".".join(rel_path.parent.parts)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for lineno, name in _find_forbidden_imports(tree, _FORBIDDEN_IMPORT_PREFIXES):
-            rel_path = path.relative_to(repo_root)
+        for lineno, name in _find_forbidden_imports(
+            tree, _FORBIDDEN_IMPORT_PREFIXES, package=package
+        ):
             violations.append(f"{rel_path}:{lineno}: {name}")
     assert not violations, "Forbidden imports in vllm/v1/kv_offload:\n" + "\n".join(
         violations
@@ -237,24 +260,63 @@ def test_kv_offload_does_not_import_forbidden_modules():
 
 
 @pytest.mark.parametrize(
-    ("source", "expected"),
+    ("source", "package", "expected"),
     [
-        ("from vllm.v1 import core", [(1, "vllm.v1.core")]),
+        ("from vllm.v1 import core", "vllm.v1.kv_offload", [(1, "vllm.v1.core")]),
         (
             "from vllm.v1.core.kv_cache_utils import get_none_hash_seed",
+            "vllm.v1.kv_offload",
             [(1, "vllm.v1.core.kv_cache_utils")],
         ),
-        ("import vllm.config", [(1, "vllm.config")]),
-        ("from vllm.v1 import core as c, kv_offload", [(1, "vllm.v1.core")]),
-        ("from vllm.v1 import kv_offload", []),
-        ("from vllm.v1 import *", []),
-        ("from vllm.utils.hashing import get_none_hash_seed", []),
-        ("from vllm.v1.core_helpers import something", []),
+        ("import vllm.config", "vllm.v1.kv_offload", [(1, "vllm.config")]),
+        (
+            "from vllm.v1 import core as c, kv_offload",
+            "vllm.v1.kv_offload",
+            [(1, "vllm.v1.core")],
+        ),
+        ("from vllm.v1 import kv_offload", "vllm.v1.kv_offload", []),
+        ("from vllm.v1 import *", "vllm.v1.kv_offload", []),
+        (
+            "from vllm.utils.hashing import get_none_hash_seed",
+            "vllm.v1.kv_offload",
+            [],
+        ),
+        ("from vllm.v1.core_helpers import something", "vllm.v1.kv_offload", []),
+        (
+            "from ....core import kv_cache_utils",
+            "vllm.v1.kv_offload.tiering.p2p",
+            [(1, "vllm.v1.core")],
+        ),
+        (
+            "from .... import core",
+            "vllm.v1.kv_offload.tiering.p2p",
+            [(1, "vllm.v1.core")],
+        ),
+        (
+            "from ..... import config",
+            "vllm.v1.kv_offload.tiering.p2p",
+            [(1, "vllm.config")],
+        ),
+        (
+            "from ..core.kv_cache_utils import get_none_hash_seed",
+            "vllm.v1.kv_offload",
+            [(1, "vllm.v1.core.kv_cache_utils")],
+        ),
+        ("from . import core", "vllm.v1.kv_offload.tiering.p2p", []),
+        ("from ... import base", "vllm.v1.kv_offload.tiering.p2p", []),
+        ("from ...... import core", "vllm.v1.kv_offload.tiering.p2p", []),
     ],
 )
-def test_find_forbidden_imports(source: str, expected: list[tuple[int, str]]):
+def test_find_forbidden_imports(
+    source: str,
+    package: str,
+    expected: list[tuple[int, str]],
+):
     tree = ast.parse(source)
-    assert _find_forbidden_imports(tree, _FORBIDDEN_IMPORT_PREFIXES) == expected
+    assert (
+        _find_forbidden_imports(tree, _FORBIDDEN_IMPORT_PREFIXES, package=package)
+        == expected
+    )
 
 
 def test_maybe_convert_block_hash(monkeypatch: pytest.MonkeyPatch):
