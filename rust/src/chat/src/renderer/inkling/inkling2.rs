@@ -14,10 +14,11 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
+use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
 
 use super::{
-    InklingChatRenderer, MAX_REASONING_EFFORT, compact_json, resolve_reasoning_effort,
+    InklingChatRenderer, MAX_REASONING_EFFORT, resolve_reasoning_effort,
     tool_call_arguments_or_empty,
 };
 use crate::error::{Error, Result};
@@ -35,7 +36,7 @@ impl InklingChatRenderer {
         let mut assistant_prefix = None;
         if request.chat_options.continue_final_message()
             && let Some((ChatMessage::Assistant { content }, rest)) = messages.split_last()
-            && let [AssistantContentBlock::Text { text }] = content.as_slice()
+            && let [AssistantContentBlock::Text { text, .. }] = content.as_slice()
         {
             assistant_prefix = Some(text.as_str());
             messages = rest;
@@ -269,7 +270,7 @@ impl InklingChatRenderer {
                     self.write_text_tokens(out, text)?;
                     out.push(self.special.end_message);
                 }
-                AssistantContentBlock::Text { text } => {
+                AssistantContentBlock::Text { text, .. } => {
                     if drop_empty_text && text.is_empty() {
                         continue;
                     }
@@ -361,6 +362,10 @@ fn tool_choice_instruction(
             ))
         }
     }
+}
+
+fn compact_json(value: &Value) -> Result<String> {
+    serde_json::to_string(value).map_err(|error| Error::ChatTemplate(error.as_report().to_string()))
 }
 
 fn ascii_json_string(text: &str) -> String {

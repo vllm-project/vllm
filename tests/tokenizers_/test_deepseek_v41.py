@@ -228,6 +228,62 @@ def test_mid_system_gets_its_own_marker_and_generation_header():
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (
+            {"thinking": False},
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>You are helpful."
+                "<｜Assistant｜></think>"
+            ),
+        ),
+        (
+            {"thinking": True, "reasoning_effort": "low"},
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 "
+                "(range 1-100, the higher the value, "
+                "the more thorough the reasoning)\n\n"
+                "You are helpful.<｜Assistant｜><think>"
+            ),
+        ),
+        (
+            {"thinking": False, "add_generation_prompt": False},
+            "<｜begin▁of▁sentence｜><｜System｜>You are helpful.",
+        ),
+    ],
+)
+def test_system_only_request_generation_header(kwargs, expected):
+    assert render([{"role": "system", "content": "You are helpful."}], **kwargs) == (
+        expected
+    )
+
+
+def test_leading_system_before_assistant_gets_assistant_header():
+    messages = [
+        {"role": "system", "content": "policy"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    assert render(messages, thinking=False, add_generation_prompt=False) == (
+        "<｜begin▁of▁sentence｜><｜System｜>policy"
+        "<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+    )
+    assert render(messages, thinking=False) == (
+        "<｜begin▁of▁sentence｜><｜System｜>policy"
+        "<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+        "<｜Assistant｜></think>"
+    )
+    assert render(
+        [*messages, {"role": "user", "content": "question"}],
+        thinking=True,
+    ) == (
+        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 "
+        "(range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        "policy<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+        "<｜User｜>question<｜Assistant｜><think>"
+    )
+
+
 @pytest.fixture
 def renderer(tmp_path: Path):
     GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
@@ -389,9 +445,6 @@ def render_with_media(request, monkeypatch):
         get_placeholder_str=lambda *args: "<｜deepseek_image｜>"
     )
     monkeypatch.setattr(
-        BaseMultiModalItemTracker, "mm_processor", property(lambda self: processor)
-    )
-    monkeypatch.setattr(
         BaseMultiModalItemTracker, "model_cls", property(lambda self: model_cls)
     )
     cls = RENDERER_REGISTRY.load_renderer_cls("deepseek_v41")
@@ -405,6 +458,8 @@ def render_with_media(request, monkeypatch):
         hf_config=SimpleNamespace(),
     )
     renderer.tokenizer = _TOK
+    renderer._prefix_token_cache = None
+    renderer.mm_processor = cast(Any, processor)
     renderer._apply_chat_template_async = make_async(renderer._apply_chat_template)
 
     def run(messages, **kwargs):
@@ -884,3 +939,133 @@ def test_rendering_does_not_modify_the_request():
     _TOK.apply_chat_template(messages, tools=tools, tokenize=True)
     # Same content as the deep copy taken before rendering.
     assert (messages, tools) == expected
+
+
+def _conversation(turns: int) -> list[list[dict[str, Any]]]:
+    """The requests of a growing agentic conversation, one per turn."""
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "You are a coding agent. " * 20},
+    ]
+    out = []
+    for i in range(turns):
+        messages.append({"role": "user", "content": f"step {i}: fix a<b and c>d " * 30})
+        out.append(copy.deepcopy(messages))
+        call = tool_call(f"c{i}", json.dumps({"path": f"src/f{i}.py"}))
+        messages += [
+            {
+                "role": "assistant",
+                "reasoning_content": f"think {i} " * 10,
+                "content": None,
+                "tool_calls": [call],
+            },
+            {"role": "tool", "tool_call_id": call["id"], "content": f"x = {i}\n" * 40},
+        ]
+    return out
+
+
+@pytest.fixture
+def prefix_cache(monkeypatch):
+    from vllm.renderers import prefix_token_cache as ptc
+
+    monkeypatch.setattr(ptc, "MIN_CHARS", 1)
+    monkeypatch.setattr(ptc, "VERIFY_FIRST", 0)  # the test compares every prompt
+
+    def make(tokenizer):
+        cache = ptc.PrefixTokenCache.maybe_create(tokenizer, 32 << 20)
+        assert cache is not None
+        return cache
+
+    return make
+
+
+def _tiny_normalized_tokenizer() -> TokenizersBackend:
+    """The tiny tokenizer with the chat tokens marked normalized (no normalizer),
+    as in the DeepSeek-V4.1 tokenizer.json."""
+    tokenizer = _tiny_tokenizer(with_added=False)._tokenizer
+    chat = {"<think>", "</think>", "<｜User｜>", "<｜Assistant｜>", "｜DSML｜"}
+    tokenizer.add_tokens(
+        [AddedToken(t, special=False, normalized=t in chat) for t in _ADDED_TOKENS]
+    )
+    return TokenizersBackend(tokenizer_object=tokenizer)
+
+
+@pytest.mark.parametrize("normalized", [False, True], ids=["plain", "normalized"])
+@pytest.mark.parametrize("thinking", [True, False])
+def test_prefix_token_cache_ids_equal_whole_encode(prefix_cache, normalized, thinking):
+    """With the renderer's prefix token cache every turn's ids equal the ids
+    without it, and a later turn encodes little more than what it adds."""
+    base = _tiny_normalized_tokenizer() if normalized else _tiny_tokenizer()
+    tokenizer = get_deepseek_v41_tokenizer(base)
+    cache = prefix_cache(tokenizer)
+    encoded: list[int] = []
+    real = cache._backend.encode_batch_fast
+
+    def counting(pieces, **kw):
+        encoded.append(sum(len(p) for p in pieces))
+        return real(pieces, **kw)
+
+    cache._backend.encode_batch_fast = counting
+    prompts = []
+    for messages in _conversation(5):
+        whole = tokenizer.apply_chat_template(messages, thinking=thinking)
+        cached = tokenizer.apply_chat_template(
+            messages, thinking=thinking, prefix_token_cache=cache
+        )
+        assert cached == whole
+        prompts.append(tokenizer.apply_chat_template(messages, tokenize=False))
+    assert cache.enabled
+    assert cache._next_id == len(prompts)  # every turn went through it
+    # From the second turn on, at most the new turn plus the generation prompt
+    # (which the next turn replaces) are encoded.
+    for n, prev, text in zip(encoded[1:], prompts, prompts[1:]):
+        assert n < len(text) - len(prev) + 64
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_prefix_token_cache_truncation(prefix_cache, side):
+    tokenizer = get_deepseek_v41_tokenizer(_tiny_tokenizer())
+    tokenizer.truncation_side = side
+    cache = prefix_cache(tokenizer)
+    for messages in _conversation(3):
+        kwargs = dict(tokenize=True, truncation=True, max_length=50)
+        assert tokenizer.apply_chat_template(
+            messages, prefix_token_cache=cache, **kwargs
+        ) == tokenizer.apply_chat_template(messages, **kwargs)
+    assert cache._next_id == 3
+
+
+def test_prefix_token_cache_skips_escaped_prompts(prefix_cache):
+    """A reserved token in client text is plain text: such a prompt is encoded
+    region by region as before, not through the cache."""
+    tokenizer = get_deepseek_v41_tokenizer(_tiny_tokenizer())
+    cache = prefix_cache(tokenizer)
+    messages = [{"role": "user", "content": "a <think> b"}]
+    assert tokenizer.apply_chat_template(
+        messages, prefix_token_cache=cache
+    ) == tokenizer.apply_chat_template(messages)
+    assert not cache._entries
+
+
+@pytest.mark.parametrize("normalized", [False, True], ids=["plain", "normalized"])
+def test_renderer_uses_prefix_token_cache(prefix_cache, tmp_path, normalized):
+    """DeepseekV41Renderer creates the cache, and the ids it renders through it
+    equal the tokenizer's own."""
+    from transformers import OPTConfig
+
+    from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+
+    base = _tiny_normalized_tokenizer() if normalized else _tiny_tokenizer()
+    tokenizer = get_deepseek_v41_tokenizer(base)
+    OPTConfig(max_position_embeddings=4096).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), max_model_len=4096),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    renderer = RENDERER_REGISTRY.load_renderer("deepseek_v41", config, tokenizer)
+    cache = renderer._prefix_token_cache
+    assert cache is not None
+    for messages in _conversation(4):
+        _, prompt = renderer.render_messages(messages, ChatParams())
+        ids = cast(dict[str, Any], prompt)["prompt_token_ids"]
+        assert ids == tokenizer.apply_chat_template(messages)
+    assert cache._next_id == 4

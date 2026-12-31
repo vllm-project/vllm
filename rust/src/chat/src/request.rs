@@ -416,7 +416,10 @@ impl ChatMessage {
     /// Construct one chat message with assistant role and plain string content.
     pub fn assistant_text(text: impl Into<String>) -> Self {
         Self::Assistant {
-            content: vec![AssistantContentBlock::Text { text: text.into() }],
+            content: vec![AssistantContentBlock::Text {
+                text: text.into(),
+                phase: None,
+            }],
         }
     }
 
@@ -902,6 +905,12 @@ pub struct ChatRequest {
     /// `LogprobsDelta` still carries all of them.
     #[serde(default)]
     pub attach_logprobs_to_blocks: bool,
+    /// Whether the route labels commentary apart from the answer, as the
+    /// Responses `phase` does. Visible text of each phase then stays in text
+    /// blocks with that phase; otherwise visible text is joined into one text
+    /// without a phase, as the parser's messages are joined with `\n`.
+    #[serde(default)]
+    pub label_commentary: bool,
 }
 
 impl ChatRequest {
@@ -925,6 +934,7 @@ impl ChatRequest {
             lora_request: None,
             return_prompt_text: false,
             attach_logprobs_to_blocks: false,
+            label_commentary: false,
         }
     }
 
@@ -1058,6 +1068,8 @@ impl ChatRole {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use itertools::Itertools as _;
     use serde_json::{json, to_value};
@@ -1166,6 +1178,7 @@ mod tests {
             },
             AssistantContentBlock::Text {
                 text: "outer".to_string(),
+                phase: None,
             },
         ]);
 
@@ -1275,7 +1288,7 @@ mod tests {
         let error =
             ResolvedToolContext::new(&messages, vec![chat_tool("lookup")], None, true).unwrap_err();
 
-        assert!(matches!(error, Error::DuplicateToolName { name } if name == "lookup"));
+        assert_matches!(error, Error::DuplicateToolName { name } if name == "lookup");
     }
 
     #[test]
@@ -1293,7 +1306,7 @@ mod tests {
         ResolvedToolContext::new(&messages, vec![chat_tool("lookup")], None, true).unwrap();
 
         let error = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap_err();
-        assert!(matches!(error, Error::ToolReferenceNotFound { name } if name == "lookup"));
+        assert_matches!(error, Error::ToolReferenceNotFound { name } if name == "lookup");
     }
 
     /// A tool response that references the tools it loaded, like a tool
@@ -1514,9 +1527,9 @@ mod tests {
             true,
         )
         .unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::ToolChoiceFunctionNotFound { name } if name == "missing"
-        ));
+        );
     }
 }

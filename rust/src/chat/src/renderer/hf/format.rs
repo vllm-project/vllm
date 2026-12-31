@@ -3,7 +3,7 @@
 
 //! Content format of the messages handed to a chat template.
 //!
-//! In `auto` mode, the format is chosen per request from what the template
+//! In `auto` mode, the format is chosen per message from what the template
 //! renders correctly, found once per template by rendering small probe
 //! conversations through it. Rendering observes macros, aliases, and
 //! `content is string` branches directly, which inspecting the template source
@@ -42,7 +42,7 @@ pub enum ChatTemplateContentFormat {
 /// Configurable chat-template content format selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, DeserializeFromStr, SerializeDisplay)]
 pub enum ChatTemplateContentFormatOption {
-    /// Choose the format per request from what the template renders
+    /// Choose the format per message from what the template renders
     /// correctly.
     #[default]
     Auto,
@@ -261,13 +261,14 @@ impl ContentCapabilities {
         self.string || self.typed_user || self.typed_image || self.typed_video || self.typed_audio
     }
 
-    /// Choose the content format for one request.
+    /// Choose the content format for one message.
     ///
-    /// Parts are used when the template renders every message of the request
-    /// as parts; otherwise plain strings, unless the template renders only
-    /// parts.
-    pub(super) fn content_format_for(&self, messages: &[ChatMessage]) -> ChatTemplateContentFormat {
-        if messages.iter().all(|message| self.renders_parts(message)) {
+    /// Parts are used when the template renders the message as parts;
+    /// otherwise plain strings, unless the template renders only parts. The
+    /// choice does not depend on the other messages: one whose role takes only
+    /// strings must not flatten the media of another.
+    pub(super) fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
+        if self.renders_parts(message) {
             ChatTemplateContentFormat::OpenAi
         } else if self.string || !self.typed_user {
             ChatTemplateContentFormat::String
@@ -481,9 +482,14 @@ pub(super) fn probe_tool() -> TemplateTool {
 }
 
 /// Whether `prompt` contains every expected text and no content-part list,
-/// which MiniJinja prints as `[{"type": "text", "text": ...}]`.
+/// which MiniJinja prints as `[{'type': 'text', 'text': ...}]` and `tojson` as
+/// `[{"type": "text", "text": ...}]`.
 fn renders_texts(prompt: &str, expected: &[&str]) -> bool {
-    const PART_TYPES: [&str; 4] = [
+    const PART_TYPES: [&str; 8] = [
+        "'type': 'text'",
+        "'type': 'image'",
+        "'type': 'video'",
+        "'type': 'audio'",
         r#""type": "text""#,
         r#""type": "image""#,
         r#""type": "video""#,
@@ -661,74 +667,52 @@ mod tests {
             ),
             ("none", none),
         ];
-        let user = || ChatMessage::user("u");
-        let requests = [
-            ("user", vec![user()]),
-            ("user_text_parts", vec![user_text_parts()]),
+        let messages = [
+            ("user", ChatMessage::user("u")),
+            ("user_text_parts", user_text_parts()),
             (
                 "user_image",
-                vec![ChatMessage::user(vec![image(), ChatContentPart::text("a")])],
+                ChatMessage::user(vec![image(), ChatContentPart::text("a")]),
             ),
             (
                 "user_audio",
-                vec![ChatMessage::user(vec![audio(), ChatContentPart::text("a")])],
+                ChatMessage::user(vec![audio(), ChatContentPart::text("a")]),
             ),
             (
                 "user_image_audio",
-                vec![ChatMessage::user(vec![image(), audio()])],
+                ChatMessage::user(vec![image(), audio()]),
             ),
-            ("system_user", vec![ChatMessage::system("s"), user()]),
-            (
-                "system_image_user",
-                vec![ChatMessage::system(vec![image()]), user()],
-            ),
-            (
-                "assistant",
-                vec![user(), ChatMessage::assistant_text("a"), user()],
-            ),
-            (
-                "tool",
-                vec![user(), ChatMessage::tool_response("t", "call00000")],
-            ),
+            ("system", ChatMessage::system("s")),
+            ("system_image", ChatMessage::system(vec![image()])),
+            ("assistant", ChatMessage::assistant_text("a")),
+            ("tool", ChatMessage::tool_response("t", "call00000")),
             (
                 "tool_image",
-                vec![
-                    user(),
-                    ChatMessage::tool_response(vec![image()], "call00000"),
-                ],
+                ChatMessage::tool_response(vec![image()], "call00000"),
             ),
-            ("developer_user", vec![ChatMessage::developer("d"), user()]),
+            ("developer", ChatMessage::developer("d")),
+            ("developer_image", ChatMessage::developer(vec![image()])),
             (
-                "developer_image",
-                vec![
-                    ChatMessage::developer("d"),
-                    ChatMessage::user(vec![image()]),
-                ],
+                "declaration",
+                ChatMessage::tool_declaration(vec![tool(
+                    "lookup",
+                    "Look up",
+                    serde_json::json!({"type": "object"}),
+                    false,
+                )]),
             ),
-            (
-                "declaration_user",
-                vec![
-                    ChatMessage::tool_declaration(vec![tool(
-                        "lookup",
-                        "Look up",
-                        serde_json::json!({"type": "object"}),
-                        false,
-                    )]),
-                    user(),
-                ],
-            ),
-            ("custom_user", vec![ChatMessage::custom("c", "c"), user()]),
+            ("custom", ChatMessage::custom("c", "c")),
         ];
 
         let header = capabilities.iter().map(|(name, _)| format!(" {name:11}"));
-        let rows = requests.iter().map(|(request, messages)| {
+        let rows = messages.iter().map(|(name, message)| {
             let formats = capabilities.iter().map(|(_, capabilities)| {
                 format!(
                     " {:11}",
-                    format_name(capabilities.content_format_for(messages))
+                    format_name(capabilities.content_format_for(message))
                 )
             });
-            format!("{request:18}{}", formats.collect::<String>())
+            format!("{name:18}{}", formats.collect::<String>())
         });
         let table = std::iter::once(format!("{:18}{}", "", header.collect::<String>()))
             .chain(rows)
@@ -742,19 +726,19 @@ mod tests {
             user_image         openai      string      string      openai      openai      string      string
             user_audio         openai      string      string      string      openai      openai      string
             user_image_audio   openai      string      string      string      openai      string      string
-            system_user        openai      string      openai      string      openai      string      string
-            system_image_user  openai      string      string      string      openai      string      string
+            system             openai      string      openai      string      openai      string      string
+            system_image       openai      string      string      string      openai      string      string
             assistant          openai      string      openai      string      openai      string      string
             tool               openai      string      openai      string      openai      string      string
             tool_image         openai      string      string      string      openai      string      string
-            developer_user     openai      string      openai      string      openai      string      string
+            developer          openai      string      openai      string      openai      string      string
             developer_image    openai      string      string      string      openai      string      string
-            declaration_user   openai      string      openai      string      openai      string      string
-            custom_user        string      string      string      string      openai      string      string"#]].assert_eq(&table);
+            declaration        openai      string      openai      string      openai      string      string
+            custom             string      string      string      string      openai      string      string"#]].assert_eq(&table);
     }
 
     /// Chat template constructs that decide the content format, each distilled
-    /// from a public model's template, with a request that exercises it.
+    /// from a public model's template, with messages that exercise it.
     #[test]
     fn probes_chat_template_constructs() {
         // Every role's content may be parts.
@@ -778,6 +762,12 @@ mod tests {
             (
                 "strings",
                 "{%- for m in messages %}<{{ m.role }}>{{ m.content }}{%- endfor %}",
+                vec![user_text_parts()],
+            ),
+            // LFM2.5: content that is not a string is printed as JSON.
+            (
+                "strings_or_json",
+                "{%- for m in messages %}<{{ m.role }}>{{ m.content if m.content is string else m.content | tojson }}{%- endfor %}",
                 vec![user_text_parts()],
             ),
             // Qwen3.5.
@@ -896,33 +886,38 @@ mod tests {
             .iter()
             .map(|(name, template, messages)| {
                 let capabilities = probe(template);
+                let formats: Vec<_> = messages
+                    .iter()
+                    .map(|message| format_name(capabilities.content_format_for(message)))
+                    .collect();
                 format!(
-                    "{name:26} {:6} {}",
-                    format_name(capabilities.content_format_for(messages)),
+                    "{name:26} {:20} {}",
+                    formats.join(","),
                     summary(capabilities),
                 )
             })
             .collect::<Vec<_>>()
             .join("\n");
         expect![[r#"
-            strings                    string string=true  parts=[] media=[]
-            parts_every_role           openai string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
-            tool_content_printed       string string=true  parts=[user,system,developer,assistant] media=[]
-            system_content_printed     string string=true  parts=[user] media=[image]
-            assistant_content_printed  string string=true  parts=[user] media=[image]
-            audio_skipped_image        openai string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
-            audio_skipped_audio        string string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
-            parts_only                 openai string=false parts=[user,system,developer,assistant,tool] media=[image]
-            parts_only_unprobed_role   openai string=false parts=[user,system,developer,assistant,tool] media=[image]
-            developer_content_printed  string string=true  parts=[user,system,assistant,tool] media=[image]
-            declaration_developer      string string=true  parts=[user,system,assistant,tool] media=[image]
-            declaration_system         openai string=true  parts=[user,system,assistant,tool] media=[image]
-            audio_only                 openai string=false parts=[] media=[audio]
-            tools_required             string string=true  parts=[] media=[]
-            bos_token_concatenated     string string=true  parts=[] media=[]
-            unused_part_macro          string string=true  parts=[] media=[]
-            macro_bound_to_content     openai string=true  parts=[user,system,developer,assistant,tool] media=[image]
-            custom_input_format        string string=false parts=[] media=[]"#]].assert_eq(&snapshot);
+            strings                    string               string=true  parts=[] media=[]
+            strings_or_json            string               string=true  parts=[] media=[]
+            parts_every_role           openai,openai        string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
+            tool_content_printed       openai,string        string=true  parts=[user,system,developer,assistant] media=[]
+            system_content_printed     string,openai        string=true  parts=[user] media=[image]
+            assistant_content_printed  openai,string,openai string=true  parts=[user] media=[image]
+            audio_skipped_image        openai               string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
+            audio_skipped_audio        string               string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
+            parts_only                 openai               string=false parts=[user,system,developer,assistant,tool] media=[image]
+            parts_only_unprobed_role   openai,openai        string=false parts=[user,system,developer,assistant,tool] media=[image]
+            developer_content_printed  string,openai        string=true  parts=[user,system,assistant,tool] media=[image]
+            declaration_developer      string,openai        string=true  parts=[user,system,assistant,tool] media=[image]
+            declaration_system         openai,openai        string=true  parts=[user,system,assistant,tool] media=[image]
+            audio_only                 openai               string=false parts=[] media=[audio]
+            tools_required             string               string=true  parts=[] media=[]
+            bos_token_concatenated     string               string=true  parts=[] media=[]
+            unused_part_macro          string               string=true  parts=[] media=[]
+            macro_bound_to_content     openai               string=true  parts=[user,system,developer,assistant,tool] media=[image]
+            custom_input_format        string               string=false parts=[] media=[]"#]].assert_eq(&snapshot);
     }
 
     /// A template renders tool references when it expands the referenced
