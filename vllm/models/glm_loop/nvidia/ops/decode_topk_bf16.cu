@@ -4,8 +4,8 @@
 // GLM-5.4 indexer decode top-k on BF16 logits (decode_topk_bf16.py explains
 // the algorithm and the output contract).
 
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -391,7 +391,7 @@ void topk(const torch::Tensor& logits, const torch::Tensor& lengths,
   if (rows == 0) return;
   const int64_t width = logits.size(1);
   const at::cuda::CUDAGuard guard(logits.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   TORCH_CHECK(threads == 512, "decode_topk_bf16: 512 threads a CTA");
   if (cluster == 16) {
     GLM_DTK_VPT(16, 512, logits, lengths, out, k, short_n, rows, stream);
@@ -449,7 +449,7 @@ void dispatch(const torch::Tensor& logits, const torch::Tensor& lengths,
   TORCH_CHECK(workspace.numel() >= (int64_t)rows * ct::kCoarseTieCapacity *
                                        (int64_t)sizeof(ct::hist4096::Tie));
   const at::cuda::CUDAGuard guard(logits.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   ct::CooperativeTopKParams<2048, __nv_bfloat16> params;
   params.input = reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr());
   params.output = out.data_ptr<int32_t>();

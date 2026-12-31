@@ -147,9 +147,10 @@ class OffloadingParent(ABC):
         """Ask for a deferred lookup on this request to be retried.
 
         The implementation retries the deferred lookup and commits the
-        resulting load plan. It does not report completion; the caller may not
-        assume the work has run when it returns. Requests with no deferred
-        lookup are skipped.
+        resulting load plan, unless that plan is readable and the connector
+        leaves readable hits uncommitted. It does not report completion; the
+        caller may not assume the work has run when it returns. Requests with
+        no deferred lookup are skipped.
         """
 
 
@@ -158,6 +159,9 @@ class StoreTrigger(Enum):
 
     # The chunks are complete. The eager store.
     ON_COMPUTE = "on_compute"
+    # The chunks a request hit. Refreshes the ones the manager holds and
+    # stores the ones it lost. Internal: it accompanies ON_COMPUTE.
+    ON_HIT = "on_hit"
     # The KV cache manager hands off a state block that is about to be reused.
     # The source is short-lived, so the store cannot be postponed.
     ON_HANDOFF = "on_handoff"
@@ -479,11 +483,13 @@ class OffloadingManager(ABC):
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. A manager that pins reserves the offloaded side only: an
-        unscheduled request's pins are released at the end of the step, and
-        its plan at finish or cache reset. An empty `keys` releases the plan,
-        so it must be handled as a release, not a no-op. A repeat call re-pins
-        recorded keys that are readable now.
+        allocated. A set that is readable then may instead be committed once
+        they are allocated, right before `prepare_load`. A manager that pins
+        reserves the offloaded side only: an unscheduled request's pins are
+        released at the end of the step, and its plan at finish or cache
+        reset. An empty `keys` releases the plan, so it must be handled as a
+        release, not a no-op. A repeat call re-pins recorded keys that are
+        readable now.
 
         Args:
             keys: Every key the load will read.
@@ -664,13 +670,24 @@ class OffloadingManager(ABC):
         """Called with `lock` held once all workers can take transfers."""
         return
 
-    def reset_cache(self) -> None:
-        """Evict all tracked blocks and reset internal state."""
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
+        """Evict all tracked blocks and reset internal state.
+
+        `flushed_keys` are the keys of transfers still in flight at the reset;
+        their chunks stay reserved under `reset_id` until `on_reset_flushed()`.
+        Overlapping resets must use distinct `reset_id` values.
+        """
         return
 
-    def on_reset_flushed(self) -> None:
-        """Called once workers have reported every job in flight at the last
-        reset_cache(); blocks it freed are no longer written by them."""
+    def on_reset_flushed(
+        self, fatal_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
+        """Release chunks reserved by `reset_id` once its flushed jobs report.
+
+        Reserved chunks for `fatal_keys` remain permanently unavailable.
+        """
         return
 
     def config_info(self) -> Sequence[ConfigInfoMapping]:
