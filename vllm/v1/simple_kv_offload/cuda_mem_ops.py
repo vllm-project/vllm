@@ -118,9 +118,18 @@ def _resolve_batch_memcpy() -> tuple[Any, int]:
     from cuda.bindings import driver as drv
 
     err, ptr, _ = drv.cuGetProcAddress(b"cuMemcpyBatchAsync", 12080, 0)
-    if err != drv.CUresult.CUDA_SUCCESS:
+    # A driver without the symbol may report success with a null pointer.
+    if err != drv.CUresult.CUDA_SUCCESS or not ptr:
         raise RuntimeError(f"cuGetProcAddress(cuMemcpyBatchAsync) failed: {err}")
     return _BATCH_MEMCPY_FUNC_TYPE(ptr), 1
+
+
+def ensure_batch_memcpy() -> tuple[Any, int]:
+    """Resolve the batch-memcpy entry point once; raise if it is unavailable."""
+    global _batch_memcpy
+    if _batch_memcpy is None:
+        _batch_memcpy = _resolve_batch_memcpy()
+    return _batch_memcpy
 
 
 def _load_hip_runtime() -> ctypes.CDLL:
@@ -199,10 +208,7 @@ def build_params(
     stream: torch.cuda.Stream,
     src_access_order: int = CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
 ) -> BatchMemcpyParams:
-    global _batch_memcpy
-    if _batch_memcpy is None:
-        _batch_memcpy = _resolve_batch_memcpy()
-    _, num_attrs = _batch_memcpy
+    _, num_attrs = ensure_batch_memcpy()
 
     assert list(src_caches.keys()) == list(dst_caches.keys())
     src_tensors = list(src_caches.values())
@@ -241,9 +247,7 @@ def batch_memcpy(
     src_access_order: int,
 ) -> None:
     """Copy arbitrary `(dst, src, size)` uint64 ranges with one batch call."""
-    global _batch_memcpy
-    if _batch_memcpy is None:
-        _batch_memcpy = _resolve_batch_memcpy()
+    _, num_attrs = ensure_batch_memcpy()
     attrs = _CUmemcpyAttributes(
         srcAccessOrder=src_access_order, flags=_batch_copy_flags
     )
@@ -252,7 +256,7 @@ def batch_memcpy(
         srcs,
         sizes,
         attrs,
-        _batch_memcpy[1],
+        num_attrs,
         ctypes.c_size_t(0),
         stream.cuda_stream,
     )
@@ -271,6 +275,8 @@ def _launch_batch(
     fn, _ = _batch_memcpy
     attrs_idx = ctypes.c_size_t(0)
     total = len(sz_all)
+    if total == 0:
+        return
     # Chunk on ROCm: hipMemcpyBatchAsync faults above 8192 descriptors/call.
     # CUDA is uncapped (max_desc == 0) and issues a single call.
     max_desc = _resolve_max_batch_descriptors()

@@ -1674,7 +1674,7 @@ class MooncakeStoreWorker:
     # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
     host_staging_bytes: int = 0
-    _load_ready_event: torch.cuda.Event | None = None
+    _load_ready_event: torch.Event | None = None
 
     @staticmethod
     def _create_mem_pool(
@@ -1760,15 +1760,6 @@ class MooncakeStoreWorker:
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
         self.load_async = extra_config.get("load_async", True)
-        # Pinned host staging per transfer thread (bytes, 0 = off): Mooncake
-        # then copies host-to-host and never calls cudaMemcpy on the KV cache.
-        # Unset (None), it is chosen per GPU in register_kv_caches.
-        staging_bytes = extra_config.get("host_staging_bytes")
-        self.host_staging_bytes: int | None = (
-            None if staging_bytes is None else int(staging_bytes)
-        )
-        if self.host_staging_bytes is not None and self.host_staging_bytes < 0:
-            raise ValueError("host_staging_bytes must be >= 0")
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
@@ -1793,6 +1784,15 @@ class MooncakeStoreWorker:
         self._mem_pool = self._create_mem_pool(extra_config, model_config)
         self._reuse_pd_transfer_engine = (
             extra_config.get("reuse_pd_transfer_engine") is True
+        )
+        # Pinned host staging per transfer thread (bytes, 0 = off): Mooncake
+        # then copies host-to-host and never calls cudaMemcpy on the KV cache.
+        self.host_staging_bytes = resolve_host_staging_bytes(
+            extra_config.get("host_staging_bytes"),
+            mode=store_config.mode,
+            protocol=store_config.protocol,
+            custom_mem_pool=self._mem_pool is not None,
+            reuse_pd_transfer_engine=self._reuse_pd_transfer_engine,
         )
         self.store = MooncakeDistributedStore()
         self._setup_store(store_config)
@@ -2482,6 +2482,7 @@ class MooncakeStoreWorker:
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
         registered_pools: set[int] = set()
+        kv_on_gpu = True
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
             pool = int(group.host_resident)
             num_blocks = self._kv_cache_config.pool_num_blocks(pool)
@@ -2503,6 +2504,7 @@ class MooncakeStoreWorker:
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )
+            kv_on_gpu &= all(tensor.is_cuda for tensor in group_tensors)
 
             if not register_kv or not group_tensors or pool in registered_pools:
                 continue
@@ -2525,24 +2527,11 @@ class MooncakeStoreWorker:
             len(regions),
             sum(regions.values()),
         )
-        if any(regions.values()):
-            if self.host_staging_bytes:
-                logger.warning(
-                    "host_staging_bytes ignored: host-resident KV cache groups"
-                )
+        if self.host_staging_bytes and not kv_on_gpu:
+            logger.warning("Mooncake host staging off: host-resident KV cache groups")
             self.host_staging_bytes = 0
-        elif self.host_staging_bytes is None:
-            self.host_staging_bytes = resolve_host_staging_bytes(
-                None, torch.accelerator.current_device_index()
-            )
-            logger.info(
-                "Mooncake host staging %s by default on this GPU (%d bytes per "
-                "transfer thread); set host_staging_bytes to override",
-                "enabled" if self.host_staging_bytes else "disabled",
-                self.host_staging_bytes,
-            )
         if self.host_staging_bytes:
-            self._load_ready_event = torch.cuda.Event()
+            self._load_ready_event = torch.Event()
 
         def make_staging() -> MooncakeHostStaging | None:
             if not self.host_staging_bytes:

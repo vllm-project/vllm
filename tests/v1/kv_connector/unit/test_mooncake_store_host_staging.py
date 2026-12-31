@@ -4,11 +4,13 @@
 staged get/put contract with a fake store (CPU), plus a CUDA roundtrip."""
 
 import ctypes
+import itertools
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
@@ -36,9 +38,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.host_staging im
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (  # noqa: E501
     MooncakeStoreService,
 )
+from vllm.platforms import current_platform
+from vllm.v1.simple_kv_offload import cuda_mem_ops
 
 A = STAGING_ALIGNMENT
 OBJECT_NOT_FOUND = -704
+# torch.cuda.is_available() is also true on ROCm, which has no cuda-bindings.
+needs_cuda = pytest.mark.skipif(
+    not (current_platform.is_cuda() and torch.cuda.is_available()),
+    reason="needs a CUDA GPU",
+)
 
 
 def test_plan_packs_keys_in_order_at_aligned_offsets():
@@ -76,40 +85,78 @@ def test_plan_moves_oversized_keys_directly(sizes, expected):
     assert plan_staging_batches(sizes, 4 * A) == expected
 
 
+def _resolve(monkeypatch, configured=None, *, is_cuda=True, coherent=False, **setup):
+    """Resolve on a fake platform; the defaults are the only default-on setup."""
+    monkeypatch.setattr(host_staging.current_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(host_staging, "uses_host_page_tables", lambda _: coherent)
+    kwargs = {
+        "mode": "embedded",
+        "protocol": "tcp",
+        "custom_mem_pool": False,
+        "reuse_pd_transfer_engine": False,
+    }
+    return host_staging.resolve_host_staging_bytes(configured, **(kwargs | setup))
+
+
 @pytest.mark.parametrize(
-    "configured, is_cuda, coherent, expected",
+    "setup, expected",
     [
-        # Unset: on by default over PCIe, off over NVLink-C2C and off CUDA.
-        (None, True, False, host_staging.DEFAULT_HOST_STAGING_BYTES),
-        (None, True, True, 0),
-        (None, False, False, 0),
-        # An explicit value wins everywhere.
-        (0, True, False, 0),
-        (4096, True, True, 4096),
+        ({}, host_staging.DEFAULT_HOST_STAGING_BYTES),
+        ({"protocol": "rdma"}, 0),
+        ({"protocol": "nvlink"}, 0),
+        ({"mode": "standalone-store"}, 0),
+        ({"custom_mem_pool": True}, 0),
+        ({"reuse_pd_transfer_engine": True}, 0),
+        ({"coherent": True}, 0),
+        ({"is_cuda": False}, 0),
+        # An explicit value wins over every default.
+        ({"configured": 0}, 0),
+        ({"configured": 4096, "protocol": "rdma", "coherent": True}, 4096),
     ],
 )
-def test_resolve_host_staging_bytes(monkeypatch, configured, is_cuda, coherent, expected):
-    monkeypatch.setattr(host_staging.current_platform, "is_cuda", lambda: is_cuda)
-    monkeypatch.setattr(host_staging, "uses_host_page_tables", lambda _: coherent)
-    assert host_staging.resolve_host_staging_bytes(configured, 0) == expected
+def test_staging_is_on_by_default_only_for_local_memcpy(monkeypatch, setup, expected):
+    monkeypatch.setattr(host_staging, "ensure_batch_memcpy", lambda: None)
+    assert _resolve(monkeypatch, **setup) == expected
 
 
-def test_resolve_host_staging_bytes_stays_off_when_detection_fails(monkeypatch):
-    def fail(_):
-        raise RuntimeError("no driver")
+@pytest.mark.parametrize(
+    "configured, is_cuda",
+    [(True, True), (-1, True), (2 * A - 1, True), ("512", True), (4096, False)],
+)
+def test_invalid_host_staging_bytes_is_rejected(monkeypatch, configured, is_cuda):
+    with pytest.raises(ValueError, match="host_staging_bytes"):
+        _resolve(monkeypatch, configured, is_cuda=is_cuda)
 
-    monkeypatch.setattr(host_staging.current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(host_staging, "uses_host_page_tables", fail)
-    assert host_staging.resolve_host_staging_bytes(None, 0) == 0
+
+def test_staging_stays_off_without_batch_memcpy(monkeypatch):
+    """An old driver may resolve the symbol to a null pointer with success."""
+    drv = pytest.importorskip("cuda.bindings.driver")
+    monkeypatch.setattr(cuda_mem_ops, "_batch_memcpy", None)
+    monkeypatch.setattr(cuda_mem_ops.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(
+        drv, "cuGetProcAddress", lambda *_: (drv.CUresult.CUDA_SUCCESS, 0, None)
+    )
+    with pytest.raises(RuntimeError, match="cuMemcpyBatchAsync"):
+        cuda_mem_ops.ensure_batch_memcpy()
+    assert _resolve(monkeypatch) == 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_batch_memcpy_of_nothing_is_a_noop(monkeypatch):
+    fn = MagicMock()
+    monkeypatch.setattr(cuda_mem_ops, "_batch_memcpy", (fn, 1))
+    monkeypatch.setattr(cuda_mem_ops, "_max_batch_descriptors", 0)
+    empty = np.array([], dtype=np.uint64)
+    cuda_mem_ops.batch_memcpy(empty, empty, empty, MagicMock(cuda_stream=0), 1)
+    fn.assert_not_called()
+
+
+@needs_cuda
 def test_uses_host_page_tables_reads_the_device_attribute():
     from cuda.bindings import driver as drv
 
-    attribute = (
-        drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
-    )
+    attr = drv.CUdevice_attribute
+    attribute = attr.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
     torch.cuda.init()
     _, device = drv.cuDeviceGet(0)
     _, value = drv.cuDeviceGetAttribute(attribute, device)
@@ -176,6 +223,7 @@ def _cpu_staging(monkeypatch, store: _FakeStore, buffer_bytes: int, log: list):
     staging._bound_thread = threading.get_ident()
     staging._stream = MagicMock()
     staging._stream.wait_event.side_effect = lambda e: log.append(("wait", e))
+    staging._stream.synchronize.side_effect = lambda: log.append(("drain",))
     staging._events = []
     for i in range(2):
         event = MagicMock()
@@ -269,7 +317,7 @@ def test_staged_get_orders_copies_and_buffer_reuse(monkeypatch):
         # Buffer 0 is refilled only after its previous copy finished.
         ("sync", 0), ("get",), ("copy", 1), ("record", 0),
         # Nothing is in flight when the load reports back.
-        ("sync", 0), ("sync", 1),
+        ("drain",),
     ]  # fmt: skip
 
 
@@ -336,7 +384,66 @@ def test_staged_get_finishes_copies_when_the_store_raises(monkeypatch):
     store.batch_get_into_multi_buffers = flaky_get
     with pytest.raises(RuntimeError, match="boom"):
         staging.get(["a", "b"], addrs, sizes)
-    assert log[-2:] == [("sync", 0), ("sync", 1)]
+    assert log[-1] == ("drain",)
+
+
+@pytest.mark.parametrize("op", ["get", "put"])
+def test_staged_transfer_drains_the_stream_when_a_copy_raises(monkeypatch, op):
+    """A copy that fails half-way may have queued DMA that no event covers."""
+    store, log = _FakeStore(), []
+    staging = _cpu_staging(monkeypatch, store, A, log)
+    _, addrs, sizes = _device_pieces(2, [A])
+    store.objects = {k: b"\x01" * A for k in "ab"}
+    monkeypatch.setattr(
+        host_staging, "batch_memcpy", MagicMock(side_effect=[None, RuntimeError("boom")])
+    )
+    config = SimpleNamespace(group_ids=["g0", "g1"])
+    args = (config,) if op == "put" else ()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        getattr(staging, op)(["a", "b"], addrs, sizes, *args)
+
+    assert log[-1] == ("drain",)
+    assert config.group_ids == ["g0", "g1"]
+
+
+def test_staged_put_cleans_up_when_the_store_raises(monkeypatch):
+    store, log = _FakeStore(), []
+    staging = _cpu_staging(monkeypatch, store, A, log)
+    _, addrs, sizes = _device_pieces(2, [A])
+    config = SimpleNamespace(group_ids=["g0", "g1"])
+    store.batch_put_from_multi_buffers = MagicMock(side_effect=RuntimeError("boom"))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        staging.put(["a", "b"], addrs, sizes, config)
+    assert log[-1] == ("drain",)
+    assert config.group_ids == ["g0", "g1"]
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_worker_close_survives_staging_errors(monkeypatch, in_flight):
+    """Every buffer is released despite errors and the store is still closed;
+    buffers that a stuck transfer may use are left alone."""
+    w = _make_bare_worker()
+    store = w.store
+    store.unregister_buffer.side_effect = RuntimeError("unregister")
+    unpin = MagicMock(side_effect=RuntimeError("unpin"))
+    monkeypatch.setattr(host_staging, "unpin_tensor", unpin)
+    thread = _make_store_sending_thread(store)
+    thread.staging = _cpu_staging(monkeypatch, store, A, [])
+    thread.staging.store_service = w.store_service
+    thread.staging._registered = [1, 2]
+    w.kv_send_thread = thread
+    if in_flight:
+        thread.request_queue.put(None)
+        clock = itertools.count(step=9)
+        monkeypatch.setattr(mooncake_store_worker.time, "monotonic", clock.__next__)
+
+    w.close()
+
+    store.close.assert_called_once_with()
+    released = 0 if in_flight else 2
+    assert store.unregister_buffer.call_count == unpin.call_count == released
 
 
 def test_recv_thread_loads_through_staging_and_reports_failures():
@@ -385,7 +492,7 @@ def test_start_load_kv_records_one_load_event_per_step():
     assert all(req.load_event is event for req in reqs)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@needs_cuda
 def test_staging_roundtrip_and_load_ordering_on_cuda():
     store = _FakeStore()
     staging = MooncakeHostStaging(
@@ -407,20 +514,19 @@ def test_staging_roundtrip_and_load_ordering_on_cuda():
         # device context itself even after another thread used this staging.
         staging.put(keys[:1], addrs[:1], sizes[:1], SimpleNamespace())
         store.calls.clear()
-        pool = ThreadPoolExecutor(1)
-        put = pool.submit(staging.put, keys, addrs, sizes, SimpleNamespace())
-        assert put.result() == [0] * num_keys
-        assert len(store.calls) == num_keys
-        assert all(_in_staging(staging, c[2][0][0]) for c in store.calls)
+        with ThreadPoolExecutor(1) as pool:
+            put = pool.submit(staging.put, keys, addrs, sizes, SimpleNamespace())
+            assert put.result() == [0] * num_keys
+            assert len(store.calls) == num_keys
+            assert all(_in_staging(staging, c[2][0][0]) for c in store.calls)
 
-        # A queued default-stream writer of stale data must land before the
-        # staged load, as with Mooncake's legacy-stream cudaMemcpy.
-        ready = torch.cuda.Event()
-        torch.cuda._sleep(50_000_000)
-        kv.zero_()
-        ready.record()
-        results = pool.submit(staging.get, keys, addrs, sizes, ready).result()
-        pool.shutdown()
+            # A queued default-stream writer of stale data must land before the
+            # staged load, as with Mooncake's legacy-stream cudaMemcpy.
+            ready = torch.Event()
+            torch.cuda._sleep(50_000_000)
+            kv.zero_()
+            ready.record()
+            results = pool.submit(staging.get, keys, addrs, sizes, ready).result()
         torch.accelerator.synchronize()
         assert results == [sum(pieces)] * num_keys
         for k in range(num_keys):

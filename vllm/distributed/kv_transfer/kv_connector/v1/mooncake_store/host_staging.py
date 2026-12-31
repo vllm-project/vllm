@@ -31,6 +31,7 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
     CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
     batch_memcpy,
+    ensure_batch_memcpy,
 )
 from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
 
@@ -48,39 +49,71 @@ def uses_host_page_tables(device_index: int) -> bool:
     """Whether the GPU reads pageable host memory through the host's page tables.
 
     This holds on a hardware-coherent host link such as NVLink-C2C (Grace).
-    There the driver copies pageable memory without its CPU bounce copy, so the
-    context lock is not held for long and staging is not needed.
+    There the driver copies pageable memory without its CPU bounce copy, so
+    direct copies are much faster than a host `memcpy` through staging.
     """
     from cuda.bindings import driver as drv
 
-    attribute = (
-        drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
-    )
+    attr = drv.CUdevice_attribute
+    attribute = attr.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
     err, device = drv.cuDeviceGet(device_index)
-    if err == drv.CUresult.CUDA_SUCCESS:
-        err, value = drv.cuDeviceGetAttribute(attribute, device)
+    if err != drv.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuDeviceGet({device_index}) failed: {err}")
+    err, value = drv.cuDeviceGetAttribute(attribute, device)
     if err != drv.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cuDeviceGetAttribute({attribute}) failed: {err}")
     return bool(value)
 
 
-def resolve_host_staging_bytes(configured: int | None, device_index: int) -> int:
+def resolve_host_staging_bytes(
+    configured: Any,
+    *,
+    mode: str,
+    protocol: str,
+    custom_mem_pool: bool,
+    reuse_pd_transfer_engine: bool,
+) -> int:
     """The staging budget per transfer thread; 0 disables staging.
 
-    An explicit `host_staging_bytes` wins. Unset, staging is on with
-    `DEFAULT_HOST_STAGING_BYTES` on CUDA GPUs that reach host memory over a
-    non-coherent link (PCIe), and off elsewhere, including NVLink-C2C.
+    An explicit `host_staging_bytes` wins. Unset, staging is on only where
+    Mooncake itself copies with `LOCAL_MEMCPY` (its own TCP-only engine over an
+    embedded segment) and the CUDA GPU reaches host memory over a non-coherent
+    link. Other transports access the KV cache directly.
+
+    Raises:
+        ValueError: `configured` is not a usable size on this platform.
     """
     if configured is not None:
+        if (
+            isinstance(configured, bool)
+            or not isinstance(configured, int)
+            or configured < 0
+            or 0 < configured < 2 * STAGING_ALIGNMENT
+        ):
+            raise ValueError(
+                "host_staging_bytes must be 0 or an integer number of bytes >= "
+                f"{2 * STAGING_ALIGNMENT}, got {configured!r}"
+            )
+        if configured and not current_platform.is_cuda():
+            raise ValueError("host_staging_bytes > 0 requires a CUDA GPU")
         return configured
-    if not current_platform.is_cuda():
+
+    if (
+        mode != "embedded"
+        or protocol != "tcp"
+        or custom_mem_pool
+        or reuse_pd_transfer_engine
+        or not current_platform.is_cuda()
+    ):
         return 0
     try:
-        coherent = uses_host_page_tables(device_index)
+        if uses_host_page_tables(torch.accelerator.current_device_index()):
+            return 0
+        ensure_batch_memcpy()
     except (ImportError, RuntimeError) as e:
         logger.warning("Mooncake host staging left off: %s", e)
         return 0
-    return 0 if coherent else DEFAULT_HOST_STAGING_BYTES
+    return DEFAULT_HOST_STAGING_BYTES
 
 
 @dataclass(frozen=True)
@@ -160,11 +193,10 @@ class MooncakeHostStaging:
         self.store_service = store_service
         self.device = device
         self.buffer_bytes = total_bytes // 2 // STAGING_ALIGNMENT * STAGING_ALIGNMENT
-        if self.buffer_bytes <= 0:
-            raise ValueError(f"host_staging_bytes={total_bytes} is too small")
         self._buffers: list[torch.Tensor] = []
         self._registered: list[int] = []
         try:
+            ensure_batch_memcpy()
             for _ in range(2):
                 buffer = alloc_host_buffer(self.buffer_bytes)
                 pin_tensor(buffer)
@@ -176,14 +208,15 @@ class MooncakeHostStaging:
                         f"Mooncake register_buffer failed for staging {addr:#x}: {ret}"
                     )
                 self._registered.append(addr)
+            with torch.accelerator.device_index(device.index):
+                self._stream = torch.cuda.Stream()
+                # Created up front: event creation takes the CUDA context lock.
+                self._events = [torch.Event() for _ in self._buffers]
+                for event in self._events:
+                    event.record(self._stream)
         except Exception:
             self.close()
             raise
-        self._stream = torch.cuda.Stream(device=device)
-        # Created up front: event creation takes the CUDA context lock.
-        self._events = [torch.cuda.Event() for _ in self._buffers]
-        for event in self._events:
-            event.record(self._stream)
         self._bound_thread: int | None = None
         logger.info(
             "Mooncake host staging: 2 x %.1f MiB pinned buffers on %s",
@@ -192,12 +225,21 @@ class MooncakeHostStaging:
         )
 
     def close(self) -> None:
+        """Release the buffers. Errors are logged, so teardown always goes on."""
         for addr in self._registered:
-            if self.store_service.store.unregister_buffer(addr) != 0:
-                logger.warning("Mooncake unregister_buffer failed for %#x", addr)
+            try:
+                if (ret := self.store_service.store.unregister_buffer(addr)) != 0:
+                    logger.warning(
+                        "Mooncake unregister_buffer failed for %#x: %s", addr, ret
+                    )
+            except Exception as e:
+                logger.warning("Mooncake unregister_buffer failed for %#x: %s", addr, e)
         self._registered = []
         for buffer in self._buffers:
-            unpin_tensor(buffer)
+            try:
+                unpin_tensor(buffer)
+            except Exception as e:
+                logger.warning("Failed to unpin a Mooncake staging buffer: %s", e)
         self._buffers = []
 
     def _bind_thread(self) -> None:
@@ -206,31 +248,29 @@ class MooncakeHostStaging:
             current_platform.set_device(self.device)
             self._bound_thread = threading.get_ident()
 
-    def _sync(self) -> None:
-        for event in self._events:
-            event.synchronize()
-
     def get(
         self,
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
-        ready_event: torch.cuda.Event | None = None,
+        ready_event: torch.Event | None = None,
     ) -> list[int]:
         """Load keys into device pieces after the work `ready_event` marks."""
         self._bind_thread()
         if ready_event is not None:
             self._stream.wait_event(ready_event)
         results: list[int] = []
+        slot = 0
         try:
-            for i, batch in enumerate(plan_staging_batches(sizes, self.buffer_bytes)):
+            for batch in plan_staging_batches(sizes, self.buffer_bytes):
                 s, e = batch.start, batch.end
                 if batch.key_offsets is None:
                     if ready_event is not None:
                         ready_event.synchronize()
                     results += self.store_service.get(keys[s:e], addrs[s:e], sizes[s:e])
                     continue
-                buffer, event = self._buffers[i % 2], self._events[i % 2]
+                buffer, event = self._buffers[slot], self._events[slot]
+                slot ^= 1
                 # The previous copy out of this buffer must be done.
                 event.synchronize()
                 base = buffer.data_ptr()
@@ -259,7 +299,7 @@ class MooncakeHostStaging:
                 event.record(self._stream)
         finally:
             # Nothing may land in the KV cache after the load reports back.
-            self._sync()
+            self._stream.synchronize()
         return results
 
     def put(
@@ -318,5 +358,5 @@ class MooncakeHostStaging:
         finally:
             if split_group_ids:
                 replicate_config.group_ids = group_ids
-            self._sync()
+            self._stream.synchronize()
         return results
