@@ -1410,6 +1410,19 @@ def test_persistent_group_seq_lens_eligibility_and_capture_refresh():
     )
     assert get_persistent_group_seq_lens_groups(kv_cfg, attn_groups, rswa_cfg) == ()
 
+    # is_mm_prefix_lm=True (e.g. Gemma 4) -> eligible for verified TRITON_ATTN
+    # compact SWA groups; runtime execute_model fail-closes active MM batches.
+    mm_prefix_cfg = SimpleNamespace(
+        kv_transfer_config=base_vllm_cfg.kv_transfer_config,
+        parallel_config=ParallelConfig(),
+        model_config=SimpleNamespace(
+            rswa_window=None, is_encoder_decoder=False, is_mm_prefix_lm=True
+        ),
+    )
+    assert get_persistent_group_seq_lens_groups(kv_cfg, attn_groups, mm_prefix_cfg) == (
+        1,
+    )
+
     # Pre-allocated persistent buffer + capture binding + FULL fill_(1) isolation
     dev = torch.device("cpu")
     bt = _make_cpu_block_tables(
@@ -1603,14 +1616,43 @@ def test_rocm_aiter_prefix_prefill_warmup_shapes_and_dispatch(monkeypatch):
         max_model_len=8192,
         max_num_reqs=16,
     )
-    assert len(shapes) == 8
-    # Covers aligned & unaligned query_len across <=16, <=64, >64, >128, >=256
-    # plus multi-req, all with non-zero prefix context_len >= block_size.
+    assert len(shapes) == 25
+    # Covers 2D aligned & unaligned query_len across <=16, <=64, >64, >128,
+    # >=256 plus multi-req, AND 3D split-KV + reduce_segments cached-prefix
+    # bands (max_seqlen_k > 512 across ctx 512/1024/2048/4096, ALL_DECODE
+    # False & True, single- & multi-req).
     per_req_qs = {n_tok // n_req for n_tok, _ctx, n_req in shapes}
     assert any(q <= 16 and q % 16 == 0 for q in per_req_qs)
     assert any(q > 64 and q % 16 != 0 for q in per_req_qs)
     assert any(q >= 256 for q in per_req_qs)
     assert any(n_req > 1 for _n_tok, _ctx, n_req in shapes)
+    seg_prefill_1 = [
+        (n_tok, ctx)
+        for n_tok, ctx, n_req in shapes
+        if n_req == 1 and n_tok > 1 and (n_tok + ctx) > 512
+    ]
+    seg_prefill_multi = [
+        (n_tok // n_req, ctx)
+        for n_tok, ctx, n_req in shapes
+        if n_req > 1 and (n_tok // n_req) > 1 and ((n_tok // n_req) + ctx) > 512
+    ]
+    seg_decode = [
+        (n_req, ctx)
+        for n_tok, ctx, n_req in shapes
+        if (n_tok // n_req) == 1 and (1 + ctx) > 512
+    ]
+    assert {ctx for _q, ctx in seg_prefill_1} >= {512, 1024, 2048, 4096}
+    assert {ctx for _q, ctx in seg_prefill_multi} >= {512, 1024, 2048, 4096}
+    assert {(r, c) for r, c in seg_decode} >= {
+        (1, 512),
+        (1, 1024),
+        (1, 2048),
+        (1, 4096),
+        (2, 512),
+        (2, 1024),
+        (2, 2048),
+        (2, 4096),
+    }
     for n_tok, ctx, n_req in shapes:
         assert n_tok <= 2048
         assert n_req <= 16
@@ -1691,7 +1733,14 @@ def test_rocm_aiter_prefix_prefill_warmup_shapes_and_dispatch(monkeypatch):
     monkeypatch.setattr(ps_mod, "get_pp_group", lambda: SimpleNamespace(world_size=1))
 
     _warmup_rocm_aiter_unified_attention(_make_worker())
-    assert len(dummy_calls) == 8
+    expected_worker_shapes = build_rocm_aiter_prefix_prefill_warmup_shapes(
+        block_size=64,
+        max_num_batched_tokens=4096,
+        max_model_len=4096,
+        max_num_reqs=4,
+    )
+    assert len(dummy_calls) == len(expected_worker_shapes)
+    assert len(dummy_calls) > 8
     for call in dummy_calls:
         assert call["skip_eplb"] is True
         assert call["allow_skip_drafts"] is True
@@ -1745,7 +1794,10 @@ def test_rocm_aiter_prefix_prefill_warmup_shapes_and_dispatch(monkeypatch):
 
     w0_ok = _make_worker(backend_name="ROCM_AITER_UNIFIED_ATTN", num_blocks=32)
     w1_no_attn = _make_worker(backend_name=None, num_blocks=32)
-    assert _run_two_rank_pp(w0_ok, w1_no_attn) == [8, 8]
+    assert _run_two_rank_pp(w0_ok, w1_no_attn) == [
+        len(expected_worker_shapes),
+        len(expected_worker_shapes),
+    ]
 
     # If rank 1 has 0 committed extensible KV blocks, NEITHER rank runs (no hang).
     w0_ok2 = _make_worker(
@@ -1753,6 +1805,129 @@ def test_rocm_aiter_prefix_prefill_warmup_shapes_and_dispatch(monkeypatch):
     )
     w1_empty = _make_worker(backend_name=None, extensible_committed=0)
     assert _run_two_rank_pp(w0_ok2, w1_empty) == [0, 0]
+
+    # Verify TRITON_ATTN prefix-prefill warmup covers 2D + short-tail (1 & 2
+    # reqs) + decode + 64-to-16 softmax-segment threshold crossings and skips
+    # non-TRITON_ATTN backends cleanly.
+    from vllm.model_executor.warmup.kernel_warmup import (
+        _warmup_triton_attn_prefix_prefill,
+    )
+
+    monkeypatch.setattr(ps_mod, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+    w_triton = _make_worker(backend_name="TRITON_ATTN")
+    w_triton.scheduler_config.max_num_seqs = 8
+    w_triton.model_runner.attn_groups[0][0].metadata_builders = [
+        SimpleNamespace(
+            max_seqs_64_segments=4,
+            softmax_segm_max=SimpleNamespace(shape=(4, 16, 64)),
+        )
+    ]
+    _warmup_triton_attn_prefix_prefill(w_triton)
+    assert len(dummy_calls) == 10
+    assert {c["num_tokens"] // c["num_reqs"] for c in dummy_calls} == {1, 2, 5, 17}
+    assert any(
+        c["num_reqs"] == 2 and (c["num_tokens"] // c["num_reqs"]) == 2
+        for c in dummy_calls
+    )
+    assert any(c["num_reqs"] == 5 and c["num_tokens"] == 5 for c in dummy_calls)
+    assert any(c["num_reqs"] == 5 and c["num_tokens"] == 10 for c in dummy_calls)
+    # Scratch-row crossing when max_num_seqs == max_seqs_64_segments == 4:
+    # req-count crossing (5) is filtered out, yet multi-req (6 tok / 3 reqs) and
+    # single-req (5 tok / 1 req) still cross scratch_rows=4 into 16 segments!
+    w_scratch = _make_worker(backend_name="TRITON_ATTN")
+    w_scratch.scheduler_config.max_num_seqs = 4
+    w_scratch.model_runner.attn_groups[0][0].metadata_builders = [
+        SimpleNamespace(
+            max_seqs_64_segments=4,
+            softmax_segm_max=SimpleNamespace(shape=(4, 16, 64)),
+        )
+    ]
+    _warmup_triton_attn_prefix_prefill(w_scratch)
+    assert any(c["num_reqs"] == 3 and c["num_tokens"] == 6 for c in dummy_calls)
+    assert any(c["num_reqs"] == 1 and c["num_tokens"] == 5 for c in dummy_calls)
+    # Tight token-budget scratch crossing: scratch_rows=32, max_num_seqs=32,
+    # max_num_batched_tokens=33 -> (q=2, r=17 -> 34 > 33) skipped, finds
+    # (q=3, r=11 -> 33 tokens); prime budget (scratch=36, max_tok=37) uses
+    # non-uniform 37 tokens across 5 reqs (max_q=8 <= MAX_3D_QUERY_LEN).
+    from vllm.model_executor.warmup.attention_warmup import (
+        build_triton_attn_prefix_prefill_warmup_shapes,
+    )
+
+    tight_shapes = build_triton_attn_prefix_prefill_warmup_shapes(
+        block_size=64,
+        max_num_batched_tokens=33,
+        max_model_len=4096,
+        max_num_reqs=32,
+        segment_switch_thresholds=((37, 32),),
+    )
+    assert (33, 64, 11) in tight_shapes
+    prime_shapes = build_triton_attn_prefix_prefill_warmup_shapes(
+        block_size=64,
+        max_num_batched_tokens=37,
+        max_model_len=4096,
+        max_num_reqs=32,
+        segment_switch_thresholds=((37, 36),),
+    )
+    assert (37, 64, 5) in prime_shapes
+    short_ctx_shapes = build_triton_attn_prefix_prefill_warmup_shapes(
+        block_size=64,
+        max_num_batched_tokens=37,
+        max_model_len=7,
+        max_num_reqs=36,
+        segment_switch_thresholds=((37, 36),),
+    )
+    assert (37, 1, 7) in short_ctx_shapes
+    tiny_scratch_shapes = build_triton_attn_prefix_prefill_warmup_shapes(
+        block_size=16,
+        max_num_batched_tokens=3,
+        max_model_len=4096,
+        max_num_reqs=2,
+        segment_switch_thresholds=((1, 1),),
+    )
+    assert (3, 16, 2) in tiny_scratch_shapes
+    assert all(c["context_len"] > 0 for c in dummy_calls)
+    _warmup_triton_attn_prefix_prefill(
+        _make_worker(backend_name="ROCM_AITER_UNIFIED_ATTN")
+    )
+    assert dummy_calls == []
+
+    # 2-rank PP union: asymmetric builders across PP ranks execute the EXACT
+    # same _dummy_run count (including scratch-row crossings) so PP collectives
+    # never diverge/hang.
+    w_pp0 = _make_worker(backend_name="TRITON_ATTN")
+    w_pp0.scheduler_config.max_num_seqs = 8
+    w_pp0.model_runner.attn_groups[0][0].metadata_builders = [
+        SimpleNamespace(
+            max_seqs_64_segments=4,
+            softmax_segm_max=SimpleNamespace(shape=(4, 16, 64)),
+        )
+    ]
+    w_pp1 = _make_worker(backend_name=None)
+    w_pp1.scheduler_config.max_num_seqs = 8
+
+    gathered_union = [((4, 4),), ()]
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda out, _obj, group=None: out.__setitem__(slice(None), gathered_union),
+    )
+
+    class _MockPPUnionGroup:
+        world_size = 2
+        cpu_group = object()
+
+        def cpu_all_reduce_(self, tensor: torch.Tensor):
+            tensor[0] = 1
+            tensor[1] = 2
+
+    pp_counts: list[int] = []
+    for w in (w_pp0, w_pp1):
+        calls: list[dict] = []
+        w.model_runner._dummy_run = lambda c=calls, **kw: c.append(dict(kw))
+        monkeypatch.setattr(ps_mod, "get_pp_group", lambda: _MockPPUnionGroup())
+        _warmup_triton_attn_prefix_prefill(w)
+        pp_counts.append(len(calls))
+    assert pp_counts == [10, 10]
 
 
 def test_sparse_kv_uncaptured_group_ids_tensor_reused_across_steps():
@@ -1782,3 +1957,419 @@ def test_sparse_kv_uncaptured_group_ids_tensor_reused_across_steps():
     assert t3 is not t1
     assert t3.tolist() == [0, 1, 2]
     assert bt._get_group_ids_tensor((0, 1, 2), (1,), dev) is t3
+
+
+def test_is_mm_prefix_lm_pure_text_keeps_cudagraph_and_active_mm_forces_eager(
+    monkeypatch,
+):
+    """For is_mm_prefix_lm=True models (e.g. Gemma 4) with captured persistent
+    SWA group_seq_lens:
+    - Capture uses strictly causal dummy inputs (mm_prefix_range_tensor is None)
+      while binding persistent _group_seq_lens_buf.
+    - Pure-text batches with sparse KV skips keep FULL/PIECEWISE CUDA/HIP
+      graphs (need_eager=False).
+    - Any active multimodal / bidirectional prefix state in the batch
+      (mm_prefix_ranges, scheduled_encoder_inputs, encoder_cache.mm_features,
+      PrefixLM blocks, or uninspectable model_state) fail-closes to eager
+      (need_eager=True).
+    """
+    import vllm.v1.worker.gpu.model_runner as mr_mod
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+    from vllm.v1.attention.backends.utils import compute_mm_prefix_range_tensor
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheGroup,
+        KVCacheLayerConfig,
+    )
+    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+    from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
+    from vllm.v1.worker.utils import AttentionGroup
+
+    # Verify causal pure-text dummy capture even with mm_prefix_ranges active
+    # on unrelated serving requests.
+    dev = torch.device("cpu")
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    kv_cfg = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"layer.0": KVCacheLayerConfig(FullAttentionManager.config(), spec)}
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "layer.1": KVCacheLayerConfig(
+                        SlidingWindowManager.config(sliding_window=128), spec
+                    )
+                }
+            ),
+        ],
+    )
+
+    class _CausalCaptureBuilder:
+        supports_update_block_table = False
+
+        def build_for_cudagraph_capture(self, common_attn_metadata):
+            common_attn_metadata.seq_lens.fill_(1)
+            mm_t = compute_mm_prefix_range_tensor(
+                common_attn_metadata.mm_req_doc_ranges,
+                common_attn_metadata.num_reqs,
+                common_attn_metadata.seq_lens.device,
+            )
+            return SimpleNamespace(
+                seq_lens=common_attn_metadata.seq_lens,
+                mm_prefix_range_tensor=mm_t,
+            )
+
+        def build(self, _prefix, common_attn_metadata, **_kw):
+            return self.build_for_cudagraph_capture(common_attn_metadata)
+
+    ag0 = AttentionGroup(TritonAttentionBackend, ["layer.0"], spec, 0)
+    ag0.metadata_builders = [_CausalCaptureBuilder()]
+    ag1 = AttentionGroup(TritonAttentionBackend, ["layer.1"], spec, 1)
+    ag1.metadata_builders = [_CausalCaptureBuilder()]
+    bt_cap = _make_cpu_block_tables(
+        num_groups=2,
+        max_num_reqs=4,
+        max_num_tokens=16,
+        max_num_blocks=8,
+        persistent_group_seq_lens_groups=(1,),
+    )
+
+    class _MMModelState:
+        max_model_len = 1024
+        mm_prefix_ranges = {"live_mm_req": [(4, 32)]}
+
+        def prepare_attn(
+            self,
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture=False,
+        ):
+            num_reqs = (
+                input_batch.num_reqs_after_padding
+                if cudagraph_mode == CUDAGraphMode.FULL
+                else input_batch.num_reqs
+            )
+            req_doc_ranges = {
+                i: self.mm_prefix_ranges.get(req_id, [])
+                for i, req_id in enumerate(input_batch.req_ids)
+            }
+            return build_attn_metadata(
+                attn_groups=attn_groups,
+                num_reqs=num_reqs,
+                num_tokens=input_batch.num_tokens,
+                query_start_loc_gpu=input_batch.query_start_loc[: num_reqs + 1],
+                query_start_loc_cpu=torch.from_numpy(
+                    input_batch.query_start_loc_np[: num_reqs + 1]
+                ),
+                max_query_len=input_batch.max_query_len or 1,
+                seq_lens=input_batch.seq_lens,
+                max_seq_len=self.max_model_len if for_capture else 16,
+                block_tables=block_tables,
+                slot_mappings=slot_mappings,
+                kv_cache_config=kv_cache_config,
+                seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+                mm_req_doc_ranges=req_doc_ranges,
+                for_cudagraph_capture=for_capture,
+                group_seq_lens=input_batch.group_seq_lens,
+            )
+
+    cap_state = prepare_inputs_to_capture(
+        num_reqs=2,
+        num_tokens=2,
+        model_state=_MMModelState(),  # type: ignore[arg-type]
+        input_buffers=InputBuffers(max_num_reqs=4, max_num_tokens=16, device=dev),
+        block_tables=bt_cap,
+        attn_groups=[[ag0], [ag1]],
+        kv_cache_config=kv_cfg,
+        full_cudagraph=True,
+    )
+    assert cap_state.attn_metadata is not None
+    assert cap_state.attn_metadata["layer.1"].mm_prefix_range_tensor is None
+    assert (
+        cap_state.attn_metadata["layer.1"].seq_lens.data_ptr()
+        == bt_cap._group_seq_lens_buf[1, :2].data_ptr()
+    )
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _fake_dispatch(*_args, **kwargs):
+        captured_calls.append(dict(kwargs))
+        return (
+            BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE, num_tokens=0, num_reqs=0
+            ),
+            None,
+        )
+
+    monkeypatch.setattr(mr_mod, "dispatch_cg_and_sync_dp", _fake_dispatch)
+
+    bt = _make_cpu_block_tables(
+        num_groups=2,
+        max_num_reqs=4,
+        max_num_tokens=16,
+        max_num_blocks=8,
+        persistent_group_seq_lens_groups=(1,),
+    )
+    bt.apply_staged_writes = lambda: None
+    bt.set_kv_pos_skip(0, {1: 64})
+
+    def _make_runner(
+        *,
+        is_mm_prefix_lm: bool = True,
+        supports_mm: bool = True,
+        model_state=None,
+        encoder_cache=None,
+        mm_req_ids: set[str] | None = None,
+    ):
+        runner = GPUModelRunner.__new__(GPUModelRunner)
+        runner.kv_connector = NO_OP_KV_CONNECTOR
+        runner.draft_tokens_handler = SimpleNamespace(begin_step=lambda _so: None)
+        runner.update_pp_decode_requests = lambda _has: None
+        runner.finish_requests = lambda _so: None
+        runner.free_states = lambda _so: None
+        runner.add_requests = lambda _so: None
+        runner.update_requests = lambda _so: None
+        runner.encoder_cache = encoder_cache
+        runner._mm_req_ids = mm_req_ids
+        runner.aux_output_connector = None
+        runner.ec_connector = NO_OP_EC_CONNECTOR
+        runner.block_tables = bt
+        runner.gather_batch_req_state = lambda _so, _dummy: (
+            SimpleNamespace(
+                req_ids=["r0"],
+                num_tokens=1,
+                decode_graph_eligible=True,
+            ),
+            1,
+        )
+        runner.pcp_manager = None
+        runner.lora_config = None
+        runner.is_encoder_decoder = False
+        runner.cudagraph_manager = None
+        runner.parallel_config = ParallelConfig()
+        runner.ubatch_runner = object()
+        runner.decode_query_len = 1
+        runner.model_config = SimpleNamespace(
+            is_mm_prefix_lm=is_mm_prefix_lm,
+            supports_multimodal_inputs=supports_mm,
+        )
+        runner.model_state = model_state
+        return runner
+
+    so = SchedulerOutput.make_empty()
+    so.num_scheduled_tokens = {"r0": 1}
+    so.total_num_scheduled_tokens = 1
+
+    # 1. Pure-text batch on is_mm_prefix_lm=True -> FULL/PIECEWISE allowed!
+    pure_text_runner = _make_runner(
+        model_state=SimpleNamespace(mm_prefix_ranges={"r0": [], "other_mm": [(0, 16)]}),
+        encoder_cache=SimpleNamespace(
+            mm_features={"r0": [], "other_mm": [object()]},
+            update_encoder_inputs=lambda *_a: None,
+        ),
+        mm_req_ids={"other_mm"},
+    )
+    pure_text_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is False
+    assert captured_calls[-1]["allow_ubatching"] is False
+
+    # 2. Active bidirectional mm_prefix_ranges in current batch -> eager!
+    active_ranges_runner = _make_runner(
+        model_state=SimpleNamespace(mm_prefix_ranges={"r0": [(4, 20)]}),
+        mm_req_ids=set(),
+    )
+    active_ranges_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is True
+
+    # 3. Active scheduled_encoder_inputs -> eager!
+    so_enc = SchedulerOutput.make_empty()
+    so_enc.num_scheduled_tokens = {"r0": 1}
+    so_enc.total_num_scheduled_tokens = 1
+    so_enc.scheduled_encoder_inputs = {"r0": [0]}
+    pure_text_runner.execute_model(so_enc)
+    assert captured_calls[-1]["need_eager"] is True
+
+    # 4. Active non-vision multimodal request tracked in _mm_req_ids on EVERY
+    # PP rank (even when encoder_cache is None on non-first PP rank!) -> eager!
+    active_pp_mm_runner = _make_runner(
+        model_state=SimpleNamespace(mm_prefix_ranges={"r0": []}),
+        encoder_cache=None,
+        mm_req_ids={"r0"},
+    )
+    active_pp_mm_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is True
+
+    # 5. Active PrefixLMMixin blocks -> eager!
+    active_blocks_runner = _make_runner(
+        model_state=SimpleNamespace(
+            mm_prefix_ranges={"r0": []}, blocks={"r0": [(0, 8)]}
+        ),
+        mm_req_ids=set(),
+    )
+    active_blocks_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is True
+
+    # 6. Fail-closed when req_id is missing or malformed (e.g. None) in
+    # mm_prefix_ranges, or model_state / mm_prefix_ranges / _mm_req_ids is
+    # uninspectable!
+    missing_req_runner = _make_runner(
+        model_state=SimpleNamespace(mm_prefix_ranges={}),
+        mm_req_ids=set(),
+    )
+    missing_req_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is True
+
+    malformed_none_runner = _make_runner(
+        model_state=SimpleNamespace(mm_prefix_ranges={"r0": None}),
+        mm_req_ids=set(),
+    )
+    malformed_none_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is True
+
+    uninspectable_runner = _make_runner(model_state=None, mm_req_ids=set())
+    uninspectable_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is True
+
+    custom_state_runner = _make_runner(model_state=SimpleNamespace(), mm_req_ids=set())
+    custom_state_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is True
+
+    missing_mm_set_runner = _make_runner(
+        model_state=SimpleNamespace(mm_prefix_ranges={"r0": []}),
+        mm_req_ids=None,
+    )
+    missing_mm_set_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is True
+
+    # 7. Non-mm_prefix_lm model stays fast even without model_state
+    non_mm_runner = _make_runner(is_mm_prefix_lm=False, model_state=None)
+    non_mm_runner.execute_model(so)
+    assert captured_calls[-1]["need_eager"] is False
+
+
+def test_block_tables_warmup_sparse_kv_kernels_cpu_and_launch_coverage(monkeypatch):
+    """BlockTables.warmup_sparse_kv_kernels skips cleanly on CPU and, when on
+    CUDA/ROCm, pre-compiles _prepare_group_seq_lens_kernel,
+    _gather_block_tables_kernel, and _compute_slot_mappings_kernel for both
+    HAS_KV_POS_SKIP=False and HAS_KV_POS_SKIP=True."""
+    import vllm.v1.worker.gpu.block_table as bt_mod
+
+    bt = _make_cpu_block_tables(
+        num_groups=2,
+        max_num_reqs=4,
+        max_num_tokens=32,
+        max_num_blocks=8,
+        persistent_group_seq_lens_groups=(1,),
+    )
+    # CPU device -> clean 0-launch no-op
+    assert bt.warmup_sparse_kv_kernels() == 0
+
+    # Verify do_not_specialize on _prepare_group_seq_lens_kernel covers strides
+    # (inspect decorator source when Triton placeholder is active on CPU-only host).
+    if bt_mod.HAS_TRITON:
+        dns = set(
+            getattr(bt_mod._prepare_group_seq_lens_kernel, "do_not_specialize", ())
+        )
+        assert {
+            "num_reqs",
+            "num_reqs_padded",
+            "kv_pos_skip_stride",
+            "out_stride",
+        } <= dns
+    else:
+        import inspect
+
+        src = inspect.getsource(bt_mod._prepare_group_seq_lens_kernel)
+        for param in (
+            "num_reqs",
+            "num_reqs_padded",
+            "kv_pos_skip_stride",
+            "out_stride",
+        ):
+            assert f'"{param}"' in src
+
+    # Exercise GPU launch matrix via fake CUDA tensors + recording Triton stubs
+    launches: list[tuple[str, tuple[int, ...], dict[str, object]]] = []
+
+    def _make_stub(name: str):
+        class _Stub:
+            def __getitem__(self, grid):
+                def _call(*_args, **kwargs):
+                    launches.append((name, grid, dict(kwargs)))
+
+                return _call
+
+        return _Stub()
+
+    monkeypatch.setattr(bt_mod, "HAS_TRITON", True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        bt_mod, "_prepare_group_seq_lens_kernel", _make_stub("prepare_gsl")
+    )
+    monkeypatch.setattr(bt_mod, "_gather_block_tables_kernel", _make_stub("gather_bt"))
+    monkeypatch.setattr(
+        bt_mod, "_compute_slot_mappings_kernel", _make_stub("compute_slots")
+    )
+
+    bt.has_sliding_window_groups = True
+    bt.block_tables = [
+        SimpleNamespace(gpu=torch.zeros((4, 8), dtype=torch.int32)) for _ in range(2)
+    ]
+    bt.block_table_ptrs = torch.zeros((2,), dtype=torch.uint64)
+    bt.block_table_strides = torch.tensor([8, 8], dtype=torch.int64)
+    bt.num_blocks = SimpleNamespace(gpu=torch.zeros((2, 4), dtype=torch.int32))
+    bt.sliding_window_reach = torch.tensor([0, 128], dtype=torch.int32)
+    bt.block_sizes_tensor = torch.tensor([16, 16], dtype=torch.int32)
+    bt.slot_mapping_enabled = torch.tensor([True, True], dtype=torch.bool)
+    bt.dcp_sharded = torch.tensor([True, True], dtype=torch.bool)
+    bt.device = SimpleNamespace(type="cuda")  # type: ignore[assignment]
+    orig_zeros = torch.zeros
+    orig_ones = torch.ones
+    orig_tensor = torch.tensor
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda *a, device=None, **kw: orig_zeros(*a, device="cpu", **kw),
+    )
+    monkeypatch.setattr(
+        torch,
+        "ones",
+        lambda *a, device=None, **kw: orig_ones(*a, device="cpu", **kw),
+    )
+    monkeypatch.setattr(
+        torch,
+        "tensor",
+        lambda *a, device=None, **kw: orig_tensor(*a, device="cpu", **kw),
+    )
+    monkeypatch.setattr(
+        bt_mod,
+        "make_slot_mappings",
+        lambda ng, nt, _dev: orig_zeros((ng, nt), dtype=torch.int64, device="cpu"),
+    )
+
+    count = bt.warmup_sparse_kv_kernels()
+    assert count == 8
+    assert len(launches) == 8
+    assert {
+        kw["HAS_KV_POS_SKIP"] for name, _g, kw in launches if name == "prepare_gsl"
+    } == {False, True}
+    assert {
+        (kw["MASK_SLIDING_WINDOW"], kw["HAS_KV_POS_SKIP"])
+        for name, _g, kw in launches
+        if name == "gather_bt"
+    } == {(False, False), (False, True), (True, False), (True, True)}
+    assert {
+        kw["HAS_KV_POS_SKIP"] for name, _g, kw in launches if name == "compute_slots"
+    } == {False, True}

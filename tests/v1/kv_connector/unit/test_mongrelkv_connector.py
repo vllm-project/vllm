@@ -9655,3 +9655,180 @@ def test_recurrent_int8_staging_single_host_sync_and_triton_scatter_ast(
             allow_gdn_transpose=False,
         )
         assert bool_count == 1, f"expected 1 sync for hetero={hetero}, got {bool_count}"
+
+
+def test_warmup_mongrelkv_kernels_cpu_noop_and_specialization_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify warmup_mongrelkv_kernels skips gracefully on CPU/non-Triton,
+    specializes every unique model KV geometry (multi-head_dim SWA + Global,
+    HND + NHD) without mutating kv_caches, and MongrelKVConnector.register_kv_caches
+    invokes and deduplicates startup warmup cleanly."""
+    import inspect
+
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as mc_mod
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels as mk_mod
+    import vllm.v1.worker.gpu.block_table as bt_mod
+
+    # All 3 dequant kernels must avoid specializing n_rows so 1 warmup binary
+    # covers every runtime batch size with zero recompilation.
+
+    for k in (
+        mk_mod._dequant_int8_g32_kv_kernel,
+        mk_mod._dequant_int4_g32_kv_kernel,
+        mk_mod._dequant_q8_0_kv_kernel,
+    ):
+        if mk_mod.HAS_TRITON:
+            assert "n_rows" in set(getattr(k, "do_not_specialize", ()))
+        else:
+            assert '"n_rows"' in inspect.getsource(k)
+
+    # CPU / None -> safe 0-launch no-op
+    assert mk_mod.warmup_mongrelkv_kernels(None) == 0
+    cpu_cache = torch.zeros((2, 4, 16, 128), dtype=torch.bfloat16)
+    assert mk_mod.warmup_mongrelkv_kernels({"layer.0": cpu_cache}) == 0
+
+    # Mocked GPU geometry test: Gemma4-like dual geometry (SWA H=8,D=256 +
+    # Global H=2,D=512, both HND & NHD) + non-KV Mamba tensor ignored!
+    launches: list[tuple[str, dict[str, Any]]] = []
+
+    def _make_stub(name: str):
+        class _Stub:
+            def __getitem__(self, _grid):
+                def _call(*_args, **kwargs):
+                    launches.append((name, dict(kwargs)))
+
+                return _call
+
+        return _Stub()
+
+    scatter_calls: list[tuple[tuple[int, ...], tuple[int, ...], torch.dtype]] = []
+
+    def _fake_scatter(kv_caches, src_tensors, _kb, _so, **_kw):
+        assert len(kv_caches) == 2 and len(src_tensors) == 2
+        assert kv_caches[0] is not kv_caches[1]
+        scatter_calls.append(
+            (
+                tuple(kv_caches[0].shape),
+                tuple(kv_caches[0].stride()),
+                kv_caches[0].dtype,
+            )
+        )
+        return []
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    def _as_fake_cuda(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(_FakeCudaTensor)
+
+    swa_t = _as_fake_cuda(torch.full((4, 8, 64, 512), 1.5, dtype=torch.bfloat16))
+    swa_dup = _as_fake_cuda(torch.full((4, 8, 64, 512), 1.5, dtype=torch.bfloat16))
+    glob_nhd = _as_fake_cuda(
+        torch.full((4, 64, 2, 1024), 2.5, dtype=torch.bfloat16).transpose(1, 2)
+    )
+    mamba_t = _as_fake_cuda(torch.zeros((4, 16, 64), dtype=torch.float32))
+    swa_snap = swa_t.clone()
+    glob_snap = glob_nhd.clone()
+
+    monkeypatch.setattr(mk_mod, "HAS_TRITON", True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        mk_mod, "_dequant_int8_g32_kv_kernel", _make_stub("dequant_int8")
+    )
+    monkeypatch.setattr(
+        mk_mod, "_dequant_int4_g32_kv_kernel", _make_stub("dequant_int4")
+    )
+    monkeypatch.setattr(mk_mod, "_dequant_q8_0_kv_kernel", _make_stub("dequant_q8_0"))
+    monkeypatch.setattr(mk_mod, "scatter_kv_layers_batched", _fake_scatter)
+    monkeypatch.setattr(
+        bt_mod, "_prepare_group_seq_lens_kernel", _make_stub("prepare_gsl")
+    )
+
+    n_launched = mk_mod.warmup_mongrelkv_kernels(
+        {
+            "layer.0": swa_t,
+            "layer.1": swa_dup,
+            "layer.5": glob_nhd,
+            "layer.mamba": mamba_t,
+        }
+    )
+    # 2 unique dequant head_dims (256, 512) * 3 kernels = 6
+    # + 2 unique scatter geometries (SWA HND, Global NHD) = 2
+    # + 2 prepare_group_seq_lens (HAS_KV_POS_SKIP False/True) = 2 -> 10 total!
+    assert n_launched == 10
+    assert {
+        (kw["HEAD_DIM"], kw["GROUPS_PER_HEAD"], kw["GROUPS_PER_BLOCK"])
+        for name, kw in launches
+        if name == "dequant_int8"
+    } == {(256, 8, 32), (512, 16, 32)}
+    assert {
+        (kw["HEAD_DIM"], kw["GROUPS_PER_HEAD"])
+        for name, kw in launches
+        if name == "dequant_q8_0"
+    } == {(256, 8), (512, 16)}
+    assert {
+        kw["HAS_KV_POS_SKIP"] for name, kw in launches if name == "prepare_gsl"
+    } == {False, True}
+    # Verify HND vs NHD strides preserved on 1-block dummy scatter destinations!
+    assert len(scatter_calls) == 2
+    assert scatter_calls[0] == (
+        (1, 8, 64, 512),
+        (8 * 64 * 512, 64 * 512, 512, 1),
+        torch.bfloat16,
+    )
+    assert scatter_calls[1] == (
+        (1, 2, 64, 1024),
+        (2 * 64 * 1024, 1024, 2 * 1024, 1),
+        torch.bfloat16,
+    )
+    # Never mutates real KV caches!
+    assert torch.equal(swa_t, swa_snap)
+    assert torch.equal(glob_nhd, glob_snap)
+
+    # Verify MongrelKVConnector.register_kv_caches triggers warmup once per
+    # unique geometry and respects kernel_config.enable_jit_warmup=False.
+    warmup_calls: list[set[str] | None] = []
+
+    def _recording_warmup(_kv_caches, *, attn_layer_names=None, **_kw):
+        warmup_calls.append(
+            set(attn_layer_names) if attn_layer_names is not None else None
+        )
+        return 4
+
+    monkeypatch.setattr(mc_mod, "warmup_mongrelkv_kernels", _recording_warmup)
+    cfg = create_vllm_config(
+        block_size=16,
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+    )
+    kv_cfg, caches = allocate_kv_caches(
+        cfg,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+                ),
+            )
+        ],
+        num_blocks=4,
+        device="cpu",
+    )
+    worker_conn = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker_conn.register_kv_caches(caches)
+    assert warmup_calls == [{"model.layers.0.self_attn"}]
+    # Re-registering identical geometry is deduplicated
+    worker_conn.register_kv_caches(caches)
+    assert len(warmup_calls) == 1
+
+    # Disabled enable_jit_warmup skips warmup_mongrelkv_kernels
+    cfg_no_jit = create_vllm_config(
+        block_size=16,
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+    )
+    cfg_no_jit.kernel_config.enable_jit_warmup = False
+    worker_conn2 = MongrelKVConnector(cfg_no_jit, KVConnectorRole.WORKER, kv_cfg)
+    worker_conn2.register_kv_caches(caches)
+    assert len(warmup_calls) == 1

@@ -462,10 +462,16 @@ def get_persistent_group_seq_lens_groups(
     ``group_seq_lens`` FULL & PIECEWISE CUDA/HIP graph capture.
 
     Fail-closed scope: enabled only when a KV connector is configured, context
-    parallelism / RSWA / encoder-decoder / MM-prefix-LM are inactive, and every
-    metadata builder in the SWA group uses a verified backend
-    (``TRITON_ATTN``) over ordinary causal ``AttentionSpec``. Unverified
-    backends retain the ``need_eager`` guard.
+    parallelism / RSWA / encoder-decoder are inactive, and every metadata
+    builder in the SWA group uses a verified backend (``TRITON_ATTN``) over
+    ordinary causal ``AttentionSpec``. Unverified backends retain the
+    ``need_eager`` guard.
+
+    Models with ``is_mm_prefix_lm`` (e.g., Gemma 4) are eligible here because
+    CUDA/HIP graph capture uses strictly causal pure-text dummy inputs (empty
+    ``mm_prefix_ranges``); ``GPUModelRunner.execute_model`` still fail-closes
+    to eager whenever sparse KV skips are combined with active multimodal /
+    bidirectional prefix tokens in the current batch.
     """
     if vllm_config.kv_transfer_config is None:
         return ()
@@ -476,11 +482,7 @@ def get_persistent_group_seq_lens_groups(
     ):
         return ()
     model_config = vllm_config.model_config
-    if (
-        model_config.rswa_window is not None
-        or model_config.is_encoder_decoder
-        or model_config.is_mm_prefix_lm
-    ):
+    if model_config.rswa_window is not None or model_config.is_encoder_decoder:
         return ()
 
     eligible: list[int] = []

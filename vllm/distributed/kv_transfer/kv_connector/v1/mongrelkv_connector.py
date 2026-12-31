@@ -72,6 +72,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels import (
     dequant_mkkv_int4_g32_kv_batched,
     dequant_mkkv_int8_g32_kv_batched,
     scatter_kv_layers_batched,
+    warmup_mongrelkv_kernels,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     _INT4_BYTE_LUT_F32,
@@ -1403,6 +1404,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._kv_cache_geometry_signature: tuple[
             tuple[str, tuple[int, ...], str, str], ...
         ] = ()
+        self._warmed_kernel_geometry_signatures: set[tuple[Any, ...]] = set()
         self._worker_cache_generation: int = 0
         self._worker_hydrated_cache: _BoundedLruCache[
             tuple[Any, ...], _HydratedPageEntry
@@ -3892,6 +3894,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._worker_hydrated_cache.clear()
         self._staging_pool.clear()
         sig: list[tuple[str, tuple[int, ...], str, str]] = []
+        warmup_sig: list[tuple[tuple[int, ...], tuple[int, ...], str, str]] = []
         for lname in sorted(kv_caches.keys()):
             t = kv_caches.get(lname)
             if isinstance(t, torch.Tensor):
@@ -3903,7 +3906,39 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         str(t.device),
                     )
                 )
+                warmup_sig.append(
+                    (
+                        tuple(int(d) for d in t.shape[1:]),
+                        tuple(int(s) for s in t.stride()[1:]),
+                        str(t.dtype),
+                        str(t.device),
+                    )
+                )
         self._kv_cache_geometry_signature = tuple(sig)
+        kernel_cfg = getattr(self._vllm_config, "kernel_config", None)
+        enable_jit_warmup = getattr(kernel_cfg, "enable_jit_warmup", True)
+        warmup_key = tuple(sorted(set(warmup_sig)))
+        if (
+            enable_jit_warmup
+            and warmup_key
+            and warmup_key not in self._warmed_kernel_geometry_signatures
+        ):
+            attn_names: set[str] | None = None
+            if self._layer_bindings:
+                attn_names = {
+                    lname
+                    for lname, b in self._layer_bindings.items()
+                    if isinstance(b.spec, AttentionSpec)
+                    and not b.is_mamba
+                    and b.indexer_kind is None
+                    and b.spec.head_size_v > 0
+                }
+            launched = warmup_mongrelkv_kernels(
+                kv_caches,
+                attn_layer_names=attn_names,
+            )
+            if launched > 0:
+                self._warmed_kernel_geometry_signatures.add(warmup_key)
 
     def unregister_kv_caches(self) -> None:
         self._kv_caches = None

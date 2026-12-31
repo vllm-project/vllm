@@ -12,7 +12,7 @@ CPU-only environments.
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -22,7 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     HYBRID_RECURRENT_GROUP_SIZE,
     MongrelKVCodecError,
 )
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _SLAB_ALIGN_BYTES: int = 16
 # Conservative FP16 scale thresholds below which |q * scale| < 65504 (max FP16).
@@ -171,7 +171,7 @@ class StagingSlabPool:
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _dequant_int8_g32_kv_kernel(
     k_q_ptr,  # [N_GROUPS, 32] int8
     k_s_ptr,  # [N_GROUPS] float16
@@ -211,7 +211,7 @@ def _dequant_int8_g32_kv_kernel(
     tl.store(out_ptr + out_v_idx, v_val, mask=q_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _dequant_int4_g32_kv_kernel(
     k_p_ptr,  # [N_GROUPS, 16] int8 (packed two signed int4 nibbles per byte)
     k_s_ptr,  # [N_GROUPS] float16
@@ -257,7 +257,7 @@ def _dequant_int4_g32_kv_kernel(
     tl.store(out_ptr + base_k + HEAD_DIM + 1, v_hi, mask=p_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _dequant_q8_0_kv_kernel(
     k_u8_ptr,  # [N_GROUPS, 34] uint8 (2B f16 scale + 32B int8)
     v_u8_ptr,  # [N_GROUPS, 34] uint8
@@ -833,3 +833,186 @@ def scatter_kv_layers_batched(
             rollback_journal.append(entry)
         dst_bn_hc[kb_dev, so_dev] = src_dev
     return written
+
+
+def warmup_mongrelkv_kernels(
+    kv_caches: Mapping[str, torch.Tensor] | Sequence[torch.Tensor] | None,
+    *,
+    attn_layer_names: Collection[str] | None = None,
+    include_group_seq_lens: bool = True,
+) -> int:
+    """Pre-compile MongrelKV Triton kernels on tiny 1-block dummy GPU tensors
+    for every unique attention KV cache geometry in ``kv_caches`` so the first
+    injected request incurs zero cold-start Triton JIT compilation stall.
+
+    Compiles ``_dequant_int8_g32_kv_kernel``, ``_dequant_int4_g32_kv_kernel``,
+    ``_dequant_q8_0_kv_kernel``, ``_scatter_kv_layers_batched_kernel`` (matching
+    each unique ``(kv_dtype, num_heads, block_size, content_dim, layout)``
+    constexpr & stride specialization), and ``_prepare_group_seq_lens_kernel``
+    (for both ``HAS_KV_POS_SKIP=False`` and ``HAS_KV_POS_SKIP=True``).
+
+    Safely skips with ``0`` launches on CPU tensors, empty caches, or
+    non-Triton / non-CUDA environments. Never mutates ``kv_caches``.
+    """
+    if kv_caches is None or not HAS_TRITON or not torch.cuda.is_available():
+        return 0
+
+    if isinstance(kv_caches, Mapping):
+        if attn_layer_names is not None:
+            tensors = [
+                kv_caches[name]
+                for name in attn_layer_names
+                if name in kv_caches and isinstance(kv_caches[name], torch.Tensor)
+            ]
+        else:
+            tensors = [t for t in kv_caches.values() if isinstance(t, torch.Tensor)]
+    else:
+        tensors = [t for t in kv_caches if isinstance(t, torch.Tensor)]
+
+    dequant_specs: list[tuple[torch.dtype, torch.device, int]] = []
+    seen_dequant: set[tuple[torch.dtype, torch.device, int]] = set()
+    scatter_specs: list[tuple[torch.dtype, torch.device, int, int, int, bool]] = []
+    seen_scatter: set[tuple[torch.dtype, torch.device, int, int, int, bool]] = set()
+    devices: list[torch.device] = []
+    seen_devices: set[torch.device] = set()
+
+    for t in tensors:
+        if not t.is_cuda:
+            continue
+        if t.device not in seen_devices:
+            seen_devices.add(t.device)
+            devices.append(t.device)
+        if t.ndim != 4 or t.dtype not in (
+            torch.bfloat16,
+            torch.float16,
+        ):
+            continue
+        _, num_heads, block_size, content_dim = (int(d) for d in t.shape)
+        if (
+            num_heads <= 0
+            or block_size <= 0
+            or content_dim < 64
+            or content_dim % 64 != 0
+            or int(t.stride(3)) != 1
+        ):
+            continue
+        head_dim = content_dim // 2
+        dq_key = (t.dtype, t.device, head_dim)
+        if dq_key not in seen_dequant:
+            seen_dequant.add(dq_key)
+            dequant_specs.append(dq_key)
+        is_nhd = (
+            int(t.stride(1)) == content_dim
+            and int(t.stride(2)) == num_heads * content_dim
+        )
+        sc_key = (t.dtype, t.device, num_heads, block_size, content_dim, is_nhd)
+        if sc_key not in seen_scatter:
+            seen_scatter.add(sc_key)
+            scatter_specs.append(sc_key)
+
+    if not devices:
+        return 0
+
+    launched = 0
+    groups_per_block = 32
+    for dtype, device, head_dim in dequant_specs:
+        n_groups = head_dim // 32
+        grid = (triton.cdiv(n_groups, groups_per_block),)
+        out = torch.empty((1, 2 * head_dim), dtype=dtype, device=device)
+        k_s = torch.zeros((n_groups,), dtype=torch.float16, device=device)
+        v_s = torch.zeros((n_groups,), dtype=torch.float16, device=device)
+
+        k_q = torch.zeros((n_groups, 32), dtype=torch.int8, device=device)
+        v_q = torch.zeros((n_groups, 32), dtype=torch.int8, device=device)
+        _dequant_int8_g32_kv_kernel[grid](
+            k_q,
+            k_s,
+            v_q,
+            v_s,
+            out,
+            1,
+            HEAD_DIM=head_dim,
+            GROUPS_PER_HEAD=n_groups,
+            GROUPS_PER_BLOCK=groups_per_block,
+        )
+        launched += 1
+
+        k_p = torch.zeros((n_groups, 16), dtype=torch.int8, device=device)
+        v_p = torch.zeros((n_groups, 16), dtype=torch.int8, device=device)
+        _dequant_int4_g32_kv_kernel[grid](
+            k_p,
+            k_s,
+            v_p,
+            v_s,
+            out,
+            1,
+            HEAD_DIM=head_dim,
+            GROUPS_PER_HEAD=n_groups,
+            GROUPS_PER_BLOCK=groups_per_block,
+        )
+        launched += 1
+
+        k_u8 = torch.zeros((n_groups, 34), dtype=torch.uint8, device=device)
+        v_u8 = torch.zeros((n_groups, 34), dtype=torch.uint8, device=device)
+        _dequant_q8_0_kv_kernel[grid](
+            k_u8,
+            v_u8,
+            out,
+            1,
+            HEAD_DIM=head_dim,
+            GROUPS_PER_HEAD=n_groups,
+            GROUPS_PER_BLOCK=groups_per_block,
+        )
+        launched += 1
+
+    for dtype, device, num_heads, block_size, content_dim, is_nhd in scatter_specs:
+        if is_nhd:
+            d0 = torch.empty(
+                (1, block_size, num_heads, content_dim), dtype=dtype, device=device
+            ).transpose(1, 2)
+            d1 = torch.empty(
+                (1, block_size, num_heads, content_dim), dtype=dtype, device=device
+            ).transpose(1, 2)
+        else:
+            d0 = torch.empty(
+                (1, num_heads, block_size, content_dim), dtype=dtype, device=device
+            )
+            d1 = torch.empty(
+                (1, num_heads, block_size, content_dim), dtype=dtype, device=device
+            )
+        s0 = torch.zeros((1, num_heads, content_dim), dtype=dtype, device=device)
+        s1 = torch.zeros((1, num_heads, content_dim), dtype=dtype, device=device)
+        kb = torch.zeros((1,), dtype=torch.int64, device=device)
+        so = torch.zeros((1,), dtype=torch.int64, device=device)
+        scatter_kv_layers_batched([d0, d1], [s0, s1], kb, so)
+        launched += 1
+
+    if include_group_seq_lens:
+        try:
+            from vllm.v1.worker.gpu.block_table import _prepare_group_seq_lens_kernel
+        except ImportError:
+            _prepare_group_seq_lens_kernel = None
+        if _prepare_group_seq_lens_kernel is not None:
+            for device in devices:
+                gids = torch.zeros((1,), dtype=torch.int32, device=device)
+                idx = torch.zeros((1,), dtype=torch.int64, device=device)
+                seq = torch.ones((1,), dtype=torch.int32, device=device)
+                skips = torch.zeros((1, 16), dtype=torch.int32, device=device)
+                out_g = torch.zeros((1, 16), dtype=torch.int32, device=device)
+                for has_skip in (False, True):
+                    _prepare_group_seq_lens_kernel[(1,)](
+                        gids,
+                        idx,
+                        seq,
+                        skips,
+                        skips.stride(0),
+                        out_g,
+                        out_g.stride(0),
+                        1,
+                        1,
+                        HAS_KV_POS_SKIP=has_skip,
+                        BLOCK_SIZE=1024,
+                    )
+                    launched += 1
+
+    return launched

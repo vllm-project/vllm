@@ -5,7 +5,7 @@ from collections.abc import Iterable, Mapping, Sequence
 import numpy as np
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.buffer_utils import (
@@ -599,6 +599,109 @@ class BlockTables:
         # rather than allocating a new tensor.
         return self.slot_mappings[:, :num_tokens]
 
+    def warmup_sparse_kv_kernels(self) -> int:
+        """Pre-compile sparse-KV Triton block-table, slot-mapping, and
+        group-seq-lens kernels (including ``HAS_KV_POS_SKIP=True``) on tiny
+        throwaway GPU buffers so the first sparse KV connector request incurs
+        zero cold-start JIT compilation stall.
+
+        Returns the number of Triton kernel launches issued (0 on CPU / empty /
+        non-Triton environments).
+        """
+        if (
+            not HAS_TRITON
+            or not torch.cuda.is_available()
+            or self.device.type != "cuda"
+            or self.num_kv_cache_groups == 0
+        ):
+            return 0
+
+        launched = 0
+        dummy_idx = torch.tensor([-1], dtype=torch.int64, device=self.device)
+        dummy_gids = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        dummy_seq = torch.ones((1,), dtype=torch.int32, device=self.device)
+        dummy_gseq_out = torch.zeros(
+            (self.num_kv_cache_groups, self.max_num_reqs),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        for has_skip in (False, True):
+            _prepare_group_seq_lens_kernel[(1,)](
+                dummy_gids,
+                dummy_idx,
+                dummy_seq,
+                self.kv_pos_skip.gpu,
+                self.kv_pos_skip.gpu.stride(0),
+                dummy_gseq_out,
+                dummy_gseq_out.stride(0),
+                1,
+                1,
+                HAS_KV_POS_SKIP=has_skip,
+                BLOCK_SIZE=1024,
+            )
+            launched += 1
+
+        dummy_bt_dst = [
+            torch.zeros((1, b.gpu.shape[1]), dtype=torch.int32, device=self.device)
+            for b in self.block_tables
+        ]
+        dummy_bt_ptrs = self._make_ptr_tensor(dummy_bt_dst)
+        dummy_computed = torch.zeros(
+            (self.max_num_reqs,), dtype=torch.int32, device=self.device
+        )
+        mask_modes = (False, True) if self.has_sliding_window_groups else (False,)
+        for mask_sw in mask_modes:
+            for has_skip in (False, True):
+                _gather_block_tables_kernel[(self.num_kv_cache_groups, 1)](
+                    dummy_idx,
+                    self.block_table_ptrs,
+                    dummy_bt_ptrs,
+                    self.block_table_strides,
+                    self.num_blocks.gpu,
+                    self.num_blocks.gpu.stride(0),
+                    0,
+                    dummy_computed if mask_sw else self.sliding_window_reach,
+                    self.sliding_window_reach,
+                    self.block_sizes_tensor,
+                    self.kv_pos_skip.gpu,
+                    self.kv_pos_skip.gpu.stride(0),
+                    MASK_SLIDING_WINDOW=mask_sw,
+                    HAS_KV_POS_SKIP=has_skip,
+                    BLOCK_SIZE=1024,
+                )
+                launched += 1
+
+        dummy_slots = make_slot_mappings(
+            self.num_kv_cache_groups, self.slot_mappings.shape[1], self.device
+        )
+        dummy_qsl = torch.tensor([0, 0], dtype=torch.int32, device=self.device)
+        dummy_pos = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        for has_skip in (False, True):
+            _compute_slot_mappings_kernel[(self.num_kv_cache_groups, 2)](
+                dummy_slots.shape[1],
+                dummy_idx,
+                dummy_qsl,
+                dummy_pos,
+                self.block_table_ptrs,
+                self.block_table_strides,
+                self.block_sizes_tensor,
+                self.slot_mapping_enabled,
+                self.dcp_sharded,
+                dummy_slots,
+                dummy_slots.stride(0),
+                self.kv_pos_skip.gpu,
+                self.kv_pos_skip.gpu.stride(0),
+                self.cp_rank,
+                CP_SIZE=self.cp_size,
+                CP_INTERLEAVE=self.cp_interleave,
+                PAD_ID=PAD_SLOT_ID,
+                HAS_KV_POS_SKIP=has_skip,
+                TRITON_BLOCK_SIZE=1024,
+            )
+            launched += 1
+
+        return launched
+
 
 @triton.jit(do_not_specialize=["num_reqs"])
 def _gather_block_tables_kernel(
@@ -759,7 +862,14 @@ def _compute_slot_mappings_kernel(
         tl.store(slot_mapping_ptr + offset, slot_ids, mask=offset < end_idx)
 
 
-@triton.jit(do_not_specialize=["num_reqs", "num_reqs_padded"])
+@triton.jit(
+    do_not_specialize=[
+        "num_reqs",
+        "num_reqs_padded",
+        "kv_pos_skip_stride",
+        "out_stride",
+    ]
+)
 def _prepare_group_seq_lens_kernel(
     group_ids_ptr,  # [num_active_groups]
     idx_mapping_ptr,  # [num_reqs]

@@ -309,6 +309,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.encoder_cache = None
         if self.supports_mm_inputs and self.is_first_pp_rank:
             self.encoder_cache = EncoderCache()
+        # Mirrored on every PP rank (encoder_cache exists only on PP rank 0)
+        # so all PP stages agree on mm_prefix_lm graph-replay guards.
+        self._mm_req_ids: set[str] = set()
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
         self.num_speculative_steps = vllm_config.num_speculative_tokens
@@ -1375,6 +1378,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
+        if (mm_req_ids := getattr(self, "_mm_req_ids", None)) is not None:
+            mm_req_ids.discard(req_id)
         self.draft_tokens_handler.discard(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
@@ -1455,6 +1460,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             if self.encoder_cache is not None:
                 self.encoder_cache.add_request(req_id, new_req_data.mm_features)
+            if (mm_req_ids := getattr(self, "_mm_req_ids", None)) is not None:
+                if new_req_data.mm_features:
+                    mm_req_ids.add(req_id)
+                else:
+                    mm_req_ids.discard(req_id)
 
             self.model_state.add_request(req_index, new_req_data)
             mrope_position_delta = self.model_state.get_mrope_position_delta(req_index)
@@ -1984,6 +1994,61 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def _batch_has_active_mm_prefix(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: "BatchReqState | None",
+    ) -> bool:
+        """Return True if an ``is_mm_prefix_lm`` model's current batch has
+        active multimodal or bidirectional prefix tokens (fail-closed).
+
+        Pure-text prefill and decode steps on multimodal-capable prefix-LM
+        models (e.g., Gemma 4) carry empty ``mm_prefix_ranges`` and zero
+        multimodal features, so they remain strictly causal and safely replay
+        captured FULL & PIECEWISE CUDA/HIP graphs.
+        """
+        model_config = getattr(self, "model_config", None)
+        if not getattr(model_config, "is_mm_prefix_lm", False):
+            return False
+        if scheduler_output.scheduled_encoder_inputs:
+            return True
+        req_ids = (
+            batch_req_state.req_ids
+            if batch_req_state is not None
+            else tuple(scheduler_output.num_scheduled_tokens.keys())
+        )
+        if not req_ids:
+            return False
+        model_state = getattr(self, "model_state", None)
+        if model_state is None:
+            # Fail-closed if prefix-LM state cannot be inspected.
+            return True
+        supports_mm = bool(getattr(model_config, "supports_multimodal_inputs", True))
+        mm_prefix_ranges = getattr(model_state, "mm_prefix_ranges", None)
+        if mm_prefix_ranges is None:
+            if supports_mm:
+                # Fail-closed for custom/unrecognized ModelState lacking
+                # mm_prefix_ranges tracking.
+                return True
+        elif any(
+            not (
+                req_id in mm_prefix_ranges
+                and isinstance(mm_prefix_ranges[req_id], list)
+                and len(mm_prefix_ranges[req_id]) == 0
+            )
+            for req_id in req_ids
+        ):
+            # Require explicit per-request empty list `[]`; missing, None,
+            # non-list, or non-empty entries fail closed to eager.
+            return True
+        blocks = getattr(model_state, "blocks", None)
+        if blocks and any(blocks.get(req_id) for req_id in req_ids):
+            return True
+        mm_req_ids = getattr(self, "_mm_req_ids", None)
+        if mm_req_ids is None:
+            return supports_mm
+        return any(req_id in mm_req_ids for req_id in req_ids)
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -2061,15 +2126,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Sparse KV connectors that compact unpopulated prefix groups supply
         # per-group adjusted seq_lens. Verified compact-SWA groups capture a
         # persistent _group_seq_lens_buf for FULL & PIECEWISE graphs; any
-        # uncaptured sparse-skip group still forces eager (fail-closed), and
-        # microbatching stays disabled while sparse skips are active.
+        # uncaptured sparse-skip group — or any active multimodal /
+        # bidirectional prefix tokens on an is_mm_prefix_lm model — still
+        # forces eager (fail-closed), and microbatching stays disabled while
+        # sparse skips are active.
         has_sparse_kv_skips = (
             not dummy_run
             and hasattr(self, "block_tables")
             and self.block_tables.has_sparse_kv_skips
         )
-        need_eager_for_sparse_kv = (
-            has_sparse_kv_skips and self.block_tables.has_uncaptured_sparse_kv_skips()
+        has_active_mm_prefix = (
+            not dummy_run
+            and has_sparse_kv_skips
+            and self._batch_has_active_mm_prefix(scheduler_output, batch_req_state)
+        )
+        need_eager_for_sparse_kv = has_sparse_kv_skips and (
+            self.block_tables.has_uncaptured_sparse_kv_skips() or has_active_mm_prefix
         )
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
@@ -2264,7 +2336,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if need_eager_for_sparse_kv:
                 assert batch_desc.cg_mode != CUDAGraphMode.FULL, (
                     "FULL cudagraph replay is unsupported with uncaptured "
-                    "sparse_kv_group_skips"
+                    "sparse_kv_group_skips or active mm_prefix_lm tokens"
                 )
             if has_sparse_kv_skips:
                 assert batch_desc.num_ubatches == 1, (
