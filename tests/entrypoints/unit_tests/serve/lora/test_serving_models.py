@@ -237,3 +237,54 @@ def test_get_message_types_maps_audio_parts_to_audio(content_type, part):
     )
 
     assert serving._get_message_types(request) == {"audio"}
+
+
+def test_get_message_types_ignores_string_and_non_string_type_parts():
+    """String items (even containing the substring 'type') and malformed
+    non-string `type` values in content lists must not crash."""
+    serving = object.__new__(BaseServing)
+    request = SimpleNamespace(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    "What type of video is this?",
+                    {"type": None},
+                    {"type": 123, "image_url": "http://example.com/ignored.png"},
+                    {"type": ""},
+                    {"type": "video_url", "video_url": {"url": "http://example.com/v"}},
+                ],
+            }
+        ]
+    )
+
+    assert serving._get_message_types(request) == {"video"}
+
+
+@pytest.mark.parametrize(
+    ("part", "expected_modality"),
+    [
+        ({"image_url": "http://example.com/a.png"}, "image"),
+        ({"image_pil": object()}, "image"),
+        ({"image_embeds": "base64data"}, "image"),
+        ({"type": None, "image_url": "http://example.com/a.png"}, "image"),
+        ({"audio_url": "http://example.com/a.wav"}, "audio"),
+        ({"input_audio": {"data": "abc", "format": "wav"}}, "audio"),
+        ({"audio_embeds": "base64data"}, "audio"),
+        ({"video_url": "http://example.com/v.mp4"}, "video"),
+        ({"video_embeds": "base64data", "audio_embeds": "track"}, "video"),
+    ],
+)
+def test_get_message_types_infers_typeless_multimodal_parts(part, expected_modality):
+    """Typeless shorthand multimodal content dicts must resolve to their
+    modality so default multimodal LoRAs activate."""
+    serving = _make_pooling_serving(expected_modality)
+    request = SimpleNamespace(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": ["Describe this media", part]}],
+    )
+
+    assert serving._get_message_types(request) == {expected_modality}
+    lora = serving._maybe_get_adapters(request, supports_default_mm_loras=True)
+    assert lora is not None
+    assert lora.lora_name == expected_modality
