@@ -24,7 +24,7 @@ from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import EMPTY_MM_PARAMS, ChatParams, MMParams, TokenizeParams
+from .params import ChatParams, MMParams, TokenizeParams
 
 _K3_THINKING_EFFORTS = ("low", "high", "max")
 _K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
@@ -331,8 +331,10 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
-        mm_params: MMParams = EMPTY_MM_PARAMS,
+        mm_params: MMParams | None = None,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        if mm_params is None:
+            mm_params = self.resolve_mm_params(None)
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
             messages, mm_params, content_format="openai"
@@ -352,8 +354,10 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
-        mm_params: MMParams = EMPTY_MM_PARAMS,
+        mm_params: MMParams | None = None,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        if mm_params is None:
+            mm_params = self.resolve_mm_params(None)
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
             messages, mm_params, content_format="openai"
