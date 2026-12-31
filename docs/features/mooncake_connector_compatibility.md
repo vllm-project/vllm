@@ -66,7 +66,7 @@ On Qwen3.5, match `num_speculative_tokens` because it changes the GDN convolutio
 
 ### Recurrent state
 
-For Qwen3.5 GDN, leave ReplaySSM disabled on both sides. vLLM rejects `--use-replayssm` with a KV connector for this model.
+For Qwen3.5 GDN, leave ReplaySSM disabled on both sides. vLLM rejects `--use-replayssm` with Mooncake connectors.
 
 Request and pull shard the GDN convolution's Q, K and V channels independently and the recurrent state by value head. Layerwise transfer requires equal TP sizes for all recurrent and ring states.
 
