@@ -516,6 +516,7 @@ class EngineArgs:
     kv_cache_dtype: CacheDType | str = CacheConfig.cache_dtype
     seed: int = ModelConfig.seed
     max_model_len: int = ModelConfig.max_model_len
+    allow_long_max_model_len: bool = ModelConfig.allow_long_max_model_len
     cudagraph_capture_sizes: list[int] | None = (
         CompilationConfig.cudagraph_capture_sizes
     )
@@ -708,6 +709,9 @@ class EngineArgs:
     )
     io_processor_plugin: str | None = None
     renderer_num_workers: int | None = None
+    renderer_prefix_token_cache_tokens: int = (
+        ModelConfig.renderer_prefix_token_cache_tokens
+    )
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
     video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
     video_pruning_method: str = MultiModalConfig.video_pruning_method
@@ -853,6 +857,9 @@ class EngineArgs:
 
     kv_cache_dtype_skip_layers: list[str] = get_field(
         CacheConfig, "kv_cache_dtype_skip_layers"
+    )
+    kv_cache_dtype_per_layer: dict[CacheDType, str] = get_field(
+        CacheConfig, "kv_cache_dtype_per_layer"
     )
     mamba_cache_dtype: MambaDType = CacheConfig.mamba_cache_dtype
     mamba_ssm_cache_dtype: MambaSSMDType = CacheConfig.mamba_ssm_cache_dtype
@@ -1049,6 +1056,10 @@ class EngineArgs:
             "--tokenizer-revision", **model_kwargs["tokenizer_revision"]
         )
         model_group.add_argument("--max-model-len", **model_kwargs["max_model_len"])
+        model_group.add_argument(
+            "--allow-long-max-model-len",
+            **model_kwargs["allow_long_max_model_len"],
+        )
         model_group.add_argument("--quantization", "-q", **model_kwargs["quantization"])
         model_group.add_argument(
             "--quantization-config", **model_kwargs["quantization_config"]
@@ -1135,6 +1146,10 @@ class EngineArgs:
         model_group.add_argument(
             "--renderer-num-workers",
             **model_kwargs["renderer_num_workers"],
+        )
+        model_group.add_argument(
+            "--renderer-prefix-token-cache-tokens",
+            **model_kwargs["renderer_prefix_token_cache_tokens"],
         )
 
         # Model loading arguments
@@ -1506,6 +1521,9 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--kv-cache-dtype-skip-layers", **cache_kwargs["kv_cache_dtype_skip_layers"]
+        )
+        cache_group.add_argument(
+            "--kv-cache-dtype-per-layer", **cache_kwargs["kv_cache_dtype_per_layer"]
         )
         cache_group.add_argument(
             "--kv-sharing-fast-prefill", **cache_kwargs["kv_sharing_fast_prefill"]
@@ -2165,6 +2183,7 @@ class EngineArgs:
             model_class_overrides=self.model_class_overrides,
             tokenizer_revision=self.tokenizer_revision,
             max_model_len=self.max_model_len,
+            allow_long_max_model_len=self.allow_long_max_model_len,
             quantization=self.quantization,
             quantization_config=quantization_config,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
@@ -2222,6 +2241,7 @@ class EngineArgs:
             mm_processor_device=self.mm_processor_device,
             io_processor_plugin=self.io_processor_plugin,
             renderer_num_workers=self.renderer_num_workers,
+            renderer_prefix_token_cache_tokens=self.renderer_prefix_token_cache_tokens,
         )
 
     def validate_tensorizer_args(self):
@@ -2510,6 +2530,7 @@ class EngineArgs:
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
+            kv_cache_dtype_per_layer=self.kv_cache_dtype_per_layer,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
             swa_bounded_replay=self.swa_bounded_replay,
             mamba_cache_dtype=self.mamba_cache_dtype,
@@ -2524,6 +2545,14 @@ class EngineArgs:
             kv_offloading_size=self.kv_offloading_size,
             kv_offloading_backend=self.kv_offloading_backend,
         )
+
+        if per_layer := cache_config.resolved_kv_cache_dtype_per_layer:
+            num_layers = model_config.get_total_num_hidden_layers()
+            if bad := [i for i in per_layer if i >= num_layers]:
+                raise ValueError(
+                    f"kv_cache_dtype_per_layer layer indices {bad} are out of "
+                    f"range for a model with {num_layers} layers."
+                )
 
         # TurboQuant and UltraQuant both keep boundary attention layers at the
         # native dtype, and compute those layers the same way.
