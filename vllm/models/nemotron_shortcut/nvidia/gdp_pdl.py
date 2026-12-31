@@ -27,11 +27,14 @@ start while its predecessor drains: every kernel waits on
 
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import cdiv, next_power_of_2
 
 logger = init_logger(__name__)
 
@@ -47,6 +50,7 @@ if HAS_TRITON:
     def _rows_gather_kernel(
         src,
         idx,
+        s_idx,
         keep,
         dst,
         s_src,
@@ -61,7 +65,7 @@ if HAS_TRITON:
         i = tl.program_id(1).to(tl.int64)
         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         m = offs < ROW
-        j = tl.load(idx + i).to(tl.int64)
+        j = tl.load(idx + i * s_idx).to(tl.int64)
         j = tl.where(j < 0, j + n_src, j)
         if MASKED:  # noqa: SIM108 (a constexpr branch)
             m_src = m & tl.load(keep + i).to(tl.int1)
@@ -74,6 +78,7 @@ if HAS_TRITON:
     def _rows_scatter_kernel(
         dst,
         idx,
+        s_idx,
         src,
         s_dst,
         s_src,
@@ -87,7 +92,7 @@ if HAS_TRITON:
         i = tl.program_id(1).to(tl.int64)
         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         m = offs < ROW
-        j = tl.load(idx + i).to(tl.int64)
+        j = tl.load(idx + i * s_idx).to(tl.int64)
         j = tl.where(j < 0, j + n_dst, j)
         v = tl.load(src + i * s_src + offs, mask=m)
         tl.store(dst + j * s_dst + offs, v, mask=m)
@@ -120,17 +125,13 @@ def _dense_rows(t: torch.Tensor) -> bool:
 
 
 def _index_ok(idx: torch.Tensor, n: int) -> bool:
-    return (
-        idx.dim() == 1
-        and idx.numel() == n
-        and idx.dtype in (torch.int32, torch.int64)
-        and idx.is_contiguous()
-    )
+    return idx.shape == (n,) and idx.dtype in (torch.int32, torch.int64)
 
 
+@functools.lru_cache(maxsize=64)
 def _block(row: int) -> tuple[int, int]:
-    block = min(1024, triton.next_power_of_2(row))
-    return block, triton.cdiv(row, block)
+    block = min(1024, next_power_of_2(row))
+    return block, cdiv(row, block)
 
 
 def _words(t: torch.Tensor) -> torch.Tensor:
@@ -166,6 +167,7 @@ def gather_rows(
     _rows_gather_kernel[(nblk, n)](
         _words(src),
         idx,
+        idx.stride(0),
         idx if keep is None else keep,
         _words(out),
         src.stride(0),
@@ -198,6 +200,7 @@ def scatter_rows(dst: torch.Tensor, idx: torch.Tensor, src: torch.Tensor) -> boo
     _rows_scatter_kernel[(nblk, n)](
         _words(dst),
         idx,
+        idx.stride(0),
         _words(src),
         dst.stride(0),
         src.stride(0),

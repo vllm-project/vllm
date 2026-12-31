@@ -20,16 +20,10 @@ at HBM speed), up to 64 the cluster split-K and past it cuBLAS (the split-K tile
 at 64 columns and re-read the weight per column tile)."""
 
 import torch
+from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as warp_splitk
 
+from ..common.host import stream as current_stream
 from .projection import PreparedProjection
-from .warp_splitk import (
-    _CTA_RESERVED_SMEM,
-    _SM_SMEM_BYTES,
-    PreparedWarpSplitK,
-    WarpSplitKTactic,
-    _smem_bytes,
-    check_tactic,
-)
 
 WARP_ROWS = 16  # warp split-K up to here
 SPLIT_K_ROWS = 64  # cluster split-K up to here; cuBLAS past it
@@ -43,20 +37,51 @@ def warp_tactic(m, n, k, sms):
     token = 8 if m <= 8 else 16 if m <= 16 else 32
     k_tile = 256 if k % 256 == 0 and k // 256 != 2 else 128
     ctas = (n // output) * -(-m // token)
-    resident = -(-ctas // sms)
-    best = None
-    for stages in range(2, min(16, k // k_tile) + 1):
-        t = WarpSplitKTactic(output, token, k_tile, stages, 2)
-        if resident * (_smem_bytes(t) + _CTA_RESERVED_SMEM) <= _SM_SMEM_BYTES:
-            best = t
-    if best is None:
-        best = WarpSplitKTactic(output, token, k_tile, 2, 2)
-    check_tactic(best, n, k)
-    return best
+    rings = range(2, min(16, k // k_tile) + 1)
+    stages = warp_splitk._resident_ring(output, token, k_tile, rings, -(-ctas // sms))
+    tactic = warp_splitk.WarpSplitKTactic(output, token, k_tile, stages, 2)
+    warp_splitk.validate_tactic(tactic, m, n, k)
+    return tactic
 
 
 def warp_eligible(n, k):
     return n % 16 == 0 and k % 128 == 0 and k // 128 <= 64
+
+
+class PreparedWarpSplitK:
+    """`out[M, N] = x[M, K] @ weight[N, K]^T` on FlashInfer's warp split-K with a
+    tactic per M <= 32, compiled here; packed row-major BF16, 32 B aligned.
+
+    `run` launches the compiled code itself: `run_warp_splitk_dense` also validates
+    its operands, which adds a third to the host time of an eager call."""
+
+    def __init__(self, weight, tactics):
+        n, k = weight.shape
+        if (
+            weight.dtype != torch.bfloat16
+            or weight.stride() != (k, 1)
+            or weight.data_ptr() % 32
+        ):
+            raise ValueError("warp split-K weights are packed, 32 B aligned BF16")
+        self.codes = {
+            m: warp_splitk._compile(
+                weight.device.index, weight.dtype, n, k, tactic, True, False
+            )  # PDL, no bias
+            for m, tactic in tactics.items()
+        }
+        self.weight_view = warp_splitk._from_dlpack(weight)
+
+    def run(self, x, out):
+        view = warp_splitk._from_dlpack
+        # The kernel never reads its bias argument; a row of `out` fills it.
+        self.codes[x.shape[0]](
+            self.weight_view,
+            view(x, dynamic_m=True),
+            view(out[0]),
+            view(out, dynamic_m=True),
+            current_stream(x.device),
+        )
+        return out
 
 
 class DecodeProjection:

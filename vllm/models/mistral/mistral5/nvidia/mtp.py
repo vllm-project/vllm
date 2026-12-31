@@ -170,7 +170,9 @@ class Mistral5MTPDecoderLayer(nn.Module):
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
-        shortcut_in = residual if self.has_shortcut else None
+        # The shortcut reads the pre-attention residual, which
+        # post_attention_layernorm may update in place.
+        shortcut_in = residual.clone() if self.has_shortcut else None
         attn_out = self.self_attn(normed_attn)
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
