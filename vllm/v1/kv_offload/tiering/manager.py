@@ -456,9 +456,6 @@ class _SecondaryTierFacingParent(ParentManager):
             keys, {}, req_context, self._origin_idx, kind=JobKind.SERVE, promote=promote
         )
 
-    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        return self._m._is_landing(key, req_context)
-
     def on_request_finished(self, req_context: ReqContext) -> None:
         return self._m.on_request_finished(
             req_context, exclude_tier_idx=self._origin_idx
@@ -1447,15 +1444,6 @@ class TieringOffloadingManager(OffloadingManager):
             return False
         self._queue_promotion(tier_idx, key, position, req_context)
         return True
-
-    def _is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        """Whether `key` is queued or being promoted, or written into the
-        primary, so it lands without another claim."""
-        return (
-            key in self._inflight_promotion_keys
-            or self.primary_tier.lookup([key], req_context)[0]
-            is LookupResult.HIT_PENDING
-        )
 
     def _promotion_cannot_hit(self, key: OffloadKey) -> bool:
         """An invalidated chunk stays in primary until its transfers finish

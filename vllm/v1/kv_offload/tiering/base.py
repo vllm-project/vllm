@@ -267,13 +267,6 @@ class ParentManager(ABC):
         ...
 
     @abstractmethod
-    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        """Whether `key` is on its way into the primary tier: a promotion of
-        it is queued or running, or a write into the primary is in flight. A
-        `HIT_PENDING` key that is not landing needs another claim."""
-        ...
-
-    @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
 
     @abstractmethod
