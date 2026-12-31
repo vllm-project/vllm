@@ -1193,6 +1193,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": lambda: bool(
         int(os.getenv("VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", "0"))
     ),
+    # Deprecated: use --allow-long-max-model-len instead.
+    # This environment variable will be removed in v0.38.0.
     # If the env var VLLM_ALLOW_LONG_MAX_MODEL_LEN is set, it allows
     # the user to specify a max sequence length greater than
     # the max length derived from the model's config.json.
@@ -2715,6 +2717,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
+        "VLLM_ALLOW_LONG_MAX_MODEL_LEN",
         "VLLM_IMAGE_FETCH_TIMEOUT",
         "VLLM_VIDEO_FETCH_TIMEOUT",
         "VLLM_AUDIO_FETCH_TIMEOUT",
