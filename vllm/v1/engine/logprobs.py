@@ -24,6 +24,9 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 
 NONES = itertools.repeat(None)
+# UTF-8 is at most 4 bytes, so 4 preceding token IDs suffice as
+# byte-fallback reconstruction context.
+_UTF8_CONTEXT_WINDOW = 4
 
 
 @dataclass(slots=True)
@@ -42,8 +45,8 @@ class LogprobsProcessor:
     prompt_token_id_logprobs: np.ndarray | None = None
     # False keeps sample logprobs without decoded token strings.
     detokenize_sample_logprobs: bool = True
-    # Leading unscored prompt token IDs (position 0..prompt_logprob_start)
-    # retained as UTF-8 byte-fallback context for the first scored prompt rows.
+    # Last `_UTF8_CONTEXT_WINDOW` unscored prompt token IDs, used as UTF-8
+    # byte-fallback context for the first scored prompt rows.
     unscored_prompt_token_ids: tuple[int, ...] = ()
     # The ids before the output text starts, all decoding to no text, or None
     # once it has started. decode() drops the leading space of the token that
@@ -69,11 +72,11 @@ class LogprobsProcessor:
             prompt_logprob_start = sampling_params.prompt_logprob_start or 0
             for _ in range(prompt_logprob_start):
                 prompt_logprobs.append(None)
-            prompt_token_ids = getattr(request, "prompt_token_ids", None)
-            if prompt_token_ids:
-                unscored_prompt_token_ids = tuple(
-                    prompt_token_ids[: prompt_logprob_start + 1]
-                )
+            prompt_token_ids = request.prompt_token_ids
+            if prompt_token_ids is not None:
+                end = min(len(prompt_token_ids), prompt_logprob_start + 1)
+                start = max(0, end - _UTF8_CONTEXT_WINDOW)
+                unscored_prompt_token_ids = tuple(prompt_token_ids[start:end])
         text_start_ids = None
         skip = sampling_params.skip_special_tokens
         if (
@@ -221,7 +224,7 @@ class LogprobsProcessor:
         for row in sorted(
             {i // width for i, t in enumerate(decoded) if t.endswith("�")}
         ):
-            in_batch = token_ids[max(0, row - 4) : row, 0].tolist()
+            in_batch = token_ids[max(0, row - _UTF8_CONTEXT_WINDOW) : row, 0].tolist()
             unscored_prefix = (
                 self.unscored_prompt_token_ids
                 if logprobs_source is self.prompt_logprobs
@@ -229,7 +232,9 @@ class LogprobsProcessor:
             )
             context = (
                 self._get_sampled_context_ids(
-                    logprobs_source, 4 - len(in_batch), unscored_prefix
+                    logprobs_source,
+                    _UTF8_CONTEXT_WINDOW - len(in_batch),
+                    unscored_prefix,
                 )
                 + in_batch
             )
@@ -299,7 +304,7 @@ class LogprobsProcessor:
     @staticmethod
     def _get_sampled_context_ids(
         logprobs_source: SampleLogprobs | PromptLogprobs | None,
-        max_context: int = 4,
+        max_context: int = _UTF8_CONTEXT_WINDOW,
         unscored_prefix: tuple[int, ...] = (),
     ) -> list[int]:
         """Extract recent sampled token IDs from a logprobs source.
@@ -311,8 +316,8 @@ class LogprobsProcessor:
         Args:
             logprobs_source: The logprobs container to extract from.
             max_context: Maximum number of preceding tokens to return.
-                4 is sufficient for any UTF-8 multi-byte sequence.
-            unscored_prefix: Leading unscored prompt token IDs corresponding to
+                `_UTF8_CONTEXT_WINDOW` covers any UTF-8 multi-byte sequence.
+            unscored_prefix: Unscored prompt token IDs right-aligned to the
                 leading `None` entries in `prompt_logprobs`.
 
         Returns:
@@ -325,23 +330,20 @@ class LogprobsProcessor:
         n = len(logprobs_source)
         start = max(0, n - max_context)
 
-        # Efficient path for FlatLogprobs: access token_ids directly.
         if isinstance(logprobs_source, FlatLogprobs):
-            prefix_end = min(n, len(unscored_prefix))
-            prefix = (
-                list(unscored_prefix[start:prefix_end]) if start < prefix_end else []
-            )
-            return prefix + logprobs_source.first_token_ids(start, n)
-
-        # list[dict] path
-        result: list[int] = []
-        for i in range(start, n):
-            entry = logprobs_source[i]
-            if entry is not None:
-                result.append(next(iter(entry)))
-            elif i < len(unscored_prefix):
-                result.append(unscored_prefix[i])
-        return result
+            scored = logprobs_source.first_token_ids(start, n)
+            none_count = n - start - len(scored)
+        else:
+            scored = []
+            none_count = 0
+            for i in range(start, n):
+                entry = logprobs_source[i]
+                if entry is not None:
+                    scored.append(next(iter(entry)))
+                else:
+                    none_count += 1
+        prefix = list(unscored_prefix[-none_count:]) if none_count else []
+        return prefix + scored
 
     def _correct_decoded_token(
         self, token_id: int, context_token_ids: list[int]
@@ -366,7 +368,7 @@ class LogprobsProcessor:
         """
         assert self.tokenizer is not None
 
-        max_ctx = min(len(context_token_ids), 4)
+        max_ctx = min(len(context_token_ids), _UTF8_CONTEXT_WINDOW)
 
         for num_ctx in range(1, max_ctx + 1):
             context = context_token_ids[-num_ctx:]
