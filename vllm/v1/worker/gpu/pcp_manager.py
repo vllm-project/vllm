@@ -349,18 +349,28 @@ class PCPManager:
 
     def get_profile_num_tokens(self, num_tokens: int, num_reqs: int) -> int:
         """Return the worst-case rank-local token count for `(num_tokens, num_reqs)`."""
+        # Upper-bound `P * local_tokens - sum(q_i)` over `min(num_tokens, num_reqs)`
+        # non-empty queries (`sum(q_i) <= num_tokens`), then divide by `P`:
         pcp_size = self.pcp_world_size
         num_reqs = min(num_tokens, num_reqs)
+        # Replicated decode (`1 <= q_i <= D`) puts `q_i` on every rank: `(P - 1) * D`.
+        # Round-robin `decodes[rank::P]` puts at most `D` on one rank per `P`-decode
+        # cycle (`P * D - (D + P - 1) < P * (D - 1)`, or `D - 1` per request), plus at
+        # most one trailing remainder decode on rank 0 (`extra` below).
         decode_overhead = (pcp_size - 1) * self.max_decode_query_len
         per_req_decode = (
             self.max_decode_query_len - 1
             if self.shard_decode_requests
             else decode_overhead
         )
+        # DualChunkSwap gives each rank `<= 2 * ceil(q_i / 2P)`, excess `<= 2P - 1`.
         overhead = max(2 * pcp_size - 1, per_req_decode)
         if self.dcp_world_size > 1:
+            # `replicated_requests` replicates prefills up to `q_i = (2P - 1)^2`
+            # across all `P` ranks, giving excess `(P - 1) * (2P - 1)^2`.
             overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
         extra = max(0, decode_overhead - overhead)
+        # Cap at `num_tokens` because no rank can exceed the global batch size.
         return min(
             num_tokens,
             (num_tokens + num_reqs * overhead + extra) // pcp_size,
