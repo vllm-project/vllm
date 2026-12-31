@@ -142,3 +142,13 @@ def test_item_budget_is_not_capped_for_encoder_decoder():
     budget = MultiModalBudget(vllm_config, MULTIMODAL_REGISTRY, enable_cache=False)
 
     assert budget.mm_max_toks_per_item["audio"] > model_config.max_model_len
+
+
+@pytest.mark.parametrize("larger", ["audio", "image"])
+def test_capped_modalities_are_ranked_by_uncapped_size(larger):
+    budget = MultiModalBudget.__new__(MultiModalBudget)
+    budget.mm_max_toks_per_item = {"audio": 4096, "image": 4096}
+    budget._uncapped_mm_max_toks_per_item = {"audio": 5000, "image": 5000}
+    budget._uncapped_mm_max_toks_per_item[larger] = 9000
+
+    assert budget.get_modality_with_max_tokens() == larger
