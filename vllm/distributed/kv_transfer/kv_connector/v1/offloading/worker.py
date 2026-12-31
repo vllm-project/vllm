@@ -92,8 +92,8 @@ class OffloadingConnectorWorker:
         # Invalid-block recovery needs a single full-attention group.
         self._block_error_recovery = _supports_block_error_recovery(kv_cache_config)
         self._failed_recving: set[ReqId] = set()
-        # Rejected loads re-recorded on the next get_finished().
-        self._rejected_loads: dict[ReqId, LoadJob] = {}
+        # Failed loads re-recorded on the next get_finished().
+        self._failed_loads: dict[ReqId, LoadJob] = {}
         self._finished_recving: set[str] = set()
         self._unsubmitted_store_jobs: list[_StoreJob] = []
         self._connector_worker_meta = OffloadingWorkerMetadata()
@@ -319,11 +319,11 @@ class OffloadingConnectorWorker:
             self._load_submitter.raise_error()
             self._load_submitter.reap_if_idle()
         self._apply_load_reports()
-        for req_id, load in self._rejected_loads.items():
-            # take_failed_recving() may already have drained this rejection.
+        for req_id, load in self._failed_loads.items():
+            # A failure drained by another call must still ride its completion.
             self._record_failed_load(load)
             self._finished_recving.add(req_id)
-        self._rejected_loads.clear()
+        self._failed_loads.clear()
         finished_recving, self._finished_recving = self._finished_recving, set()
         self._apply_store_results(self.worker.get_finished_stores())
         return set(), finished_recving
@@ -352,8 +352,7 @@ class OffloadingConnectorWorker:
                 # Its request already ran this step on the unloaded KV.
                 raise RuntimeError(f"KV offload sync load job {report.job_id} failed")
             self._record_failed_load(report.load)
-            if report.rejected:
-                self._rejected_loads[report.load.req_id] = report.load
+            self._failed_loads[report.load.req_id] = report.load
         if report.load.req_id is not None:
             self._finished_recving.add(report.load.req_id)
 
@@ -424,7 +423,7 @@ class OffloadingConnectorWorker:
                 self._load_submitter = None
                 self._unsubmitted_store_jobs.clear()
                 self._finished_recving.clear()
-                self._rejected_loads.clear()
+                self._failed_loads.clear()
                 self._load_error_block_ids.clear()
                 self._failed_recving.clear()
                 self._connector_worker_meta = OffloadingWorkerMetadata()

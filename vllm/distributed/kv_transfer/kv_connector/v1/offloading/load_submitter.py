@@ -48,7 +48,6 @@ class LoadReport(NamedTuple):
     load: LoadJob
     success: bool
     fatal: bool
-    rejected: bool
     transfer_size: int | None
     transfer_time: float | None
 
@@ -240,7 +239,7 @@ class LoadSubmitter:
             self._jobs.pop(job_id, None)
             if load.req_id is None:
                 raise RuntimeError(f"KV offload sync load job {job_id} failed")
-            self._reports.put(LoadReport(job_id, load, False, False, True, None, None))
+            self._reports.put(LoadReport(job_id, load, False, False, None, None))
         if sync_job_ids:
             self._worker.wait_loads(sync_job_ids)
         self._poll()
@@ -261,7 +260,6 @@ class LoadSubmitter:
                     load,
                     transfer_result.success,
                     transfer_result.fatal,
-                    False,
                     transfer_result.transfer_size,
                     transfer_result.transfer_time,
                 )

@@ -1004,6 +1004,43 @@ def test_get_finished_skips_the_poll_when_no_load_is_outstanding():
     assert worker.worker.get_finished_loads.call_count == polls
 
 
+def test_load_failure_is_not_drained_before_its_completion():
+    """A failure must reach the scheduler together with its finished_recving."""
+    worker, _ = _make_worker(_kv_cache_config(2))
+    results: list[list[TransferResult]] = [[], [], _failed(20)]
+    worker.worker.get_finished_loads.side_effect = lambda: (
+        results.pop(0) if results else []
+    )
+    worker.submit_loads_in_background(_load_metadata(20))
+    _wait_for_load_submit(worker)
+
+    # Nothing reported yet, so draining failures finds nothing.
+    assert worker.get_finished(set()) == (set(), set())
+    assert worker.take_failed_recving() == set()
+
+    # The failure lands with the completion in one output, not a later one.
+    _, finished_recving = worker.get_finished(set())
+
+    assert finished_recving == {"req"}
+    assert worker.take_failed_recving() == {"req"}
+
+
+def test_load_failure_drained_early_still_rides_its_completion():
+    """Draining the failure first must not make the next poll a success."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.worker.get_finished_loads.return_value = _failed(21)
+    worker.submit_loads_in_background(_load_metadata(21))
+    _wait_for_load_submit(worker)
+
+    # Another call drains the report, and its failure, before get_finished.
+    assert worker.get_block_ids_with_load_errors() == {0}
+
+    _, finished_recving = worker.get_finished(set())
+
+    assert finished_recving == {"req"}
+    assert worker.get_block_ids_with_load_errors() == {0}
+
+
 def test_offloading_connector_worker_accepts_plugin_spec_default_layout():
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
         OffloadingConnectorWorker,
