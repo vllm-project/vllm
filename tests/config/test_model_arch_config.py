@@ -11,8 +11,10 @@ from unittest.mock import Mock
 
 import pytest
 from transformers import DiffusionGemmaConfig, PreTrainedConfig
+from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
+from tests.config_utils import create_test_model_config
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.model_arch import ModelArchitectureConfig
 from vllm.transformers_utils.model_arch_config_convertor import (
@@ -95,6 +97,45 @@ def test_qwen35_joint_head_selects_clef_flash(tmp_path, has_joint_head, architec
     converted = ModelConfig.get_model_arch_config(model_config)
     if has_joint_head and architecture == "Qwen3_5ForConditionalGeneration":
         assert converted.architectures == ["ClefFlashForJointSchema"]
+        assert config.joint_head_config == head_config
+    else:
+        assert converted.architectures == [architecture]
+        assert not hasattr(config, "joint_head_config")
+
+
+@pytest.mark.parametrize("has_joint_head", [False, True])
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+    ],
+)
+def test_qwen4_joint_head_selects_clef2(tmp_path, has_joint_head, architecture):
+    """Only a Qwen4 multimodal checkpoint with a joint head selects Clef-2."""
+    from transformers import Qwen4ExpConfig
+
+    head_config = {
+        "hidden_size": 2048,
+        "width": 1024,
+        "routing_layers": 2,
+        "layers": 4,
+        "heads": 16,
+        "feedforward": 4096,
+    }
+    if has_joint_head:
+        (tmp_path / "joint_head_config.json").write_text(json.dumps(head_config))
+    config = Qwen4ExpConfig(architectures=[architecture])
+    config.name_or_path = str(tmp_path)
+    model_config = SimpleNamespace(
+        hf_config=config,
+        hf_text_config=config.text_config,
+        _supports_multimodal_for_mm_prefix=lambda: True,
+    )
+    converted = ModelConfig.get_model_arch_config(model_config)
+    if has_joint_head and architecture != "Qwen4ExpForCausalLM":
+        assert converted.architectures == ["Clef2ForJointSchema"]
         assert config.joint_head_config == head_config
     else:
         assert converted.architectures == [architecture]
@@ -606,3 +647,22 @@ def test_diffusion_gemma_head_dims_vary_by_layer_type():
     arch = convertor_cls(hf_config, hf_config.text_config).convert()
 
     assert [arch[i].head_size for i in range(6)] == [16] * 5 + [32]
+
+
+@pytest.mark.parametrize(
+    "model_type,architecture",
+    [
+        ("param2moe", "Param2MoEForCausalLM"),
+        ("sarvam_mla", "SarvamMLAForCausalLM"),
+        ("sarvam_moe", "SarvamMoEForCausalLM"),
+    ],
+)
+def test_shared_class_architecture(model_type, architecture):
+    """Transformers saves these model types under another model's class name."""
+    saved = MODEL_FOR_CAUSAL_LM_MAPPING_NAMES[model_type]
+    model_config = create_test_model_config(
+        {"model_type": model_type, "architectures": [saved]}
+    )
+
+    assert model_config.architectures == [architecture]
+    assert model_config.using_transformers_backend()

@@ -39,6 +39,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheTensor,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -177,7 +178,7 @@ def allocate_hisparse_kv_caches(
     kernel_block_sizes: list[int],
     host_pool: HiSparseHostPool,
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, torch.Tensor]:
+) -> KVCacheViews:
     """Allocate the host pool separately from the shared device backing."""
     device_config = copy(kv_cache_config)
     device_config.kv_cache_tensors = [
@@ -206,6 +207,16 @@ def allocate_hisparse_kv_caches(
             kernel_block_size=kernel_block_sizes[host_group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
+    (device_base,) = kv_caches.memory.base_tensors
+    (device_reg,) = kv_caches.memory.registration_tensors
+    assert host_pool.registered is not None
+    kv_caches.memory = replace(
+        kv_caches.memory,
+        base_tensors=(device_base, backing),
+        registration_tensors=(device_reg, (host_pool.registered,)),
+        segments=kv_cache_config.segments(layout),
+        layer_spans=kv_cache_config.layer_spans(layout),
+    )
     return kv_caches
 
 
@@ -217,7 +228,7 @@ def init_hisparse_kv_cache(
     forward_context: dict[str, Any],
     block_tables: "BlockTables",
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, Any]:
+) -> KVCacheViews:
     """Allocate and bind HiSparse caches within the caller's allocation context."""
     backend = get_hisparse_backend()
     backend.validate_kv_cache_config(kv_cache_config)
@@ -245,7 +256,9 @@ def init_hisparse_kv_cache(
         )
         return kv_caches
     except Exception:
-        release_pinned_state(host_pool.pinned, host_pool.shared_region)
+        release_pinned_state(
+            host_pool.pinned, host_pool.shared_region, abort_startup=True
+        )
         unbind_hisparse_caches(forward_context)
         drop_hisparse_host_pool(vllm_config)
         raise
