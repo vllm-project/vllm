@@ -789,6 +789,65 @@ def test_native_io_owners(backend, operation):
             client.close()
 
 
+def test_save_output_polls_deferred_saves_only_after_completion(backend):
+    """Each settled batch triggers just one scan of deferred saves."""
+
+    class CountingFuture(Future[None]):
+        polls = 0
+
+        def done(self):
+            self.polls += 1
+            return super().done()
+
+    backend.prepare_saves(dict.fromkeys("abcd", SPEC))
+    tensor = torch.ones(2, 2)
+    with patch.object(store_backend, "Future", CountingFuture):
+        backend.save_output("a", tensor)
+    deferred = backend._pending["a"][0]
+    backend.save_output("b", tensor)
+    assert deferred.polls == 0
+
+    backend.submit_deferred(["b"])
+    backend._pending["b"][0].result(timeout=5)
+    backend.save_output("c", tensor)
+    backend.save_output("d", tensor)
+    assert deferred.polls == 1
+    assert set(backend._pending) == {"a", "c", "d"}
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_save_output_reuses_settled_publication_budget(backend, rejected):
+    """A completed or rejected PUT frees both budgets for the next output."""
+    backend.max_pending_items = 1
+    backend.max_pending_bytes = SPEC.nbytes
+    if rejected:
+        backend.store_client.store.batch_put_from_multi_buffers = lambda *args: [-200]
+    backend.prepare_saves({"a": SPEC, "b": SPEC})
+    backend.save_output("a", torch.ones(2, 2))
+    backend.submit_deferred(["a"])
+    error = backend._pending["a"][0].exception(timeout=5)
+    assert (error is not None) == rejected
+
+    backend.save_output("b", torch.ones(2, 2))
+    assert set(backend._pending) == {"b"}
+    assert backend._pending_bytes == SPEC.nbytes
+
+
+def test_save_output_propagates_fatal_publication_error(backend):
+    """An unconfirmed PUT stays charged and fails every subsequent save."""
+    backend.store_client.store.batch_put_from_multi_buffers = lambda *args: [-800]
+    backend.prepare_saves({"a": SPEC, "b": SPEC})
+    backend.save_output("a", torch.ones(2, 2))
+    backend.submit_deferred(["a"])
+    error = backend._pending["a"][0].exception(timeout=5)
+
+    for _ in range(2):
+        with pytest.raises(store_client.EmbeddingStoreError) as exc:
+            backend.save_output("b", torch.ones(2, 2))
+        assert exc.value is error
+    assert backend._pending_bytes == SPEC.nbytes
+
+
 def test_publication_budget_charges_and_releases_backing_storage(backend):
     tensor = torch.arange(16, dtype=torch.float32)[:4].view(2, 2)
     owner = weakref.ref(tensor)

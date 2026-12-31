@@ -69,6 +69,7 @@ class MooncakeEmbeddingStoreBackend:
         self._pending: dict[str, tuple[Future[None], _StoreSave]] = {}
         self._pending_storages: dict[int, tuple[torch.UntypedStorage, int]] = {}
         self._pending_lock = threading.Lock()
+        self._reap_needed = False
         self._pending_bytes = 0
         self._step_candidates: set[str] = set()
         self._closed = False
@@ -78,7 +79,9 @@ class MooncakeEmbeddingStoreBackend:
         with self._pending_lock:
             if identifier not in self._step_candidates:
                 return
-        self.reap()
+            reap_needed = self._reap_needed or self._fatal_error is not None
+        if reap_needed:
+            self.reap()
         self._enqueue_save(identifier, tensor)
 
     def prepare_saves(self, expected_tensors: Mapping[str, TensorSpec]) -> None:
@@ -288,13 +291,16 @@ class MooncakeEmbeddingStoreBackend:
                     # Keep the lease and its accounting until process exit.
                     self.store_client._poison([staged, release])
                 finally:
-                    for identifier, (future, save), _ in selected:
+                    for _, (_, save), _ in selected:
                         save.release()
-                        error = failures.get(identifier, failure)
-                        if error is None:
-                            future.set_result(None)
-                        else:
-                            future.set_exception(error)
+                    with self._pending_lock:
+                        for identifier, (future, _), _ in selected:
+                            error = failures.get(identifier, failure)
+                            if error is None:
+                                future.set_result(None)
+                            else:
+                                future.set_exception(error)
+                        self._reap_needed = True
                     if release is not None:
                         release(safe)
                     if safe and pool_charge:
@@ -315,8 +321,8 @@ class MooncakeEmbeddingStoreBackend:
 
     def reap(self) -> None:
         with self._pending_lock:
+            self._reap_needed = False
             for identifier, (future, save) in list(self._pending.items()):
-                # Observe once; a racing completion is handled on the next poll.
                 if not future.done():
                     continue
                 try:
