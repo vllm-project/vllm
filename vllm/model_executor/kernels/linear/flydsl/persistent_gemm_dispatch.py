@@ -46,7 +46,17 @@ try:
 except Exception as error:  # noqa: BLE001 -- any failure -> the other paths
     _stay_on_stock(error)
 
-_active = False
+_active_devices: set[int] = set()
+
+
+def _jit_compile_disallowed() -> bool:
+    """Avoid triggering runtime flyc.compile when --jit-monitor-mode=error is active."""
+    try:
+        from vllm.utils import jit_monitor
+
+        return jit_monitor.is_active() and jit_monitor._mode == "error"
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _is_eligible(
@@ -71,21 +81,22 @@ def try_gemm(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor | None:
     """`x @ weight.T`, or None where the op's other paths apply."""
-    global _active
     if _kernel is None:
         return None
-    if _active:
+    dev_idx = x.device.index
+    if dev_idx in _active_devices:
         if not _is_eligible(x, weight, bias):
             return None
         return _kernel.bf16_prefill_gemm(x, weight)
-    # Until the kernel has compiled and launched once, a failure costs the gain only.
+    if not _is_eligible(x, weight, bias):
+        return None
+    if _jit_compile_disallowed():
+        return None
+    # Until the kernel has compiled and launched once on this device, a failure costs the gain only.
     try:
-        if not _is_eligible(x, weight, bias):
-            return None
         out = _kernel.bf16_prefill_gemm(x, weight)
     except Exception as error:  # noqa: BLE001 -- any failure -> the other paths
         _stay_on_stock(error)
         return None
-    _active = True
-    logger.warning("ARETE_ACTIVE bf16_prefill_gemm-muse-glimmer-1-5-30b-r1-C2")
+    _active_devices.add(dev_idx)
     return out

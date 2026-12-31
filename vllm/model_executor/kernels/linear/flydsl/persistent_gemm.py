@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """BF16 GEMM for long prefill chunks on gfx950: ``out[M, N] = x[M, K] @ weight[N, K].T``, FP32 accumulation, no bias.
 
 At the board's power cap the time of a GEMM is its energy, so the tile is as large as the registers of a CU allow: a larger
@@ -110,7 +112,11 @@ def _rsrc(addr):
 
 
 def _asm(text):
-    llvm.InlineAsmOp(None, [], text, "", has_side_effects=True)
+    llvm.InlineAsmOp(None, [], text, "~{memory}", has_side_effects=True)
+
+
+def _barrier():
+    _asm("s_barrier")
 
 
 def _mfma(cls, b, a, c):
@@ -287,7 +293,7 @@ class _Steps:
                     # The last reads of the operands: past this barrier any wave may overwrite the LDS.
                     _asm("s_waitcnt lgkmcnt(0)")
                 rocdl.wait_asyncmark(outstanding)
-                rocdl.s_barrier()
+                _barrier()
             gaps = [[] for _ in range(t.nf)]
             for at, item in enumerate(todo[i]):
                 gaps[min(t.nf - 1, 1 + at * max(1, (t.nf - 1) // len(todo[i])))].append(item)
@@ -398,10 +404,10 @@ def _build(tile: Tile):
                 # The first tile, and the tiles of other XCDs: nothing to do meanwhile. The word sits in x's odd slot,
                 # which no load fills before the tile's first barrier.
                 _asm("s_waitcnt lgkmcnt(0)")
-                rocdl.s_barrier()
+                _barrier()
                 if tid == 0:
                     _post(odd_slot, _claim(counters, xcd, xcds, tiles, xcds))
-                rocdl.s_barrier()
+                _barrier()
                 pid = _collect(odd_slot)
                 if pid >= 0:
                     m0, n0 = corner(pid)
@@ -412,7 +418,7 @@ def _build(tile: Tile):
                 x, weight = operands(m0, n0)
                 steps = _Steps(tile, lds, wave, x, weight, reads)
                 rocdl.wait_asyncmark(0)
-                rocdl.s_barrier()
+                _barrier()
                 zero = arith.unwrap(arith.constant_vector(0.0, T.vec(4, T.f32)))
                 state = [zero] * NACC
                 for j in range_constexpr(NF):
@@ -529,12 +535,43 @@ def _device_shape(device_index):
         return get_num_xcds(default=None), torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+_INT32_MAX = (1 << 31) - 1
+
+
+def _storage_span(tensor: torch.Tensor) -> tuple[int, int]:
+    """Byte interval [start, end) touched by a 2D row-major tensor."""
+    m, n = tensor.shape
+    start = tensor.data_ptr()
+    if m == 0 or n == 0:
+        return start, start
+    elem = tensor.element_size()
+    last = ((m - 1) * tensor.stride(0) + (n - 1) * tensor.stride(1) + 1) * elem
+    return start, start + last
+
+
+def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device:
+        return False
+    a0, a1 = _storage_span(a)
+    b0, b1 = _storage_span(b)
+    return a0 < b1 and b0 < a1
+
+
+def _stride_fits_i32(stride: int, tile_rows: int, tile_cols: int) -> bool:
+    return (
+        stride <= _INT32_MAX
+        and ((tile_rows - 1) * stride + tile_cols) * 2 <= _INT32_MAX
+    )
+
+
 def supports(x, weight, bias=None, tile=Tile()):
     """Whether ``bf16_prefill_gemm`` takes these operands; the caller keeps its stock path otherwise. They hold at least
     one full tile."""
     return (
         bias is None
         and x.is_cuda
+        and weight.is_cuda
+        and x.device == weight.device
         and x.dim() == 2
         and weight.dim() == 2
         and x.dtype == weight.dtype == torch.bfloat16
@@ -545,7 +582,11 @@ def supports(x, weight, bias=None, tile=Tile()):
         and x.shape[1] % K_MULTIPLE == 0
         and weight.shape[0] % FRAG == 0
         and x.stride(1) == weight.stride(1) == 1
+        and x.stride(0) >= x.shape[1]
+        and weight.stride(0) >= weight.shape[1]
         and x.stride(0) % 8 == weight.stride(0) % 8 == 0
+        and _stride_fits_i32(x.stride(0), tile.m, STAGE_K)
+        and _stride_fits_i32(weight.stride(0), tile.n, STAGE_K)
         and x.data_ptr() % 16 == weight.data_ptr() % 16 == 0
         and torch.cuda.get_device_properties(x.device).gcnArchName.startswith("gfx950")
     )
@@ -591,8 +632,24 @@ def bf16_prefill_gemm(x, weight, out=None, tile=Tile()):
     m, n = x.shape[0], weight.shape[0]
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-    if out.shape != (m, n) or out.dtype != torch.bfloat16 or out.stride(1) != 1 or out.data_ptr() % 8:
-        raise ValueError("out must be a BF16 [M, N] tensor with consecutive N")
+    else:
+        if (
+            out.device != x.device
+            or out.shape != (m, n)
+            or out.dtype != torch.bfloat16
+            or out.stride(1) != 1
+            or out.stride(0) < n
+            or out.stride(0) % 8 != 0
+            or not _stride_fits_i32(out.stride(0), tile.m, tile.n)
+            or out.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                "out must be a BF16 [M, N] tensor on x.device with consecutive N, "
+                "non-overlapping 8-element-aligned row stride fitting in int32, "
+                "and 16-byte aligned storage"
+            )
+        if _overlaps(out, x) or _overlaps(out, weight):
+            raise ValueError("out must not overlap x or weight")
     xcds, cus = _device_shape(x.device.index)
     for start, stop in _slices(m, n, tile, xcds, cus):
         _launch(x[start:stop], weight, out[start:stop], tile, xcds, cus)
