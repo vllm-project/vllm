@@ -486,7 +486,7 @@ def _make_pull(
             1,
             "enable_kv_checksum",
         ),
-        ({"rd2h": {"cpu_bytes_to_use": 128}}, 1, "single host chunk"),
+        ({"rd2h": {"cpu_bytes_to_use": 128}}, 1, "must fit at least one chunk"),
     ],
 )
 def test_rd2h_spec_fails_closed_on_bad_params(kwargs, dcp, match):
@@ -866,6 +866,25 @@ def test_rd2h_invalidated_write_pending_chunk_does_not_crash_on_settle(drop_all)
         assert connector.get_num_new_matched_tokens(req, 0) == (16, True)
     connector.request_finished_all_groups(req, ([],))
     assert rd2h.manager.get_num_available_chunks() == 8
+
+
+@pytest.mark.parametrize(("remote_tokens", "expected"), [(32, 32), (51, 0)])
+def test_rd2h_warm_prefix_respects_prefill_stop(remote_tokens, expected):
+    connector, _, _ = _make_scheduler()
+    seed = _make_remote_request("seed", num_tokens=50)
+    _complete_request_via_rd2h(
+        connector, seed, expected_tokens=48, gpu_blocks=[1, 2, 3]
+    )
+
+    req = _make_remote_request("warm", num_tokens=50)
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params["remote_num_tokens"] = remote_tokens
+    assert connector.get_num_new_matched_tokens(req, 0) == (expected, expected > 0)
+    meta = connector.build_connector_meta(SchedulerOutput.make_empty())
+    assert meta.rd2h.is_empty()
+    assert not meta.reqs_to_recv[_ENGINE_ID][req.request_id].local_block_ids
+    # The same limit applies after releasing the producer.
+    assert connector.get_num_new_matched_tokens(req, 0) == (expected, expected > 0)
 
 
 @pytest.mark.parametrize(("cached", "tail"), [(0, 10), (32, 13)])

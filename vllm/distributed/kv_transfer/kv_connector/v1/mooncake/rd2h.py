@@ -323,6 +323,8 @@ class _Stage2Plan:
 class _ReqState:
     req: "Request"
     req_context: ReqContext
+    # Capture the cut before the pull clears do_remote_prefill.
+    prefill_stop: int
     positions: dict[OffloadKey, int]
     active_job: _Job | None = None
     # Sole owner of every host chunk pinned by this request (key -> host chunk ID).
@@ -330,6 +332,12 @@ class _ReqState:
     plan: _Stage2Plan | None = None
     load_failed: bool = False
     finished: bool = False
+
+    def block_limit(self, group: _GroupInfo) -> int:
+        return min(
+            len(self.req.block_hashes) // group.hashes_per_block,
+            self.prefill_stop // group.tokens_per_block,
+        )
 
 
 class MooncakeRD2HScheduler:
@@ -340,7 +348,7 @@ class MooncakeRD2HScheduler:
         spec: CPUOffloadingSpec,
         vllm_config: VllmConfig,
         *,
-        get_remote_prefill_token_count: Callable[["Request"], int],
+        get_prefill_stop: Callable[["Request"], int],
         release_remote_kv: Callable[["Request"], None],
         drop_kv_lease: Callable[[str], None],
     ):
@@ -349,7 +357,7 @@ class MooncakeRD2HScheduler:
         assert isinstance(manager, CPUOffloadingManager)
         self.manager = manager
         self.world_size = vllm_config.parallel_config.world_size
-        self._get_remote_prefill_token_count = get_remote_prefill_token_count
+        self._get_prefill_stop = get_prefill_stop
         self._release_remote_kv = release_remote_kv
         self._drop_kv_lease = drop_kv_lease
 
@@ -385,14 +393,6 @@ class MooncakeRD2HScheduler:
         key = make_offload_key(state.req.block_hashes[hash_idx], group.group_id)
         state.positions[key] = (block_idx + 1) * group.tokens_per_block
         return key
-
-    def _block_limit(
-        self, request: "Request", group: _GroupInfo, max_tokens: int
-    ) -> int:
-        return min(
-            len(request.block_hashes) // group.hashes_per_block,
-            max_tokens // group.tokens_per_block,
-        )
 
     def _pin_keys_locked(self, state: _ReqState, keys: Sequence[OffloadKey]) -> None:
         """Pin any unpinned keys and record their host chunk IDs in state.pins."""
@@ -437,8 +437,13 @@ class MooncakeRD2HScheduler:
             kv_hints=request.kv_hints,
             session_id=request.session_id,
         )
+        state = _ReqState(
+            req=request,
+            req_context=req_context,
+            prefill_stop=self._get_prefill_stop(request),
+            positions={},
+        )
         self.manager.on_new_request(req_context)
-        state = _ReqState(req=request, req_context=req_context, positions={})
         self._states[request.request_id] = state
         return state
 
@@ -490,25 +495,22 @@ class MooncakeRD2HScheduler:
             )
 
     def _stage1_target_tokens(
-        self, request: "Request", num_computed_tokens: int
+        self, state: _ReqState, num_computed_tokens: int
     ) -> int | None:
         """Return aligned remote token count for Stage 1, or None to fall back D2D."""
-        params = request.kv_transfer_params or {}
+        params = state.req.kv_transfer_params or {}
         if not all(
             params.get(p)
             for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
         ):
             return None
-        remote_tokens = self._get_remote_prefill_token_count(request)
         # With only a partial block left, there is nothing to stage on host.
         # Keep the prefiller's KV instead of recomputing the suffix on D.
-        if 0 < remote_tokens - num_computed_tokens < self._tokens_per_aligned_block:
+        remaining = state.prefill_stop - num_computed_tokens
+        if 0 < remaining < self._tokens_per_aligned_block:
             return None
         remote_full_tokens = round_down(
-            min(
-                self._block_limit(request, g, remote_tokens) * g.tokens_per_block
-                for g in self._groups
-            ),
+            min(state.block_limit(g) * g.tokens_per_block for g in self._groups),
             self._tokens_per_aligned_block,
         )
         # Requests larger than usable host capacity (excluding permanently
@@ -659,7 +661,7 @@ class MooncakeRD2HScheduler:
         self, state: _ReqState, num_computed_tokens: int
     ) -> list[list[OffloadKey]] | tuple[int | None, bool] | None:
         """Scan [start, remote_end) without stopping at MISS; pull exact holes."""
-        remote_full_tokens = self._stage1_target_tokens(state.req, num_computed_tokens)
+        remote_full_tokens = self._stage1_target_tokens(state, num_computed_tokens)
         if remote_full_tokens is None:
             self._drop_for_d2d(state)
             return None
@@ -693,7 +695,7 @@ class MooncakeRD2HScheduler:
         hit_keys_by_group: list[list[OffloadKey]] = []
         for g_idx, group in enumerate(self._groups):
             start = num_computed_tokens // group.tokens_per_block
-            limit = self._block_limit(request, group, request.num_tokens)
+            limit = state.block_limit(group)
             group_hits: list[OffloadKey] = []
             scan_start = start
             ready = (

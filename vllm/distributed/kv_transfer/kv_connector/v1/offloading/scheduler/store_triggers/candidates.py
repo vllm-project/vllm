@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state imp
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.base import (  # noqa: E501
     StoreJobSink,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -372,6 +373,40 @@ def store_boundaries(
     if resume_tokens > req.num_prompt_tokens:
         boundaries += (resume_tokens,)
     return boundaries
+
+
+def window_is_masked(
+    config: SchedulerOffloadConfig,
+    group_config: GroupOffloadConfig,
+    hit_tokens: int,
+    num_request_tokens: int,
+    num_chunks: int,
+    reachable_boundaries: tuple[int, ...],
+) -> bool:
+    """Whether the store mask excludes a chunk needed to load this window."""
+    start = group_config.load_start_chunk(hit_tokens, num_request_tokens)
+    end = cdiv(hit_tokens, group_config.tokens_per_chunk)
+    if start >= end:
+        return False
+    mask = _reachable_store_block_mask(
+        config,
+        group_config,
+        start_chunk_idx=start,
+        end_chunk_idx=end,
+        final_segment_end_chunk_idx=(
+            num_chunks if config.retention_interval is None else None
+        ),
+        reachable_boundaries=reachable_boundaries,
+    )
+    if mask is None:
+        return False
+    # As in iter_store_chunks, one reachable block keeps the whole chunk.
+    step = config.blocks_per_chunk
+    if step == 1:
+        return not all(mask)
+    return any(
+        not any(mask[i + b] for b in range(step)) for i in range(0, len(mask), step)
+    )
 
 
 def iter_store_chunks(
