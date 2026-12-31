@@ -22,6 +22,7 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferUpdateRequest,
     staging_finished,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient, StreamingInput
 from vllm.entrypoints.serve.elastic_ep.middleware import (
@@ -331,11 +332,12 @@ class AsyncLLM(EngineClient):
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
 
-        if renderer := getattr(self, "renderer", None):
-            renderer.shutdown()
-
         if engine_core := getattr(self, "engine_core", None):
             engine_core.shutdown(timeout=timeout)
+
+        # Requests use the renderer until the drain in engine_core.shutdown() ends.
+        if renderer := getattr(self, "renderer", None):
+            renderer.shutdown()
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:
@@ -1608,10 +1610,8 @@ class AsyncLLM(EngineClient):
         )
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
-        await self.collective_rpc("finish_weight_update")
-        if weight_version is not None:
-            await self.update_weight_version(weight_version)
+        """Finish the weight update and optionally commit its version (idempotent)."""
+        await self.engine_core.finish_weight_update_async(weight_version)
 
     async def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""
@@ -1620,6 +1620,10 @@ class AsyncLLM(EngineClient):
     async def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return await self.engine_core.get_weight_version_async()
+
+    async def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        """Return the committed weight version and weight update state."""
+        return await self.engine_core.get_weight_info_async()
 
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         return self.engine_core.get_kv_event_sources()

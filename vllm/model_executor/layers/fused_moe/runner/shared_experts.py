@@ -11,7 +11,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
-from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     aux_stream,
     current_stream,
@@ -79,8 +78,8 @@ class SharedExperts(torch.nn.Module):
             if self._stream is not None:
                 logger.debug_once("Enabled separate cuda stream for MoE shared_experts")
                 # One pair per DBO ubatch id to sync aux and main stream.
-                self._input_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
-                self._output_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
+                self._input_ready_event = [torch.Event(), torch.Event()]
+                self._output_ready_event = [torch.Event(), torch.Event()]
 
     # TODO(bnell): Hack for elastic_ep. Get rid of this
     def _set_moe_config(self, new_moe_config: FusedMoEConfig):
@@ -128,8 +127,7 @@ class SharedExperts(torch.nn.Module):
             return SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
 
         should_run_shared_in_aux_stream = (
-            current_platform.is_cuda_alike()
-            and self._stream is not None
+            self._stream is not None
             and hidden_states.shape[0]
             <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
         )
@@ -154,7 +152,7 @@ class SharedExperts(torch.nn.Module):
         idx = self._output_idx
         assert self._output[idx] is None
         self._input_ready_event[idx].record(current_stream())
-        with torch.cuda.stream(self._stream):
+        with self._stream:
             self._input_ready_event[idx].wait(self._stream)
             self._output[idx] = self._layer(shared_experts_input)
             self._output_ready_event[idx].record(self._stream)

@@ -18,7 +18,6 @@ from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
-    FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
@@ -33,8 +32,8 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     supports_current_device,
     validate_flashinfer_moe_ep_layer,
 )
-from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
-    TopKWeightAndReduceNoOP,
+from vllm.model_executor.layers.fused_moe.self_dispatching import (
+    SelfDispatchingExperts,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -54,10 +53,12 @@ _supported_weight_quant_schemes: frozenset[QuantKey] = frozenset(
     (kNvfp4Static, kMxfp4Static, kFp8Static128BlockSym)
 )
 
-_supported_activations: frozenset[MoEActivation] = frozenset((MoEActivation.SILU,))
+_supported_activations: frozenset[MoEActivation] = frozenset(
+    (MoEActivation.SILU, MoEActivation.SITU)
+)
 
 
-class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
+class FlashInferMoeEpExperts(SelfDispatchingExperts):
     @staticmethod
     def prepare_mxfp4_weights(
         layer: torch.nn.Module,
@@ -69,24 +70,12 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
         w2_bias: torch.Tensor | None,
         activation_key: QuantKey | None,
     ) -> mk.Mxfp4MoEWeights:
-        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
-            mxfp4_moe_ep_weights,
-        )
-
-        # DeepGEMM and the Hopper/SM107 CuTeDSL kernels consume MXFP4 as
-        # stored; CuTeDSL on SM100/SM103 gets bf16 and requantizes.
-        weights = mxfp4_moe_ep_weights(
-            layer.moe_config.moe_backend,
+        # Every FlashInfer MoE-EP kernel runs MXFP4 weights as stored.
+        return (
             w13_weight,
             w2_weight,
             w13_weight_scale,
             w2_weight_scale,
-        )
-        return (
-            weights.w13,
-            weights.w2,
-            weights.w13_scale,
-            weights.w2_scale,
             w13_bias,
             w2_bias,
         )
@@ -118,36 +107,18 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
         self._adapter: FlashInferMoeEp | None = None
 
     @staticmethod
-    def is_supported_config(
-        cls: type[mk.FusedMoEExperts],
+    def _unsupported_reasons(
         moe_config: FusedMoEConfig,
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
-        activation_format: mk.FusedMoEActivationFormat,
-    ) -> tuple[bool, str | None]:
-        supported, reason = mk.FusedMoEExperts.is_supported_config(
-            cls, moe_config, weight_key, activation_key, activation_format
-        )
-        if not supported:
-            return False, reason
-        reasons = flashinfer_moe_ep_unsupported_reasons(
+    ) -> tuple[str, ...]:
+        return flashinfer_moe_ep_unsupported_reasons(
             moe_config, weight_key, activation_key
         )
-        if reasons:
-            return False, f"kernel does not support {', '.join(reasons)}"
-        return True, None
-
-    @staticmethod
-    def activation_format() -> mk.FusedMoEActivationFormat:
-        return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
     def _supports_current_device() -> bool:
         return supports_current_device()
-
-    @staticmethod
-    def _supports_no_act_and_mul() -> bool:
-        return False
 
     @staticmethod
     def _supports_quant_scheme(
@@ -159,30 +130,6 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation in _supported_activations
-
-    @staticmethod
-    def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-        return moe_parallel_config.use_ep
-
-    @property
-    def expects_unquantized_inputs(self) -> bool:
-        return True
-
-    def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
-        return TopKWeightAndReduceNoOP()
-
-    def workspace_shapes(
-        self,
-        M: int,
-        N: int,
-        K: int,
-        topk: int,
-        global_num_experts: int,
-        local_num_experts: int,
-        expert_tokens_meta: mk.ExpertTokensMetadata | None,
-        activation: MoEActivation,
-    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        return (0,), (0,), (M, K)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Build the megakernel from the layer's canonical weights.
