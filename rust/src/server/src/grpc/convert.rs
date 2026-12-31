@@ -17,6 +17,7 @@ use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_llm::PromptCacheUsage;
+use vllm_remote_llm::engine_error_to_status;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
     PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest, TruncationSide,
@@ -141,7 +142,7 @@ pub fn to_text_request(
     Ok(TextRequest {
         request_id,
         prompt,
-        mm_features: None,
+        mm_inputs: None,
         sampling_params,
         decode_options,
         intermediate: stream,
@@ -420,13 +421,7 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         FinishReason::Stop(_) => PbFinishReason::Stop,
         FinishReason::Repetition(_) => PbFinishReason::Repetition,
         FinishReason::Length => PbFinishReason::Length,
-        FinishReason::Error(Some(error)) if error.is_validation_error() => {
-            return Err(Status::invalid_argument(error.message.clone()));
-        }
-        FinishReason::Error(Some(error)) if error.retryable => {
-            return Err(Status::unavailable(error.message.clone()));
-        }
-        FinishReason::Error(_) => return Err(Status::internal("engine failed during generation")),
+        FinishReason::Error(error) => return Err(engine_error_to_status(error.as_deref())),
         FinishReason::Abort => PbFinishReason::Aborted,
     };
     let stop_reason = match finished.finish_reason.as_stop_reason() {
@@ -657,6 +652,8 @@ impl ResponseOpts {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use prost::Message as _;
     use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
     use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
@@ -1324,7 +1321,7 @@ mod tests {
         let text = to_text_request(req, false, &served()).expect("convert ok");
         assert_eq!(text.sampling_params.skip_reading_prefix_cache, None);
         // Prompt conversion still succeeds and reaches the expected variant.
-        assert!(matches!(text.prompt, Prompt::Text(s) if s == "hi"));
+        assert_matches!(text.prompt, Prompt::Text(s) if s == "hi");
     }
 
     #[test]

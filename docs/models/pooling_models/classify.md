@@ -137,8 +137,8 @@ async def classify_updates(engine, chunks, request_id, timeout_s):
             print(result.outputs.data)
 ```
 
-Use a unique request ID and fixed pooling parameters per stream. The producer
-can read one update ahead. An idle stream holds a scheduler slot and cache
+Use a unique request ID and fixed pooling parameters per stream. The engine
+reads the next update only after the caller takes the previous result. An idle stream holds a scheduler slot and cache
 state, so bound the session lifetime and close the iterator on disconnect.
 
 The full prefix must fit within `max_model_len`. Raw text is unsupported because

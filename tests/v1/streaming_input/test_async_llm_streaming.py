@@ -14,7 +14,7 @@ from vllm.engine.protocol import StreamingInput
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs.engine import tokens_input
 from vllm.lora.dp_manager import DPLoRAManager
-from vllm.outputs import STREAM_FINISHED, RequestOutput
+from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -401,6 +401,42 @@ async def test_streaming_classify_abort(classifier, before_input):
     await classifier.abort("paused")
     await asyncio.wait_for(closed.wait(), timeout=5)
     assert await asyncio.wait_for(reader, timeout=5) is None
+    assert not classifier.output_processor.has_unfinished_requests()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("abort", [False, True])
+async def test_streaming_classify_credit_limit(classifier, abort):
+    """A slow reader holds one credit. Reading releases it even at EOF."""
+    pulled = []
+    closed = asyncio.Event()
+
+    async def source():
+        try:
+            for token in [10, 11]:
+                pulled.append(token)
+                yield StreamingInput(prompt=tokens_input([token]))
+        finally:
+            closed.set()
+
+    queue = await classifier.add_request(
+        "credit", source(), PoolingParams(task="classify")
+    )
+    await asyncio.wait_for(queue.ready.wait(), timeout=5)
+    assert pulled == [10]
+    if abort:
+        await classifier.abort("credit")
+        await asyncio.wait_for(closed.wait(), timeout=5)
+        assert pulled == [10]
+    else:
+        first = queue.get_nowait()
+        assert isinstance(first, PoolingRequestOutput)
+        second = await asyncio.wait_for(queue.get(), timeout=5)
+        assert isinstance(second, PoolingRequestOutput)
+        assert first.prompt_token_ids == [10]
+        assert second.prompt_token_ids == [10, 11]
+        assert await asyncio.wait_for(queue.get(), timeout=5) is STREAM_FINISHED
+        assert closed.is_set()
     assert not classifier.output_processor.has_unfinished_requests()
 
 

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the plain-data contract of the `OffloadingManager` boundary."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import msgspec
@@ -17,16 +17,22 @@ from vllm.v1.kv_offload.base import (
     Medium,
     OffloadingEvent,
     OffloadPolicy,
+    PrepareStoreOutput,
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
+    StepResult,
     StoreTrigger,
     TierFilter,
     TierMatcher,
     make_offload_key,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 _KEYS = [make_offload_key(bytes([i]) * 32, group_idx=i) for i in range(2)]
 _REQ_CONTEXT = ReqContext(
@@ -35,6 +41,10 @@ _REQ_CONTEXT = ReqContext(
     load_tier_filter=TierFilter((TierMatcher(Medium.CPU, Locality.LOCAL),)),
     num_computed_tokens=32,
 )
+_STATS = OffloadingStats()
+_STATS.increase_counter("counter", 2, labelvalues=("a", "b"))
+_STATS.set_gauge("gauge", 1)
+_STATS.observe_histogram("histogram", 0.5)
 
 
 @pytest.mark.parametrize(
@@ -68,6 +78,19 @@ _REQ_CONTEXT = ReqContext(
                 ),
             ]
         ),
+        StepResult(
+            pending=True,
+            events=[
+                OffloadingEvent(
+                    keys=_KEYS,
+                    medium=Medium.CPU,
+                    removed=False,
+                    req_id="req",
+                    positions=[16, 32],
+                )
+            ],
+            stats=_STATS,
+        ),
     ],
     ids=lambda value: type(value).__name__,
 )
@@ -99,6 +122,8 @@ def _non_native_types(info: msgspec.inspect.Type) -> Iterator[type]:
         StepEndContext,
         ReqContext,
         OffloadingEvent,
+        StepResult,
+        PrepareStoreOutput[FSLoadStoreSpec],
     ],
     ids=lambda boundary_type: boundary_type.__name__,
 )
@@ -107,3 +132,45 @@ def test_boundary_type_fields_are_msgpack_native(boundary_type: type):
     leave at its default."""
     info = msgspec.inspect.type_info(boundary_type)
     assert list(_non_native_types(info)) == []
+
+
+@pytest.mark.parametrize(
+    ("output_type", "spec", "contents"),
+    [
+        (
+            PrepareStoreOutput[CPULoadStoreSpec],
+            CPULoadStoreSpec([7, 3, 5]),
+            lambda spec: (spec.block_ids.dtype, spec.block_ids.tolist()),
+        ),
+        (
+            PrepareStoreOutput[CPULoadStoreSpec],
+            CPULoadStoreSpec([7, 3], rank_chunk_ids=[[7, 3], [8, 4]]),
+            lambda spec: (spec.rank_chunk_ids.dtype, spec.rank_chunk_ids.tolist()),
+        ),
+        (
+            PrepareStoreOutput[FSLoadStoreSpec],
+            FSLoadStoreSpec(_KEYS),
+            lambda spec: spec.keys,
+        ),
+    ],
+    ids=["CPULoadStoreSpec", "CPULoadStoreSpec-ranks", "FSLoadStoreSpec"],
+)
+def test_prepare_store_output_round_trips_through_vllm_msgpack(
+    output_type: Any, spec: Any, contents: Callable[[Any], Any]
+):
+    """The type parameter tells the decoder which spec to build, and vLLM's
+    codec carries the CPU spec's NumPy array."""
+    output = PrepareStoreOutput(
+        keys_to_store=_KEYS,
+        store_spec=spec,
+        evicted_keys=_KEYS[:1],
+        keys_to_retry=_KEYS[1:],
+    )
+    decoded = MsgpackDecoder(output_type).decode(MsgpackEncoder().encode(output))
+    assert type(decoded.store_spec) is type(spec)
+    assert contents(decoded.store_spec) == contents(spec)
+    assert (decoded.keys_to_store, decoded.evicted_keys, decoded.keys_to_retry) == (
+        output.keys_to_store,
+        output.evicted_keys,
+        output.keys_to_retry,
+    )
