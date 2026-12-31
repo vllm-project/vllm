@@ -83,7 +83,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     CHSP_MAGIC,
     DEFAULT_CACHE_BYTES,
     DEFAULT_CACHE_ENTRIES,
+    HARD_MAX_MONGREL_KV_BLOB_BYTES,
+    HARD_MAX_MONGREL_KV_DECODED_BYTES,
     HYBRID_ENVELOPE_BYTES,
+    LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
+    LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES,
     MAX_HANDLE_LEN,
     MAX_MONGREL_KV_BLOB_BYTES,
     MAX_MONGREL_KV_DECODED_BYTES,
@@ -265,6 +269,8 @@ def _compute_policy_digest(
     strict_bolt_geometry: bool,
     allow_partial_global_scopes: bool,
     allowed_page_dirs: tuple[str, ...],
+    max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+    max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> str:
     """Compute a deterministic digest of the active connector security policy so
     workers can recognize scheduler-authenticated specs without exposing secrets."""
@@ -295,6 +301,8 @@ def _compute_policy_digest(
         strict_bolt_geometry,
         allow_partial_global_scopes,
         allowed_page_dirs,
+        max_page_bytes,
+        max_decoded_bytes,
     ):
         h.update(repr(item).encode("utf-8"))
         h.update(b"\x00")
@@ -1349,11 +1357,56 @@ def _parse_bool_extra(extra: Mapping[str, Any], key: str, default: bool) -> bool
     return raw
 
 
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    norm = raw.strip().lower()
+    if norm in ("", "0", "false", "no", "off"):
+        return False
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"{name} must be a boolean env value, got {raw!r}")
+
+
 def _parse_nonneg_int_extra(extra: Mapping[str, Any], key: str, default: int) -> int:
     raw = extra.get(key, default)
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
         raise ValueError(f"{key} must be a non-negative int, got {raw!r}")
     return raw
+
+
+def _parse_bounded_byte_limit(
+    extra: Mapping[str, Any],
+    key: str,
+    env_name: str,
+    *,
+    default: int,
+    hard_max: int,
+) -> int:
+    if key in extra and extra[key] is not None:
+        raw = extra[key]
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, int)
+            or raw <= 0
+            or raw > hard_max
+        ):
+            raise ValueError(f"{key} must be an int in [1, {hard_max}], got {raw!r}")
+        return raw
+    env_raw = os.environ.get(env_name)
+    if env_raw is not None and env_raw.strip() != "":
+        s = env_raw.strip()
+        if not s.isdigit():
+            raise ValueError(
+                f"{env_name} must be a base-10 positive int in [1, {hard_max}], "
+                f"got {env_raw!r}"
+            )
+        val = int(s, 10)
+        if val <= 0 or val > hard_max:
+            raise ValueError(f"{env_name} must be in [1, {hard_max}], got {val}")
+        return val
+    return default
 
 
 @dataclass(frozen=True, slots=True)
@@ -1385,9 +1438,40 @@ class MongrelKVConnectorConfig:
     worker_hydrated_cache_max_bytes: int = 256 * 1024 * 1024
     worker_hydrated_cache_max_entries: int = 16
     staging_slab_max_bytes: int = 64 * 1024 * 1024
+    long_context: bool = False
+    max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES
+    max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES
 
     @classmethod
     def from_extra_config(cls, extra: Mapping[str, Any]) -> MongrelKVConnectorConfig:
+        if "long_context" in extra and extra["long_context"] is not None:
+            long_context = _parse_bool_extra(extra, "long_context", False)
+        else:
+            long_context = _parse_bool_env("VLLM_MONGRELKV_LONG_CONTEXT", False)
+        base_blob = (
+            LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES
+            if long_context
+            else MAX_MONGREL_KV_BLOB_BYTES
+        )
+        base_decoded = (
+            LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES
+            if long_context
+            else MAX_MONGREL_KV_DECODED_BYTES
+        )
+        max_page_bytes = _parse_bounded_byte_limit(
+            extra,
+            "max_page_bytes",
+            "VLLM_MONGRELKV_MAX_BLOB_BYTES",
+            default=base_blob,
+            hard_max=HARD_MAX_MONGREL_KV_BLOB_BYTES,
+        )
+        max_decoded_bytes = _parse_bounded_byte_limit(
+            extra,
+            "max_decoded_bytes",
+            "VLLM_MONGRELKV_MAX_DECODED_BYTES",
+            default=base_decoded,
+            hard_max=HARD_MAX_MONGREL_KV_DECODED_BYTES,
+        )
         return cls(
             allow_partial_global_scopes=_parse_bool_extra(
                 extra, "allow_partial_global_scopes", False
@@ -1416,6 +1500,9 @@ class MongrelKVConnectorConfig:
             staging_slab_max_bytes=_parse_nonneg_int_extra(
                 extra, "staging_slab_max_bytes", 64 * 1024 * 1024
             ),
+            long_context=long_context,
+            max_page_bytes=max_page_bytes,
+            max_decoded_bytes=max_decoded_bytes,
         )
 
 
@@ -1487,20 +1574,22 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 "allowed_capture_dirs must be a path string or sequence of paths"
             )
 
-        self._allow_inline_pages: bool = bool(extra.get("allow_inline_pages", False))
-        self._max_inline_bytes: int = int(
-            extra.get("max_inline_bytes", 64 * 1024 * 1024)
-        )
-        if self._max_inline_bytes <= 0 or (
-            self._max_inline_bytes > MAX_MONGREL_KV_BLOB_BYTES
-        ):
-            raise ValueError(
-                f"max_inline_bytes must be in (0, {MAX_MONGREL_KV_BLOB_BYTES}]"
-            )
-
         self._connector_config: MongrelKVConnectorConfig = (
             MongrelKVConnectorConfig.from_extra_config(extra)
         )
+        self._max_page_bytes: int = self._connector_config.max_page_bytes
+        self._max_decoded_bytes: int = self._connector_config.max_decoded_bytes
+
+        self._allow_inline_pages: bool = bool(extra.get("allow_inline_pages", False))
+        default_inline_bytes = min(64 * 1024 * 1024, self._max_page_bytes)
+        self._max_inline_bytes: int = int(
+            extra.get("max_inline_bytes", default_inline_bytes)
+        )
+        if self._max_inline_bytes <= 0 or (
+            self._max_inline_bytes > self._max_page_bytes
+        ):
+            raise ValueError(f"max_inline_bytes must be in (0, {self._max_page_bytes}]")
+
         self._allow_partial_global_scopes: bool = (
             self._connector_config.allow_partial_global_scopes
         )
@@ -1639,6 +1728,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             strict_bolt_geometry=self._strict_bolt_geometry,
             allow_partial_global_scopes=self._allow_partial_global_scopes,
             allowed_page_dirs=self._allowed_page_dirs,
+            max_page_bytes=self._max_page_bytes,
+            max_decoded_bytes=self._max_decoded_bytes,
         )
 
         cache_bytes = int(extra.get("page_store_max_bytes", DEFAULT_CACHE_BYTES))
@@ -1647,6 +1738,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             max_bytes=cache_bytes,
             max_entries=cache_entries,
             strict_bolt_geometry=self._strict_bolt_geometry,
+            max_blob_bytes=self._max_page_bytes,
+            max_decoded_bytes=self._max_decoded_bytes,
         )
 
         # Scheduler-side per-request state & bounded metadata caches
@@ -2352,10 +2445,10 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     "Non-zero pos_offset is unsupported for MKKV scopes "
                     "containing local SWA layers"
                 )
-            if page.decoded_f32_bytes > MAX_MONGREL_KV_DECODED_BYTES:
+            if page.decoded_f32_bytes > self._max_decoded_bytes:
                 raise MongrelKVCodecError(
                     f"MKKV decoded FP32 size {page.decoded_f32_bytes} exceeds "
-                    f"{MAX_MONGREL_KV_DECODED_BYTES} B budget"
+                    f"{self._max_decoded_bytes} B budget"
                 )
             covered_global_names: set[str] = set()
             covered_global_cache_ids: set[int] = set()
@@ -3487,6 +3580,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         self._allowed_page_dirs,
                         explicit_manifest_path=exp_manifest_arg,
                         explicit_raw_path=exp_raw_arg,
+                        max_page_bytes=self._max_page_bytes,
                     )
                     file_path_str = str(resolved_path)
                     if self._require_manifest and manifest is None:
@@ -3531,6 +3625,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         page = decode_any_page_metadata(
                             blob,
                             strict_bolt_geometry=self._strict_bolt_geometry,
+                            max_blob_bytes=self._max_page_bytes,
+                            max_decoded_bytes=self._max_decoded_bytes,
                         )
                         verify_page_security(
                             blob,
@@ -3717,6 +3813,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     page = decode_any_page_metadata(
                         blob,
                         strict_bolt_geometry=self._strict_bolt_geometry,
+                        max_blob_bytes=self._max_page_bytes,
+                        max_decoded_bytes=self._max_decoded_bytes,
                     )
                     verify_page_security(
                         blob,
@@ -4908,6 +5006,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 blob, _resolved = read_confined_page_blob(
                     spec.path,
                     self._allowed_page_dirs,
+                    max_page_bytes=self._max_page_bytes,
                 )
             elif spec.source_kind == "bytes":
                 if spec.inline_blob is None:
@@ -4938,6 +5037,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 strict_bolt_geometry=self._strict_bolt_geometry,
                 validate_numeric=False,
                 decode_recurrent_states=decode_recurrent_states,
+                max_blob_bytes=self._max_page_bytes,
+                max_decoded_bytes=self._max_decoded_bytes,
             )
 
         manifest = spec.manifest
@@ -4957,6 +5058,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._allowed_page_dirs,
                 explicit_manifest_path=spec.manifest_path,
                 explicit_raw_path=spec.raw_path,
+                max_page_bytes=self._max_page_bytes,
             )
         elif spec.source_kind == "bytes":
             if spec.inline_blob is None:
@@ -4972,6 +5074,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             strict_bolt_geometry=self._strict_bolt_geometry,
             validate_numeric=True,
             decode_recurrent_states=decode_recurrent_states,
+            max_blob_bytes=self._max_page_bytes,
+            max_decoded_bytes=self._max_decoded_bytes,
         )
         verify_page_security(
             blob,
@@ -6285,6 +6389,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             blob, _resolved = read_confined_page_blob(
                 spec.path,
                 self._allowed_page_dirs,
+                max_page_bytes=self._max_page_bytes,
             )
         elif spec.source_kind == "bytes":
             if spec.inline_blob is None:
@@ -7360,6 +7465,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     strict_bolt_geometry=self._strict_bolt_geometry,
                     validate_numeric=False,
                     decode_recurrent_states=(not use_raw_recurrent),
+                    max_blob_bytes=self._max_page_bytes,
+                    max_decoded_bytes=self._max_decoded_bytes,
                 )
             else:
                 page = self._read_and_verify_page_on_worker(
@@ -8639,6 +8746,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 layers_kv=layers_kv,
                 n_kv_heads=n_kv_heads,
                 strict_bolt_geometry=strict_bolt_geometry,
+                max_blob_bytes=self._max_page_bytes,
+                max_decoded_bytes=self._max_decoded_bytes,
             )
         if layer_quants is None:
             resolved_lq: dict[int, KvQuantKind | str] = {
@@ -8653,6 +8762,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             layer_quants=resolved_lq,
             n_kv_heads=n_kv_heads,
             strict_bolt_geometry=strict_bolt_geometry,
+            max_blob_bytes=self._max_page_bytes,
+            max_decoded_bytes=self._max_decoded_bytes,
         )
 
     def extract_mhsp_page(
@@ -9073,7 +9184,11 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             tok_hist=tok_i32,
             last_h_nextn=nextn_arr,
         )
-        return page.encode(rq)
+        return page.encode(
+            rq,
+            max_blob_bytes=self._max_page_bytes,
+            max_decoded_bytes=self._max_decoded_bytes,
+        )
 
     def extract_chsp_page(
         self,
@@ -9378,7 +9493,11 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             attn_layers=tuple(attn_layers),
             last_hidden=lh_arr,
         )
-        return page.encode(rq)
+        return page.encode(
+            rq,
+            max_blob_bytes=self._max_page_bytes,
+            max_decoded_bytes=self._max_decoded_bytes,
+        )
 
     def _write_confined_file_atomic(self, rel_path: str, payload: bytes) -> Path:
         """Atomically write ``payload`` inside the first configured
@@ -9634,6 +9753,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             blob,
             strict_bolt_geometry=self._strict_bolt_geometry,
             validate_numeric=True,
+            max_blob_bytes=self._max_page_bytes,
+            max_decoded_bytes=self._max_decoded_bytes,
         )
         manifest: dict[str, Any] | None = None
         raw_bytes: bytes | None = None

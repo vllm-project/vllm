@@ -12333,3 +12333,237 @@ def test_spec_decode_codex_p1_regressions_tp_gdn_max_hit_failed_load_and_conv_am
     }
     with pytest.raises(MongrelKVCodecError, match="exact prompt-end"):
         nonspec_sched.on_new_request(req_ns_part)
+
+
+def test_long_context_capacity_profile_config_and_codecs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify opt-in long-context capacity profiles match llama.cpp parity:
+    - Normative default stays 256 MiB wire / 256 MiB decoded.
+    - Opt-in long_context=True or VLLM_MONGRELKV_LONG_CONTEXT=1 raises defaults
+      to 3 GiB wire / 8 GiB decoded.
+    - Explicit overrides are strictly validated and clamped fail-closed to hard
+      ceilings (3 GiB wire / 8 GiB decoded).
+    - MKKV, MHSP, CHSP codecs and MongrelKVConnector enforce the configured
+      limits and fold them into the scheduler/worker policy digest.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        MongrelKVConnectorConfig,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        HARD_MAX_MONGREL_KV_BLOB_BYTES,
+        HARD_MAX_MONGREL_KV_DECODED_BYTES,
+        LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
+        LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES,
+        MAX_MONGREL_KV_BLOB_BYTES,
+        MAX_MONGREL_KV_DECODED_BYTES,
+        decode_any_page_metadata,
+    )
+
+    for env_k in (
+        "VLLM_MONGRELKV_LONG_CONTEXT",
+        "VLLM_MONGRELKV_MAX_BLOB_BYTES",
+        "VLLM_MONGRELKV_MAX_DECODED_BYTES",
+    ):
+        monkeypatch.delenv(env_k, raising=False)
+
+    # 1) Normative default profile
+    default_cfg = MongrelKVConnectorConfig.from_extra_config({})
+    assert default_cfg.long_context is False
+    assert default_cfg.max_page_bytes == MAX_MONGREL_KV_BLOB_BYTES == 256 * 1024 * 1024
+    assert (
+        default_cfg.max_decoded_bytes
+        == MAX_MONGREL_KV_DECODED_BYTES
+        == 256 * 1024 * 1024
+    )
+
+    # 2) Opt-in long_context via extra_config and via env var
+    lc_cfg = MongrelKVConnectorConfig.from_extra_config({"long_context": True})
+    assert lc_cfg.long_context is True
+    assert (
+        lc_cfg.max_page_bytes == LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES == 3 * 1024**3
+    )
+    assert (
+        lc_cfg.max_decoded_bytes
+        == LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES
+        == 8 * 1024**3
+    )
+
+    monkeypatch.setenv("VLLM_MONGRELKV_LONG_CONTEXT", "1")
+    lc_env_cfg = MongrelKVConnectorConfig.from_extra_config({})
+    assert lc_env_cfg.long_context is True
+    assert lc_env_cfg.max_page_bytes == LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES
+    assert lc_env_cfg.max_decoded_bytes == LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES
+
+    # Explicit extra_config long_context=False overrides env var
+    lc_override_false = MongrelKVConnectorConfig.from_extra_config(
+        {"long_context": False}
+    )
+    assert lc_override_false.long_context is False
+    assert lc_override_false.max_page_bytes == MAX_MONGREL_KV_BLOB_BYTES
+    monkeypatch.delenv("VLLM_MONGRELKV_LONG_CONTEXT")
+
+    # 3) Explicit bounded overrides & fail-closed rejection beyond hard ceilings
+    custom_cfg = MongrelKVConnectorConfig.from_extra_config(
+        {"max_page_bytes": 512 * 1024 * 1024, "max_decoded_bytes": 1024**3}
+    )
+    assert custom_cfg.max_page_bytes == 512 * 1024 * 1024
+    assert custom_cfg.max_decoded_bytes == 1024**3
+
+    for bad_extra in (
+        {"long_context": "yes"},
+        {"max_page_bytes": 0},
+        {"max_page_bytes": True},
+        {"max_page_bytes": HARD_MAX_MONGREL_KV_BLOB_BYTES + 1},
+        {"max_decoded_bytes": 0},
+        {"max_decoded_bytes": HARD_MAX_MONGREL_KV_DECODED_BYTES + 1},
+    ):
+        with pytest.raises(ValueError):
+            MongrelKVConnectorConfig.from_extra_config(bad_extra)
+
+    monkeypatch.setenv("VLLM_MONGRELKV_LONG_CONTEXT", "maybe")
+    with pytest.raises(ValueError, match="boolean"):
+        MongrelKVConnectorConfig.from_extra_config({})
+    monkeypatch.delenv("VLLM_MONGRELKV_LONG_CONTEXT")
+
+    monkeypatch.setenv(
+        "VLLM_MONGRELKV_MAX_BLOB_BYTES", str(HARD_MAX_MONGREL_KV_BLOB_BYTES + 1)
+    )
+    with pytest.raises(ValueError):
+        MongrelKVConnectorConfig.from_extra_config({})
+    monkeypatch.delenv("VLLM_MONGRELKV_MAX_BLOB_BYTES")
+
+    # 4) Codec limit enforcement across MKKV, MHSP, and CHSP (tight limit fails,
+    #    raised limit passes, hard-max overflow fails closed)
+    layers_kv = _make_synthetic_layer_kv(
+        (0, 1), n_tokens=16, n_kv_heads=2, head_dim=64, seed=901
+    )
+    # Decoded FP32 = 2 * 2 * 16 * 2 * 64 * 4 = 32768 B; wire INT8_G32 ~ 9 KiB
+    mkkv_blob = encode_mkkv_v2(
+        scope=SCOPE_GENERIC_GLOBAL,
+        n_tokens=16,
+        layers_kv=layers_kv,
+        layer_quants={0: KvQuantKind.INT8_G32, 1: KvQuantKind.INT8_G32},
+        n_kv_heads=2,
+        max_blob_bytes=16384,
+        max_decoded_bytes=65536,
+    )
+    with pytest.raises(MongrelKVCodecError, match="decoded FP32 size"):
+        decode_mkkv(mkkv_blob, max_blob_bytes=16384, max_decoded_bytes=16384)
+    with pytest.raises(MongrelKVCodecError, match="blob length"):
+        decode_mkkv(
+            mkkv_blob, max_blob_bytes=len(mkkv_blob) - 1, max_decoded_bytes=65536
+        )
+    dec_mkkv = decode_mkkv(mkkv_blob, max_blob_bytes=16384, max_decoded_bytes=65536)
+    assert dec_mkkv.n_tokens == 16
+
+    qpage = _make_qwen4_page(n_pos=8, kv_type=HybridKvType.Q8_0, has_mtp=0)
+    qblob = qpage.encode(
+        HybridRecurrentQuant.INT8_G32,
+        max_blob_bytes=LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
+        max_decoded_bytes=LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES,
+    )
+    with pytest.raises(MongrelKVCodecError, match="exceeds"):
+        decode_mhsp(qblob, max_blob_bytes=len(qblob) - 1)
+    assert (
+        decode_mhsp(
+            qblob,
+            max_blob_bytes=LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
+            max_decoded_bytes=LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES,
+        ).envelope.n_pos
+        == 8
+    )
+
+    cpage = _make_cascade_page(n_pos=8, kv_type=HybridKvType.Q8_0, n_mamba=1, n_attn=1)
+    cblob = cpage.encode(
+        HybridRecurrentQuant.INT8_G32,
+        max_blob_bytes=LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
+        max_decoded_bytes=LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES,
+    )
+    with pytest.raises(MongrelKVCodecError, match="exceeds"):
+        decode_chsp(cblob, max_blob_bytes=len(cblob) - 1)
+    assert (
+        decode_chsp(
+            cblob,
+            max_blob_bytes=LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
+            max_decoded_bytes=LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES,
+        ).envelope.n_pos
+        == 8
+    )
+
+    # Hard ceiling cannot be bypassed at codec layer
+    with pytest.raises(MongrelKVCodecError, match="max_blob_bytes"):
+        decode_mkkv(mkkv_blob, max_blob_bytes=HARD_MAX_MONGREL_KV_BLOB_BYTES + 1)
+    with pytest.raises(MongrelKVCodecError, match="max_decoded_bytes"):
+        decode_mkkv(mkkv_blob, max_decoded_bytes=HARD_MAX_MONGREL_KV_DECODED_BYTES + 1)
+
+    # 5) Real >256 MiB decoded FP32 MKKV v2 (INT4_G32: ~35 MiB wire, ~260 MiB FP32):
+    #    fails closed at normative 256 MiB default, succeeds under long_context!
+    big_n_tokens = 16640  # 2 * 16640 * 4 * 512 * 4 = 272,629,760 B (> 256 MiB)
+    big_kv = {
+        0: (
+            np.zeros((big_n_tokens, 4, 512), dtype=np.float32),
+            np.zeros((big_n_tokens, 4, 512), dtype=np.float32),
+        )
+    }
+    with pytest.raises(MongrelKVCodecError, match="decoded FP32 size"):
+        encode_mkkv_v2(
+            scope=SCOPE_GENERIC_GLOBAL,
+            n_tokens=big_n_tokens,
+            layers_kv=big_kv,
+            layer_quants={0: KvQuantKind.INT4_G32},
+            n_kv_heads=4,
+        )
+    big_blob = encode_mkkv_v2(
+        scope=SCOPE_GENERIC_GLOBAL,
+        n_tokens=big_n_tokens,
+        layers_kv=big_kv,
+        layer_quants={0: KvQuantKind.INT4_G32},
+        n_kv_heads=4,
+        max_blob_bytes=LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
+        max_decoded_bytes=LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES,
+    )
+    with pytest.raises(MongrelKVCodecError, match="decoded FP32 size"):
+        decode_mkkv(big_blob)
+    big_dec = decode_any_page_metadata(
+        big_blob,
+        max_blob_bytes=LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
+        max_decoded_bytes=LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES,
+    )
+    assert isinstance(big_dec, MkkvPage)
+    assert big_dec.n_tokens == big_n_tokens
+    assert big_dec.decoded_f32_bytes > MAX_MONGREL_KV_DECODED_BYTES
+
+    # 6) Policy digest distinguishes default vs long_context connectors
+    cfg_def = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    cfg_lc = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "long_context": True,
+        },
+        block_size=16,
+    )
+    kv_cfg, _ = _make_bolt_hybrid_kv_cache_config(
+        cfg_def, num_blocks=8, dtype=torch.bfloat16
+    )
+    c_def = MongrelKVConnector(cfg_def, KVConnectorRole.SCHEDULER, kv_cfg)
+    c_lc = MongrelKVConnector(cfg_lc, KVConnectorRole.SCHEDULER, kv_cfg)
+    assert c_def._policy_digest != c_lc._policy_digest
+    assert c_lc._max_page_bytes == LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES
+    assert c_lc._max_decoded_bytes == LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES
+
+    # Setting max_page_bytes < 64 MiB without explicit max_inline_bytes clamps
+    # the default inline cap cleanly instead of failing initialization.
+    cfg_small = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "max_page_bytes": 16 * 1024 * 1024,
+        },
+        block_size=16,
+    )
+    c_small = MongrelKVConnector(cfg_small, KVConnectorRole.SCHEDULER, kv_cfg)
+    assert c_small._max_page_bytes == 16 * 1024 * 1024
+    assert c_small._max_inline_bytes == 16 * 1024 * 1024

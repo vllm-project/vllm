@@ -44,6 +44,10 @@ import numpy as np
 
 MAX_MONGREL_KV_BLOB_BYTES: int = 256 * 1024 * 1024
 MAX_MONGREL_KV_DECODED_BYTES: int = 256 * 1024 * 1024
+LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES: int = 3 * 1024 * 1024 * 1024
+LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES: int = 8 * 1024 * 1024 * 1024
+HARD_MAX_MONGREL_KV_BLOB_BYTES: int = LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES
+HARD_MAX_MONGREL_KV_DECODED_BYTES: int = LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES
 MAX_MONGREL_KV_LAYERS: int = 64
 MAX_MONGREL_KV_HEAD_DIM: int = 65535
 MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024
@@ -376,20 +380,26 @@ class HybridRecurrentQuant(enum.Enum):
             return HYBRID_FLAG_RECURRENT_QUANT_INT8_G32
         return HYBRID_FLAG_RECURRENT_QUANT_BF16
 
-    def encoded_byte_len(self, n_elements: int, what: str = "recurrent") -> int:
+    def encoded_byte_len(
+        self,
+        n_elements: int,
+        what: str = "recurrent",
+        *,
+        max_bytes: int = MAX_HYBRID_PAGE_BYTES,
+    ) -> int:
         if n_elements < 0:
             raise MongrelKVCodecError(f"{what} element count must be >= 0")
         if self is HybridRecurrentQuant.FP32:
-            return _checked_byte_len((n_elements, 4), what)
+            return _checked_byte_len((n_elements, 4), what, max_bytes=max_bytes)
         if self is HybridRecurrentQuant.BF16:
-            return _checked_byte_len((n_elements, 2), what)
+            return _checked_byte_len((n_elements, 2), what, max_bytes=max_bytes)
         n_groups = (
             n_elements + HYBRID_RECURRENT_GROUP_SIZE - 1
         ) // HYBRID_RECURRENT_GROUP_SIZE
         total = n_groups * 2 + n_elements
-        if total > MAX_HYBRID_PAGE_BYTES:
+        if total > max_bytes:
             raise MongrelKVCodecError(
-                f"{what} byte size {total} exceeds {MAX_HYBRID_PAGE_BYTES} ceiling"
+                f"{what} byte size {total} exceeds {max_bytes} ceiling"
             )
         return total
 
@@ -412,27 +422,55 @@ class HybridKvType(enum.Enum):
             )
         raise MongrelKVCodecError(f"Unknown {family} kv_type {raw}")
 
-    def head_bytes(self, head_dim: int, *, family: str) -> int:
+    def head_bytes(
+        self,
+        head_dim: int,
+        *,
+        family: str,
+        max_bytes: int = MAX_HYBRID_PAGE_BYTES,
+    ) -> int:
         if head_dim <= 0:
             raise MongrelKVCodecError(f"{family} head_dim must be >= 1")
         if self is HybridKvType.F16:
-            return _checked_byte_len((head_dim, 2), f"{family} F16 head bytes")
+            return _checked_byte_len(
+                (head_dim, 2), f"{family} F16 head bytes", max_bytes=max_bytes
+            )
         if head_dim % 32 != 0:
             raise MongrelKVCodecError(
                 f"{family} Q8_0 head_dim ({head_dim}) must be a multiple of 32"
             )
-        return _checked_byte_len((head_dim // 32, 34), f"{family} Q8_0 head bytes")
+        return _checked_byte_len(
+            (head_dim // 32, 34), f"{family} Q8_0 head bytes", max_bytes=max_bytes
+        )
 
 
-def _checked_byte_len(factors: Sequence[int], what: str) -> int:
+def _validate_byte_limit(limit: int, hard_max: int, label: str) -> int:
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit <= 0
+        or limit > hard_max
+    ):
+        raise MongrelKVCodecError(
+            f"{label} must be an int in [1, {hard_max}], got {limit!r}"
+        )
+    return limit
+
+
+def _checked_byte_len(
+    factors: Sequence[int],
+    what: str,
+    *,
+    max_bytes: int = MAX_HYBRID_PAGE_BYTES,
+) -> int:
     total = 1
     for factor in factors:
         if factor < 0:
             raise MongrelKVCodecError(f"{what} contains negative dimension {factor}")
         total *= int(factor)
-        if total > MAX_HYBRID_PAGE_BYTES:
+        if total > max_bytes:
             raise MongrelKVCodecError(
-                f"{what} byte size {total} exceeds {MAX_HYBRID_PAGE_BYTES} ceiling"
+                f"{what} byte size {total} exceeds {max_bytes} ceiling"
             )
     return total
 
@@ -897,6 +935,9 @@ def read_confined_page_blob(
     """Read ONLY the page blob via descriptor-pinned ``O_NOFOLLOW`` inside
     ``allowed_dirs`` (used on worker TOCTOU re-verification when the scheduler
     has already authenticated sidecars under an identical policy)."""
+    max_page_bytes = _validate_byte_limit(
+        max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
+    )
     candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
     last_sec_err: MongrelKVSecurityError | None = None
     for root, parts in candidates:
@@ -940,6 +981,9 @@ def read_confined_page_bundle(
 ) -> tuple[bytes, Path, dict[str, Any] | None, str | None, bytes | None, str | None]:
     """Read a page blob plus optional sibling ``.manifest.json`` and ``.raw``
     from a single pinned parent ``dirfd`` (TOCTOU-free ``O_NOFOLLOW``)."""
+    max_page_bytes = _validate_byte_limit(
+        max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
+    )
     candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
     last_sec_err: MongrelKVSecurityError | None = None
 
@@ -1762,13 +1806,21 @@ def decode_mkkv(
     *,
     strict_bolt_geometry: bool = False,
     validate_numeric: bool = True,
+    max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+    max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> MkkvPage:
     """Strictly parse and validate a canonical ``MKKV`` v1 or v2 binary page."""
+    max_blob_bytes = _validate_byte_limit(
+        max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+    )
+    max_decoded_bytes = _validate_byte_limit(
+        max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+    )
     raw = bytes(blob) if not isinstance(blob, bytes) else blob
     total_len = len(raw)
-    if total_len > MAX_MONGREL_KV_BLOB_BYTES:
+    if total_len > max_blob_bytes:
         raise MongrelKVCodecError(
-            f"MKKV blob length {total_len} exceeds {MAX_MONGREL_KV_BLOB_BYTES} B limit"
+            f"MKKV blob length {total_len} exceeds {max_blob_bytes} B limit"
         )
     if total_len < MONGREL_KV_HEADER_BYTES:
         raise MongrelKVCodecError(
@@ -1958,10 +2010,10 @@ def decode_mkkv(
             )
 
         decoded_f32_bytes += n_tokens * n_kv_heads * head_dim * 2 * 4
-        if decoded_f32_bytes > MAX_MONGREL_KV_DECODED_BYTES:
+        if decoded_f32_bytes > max_decoded_bytes:
             raise MongrelKVCodecError(
                 f"MKKV decoded FP32 size {decoded_f32_bytes} exceeds "
-                f"{MAX_MONGREL_KV_DECODED_BYTES} B limit"
+                f"{max_decoded_bytes} B limit"
             )
 
         payload_len = k_len + v_len + ks_len + vs_len
@@ -2049,8 +2101,16 @@ def encode_mkkv_v1(
     layers_kv: Mapping[int, tuple[np.ndarray, np.ndarray]],
     n_kv_heads: int = BOLT_KV_HEADS,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+    max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> bytes:
     """Encode ``{layer_id: (k_f32, v_f32)}`` into canonical ``MKKV`` v1 bytes."""
+    max_blob_bytes = _validate_byte_limit(
+        max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+    )
+    max_decoded_bytes = _validate_byte_limit(
+        max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+    )
     if scope not in SCOPE_TO_WIRE_ID:
         raise MongrelKVCodecError(f"Unknown MKKV scope: {scope!r}")
     is_generic_global = scope == SCOPE_GENERIC_GLOBAL
@@ -2105,13 +2165,16 @@ def encode_mkkv_v1(
                 )
         dlen, slen = expected_mkkv_layer_lengths(q, n_tokens, n_kv_heads, head_dim)
         total_decoded += n_tokens * n_kv_heads * head_dim * 2 * 4
-        if total_decoded > MAX_MONGREL_KV_DECODED_BYTES:
+        if total_decoded > max_decoded_bytes:
             raise MongrelKVCodecError(
-                f"Encoded MKKV v1 decoded FP32 size {total_decoded} exceeds 256 MiB"
+                f"Encoded MKKV v1 decoded FP32 size {total_decoded} exceeds "
+                f"{max_decoded_bytes} B limit"
             )
         total_wire += MONGREL_KV_V1_DESC_BYTES + 2 * dlen + 2 * slen
-        if total_wire > MAX_MONGREL_KV_BLOB_BYTES:
-            raise MongrelKVCodecError("Encoded MKKV v1 blob exceeds 256 MiB limit")
+        if total_wire > max_blob_bytes:
+            raise MongrelKVCodecError(
+                f"Encoded MKKV v1 blob exceeds {max_blob_bytes} B limit"
+            )
         prepared.append((lid, head_dim, is_glob, k_f32, v_f32))
 
     out = bytearray(
@@ -2159,8 +2222,16 @@ def encode_mkkv_v2(
     layer_quants: Mapping[int, KvQuantKind | str],
     n_kv_heads: int = BOLT_KV_HEADS,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+    max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> bytes:
     """Encode mixed per-layer precision KV into canonical ``MKKV`` v2 bytes."""
+    max_blob_bytes = _validate_byte_limit(
+        max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+    )
+    max_decoded_bytes = _validate_byte_limit(
+        max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+    )
     if scope not in SCOPE_TO_WIRE_ID:
         raise MongrelKVCodecError(f"Unknown MKKV scope: {scope!r}")
     is_generic_global = scope == SCOPE_GENERIC_GLOBAL
@@ -2229,13 +2300,16 @@ def encode_mkkv_v2(
                 )
         dlen, slen = expected_mkkv_layer_lengths(q, n_tokens, n_kv_heads, head_dim)
         total_decoded += n_tokens * n_kv_heads * head_dim * 2 * 4
-        if total_decoded > MAX_MONGREL_KV_DECODED_BYTES:
+        if total_decoded > max_decoded_bytes:
             raise MongrelKVCodecError(
-                f"Encoded MKKV v2 decoded FP32 size {total_decoded} exceeds 256 MiB"
+                f"Encoded MKKV v2 decoded FP32 size {total_decoded} exceeds "
+                f"{max_decoded_bytes} B limit"
             )
         total_wire += MONGREL_KV_V2_DESC_BYTES + 2 * dlen + 2 * slen
-        if total_wire > MAX_MONGREL_KV_BLOB_BYTES:
-            raise MongrelKVCodecError("Encoded MKKV v2 blob exceeds 256 MiB limit")
+        if total_wire > max_blob_bytes:
+            raise MongrelKVCodecError(
+                f"Encoded MKKV v2 blob exceeds {max_blob_bytes} B limit"
+            )
         prepared.append((lid, head_dim, q, k_f32, v_f32))
 
     out = bytearray(
@@ -2503,7 +2577,10 @@ class HybridEnvelope:
             )
         raise MongrelKVCodecError(f"Unsupported hybrid-state version {self.version}")
 
-    def validate(self) -> None:
+    def validate(self, *, max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES) -> None:
+        max_blob_bytes = _validate_byte_limit(
+            max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+        )
         _ = self.family
         _ = self.recurrent_quant
         if self.header_bytes < HYBRID_ENVELOPE_BYTES:
@@ -2519,9 +2596,9 @@ class HybridEnvelope:
                 f"Hybrid n_pos ({self.n_pos}) exceeds tmax ({self.tmax})"
             )
         total = self.header_bytes + self.payload_bytes
-        if total > MAX_HYBRID_PAGE_BYTES:
+        if total > max_blob_bytes:
             raise MongrelKVCodecError(
-                f"Hybrid page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES} ceiling"
+                f"Hybrid page {total} bytes exceeds {max_blob_bytes} ceiling"
             )
         for label, fp in (
             ("model_fingerprint", self.model_fingerprint),
@@ -2578,8 +2655,8 @@ class HybridEnvelope:
                     "Hybrid-state page prefix_token_sha256 does not match prompt prefix"
                 )
 
-    def encode(self) -> bytes:
-        self.validate()
+    def encode(self, *, max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES) -> bytes:
+        self.validate(max_blob_bytes=max_blob_bytes)
         return struct.pack(
             HYBRID_ENVELOPE_FMT,
             self.magic,
@@ -2596,18 +2673,26 @@ class HybridEnvelope:
         )
 
     @classmethod
-    def decode(cls, data: bytes) -> HybridEnvelope:
+    def decode(
+        cls,
+        data: bytes,
+        *,
+        max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
+    ) -> HybridEnvelope:
+        max_blob_bytes = _validate_byte_limit(
+            max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+        )
         if len(data) < HYBRID_ENVELOPE_BYTES:
             raise MongrelKVCodecError(
                 f"Hybrid-state page truncated: {len(data)} < {HYBRID_ENVELOPE_BYTES}"
             )
-        if len(data) > MAX_HYBRID_PAGE_BYTES:
+        if len(data) > max_blob_bytes:
             raise MongrelKVCodecError(
-                f"Hybrid-state page {len(data)} exceeds {MAX_HYBRID_PAGE_BYTES} ceiling"
+                f"Hybrid-state page {len(data)} exceeds {max_blob_bytes} ceiling"
             )
         fields = struct.unpack_from(HYBRID_ENVELOPE_FMT, data, 0)
         env = cls(*fields)
-        env.validate()
+        env.validate(max_blob_bytes=max_blob_bytes)
         declared = env.header_bytes + env.payload_bytes
         if declared != len(data):
             raise MongrelKVCodecError(
@@ -2619,11 +2704,17 @@ class HybridEnvelope:
 class _HybridReader:
     """Bounds-checked little-endian binary reader matching Rust ``HybridReader``."""
 
-    __slots__ = ("_buf", "_pos")
+    __slots__ = ("_buf", "_pos", "_max_bytes")
 
-    def __init__(self, buf: bytes | bytearray | memoryview) -> None:
+    def __init__(
+        self,
+        buf: bytes | bytearray | memoryview,
+        *,
+        max_bytes: int = MAX_HYBRID_PAGE_BYTES,
+    ) -> None:
         self._buf = memoryview(buf)
         self._pos = 0
+        self._max_bytes = max_bytes
 
     @property
     def remaining(self) -> int:
@@ -2650,7 +2741,9 @@ class _HybridReader:
         return struct.unpack(fmt, self.take(size, what))
 
     def f32_array(self, n: int, what: str) -> np.ndarray:
-        raw = self.take(_checked_byte_len((n, 4), what), what)
+        raw = self.take(
+            _checked_byte_len((n, 4), what, max_bytes=self._max_bytes), what
+        )
         arr = np.frombuffer(raw, dtype="<f4").copy()
         if not np.all(np.isfinite(arr)):
             raise MongrelKVCodecError(f"{what} contains a non-finite FP32 value")
@@ -2662,11 +2755,11 @@ class _HybridReader:
         """Restore v1 FP32 or v2 quantized recurrent state to finite FP32."""
         if quant is HybridRecurrentQuant.FP32:
             return self.f32_array(n, what)
-        nbytes = quant.encoded_byte_len(n, what)
+        nbytes = quant.encoded_byte_len(n, what, max_bytes=self._max_bytes)
         raw = self.take(nbytes, what)
         if quant is HybridRecurrentQuant.BF16:
             return _bf16_bytes_to_f32(raw, (n,), what)
-        return decode_hybrid_int8_g32(raw, n, what=what)
+        return decode_hybrid_int8_g32(raw, n, what=what, max_bytes=self._max_bytes)
 
     def expect_end(self, what: str) -> None:
         if self.remaining != 0:
@@ -2757,6 +2850,7 @@ def decode_hybrid_int8_g32(
     n_elements: int,
     *,
     what: str = "recurrent state",
+    max_bytes: int = MAX_HYBRID_PAGE_BYTES,
 ) -> np.ndarray:
     """Decode v2 hybrid Int8Group32 bytes to finite FP32 matching Rust checks."""
     if n_elements == 0:
@@ -2764,7 +2858,9 @@ def decode_hybrid_int8_g32(
             raise MongrelKVCodecError(f"{what} unexpected bytes for 0 elements")
         return np.empty(0, dtype=np.float32)
     gs = HYBRID_RECURRENT_GROUP_SIZE
-    exp_len = HybridRecurrentQuant.INT8_G32.encoded_byte_len(n_elements, what)
+    exp_len = HybridRecurrentQuant.INT8_G32.encoded_byte_len(
+        n_elements, what, max_bytes=max_bytes
+    )
     if len(raw) != exp_len:
         raise MongrelKVCodecError(
             f"{what} Int8Group32 length {len(raw)} != expected {exp_len}"
@@ -2960,51 +3056,68 @@ class Qwen4Header:
     def gdn_c(self) -> int:
         return 2 * self.gdn_nk * self.gdn_dk + self.gdn_nv * self.gdn_dv
 
-    def gdn_conv_elements(self) -> int:
+    def gdn_conv_elements(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> int:
         if self.gdn_dconv == 0:
             raise MongrelKVCodecError("MHSP gdn_dconv must be >= 1")
         return _checked_byte_len(
-            (self.gdn_dconv - 1, self.gdn_c), "MHSP GDN conv elements"
+            (self.gdn_dconv - 1, self.gdn_c),
+            "MHSP GDN conv elements",
+            max_bytes=max_bytes,
         )
 
-    def gdn_state_elements(self) -> int:
+    def gdn_state_elements(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> int:
         return _checked_byte_len(
-            (self.gdn_nv, self.gdn_dk, self.gdn_dv), "MHSP GDN state elements"
+            (self.gdn_nv, self.gdn_dk, self.gdn_dv),
+            "MHSP GDN state elements",
+            max_bytes=max_bytes,
         )
 
-    def ple_conv_elements(self) -> int:
+    def ple_conv_elements(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> int:
         if self.ple_conv_k == 0:
             raise MongrelKVCodecError("MHSP ple_conv_k must be >= 1")
         return _checked_byte_len(
             (self.ple_conv_k - 1, self.ple_ngram, self.hc, self.hidden),
             "MHSP PLE conv elements",
+            max_bytes=max_bytes,
         )
 
-    def nextn_elements(self) -> int:
-        return _checked_byte_len((self.hc, self.hidden), "MHSP last_h_nextn")
+    def nextn_elements(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> int:
+        return _checked_byte_len(
+            (self.hc, self.hidden), "MHSP last_h_nextn", max_bytes=max_bytes
+        )
 
-    def kv_tensor_bytes(self, n_pos: int) -> int:
+    def kv_tensor_bytes(
+        self, n_pos: int, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES
+    ) -> int:
         return _checked_byte_len(
             (
                 n_pos,
                 self.n_kv_heads,
-                self.kv_type.head_bytes(self.head_dim, family="MHSP"),
+                self.kv_type.head_bytes(
+                    self.head_dim, family="MHSP", max_bytes=max_bytes
+                ),
             ),
             "MHSP KV tensor bytes",
+            max_bytes=max_bytes,
         )
 
-    def kv_f32_bytes(self, n_pos: int) -> int:
+    def kv_f32_bytes(
+        self, n_pos: int, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES
+    ) -> int:
         return _checked_byte_len(
             (n_pos, self.n_kv_heads, self.head_dim, 4),
             "MHSP materialized FP32 KV bytes",
+            max_bytes=max_bytes,
         )
 
-    def indexer_ring_elements(self) -> int:
+    def indexer_ring_elements(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> int:
         return _checked_byte_len(
-            (MHSP_INDEXER_RING_ENTRIES, self.idx_hd), "MHSP indexer ring elements"
+            (MHSP_INDEXER_RING_ENTRIES, self.idx_hd),
+            "MHSP indexer ring elements",
+            max_bytes=max_bytes,
         )
 
-    def validate(self) -> None:
+    def validate(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> None:
         if self.enable_thinking != 0:
             raise MongrelKVCodecError(
                 f"MHSP enable_thinking must be 0 (got {self.enable_thinking})"
@@ -3054,14 +3167,14 @@ class Qwen4Header:
             raise MongrelKVCodecError(
                 "MHSP hidden, head_dim, n_kv_heads, and vocab must be >= 1"
             )
-        self.kv_type.head_bytes(self.head_dim, family="MHSP")
-        self.gdn_conv_elements()
-        self.gdn_state_elements()
-        self.ple_conv_elements()
-        self.nextn_elements()
+        self.kv_type.head_bytes(self.head_dim, family="MHSP", max_bytes=max_bytes)
+        self.gdn_conv_elements(max_bytes=max_bytes)
+        self.gdn_state_elements(max_bytes=max_bytes)
+        self.ple_conv_elements(max_bytes=max_bytes)
+        self.nextn_elements(max_bytes=max_bytes)
 
-    def encode(self) -> bytes:
-        self.validate()
+    def encode(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> bytes:
+        self.validate(max_bytes=max_bytes)
         return struct.pack(
             MHSP_FIXED_HEADER_FMT,
             self.hidden,
@@ -3089,7 +3202,9 @@ class Qwen4Header:
         )
 
     @classmethod
-    def decode(cls, data: bytes) -> Qwen4Header:
+    def decode(
+        cls, data: bytes, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES
+    ) -> Qwen4Header:
         if len(data) != MHSP_FIXED_HEADER_BYTES:
             raise MongrelKVCodecError(
                 f"MHSP family header must be {MHSP_FIXED_HEADER_BYTES} bytes, "
@@ -3121,7 +3236,7 @@ class Qwen4Header:
             enable_thinking=unpacked[20],
             reserved=unpacked[21],
         )
-        hdr.validate()
+        hdr.validate(max_bytes=max_bytes)
         return hdr
 
 
@@ -3235,11 +3350,20 @@ class Qwen4StatePage:
         *,
         validate_kv_numeric: bool = True,
         _validate_arrays_finite: bool = True,
+        max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
+        max_decoded_bytes: int = MAX_HYBRID_PAGE_BYTES,
     ) -> None:
-        self.envelope.validate()
+        max_blob_bytes = _validate_byte_limit(
+            max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+        )
+        max_decoded_bytes = _validate_byte_limit(
+            max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+        )
+        max_elem_bytes = max(max_blob_bytes, max_decoded_bytes)
+        self.envelope.validate(max_blob_bytes=max_blob_bytes)
         if self.envelope.magic != MHSP_MAGIC:
             raise MongrelKVCodecError("MHSP page envelope magic is not MHSP")
-        self.header.validate()
+        self.header.validate(max_bytes=max_elem_bytes)
         expected_rows = self.header.n_layers + self.header.has_mtp
         if len(self.layers) != expected_rows:
             raise MongrelKVCodecError(
@@ -3247,10 +3371,10 @@ class Qwen4StatePage:
                 f"expected n_layers + has_mtp = {expected_rows}"
             )
         n_pos = self.envelope.n_pos
-        kv_bytes = self.header.kv_tensor_bytes(n_pos)
-        ring_el = self.header.indexer_ring_elements()
-        conv_el = self.header.gdn_conv_elements()
-        state_el = self.header.gdn_state_elements()
+        kv_bytes = self.header.kv_tensor_bytes(n_pos, max_bytes=max_blob_bytes)
+        ring_el = self.header.indexer_ring_elements(max_bytes=max_elem_bytes)
+        conv_el = self.header.gdn_conv_elements(max_bytes=max_elem_bytes)
+        state_el = self.header.gdn_state_elements(max_bytes=max_elem_bytes)
         check_tensors = self.tensors_decoded
 
         qsa_rows = 0
@@ -3301,7 +3425,9 @@ class Qwen4StatePage:
                     )
                 if layer.indexer is not None:
                     pooled_el = _checked_byte_len(
-                        (row.n_pool, self.header.idx_hd), "MHSP pooled indexer keys"
+                        (row.n_pool, self.header.idx_hd),
+                        "MHSP pooled indexer keys",
+                        max_bytes=max_elem_bytes,
                     )
                     if (
                         layer.indexer.ring.size != ring_el
@@ -3388,7 +3514,9 @@ class Qwen4StatePage:
                 f"MHSP MTP row count {mtp_rows} != has_mtp {self.header.has_mtp}"
             )
         if check_tensors:
-            if self.ple_conv.size != self.header.ple_conv_elements():
+            if self.ple_conv.size != self.header.ple_conv_elements(
+                max_bytes=max_elem_bytes
+            ):
                 raise MongrelKVCodecError("MHSP PLE conv length mismatch")
             if _validate_arrays_finite and not np.all(np.isfinite(self.ple_conv)):
                 raise MongrelKVCodecError("MHSP PLE conv contains non-finite values")
@@ -3419,45 +3547,84 @@ class Qwen4StatePage:
                 "SHA-256(le32(tok_hist))"
             )
         if check_tensors:
-            if self.last_h_nextn.size != self.header.nextn_elements():
+            if self.last_h_nextn.size != self.header.nextn_elements(
+                max_bytes=max_elem_bytes
+            ):
                 raise MongrelKVCodecError("MHSP last_h_nextn length mismatch")
             if _validate_arrays_finite and not np.all(np.isfinite(self.last_h_nextn)):
                 raise MongrelKVCodecError(
                     "MHSP last_h_nextn contains non-finite values"
                 )
 
-    def encode(self, quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32) -> bytes:
-        self.validate()
-        family_header = self.header.encode()
+    def encode(
+        self,
+        quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32,
+        *,
+        max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
+        max_decoded_bytes: int = MAX_HYBRID_PAGE_BYTES,
+    ) -> bytes:
+        max_blob_bytes = _validate_byte_limit(
+            max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+        )
+        max_decoded_bytes = _validate_byte_limit(
+            max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+        )
+        max_elem_bytes = max(max_blob_bytes, max_decoded_bytes)
+        self.validate(
+            max_blob_bytes=max_blob_bytes, max_decoded_bytes=max_decoded_bytes
+        )
+        family_header = self.header.encode(max_bytes=max_elem_bytes)
         header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
 
         # Pre-validate aggregate wire AND fully materialized FP32 budgets BEFORE
         # allocating payload buffers (spec/SECURITY.md §3.1).
         n_pos = self.envelope.n_pos
         kv_wire_pair = _checked_byte_len(
-            (2, self.header.kv_tensor_bytes(n_pos)), "MHSP KV wire pair"
+            (2, self.header.kv_tensor_bytes(n_pos, max_bytes=max_blob_bytes)),
+            "MHSP KV wire pair",
+            max_bytes=max_blob_bytes,
         )
         kv_fp32_pair = _checked_byte_len(
-            (2, self.header.kv_f32_bytes(n_pos)), "MHSP KV FP32 pair"
+            (2, self.header.kv_f32_bytes(n_pos, max_bytes=max_decoded_bytes)),
+            "MHSP KV FP32 pair",
+            max_bytes=max_decoded_bytes,
         )
         ring_b = _checked_byte_len(
-            (self.header.indexer_ring_elements(), 4), "MHSP indexer ring bytes"
+            (self.header.indexer_ring_elements(max_bytes=max_elem_bytes), 4),
+            "MHSP indexer ring bytes",
+            max_bytes=max_elem_bytes,
         )
         conv_b = _checked_byte_len(
-            (self.header.gdn_conv_elements(), 4), "MHSP GDN conv bytes"
+            (self.header.gdn_conv_elements(max_bytes=max_elem_bytes), 4),
+            "MHSP GDN conv bytes",
+            max_bytes=max_elem_bytes,
         )
-        state_el = self.header.gdn_state_elements()
-        wire_state_b = quant.encoded_byte_len(state_el, "MHSP GDN state")
-        fp32_state_b = _checked_byte_len((state_el, 4), "MHSP expanded FP32 GDN state")
+        state_el = self.header.gdn_state_elements(max_bytes=max_elem_bytes)
+        wire_state_b = quant.encoded_byte_len(
+            state_el, "MHSP GDN state", max_bytes=max_blob_bytes
+        )
+        fp32_state_b = _checked_byte_len(
+            (state_el, 4),
+            "MHSP expanded FP32 GDN state",
+            max_bytes=max_decoded_bytes,
+        )
         ple_b = _checked_byte_len(
-            (self.header.ple_conv_elements(), 4), "MHSP PLE conv bytes"
+            (self.header.ple_conv_elements(max_bytes=max_elem_bytes), 4),
+            "MHSP PLE conv bytes",
+            max_bytes=max_elem_bytes,
         )
-        tok_b = _checked_byte_len((n_pos, 4), "MHSP tok_hist bytes")
+        tok_b = _checked_byte_len(
+            (n_pos, 4), "MHSP tok_hist bytes", max_bytes=max_elem_bytes
+        )
         nextn_b = _checked_byte_len(
-            (self.header.nextn_elements(), 4), "MHSP last_h_nextn bytes"
+            (self.header.nextn_elements(max_bytes=max_elem_bytes), 4),
+            "MHSP last_h_nextn bytes",
+            max_bytes=max_elem_bytes,
         )
         row_table_b = _checked_byte_len(
-            (len(self.layers), MHSP_LAYER_ROW_BYTES), "MHSP layer rows"
+            (len(self.layers), MHSP_LAYER_ROW_BYTES),
+            "MHSP layer rows",
+            max_bytes=max_elem_bytes,
         )
         wire_body = 0
         expanded_body = 0
@@ -3470,6 +3637,7 @@ class Qwen4StatePage:
                 pool_b = _checked_byte_len(
                     (layer.row.n_pool, self.header.idx_hd, 4),
                     "MHSP pooled indexer bytes",
+                    max_bytes=max_elem_bytes,
                 )
                 wire_body += ring_b + pool_b
                 expanded_body += ring_b + pool_b
@@ -3481,14 +3649,15 @@ class Qwen4StatePage:
                 expanded_body += fp32_state_b
         tail_b = ple_b + tok_b + nextn_b
         total = header_bytes + row_table_b + wire_body + tail_b
-        if total > MAX_HYBRID_PAGE_BYTES:
+        if total > max_blob_bytes:
             raise MongrelKVCodecError(
-                f"MHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES} ceiling"
+                f"MHSP page {total} bytes exceeds {max_blob_bytes} ceiling"
             )
         expanded_total = header_bytes + row_table_b + expanded_body + tail_b
-        if expanded_total > MAX_HYBRID_PAGE_BYTES:
+        if expanded_total > max_decoded_bytes:
             raise MongrelKVCodecError(
-                f"MHSP expanded FP32 size {expanded_total} exceeds ceiling"
+                f"MHSP expanded FP32 size {expanded_total} exceeds "
+                f"{max_decoded_bytes} ceiling"
             )
 
         payload = bytearray()
@@ -3539,7 +3708,9 @@ class Qwen4StatePage:
             adapter_fingerprint=self.envelope.adapter_fingerprint,
             prefix_token_sha256=self.envelope.prefix_token_sha256,
         )
-        return env.encode() + family_header + bytes(payload)
+        return (
+            env.encode(max_blob_bytes=max_blob_bytes) + family_header + bytes(payload)
+        )
 
 
 def _validate_hybrid_kv_bytes_finite(
@@ -3577,37 +3748,46 @@ def decode_mhsp(
     validate_numeric: bool = True,
     decode_tensors: bool = True,
     decode_recurrent_states: bool = True,
+    max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
+    max_decoded_bytes: int = MAX_HYBRID_PAGE_BYTES,
 ) -> Qwen4StatePage:
     """Decode and validate an ``MHSP`` v1 or v2 page.
 
     When ``decode_tensors=False`` (scheduler admission fast path), validates
-    envelope, header, layer table, exact payload framing, 256 MiB expanded
-    ceiling, and ``tok_hist`` SHA-256 without running CPU FP32/int8 tensor
+    envelope, header, layer table, exact payload framing, expanded ceiling,
+    and ``tok_hist`` SHA-256 without running CPU FP32/int8 tensor
     dequantization (``decode_hybrid_int8_g32``).
     When ``decode_recurrent_states=False`` (worker GPU fast path), preserves
     raw quantized GDN state byte slices in ``gdn.raw_state_bytes`` so the
     worker can transfer and dequantize all layers directly on GPU.
     """
+    max_blob_bytes = _validate_byte_limit(
+        max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+    )
+    max_decoded_bytes = _validate_byte_limit(
+        max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+    )
+    max_elem_bytes = max(max_blob_bytes, max_decoded_bytes)
     raw = bytes(data) if not isinstance(data, bytes) else data
     if len(raw) < 4 or raw[:4] != MHSP_MAGIC:
         raise MongrelKVCodecError(
             f"Expected MHSP magic {MHSP_MAGIC!r}, got {raw[:4]!r}"
         )
-    env = HybridEnvelope.decode(raw)
+    env = HybridEnvelope.decode(raw, max_blob_bytes=max_blob_bytes)
     quant = env.recurrent_quant
     raw_mv = memoryview(raw)
     family_header = raw_mv[HYBRID_ENVELOPE_BYTES : env.header_bytes]
     payload = raw_mv[env.header_bytes :]
-    header = Qwen4Header.decode(family_header)
+    header = Qwen4Header.decode(family_header, max_bytes=max_elem_bytes)
 
     n_pos = env.n_pos
-    kv_bytes = header.kv_tensor_bytes(n_pos)
-    kv_f32_bytes = header.kv_f32_bytes(n_pos)
-    ring_el = header.indexer_ring_elements()
-    conv_el = header.gdn_conv_elements()
-    state_el = header.gdn_state_elements()
+    kv_bytes = header.kv_tensor_bytes(n_pos, max_bytes=max_blob_bytes)
+    kv_f32_bytes = header.kv_f32_bytes(n_pos, max_bytes=max_decoded_bytes)
+    ring_el = header.indexer_ring_elements(max_bytes=max_elem_bytes)
+    conv_el = header.gdn_conv_elements(max_bytes=max_elem_bytes)
+    state_el = header.gdn_state_elements(max_bytes=max_elem_bytes)
 
-    r = _HybridReader(payload)
+    r = _HybridReader(payload, max_bytes=max_elem_bytes)
     expected_rows = header.n_layers + header.has_mtp
     max_rows = r.remaining // MHSP_LAYER_ROW_BYTES
     if expected_rows > max_rows:
@@ -3632,37 +3812,59 @@ def decode_mhsp(
         rows.append(row)
 
     ple_bytes = _checked_byte_len(
-        (header.ple_conv_elements(), 4), "MHSP PLE conv bytes"
+        (header.ple_conv_elements(max_bytes=max_elem_bytes), 4),
+        "MHSP PLE conv bytes",
+        max_bytes=max_elem_bytes,
     )
-    tok_hist_bytes = _checked_byte_len((n_pos, 4), "MHSP tok_hist bytes")
+    tok_hist_bytes = _checked_byte_len(
+        (n_pos, 4), "MHSP tok_hist bytes", max_bytes=max_elem_bytes
+    )
     nextn_bytes = _checked_byte_len(
-        (header.nextn_elements(), 4), "MHSP last_h_nextn bytes"
+        (header.nextn_elements(max_bytes=max_elem_bytes), 4),
+        "MHSP last_h_nextn bytes",
+        max_bytes=max_elem_bytes,
     )
 
     expected_body = 0
     expanded_body = 0
     for row in rows:
         if row.presence & MHSP_PRESENCE_KV:
-            pair = _checked_byte_len((2, kv_bytes), "MHSP KV pair bytes")
+            pair = _checked_byte_len(
+                (2, kv_bytes), "MHSP KV pair bytes", max_bytes=max_blob_bytes
+            )
             pair_f32 = _checked_byte_len(
-                (2, kv_f32_bytes), "MHSP materialized FP32 KV pair bytes"
+                (2, kv_f32_bytes),
+                "MHSP materialized FP32 KV pair bytes",
+                max_bytes=max_decoded_bytes,
             )
             expected_body += pair
             expanded_body += pair_f32
         if row.presence & MHSP_PRESENCE_INDEXER:
-            rb = _checked_byte_len((ring_el, 4), "MHSP indexer ring bytes")
+            rb = _checked_byte_len(
+                (ring_el, 4), "MHSP indexer ring bytes", max_bytes=max_elem_bytes
+            )
             pb = _checked_byte_len(
-                (row.n_pool, header.idx_hd, 4), "MHSP pooled indexer bytes"
+                (row.n_pool, header.idx_hd, 4),
+                "MHSP pooled indexer bytes",
+                max_bytes=max_elem_bytes,
             )
             expected_body += rb + pb
             expanded_body += rb + pb
         if row.presence & MHSP_PRESENCE_CONV:
-            cb = _checked_byte_len((conv_el, 4), "MHSP GDN conv bytes")
+            cb = _checked_byte_len(
+                (conv_el, 4), "MHSP GDN conv bytes", max_bytes=max_elem_bytes
+            )
             expected_body += cb
             expanded_body += cb
         if row.presence & MHSP_PRESENCE_GDN:
-            sb = quant.encoded_byte_len(state_el, "MHSP GDN state bytes")
-            fp32_sb = _checked_byte_len((state_el, 4), "MHSP FP32 GDN state bytes")
+            sb = quant.encoded_byte_len(
+                state_el, "MHSP GDN state bytes", max_bytes=max_blob_bytes
+            )
+            fp32_sb = _checked_byte_len(
+                (state_el, 4),
+                "MHSP FP32 GDN state bytes",
+                max_bytes=max_decoded_bytes,
+            )
             expected_body += sb
             expanded_body += fp32_sb
 
@@ -3679,10 +3881,10 @@ def decode_mhsp(
         + tok_hist_bytes
         + nextn_bytes
     )
-    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+    if expanded_total > max_decoded_bytes:
         raise MongrelKVCodecError(
             f"MHSP expanded FP32 size {expanded_total} exceeds "
-            f"{MAX_HYBRID_PAGE_BYTES} ceiling"
+            f"{max_decoded_bytes} ceiling"
         )
 
     if not decode_tensors:
@@ -3706,7 +3908,12 @@ def decode_mhsp(
             last_h_nextn=np.empty(0, dtype=np.float32),
             tensors_decoded=False,
         )
-        page.validate(validate_kv_numeric=False, _validate_arrays_finite=False)
+        page.validate(
+            validate_kv_numeric=False,
+            _validate_arrays_finite=False,
+            max_blob_bytes=max_blob_bytes,
+            max_decoded_bytes=max_decoded_bytes,
+        )
         return page
 
     k_list: list[bytes | memoryview | None] = [None] * expected_rows
@@ -3731,7 +3938,9 @@ def decode_mhsp(
         if row.presence & MHSP_PRESENCE_INDEXER:
             ring = r.f32_array(ring_el, f"MHSP layer {i} indexer ring")
             pooled_el = _checked_byte_len(
-                (row.n_pool, header.idx_hd), "MHSP pooled indexer keys"
+                (row.n_pool, header.idx_hd),
+                "MHSP pooled indexer keys",
+                max_bytes=max_elem_bytes,
             )
             pooled = r.f32_array(pooled_el, f"MHSP layer {i} pooled keys")
             idx_list[i] = Qwen4IndexerState(ring=ring, pooled_keys=pooled)
@@ -3751,7 +3960,11 @@ def decode_mhsp(
                 else:
                     state = None
                     raw_state = r.take(
-                        quant.encoded_byte_len(state_el, f"MHSP layer {i} GDN state"),
+                        quant.encoded_byte_len(
+                            state_el,
+                            f"MHSP layer {i} GDN state",
+                            max_bytes=max_blob_bytes,
+                        ),
                         f"MHSP layer {i} GDN state",
                     )
             else:
@@ -3761,13 +3974,17 @@ def decode_mhsp(
                 conv_state=conv, state=state, raw_state_bytes=raw_state
             )
 
-    ple_conv = r.f32_array(header.ple_conv_elements(), "MHSP PLE conv")
+    ple_conv = r.f32_array(
+        header.ple_conv_elements(max_bytes=max_elem_bytes), "MHSP PLE conv"
+    )
     tok_raw = r.take(tok_hist_bytes, "MHSP tok_hist")
     tok_hist = np.frombuffer(tok_raw, dtype="<i4").copy()
     max_tok = min(int(header.vocab), 0x80000000)
     if np.any(tok_hist < 0) or np.any(tok_hist >= max_tok):
         raise MongrelKVCodecError(f"MHSP tok_hist token outside [0, {max_tok})")
-    last_h_nextn = r.f32_array(header.nextn_elements(), "MHSP last_h_nextn")
+    last_h_nextn = r.f32_array(
+        header.nextn_elements(max_bytes=max_elem_bytes), "MHSP last_h_nextn"
+    )
     r.expect_end("MHSP payload")
 
     layers = tuple(
@@ -3790,7 +4007,12 @@ def decode_mhsp(
     )
     # KV bytes and FP32/recurrent arrays were already validated in-line above;
     # run structural, row-count, presence, and tok_hist SHA-256 checks once.
-    page.validate(validate_kv_numeric=False, _validate_arrays_finite=False)
+    page.validate(
+        validate_kv_numeric=False,
+        _validate_arrays_finite=False,
+        max_blob_bytes=max_blob_bytes,
+        max_decoded_bytes=max_decoded_bytes,
+    )
     return page
 
 
@@ -3823,36 +4045,47 @@ class CascadeHeader:
     def conv_dim(self) -> int:
         return self.ssm_inner_size + 2 * self.ssm_n_groups * self.ssm_state_size
 
-    def conv_elements(self) -> int:
+    def conv_elements(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> int:
         if self.ssm_conv_kernel == 0:
             raise MongrelKVCodecError("CHSP ssm_conv_kernel must be >= 1")
         return _checked_byte_len(
-            (self.ssm_conv_kernel - 1, self.conv_dim), "CHSP conv elements"
+            (self.ssm_conv_kernel - 1, self.conv_dim),
+            "CHSP conv elements",
+            max_bytes=max_bytes,
         )
 
-    def ssm_elements(self) -> int:
+    def ssm_elements(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> int:
         return _checked_byte_len(
             (self.ssm_n_heads, self.ssm_head_dim, self.ssm_state_size),
             "CHSP SSM elements",
+            max_bytes=max_bytes,
         )
 
-    def attn_tensor_bytes(self, n_pos: int) -> int:
+    def attn_tensor_bytes(
+        self, n_pos: int, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES
+    ) -> int:
         return _checked_byte_len(
             (
                 n_pos,
                 self.n_kv_heads,
-                self.kv_type.head_bytes(self.head_dim, family="CHSP"),
+                self.kv_type.head_bytes(
+                    self.head_dim, family="CHSP", max_bytes=max_bytes
+                ),
             ),
             "CHSP attention tensor bytes",
+            max_bytes=max_bytes,
         )
 
-    def attn_f32_tensor_bytes(self, n_pos: int) -> int:
+    def attn_f32_tensor_bytes(
+        self, n_pos: int, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES
+    ) -> int:
         return _checked_byte_len(
             (n_pos, self.n_kv_heads, self.head_dim, 4),
             "CHSP materialized FP32 attention tensor bytes",
+            max_bytes=max_bytes,
         )
 
-    def validate(self) -> None:
+    def validate(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> None:
         if self.last_hidden_valid != 1:
             raise MongrelKVCodecError(
                 f"CHSP last_hidden_valid must be 1 (got {self.last_hidden_valid})"
@@ -3922,12 +4155,12 @@ class CascadeHeader:
                     f"CHSP layer_pattern declares ({pat_mamba} Mamba, {pat_attn} "
                     f"Attn) != header ({self.n_mamba}, {self.n_attn})"
                 )
-        self.kv_type.head_bytes(self.head_dim, family="CHSP")
-        self.conv_elements()
-        self.ssm_elements()
+        self.kv_type.head_bytes(self.head_dim, family="CHSP", max_bytes=max_bytes)
+        self.conv_elements(max_bytes=max_bytes)
+        self.ssm_elements(max_bytes=max_bytes)
 
-    def encode(self) -> bytes:
-        self.validate()
+    def encode(self, *, max_bytes: int = MAX_HYBRID_PAGE_BYTES) -> bytes:
+        self.validate(max_bytes=max_bytes)
         fixed = struct.pack(
             CHSP_FIXED_HEADER_FMT,
             self.hidden,
@@ -3951,7 +4184,12 @@ class CascadeHeader:
         return fixed + self.position_contract + self.layer_pattern
 
     @classmethod
-    def decode(cls, data: bytes | bytearray | memoryview) -> CascadeHeader:
+    def decode(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        max_bytes: int = MAX_HYBRID_PAGE_BYTES,
+    ) -> CascadeHeader:
         r = _HybridReader(data)
         unpacked = r.unpack(CHSP_FIXED_HEADER_FMT, "CHSP family header")
         kv_type = HybridKvType.from_u8(unpacked[13], family="CHSP")
@@ -3977,7 +4215,7 @@ class CascadeHeader:
             position_contract=contract,
             layer_pattern=pattern,
         )
-        hdr.validate()
+        hdr.validate(max_bytes=max_bytes)
         return hdr
 
 
@@ -4012,11 +4250,20 @@ class CascadeStatePage:
         *,
         validate_kv_numeric: bool = True,
         _validate_arrays_finite: bool = True,
+        max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
+        max_decoded_bytes: int = MAX_HYBRID_PAGE_BYTES,
     ) -> None:
-        self.envelope.validate()
+        max_blob_bytes = _validate_byte_limit(
+            max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+        )
+        max_decoded_bytes = _validate_byte_limit(
+            max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+        )
+        max_elem_bytes = max(max_blob_bytes, max_decoded_bytes)
+        self.envelope.validate(max_blob_bytes=max_blob_bytes)
         if self.envelope.magic != CHSP_MAGIC:
             raise MongrelKVCodecError("CHSP page envelope magic is not CHSP")
-        self.header.validate()
+        self.header.validate(max_bytes=max_elem_bytes)
         if not self.tensors_decoded:
             return
         if len(self.mamba_layers) != self.header.n_mamba:
@@ -4029,8 +4276,8 @@ class CascadeStatePage:
                 f"CHSP attn layer count {len(self.attn_layers)} "
                 f"!= n_attn {self.header.n_attn}"
             )
-        conv_el = self.header.conv_elements()
-        ssm_el = self.header.ssm_elements()
+        conv_el = self.header.conv_elements(max_bytes=max_elem_bytes)
+        ssm_el = self.header.ssm_elements(max_bytes=max_elem_bytes)
         for idx, layer in enumerate(self.mamba_layers):
             if layer.conv_state.size != conv_el:
                 raise MongrelKVCodecError(
@@ -4053,7 +4300,9 @@ class CascadeStatePage:
                 raise MongrelKVCodecError(
                     f"CHSP mamba layer {idx} contains non-finite values"
                 )
-        tensor_bytes = self.header.attn_tensor_bytes(self.envelope.n_pos)
+        tensor_bytes = self.header.attn_tensor_bytes(
+            self.envelope.n_pos, max_bytes=max_blob_bytes
+        )
         for idx, attn in enumerate(self.attn_layers):
             if len(attn.k_bytes) != tensor_bytes or len(attn.v_bytes) != tensor_bytes:
                 raise MongrelKVCodecError(
@@ -4075,57 +4324,89 @@ class CascadeStatePage:
         if _validate_arrays_finite and not np.all(np.isfinite(self.last_hidden)):
             raise MongrelKVCodecError("CHSP last_hidden contains non-finite values")
 
-    def encode(self, quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32) -> bytes:
-        self.validate()
-        family_header = self.header.encode()
+    def encode(
+        self,
+        quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32,
+        *,
+        max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
+        max_decoded_bytes: int = MAX_HYBRID_PAGE_BYTES,
+    ) -> bytes:
+        max_blob_bytes = _validate_byte_limit(
+            max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+        )
+        max_decoded_bytes = _validate_byte_limit(
+            max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+        )
+        max_elem_bytes = max(max_blob_bytes, max_decoded_bytes)
+        self.validate(
+            max_blob_bytes=max_blob_bytes, max_decoded_bytes=max_decoded_bytes
+        )
+        family_header = self.header.encode(max_bytes=max_elem_bytes)
         header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
 
         # Pre-validate aggregate wire AND fully materialized FP32 budgets BEFORE
         # allocating payload buffers (spec/SECURITY.md §3.1).
-        conv_el = self.header.conv_elements()
-        ssm_el = self.header.ssm_elements()
-        conv_bytes = _checked_byte_len((conv_el, 4), "CHSP conv bytes")
-        ssm_bytes = quant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")
+        conv_el = self.header.conv_elements(max_bytes=max_elem_bytes)
+        ssm_el = self.header.ssm_elements(max_bytes=max_elem_bytes)
+        conv_bytes = _checked_byte_len(
+            (conv_el, 4), "CHSP conv bytes", max_bytes=max_elem_bytes
+        )
+        ssm_bytes = quant.encoded_byte_len(
+            ssm_el, "CHSP SSM state bytes", max_bytes=max_blob_bytes
+        )
         total_mamba_wire = _checked_byte_len(
-            (self.header.n_mamba, conv_bytes + ssm_bytes), "CHSP total mamba wire"
+            (self.header.n_mamba, conv_bytes + ssm_bytes),
+            "CHSP total mamba wire",
+            max_bytes=max_blob_bytes,
         )
         total_attn_wire = _checked_byte_len(
             (
                 self.header.n_attn,
                 2,
-                self.header.attn_tensor_bytes(self.envelope.n_pos),
+                self.header.attn_tensor_bytes(
+                    self.envelope.n_pos, max_bytes=max_blob_bytes
+                ),
             ),
             "CHSP total attn wire",
+            max_bytes=max_blob_bytes,
         )
         last_hidden_bytes = _checked_byte_len(
-            (self.header.hidden, 4), "CHSP last_hidden"
+            (self.header.hidden, 4), "CHSP last_hidden", max_bytes=max_elem_bytes
         )
         total = header_bytes + total_mamba_wire + total_attn_wire + last_hidden_bytes
-        if total > MAX_HYBRID_PAGE_BYTES:
+        if total > max_blob_bytes:
             raise MongrelKVCodecError(
-                f"CHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES} ceiling"
+                f"CHSP page {total} bytes exceeds {max_blob_bytes} ceiling"
             )
         expanded_mamba_layer = _checked_byte_len(
-            (conv_el + ssm_el, 4), "CHSP expanded mamba layer"
+            (conv_el + ssm_el, 4),
+            "CHSP expanded mamba layer",
+            max_bytes=max_decoded_bytes,
         )
         expanded_total = (
             header_bytes
             + _checked_byte_len(
-                (self.header.n_mamba, expanded_mamba_layer), "CHSP expanded mamba"
+                (self.header.n_mamba, expanded_mamba_layer),
+                "CHSP expanded mamba",
+                max_bytes=max_decoded_bytes,
             )
             + _checked_byte_len(
                 (
                     self.header.n_attn,
                     2,
-                    self.header.attn_f32_tensor_bytes(self.envelope.n_pos),
+                    self.header.attn_f32_tensor_bytes(
+                        self.envelope.n_pos, max_bytes=max_decoded_bytes
+                    ),
                 ),
                 "CHSP materialized FP32 attn",
+                max_bytes=max_decoded_bytes,
             )
             + last_hidden_bytes
         )
-        if expanded_total > MAX_HYBRID_PAGE_BYTES:
+        if expanded_total > max_decoded_bytes:
             raise MongrelKVCodecError(
-                f"CHSP expanded FP32 size {expanded_total} exceeds ceiling"
+                f"CHSP expanded FP32 size {expanded_total} exceeds "
+                f"{max_decoded_bytes} ceiling"
             )
 
         payload = bytearray()
@@ -4154,7 +4435,9 @@ class CascadeStatePage:
             adapter_fingerprint=self.envelope.adapter_fingerprint,
             prefix_token_sha256=self.envelope.prefix_token_sha256,
         )
-        return env.encode() + family_header + bytes(payload)
+        return (
+            env.encode(max_blob_bytes=max_blob_bytes) + family_header + bytes(payload)
+        )
 
 
 def decode_chsp(
@@ -4163,42 +4446,61 @@ def decode_chsp(
     validate_numeric: bool = True,
     decode_tensors: bool = True,
     decode_recurrent_states: bool = True,
+    max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
+    max_decoded_bytes: int = MAX_HYBRID_PAGE_BYTES,
 ) -> CascadeStatePage:
     """Decode and validate a ``CHSP`` v1 or v2 page.
 
     When ``decode_tensors=False`` (scheduler admission fast path), validates
-    envelope, header, layer pattern, exact payload framing, and 256 MiB
-    expanded ceiling without running CPU FP32/int8 tensor dequantization.
+    envelope, header, layer pattern, exact payload framing, and expanded
+    ceiling without running CPU FP32/int8 tensor dequantization.
     When ``decode_recurrent_states=False`` (worker GPU fast path), preserves
     raw quantized SSM byte slices in ``raw_state_bytes`` for batched GPU
     dequantization.
     """
+    max_blob_bytes = _validate_byte_limit(
+        max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+    )
+    max_decoded_bytes = _validate_byte_limit(
+        max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+    )
+    max_elem_bytes = max(max_blob_bytes, max_decoded_bytes)
     raw = bytes(data) if not isinstance(data, bytes) else data
     if len(raw) < 4 or raw[:4] != CHSP_MAGIC:
         raise MongrelKVCodecError(
             f"Expected CHSP magic {CHSP_MAGIC!r}, got {raw[:4]!r}"
         )
-    env = HybridEnvelope.decode(raw)
+    env = HybridEnvelope.decode(raw, max_blob_bytes=max_blob_bytes)
     quant = env.recurrent_quant
     raw_mv = memoryview(raw)
     family_header = raw_mv[HYBRID_ENVELOPE_BYTES : env.header_bytes]
     payload = raw_mv[env.header_bytes :]
-    header = CascadeHeader.decode(family_header)
+    header = CascadeHeader.decode(family_header, max_bytes=max_elem_bytes)
 
-    conv_el = header.conv_elements()
-    ssm_el = header.ssm_elements()
-    tensor_bytes = header.attn_tensor_bytes(env.n_pos)
+    conv_el = header.conv_elements(max_bytes=max_elem_bytes)
+    ssm_el = header.ssm_elements(max_bytes=max_elem_bytes)
+    tensor_bytes = header.attn_tensor_bytes(env.n_pos, max_bytes=max_blob_bytes)
 
-    conv_bytes = _checked_byte_len((conv_el, 4), "CHSP conv bytes")
-    ssm_bytes = quant.encoded_byte_len(ssm_el, "CHSP SSM bytes")
+    conv_bytes = _checked_byte_len(
+        (conv_el, 4), "CHSP conv bytes", max_bytes=max_elem_bytes
+    )
+    ssm_bytes = quant.encoded_byte_len(
+        ssm_el, "CHSP SSM bytes", max_bytes=max_blob_bytes
+    )
     mamba_layer_bytes = conv_bytes + ssm_bytes
     total_mamba_bytes = _checked_byte_len(
-        (header.n_mamba, mamba_layer_bytes), "CHSP total mamba bytes"
+        (header.n_mamba, mamba_layer_bytes),
+        "CHSP total mamba bytes",
+        max_bytes=max_blob_bytes,
     )
     total_attn_bytes = _checked_byte_len(
-        (header.n_attn, 2, tensor_bytes), "CHSP total attn bytes"
+        (header.n_attn, 2, tensor_bytes),
+        "CHSP total attn bytes",
+        max_bytes=max_blob_bytes,
     )
-    last_hidden_bytes = _checked_byte_len((header.hidden, 4), "CHSP last_hidden bytes")
+    last_hidden_bytes = _checked_byte_len(
+        (header.hidden, 4), "CHSP last_hidden bytes", max_bytes=max_elem_bytes
+    )
     expected_payload = total_mamba_bytes + total_attn_bytes + last_hidden_bytes
     if expected_payload != len(payload):
         raise MongrelKVCodecError(
@@ -4207,24 +4509,33 @@ def decode_chsp(
         )
 
     expanded_mamba_layer = _checked_byte_len(
-        (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
+        (conv_el + ssm_el, 4),
+        "CHSP expanded FP32 mamba layer",
+        max_bytes=max_decoded_bytes,
     )
     expanded_attn_bytes = _checked_byte_len(
-        (header.n_attn, 2, header.attn_f32_tensor_bytes(env.n_pos)),
+        (
+            header.n_attn,
+            2,
+            header.attn_f32_tensor_bytes(env.n_pos, max_bytes=max_decoded_bytes),
+        ),
         "CHSP materialized FP32 attn bytes",
+        max_bytes=max_decoded_bytes,
     )
     expanded_total = (
         env.header_bytes
         + _checked_byte_len(
-            (header.n_mamba, expanded_mamba_layer), "CHSP expanded FP32 mamba"
+            (header.n_mamba, expanded_mamba_layer),
+            "CHSP expanded FP32 mamba",
+            max_bytes=max_decoded_bytes,
         )
         + expanded_attn_bytes
         + last_hidden_bytes
     )
-    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+    if expanded_total > max_decoded_bytes:
         raise MongrelKVCodecError(
             f"CHSP expanded FP32 size {expanded_total} exceeds "
-            f"{MAX_HYBRID_PAGE_BYTES} ceiling"
+            f"{max_decoded_bytes} ceiling"
         )
 
     if not decode_tensors:
@@ -4236,10 +4547,15 @@ def decode_chsp(
             last_hidden=np.empty(0, dtype=np.float32),
             tensors_decoded=False,
         )
-        page.validate(validate_kv_numeric=False, _validate_arrays_finite=False)
+        page.validate(
+            validate_kv_numeric=False,
+            _validate_arrays_finite=False,
+            max_blob_bytes=max_blob_bytes,
+            max_decoded_bytes=max_decoded_bytes,
+        )
         return page
 
-    r = _HybridReader(payload)
+    r = _HybridReader(payload, max_bytes=max_elem_bytes)
     mamba_layers: list[CascadeMambaLayer] = []
     for idx in range(header.n_mamba):
         conv_state = r.f32_array(conv_el, f"CHSP mamba layer {idx} conv")
@@ -4280,7 +4596,12 @@ def decode_chsp(
     )
     # KV bytes and FP32/recurrent arrays were already validated in-line above;
     # run structural checks once without repeating numeric scans.
-    page.validate(validate_kv_numeric=False, _validate_arrays_finite=False)
+    page.validate(
+        validate_kv_numeric=False,
+        _validate_arrays_finite=False,
+        max_blob_bytes=max_blob_bytes,
+        max_decoded_bytes=max_decoded_bytes,
+    )
     return page
 
 
@@ -4311,6 +4632,8 @@ def decode_any_page(
     validate_numeric: bool = True,
     decode_tensors: bool = True,
     decode_recurrent_states: bool = True,
+    max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+    max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> ParsedMongrelPage:
     """Dispatch and strictly decode an ``MKKV``, ``MHSP``, or ``CHSP`` binary page."""
     magic = detect_page_magic(data)
@@ -4319,6 +4642,8 @@ def decode_any_page(
             data,
             strict_bolt_geometry=strict_bolt_geometry,
             validate_numeric=validate_numeric if decode_tensors else False,
+            max_blob_bytes=max_blob_bytes,
+            max_decoded_bytes=max_decoded_bytes,
         )
     if magic == MHSP_MAGIC:
         return decode_mhsp(
@@ -4326,12 +4651,16 @@ def decode_any_page(
             validate_numeric=validate_numeric,
             decode_tensors=decode_tensors,
             decode_recurrent_states=decode_recurrent_states,
+            max_blob_bytes=max_blob_bytes,
+            max_decoded_bytes=max_decoded_bytes,
         )
     return decode_chsp(
         data,
         validate_numeric=validate_numeric,
         decode_tensors=decode_tensors,
         decode_recurrent_states=decode_recurrent_states,
+        max_blob_bytes=max_blob_bytes,
+        max_decoded_bytes=max_decoded_bytes,
     )
 
 
@@ -4339,6 +4668,8 @@ def decode_any_page_metadata(
     data: bytes | bytearray | memoryview,
     *,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+    max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> ParsedMongrelPage:
     """Header/framing/tok_hist-only decode for scheduler admission (zero CPU
     FP32/int8 tensor dequantization)."""
@@ -4347,6 +4678,8 @@ def decode_any_page_metadata(
         strict_bolt_geometry=strict_bolt_geometry,
         validate_numeric=False,
         decode_tensors=False,
+        max_blob_bytes=max_blob_bytes,
+        max_decoded_bytes=max_decoded_bytes,
     )
 
 
@@ -4892,12 +5225,20 @@ class MongrelKVPageStore:
         max_entries: int = DEFAULT_CACHE_ENTRIES,
         *,
         strict_bolt_geometry: bool = False,
+        max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+        max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
     ) -> None:
         if max_bytes <= 0 or max_entries <= 0:
             raise ValueError("max_bytes and max_entries must be positive")
         self._max_bytes = max_bytes
         self._max_entries = max_entries
         self._strict_bolt_geometry = strict_bolt_geometry
+        self._max_blob_bytes = _validate_byte_limit(
+            max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+        )
+        self._max_decoded_bytes = _validate_byte_limit(
+            max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+        )
         self._lock = threading.Lock()
         self._cur_bytes = 0
         self._generation = 0
@@ -4931,20 +5272,24 @@ class MongrelKVPageStore:
         validate_safe_identifier(tenant_id, max_len=MAX_TENANT_LEN, label="tenant_id")
         if handle is not None and handle != "":
             validate_safe_identifier(handle, max_len=MAX_HANDLE_LEN, label="handle")
-        if not blob or len(blob) > MAX_MONGREL_KV_BLOB_BYTES:
-            raise MongrelKVCodecError("Page blob empty or exceeds 256 MiB limit")
+        if not blob or len(blob) > self._max_blob_bytes:
+            raise MongrelKVCodecError(
+                f"Page blob empty or exceeds {self._max_blob_bytes} B limit"
+            )
         raw_sidecar_copy: bytes | None = None
         if raw_sidecar_bytes is not None:
             raw_sidecar_copy = bytes(raw_sidecar_bytes)
-            if len(raw_sidecar_copy) > MAX_MONGREL_KV_BLOB_BYTES:
+            if len(raw_sidecar_copy) > self._max_blob_bytes:
                 raise MongrelKVCodecError(
-                    "Raw sidecar exceeds 256 MiB limit for page store"
+                    f"Raw sidecar exceeds {self._max_blob_bytes} B limit for page store"
                 )
 
         page = decode_any_page(
             blob,
             strict_bolt_geometry=self._strict_bolt_geometry,
             validate_numeric=True,
+            max_blob_bytes=self._max_blob_bytes,
+            max_decoded_bytes=self._max_decoded_bytes,
         )
         sha = compute_sha256_hex(blob)
         crc = compute_crc32(blob)
