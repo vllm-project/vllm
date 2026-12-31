@@ -259,7 +259,11 @@ class MuseReasoningParser(ReasoningParser):
             tail = self.model_tokenizer.decode(list(input_ids[tail_start:n]))
         except Exception:
             return False
-        if _FUNCTION_CALLS_OPEN not in tail and "<atem:invoke" not in tail:
+        if (
+            _FUNCTION_CALLS_OPEN not in tail
+            and "<atem:invoke" not in tail
+            and (self._glimmer_compat or _ASSISTANT_TURN_OPEN not in tail)
+        ):
             return False
         return self.is_reasoning_end(input_ids)
 

@@ -577,3 +577,59 @@ def test_is_reasoning_end_char_tokenized_assistant_role(parser_cls):
         prompt, output + tok.encode("<|start|>assistantfoo<|message|>")
     )
     assert parser.is_reasoning_end(other_role) is False
+
+
+def test_is_reasoning_end_streaming_rechecks_split_assistant_role():
+    """Completing a split `<|start|>assistant` header rechecks buffered calls."""
+    from tests.entrypoints.unit_tests.tool_use.test_muse import _CharTokenizer
+    from vllm.parser.abstract_parser import DelegatingParser
+    from vllm.tool_parsers.muse_tool_parser import MuseToolParser
+
+    class _LegacyMuseParser(DelegatingParser):
+        reasoning_parser_cls = MuseReasoningParser
+        tool_parser_cls = MuseToolParser
+
+    tok = _CharTokenizer()
+    chunk1 = (
+        "to=self<|message|>Plan.<|eom|>"
+        "<|start|>assistant to=read.read<|message|>"
+        '<atem:function_calls><atem:invoke name="read.read">'
+        '<atem:parameter name="path">/etc/hostname</atem:parameter>'
+        "</atem:invoke></atem:function_calls><|eom|><|start|>assist"
+    )
+    chunk2 = "ant to=user<|message|>Done."
+    ids1 = tok.encode(chunk1)
+    ids2 = tok.encode(chunk2)
+
+    reasoner = MuseReasoningParser(tok)
+    prompt = tok.encode("<|start|>user<|message|>hi<|eot|><|start|>assistant ")
+    buf = TokenBuffer(prompt)
+    v1 = TokenIdsView(buf, ids1)
+    assert reasoner.is_reasoning_end(v1) is False
+    assert reasoner.is_reasoning_end_streaming(v1, ids1) is False
+
+    v2 = TokenIdsView(buf, ids1 + ids2)
+    assert reasoner.is_reasoning_end(v2) is True
+    assert reasoner.is_reasoning_end_streaming(v2, ids2) is True
+
+    # Streaming extraction via DelegatingParser must transition on chunk2 and
+    # emit the tool call rather than leaking ATEM markup as content.
+    delegating = _LegacyMuseParser(tok)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "read.read"}}],
+    )
+    d1 = delegating.parse_delta(
+        chunk1, ids1, request, prompt_token_ids=prompt, finished=False
+    )
+    d2 = delegating.parse_delta(chunk2, ids2, request, finished=True)
+    streamed_content = "".join(d.content or "" for d in (d1, d2) if d)
+    tool_names = [
+        tc.function.name
+        for d in (d1, d2)
+        if d and d.tool_calls
+        for tc in d.tool_calls
+        if tc.function and tc.function.name
+    ]
+    assert "<atem:" not in streamed_content
+    assert tool_names == ["read.read"]
