@@ -4,6 +4,8 @@
 # ruff: noqa: E501
 
 
+from typing import Any
+
 import torch
 
 # isort: off
@@ -140,10 +142,14 @@ def get_scheduler_metadata(
     num_splits=0,  # Can be tuned for speed
     pack_gqa=None,  # Can be tuned for speed
     sm_margin=0,  # Can be tuned if some SMs are used for communication
+    fixed_split_size: int = 0,
 ):
     cache_seqlens = maybe_contiguous(cache_seqlens)
     if headdim_v is None:
         headdim_v = headdim
+    extra_kwargs: dict[str, Any] = {}
+    if fixed_split_size > 0:
+        extra_kwargs["fixed_split_size"] = fixed_split_size
     scheduler_metadata = torch.ops._vllm_fa3_C.get_scheduler_metadata(
         batch_size,
         max_seqlen_q,
@@ -168,6 +174,7 @@ def get_scheduler_metadata(
         num_splits,
         pack_gqa,
         sm_margin,
+        **extra_kwargs,
     )
 
     return scheduler_metadata
@@ -216,6 +223,8 @@ def flash_attn_varlen_func(
     dynamic_causal: "torch.Tensor | None" = None,
     gather_kv_indices=None,
     gather_kv_valid_length=None,
+    split_workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
+    fixed_split_size: int = 0,
 ):
     """dropout_p should be set to 0.0 during evaluation
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in K, V with fewer heads
@@ -295,6 +304,8 @@ def flash_attn_varlen_func(
         gather_kv_indices: (total_q, k) int32 KV rows per query token, `-1` padded,
             k a multiple of 128. Requires q_v, excludes block_table. FA4 only.
         gather_kv_valid_length: (total_q,) int32, real entries per row. FA4 only.
+        split_workspace: optional (out_accum, softmax_lse_accum) buffers for FA3 split-KV.
+        fixed_split_size: int. Fixed KV stride per split for FA3 split-KV (0 disables).
 
     Return:
         out: (total, nheads, headdim).
@@ -343,6 +354,9 @@ def flash_attn_varlen_func(
             raise NotImplementedError(
                 "SM90 FP8 MMA noncausal full attention has known accuracy errors."
             )
+
+    if fa_version != 3 and (split_workspace is not None or fixed_split_size > 0):
+        raise ValueError("split_workspace and fixed_split_size require FA3.")
 
     assert output_scale is None or fa_version == 4, (
         f"Fused FP8 output (output_scale) is only supported by FA4, "
@@ -409,6 +423,13 @@ def flash_attn_varlen_func(
             raise NotImplementedError("FA3 does not support mask_mod")
         if aux_tensors is not None:
             raise NotImplementedError("FA3 does not support aux_tensors")
+        extra_kwargs: dict[str, Any] = {}
+        if split_workspace is not None:
+            extra_kwargs["out_accum"], extra_kwargs["softmax_lse_accum"] = (
+                split_workspace
+            )
+        if fixed_split_size > 0:
+            extra_kwargs["fixed_split_size"] = fixed_split_size
         out, softmax_lse, _, _ = torch.ops._vllm_fa3_C.fwd(
             q,
             k,
@@ -447,6 +468,7 @@ def flash_attn_varlen_func(
             cp_world_size,
             cp_rank,
             cp_tot_seqused_k,
+            **extra_kwargs,
         )
     elif fa_version == 4:
         assert alibi_slopes is None, "Alibi is not supported in FA4"

@@ -4,6 +4,7 @@
 
 import copy
 import functools
+import math
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -20,6 +21,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
     canonicalize_singleton_dim_strides,
+    kv_cache_dtype_str_to_dtype,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -48,7 +50,10 @@ from vllm.v1.attention.ops.dcp import (
     dcp_a2a_lse_reduce,
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.worker.workspace import current_workspace_manager
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 if is_flash_attn_varlen_func_available():
     from vllm.v1.attention.backends.fa_utils import (
@@ -722,6 +727,8 @@ class FlashAttentionMetadata:
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
     max_num_splits: int = 0
+    fixed_split_size: int = 0
+    split_workspace: tuple[torch.Tensor, torch.Tensor] | None = None
 
     causal: bool | torch.Tensor = True
 
@@ -739,6 +746,128 @@ class FlashAttentionMetadata:
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
     rswa_window_tensor: torch.Tensor | None = None
+
+
+_FA3_BI_FIXED_SPLIT_STRIDE = 1024
+_FA3_BI_MAX_SPLITS = 256
+_FA3_BI_MAX_BATCH = 992
+# Cap persistent FULL-CUDA-graph FP32 split-KV workspace so long-context or
+# wide-head configs cannot reserve multi-GiB scratch memory.
+_FA3_BI_MAX_WORKSPACE_BYTES = 512 * 1024 * 1024
+
+
+def _fa3_supports_fixed_split() -> bool:
+    fa3 = getattr(torch.ops, "_vllm_fa3_C", None)
+    meta = getattr(getattr(fa3, "get_scheduler_metadata", None), "default", None)
+    fwd = getattr(getattr(fa3, "fwd", None), "default", None)
+    if meta is None or fwd is None:
+        return False
+    meta_args = {a.name for a in meta._schema.arguments}
+    fwd_args = {a.name for a in fwd._schema.arguments}
+    return "fixed_split_size" in meta_args and {
+        "out_accum",
+        "softmax_lse_accum",
+        "fixed_split_size",
+    }.issubset(fwd_args)
+
+
+def _is_bi_fixed_split_layer(impl: Any) -> bool:
+    return (
+        isinstance(impl, FlashAttentionImpl)
+        and impl.attn_type == AttentionType.DECODER
+        and impl.sliding_window == (-1, -1)
+        and impl.logits_soft_cap == 0
+        and impl.sinks is None
+        and impl.alibi_slopes is None
+    )
+
+
+def _bi_split_workspace_specs(
+    max_num_splits: int,
+    num_heads_q: int,
+    max_tokens: int,
+    head_size_v: int,
+) -> tuple[
+    tuple[tuple[int, ...], torch.dtype],
+    tuple[tuple[int, ...], torch.dtype],
+]:
+    shape = (max_num_splits, num_heads_q, max_tokens)
+    return (((*shape, head_size_v), torch.float32), (shape, torch.float32))
+
+
+def _resolve_bi_fixed_split(
+    vllm_config: VllmConfig,
+    *,
+    fa_versions: set[int | None],
+    dcp_world_size: int,
+    num_heads_q: int,
+    headdim: int,
+    head_size_v: int,
+    block_size: int | None,
+    kv_cache_is_bf16: bool,
+    use_doc_segments: bool = False,
+    layers_eligible: bool = True,
+    reserve_workspace: bool = False,
+) -> tuple[int, int]:
+    """Return `(fixed_split_size, max_num_splits)` for Hopper BI FA3, or `(0, 0)`."""
+    if not envs.VLLM_BATCH_INVARIANT:
+        return 0, 0
+    mc = vllm_config.model_config
+    cc = vllm_config.compilation_config
+    if not (
+        fa_versions == {3}
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability((9, 0))
+        and dcp_world_size == 1
+        and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        and headdim in (128, 256)
+        and head_size_v == headdim
+        and (block_size is None or block_size in (16, 32, 64, 128))
+        and kv_cache_is_bf16
+        and mc.dtype == torch.bfloat16
+        and not (mc.is_encoder_decoder or mc.is_multimodal_model or mc.is_mm_prefix_lm)
+        and vllm_config.speculative_config is None
+        and not use_doc_segments
+        and mc.rswa_window is None
+        and layers_eligible
+        and _fa3_supports_fixed_split()
+    ):
+        return 0, 0
+
+    max_cg_size = cc.max_cudagraph_capture_size or 0
+    max_batch = max(vllm_config.scheduler_config.max_num_seqs, max_cg_size)
+    max_splits = max(1, cdiv(mc.max_model_len, _FA3_BI_FIXED_SPLIT_STRIDE))
+    if max_splits > _FA3_BI_MAX_SPLITS or max_batch > _FA3_BI_MAX_BATCH:
+        logger.info_once(
+            "Disabling FA3 fixed-stride split-KV under batch invariance "
+            "(max_splits=%d/%d, max_batch=%d/%d); using max_num_splits=1.",
+            max_splits,
+            _FA3_BI_MAX_SPLITS,
+            max_batch,
+            _FA3_BI_MAX_BATCH,
+        )
+        return 0, 0
+
+    if cc.cudagraph_mode.has_full_cudagraphs() and max_cg_size > 0 and max_splits > 1:
+        specs = _bi_split_workspace_specs(
+            max_splits, num_heads_q, max_cg_size, head_size_v
+        )
+        # Match WorkspaceManager.get_simultaneous 256-byte view alignment.
+        ws_bytes = sum(
+            round_up(math.prod(shape) * dtype.itemsize, 256) for shape, dtype in specs
+        )
+        if ws_bytes > _FA3_BI_MAX_WORKSPACE_BYTES:
+            logger.info_once(
+                "Disabling FA3 fixed-stride split-KV under batch invariance: "
+                "FULL CUDA graph workspace requires %.1f MiB (limit %.1f MiB); "
+                "using max_num_splits=1.",
+                ws_bytes / (1024**2),
+                _FA3_BI_MAX_WORKSPACE_BYTES / (1024**2),
+            )
+            return 0, 0
+        if reserve_workspace and is_workspace_manager_initialized():
+            current_workspace_manager().get_simultaneous(*specs)
+    return _FA3_BI_FIXED_SPLIT_STRIDE, max_splits
 
 
 def _get_sliding_window_configs(
@@ -818,6 +947,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         max_seq_len: int,
         causal: bool | torch.Tensor,
         max_num_splits: int,
+        fixed_split_size: int = 0,
     ) -> torch.Tensor | None:
         if not aot_schedule:
             return None
@@ -827,6 +957,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             qkv_dtype = current_platform.fp8_dtype()
         else:
             qkv_dtype = self.kv_cache_dtype
+        extra_kwargs: dict[str, Any] = {}
+        if fixed_split_size > 0:
+            extra_kwargs["fixed_split_size"] = fixed_split_size
         return get_scheduler_metadata(
             batch_size=batch_size,
             max_seqlen_q=max_query_len,
@@ -841,6 +974,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             causal=causal,
             window_size=_maybe_symmetrize_window(self.aot_sliding_window, causal),
             num_splits=max_num_splits,
+            **extra_kwargs,
         )
 
     def _store_scheduler_metadata(
@@ -977,6 +1111,22 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 self.attention_config.flash_attn_max_num_splits_for_cuda_graph
             )
 
+        self.head_size_v = getattr(kv_cache_spec, "head_size_v", None) or self.headdim
+        self._bi_fixed_split_stride, self._bi_max_num_splits = _resolve_bi_fixed_split(
+            vllm_config,
+            fa_versions=fa_versions,
+            dcp_world_size=self.dcp_world_size,
+            num_heads_q=self.num_heads_q,
+            headdim=self.headdim,
+            head_size_v=self.head_size_v,
+            block_size=self.block_size,
+            kv_cache_is_bf16=self.kv_cache_dtype == torch.bfloat16,
+            use_doc_segments=self.use_doc_segments,
+            layers_eligible=not layers
+            or all(_is_bi_fixed_split_layer(layer.impl) for layer in layers.values()),
+            reserve_workspace=True,
+        )
+
         if self.dcp_world_size > 1:
             max_num_reqs = vllm_config.scheduler_config.max_num_seqs
             self._dcp_context_kv_lens = torch.zeros(
@@ -1054,7 +1204,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # constant for all layers to. We have to populate this on the first
             # build() call so the layers are constructed (cannot populate)
             # in __init__.
-            if aot_schedule:
+            if aot_schedule or (self._bi_fixed_split_stride and not fast_build):
                 sliding_window_configs = _get_sliding_window_configs(self.vllm_config)
                 if len(sliding_window_configs) == 1:
                     sliding_window_config = sliding_window_configs.pop()
@@ -1076,8 +1226,50 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # we only set num_splits when using cuda graphs.
             max_num_splits = self.max_num_splits
 
+        fixed_split_size = 0
+        split_workspace: tuple[torch.Tensor, torch.Tensor] | None = None
         if envs.VLLM_BATCH_INVARIANT:
-            max_num_splits = 1
+            if (
+                self._bi_fixed_split_stride
+                and causal is True
+                and not fast_build
+                and self.aot_sliding_window == (-1, -1)
+            ):
+                assert num_reqs <= _FA3_BI_MAX_BATCH, (
+                    f"num_reqs ({num_reqs}) exceeds FA3 fixed-split limit "
+                    f"({_FA3_BI_MAX_BATCH})"
+                )
+                fixed_split_size = self._bi_fixed_split_stride
+                if (
+                    self.use_full_cuda_graph
+                    and self.max_cudagraph_size is not None
+                    and self._bi_max_num_splits > 1
+                    and num_actual_tokens <= self.max_cudagraph_size
+                ):
+                    max_num_splits = self._bi_max_num_splits
+                    aot_schedule = True
+                    specs = _bi_split_workspace_specs(
+                        max_num_splits,
+                        self.num_heads_q,
+                        self.max_cudagraph_size,
+                        self.head_size_v,
+                    )
+                    if is_workspace_manager_initialized():
+                        out_accum, lse_accum = (
+                            current_workspace_manager().get_simultaneous(*specs)
+                        )
+                    else:
+                        out_accum, lse_accum = (
+                            torch.empty(s, dtype=d, device=self.device)
+                            for s, d in specs
+                        )
+                    split_workspace = (out_accum, lse_accum)
+                else:
+                    max_seq_len = common_attn_metadata.max_seq_len
+                    max_num_splits = max(1, cdiv(max_seq_len, fixed_split_size))
+                    aot_schedule = False
+            else:
+                max_num_splits = 1
 
         max_dcp_context_kv_len = 0
         dcp_context_kv_lens = None
@@ -1159,6 +1351,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 max_seq_len=max_seq_len,
                 causal=causal,
                 max_num_splits=max_num_splits,
+                fixed_split_size=fixed_split_size,
             )
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
@@ -1206,6 +1399,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             prefill_query_start_loc=prefill_query_start_loc,
             scheduler_metadata=scheduler_metadata,
             max_num_splits=max_num_splits,
+            fixed_split_size=fixed_split_size,
+            split_workspace=split_workspace,
             causal=causal,
         )
 
@@ -1342,6 +1537,7 @@ class FlashAttentionImpl(AttentionImpl):
         )
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
+        self._vllm_config = vllm_config
 
         if is_quantized_kv_cache(
             self.kv_cache_dtype
@@ -1467,7 +1663,28 @@ class FlashAttentionImpl(AttentionImpl):
             )
 
         if attn_metadata is None:
-            # Profiling run.
+            # Profiling run: pre-reserve the shared BI split-KV workspace so
+            # memory_profiling and _reserve_dbo_workspaces() account for it.
+            if self.batch_invariant_enabled and self._vllm_config is not None:
+                kv_is_bf16 = (
+                    not is_quantized_kv_cache(self.kv_cache_dtype)
+                    and kv_cache_dtype_str_to_dtype(
+                        self.kv_cache_dtype, self._vllm_config.model_config
+                    )
+                    == torch.bfloat16
+                )
+                _resolve_bi_fixed_split(
+                    self._vllm_config,
+                    fa_versions={self.vllm_flash_attn_version},
+                    dcp_world_size=self.dcp_world_size,
+                    num_heads_q=self.num_heads,
+                    headdim=self.head_size,
+                    head_size_v=self.head_size,
+                    block_size=self._vllm_config.cache_config.block_size,
+                    kv_cache_is_bf16=kv_is_bf16,
+                    layers_eligible=_is_bi_fixed_split_layer(self),
+                    reserve_workspace=True,
+                )
             return output.fill_(0)
 
         attn_type = self.attn_type
@@ -1687,6 +1904,10 @@ class FlashAttentionImpl(AttentionImpl):
                         s_aux=self.sinks,
                     )
                 return output
+
+            if attn_metadata.fixed_split_size > 0:
+                bidir_kwargs["split_workspace"] = attn_metadata.split_workspace
+                bidir_kwargs["fixed_split_size"] = attn_metadata.fixed_split_size
 
             _FA4_DENSE_ATTENTION_KERNEL(
                 q=query[:num_actual_tokens],

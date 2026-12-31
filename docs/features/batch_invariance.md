@@ -177,6 +177,17 @@ the FlashAttention version selector uses FlashAttention 2 in this mode.
 !!! note
     Enabling batch invariance may impact performance compared to the default non-deterministic mode. This trade-off is intentional to guarantee reproducibility.
 
+### Hopper FA3 fixed-stride split-KV attention
+
+When `VLLM_BATCH_INVARIANT=1` and `_vllm_fa3_C` exposes `fixed_split_size`
+(from `vllm-project/flash-attention#224`), causal BF16 decoder-only FA3
+attention on Hopper (`SM90`, `head_size in {128, 256}`, `block_size in
+{16, 32, 64, 128}`, `max_num_seqs <= 992`, `max_model_len / 1024 <= 256`,
+and FULL CUDA graph FP32 split workspace `<= 512 MiB`) automatically uses
+fixed 1024-token KV splits across both prefill and decode, pre-reserving its
+shared FP32 accumulator workspace during memory profiling. Ineligible
+configurations or older `_vllm_fa3_C` builds fall back to `num_splits=1`.
+
 ## Future Improvements
 
 The batch invariance feature is under active development. Planned improvements include:

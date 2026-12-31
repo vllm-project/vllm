@@ -1482,3 +1482,99 @@ def test_pcp_batch_invariance_across_request_positions(vllm_runner):
             actual = output[position].outputs[0]
             assert actual.token_ids == baseline.token_ids, f"position={position}"
             assert actual.logprobs == baseline.logprobs, f"position={position}"
+
+
+def _assert_logprobs_bit_exact(lps_a, lps_b, label: str) -> None:
+    import struct
+
+    assert len(lps_a) == len(lps_b) > 0, f"{label}: len {len(lps_a)} != {len(lps_b)}"
+    for pos, (da, db) in enumerate(zip(lps_a, lps_b)):
+        assert da is not None and db is not None, f"{label} pos={pos}: missing logprobs"
+        ta = sorted(da.items(), key=lambda kv: (-kv[1].logprob, kv[0]))
+        tb = sorted(db.items(), key=lambda kv: (-kv[1].logprob, kv[0]))
+        assert [t for t, _ in ta] == [t for t, _ in tb], f"{label} pos={pos}: tokens"
+        for (tok, va), (_, vb) in zip(ta, tb):
+            ba = struct.unpack("<I", struct.pack("<f", float(va.logprob)))[0]
+            bb = struct.unpack("<I", struct.pack("<f", float(vb.logprob)))[0]
+            assert ba == bb, f"{label} pos={pos} tok={tok}: 0x{ba:08x} != 0x{bb:08x}"
+
+
+@skip_unsupported
+@pytest.mark.skipif(
+    IS_GDN_MODEL
+    or not current_platform.is_cuda()
+    or not current_platform.is_device_capability((9, 0)),
+    reason="FA3 fixed-stride split-KV targets Hopper SM90 non-GDN models",
+)
+def test_fa3_fixed_split_1024_cross_phase_bitwise() -> None:
+    """Verify FA3 fixed-stride 1024 P==D, APC hits, poisoned splits, and peer order."""
+    from vllm.inputs import TokensPrompt
+    from vllm.v1.attention.backends.flash_attn import _fa3_supports_fixed_split
+
+    if not _fa3_supports_fixed_split():
+        pytest.skip(
+            "_vllm_fa3_C does not expose fixed_split_size (flash-attention#224)"
+        )
+
+    prompt_1k = [100 + (i % 500) for i in range(1020)]
+    peer_long = [900 + (i % 400) for i in range(2100)]
+    sp_gen = SamplingParams(
+        temperature=0.0, max_tokens=128, logprobs=5, ignore_eos=True
+    )
+    sp_score = SamplingParams(
+        temperature=0.0,
+        max_tokens=1,
+        prompt_logprobs=5,
+        logprobs=5,
+        prompt_logprob_start=len(prompt_1k) - 1,
+        skip_reading_prefix_cache=False,
+    )
+    common_kw = dict(
+        model=TEST_MODEL,
+        tensor_parallel_size=int(os.getenv("VLLM_TEST_TP_SIZE", "1")),
+        dtype="bfloat16",
+        max_model_len=4096,
+        max_num_seqs=16,
+        max_num_batched_tokens=512,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.75")),
+        attention_config={"backend": "FLASH_ATTN", "flash_attn_version": 3},
+    )
+
+    llm_warm = LLM(enable_prefix_caching=True, **common_kw)
+    try:
+        gen = llm_warm.generate([TokensPrompt(prompt_token_ids=prompt_1k)], sp_gen)[
+            0
+        ].outputs[0]
+        full_traj = prompt_1k + list(gen.token_ids)
+        for tail in (1, 16, len(gen.token_ids)):
+            sc = llm_warm.generate(
+                [TokensPrompt(prompt_token_ids=full_traj[: len(prompt_1k) + tail])],
+                sp_score,
+            )[0]
+            assert int(sc.num_cached_tokens or 0) > 0, (
+                f"expected APC hit for tail={tail}"
+            )
+            _assert_logprobs_bit_exact(
+                gen.logprobs[:tail],
+                (sc.prompt_logprobs or [])[len(prompt_1k) :],
+                f"warm_tail_{tail}",
+            )
+        for idx, batch in ((0, [prompt_1k, peer_long]), (1, [peer_long, prompt_1k])):
+            tgt = llm_warm.generate(
+                [TokensPrompt(prompt_token_ids=p) for p in batch], sp_gen
+            )[idx].outputs[0]
+            assert tgt.token_ids == gen.token_ids, f"peer_idx={idx}"
+            _assert_logprobs_bit_exact(gen.logprobs, tgt.logprobs, f"peer_idx={idx}")
+    finally:
+        with contextlib.suppress(Exception):
+            llm_warm.llm_engine.engine_core.shutdown()
+
+    llm_cold = LLM(enable_prefix_caching=False, **common_kw)
+    try:
+        sc = llm_cold.generate([TokensPrompt(prompt_token_ids=full_traj)], sp_score)[0]
+        _assert_logprobs_bit_exact(
+            gen.logprobs, (sc.prompt_logprobs or [])[len(prompt_1k) :], "cold_rescore"
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            llm_cold.llm_engine.engine_core.shutdown()
