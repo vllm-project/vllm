@@ -35,7 +35,7 @@ def _get_sk4_reduce_launcher() -> Callable:
         return _builders[key][0]
 
     @flyc.kernel(name="gfx11_w4a8_reduce_split_k", known_block_size=[256, 1, 1])
-    def _kernel(
+    def _rdna3_w4a8_reduce(
         partials: fx.Tensor,
         xs: fx.Tensor,
         y: fx.Tensor,
@@ -73,7 +73,7 @@ def _get_sk4_reduce_launcher() -> Callable:
             _buf_store_v2(out_v2, y_rsrc, (row * n4 + col4) * u32(8), fx.Int32(0))
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a8_reduce(
         partials: fx.Tensor,
         xs: fx.Tensor,
         y: fx.Tensor,
@@ -82,12 +82,12 @@ def _get_sk4_reduce_launcher() -> Callable:
         grid_x: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(partials, xs, y, m, n).launch(
+        _rdna3_w4a8_reduce(partials, xs, y, m, n).launch(
             grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream
         )
 
-    _builders[key] = (_launch, 0)
-    return _launch
+    _builders[key] = (_launch_w4a8_reduce, 0)
+    return _launch_w4a8_reduce
 
 
 def reduce_split_k(partials: torch.Tensor, xs: torch.Tensor) -> torch.Tensor:

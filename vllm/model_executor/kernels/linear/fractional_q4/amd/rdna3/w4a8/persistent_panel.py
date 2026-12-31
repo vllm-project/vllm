@@ -121,7 +121,7 @@ def _build_persistent_panel(
     kname = f"gfx11_w4a8_persistent_panel_k{k}_bn{16 * waves_n}_s{seg_parts}_h{w_hint}"
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a8_persistent_panel(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -367,7 +367,7 @@ def _build_persistent_panel(
             _lds_barrier()
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a8_persistent_panel(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -382,18 +382,20 @@ def _build_persistent_panel(
         extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(qx, xs, sx, qw, ws, off, y, m, n, n_panels, num_wgs).launch(
+        _rdna3_w4a8_persistent_panel(
+            qx, xs, sx, qw, ws, off, y, m, n, n_panels, num_wgs
+        ).launch(
             grid=(num_wgs, 1, 1),
             block=(THREADS, 1, 1),
             smem=extra_smem,
             stream=stream,
         )
 
-    _builders[key] = (_launch, LDS_BYTES)
-    return _launch, LDS_BYTES
+    _builders[key] = (_launch_w4a8_persistent_panel, LDS_BYTES)
+    return _launch_w4a8_persistent_panel, LDS_BYTES
 
 
-def launch_persistent_panel(
+def w4a8_persistent_panel(
     qx: torch.Tensor,
     xs: torch.Tensor,
     sx: torch.Tensor,

@@ -111,7 +111,7 @@ def _get_w4a8_unpacked_lds_launcher(
     )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a8_unpacked_lds(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -464,7 +464,7 @@ def _get_w4a8_unpacked_lds_launcher(
                     _lds_barrier()
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a8_unpacked_lds(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -478,15 +478,15 @@ def _get_w4a8_unpacked_lds_launcher(
         grid_n: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(qx, xs, sx, qw, ws, off, y, m, n, grid_m, grid_n).launch(
-            grid=(grid_m * grid_n, 1, 1), block=(THREADS, 1, 1), stream=stream
-        )
+        _rdna3_w4a8_unpacked_lds(
+            qx, xs, sx, qw, ws, off, y, m, n, grid_m, grid_n
+        ).launch(grid=(grid_m * grid_n, 1, 1), block=(THREADS, 1, 1), stream=stream)
 
-    _builders[key] = _launch
-    return _launch
+    _builders[key] = _launch_w4a8_unpacked_lds
+    return _launch_w4a8_unpacked_lds
 
 
-def launch(qx, xs, sx, qw, ws, off, cfg):
+def w4a8_unpacked_lds(qx, xs, sx, qw, ws, off, cfg):
     (m, k), n = qx.shape, ws.shape[0]
     y = torch.empty((m, n), dtype=torch.bfloat16, device=qx.device)
     if m == 0:

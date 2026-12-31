@@ -32,10 +32,10 @@ def _get_planes_launcher(k: int, metadata: bool):
     k_steps = k // 512
     g_steps = (groups + 15) // 16
     threads = 256 if metadata else 128
-    kname = f"gfx11_planes_k{k}_meta{int(metadata)}"
+    kname = f"gfx11_w4a8_planes_k{k}_meta{int(metadata)}"
 
     @flyc.kernel(name=kname, known_block_size=[threads, 1, 1])
-    def _kernel(
+    def _rdna3_w4a8_planes(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -117,7 +117,7 @@ def _get_planes_launcher(k: int, metadata: bool):
                 _split_and_store(st_u * u32(256), st_u * u32(4096))
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a8_planes(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -127,12 +127,12 @@ def _get_planes_launcher(k: int, metadata: bool):
         grid_m: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(qx, xs, sx, qp, sf, m).launch(
+        _rdna3_w4a8_planes(qx, xs, sx, qp, sf, m).launch(
             grid=(grid_m, 1, 1), block=(threads, 1, 1), stream=stream
         )
 
-    _builders[key] = _launch
-    return _launch
+    _builders[key] = _launch_w4a8_planes
+    return _launch_w4a8_planes
 
 
 def planes(

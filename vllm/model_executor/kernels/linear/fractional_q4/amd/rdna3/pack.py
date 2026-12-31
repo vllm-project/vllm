@@ -44,7 +44,7 @@ def _pack(
 
 
 @flyc.jit
-def _launch(
+def _launch_pack(
     qw,
     ws,
     off,
@@ -66,7 +66,7 @@ def pack(qw, ws, off, centered=False):
     result = [torch.empty_like(t) for t in tensors]
     _run(
         "pack",
-        _launch,
+        _launch_pack,
         (*tensors, *result),
         (),
         (*ws.shape, centered, _stream(qw)),

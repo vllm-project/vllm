@@ -68,7 +68,7 @@ def _map8(vector, function):
 
 
 @flyc.kernel
-def _gemm(
+def _rdna3_w4a8_prefill(
     qp,
     sf,
     qw,
@@ -259,7 +259,7 @@ def _gemm(
 
 
 @flyc.jit
-def _launch_gemm(
+def _launch_w4a8_prefill(
     qp,
     sf,
     qw,
@@ -280,7 +280,7 @@ def _launch_gemm(
 ):
     blocks = (m + (16 * TILES_M - 1)) // (16 * TILES_M)
     blocks = blocks * fx.ceildiv(n, 32 * WAVES_N).value
-    _gemm(
+    _rdna3_w4a8_prefill(
         qp,
         sf,
         qw,
@@ -341,10 +341,10 @@ def gemm(
     args = (m, bands, extra_smem, n, k, _stream(qp))
     tensors = (qp, sf, qw, ws, off, y)
     name = "prefill_gemm"
-    _run(name, _launch_gemm, tensors, (0, 1, 5), args, options, runtime=3)
+    _run(name, _launch_w4a8_prefill, tensors, (0, 1, 5), args, options, runtime=3)
     return y
 
 
-def w4a8(qx, xs, sx, qw, ws, off, **shape):
+def w4a8_prefill(qx, xs, sx, qw, ws, off, **shape):
     qp, sf = planes(qx, xs, sx)
     return gemm(qp, sf, qw, ws, off, qx.shape[0], **shape)

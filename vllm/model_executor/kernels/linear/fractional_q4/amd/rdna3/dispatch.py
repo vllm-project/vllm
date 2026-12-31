@@ -23,29 +23,36 @@ from .types import (
 
 
 def run(config, x, prepared, peak, *, is_strix):
-    if type(config) in (BurstM16Config, BurstM32Config):
-        from .w4a16.burst import launch_burst
+    if type(config) is BurstM16Config:
+        from .w4a16.burst_m16_k256 import w4a16_burst_m16_k256
 
-        return launch_burst(x, *prepared, config=config)
+        return w4a16_burst_m16_k256(x, *prepared, config=config)
+    if type(config) is BurstM32Config:
+        from .w4a16.burst_m32_k128 import w4a16_burst_m32_k128
 
+        return w4a16_burst_m32_k128(x, *prepared, config=config)
+    if type(config) is TiledM16Config:
+        from .w4a16.weight_fifo_m16_k256 import w4a16_weight_fifo_m16_k256
+
+        return w4a16_weight_fifo_m16_k256(
+            x, *prepared, config=config, is_strix=is_strix
+        )
+    if type(config) is TiledM32Config:
+        from .w4a16.weight_fifo_m32_k128 import w4a16_weight_fifo_m32_k128
+
+        return w4a16_weight_fifo_m32_k128(
+            x, *prepared, config=config, is_strix=is_strix
+        )
+    if type(config) is MultiWaveConfig:
+        from .w4a16.weight_fifo_multi_wave_k64 import w4a16_weight_fifo_multi_wave_k64
+
+        return w4a16_weight_fifo_multi_wave_k64(
+            x, *prepared, config=config, is_strix=is_strix
+        )
     if type(config) is OnePassW4A16Config:
-        from .w4a16.one_pass import w4a16_onepass
+        from .w4a16.one_pass import w4a16_one_pass
 
-        return w4a16_onepass(
-            x,
-            *prepared,
-            is_strix=is_strix,
-            config=config,
-        )
-    if type(config) in (TiledM16Config, TiledM32Config, MultiWaveConfig):
-        from .w4a16.tiled import launch_tiled
-
-        return launch_tiled(
-            x,
-            *prepared,
-            is_strix=is_strix,
-            config=config,
-        )
+        return w4a16_one_pass(x, *prepared, config=config, is_strix=is_strix)
 
     if type(config) is WmmaConfig and config.bits == 16:
         from .w4a16.group_sums import group_sums
@@ -74,22 +81,22 @@ def run(config, x, prepared, peak, *, is_strix):
             config.lds_cap_kb,
         )
 
-    if type(config) in (Iu8KSplitConfig, PrefillWeightLdsConfig):
-        from .w4a8.iu8 import iu8_w4a8
+    if type(config) is Iu8KSplitConfig:
+        from .w4a8.split_k import w4a8_split_k
 
-        return iu8_w4a8(*acts, *prepared, config=config)
+        return w4a8_split_k(*acts, *prepared, config=config)
+    if type(config) is PrefillWeightLdsConfig:
+        from .w4a8.weight_lds import w4a8_weight_lds
+
+        return w4a8_weight_lds(*acts, *prepared, config=config)
     if type(config) is PersistentPanelConfig:
-        from .w4a8.persistent_panel import launch_persistent_panel
+        from .w4a8.persistent_panel import w4a8_persistent_panel
 
-        return launch_persistent_panel(*acts, *prepared, config=config)
-    if type(config) is Iu4LdsConfig:
-        from .w4a8.iu4_lds import launch
-
-        return launch(*acts, *prepared, config)
+        return w4a8_persistent_panel(*acts, *prepared, config=config)
     if type(config) is PrefillConfig:
-        from .w4a8.prefill import w4a8
+        from .w4a8.prefill import w4a8_prefill
 
-        return w4a8(
+        return w4a8_prefill(
             *acts,
             *prepared,
             tiles_m=config.tiles_m,
@@ -98,14 +105,16 @@ def run(config, x, prepared, peak, *, is_strix):
             ends=(x.shape[1] // 256 - 1,) if config.single_segment else None,
             extra_smem=config.extra_smem,
         )
-    if type(config) is PrefetchActivationLdsConfig:
-        from .w4a8.prefetch import launch
+    if type(config) is Iu4LdsConfig:
+        from .w4a8.iu4_lds import w4a8_iu4_lds as launch
+    elif type(config) is PrefetchActivationLdsConfig:
+        from .w4a8.prefetch import w4a8_prefetch as launch
     elif type(config) is RegisterSplitConfig:
-        from .w4a8.register_split import launch
+        from .w4a8.register_split import w4a8_register_split as launch
     elif type(config) is UnpackedLdsConfig:
-        from .w4a8.unpacked_lds import launch
+        from .w4a8.unpacked_lds import w4a8_unpacked_lds as launch
     elif type(config) is Iu4Config:
-        from .w4a8.iu4 import launch
+        from .w4a8.iu4 import w4a8_iu4 as launch
     else:
         raise TypeError(type(config))
     return launch(*acts, *prepared, config)

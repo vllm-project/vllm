@@ -146,7 +146,7 @@ def _build_iu4_lds(
     )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a8_iu4_lds(
         qp: fx.Tensor,
         sf: fx.Tensor,
         qw: fx.Tensor,
@@ -652,7 +652,7 @@ def _build_iu4_lds(
                             )
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a8_iu4_lds(
         qp: fx.Tensor,
         sf: fx.Tensor,
         qw: fx.Tensor,
@@ -667,18 +667,18 @@ def _build_iu4_lds(
         extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(qp, sf, qw, ws, off, y, m, n, blocks_m, blocks_n).launch(
+        _rdna3_w4a8_iu4_lds(qp, sf, qw, ws, off, y, m, n, blocks_m, blocks_n).launch(
             grid=(grid_x, 1, 1),
             block=(THREADS, 1, 1),
             smem=extra_smem,
             stream=stream,
         )
 
-    _builders[key] = (_launch, LDS_BYTES)
-    return _launch, LDS_BYTES
+    _builders[key] = (_launch_w4a8_iu4_lds, LDS_BYTES)
+    return _launch_w4a8_iu4_lds, LDS_BYTES
 
 
-def launch(qx, xs, sx, qw, ws, off, cfg):
+def w4a8_iu4_lds(qx, xs, sx, qw, ws, off, cfg):
     (m, k), n = qx.shape, ws.shape[0]
     y = torch.empty((m, n), dtype=torch.bfloat16, device=qx.device)
     seg_parts = _seg_parts_for_n(n)

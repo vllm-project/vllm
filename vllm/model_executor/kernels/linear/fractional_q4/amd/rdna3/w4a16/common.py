@@ -289,3 +289,14 @@ def _prepare_bf16_x(x: torch.Tensor) -> torch.Tensor:
     if x.stride(1) == 1 and (m == 1 or x.stride(0) == k):
         return x.as_strided((m * k,), (1,))
     return x.contiguous().reshape(-1)
+
+
+def _fifo_tensors(x, qw, ws, off, out):
+    """Weight FIFO kernels read packed words through flat int32 views."""
+    return (
+        _prepare_bf16_x(x),
+        qw.view(-1).view(torch.int32),
+        ws.view(-1).view(torch.int32),
+        off.view(-1).view(torch.int32),
+        out.view(-1),
+    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir.dialects import llvm
 
 from ..common import (
@@ -16,26 +17,31 @@ from ..common import (
     _load,
     _min,
     _raw,
+    _stream,
     _ty,
     _uniform,
     _vec,
 )
+from ..types import BurstM16Config
 from .burst_ops import (
     _buf_load_v4,
     _buf_ptr,
     _buf_rsrc,
     _buf_store_v4,
     _burst_builders,
+    _burst_tensors,
     _load_v4_list,
     _load_words8,
     _load_x_bf16_v4,
     _pack_two_v4_to_v16i16,
     _permlanex16_i32,
+    _run_compiled,
     _save_v4_list,
     _save_words8,
     _segment_ends,
     _select_f16_from_word,
     _sload_f_pair,
+    _strix_extra_smem,
     _sum8_bf16_v4,
     _uniform_i32,
     _unpack_2words_bf16_v16i16,
@@ -44,17 +50,14 @@ from .burst_ops import (
 )
 
 
-def _build_burst_m16(
+def _build_burst_m16_k256(
     k: int,
     waves_n: int,
     seg_parts: int,
     w_hint: int,
 ):
-    """Build 1-pass K2-style W4A16 kernel for `1 <= M <= 16` (`R=16`, `K=256`
-    double-buf).
-    """
     key = (
-        "gfx11_w4a16_burst_m16",
+        "gfx11_w4a16_burst_m16_k256",
         k,
         waves_n,
         seg_parts,
@@ -84,11 +87,12 @@ def _build_burst_m16(
     LDS_DW = LDS_BYTES // 4
 
     kname = (
-        f"gfx11_w4a16_burst_k{k}_m16_bn{16 * waves_n}_w{waves_n}_s{seg_parts}_h{w_hint}"
+        f"gfx11_w4a16_burst_m16_bk256_k{k}"
+        f"_bn{16 * waves_n}_w{waves_n}_s{seg_parts}_h{w_hint}"
     )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a16_burst_m16_k256(
         x: fx.Tensor,
         qw: fx.Tensor,
         ws: fx.Tensor,
@@ -407,7 +411,7 @@ def _build_burst_m16(
             _buf_store_v4(v4_bf16, y_rsrc, out_row * (n_u * 2) + col_b, fx.Int32(0))
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a16_burst_m16_k256(
         x: fx.Tensor,
         qw: fx.Tensor,
         ws: fx.Tensor,
@@ -420,12 +424,43 @@ def _build_burst_m16(
         extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(x, qw, ws, off, y, m, n).launch(
+        _rdna3_w4a16_burst_m16_k256(x, qw, ws, off, y, m, n).launch(
             grid=(grid_n, grid_m, 1),
             block=(THREADS, 1, 1),
             smem=extra_smem,
             stream=stream,
         )
 
-    _burst_builders[key] = (_launch, LDS_BYTES)
-    return _launch, LDS_BYTES
+    _burst_builders[key] = (_launch_w4a16_burst_m16_k256, LDS_BYTES)
+    return _launch_w4a16_burst_m16_k256, LDS_BYTES
+
+
+def w4a16_burst_m16_k256(
+    x: torch.Tensor,
+    qw: torch.Tensor,
+    ws: torch.Tensor,
+    off: torch.Tensor,
+    *,
+    config: BurstM16Config,
+) -> torch.Tensor:
+    """Load a full 256-column group per stage with 2 KiB weight bursts."""
+    m, k = x.shape
+    n = ws.shape[0]
+    out = x.new_empty((m, n), dtype=torch.bfloat16)
+    if m == 0:
+        return out
+    segments = 1 if n > 16384 else 4
+    jit, static_lds = _build_burst_m16_k256(k, config.waves_n, segments, config.w_hint)
+    key = (_build_burst_m16_k256, x.device, k, config.waves_n, segments, config.w_hint)
+    extra_smem = _strix_extra_smem(static_lds, config.lds_cap_kb)
+    grid_n = (n + config.bn - 1) // config.bn
+    grid_m = (m + config.bm - 1) // config.bm
+    tensors = _burst_tensors(x, qw, ws, off, out)
+    _run_compiled(
+        key,
+        jit,
+        tensors,
+        range(len(tensors)),
+        (m, n, grid_n, grid_m, extra_smem, _stream(x)),
+    )
+    return out

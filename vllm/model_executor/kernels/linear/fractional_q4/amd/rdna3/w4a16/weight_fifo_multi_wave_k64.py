@@ -6,11 +6,13 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
+from ..types import MultiWaveConfig
 from .common import (
     _CODE_BYTES,
     GROUP,
@@ -19,6 +21,7 @@ from .common import (
     _buf_load_v4,
     _buf_ptr,
     _buf_rsrc,
+    _fifo_tensors,
     _fma,
     _gep32,
     _lds_barrier,
@@ -28,10 +31,12 @@ from .common import (
     _pack_two_v4_to_v16i16,
     _raw,
     _save_v4,
+    _seg_parts_for_n,
     _segment_ends,
     _select_f16_from_word,
     _sload_f_pair,
     _store_y_bf16_v4_64,
+    _strix_extra_smem,
     _sum8_bf16_v4,
     _ty,
     _uniform_i32,
@@ -44,7 +49,7 @@ from .common import (
 
 
 @functools.cache
-def _build_multi_wave(
+def _build_weight_fifo_multi_wave_k64(
     _device,
     k: int,
     tm: int,
@@ -54,15 +59,6 @@ def _build_multi_wave(
     seg_parts: int,
     w_hint: int,
 ):
-    """High-TOPS tiled W4A16 WMMA for `M = 33..128+` (`BM=32/64, BN=64/128`).
-
-    - Quarter-group (`K_stage = 64`, 2 K32 blocks/quarter) double-buffered
-      XOR-swizzled `A`-LDS (`8.5..17 KiB`), ZERO weight LDS.
-    - Bit-exact `_group_sums` quarter-tree (`(q0 + q1) + (q2 + q3)`), eliminating
-      separate `_group_sums` launch and keeping `diff_bytes == 0` vs `int4_rdna3`.
-    - Direct `2`-deep `b128` weight FIFO (`plx == 0`, `kloop_lc0 == 0`), SMEM
-      `s_buffer_load(count=4)` factors (`sMax <= 128`), 64-bit pointer indexing.
-    """
     assert tm in (1, 2, 4) and tn in (1, 2)
     assert waves_m in (1, 2) and waves_n in (2, 4, 8)
     assert seg_parts in (1, 4)
@@ -93,10 +89,13 @@ def _build_multi_wave(
     LDS_BYTES = max(K_LDS_BYTES, EP_BYTES)
     LDS_DW = LDS_BYTES // 4
 
-    kname = f"gfx11_w4a16_multi_wave_k{k}_{BM}x{BN}_tm{tm}tn{tn}_s{seg_parts}_h{w_hint}"
+    kname = (
+        f"gfx11_w4a16_weight_fifo_multi_wave_bk64_k{k}"
+        f"_{BM}x{BN}_tm{tm}tn{tn}_s{seg_parts}_h{w_hint}"
+    )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a16_weight_fifo_multi_wave_k64(
         x: fx.Tensor,
         qw: fx.Tensor,
         ws: fx.Tensor,
@@ -476,7 +475,7 @@ def _build_multi_wave(
                     _store_y_bf16_v4_64(v4_bf16, y_ptr, out_off_b)
 
     @flyc.jit
-    def launch(
+    def _launch_w4a16_weight_fifo_multi_wave_k64(
         x: fx.Tensor,
         qw: fx.Tensor,
         ws: fx.Tensor,
@@ -489,11 +488,54 @@ def _build_multi_wave(
         extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(x, qw, ws, off, y, m, n).launch(
+        _rdna3_w4a16_weight_fifo_multi_wave_k64(x, qw, ws, off, y, m, n).launch(
             grid=(grid_n, grid_m, 1),
             block=(THREADS, 1, 1),
             smem=extra_smem,
             stream=stream,
         )
 
-    return functools.partial(_run_compiled, launch), LDS_BYTES
+    return functools.partial(
+        _run_compiled, _launch_w4a16_weight_fifo_multi_wave_k64
+    ), LDS_BYTES
+
+
+def w4a16_weight_fifo_multi_wave_k64(
+    x: torch.Tensor,
+    qw: torch.Tensor,
+    ws: torch.Tensor,
+    off: torch.Tensor,
+    *,
+    config: MultiWaveConfig,
+    is_strix: bool,
+) -> torch.Tensor:
+    """Share 64-column activation tiles across a 2D wave grid using swizzled LDS."""
+    m, k = x.shape
+    n = ws.shape[0]
+    out = x.new_empty((m, n), dtype=torch.bfloat16)
+    if m == 0:
+        return out
+    segments = _seg_parts_for_n(n)
+    run, static_lds = _build_weight_fifo_multi_wave_k64(
+        x.device,
+        k,
+        config.tm,
+        config.tn,
+        config.waves_m,
+        config.waves_n,
+        segments,
+        config.w_hint,
+    )
+    extra_smem = _strix_extra_smem(static_lds, config.lds_cap_kb) if is_strix else 0
+    grid_n = (n + config.bn - 1) // config.bn
+    grid_m = (m + config.bm - 1) // config.bm
+    run(
+        *_fifo_tensors(x, qw, ws, off, out),
+        m,
+        n,
+        grid_n,
+        grid_m,
+        extra_smem,
+        torch.cuda.current_stream(),
+    )
+    return out

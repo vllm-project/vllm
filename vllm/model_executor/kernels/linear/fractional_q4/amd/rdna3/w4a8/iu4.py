@@ -106,7 +106,7 @@ def _get_w4a8_iu4_launcher(
     )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a8_iu4(
         qp: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -396,7 +396,7 @@ def _get_w4a8_iu4_launcher(
                     _lds_barrier()
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a8_iu4(
         qp: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -411,15 +411,15 @@ def _get_w4a8_iu4_launcher(
         grid_n: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(qp, xs, sx, qw, ws, off, y, m, n, bands, grid_m, grid_n).launch(
+        _rdna3_w4a8_iu4(qp, xs, sx, qw, ws, off, y, m, n, bands, grid_m, grid_n).launch(
             grid=(grid_m * grid_n, 1, 1), block=(THREADS, 1, 1), stream=stream
         )
 
-    _builders[key] = _launch
-    return _launch
+    _builders[key] = _launch_w4a8_iu4
+    return _launch_w4a8_iu4
 
 
-def launch(qx, xs, sx, qw, ws, off, cfg):
+def w4a8_iu4(qx, xs, sx, qw, ws, off, cfg):
     (m, k), n = qx.shape, ws.shape[0]
     y = torch.empty((m, n), dtype=torch.bfloat16, device=qx.device)
     if m == 0:

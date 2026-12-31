@@ -6,10 +6,12 @@ from collections.abc import Callable
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir.dialects import arith, llvm
 from flydsl.expr import const_expr, range_constexpr
 
 from ...types import GROUP
+from ..types import PrefillWeightLdsConfig
 from .iu8_ops import (
     _at,
     _base,
@@ -28,9 +30,11 @@ from .iu8_ops import (
     _prefill_zeros,
     _raw,
     _rmem_set,
+    _run_compiled,
     _segment_ends,
     _select_f16_from_word,
     _sload_prefill_pair,
+    _stream,
     _ty,
     _uniform_i32,
     _uniform_u32,
@@ -104,7 +108,7 @@ def _build_weight_lds(
     )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a8_weight_lds(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -369,7 +373,7 @@ def _build_weight_lds(
                     )
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a8_weight_lds(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -385,12 +389,63 @@ def _build_weight_lds(
         extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(qx, xs, sx, qw, ws, off, y, m, n, blocks_m, blocks_n).launch(
+        _rdna3_w4a8_weight_lds(
+            qx, xs, sx, qw, ws, off, y, m, n, blocks_m, blocks_n
+        ).launch(
             grid=(grid_total, 1, 1),
             block=(THREADS, 1, 1),
             smem=extra_smem,
             stream=stream,
         )
 
-    _builders[key] = (_launch, LDS_BYTES)
-    return _launch, LDS_BYTES
+    _builders[key] = (_launch_w4a8_weight_lds, LDS_BYTES)
+    return _launch_w4a8_weight_lds, LDS_BYTES
+
+
+def w4a8_weight_lds(
+    qx: torch.Tensor,
+    xs: torch.Tensor,
+    sx: torch.Tensor,
+    qw: torch.Tensor,
+    ws: torch.Tensor,
+    off: torch.Tensor,
+    *,
+    config: PrefillWeightLdsConfig,
+) -> torch.Tensor:
+    m, k = qx.shape
+    n = ws.shape[0]
+    if m == 0:
+        return torch.empty((0, n), dtype=torch.bfloat16, device=qx.device)
+    cfg = config
+    sp = 1
+    launch, _ = _build_weight_lds(
+        k,
+        cfg.tiles_m,
+        cfg.tiles_n,
+        cfg.waves_m,
+        cfg.waves_n,
+        cfg.k_stage,
+        cfg.group_n,
+        sp,
+        cfg.w_hint,
+    )
+
+    blocks_m = (m + cfg.bm - 1) // cfg.bm
+    blocks_n = (n + cfg.bn - 1) // cfg.bn
+    ckey = ("w4a8_weight_lds", qx.device, k, cfg, sp)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=qx.device)
+    _run_compiled(
+        ckey,
+        launch,
+        (qx, xs, sx, qw, ws, off, out),
+        (
+            fx.Int32(m),
+            fx.Int32(n),
+            fx.Int32(blocks_m),
+            fx.Int32(blocks_n),
+            fx.Int32(blocks_m * blocks_n),
+            fx.Int32(0),
+            _stream(qx),
+        ),
+    )
+    return out

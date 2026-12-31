@@ -180,10 +180,10 @@ def _get_w4a16_launcher(
     # registers). Layout: [waves_m, waves_n, kw-1, 16, 32] f32 -> 0 bank conflicts.
     lds_floats = waves_m * waves_n * (kw - 1) * 16 * 32 if kw > 1 else 0
     static_lds_bytes = lds_floats * 4
-    kname = f"glimmer_rdna_w4a16_g11_k{k}_wm{waves_m}wn{waves_n}kw{kw}_h{w_hint}"
+    kname = f"gfx11_w4a16_one_pass_k{k}_wm{waves_m}wn{waves_n}kw{kw}_h{w_hint}"
 
     @flyc.kernel(name=kname, known_block_size=[threads, 1, 1])
-    def _kernel(
+    def _rdna3_w4a16_one_pass(
         x: fx.Tensor,
         qw: fx.Tensor,
         ws: fx.Tensor,
@@ -406,7 +406,7 @@ def _get_w4a16_launcher(
                     publish_col(slot // 8, slot % 8, acc)
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a16_one_pass(
         x: fx.Tensor,
         qw: fx.Tensor,
         ws: fx.Tensor,
@@ -419,15 +419,15 @@ def _get_w4a16_launcher(
         extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(x, qw, ws, off, y, m_i32, n_i32).launch(
+        _rdna3_w4a16_one_pass(x, qw, ws, off, y, m_i32, n_i32).launch(
             grid=(grid_n, grid_m, 1),
             block=(threads, 1, 1),
             smem=extra_smem,
             stream=stream,
         )
 
-    _builders[key] = (_launch, static_lds_bytes)
-    return _launch, static_lds_bytes
+    _builders[key] = (_launch_w4a16_one_pass, static_lds_bytes)
+    return _launch_w4a16_one_pass, static_lds_bytes
 
 
 def _run_dynamic(key: tuple, launch: Callable, tensors: tuple, runtime_args: tuple):
@@ -463,7 +463,7 @@ def _stream(tensor: torch.Tensor) -> fx.Stream:
     return fx.Stream(torch.cuda.current_stream(tensor.device))
 
 
-def w4a16_onepass(
+def w4a16_one_pass(
     x: torch.Tensor,
     qw: torch.Tensor,
     ws: torch.Tensor,

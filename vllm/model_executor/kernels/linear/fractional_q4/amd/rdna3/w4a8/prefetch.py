@@ -84,10 +84,13 @@ def _get_lds_x_launcher(
     SX_BUF_BYTES = R * 256
     LDS_BYTES = max(2 * SX_BUF_BYTES, waves_n * R * 32)
     LDS_DW = LDS_BYTES // 4
-    kname = f"ldsx_r{int(rolling)}_k{k}_m{R}_bn{16 * waves_n}_s{seg_parts}_h{w_hint}"
+    kname = (
+        f"gfx11_w4a8_prefetch_r{int(rolling)}_k{k}"
+        f"_m{R}_bn{16 * waves_n}_s{seg_parts}_h{w_hint}"
+    )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a8_prefetch(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -407,7 +410,7 @@ def _get_lds_x_launcher(
                 )
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a8_prefetch(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -422,18 +425,18 @@ def _get_lds_x_launcher(
         extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(qx, xs, sx, qw, ws, off, y, m, n).launch(
+        _rdna3_w4a8_prefetch(qx, xs, sx, qw, ws, off, y, m, n).launch(
             grid=(grid_n, grid_m, 1),
             block=(THREADS, 1, 1),
             smem=extra_smem,
             stream=stream,
         )
 
-    _builders[key] = (_launch, LDS_BYTES)
-    return _launch, LDS_BYTES
+    _builders[key] = (_launch_w4a8_prefetch, LDS_BYTES)
+    return _launch_w4a8_prefetch, LDS_BYTES
 
 
-def launch(qx, xs, sx, qw, ws, off, cfg):
+def w4a8_prefetch(qx, xs, sx, qw, ws, off, cfg):
     (m, k), n = qx.shape, ws.shape[0]
     y = torch.empty((m, n), dtype=torch.bfloat16, device=qx.device)
     if m == 0:

@@ -6,9 +6,11 @@ from collections.abc import Callable
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir.dialects import arith, llvm
 from flydsl.expr import const_expr, range_constexpr
 
+from ..types import Iu8KSplitConfig
 from .iu8_ops import (
     GROUP,
     _at,
@@ -28,11 +30,14 @@ from .iu8_ops import (
     _prefill_zeros,
     _raw,
     _rmem_set,
+    _run_compiled,
     _save_v4_list,
+    _segment_count,
     _segment_ends,
     _select_f16_from_word,
     _sload_f_pair,
     _sload_prefill_pair,
+    _stream,
     _ty,
     _uniform_i32,
     _uniform_u32,
@@ -118,7 +123,7 @@ def _build_split_k(
     )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a8_split_k(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -511,7 +516,7 @@ def _build_split_k(
             store_partial_f32(sk_id)
 
     @flyc.jit
-    def _launch(
+    def _launch_w4a8_split_k(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -527,12 +532,92 @@ def _build_split_k(
         extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(qx, xs, sx, qw, ws, off, out, m, n, blocks_m, blocks_n).launch(
+        _rdna3_w4a8_split_k(
+            qx, xs, sx, qw, ws, off, out, m, n, blocks_m, blocks_n
+        ).launch(
             grid=(grid_total, split_k, 1),
             block=(THREADS, 1, 1),
             smem=extra_smem,
             stream=stream,
         )
 
-    _builders[key] = (_launch, LDS_BYTES)
-    return _launch, LDS_BYTES
+    _builders[key] = (_launch_w4a8_split_k, LDS_BYTES)
+    return _launch_w4a8_split_k, LDS_BYTES
+
+
+def _effective_split_k(cfg: Iu8KSplitConfig, k: int, seg_parts: int) -> int:
+    """Resolve effective split_k preserving zero-spill / <=48 KiB LDS invariants."""
+    if seg_parts != 4 or (k // GROUP) < 4:
+        return 1
+    if cfg.split_k > 1:
+        return cfg.split_k
+    cells = cfg.tiles_m * cfg.tiles_n * 8
+    if cells < 64:
+        return 1
+    waves = cfg.waves_m * cfg.waves_n
+    base_lds = 2 * cfg.bm * cfg.k_stage
+    tot_lds = waves * cells * 128
+    if base_lds + tot_lds > 48 * 1024:
+        return 4
+    return 1
+
+
+def w4a8_split_k(
+    qx: torch.Tensor,
+    xs: torch.Tensor,
+    sx: torch.Tensor,
+    qw: torch.Tensor,
+    ws: torch.Tensor,
+    off: torch.Tensor,
+    *,
+    config: Iu8KSplitConfig,
+) -> torch.Tensor:
+    m, k = qx.shape
+    n = ws.shape[0]
+    if m == 0:
+        return torch.empty((0, n), dtype=torch.bfloat16, device=qx.device)
+    cfg = config
+    sp = 1 if cfg.single_segment else _segment_count(n)
+    sk = _effective_split_k(cfg, k, sp)
+
+    launch, _ = _build_split_k(
+        k,
+        cfg.tiles_m,
+        cfg.tiles_n,
+        cfg.waves_m,
+        cfg.waves_n,
+        cfg.k_stage,
+        sk,
+        cfg.group_n,
+        sp,
+        cfg.w_hint,
+        w_depth=cfg.w_depth,
+    )
+    blocks_m = (m + cfg.bm - 1) // cfg.bm
+    blocks_n = (n + cfg.bn - 1) // cfg.bn
+    ckey = ("w4a8_split_k", qx.device, k, cfg, sk, sp)
+    out = (
+        torch.empty((m, n), dtype=torch.bfloat16, device=qx.device)
+        if sk == 1
+        else torch.empty((4, m, n), dtype=torch.float32, device=qx.device)
+    )
+    _run_compiled(
+        ckey,
+        launch,
+        (qx, xs, sx, qw, ws, off, out),
+        (
+            fx.Int32(m),
+            fx.Int32(n),
+            fx.Int32(blocks_m),
+            fx.Int32(blocks_n),
+            fx.Int32(blocks_m * blocks_n),
+            fx.Int32(0),
+            _stream(qx),
+        ),
+    )
+    if sk == 1:
+        return out
+
+    from .reduce import reduce_split_k
+
+    return reduce_split_k(out, xs)

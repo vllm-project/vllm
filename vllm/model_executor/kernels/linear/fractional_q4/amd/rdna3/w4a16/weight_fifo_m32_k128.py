@@ -6,11 +6,13 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
+from ..types import TiledM32Config
 from .common import (
     _CODE_BYTES,
     GROUP,
@@ -19,6 +21,7 @@ from .common import (
     _buf_load_v4,
     _buf_ptr,
     _buf_rsrc,
+    _fifo_tensors,
     _fma,
     _gep32,
     _lds_barrier,
@@ -28,10 +31,12 @@ from .common import (
     _pack_two_v4_to_v16i16,
     _raw,
     _save_v4,
+    _seg_parts_for_n,
     _segment_ends,
     _select_f16_from_word,
     _sload_f_pair,
     _store_y_bf16_v4_64,
+    _strix_extra_smem,
     _sum8_bf16_v4,
     _ty,
     _uniform_i32,
@@ -44,14 +49,13 @@ from .common import (
 
 
 @functools.cache
-def _build_m32(
+def _build_weight_fifo_m32_k128(
     _device,
     k: int,
     waves_n: int,
     seg_parts: int,
     w_hint: int,
 ):
-    """Build 1-pass `sk=1` `plx=0` `kloop_lc0=0` W4A16 kernel for `17 <= M <= 32`."""
     assert waves_n in (4, 6, 7, 8)
     assert seg_parts in (1, 4)
 
@@ -77,11 +81,12 @@ def _build_m32(
     LDS_DW = LDS_BYTES // 4
 
     kname = (
-        f"gfx11_w4a16_tiled_m32_k{k}_bn{16 * waves_n}_w{waves_n}_s{seg_parts}_h{w_hint}"
+        f"gfx11_w4a16_weight_fifo_m32_bk128_k{k}"
+        f"_bn{16 * waves_n}_w{waves_n}_s{seg_parts}_h{w_hint}"
     )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def _kernel(
+    def _rdna3_w4a16_weight_fifo_m32_k128(
         x: fx.Tensor,
         qw: fx.Tensor,
         ws: fx.Tensor,
@@ -444,7 +449,7 @@ def _build_m32(
                 _store_y_bf16_v4_64(v4_bf16, y_ptr, out_off_b)
 
     @flyc.jit
-    def launch(
+    def _launch_w4a16_weight_fifo_m32_k128(
         x: fx.Tensor,
         qw: fx.Tensor,
         ws: fx.Tensor,
@@ -457,11 +462,47 @@ def _build_m32(
         extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
-        _kernel(x, qw, ws, off, y, m, n).launch(
+        _rdna3_w4a16_weight_fifo_m32_k128(x, qw, ws, off, y, m, n).launch(
             grid=(grid_n, grid_m, 1),
             block=(THREADS, 1, 1),
             smem=extra_smem,
             stream=stream,
         )
 
-    return functools.partial(_run_compiled, launch), LDS_BYTES
+    return functools.partial(
+        _run_compiled, _launch_w4a16_weight_fifo_m32_k128
+    ), LDS_BYTES
+
+
+def w4a16_weight_fifo_m32_k128(
+    x: torch.Tensor,
+    qw: torch.Tensor,
+    ws: torch.Tensor,
+    off: torch.Tensor,
+    *,
+    config: TiledM32Config,
+    is_strix: bool,
+) -> torch.Tensor:
+    """Stage half-groups of activations and use a two-entry weight FIFO."""
+    m, k = x.shape
+    n = ws.shape[0]
+    out = x.new_empty((m, n), dtype=torch.bfloat16)
+    if m == 0:
+        return out
+    segments = _seg_parts_for_n(n)
+    run, static_lds = _build_weight_fifo_m32_k128(
+        x.device, k, config.waves_n, segments, config.w_hint
+    )
+    extra_smem = _strix_extra_smem(static_lds, config.lds_cap_kb) if is_strix else 0
+    grid_n = (n + config.bn - 1) // config.bn
+    grid_m = (m + config.bm - 1) // config.bm
+    run(
+        *_fifo_tensors(x, qw, ws, off, out),
+        m,
+        n,
+        grid_n,
+        grid_m,
+        extra_smem,
+        torch.cuda.current_stream(),
+    )
+    return out

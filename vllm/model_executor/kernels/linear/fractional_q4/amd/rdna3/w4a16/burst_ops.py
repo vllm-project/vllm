@@ -285,3 +285,14 @@ def _run_compiled(key, launch, tensors, dynamic_dims, runtime_args):
     compiled = flyc.compile(launch, *wrapped, *runtime_args)
     if compiled is not None:
         _compiled_burst[key] = compiled
+
+
+def _burst_tensors(x, qw, ws, off, out):
+    """Burst kernels also write the BF16 output in pairs."""
+    return (
+        _prepare_bf16_x(x).reshape(-1),
+        qw.reshape(-1).view(torch.int32),
+        ws.reshape(-1).view(torch.int32),
+        off.reshape(-1).view(torch.int32),
+        out.view(-1).view(torch.int32),
+    )
