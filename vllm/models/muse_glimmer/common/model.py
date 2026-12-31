@@ -1553,16 +1553,16 @@ _QKVG_MAPPER = WeightsMapper(
 )
 
 
-class _QKVGParallelLinear(QKVParallelLinear):
-    """QKVParallelLinear extended with a 4th column-sharded output gate shard.
+class _QKVGParallelLinear(StackedColumnParallelLinear):
+    """Column-parallel QKV+gate projection with a 4th output-gate shard.
 
-    Accepts the integer shard IDs emitted by ``_QKVG_MAPPER`` (``0=q``,
-    ``1=k``, ``2=v``, ``3=output_gate_proj``). When ``tp_size`` exceeds
-    ``total_num_kv_heads``, K and V are replicated across TP ranks while Q and
+    Accepts the integer shard IDs emitted by `_QKVG_MAPPER` (`0=q`, `1=k`,
+    `2=v`, `3=output_gate_proj`). When `tp_size` exceeds
+    `total_num_kv_heads`, K and V are replicated across TP ranks while Q and
     the output gate remain partitioned 1:1 with query heads.
     """
 
-    shard_ids: tuple[int, ...] = (0, 1, 2, 3)
+    shard_ids: tuple[str | int, ...] = (0, 1, 2, 3)
 
     def __init__(
         self,
@@ -1598,8 +1598,7 @@ class _QKVGParallelLinear(QKVParallelLinear):
             self.num_kv_heads * self.v_head_size * tp_size,
             self.num_heads * self.head_size * tp_size,
         ]
-        StackedColumnParallelLinear.__init__(
-            self,
+        super().__init__(
             input_size=self.hidden_size,
             output_size=sum(self.output_sizes),
             bias=bias,
@@ -1630,7 +1629,7 @@ class _QKVGParallelLinear(QKVParallelLinear):
         loaded_shard_id: int | None = None,
     ) -> None:
         self.validate_shard_id(loaded_shard_id, param)
-        assert loaded_shard_id in self.shard_ids
+        assert isinstance(loaded_shard_id, int) and loaded_shard_id in self.shard_ids
         assert not isinstance(param, PerTensorScaleParameter), (
             "_QKVGParallelLinear only supports per-channel or unquantized weights"
         )
@@ -1655,7 +1654,10 @@ class _QKVGParallelLinear(QKVParallelLinear):
         loaded_shard_id: int | None = None,
     ) -> None:
         self.validate_shard_id(loaded_shard_id, param)
-        assert loaded_shard_id in self.shard_ids
+        assert isinstance(loaded_shard_id, int) and loaded_shard_id in self.shard_ids
+        assert not isinstance(param, PerTensorScaleParameter), (
+            "_QKVGParallelLinear only supports per-channel or unquantized weights"
+        )
         output_dim = getattr(param, "output_dim", None)
         assert output_dim is not None, (
             "_QKVGParallelLinear requires output_dim on sharded parameters"
@@ -1675,6 +1677,24 @@ class _QKVGParallelLinear(QKVParallelLinear):
         assert param_data.shape == loaded_slice.shape
         param_data.copy_(loaded_slice)
 
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[str]:
+        for name, loaded_weight in weights:
+            shard_id = getattr(loaded_weight, "shard_id", None)
+            self.validate_shard_id(shard_id)
+            param: Any
+            if "." in name:
+                submodule, _, attr = name.rpartition(".")
+                param = getattr(self.get_submodule(submodule), attr, self)
+            else:
+                param = getattr(self, name, self)
+            if param is None and name == "bias":
+                continue
+            weight_loader = getattr(param, "weight_loader", self.weight_loader)
+            weight_loader(param, loaded_weight, shard_id)
+            yield name
+
 
 def _is_compressed_tensors_fp8_dynamic(
     quant: QuantizationConfig,
@@ -1683,12 +1703,31 @@ def _is_compressed_tensors_fp8_dynamic(
 ) -> bool:
     """Return True if all Q/K/V/gate projections use per-channel W8 + dynamic
     per-token A8 FP8 with no transforms, output quantization, or exclusions."""
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors,
+    )
+
+    if not isinstance(quant, compressed_tensors.CompressedTensorsConfig):
+        return False
     if getattr(quant, "transform_config", None) is not None:
         return False
-    probe = nn.Linear(1, 1, bias=False, device="meta")
-    names = (*_QKVG_PROJS, "gate_proj", "qkv_proj")
+    # Resolve against the actual unpacked and packed projection classes so
+    # class-targeted config groups (e.g. `ColumnParallelLinear`) are matched
+    # identically to layer construction.
+    qkv_probe = QKVParallelLinear.__new__(QKVParallelLinear)
+    gate_probe = ColumnParallelLinear.__new__(ColumnParallelLinear)
+    packed_probe = _QKVGParallelLinear.__new__(_QKVGParallelLinear)
+    probes = (
+        ("q_proj", qkv_probe),
+        ("k_proj", qkv_probe),
+        ("v_proj", qkv_probe),
+        ("output_gate_proj", gate_probe),
+        ("gate_proj", gate_probe),
+        ("qkv_proj", qkv_probe),
+        ("qkv_proj", packed_probe),
+    )
     for i in range(num_layers):
-        for name in names:
+        for name, probe in probes:
             layer_name = f"{prefix}.layers.{i}.self_attn.{name}"
             scheme = quant.get_scheme_dict(probe, layer_name)
             if not scheme or scheme.get("output_activations") is not None:
@@ -1796,10 +1835,7 @@ class MuseGlimmerAttention(nn.Module):
         self.scale_query_by = config.qk_scale_factor
 
         if pack_output_gate:
-            if (
-                quant_config is not None
-                and quant_config.get_name() == "modelopt_mixed"
-            ):
+            if quant_config is not None and quant_config.get_name() == "modelopt_mixed":
                 self.qkv_proj = MergedColumnParallelLinear(
                     self.hidden_size,
                     [self.q_size, self.kv_size, self.kv_size, self.q_size],
