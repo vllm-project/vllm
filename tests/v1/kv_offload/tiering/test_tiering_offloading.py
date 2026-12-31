@@ -779,10 +779,13 @@ def test_recommit_stops_only_if_first_key_is_missing(recording_tiers, on_disk):
 def test_commit_checks_eviction_only_for_unpinned_hits(recording_tiers):
     manager, primary, first, _, _ = recording_tiers
     pinned, resident, remote = to_keys(range(3))
+    other = ReqContext(req_id="other")
     manager.on_new_request(_CTX)
+    manager.on_new_request(other)
     assert primary.prepare_write([pinned, resident], {}, _CTX)
     primary.complete_write([pinned, resident], {}, _CTX, success=True)
     assert manager.commit_hits([pinned], [16], _CTX) is not None
+    assert manager.commit_hits([pinned, resident], [16, 32], other) is not None
     first.answers[remote] = LookupResult.HIT
 
     plan = manager.commit_hits([pinned, resident, remote], [16, 32, 48], _CTX)
@@ -3215,6 +3218,18 @@ class TestTieringOffloadingManager:
         assert not self._promotes(keys)
         assert self._promotes(keys[:2])
 
+    def test_commit_skips_resident_scan_when_both_plans_fit(self, manager_setup):
+        resident, first, second = to_keys([1, 2, 3])
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+        self._write_primary([resident])
+        self.secondary_tier1.chunks.update({first: True, second: True})
+        assert self.manager.commit_hits([resident, first], [16, 32], _CTX) is not None
+        with patch.object(self.primary_tier, "is_evictable") as check:
+            self._commit_promotion([second], other)
+            check.assert_not_called()
+
     def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
         """A promoting commit needs room for its evictable residents too, since
         its slot claim pins them before it allocates."""
@@ -3784,12 +3799,8 @@ class TestTieringOffloadingManager:
         assert (
             self.manager.commit_hits(plan_a, positions_for(plan_a), ctx_a) is not None
         )
-        count_residents = MagicMock(
-            wraps=self.manager._count_pending_evictable_residents
-        )
-        monkeypatch.setattr(
-            self.manager, "_count_pending_evictable_residents", count_residents
-        )
+        count_residents = MagicMock(wraps=self.manager._pending_resident_bound)
+        monkeypatch.setattr(self.manager, "_pending_resident_bound", count_residents)
 
         claim = self.manager._claim([first, second], {}, ctx_b, 0, kind=JobKind.SERVE)
 
