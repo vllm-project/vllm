@@ -78,8 +78,9 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Require decode_tp_rank in PUSH_REG when multiple D ranks share a P rank
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)

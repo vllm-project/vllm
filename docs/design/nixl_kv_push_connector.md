@@ -53,9 +53,9 @@ sequenceDiagram
 
     note over PWriter: P writer matches and WRITEs
     PWriter->>PWriter: get_new_notifs returns PUSH_REG, route via _handle_push_reg_notif
-    alt PUSH_REG and finished blocks both present
+    alt All target ranks registered and finished blocks present
         PWriter->>PWriter: pop matching pair, fire WRITE
-    else only one side present
+    else Waiting for ranks or finished blocks
         PWriter->>PWriter: stash and wait, self-poll only when blocks unmatched
     end
     PWriter->>PWriter: _ensure_handshake to D (async; defer WRITE)
@@ -140,7 +140,7 @@ self-polling.
 
 | Table                          | Owner            | Holds                                                                  |
 |--------------------------------|------------------|------------------------------------------------------------------------|
-| `_pending_d_registrations`     | writer           | D registrations received from a remote D, waiting for P's blocks       |
+| `_pending_d_registrations`     | writer           | D block locations and ranks still to register for each transfer        |
 | `_push_finished_blocks`        | writer           | P blocks staged by the scheduler, waiting for a remote D registration  |
 
 Either side can arrive first. The writer matches in both directions:
@@ -152,6 +152,13 @@ Request ids can't serve as the key: the router may forward the caller's
 ``X-Request-Id`` to P and D, which repeats on a client retry.
 A request without a ``transfer_id`` skips the KV transfer: P frees its
 blocks right away while D prefills locally.
+
+When D has more TP ranks than P, each P rank waits for a registration
+from every D rank in its handshake group before submitting any WRITE.
+For example, at P TP1 and D TP2, both D ranks must register even though
+they report the same logical block IDs. A repeated notification from one
+rank cannot mark the other rank ready. The writer releases partial
+registrations when it evicts the corresponding finished blocks.
 
 ## Wire format
 
@@ -171,6 +178,7 @@ Fields in the dict:
 | ``decode_host``      | D      | D's NIXL side-channel host                                             |
 | ``decode_port``      | D      | D's NIXL side-channel port                                             |
 | ``decode_tp_size``   | D      | D's tensor-parallel size                                               |
+| ``decode_tp_rank``   | D      | TP rank of the D worker sending this registration                      |
 | ``local_block_ids``  | D      | per-group lists of D's *logical* block ids (preallocated)              |
 | ``remote_engine_id`` | D      | P's engine id (for the existing P-side handshake)                      |
 | ``remote_host``      | D      | P's NIXL side-channel host                                             |

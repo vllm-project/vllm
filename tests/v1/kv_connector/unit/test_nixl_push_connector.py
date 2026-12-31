@@ -428,7 +428,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
     writes: list[str]
 
     @classmethod
-    def fresh(cls) -> Self:
+    def fresh(cls, *, tp_rank: int = 0, tp_size: int = 1, dcp_size: int = 1) -> Self:
         w = object.__new__(cls)
 
         # Push-specific state managed by NixlPushConnectorWorker.
@@ -475,15 +475,25 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._push_senders = defaultdict(dict)
         w._expired_send_reqs = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
-        w.tp_rank = 0
+        w.tp_rank = tp_rank
         w.pcp_rank = 0
-        w.dcp_size = 1
         w.pcp_dcp_sharded = False
         w._replicated_pcp_done_sending = set()
-        w.world_size = 1
+        w.world_size = tp_size
         w.pp_size = 1
-        w.dcp_size = 1
+        w.dcp_size = dcp_size
         w.engine_id = "test-decode-engine"
+        w.transfer_topo = TransferTopology(
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            dcp_size=dcp_size,
+            block_size=16,
+            engine_id=w.engine_id,
+            is_mla=False,
+            is_mamba=False,
+            total_num_kv_heads=8,
+            attn_backends=[],
+        )
         w._remote_agents = {}
         w._failed_remote_engines = set()
         w._disconnected_remote_engines = set()
@@ -580,6 +590,7 @@ class TestPushWriterRegSend:
             assert notif.startswith(PUSH_REG_NOTIF_PREFIX)
             # (Tuples decode back as lists, so compare identity fields.)
             decoded = msgspec.msgpack.decode(notif[len(PUSH_REG_NOTIF_PREFIX) :])
+            assert decoded["decode_tp_rank"] == w.tp_rank
             assert decoded["request_id"] == "req-1"
             assert decoded["decode_engine_id"] == rd["decode_engine_id"]
             assert decoded["remote_engine_id"] == rd["remote_engine_id"]
@@ -636,6 +647,35 @@ class TestPushWriterRegSend:
 
 
 class TestPushWriterMatching:
+    @pytest.mark.parametrize("finish_after", [0, 1, 2])
+    @pytest.mark.parametrize("dcp_size,first_rank", [(1, 2), (2, 1)])
+    def test_push_waits_for_all_target_ranks(self, finish_after, dcp_size, first_rank):
+        """P rank 1 must not write until both of its TP4 destinations are ready."""
+        w = _StubWriterWorker.fresh(tp_rank=1, tp_size=2, dcp_size=dcp_size)
+        reg = _registration_data("req-D", decode_tp_size=4, remote_tp_size=2)
+        blocks = ([1, 2, 3],)
+
+        def register(rank):
+            payload = msgspec.msgpack.encode({**reg, "decode_tp_rank": rank})
+            w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + payload)
+
+        if finish_after == 0:
+            w._handle_finished_blocks("req-P", blocks, "xfer-0")
+        register(first_rank)
+        if finish_after == 1:
+            w._handle_finished_blocks("req-P", blocks, "xfer-0")
+        register(first_rank)
+        register(0)  # Belongs to the other P rank.
+        assert not w.start_push_calls
+        register(3)
+        if finish_after == 2:
+            assert not w.start_push_calls
+            w._handle_finished_blocks("req-P", blocks, "xfer-0")
+
+        assert [(rid, ids) for rid, ids, _ in w.start_push_calls] == [("req-P", blocks)]
+        assert not w._pending_d_registrations
+        assert not w._push_finished_blocks
+
     def test_handle_push_reg_matches_existing_finished_blocks(self):
         """PUSH_REG arrives second (P finished first): match + fire."""
         w = _StubWriterWorker.fresh()
