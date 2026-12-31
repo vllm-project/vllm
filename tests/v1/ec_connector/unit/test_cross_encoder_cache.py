@@ -935,10 +935,11 @@ def test_readiness_and_shutdown_do_not_block_p2p_completion(backend, monkeypatch
 
 
 @pytest.fixture
-def store_admission_scheduler(monkeypatch):
+def store_admission_scheduler(monkeypatch, request):
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler
     from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 
+    image_limit = getattr(request, "param", 1)
     monkeypatch.setattr(scheduler, "ensure_mooncake_available", lambda: None)
 
     class ExistingStore(MemoryStore):
@@ -951,9 +952,15 @@ def store_admission_scheduler(monkeypatch):
         lambda: store_client.MooncakeEmbeddingStoreClient(ExistingStore()),
     )
     config = create_ec_vllm_config(
-        ec_role="ec_producer", dtype=torch.float32, encoder_output_widths={"image": 2}
+        ec_role="ec_producer",
+        dtype=torch.float32,
+        encoder_output_widths={"image": 2} if image_limit else {},
     )
-    config.model_config.multimodal_config = None
+    config.model_config.multimodal_config = (
+        MultiModalConfig(limit_per_prompt={"image": image_limit})
+        if image_limit == 0
+        else None
+    )
     config.lora_config = None
     config.ec_transfer_config.ec_connector_extra_config.update(
         cross_encoder_cache=True,
@@ -967,6 +974,22 @@ def store_admission_scheduler(monkeypatch):
         yield instance, manager
     finally:
         instance.shutdown()
+
+
+@pytest.mark.parametrize("store_admission_scheduler", [0], indirect=True)
+def test_store_skips_embedding_only_images(store_admission_scheduler):
+    """Images limited to 0 items have no measured width and are never loaded."""
+    from tests.v1.core.utils import create_requests
+
+    scheduler, manager = store_admission_scheduler
+    (request,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=2)]],
+    )
+    assert scheduler.prepare_encoder_inputs(request, [0])
+    assert not scheduler.build_connector_meta(SchedulerOutput.make_empty()).store_loads
+    assert manager.num_free_slots == manager.cache_size
 
 
 def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
