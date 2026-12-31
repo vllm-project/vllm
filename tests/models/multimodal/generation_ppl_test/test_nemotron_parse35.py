@@ -14,7 +14,7 @@ CHAT_TEMPLATE = (
     "{% for message in messages %}"
     "{% if message['role'] == 'user' %}"
     "{{ message['content'] | replace('<pad>\\n', '<pad>" + TASK_PROMPT + "') }}"
-    "{% else %}\n{{ message['content'] }}{% endif %}"
+    "{% else +%}\n{{ message['content'] }}{% endif %}"
     "{% endfor %}"
 )
 MODEL_INFO = GenerateModelInfo(

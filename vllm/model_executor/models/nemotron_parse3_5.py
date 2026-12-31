@@ -494,6 +494,7 @@ def _build_uint8_patches(
     image_processor: Any,
     images: Sequence[Image.Image],
     patch_size: int,
+    content_hw: Sequence[int] | None = None,
 ) -> BatchFeature:
     """Build packed NaViT patches before the processor's `ToTensor` rescale."""
     resize = image_processor._resize_with_aspect_ratio
@@ -503,12 +504,24 @@ def _build_uint8_patches(
     packed_pages = []
     image_sizes = []
     content_sizes = []
+    if content_hw is not None and (len(images) != 1 or len(content_hw) != 2):
+        raise ValueError("captured input requires one image and [height, width]")
     for image in images:
-        array = resize(np.asarray(image.convert("RGB")))
-        content_sizes.append([int(array.shape[0]), int(array.shape[1])])
-        array = pad(array)
-        if transform is not None:
-            array = transform(image=array)["image"]
+        array = np.asarray(image.convert("RGB"))
+        if content_hw is None:
+            array = resize(array)
+            content_sizes.append([int(array.shape[0]), int(array.shape[1])])
+            array = pad(array)
+            if transform is not None:
+                array = transform(image=array)["image"]
+        else:
+            height, width = array.shape[:2]
+            content_height, content_width = (int(value) for value in content_hw)
+            if list(content_hw) != [content_height, content_width] or not (
+                0 < content_height <= height and 0 < content_width <= width
+            ):
+                raise ValueError("invalid captured content dimensions")
+            content_sizes.append([content_height, content_width])
         array = np.asarray(array)
         if array.dtype != np.uint8 or array.ndim != 3 or array.shape[2] != 3:
             raise TypeError(
@@ -555,8 +568,15 @@ class RadioMBartPrefixMultiModalProcessor(
         if images and set(hf_data) == {"images"} and mm_config.mm_device_do_normalize:
             image_processor = self.info.get_hf_processor(**hf_kwargs).image_processor
             patch_size = self.info.get_hf_config().encoder.patch_size
+            merged_kwargs = self.info.ctx.get_merged_mm_kwargs(hf_kwargs)
+            image_kwargs = merged_kwargs.get("images_kwargs") or {}
+            content_hw = merged_kwargs.get("content_hw")
+            if isinstance(image_kwargs, Mapping):
+                content_hw = image_kwargs.get("content_hw", content_hw)
             try:
-                return _build_uint8_patches(image_processor, images, patch_size)
+                return _build_uint8_patches(
+                    image_processor, images, patch_size, content_hw
+                )
             except (AttributeError, TypeError) as exc:
                 raise RuntimeError(
                     f"{type(image_processor).__name__} does not expose the expected "
