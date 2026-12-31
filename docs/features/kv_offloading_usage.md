@@ -104,6 +104,17 @@ block, and the hash unit must be divisible by the DCP size.
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
 resolved by the core prefix cache.
 
+For hybrid full-attention and sliding-window models, a request can reach
+its first reusable block boundary during generation. With
+`offload_prompt_only: false`, `store_trigger: on_compute`, one block per
+chunk and `prefix_cache_retention_interval=0`, the connector also checks
+the last aligned decode boundary on a normal stop, length limit,
+repetition stop or abort. This includes stop strings detected by the
+output processor. The connector checks regular and sparse sliding windows
+even after a preemption and restart. It skips resumable streaming requests
+and DFlash windows. The connector does not pin GPU pages. It skips a
+window if any page is missing or has been reassigned.
+
 ## Single-Tier Setup (CPU Only)
 
 ```bash
@@ -517,12 +528,12 @@ Implement `CachePolicy` (`vllm/v1/kv_offload/cpu/policies/base.py`) in your own 
 }
 ```
 
-Custom policies must implement `insert(self, keys, chunks, positions, req_context)`.
-`positions` is a mapping from each key with a known position to its end-token
-position in the storing request (absent for stores without one, such as a
-promotion for another instance), so a policy can establish prefix ordering
-during insertion. Policies that do not use request-specific insertion ordering
-can accept and ignore `positions` and `req_context`.
+Custom policies must implement `insert(self, key, chunk, position, req_context)`.
+`position` is the key's end-token position in the storing request, or `None` when
+the store has none (for example, a promotion for another instance), so a policy can
+establish prefix ordering during insertion. Policies that do not use
+request-specific insertion ordering can accept and ignore `position` and
+`req_context`.
 
 Policies that override `on_request_access(self, keys, positions, req_context)`
 receive a mapping from each key with a known position to its end token.
