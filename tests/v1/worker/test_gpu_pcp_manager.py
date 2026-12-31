@@ -570,6 +570,11 @@ def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
         # DCP=1 sharded multi-token speculative decode remainder on rank 0 + prefill
         # (5 + 4 = 9 > (21 + 2 * 7) // 4 = 8 and > 21 // 4 = 5).
         (4, 1, 4, 21, 2, [5, 16], 1),
+        # DCP=1 high-concurrency sharded speculative decode stays tight (1516 vs 1514,
+        # not treating all 256 requests as replicated 16-token decodes -> 4608).
+        (8, 1, 15, 8192, 256, [1, 16] + [17] * 253 + [3874], 2),
+        # max_tokens // max_reqs < pcp_size leaves high PCP ranks with 0 dummy chunks.
+        (8, 1, 0, 32, 8, [17, 15], 0),
     ],
 )
 def test_profile_partition_locks_workspace_for_worst_case_local_batches(
@@ -585,9 +590,6 @@ def test_profile_partition_locks_workspace_for_worst_case_local_batches(
     """Profiled rank-local extent must cover variable-length and replicated peaks
     once WorkspaceManager is locked after graph capture."""
     monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
-    group = SimpleNamespace(rank_in_group=0, world_size=pcp_size)
-    monkeypatch.setattr(pcp_manager_module, "get_pcp_group", lambda: group)
-    monkeypatch.setattr(pcp_manager_module, "get_dcp_group", lambda: group)
     if not torch.accelerator.is_available():
         monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
 
@@ -607,47 +609,59 @@ def test_profile_partition_locks_workspace_for_worst_case_local_batches(
             num_speculative_tokens=num_spec_tokens,
             max_num_new_slots_for_drafting=0,
         )
-    manager = pcp_manager_module.maybe_build_pcp_manager(
-        cfg, torch.device("cpu"), supports_mm_inputs=False
-    )
-    assert manager is not None and manager.should_partition_profile(is_profile=True)
-
-    dummy = InputBatch.make_dummy(
-        num_reqs=max_reqs,
-        num_tokens=max_tokens,
-        input_buffers=InputBuffers(max_reqs, max_tokens, torch.device("cpu")),
-        is_padding=False,
-        is_prefill=True,
-    )
-    dummy.input_ids.copy_(torch.arange(1, max_tokens + 1, dtype=torch.int32))
-    profile_batch, _ = manager.prepare_inputs_for_capture_or_profile(
-        dummy, _profile_desc(dummy)
-    )
-
-    # Simulate MoE workspace sizing during profile_run, followed by lock_workspace().
-    bytes_per_local_token = 1536 * 1024  # 1.5 MiB/tok (1024 toks -> 1536.00 MB)
-    workspace = WorkspaceManager(torch.device("meta"))
-    workspace.get_simultaneous(
-        ((profile_batch.num_tokens_after_padding * bytes_per_local_token,), torch.uint8)
-    )
-    workspace.lock()
 
     query_lens = np.array(runtime_lens, dtype=np.int32)
     assert int(query_lens.sum()) <= max_tokens and len(query_lens) <= max_reqs
     is_prefilling = np.arange(len(query_lens)) >= num_decodes
-    runtime_local_tokens = manager.get_num_tokens_for_dispatch(
-        query_lens, is_prefilling
-    )
-    workspace.get_simultaneous(
-        ((runtime_local_tokens * bytes_per_local_token,), torch.uint8)
-    )
-    assert not profile_batch.is_padding.any()
-    assert (profile_batch.input_ids != 0).all()
-    manager.prepare_draft_prefill(dummy, dummy.input_ids)
-    assert manager.draft_prefill_batch is profile_batch
-    if profile_batch.num_tokens_after_padding > profile_batch.num_tokens:
-        tail = profile_batch.input_ids[profile_batch.num_tokens :]
-        assert torch.equal(tail, profile_batch.input_ids[: len(tail)])
+    bytes_per_local_token = 1536 * 1024  # 1.5 MiB/tok (1024 toks -> 1536.00 MB)
+
+    for pcp_rank in (0, pcp_size - 1):
+        group = SimpleNamespace(rank_in_group=pcp_rank, world_size=pcp_size)
+        monkeypatch.setattr(pcp_manager_module, "get_pcp_group", lambda g=group: g)
+        monkeypatch.setattr(pcp_manager_module, "get_dcp_group", lambda g=group: g)
+        manager = pcp_manager_module.maybe_build_pcp_manager(
+            cfg, torch.device("cpu"), supports_mm_inputs=False
+        )
+        assert manager is not None and manager.should_partition_profile(is_profile=True)
+
+        dummy = InputBatch.make_dummy(
+            num_reqs=max_reqs,
+            num_tokens=max_tokens,
+            input_buffers=InputBuffers(max_reqs, max_tokens, torch.device("cpu")),
+            is_padding=False,
+            is_prefill=True,
+        )
+        dummy.input_ids.copy_(torch.arange(1, max_tokens + 1, dtype=torch.int32))
+        profile_batch, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
+        if dcp_size == 1:
+            assert profile_batch.num_tokens_after_padding <= (
+                max_tokens // pcp_size + 2 * max_reqs + num_spec_tokens + 1
+            )
+
+        # Simulate MoE workspace sizing during profile_run, then lock_workspace().
+        workspace = WorkspaceManager(torch.device("meta"))
+        workspace.get_simultaneous(
+            (
+                (profile_batch.num_tokens_after_padding * bytes_per_local_token,),
+                torch.uint8,
+            )
+        )
+        workspace.lock()
+
+        runtime_local_tokens = manager.get_num_tokens_for_dispatch(
+            query_lens, is_prefilling
+        )
+        workspace.get_simultaneous(
+            ((runtime_local_tokens * bytes_per_local_token,), torch.uint8)
+        )
+        assert not profile_batch.is_padding.any()
+        assert (profile_batch.input_ids != 0).all()
+        assert len(set(profile_batch.input_ids.tolist())) > 1
+        manager.prepare_draft_prefill(dummy, dummy.input_ids)
+        assert manager.draft_prefill_batch is profile_batch
+        if profile_batch.num_tokens > 0:
+            tail = profile_batch.input_ids[profile_batch.num_tokens :]
+            assert torch.equal(tail, profile_batch.input_ids[: len(tail)])
 
 
 def test_block_table_rebind_updates_interleave():
@@ -1220,8 +1234,6 @@ def test_dspark_speculator_preserves_physical_pcp_topology(tmp_path, monkeypatch
         mask_token_id=127,
         **dims,
     ).save_pretrained(draft_path)
-    if not torch.accelerator.is_available():
-        monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     if not torch.cuda.is_available():
         monkeypatch.setattr("vllm.platforms.current_platform", CpuPlatform())
         monkeypatch.setattr(

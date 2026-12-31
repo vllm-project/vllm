@@ -292,7 +292,8 @@ class PCPManager:
         #   padded_gather_idx:  [0, 1, 6, 0, 2, 3, 4, 5]
         # Therefore global = gathered[hidden_restore_idx] and
         # padded_gathered = global[padded_gather_idx].
-        hidden_restore_idx = np.empty(int(query_start_loc_np[-1]), dtype=np.int64)
+        num_global_tokens = int(query_start_loc_np[-1])
+        hidden_restore_idx = np.empty(num_global_tokens, dtype=np.int64)
         if padded_num_tokens is None:
             padded_num_tokens = max(per_rank_num_tokens)
         elif padded_num_tokens < max(per_rank_num_tokens):
@@ -306,9 +307,14 @@ class PCPManager:
         for rank, segments in enumerate(segments_by_rank):
             start = rank * padded_num_tokens
             token_ids = segment_token_ids(segments, query_start_loc_np)
-            if route_padding and len(token_ids) > 0:
+            if route_padding and num_global_tokens > 0:
+                source_ids = (
+                    token_ids
+                    if len(token_ids) > 0
+                    else np.arange(num_global_tokens, dtype=np.int64)
+                )
                 padded_gather_idx[start : start + padded_num_tokens] = np.resize(
-                    token_ids, padded_num_tokens
+                    source_ids, padded_num_tokens
                 )
             else:
                 padded_gather_idx[start : start + len(token_ids)] = token_ids
@@ -344,12 +350,20 @@ class PCPManager:
     def get_profile_num_tokens(self, num_tokens: int, num_reqs: int) -> int:
         """Return the worst-case rank-local token count for `(num_tokens, num_reqs)`."""
         pcp_size = self.pcp_world_size
-        overhead = max(2 * pcp_size - 1, (pcp_size - 1) * self.max_decode_query_len)
+        num_reqs = min(num_tokens, num_reqs)
+        decode_overhead = (pcp_size - 1) * self.max_decode_query_len
+        per_req_decode = (
+            self.max_decode_query_len - 1
+            if self.shard_decode_requests
+            else decode_overhead
+        )
+        overhead = max(2 * pcp_size - 1, per_req_decode)
         if self.dcp_world_size > 1:
             overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
+        extra = max(0, decode_overhead - overhead) if num_reqs > 0 else 0
         return min(
             num_tokens,
-            (num_tokens + min(num_tokens, num_reqs) * overhead) // pcp_size,
+            (num_tokens + num_reqs * overhead + extra) // pcp_size,
         )
 
     @staticmethod
@@ -533,11 +547,15 @@ class PCPManager:
                 is_padding, 0
             )
         if self._moe_is_padding is not None:
-            rows = np.arange(num_local_tokens_padded)
-            gathered = rows >= np.array(per_rank_num_tokens)[:, None]
-            is_padding = async_tensor_h2d(
-                gathered.ravel(), out=self._moe_is_padding[: gathered.size]
-            )
+            if route_padding:
+                size = self.pcp_world_size * num_local_tokens_padded
+                is_padding = self._moe_is_padding[:size].fill_(False)
+            else:
+                rows = np.arange(num_local_tokens_padded)
+                gathered = rows >= np.array(per_rank_num_tokens)[:, None]
+                is_padding = async_tensor_h2d(
+                    gathered.ravel(), out=self._moe_is_padding[: gathered.size]
+                )
 
         local_prefill_len_np = global_batch.prefill_len_np[
             local_to_global_batch_req_idx_np
@@ -633,7 +651,6 @@ class PCPManager:
         come from `get_dummy_slot_mappings`, which covers every PCP rank's rows.
         """
         if input_batch.has_prefill:
-            assert batch_desc is not None
             input_batch = self._partition_batch(
                 input_batch,
                 padded_num_tokens=self.get_profile_num_tokens(
