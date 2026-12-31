@@ -109,9 +109,10 @@ validation (CUDA platform, non-causal anchor-first checkpoint with
 `sample_from_anchor: true`, positive `dspark_block_size`, and `PCP == DCP == 1`)
 always runs when the option is enabled; once validated, masking is a runtime
 no-op when `num_speculative_tokens <= B`. Currently validated on CUDA with
-`DeepseekV4FlashMLAAttention`; other DeepSeek-V4/V4.1 backends (FlashInfer
-TRTLLM, SM120, SM100 MegaAttn, SM80 Ampere), PCP/DCP > 1, and non-anchor-first
-(`sample_from_anchor != True`) checkpoints are rejected.
+`DeepseekV4FlashMLAAttention`; other DeepSeek-V4/V4.1 attention classes
+(FlashInfer MLA/SM120 and SM100 MegaAttn), PCP/DCP > 1, and non-anchor-first
+(`sample_from_anchor != True`) checkpoints are rejected (hardware FlashMLA
+availability is enforced separately by the FlashMLA backend).
 
 ## Custom Speculators (Experimental)
 

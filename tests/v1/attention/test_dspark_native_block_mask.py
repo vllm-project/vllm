@@ -236,7 +236,6 @@ def test_native_block_mask_backend_whitelist():
 
     cap = current_platform.get_device_capability()
     is_sm12 = cap is not None and cap.major == 12
-    is_sm80 = cap == (8, 0)
     expected_v4_fi = (
         v4_model.DeepseekV4FlashInferSM120Attention
         if is_sm12
@@ -261,47 +260,39 @@ def test_native_block_mask_backend_whitelist():
         is expected_v4_fi
     )
 
-    if is_sm80:
-        # SM80 DSv4.1 rejects explicit backend choices before whitelist checks,
-        # and rejects the Ampere default kernel when native block masking is active.
-        with pytest.raises(NotImplementedError):
-            v41_model._select_dsv4_attn_cls(
-                _cfg(AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41, True, True)
-            )
-        with pytest.raises(ValueError, match="DeepseekV4FlashMLAAttention"):
-            v41_model._select_dsv4_attn_cls(_cfg(None, True, True))
-    else:
-        with pytest.raises(ValueError, match="DeepseekV4FlashMLAAttention"):
-            v41_model._select_dsv4_attn_cls(
-                _cfg(AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41, True, True)
-            )
-        assert (
-            v41_model._select_dsv4_attn_cls(
-                _cfg(AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41, True, False)
-            )
-            is expected_v41_fi
+    with pytest.raises(ValueError, match="DeepseekV4FlashMLAAttention"):
+        v41_model._select_dsv4_attn_cls(
+            _cfg(AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41, True, True)
         )
-
-        # Explicit MegaAttn rejected when active; LoRA fallback to FlashMLA admitted.
-        with pytest.raises(ValueError, match="DeepseekV4FlashMLAAttention"):
-            v41_model._select_dsv4_attn_cls(
-                _cfg(AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41, True, True)
-            )
-        assert (
-            v41_model._select_dsv4_attn_cls(
-                _cfg(
-                    AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41,
-                    True,
-                    True,
-                    enable_lora=True,
-                )
-            )
-            is v41_model.DeepseekV4FlashMLAAttention
+    assert (
+        v41_model._select_dsv4_attn_cls(
+            _cfg(AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41, True, False)
         )
+        is expected_v41_fi
+    )
 
-    # Default backend selection on Hopper/SM90 admits FlashMLA; SM120 defaults
-    # to FlashInfer and fails fast when native block masking is active.
-    if cap == (9, 0):
+    # Explicit MegaAttn rejected when active; LoRA fallback to FlashMLA admitted.
+    with pytest.raises(ValueError, match="DeepseekV4FlashMLAAttention"):
+        v41_model._select_dsv4_attn_cls(
+            _cfg(AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41, True, True)
+        )
+    assert (
+        v41_model._select_dsv4_attn_cls(
+            _cfg(
+                AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41,
+                True,
+                True,
+                enable_lora=True,
+            )
+        )
+        is v41_model.DeepseekV4FlashMLAAttention
+    )
+
+    # Default class selection on SM80/SM90 resolves to FlashMLA (hardware
+    # FlashMLA availability is checked separately by the FlashMLA backend);
+    # SM120 defaults to FlashInfer and fails fast when native block masking
+    # is active.
+    if cap in ((8, 0), (9, 0)):
         assert (
             v4_model._select_dsv4_attn_cls(_cfg(None, True, True))
             is v4_model.DeepseekV4FlashMLAAttention
