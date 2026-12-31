@@ -1197,7 +1197,8 @@ def test_sparse_attn_prefill_ragged_aiter_opus(monkeypatch, with_sink: bool) -> 
         if with_sink
         else None
     )
-    output = torch.empty_like(q)
+    # NaN, so that a row the kernel does not write fails the test.
+    output = torch.full_like(q, float("nan"))
     scale = HEAD_DIM**-0.5
 
     assert mod._rocm_sparse_attn_prefill_ragged_aiter_opus(
@@ -1212,6 +1213,7 @@ def test_sparse_attn_prefill_ragged_aiter_opus(monkeypatch, with_sink: bool) -> 
     expected = _ref_sparse_prefill_ragged(q, kv, rows, scale, attn_sink)
 
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
+    assert torch.count_nonzero(output[3]) == 0
 
 
 @torch.inference_mode()
