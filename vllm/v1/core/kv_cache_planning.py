@@ -10,7 +10,9 @@ from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.config.cache import _layout_from_name
 from vllm.logger import init_logger
 from vllm.utils.collection_utils import chunk_list
 from vllm.utils.math_utils import cdiv, round_up
@@ -27,6 +29,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -1506,6 +1509,73 @@ def get_global_kv_cache_groups(
     return get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
 
 
+def _prefer_packed_dflash_layout(
+    vllm_config: VllmConfig,
+    layers: Sequence[KVCacheLayerConfig],
+    candidates: list[KVCacheLayout],
+    page_sizes: set[int],
+) -> None:
+    """Avoid padding every NVFP4 page to a large windowed DFlash page."""
+    speculative = vllm_config.speculative_config
+    if speculative is None or speculative.method != "dflash":
+        return
+
+    cache = vllm_config.cache_config
+    packed = next((m for m in candidates if m.is_block_outermost), None)
+    if (
+        packed is None
+        or cache.sliding_window_cache_dtype != "fp8"
+        or vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+    ):
+        return
+
+    # Integer ratios can be handled by scaling the target block size instead.
+    target_page, draft_page = sorted(page_sizes)
+    if draft_page < 2 * target_page or draft_page % target_page == 0:
+        return
+    has_nvfp4 = False
+    for layer in layers:
+        spec = layer.spec
+        # Packing keeps the original block sizes and cannot split dense pages.
+        if (
+            not isinstance(spec, AttentionSpec)
+            or spec.get_block_stride_alignment() != 1
+            or (cache.prefix_match_unit and spec.block_size % cache.prefix_match_unit)
+        ):
+            return
+        if layer.is_draft:
+            if not issubclass(layer.manager_cls, DFlashSlidingWindowManager):
+                return
+        elif spec.page_size_bytes != target_page:
+            return
+        else:
+            has_nvfp4 |= (
+                spec.kv_quant_mode.is_nvfp4
+                and spec.unpadded_page_size_bytes == target_page
+            )
+    if not has_nvfp4:
+        return
+
+    # Prefer the first supported packed layout without excluding alternatives
+    # requested by a user or connector.
+    if (requested := envs.VLLM_KV_CACHE_LAYOUT) is None:
+        candidates.remove(packed)
+        candidates.insert(0, packed)
+        return
+
+    layout = _layout_from_name(requested)
+    if layout in candidates and layout.is_layer_compact:
+        logger.warning_once(
+            "VLLM_KV_CACHE_LAYOUT=%s pads NVFP4 pages from %d to %d bytes "
+            "(%.2fx) with DFlash. Use %s to avoid this padding.",
+            requested,
+            target_page,
+            draft_page,
+            draft_page / target_page,
+            packed.name,
+        )
+
+
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
     """Default grouping and placement, backed by the module-level functions here.
 
@@ -1577,6 +1647,11 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
                     "DCP with a replicated draft and mixed KV page sizes requires "
                     f"a block-outer KV cache layout; candidates: {supported_names}."
                 )
+
+        if len(page_sizes) == 2:
+            _prefer_packed_dflash_layout(
+                vllm_config, view_configs, filtered, page_sizes
+            )
 
         return filtered
 
