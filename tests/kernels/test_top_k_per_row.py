@@ -3532,6 +3532,33 @@ def _canonical_topk_reference(logits, row_starts, row_ends, topk):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA top-k kernels")
+def test_prefill_topk_canonicalization_drops_out_of_range_indices() -> None:
+    """An index outside its row (stale shared memory from top-k on NaN scores)
+    must not be read: the canonical pass drops it and, as the key it replaced
+    lies above the k-th score, still returns the exact top-k."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.indexer_topk import _canonicalize_topk_rows
+
+    set_random_seed(0)
+    topk, rows, width = 512, 2, 4096
+    logits = torch.randn(rows, width, device="cuda")
+    row_starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    row_ends = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+    indices = torch.empty(rows, topk, dtype=torch.int32, device="cuda")
+    ops.top_k_per_row_prefill(
+        logits, row_starts, row_ends, indices, rows, width, 1, topk
+    )
+    for row, bad_index in enumerate([width, 2**30]):
+        best = logits[row].argmax().to(torch.int32)
+        indices[row, (indices[row] == best).nonzero()[0]] = bad_index
+
+    _canonicalize_topk_rows(logits, None, row_ends, indices, topk)
+
+    expected = _canonical_topk_reference(logits, row_starts, row_ends, topk)
+    torch.testing.assert_close(indices.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA top-k kernels")
 def test_prefill_topk_is_deterministic_and_sorted() -> None:
     """Prefill top-k rows hold the same keys in ascending order on every run,
     tied keys at the k-th score lowest index first: a tied row would
