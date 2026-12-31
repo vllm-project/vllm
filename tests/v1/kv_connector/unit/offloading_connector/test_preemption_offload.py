@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
-
 import pytest
 import torch
 
@@ -1382,13 +1380,9 @@ def test_preemption_unsupported_split_falls_back_to_whole_job(
     """When dst_spec does not implement SupportsChunkSelection, one whole job
     is emitted and fenced on conflict."""
 
-    @dataclass
-    class _OpaqueSpec(LoadStoreSpec):
-        pass
-
     class _OpaqueSpecCPUManager(CPUOffloadingManager):
         def _get_load_store_spec(self, keys, chunks):
-            return _OpaqueSpec()
+            return LoadStoreSpec()
 
     manager = _OpaqueSpecCPUManager(num_chunks=16)
     _, _, req1_blocks, out_fb = _setup_two_req_preemption(

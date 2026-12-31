@@ -50,7 +50,10 @@ from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManag
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-pytestmark = pytest.mark.skip_global_cleanup
+pytestmark = [
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.usefixtures("manager_calls"),
+]
 
 BS = 4  # tokens per block, and per offloaded chunk
 MAX_STEPS = 40
@@ -213,7 +216,6 @@ def _engine(
         worker_region.cleanup()
 
 
-@pytest.mark.usefixtures("manager_calls")
 @pytest.mark.parametrize(
     "layout,prompt_chunks,expected_hit_tokens",
     [
@@ -238,7 +240,6 @@ def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
         assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
 
 
-@pytest.mark.usefixtures("manager_calls")
 @pytest.mark.parametrize("prompt_chunks", [16, 24])
 def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
     """Storing the prompt leaves part of it only on the secondary tier."""
@@ -248,7 +249,6 @@ def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
         assert _serve(scheduler, prompt_chunks) == CAPACITY_CHUNKS * BS
 
 
-@pytest.mark.usefixtures("manager_calls")
 def test_fs_tier_returns_the_stored_bytes_after_a_cache_reset(tmp_path):
     """The stored prompt cascades to disk, and once a reset has emptied the CPU
     tier, the same bytes are promoted back for the resent prompt."""

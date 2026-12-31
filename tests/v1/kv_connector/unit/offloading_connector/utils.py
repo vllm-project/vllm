@@ -161,12 +161,9 @@ def to_keys(int_hashes: Iterable[int]) -> list[OffloadKey]:
     return [to_key(i) for i in int_hashes]
 
 
-@dataclass(init=False, eq=False)
 class MockLoadStoreSpec(LoadStoreSpec):
-    offload_keys: list[OffloadKey]
-
     def __init__(self, offload_keys: Iterable[OffloadKey]):
-        self.offload_keys = list(offload_keys)
+        self.offload_keys: list[OffloadKey] = list(offload_keys)
 
     def select_chunks(self, indices: Sequence[int]) -> "MockLoadStoreSpec":
         return MockLoadStoreSpec([self.offload_keys[i] for i in indices])
