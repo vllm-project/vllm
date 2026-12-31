@@ -530,10 +530,11 @@ def _up_unit(
 
 
 @traced
-def combine(g, xch, state, inj, rrms, rows: int, eps: float):
+def combine(g, xch, state, inj, rrms, rows: int, eps: float, projected=None):
     """`state[b, s] = bf16(state + y[b] inj[b, s])` and its `rrms`, a wave a
-    (row, stream); `y` is the ranks' partials from the exchange `xch`,
-    added in rank order and rounded to bf16. A lane's pieces are disjoint, so
+    (row, stream). Read a completed TP1 projection directly when supplied.
+    Otherwise sum the ranks' partials from `xch` in rank order and round
+    to bf16. A lane's pieces are disjoint, so
     every piece's loads (the ranks' lines, then the state) are issued before
     the first piece's store, rather than a round trip a piece."""
     lpg = ex_.lines_per_group(rows)
@@ -542,20 +543,23 @@ def combine(g, xch, state, inj, rrms, rows: int, eps: float):
         b = unit // HC
         groups = [i32(i * 8) + g.lane // 8 for i in range(reps)]
         lines = [grp * lpg + b // ex_.TOKENS for grp in groups]
-        gates = ex_.wait_lines(g, xch, lines)
+        if const_expr(projected is None):
+            gates = ex_.wait_lines(g, xch, lines)
         scale = ld(inj, unit, fx.Float32, cm=CM_DEV)
         seg = g.lane % 8
         ats = [unit * HIDDEN + (i * 64 + g.lane) * 8 for i in range(reps)]
-        loaded = [
-            (
-                [
+        loaded = []
+        for i in range_constexpr(reps):
+            if const_expr(projected is None):
+                values = [
                     xch.get(src, groups[i], b, seg, gates[i * xch.tp + src])
                     for src in range(xch.tp)
-                ],
-                ld_i32x4(state, ats[i] // 2, CM_DEV),
-            )
-            for i in range(reps)
-        ]
+                ]
+            else:
+                # A preceding TP1 linear already wrote the full output.
+                at = b * HIDDEN + groups[i] * 64 + seg * 8
+                values = [unpack_bf16x8(ld_i32x4(projected, at // 2, CM_DEV))]
+            loaded.append((values, ld_i32x4(state, ats[i] // 2, CM_DEV)))
         sq = fx.Float32(0.0)
         for i in range_constexpr(reps):
             ys, xw = loaded[i]

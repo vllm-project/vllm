@@ -94,7 +94,15 @@ class Launcher:
     """Per-rank launch state and the launches of every layer of a step."""
 
     def __init__(
-        self, model, widths, tp: int, rank: int, group, dev, verify: bool = False
+        self,
+        model,
+        widths,
+        tp: int,
+        rank: int,
+        group,
+        dev,
+        verify: bool = False,
+        fp8: bool = False,
     ):
         from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import PeerBuffer
 
@@ -103,6 +111,7 @@ class Launcher:
         # MTP: every step a verify step, a GDN layer two launches (gdn_front,
         # gdn_back) around vLLM's GDN core
         self.verify = verify
+        self.fp8 = fp8
         # zeroed: the MoE's split-unit marks are compared against step tags
         self.scratch = torch.zeros(
             K.scratch_bytes(self.shard, widths), dtype=torch.uint8, device=dev
@@ -227,6 +236,13 @@ class Launcher:
             trace=self.traced,
             allreduce=allreduce_codec(self.tp, rows),
         )
+        if self.fp8:
+            # Both attention types use the mix-only front. The back consumes
+            # the projected [rows, hidden] BF16 tensor instead of a core.
+            return [
+                K.LayerBuild(kind="gdn_front", stats=stats, **common),
+                K.LayerBuild(kind="gdn_back", projected=True, **common),
+            ]
         if layer.layer_type == "linear_attention" and self.verify:
             out_shuffled = bool(mxfp4_shuffled(layer.linear_attn.out_proj))
             return [

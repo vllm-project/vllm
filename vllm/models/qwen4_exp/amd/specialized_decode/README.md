@@ -101,6 +101,21 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
   and vLLM copies the states to a new block's slot before the forward, so
   the kernels update one slot a request in place as without it.
 
+### FP8 attention with MTP3 on TP1
+
+For the Quark AttnFP8-PLEFP8 checkpoint, use three speculative tokens and
+keep the attention projections in FP8. All GDN and QSA projections must
+have transposed E4M3 weights with FP32 per-output scales and no bias.
+The expert and recurrent state requirements above still apply.
+
+In both layer types the mix-only front writes the attention input.
+vLLM runs the attention projections with the loaded quantization methods,
+including the output projection. The TP1 back reads its contiguous BF16
+result directly into the gated residual combine and runs the MLP half.
+Before the back launch, both paths check that the projection is contiguous
+BF16 with the same shape and device as the normalized mixture. The log line
+`TP1 MTP3 with stock FP8 projections` identifies this mode.
+
 ### Refusals
 
 Default-deny, in three stages, each reporting every reason in one error

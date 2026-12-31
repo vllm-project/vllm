@@ -97,8 +97,11 @@ class LayerBuild:
     gdn_eps: float = 1e-6
     trace: bool = False  # CTA 0 stamps the clock at every phase end (``phase_names``)
     allreduce: str = "bf16"  # the TP exchange's line codec (``exchange.CODECS``)
+    projected: bool = False  # TP1 back consumes a completed BF16 projection
 
     def __post_init__(self):
+        if self.projected and (self.tp != 1 or self.kind != "gdn_back"):
+            raise ValueError("Projected input requires a TP1 gdn_back launch")
         if self.kind not in KINDS:
             raise ValueError(f"layer kind {self.kind!r}")
         if self.allreduce not in ex_.CODECS:
@@ -179,7 +182,7 @@ def phase_names(key) -> list[str]:
             gdn_ = ["gdn+out+allreduce+combine"]  # one phase (tagged hand-offs)
         out += gdn_ + mlp
     if key.kind in BACKS:
-        out += ["out+allreduce+combine"] + mlp
+        out += ["combine" if key.projected else "out+allreduce+combine"] + mlp
     return out
 
 
@@ -598,7 +601,14 @@ def build(key: LayerBuild):
             mlp_half(back(out_w, source, sh.VALUE_DIM, pending, name, part, fold0))
         if const_expr(key.kind == "gdn_front"):
             mix("attn", ATTN, a_norm, a_di, a_up, scr.inj_a, down_w)
-        if const_expr(key.kind == "gdn_back"):
+        if const_expr(key.projected):
+            pre_down = ahead(hc.down_weights(m_di), hc.down_plan(S))
+            hc.combine(
+                g, exchange(ATTN), state, scr.inj_a, scr.rrms, S, key.hc_eps, attn
+            )
+            issued = end_phase("combine", lambda: hc.mix_issue(g, m_di, m_up, S))
+            mlp_half(issued if tiled.resident(S) else pre_down)
+        if const_expr(key.kind == "gdn_back" and not key.projected):
             pending = back(
                 tiled.Fp4Weights(
                     w_out, w_out_s, HIDDEN, sh.VALUE_DIM, key.out_shuffled

@@ -356,7 +356,7 @@ def test_fp4_shuffle_matches_aiter():
 EPS = 1e-6
 
 
-def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
+def _hc_kernel(rows, codec="bf16", combine=True, cold=False, projected=False):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int64
@@ -392,7 +392,7 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
         word: fx.Array[fx.Int32, 4, 16]
 
     @flyc.kernel(
-        name=f"t_hc_{rows}_{codec}_{int(combine)}_{int(cold)}",
+        name=f"t_hc_{rows}_{codec}_{int(combine)}_{int(cold)}_{int(projected)}",
         known_block_size=[THREADS, 1, 1],
     )
     def kern(
@@ -460,7 +460,11 @@ def _hc_kernel(rows, codec="bf16", combine=True, cold=False):
             hc.mix_reduce(g, part, down, inj, rows, True)
             grid_sync(g)
             hc.mix_up(g, up, sm.aux.ptr, down, w_up, x_out, rows, pre_up)
-        if fx.const_expr(combine):
+        if fx.const_expr(projected):
+            grid_sync(g)
+            xch = ex.Exchange([fx.Int64(mbox)], mbox, 0, 1, 1, fx.Int32(0), rows, codec)
+            hc.combine(g, xch, state, inj, rrms2, rows, EPS, y)
+        elif fx.const_expr(combine):
             grid_sync(g)
             # y through a one-rank exchange (a 64-column group a CTA), then the
             # combine
@@ -539,7 +543,66 @@ def test_gated_residual_resident(harness, rows, cold):
     _check_gated_residual(harness, rows, "bf16", True, cold)
 
 
-def _check_gated_residual(harness, rows, codec, combine, cold=False):
+@pytest.mark.parametrize("rows", [4, 8, 32])
+def test_projected_back(harness, rows):
+    """A completed TP1 projection feeds combine without a peer exchange."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
+
+    key = K.LayerBuild(kind="gdn_back", tokens=rows, tp=1, projected=True)
+    K.compile_only(key)
+    assert K.phase_names(key)[1] == "combine"
+    _check_gated_residual(harness, rows, "bf16", True, projected=True)
+
+
+@pytest.mark.parametrize("kind,tp", [("gdn_front", 1), ("gdn_back", 2)])
+def test_projected_back_rejects_invalid_launch(kind, tp):
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
+
+    with pytest.raises(ValueError, match="TP1 gdn_back"):
+        K.LayerBuild(kind=kind, tokens=4, tp=tp, projected=True)
+
+
+@pytest.mark.parametrize("rows", [4, 8])
+def test_fp8_verify_projection(rows):
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
+        check_fp8_projection,
+    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+    x = torch.empty(rows, L.HIDDEN, dtype=torch.bfloat16, device="cuda")
+    check_fp8_projection(torch.empty_like(x), x)
+    for invalid in (
+        x.float(),
+        x[:-1],
+        x.t().contiguous().t(),
+        torch.empty_like(x, device="cpu"),
+    ):
+        with pytest.raises(RuntimeError, match="contiguous BF16 attention projection"):
+            check_fp8_projection(invalid, x)
+
+
+def test_fp8_verify_guards():
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
+        _fp8_reasons,
+    )
+
+    # Quark stores a transposed view of [N, K] and one scale per output.
+    linear = torch.nn.Linear(96, 2560, bias=False)
+    w = torch.empty((96, 2560), dtype=torch.float8_e4m3fn).t()
+    linear.weight = torch.nn.Parameter(w, requires_grad=False)
+    assert _fp8_reasons("ba", linear, 96, 2560)
+    linear.register_buffer("weight_scale", torch.ones(96, 1))
+    assert not _fp8_reasons("ba", linear, 96, 2560)
+    for weight in (w.contiguous(), w.t(), w.bfloat16()):
+        linear.weight = torch.nn.Parameter(weight, requires_grad=False)
+        assert _fp8_reasons("ba", linear, 96, 2560)
+    linear.weight = torch.nn.Parameter(w, requires_grad=False)
+    for scale in (torch.ones(96, 1).half(), torch.ones(1, 1)):
+        linear.weight_scale = scale
+        assert _fp8_reasons("ba", linear, 96, 2560)
+
+
+def _check_gated_residual(harness, rows, codec, combine, cold=False, projected=False):
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
         DOWN_ROWS,
         HC,
@@ -570,7 +633,7 @@ def _check_gated_residual(harness, rows, codec, combine, cold=False):
     part = torch.zeros(words, device="cuda")
     down = torch.zeros(rows, 2 * LOWRANK, dtype=torch.bfloat16, device="cuda")
     harness.mbox_t.zero_()
-    _hc_kernel(rows, codec, combine, cold)(
+    _hc_kernel(rows, codec, combine, cold, projected)(
         d["state"].data_ptr(),
         d["norm_w"].data_ptr(),
         d["w_di"].data_ptr(),

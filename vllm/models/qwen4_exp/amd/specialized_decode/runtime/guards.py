@@ -96,7 +96,54 @@ def _compact(idx: list[int]) -> str:
     return ", ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in runs)
 
 
-def _layer_reasons(layer, sh) -> list[str]:
+def check_fp8_projection(projected: torch.Tensor, x: torch.Tensor) -> None:
+    """The TP1 back kernel reads a dense BF16 [rows, hidden] buffer."""
+    if (
+        projected.dtype != torch.bfloat16
+        or projected.shape != x.shape
+        or not projected.is_contiguous()
+        or projected.device != x.device
+    ):
+        raise RuntimeError(
+            "Expected a contiguous BF16 attention projection of shape "
+            f"{tuple(x.shape)} on {x.device}, got {projected.dtype} "
+            f"{tuple(projected.shape)} on {projected.device} "
+            f"with stride {projected.stride()}"
+        )
+
+
+def fp8_verify(model, tp: int, q: int) -> bool:
+    """Use stock FP8 linears around the TP1 specialized MTP3 blocks."""
+    return (
+        tp == 1
+        and q == 4
+        and any(
+            layer.layer_type == "linear_attention"
+            and layer.linear_attn.out_proj.weight.dtype == torch.float8_e4m3fn
+            for layer in model.layers
+        )
+    )
+
+
+def _fp8_reasons(name: str, linear, out_features: int, k: int) -> list[str]:
+    weight = linear.weight
+    scale = getattr(linear, "weight_scale", None)
+    if (
+        weight.dtype != torch.float8_e4m3fn
+        or tuple(weight.shape) != (k, out_features)
+        or not weight.t().is_contiguous()
+        or getattr(linear, "bias", None) is not None
+        or scale is None
+        or scale.dtype != torch.float32
+        or tuple(scale.shape) != (out_features, 1)
+        or scale.device != weight.device
+        or not scale.is_contiguous()
+    ):
+        return [f"{name} needs transposed FP8 weights and per-channel FP32 scales"]
+    return []
+
+
+def _layer_reasons(layer, sh, fp8: bool = False) -> list[str]:
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
     from vllm.models.qwen4_exp.amd.model import Qwen4ExpSparseMoeBlock
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
@@ -159,10 +206,14 @@ def _layer_reasons(layer, sh) -> list[str]:
         ):
             out.append("GDN layer variant")
         else:
-            out += _fp4_reasons("in_proj_qkvz", a.in_proj_qkvz, sh.QKVZ, L.HIDDEN)
-            out += _fp4_reasons("out_proj", a.out_proj, L.HIDDEN, sh.VALUE_DIM)
+            check = _fp8_reasons if fp8 else _fp4_reasons
+            out += check("in_proj_qkvz", a.in_proj_qkvz, sh.QKVZ, L.HIDDEN)
+            out += check("out_proj", a.out_proj, L.HIDDEN, sh.VALUE_DIM)
+            if fp8:
+                out += _fp8_reasons("in_proj_ba", a.in_proj_ba, sh.BA, L.HIDDEN)
+            else:
+                dense["in_proj_ba"] = a.in_proj_ba.weight
             dense |= {
-                "in_proj_ba": a.in_proj_ba.weight,
                 "conv1d": a.conv1d.weight,
                 "dt_bias": a.dt_bias,
                 "norm": a.norm.weight,
@@ -177,12 +228,18 @@ def _layer_reasons(layer, sh) -> list[str]:
             out.append(f"attention width {a.num_heads * a.head_dim}")
         elif not a.attn_output_gate or not a.use_fused_qsa_prepare:
             out.append("attention without the fused prepare and output gate")
-        dense["o_proj"] = a.o_proj.weight
+        if fp8:
+            out += _fp8_reasons("o_proj", a.o_proj, L.HIDDEN, sh.QSA_CORE)
+        else:
+            dense["o_proj"] = a.o_proj.weight
         # qsa_front projects x through both in place, [rows, HIDDEN] row-major
         for name, linear, rows in (
             ("qkv_proj", a.qkv_proj, sh.QKV),
             ("index_qk_proj", a.indexer.index_qk_proj, qsa.IX),
         ):
+            if fp8:
+                out += _fp8_reasons(name, linear, rows, L.HIDDEN)
+                continue
             w = linear.weight
             bias = getattr(linear, "bias", None) is not None
             if tuple(w.shape) != (rows, L.HIDDEN) or bias:
@@ -195,7 +252,7 @@ def _layer_reasons(layer, sh) -> list[str]:
     return out
 
 
-def model_reasons(model, tp: int) -> list[str]:
+def model_reasons(model, tp: int, q: int = 1) -> list[str]:
     """Every reason the kernels cannot serve the loaded `Qwen4ExpModel`."""
     if tp not in L.TPS:
         return [f"TP {tp}"]
@@ -212,9 +269,10 @@ def model_reasons(model, tp: int) -> list[str]:
     rips = {experts_rip(ly.mlp) for ly in model.layers if hasattr(ly.mlp, "experts")}
     if len(rips) > 1:
         reasons.append(f"experts padded differently by layer: {sorted(rips)}")
+    fp8 = fp8_verify(model, tp, q)
     by_reason: dict[str, list[int]] = {}
     for layer in model.layers:
-        for why in _layer_reasons(layer, sh):
+        for why in _layer_reasons(layer, sh, fp8):
             by_reason.setdefault(why, []).append(layer.layer_idx)
     reasons += [f"{why} (layers {_compact(idx)})" for why, idx in by_reason.items()]
     return reasons

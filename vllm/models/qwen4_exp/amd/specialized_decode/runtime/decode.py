@@ -48,6 +48,8 @@ from vllm.models.qwen4_exp.amd.specialized_decode.runtime import NAME, DecodeCon
 from vllm.models.qwen4_exp.amd.specialized_decode.runtime.guards import (
     FailStop,
     cache_reasons,
+    check_fp8_projection,
+    fp8_verify,
     model_reasons,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.runtime.layers import (
@@ -90,7 +92,14 @@ class SpecializedDecode:
 
     def __init__(self, model, config: DecodeConfig):
         tp = get_tp_group()
-        agree(model_reasons(model, tp.world_size), tp.cpu_group, "the loaded model")
+        agree(
+            model_reasons(model, tp.world_size, config.q),
+            tp.cpu_group,
+            "the loaded model",
+        )
+        fp8 = fp8_verify(model, tp.world_size, config.q)
+        if fp8:
+            logger.info("%s: TP1 MTP3 with stock FP8 projections", NAME)
         self.model, self.config = model, config
         self.gdn_prefix = next(
             ly.linear_attn.prefix
@@ -106,6 +115,7 @@ class SpecializedDecode:
             tp.cpu_group,
             dev,
             verify=config.q > 1,
+            fp8=fp8,
         )
         builds = sorted({k for s in config.widths for k in self._keys(s)}, key=repr)
         for key in builds:
@@ -242,7 +252,18 @@ class SpecializedDecode:
                 stats = True
             keys = la.keys(layer, rows, stats)
             dyn = {"state": state, "x": x}
-            if layer.layer_type == "linear_attention" and step.verify:
+            if la.fp8:
+                # The front emits the normalized mixture. Keep Quark's dynamic
+                # input quantization and scales in the original linear modules.
+                seq = la.launch(keys[0], i, seq, dyn)
+                if layer.layer_type == "linear_attention":
+                    gdn = layer.linear_attn
+                    projected, _ = gdn.out_proj(gdn_verify_core(gdn, x))
+                else:
+                    projected = layer.self_attn(positions, x)
+                check_fp8_projection(projected, x)
+                seq = la.launch(keys[1], i, seq, dyn | {"attn": projected})
+            elif layer.layer_type == "linear_attention" and step.verify:
                 seq = la.launch(keys[0], i, seq, dyn)
                 core = gdn_verify_core(layer.linear_attn, x)
                 seq = la.launch(keys[1], i, seq, dyn | {"attn": core})
