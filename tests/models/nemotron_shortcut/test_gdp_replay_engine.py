@@ -7,7 +7,8 @@ the second turn extends that conversation, so it hits the saved block and
 prefills from it. Then a new prompt generates one token, and a fourth request
 shares that prompt but its last tokens: it hits the first block, or with
 `--prefix-match-unit` the third prompt's checkpoint inside the second block.
-All four must decode as they do without prefix caching. Needs FlashInfer with
+Two further turns exercise a 96-token suffix edit after chunked prefill.
+All turns must decode as they do without prefix caching. Needs FlashInfer with
 `gdp_conv_replay_decode` on B200 / B300."""
 
 import random
@@ -34,6 +35,7 @@ pytestmark = pytest.mark.skipif(
 
 VOCAB = 32
 DECODE_TOKENS = 48
+PREFILL_BUDGET = 1024
 # The first turn's prompt ends this many tokens before a block boundary, so
 # its decode crosses it.
 MARGIN = 8
@@ -122,7 +124,7 @@ def _turns(
     prefix_match_unit: int | None = None,
     ssm_dtype: str = "auto",
 ):
-    """The four requests, greedy and one after the other (so each finds the
+    """The six requests, greedy and one after the other (so each finds the
     earlier ones' blocks cached), with their outputs, prompts and cached
     token counts, the Mamba block size, and the trackers' launches after
     start-up and after the requests. Without `prompts`, the first and third
@@ -141,6 +143,7 @@ def _turns(
         max_model_len=4096,
         block_size=None,  # type: ignore[arg-type]  # the hybrid model picks it
         enable_chunked_prefill=True,
+        max_num_batched_tokens=PREFILL_BUDGET,
         enable_prefix_caching=prefix_caching,
         prefix_match_unit=prefix_match_unit,
         use_replayssm=True,
@@ -170,15 +173,21 @@ def _turns(
                 return earlier[0] + list(outputs[0][0]) + tokens(16)
             if turn == 2:
                 return tokens(2 * block_size - MARGIN)
-            return earlier[2][:-DROPPED] + tokens(32)
+            if turn == 3:
+                return earlier[2][:-DROPPED] + tokens(32)
+            if turn == 4:
+                # GDP applies the edit lookback only on a resumed prefill.
+                pages = PREFILL_BUDGET // block_size + 2
+                return tokens(pages * block_size - MARGIN)
+            return earlier[4][:-96] + tokens(32)
 
         if prompts is None:
             prompts = [tokens(2 * block_size - MARGIN)]
         outputs, cached = [], []
-        for turn in range(4):
+        for turn in range(6):
             if turn == len(prompts):
                 prompts.append(next_prompt(turn, prompts))
-            max_tokens = 1 if turn == 2 else DECODE_TOKENS
+            max_tokens = 1 if turn in (2, 4) else DECODE_TOKENS
             (out,) = vllm.llm.generate(
                 [{"prompt_token_ids": prompts[turn]}], params(max_tokens)
             )
@@ -258,7 +267,7 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     assert dtype == expected_dtype
     assert set(names) == {"commit", "plan"} and not capture_failed, launches
     assert served == launches[0], launches
-    assert uncached == [0, 0, 0, 0]
+    assert uncached == [0] * len(prompts)
 
     check_logprobs_close(
         outputs_0_lst=baseline,
@@ -271,4 +280,12 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     # The fourth request hits the first block, or, hashed finer, the third
     # prompt's checkpoint inside the second.
     shared = len(prompts[2]) - MARGIN if prefix_match_unit else block_size
-    assert cached[2:] == [0, shared], (cached, block_size)
+    assert cached[2:4] == [0, shared], (cached, block_size)
+    # A resumed prefill saves an earlier checkpoint, up to 128 tokens
+    # before the last eligible prompt hash and no earlier than the page.
+    last_page = len(prompts[4]) // block_size * block_size
+    expected = last_page
+    if prefix_match_unit:
+        tail = (len(prompts[4]) - 1) // prefix_match_unit * prefix_match_unit
+        expected = max(last_page, tail - 128)
+    assert cached[4:] == [0, expected], (cached, block_size)
