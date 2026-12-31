@@ -992,6 +992,7 @@ async def async_request_vllm_rerank(
         # Many reranker models have short context length,
         # this is to avoid dropping some of the requests.
         "truncate_prompt_tokens": -1,
+        **(request_func_input.extra_body or {}),
     }
 
     headers = _get_headers("application/json")
