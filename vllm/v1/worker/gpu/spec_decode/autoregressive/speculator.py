@@ -43,6 +43,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.early_exit = DraftEarlyExit(
                 self.max_num_reqs, self.num_speculative_steps, device
             )
+            self.num_drafted_per_req = self.early_exit.num_drafted_per_req
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Subclasses create prefill_cudagraph_manager before calling this.

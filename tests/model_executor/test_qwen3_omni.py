@@ -364,10 +364,9 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary(
         lm_head=nn.Linear(8, 100),
         use_quantized_lm_head=Mock(),
     )
-    draft_model = SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=draft_embedding),
-        has_own_embed_tokens=False,
-    )
+    draft_model = nn.Module()
+    draft_model.model = SimpleNamespace(embed_tokens=draft_embedding)
+    draft_model.has_own_embed_tokens = False
     draft_model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="qwen3"),
         get_vocab_size=Mock(return_value=draft_vocab_size),
@@ -394,7 +393,7 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary(
         speculative_config=speculative_config,
         parallel_config=ParallelConfig(),
         attention_config=SimpleNamespace(backend=None),
-        cache_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(kv_cache_dtype_per_layer={}),
         load_config=SimpleNamespace(load_format="auto"),
         model_config=SimpleNamespace(get_vocab_size=Mock(return_value=100)),
     )
