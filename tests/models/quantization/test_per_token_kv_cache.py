@@ -126,3 +126,97 @@ def test_per_token_head_kv_cache_accuracy(
                 name_0="bf16_kv_cache",
                 name_1=f"{kv_cache_dtype}_kv_cache",
             )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="FULL CUDA graph test requires CUDA"
+)
+def test_int4_per_token_head_full_cudagraph_padded_batch(
+    vllm_runner, tmp_path, monkeypatch
+):
+    """Padded FULL CUDA graph decode with non-256-aligned heads must match eager."""
+    import math
+
+    import torch
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    model_dir = tmp_path / "tiny_llama_3x128"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=64,
+                hidden_size=384,
+                intermediate_size=512,
+                num_hidden_layers=2,
+                num_attention_heads=3,
+                num_key_value_heads=1,
+                head_dim=128,
+                max_position_embeddings=128,
+                tie_word_embeddings=True,
+            )
+        ).save_pretrained(model_dir)
+
+    prompts = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
+    sampling = SamplingParams(
+        temperature=0, max_tokens=4, ignore_eos=True, detokenize=False, logprobs=4
+    )
+    common = dict(
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=128,
+        max_num_seqs=8,
+        kv_cache_memory_bytes=8 << 20,
+        gpu_memory_utilization=0.1,
+        kv_cache_dtype="int4_per_token_head",
+        attention_config={"backend": "TRITON_ATTN"},
+    )
+
+    with vllm_runner(str(model_dir), enforce_eager=True, **common) as eager_llm:
+        eager_outputs, eager_lps = eager_llm.generate(
+            prompts, sampling, return_logprobs=True
+        )
+
+    with vllm_runner(
+        str(model_dir),
+        enforce_eager=False,
+        compilation_config={
+            "mode": 0,
+            "cudagraph_mode": "FULL",
+            "cudagraph_capture_sizes": [8],
+        },
+        **common,
+    ) as graph_llm:
+        graph_outputs, graph_lps = graph_llm.generate(
+            prompts, sampling, return_logprobs=True
+        )
+
+    eager_cmp = [
+        (
+            ids[0],
+            texts[0],
+            [{k: v.logprob for k, v in step.items()} for step in req_lps],
+        )
+        for (ids, texts), req_lps in zip(eager_outputs, eager_lps, strict=True)
+    ]
+    graph_cmp = [
+        (
+            ids[0],
+            texts[0],
+            [{k: v.logprob for k, v in step.items()} for step in req_lps],
+        )
+        for (ids, texts), req_lps in zip(graph_outputs, graph_lps, strict=True)
+    ]
+    for _, _, step_list in graph_cmp:
+        for step_lps in step_list:
+            assert all(math.isfinite(v) for v in step_lps.values())
+
+    check_logprobs_close(
+        outputs_0_lst=eager_cmp,
+        outputs_1_lst=graph_cmp,
+        name_0="eager",
+        name_1="full_cudagraph",
+    )
