@@ -68,15 +68,21 @@ def test_gdp_tail_edit_after_page_fills(lookback, expected):
     assert hits == expected
 
 
-@pytest.mark.parametrize("prompt_len,output_len", [(1500, 0), (257, 260)])
-def test_gdp_resume_after_copy(prompt_len, output_len):
+@pytest.mark.parametrize(
+    "prompt_len,output_len,end", [(1500, 0, 512), (257, 260, 512), (257, 128, 384)]
+)
+def test_gdp_resume_after_copy(prompt_len, output_len, end):
+    """A resume past the prompt must keep both hits even on a partially filled page."""
     cache = prompt_cache(GDPStateManager)
-    first = make_request("first", [0] * 321, 64, sha256)
-    assert cache.allocate_slots(first, first.num_tokens)
-    first.num_computed_tokens = first.num_tokens
-    cache.free_blocks(cache.take_mamba_prefill_checkpoints()[1])
-    cache.free(first)
-    cache.new_step_starts()
+    original_pages: set[int] = set()
+    for length in (257, 321):
+        req = make_request(str(length), [0] * length, 64, sha256)
+        assert cache.allocate_slots(req, length)
+        req.num_computed_tokens = length
+        original_pages.update(cache.get_block_ids(req.request_id)[0])
+        cache.free_blocks(cache.take_mamba_prefill_checkpoints()[1])
+        cache.free(req)
+        cache.new_step_starts()
 
     active = make_request(
         "active",
@@ -91,14 +97,17 @@ def test_gdp_resume_after_copy(prompt_len, output_len):
         active.num_preemptions = 1
     blocks, hit, _ = cache.get_computed_blocks(active)
     assert hit == 320
-    assert cache.allocate_slots(active, 512 - hit, hit, blocks)
-    active.num_computed_tokens = 512
+    assert cache.allocate_slots(active, end - hit, hit, blocks)
+    active.num_computed_tokens = end
     cache.free_blocks(cache.take_kv_cache_block_copies()[1])
     cache.new_step_starts()
-    cache.evict_blocks({blocks.get_block_ids()[0][0]})
+    cache.evict_blocks(original_pages)
 
     reader = make_request("reader", [0] * 330, 64, sha256)
     assert cache.get_computed_blocks(reader)[1] == hit
+    if output_len:
+        replay = make_request("replay", [0] * prompt_len, 64, sha256)
+        assert cache.get_computed_blocks(replay)[1] == 256
     cache.free(active)
 
 
