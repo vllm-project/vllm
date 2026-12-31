@@ -27,10 +27,10 @@ import torch
 
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
-    apply_lora_if_wrapped,
     decode_rows,
     linear_call,
     mxfp8_linear,
@@ -114,10 +114,7 @@ def dense_gemm(layer, hidden: torch.Tensor) -> torch.Tensor | None:
     gemm = layer.akr.dense_gemm
     if gemm is None or mxfp8_input(hidden) is not None:
         return None
-    out = linear_call(gemm, hidden)
-    return (
-        None if out is None else apply_lora_if_wrapped(layer.fused_wqa_wkv, hidden, out)
-    )
+    return linear_call(gemm, hidden)
 
 
 def indexer_wq_b(indexer, qr) -> torch.Tensor | None:
@@ -125,8 +122,7 @@ def indexer_wq_b(indexer, qr) -> torch.Tensor | None:
     gemm = indexer.akr_dense_gemm
     if gemm is None or not isinstance(qr, QuantizedActivation):
         return None
-    out = linear_call(gemm, qr)
-    return None if out is None else apply_lora_if_wrapped(indexer.wq_b, qr, out)
+    return linear_call(gemm, qr)
 
 
 def wq_b(layer, qr) -> torch.Tensor | None:
@@ -135,8 +131,7 @@ def wq_b(layer, qr) -> torch.Tensor | None:
     gemm = layer.akr.wq_b
     if gemm is None or not isinstance(qr, QuantizedActivation):
         return None
-    out = linear_call(gemm, qr)
-    return None if out is None else apply_lora_if_wrapped(layer.wq_b, qr, out)
+    return linear_call(gemm, qr)
 
 
 # ---------------------------------------------------------------- norm_dual
@@ -184,15 +179,8 @@ def kv_score_serves(layer, hidden: torch.Tensor) -> bool:
 
     st = layer.akr
     m = hidden.shape[0]
-    from vllm.lora.layers.base import BaseLayerWithLoRA
-
     if (
         st.kv_score is None
-        or isinstance(layer.indexer.weights_proj, BaseLayerWithLoRA)
-        or (
-            layer.compressor is not None
-            and isinstance(layer.compressor.fused_wkv_wgate, BaseLayerWithLoRA)
-        )
         or hidden.dim() != 2
         or hidden.dtype != torch.bfloat16
         or not hidden.is_contiguous()
@@ -240,9 +228,7 @@ def compress_insert(compressor, kv_score, positions, md) -> bool:
     layer = st.layer
     indexer = layer.indexer
     n = kv_score.shape[0]
-    from vllm.lora.layers.base import BaseLayerWithLoRA
-
-    if st.wk is None or isinstance(indexer.wk, BaseLayerWithLoRA) or not decode_rows(n):
+    if st.wk is None or not decode_rows(n):
         return False
     main_md = md[compressor.k_cache_prefix]
     idx_md = md[indexer.k_cache.prefix]
@@ -351,11 +337,19 @@ def post_load(model, draft: bool) -> None:
     for layer in layers:
         st, ind, comp = layer.akr, layer.indexer, layer.compressor
         if ROUTES.on("wq_b"):
-            st.wq_b = prepared("wq_b", mxfp8_linear(layer.wq_b))
+            refill_derived(st, "wq_b", prepared("wq_b", mxfp8_linear(layer.wq_b)))
         if ROUTES.on("dense_gemm"):
-            st.dense_gemm = prepared("dense_gemm", mxfp8_linear(layer.fused_wqa_wkv))
+            refill_derived(
+                st,
+                "dense_gemm",
+                prepared("dense_gemm", mxfp8_linear(layer.fused_wqa_wkv)),
+            )
             if ind is not None:
-                ind.akr_dense_gemm = prepared("dense_gemm", mxfp8_linear(ind.wq_b))
+                refill_derived(
+                    ind,
+                    "akr_dense_gemm",
+                    prepared("dense_gemm", mxfp8_linear(ind.wq_b)),
+                )
         if ROUTES.on("kv_score") and ind is not None and not layer.use_pcp:
             comp_mod = (
                 None
@@ -371,11 +365,13 @@ def post_load(model, draft: bool) -> None:
                 and (wkv is None or wkv.dtype == wb.dtype)
             ):
                 # kv_score (fp32 columns) and weights_proj (bf16) as one weight
-                st.kv_score = bf16_gemm_f32_bf16_shuffle_weight(wkv, wb)
+                refill_derived(
+                    st, "kv_score", bf16_gemm_f32_bf16_shuffle_weight(wkv, wb)
+                )
                 st.kv_score_n = 0 if wkv is None else wkv.shape[0]
         if comp is not None and comp.akr is not None:
             wk_mod = getattr(ind.wk, "base_layer", ind.wk)
-            comp.akr.wk = compressor_shuffle_wk(wk_mod.weight.data)
+            refill_derived(comp.akr, "wk", compressor_shuffle_wk(wk_mod.weight.data))
     if layers and ROUTES.on("norm_dual"):
         layer = layers[0]
         warmup_rmsnorm_dual_mxfp8(

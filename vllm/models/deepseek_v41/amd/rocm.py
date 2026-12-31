@@ -9,9 +9,15 @@ from typing import Any, ClassVar, cast
 import torch
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.distributed import (
+    get_pcp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
@@ -106,8 +112,7 @@ def _indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
     parallel = vllm_config.parallel_config
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
     return (
-        vllm_config.attention_config.sparse_mla_shard_q
-        and parallel.tensor_parallel_size > 1
+        get_pcp_group(ParallelGroup.ATTENTION).world_size > 1
         and parallel.decode_context_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
         and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
@@ -683,11 +688,7 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
             use_fp4=self.use_fp4_kv,
             weights_out_dtype=self.indexer_weights_dtype,
             hidden_states=hidden_states,
-            weights_proj=(
-                None
-                if isinstance(self.weights_proj, BaseLayerWithLoRA)
-                else cast(torch.Tensor, self.weights_proj.weight)
-            ),
+            weights_proj=cast(torch.Tensor, self.weights_proj.weight),
         )
         return q, q_scale, weights
 
@@ -808,6 +809,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         # same thing. The source owns one cache per compress ratio, refreshed
         # when it runs; consumers below it read through.
         self._topk_ragged_cache: dict[int, _TopkRagged] = {}
+        if self.topk_indices_buffer is not None and _gfx942_monokernel():
+            from vllm.models.deepseek_v41.amd.ops.topk_pack import TOPK_PACK_KERNEL
+
+            TOPK_PACK_KERNEL.register_warmup(topk=self.topk_indices_buffer.shape[1])
         self._prefill_topk_ragged_cache: dict[
             str, tuple[torch.Tensor, torch.Tensor]
         ] = {}
@@ -858,7 +863,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         from vllm.model_executor.layers.quantization.utils.fp8_utils import (
             _upcast_e8m0_to_fp32,
         )
-        from vllm.model_executor.utils import replace_parameter
+        from vllm.model_executor.utils import refill_derived, replace_parameter
 
         def _prep(linear) -> torch.Tensor | None:
             w = getattr(linear, "weight", None)
@@ -880,8 +885,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             )
             return ws
 
-        self._wqa_wkv_scale = _prep(self.fused_wqa_wkv)
-        self._wo_b_scale = _prep(self.wo_b)
+        refill_derived(self, "_wqa_wkv_scale", _prep(self.fused_wqa_wkv))
+        refill_derived(self, "_wo_b_scale", _prep(self.wo_b))
 
     def prepare_compressor_gemm_fusion(self) -> bool:
         # V4.1 derives index keys from the source compressor's emitted latent
@@ -912,11 +917,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             out = akr_attn.dense_gemm(self, hidden_states)
             if out is not None:
                 return out
-        if (
-            self._wqa_wkv_scale is not None
-            and hidden_states.dim() == 2
-            and not isinstance(self.fused_wqa_wkv, BaseLayerWithLoRA)
-        ):
+        if self._wqa_wkv_scale is not None and hidden_states.dim() == 2:
             return self._bpre_attn_gemm(
                 self.fused_wqa_wkv.weight, self._wqa_wkv_scale, hidden_states, False
             )
@@ -1039,15 +1040,11 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             )
 
         def compressor_chain():
-            if isinstance(compressor.fused_wkv_wgate, BaseLayerWithLoRA):
-                out = compressor.fused_wkv_wgate(hidden_states)
-                kv_score = (out[0] if isinstance(out, tuple) else out).to(torch.float32)
-            else:
-                kv_score = torch.mm(
-                    hidden_states,
-                    compressor.fused_wkv_wgate.weight.T,
-                    out_dtype=torch.float32,
-                )
+            kv_score = torch.mm(
+                hidden_states,
+                compressor.fused_wkv_wgate.weight.T,
+                out_dtype=torch.float32,
+            )
             return compressor(kv_score, positions, self.rotary_emb)
 
         def indexer_weights_chain():
@@ -1319,16 +1316,6 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         assert codes is not None
         return codes
 
-    def _apply_wo_a_lora(self, x_3d: torch.Tensor, z_3d: torch.Tensor) -> torch.Tensor:
-        if self.n_local_groups == 1:
-            return self.wo_a._apply_lora_to_output(x_3d, z_3d).flatten(1)
-        lora_a = self.wo_a.lora_a_stacked[0].expand(-1, self.n_local_groups, -1, -1)
-        lora_b = self.wo_a.lora_b_stacked[0][:, 0].unflatten(
-            1, (self.n_local_groups, self.o_lora_rank)
-        )
-        self.wo_a.punica_wrapper.add_lora_grouped_linear(z_3d, x_3d, lora_a, lora_b)
-        return z_3d.flatten(1)
-
     def _o_proj(
         self, attn_out: torch.Tensor | QuantizedActivation, positions: torch.Tensor
     ) -> torch.Tensor:
@@ -1346,27 +1333,14 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                     return z_quant.data
                 return self._wo_b_proj(z_quant)
             assert not self.akr.want_codes
-        wo_a_base = getattr(self.wo_a, "base_layer", self.wo_a)
         if isinstance(attn_out, QuantizedActivation):
             z = rocm_mxfp8_wo_a_bmm(
                 attn_out.data,
                 attn_out.scale,
-                wo_a_base,
+                self.wo_a,
                 self.n_local_groups,
                 self.o_lora_rank,
             )
-            if isinstance(self.wo_a, BaseLayerWithLoRA):
-                from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
-                    dequant_mxfp8_to_bf16,
-                )
-
-                x_bf16 = dequant_mxfp8_to_bf16(attn_out.data, attn_out.scale).to(
-                    z.dtype
-                )
-                z = self._apply_wo_a_lora(
-                    x_bf16.unflatten(1, (self.n_local_groups, -1)),
-                    z.unflatten(1, (self.n_local_groups, self.o_lora_rank)),
-                )
             return self._wo_b_after_wo_a(z)
         o = attn_out[:, : self.n_local_heads, :]
         # ROCm BF16 reference wo_a path (inverse RoPE + einsum) + wo_b.
@@ -1377,16 +1351,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             self.rope_head_dim,
             self.n_local_groups,
             self.o_lora_rank,
-            wo_a_base,
+            self.wo_a,
             inverse_rope=False,
         )
-        if isinstance(self.wo_a, BaseLayerWithLoRA):
-            zf = self._apply_wo_a_lora(
-                o.reshape(o.shape[0], self.n_local_groups, -1), z
-            )
-        else:
-            zf = z.flatten(1)
-        return self._wo_b_after_wo_a(zf)
+        return self._wo_b_after_wo_a(z.flatten(1))
 
     def _wq_b_proj(
         self,
@@ -1401,11 +1369,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         return super()._wq_b_proj(qr, qr_scale)
 
     def _wo_b_after_wo_a(self, zf: torch.Tensor) -> torch.Tensor:
-        if (
-            self._wo_b_scale is not None
-            and zf.dim() == 2
-            and not isinstance(self.wo_b, BaseLayerWithLoRA)
-        ):
+        if self._wo_b_scale is not None and zf.dim() == 2:
             return self._bpre_attn_gemm(
                 self.wo_b.weight, self._wo_b_scale, zf, self.wo_b.reduce_results
             )

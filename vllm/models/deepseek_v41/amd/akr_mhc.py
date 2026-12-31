@@ -33,11 +33,11 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
     MHC_SEAM_AUX_MAX_ROWS,
     ROUTES,
-    apply_lora_if_wrapped,
     decode_rows,
     prepared,
     quant_activation,
@@ -151,8 +151,12 @@ class AkrMhc:
             return
         if layer.attn_norm.weight.dtype != torch.bfloat16 or not seam_rows_ok(1, True):
             return
-        self.attn_pack = mhc_pack_gate_weight(layer.hc_attn_fn.data, HC, HIDDEN)
-        self.ffn_pack = mhc_pack_gate_weight(layer.hc_ffn_fn.data, HC, HIDDEN)
+        refill_derived(
+            self, "attn_pack", mhc_pack_gate_weight(layer.hc_attn_fn.data, HC, HIDDEN)
+        )
+        refill_derived(
+            self, "ffn_pack", mhc_pack_gate_weight(layer.hc_ffn_fn.data, HC, HIDDEN)
+        )
         wqa_wkv = getattr(getattr(layer, "attn", None), "fused_wqa_wkv", None)
         self.attn_codes = (
             wqa_wkv is not None
@@ -167,22 +171,34 @@ class AkrMhc:
 
         layer = self.layer
         if ROUTES.on("mhc_wo_b") and hasattr(layer.attn, "forward_codes"):
-            self.wo_b = prepared("mhc_wo_b", _postmix(layer.attn.wo_b, routed=False))
+            refill_derived(
+                self, "wo_b", prepared("mhc_wo_b", _postmix(layer.attn.wo_b, False))
+            )
         if self.wo_b is not None:
             w = self.wo_b.weight
-            self.gate_ffn = mxfp8_postmix_pack_gate_weight(
-                layer.hc_ffn_fn.data.contiguous(), *w.shape, False
+            refill_derived(
+                self,
+                "gate_ffn",
+                mxfp8_postmix_pack_gate_weight(
+                    layer.hc_ffn_fn.data.contiguous(), *w.shape, False
+                ),
             )
         shared = layer.ffn.shared_experts
         if ROUTES.on("mhc_ffn") and shared is not None and shared.akr is not None:
-            self.shared_down = prepared(
-                "mhc_ffn", _postmix(shared.down_proj, routed=True)
+            refill_derived(
+                self,
+                "shared_down",
+                prepared("mhc_ffn", _postmix(shared.down_proj, True)),
             )
         if self.shared_down is not None:
             # the previous layer's FFN chain runs this layer's attention seam
             w = self.shared_down.weight
-            self.gate_attn = mxfp8_postmix_pack_gate_weight(
-                layer.hc_attn_fn.data.contiguous(), *w.shape, True
+            refill_derived(
+                self,
+                "gate_attn",
+                mxfp8_postmix_pack_gate_weight(
+                    layer.hc_attn_fn.data.contiguous(), *w.shape, True
+                ),
             )
 
     # ---------------------------------------------------------------- decisions
@@ -214,21 +230,7 @@ class AkrMhc:
         )
 
     def wo_b_chain_ok(self, m: int) -> bool:
-        from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
-
-        if not self._chain_ok(self.wo_b, m):
-            return False
-        wo_b_mod = self.layer.attn.wo_b
-        if isinstance(wo_b_mod, BaseLinearLayerWithLoRA):
-            pw = getattr(wo_b_mod, "punica_wrapper", None)
-            # Reclaim mhc_wo_b via fused postmix residual add on TP=1 when supported.
-            return (
-                self.ffn_pack is not None
-                and getattr(wo_b_mod, "tp_size", 1) == 1
-                and hasattr(pw, "add_lora_postmix_residual")
-                and pw.supports_lora_postmix_residual(wo_b_mod.lora_b_stacked)
-            )
-        return True
+        return self._chain_ok(self.wo_b, m)
 
     def ffn_chain_ok(self, m: int, nxt) -> bool:
         nxt_mhc = None if nxt is None else nxt.akr_mhc
@@ -254,56 +256,7 @@ class AkrMhc:
     ):
         """wo_b with the attention post-mix as its epilogue, then the FFN seam:
         (residual, post, comb, layer_input, ffn_pre, MXFP8 input or None)."""
-        from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
-
         layer = self.layer
-        wo_b_mod = layer.attn.wo_b
-        if isinstance(wo_b_mod, BaseLinearLayerWithLoRA):
-            from amd_kernels.gemm import mxfp8_postmix_gemm
-            from amd_kernels.norm import mhc_post_pre_rmsnorm
-
-            # Post-mix is linear in wo_b(z): fuse base, add LoRA into R', run seam.
-            post_mix_c = post_mix.contiguous()
-            r_new = mxfp8_postmix_gemm(
-                z.data,
-                z.scale,
-                self.wo_b.weight,
-                self.wo_b.weight_scale,
-                residual,
-                post_mix_c,
-                res_mix.contiguous(),
-                None,
-            )
-            wo_b_mod.punica_wrapper.add_lora_postmix_residual(
-                r_new,
-                post_mix_c,
-                z,
-                wo_b_mod.lora_a_stacked,
-                wo_b_mod.lora_b_stacked,
-                1.0,
-            )
-            out = mhc_post_pre_rmsnorm(
-                r_new,
-                self.ffn_pack,
-                layer.hc_ffn_scale,
-                layer.hc_ffn_base,
-                layer.ffn_norm.weight,
-                rms_eps=layer.rms_norm_eps,
-                hc_pre_eps=layer.hc_eps,
-                hc_sinkhorn_eps=layer.hc_eps,
-                hc_post_mult=layer.hc_post_alpha,
-                norm_eps=layer.ffn_norm.variance_epsilon,
-                sinkhorn_repeat=layer.hc_sinkhorn_iters,
-                pre_mix=None if attn_pre is None else attn_pre.contiguous(),
-                sublayer_out=None,
-                post_mix=None,
-                comb_mix=None,
-                quant=quant,
-                aux_mean=False,
-            )
-            quant_out = quant_activation(out[5], out[6], dtype) if quant else None
-            return out[0], out[1], out[2], out[3], out[4], quant_out
-
         residual, partial_x, gates, _ = _postmix_gates(
             self.wo_b, z, residual, post_mix, res_mix, attn_pre, self.gate_ffn
         )
@@ -324,9 +277,6 @@ class AkrMhc:
     ):
         """Shared down + routed add with the FFN post-mix as the epilogue, then
         the next layer's attention seam: (residual, post, comb, SeamCarry)."""
-        routed = apply_lora_if_wrapped(
-            self.layer.ffn.shared_experts.down_proj, shared_act, routed
-        )
         codes = nxt.akr_mhc.attn_wants_codes(residual.shape[0])
         residual, partial_x, gates, mean = _postmix_gates(
             self.shared_down,

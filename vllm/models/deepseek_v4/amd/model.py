@@ -125,7 +125,6 @@ def attach_mxfp8_input(x: torch.Tensor, qa: QuantizedActivation) -> None:
     Any reshape, slice or gather makes a new tensor without it, so a consumer
     only ever sees the quantized copy of the exact rows it projects.
     """
-    qa.source = x
     setattr(x, _MXFP8_INPUT_ATTR, qa)
 
 
@@ -136,9 +135,6 @@ def mxfp8_input(x: torch.Tensor) -> QuantizedActivation | None:
 def takes_rocm_mxfp8_input(linear: nn.Module) -> bool:
     """Whether `linear` reads a pre-quantized MXFP8 activation with row-major
     E8M0 scales as is (the quant key does not encode the scale layout)."""
-    if not getattr(linear, "supports_direct_lora_apply", True):
-        return False
-    linear = getattr(linear, "base_layer", linear)
     kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
     return (
         get_input_quant_key(linear) == kMxfp8Dynamic
@@ -209,7 +205,6 @@ class DeepseekV4MLP(nn.Module):
         # Whether down_proj reads row-major MXFP8 as is; resolved on first use,
         # after the weights are processed.
         self._down_takes_mxfp8: bool | None = None
-        self._gateup_takes_mxfp8: bool | None = None
 
     def prepare_gateup_preshuffle(self) -> None:
         # B-preshuffle the gate_up_proj weight in place (single weight).
@@ -249,13 +244,7 @@ class DeepseekV4MLP(nn.Module):
         refill_derived(self, "_gateup_scale", ws.detach())
 
     def forward(self, x):
-        from vllm.lora.layers.base import BaseLayerWithLoRA
-
-        if (
-            self._gateup_scale is not None
-            and x.dim() == 2
-            and not isinstance(self.gate_up_proj, BaseLayerWithLoRA)
-        ):
+        if self._gateup_scale is not None and x.dim() == 2:
             # gate_up via fp8 group-quant (col-major) + B-preshuffle GEMM.
             x_fp8, x_scale = rocm_aiter_ops.group_fp8_quant(x, transpose_scale=True)
             gate_up = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
@@ -268,12 +257,7 @@ class DeepseekV4MLP(nn.Module):
         else:
             # The fused mHC seam may hand over x already quantized to MXFP8.
             qa = mxfp8_input(x)
-            if qa is not None:
-                if self._gateup_takes_mxfp8 is None:
-                    self._gateup_takes_mxfp8 = takes_rocm_mxfp8_input(self.gate_up_proj)
-                gate_up, _ = self.gate_up_proj(qa if self._gateup_takes_mxfp8 else x)
-            else:
-                gate_up, _ = self.gate_up_proj(x)
+            gate_up, _ = self.gate_up_proj(x if qa is None else qa)
         if self._down_takes_mxfp8 is None:
             self._down_takes_mxfp8 = (
                 self.down_proj.input_is_parallel
@@ -809,17 +793,13 @@ class DeepseekV4MoE(nn.Module):
                     "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0 to run the "
                     "shared expert as an unfused FP8 MLP."
                 )
-            self.is_fused_shared_expert_enabled = (
-                vllm_config.lora_config is None
-                and resolve_layer_fused_shared_expert(
-                    quant_config, prefix, disable_under_ep=True
-                )
+            self.is_fused_shared_expert_enabled = resolve_layer_fused_shared_expert(
+                quant_config, prefix, disable_under_ep=True
             )
 
         self.use_mega_moe = vllm_config.kernel_config.moe_backend == "aiter_mega_moe"
         fuse_mega_moe_shared_expert = (
-            vllm_config.lora_config is None
-            and self.use_mega_moe
+            self.use_mega_moe
             and config.n_shared_experts == 1
             and resolve_layer_fused_shared_expert(
                 quant_config, prefix, moe_backend="aiter_mega_moe"
@@ -1597,9 +1577,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             return_success=True,
                         )
                         if success:
-                            name = name_mapped
+                            loaded_params.add(name_mapped)
                             break
-                    loaded_params.add(name_mapped)
                     continue
                 else:
                     if is_pp_missing_parameter(name, self):
