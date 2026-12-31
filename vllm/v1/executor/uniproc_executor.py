@@ -85,22 +85,23 @@ class UniProcExecutor(Executor):
         if kwargs is None:
             kwargs = {}
 
-        if not non_block:
-            result = run_method(self.driver_worker, method, args, kwargs)
-            if isinstance(result, AsyncModelRunnerOutput):
-                result = result.get_output()
-            return result if single_value else [result]
+        with current_platform.worker_call_context():
+            if not non_block:
+                result = run_method(self.driver_worker, method, args, kwargs)
+                if isinstance(result, AsyncModelRunnerOutput):
+                    result = result.get_output()
+                return result if single_value else [result]
 
-        try:
-            result = run_method(self.driver_worker, method, args, kwargs)
-            if isinstance(result, AsyncModelRunnerOutput):
-                return AsyncOutputFuture(result, single_value)
-            future = Future[Any]()
-            future.set_result(result if single_value else [result])
-        except Exception as e:
-            future = Future[Any]()
-            future.set_exception(e)
-        return future
+            try:
+                result = run_method(self.driver_worker, method, args, kwargs)
+                if isinstance(result, AsyncModelRunnerOutput):
+                    return AsyncOutputFuture(result, single_value)
+                future = Future[Any]()
+                future.set_result(result if single_value else [result])
+            except Exception as e:
+                future = Future[Any]()
+                future.set_exception(e)
+            return future
 
     def execute_model(  # type: ignore[override]
         self, scheduler_output: SchedulerOutput, non_block: bool = False

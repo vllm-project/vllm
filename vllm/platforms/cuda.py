@@ -6,9 +6,10 @@ pynvml. However, it should not initialize cuda context.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
 from typing import TYPE_CHECKING, NamedTuple, TypeVar
@@ -46,10 +47,6 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 pynvml = import_pynvml()
-
-# pytorch 2.5 uses cudnn sdpa by default, which will cause crash on some models
-# see https://github.com/huggingface/diffusers/issues/9704 for details
-torch.backends.cuda.enable_cudnn_sdp(False)
 
 
 @lru_cache(maxsize=8)
@@ -282,6 +279,20 @@ class CudaPlatformBase(Platform):
     @classmethod
     def is_confidential_compute(cls) -> bool:
         return _detect_confidential_compute()
+
+    @classmethod
+    @contextlib.contextmanager
+    def worker_call_context(cls) -> Generator[None]:
+        # pytorch 2.5 uses cudnn sdpa by default, which will cause crash on
+        # some models (see huggingface/diffusers#9704). The flag is
+        # process-wide, so keep it off only while a worker call is running and
+        # restore the caller's setting afterwards.
+        enabled = torch.backends.cuda.cudnn_sdp_enabled()
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        try:
+            yield
+        finally:
+            torch.backends.cuda.enable_cudnn_sdp(enabled)
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:

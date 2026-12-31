@@ -1281,7 +1281,8 @@ class WorkerProc:
 
             watchdog = get_watch_dog()
             watchdog.feed()
-            output = func(*args, **kwargs)
+            with current_platform.worker_call_context():
+                output = func(*args, **kwargs)
             # Feed again: the RPC itself may run close to the watchdog
             # timeout, so the pre-call feed can go stale while the result
             # is serialized/enqueued in handle_output().

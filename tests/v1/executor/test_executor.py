@@ -3,6 +3,8 @@
 
 import asyncio
 import os
+import subprocess
+import sys
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -10,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import torch
 
 from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -17,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
 )
 from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.llm_engine import LLMEngine
@@ -341,3 +345,40 @@ def test_ft_rpc_failure_keeps_next_rpc_responses_aligned(
         "recovered0",
         "recovered1",
     ]
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="cuDNN SDPA is a CUDA-only setting"
+)
+def test_worker_call_context_scopes_cudnn_sdp():
+    """Disables cuDNN SDPA only while a worker call runs (issue #74787)."""
+    original = torch.backends.cuda.cudnn_sdp_enabled()
+    torch.backends.cuda.enable_cudnn_sdp(True)
+    try:
+        assert torch.backends.cuda.cudnn_sdp_enabled()
+        with current_platform.worker_call_context():
+            assert not torch.backends.cuda.cudnn_sdp_enabled()
+        assert torch.backends.cuda.cudnn_sdp_enabled()
+
+        # A caller that already disabled it keeps it disabled afterwards.
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        with current_platform.worker_call_context():
+            assert not torch.backends.cuda.cudnn_sdp_enabled()
+        assert not torch.backends.cuda.cudnn_sdp_enabled()
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(original)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="cuDNN SDPA is a CUDA-only setting"
+)
+def test_import_llm_keeps_caller_cudnn_sdp():
+    """Importing vllm.LLM must not flip the process-wide cuDNN SDPA flag."""
+    code = (
+        "import torch\n"
+        "assert torch.backends.cuda.cudnn_sdp_enabled()\n"
+        "from vllm import LLM  # noqa: F401\n"
+        "assert torch.backends.cuda.cudnn_sdp_enabled(), (\n"
+        "    'importing vllm.LLM disabled cuDNN SDPA for the whole process')\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
