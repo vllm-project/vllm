@@ -1198,7 +1198,7 @@ run_concurrency_sweep() {{
   fi
 }}
 
-run_concurrency_sweep || {{
+run_concurrency_sweep "$@" || {{
     if [[ "${{SWEEP_RETRY_COUNT}}" -ge "${{MAX_SWEEP_RETRIES}}" ]]; then
       echo "Sweep failed after ${{MAX_SWEEP_RETRIES}} automatic retries." >&2
       exit 1
