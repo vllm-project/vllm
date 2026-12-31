@@ -2186,3 +2186,32 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         params = {"config_hash": "9" * 64, "dp_rank": 0, "rank": 0}
         monkeypatch.setattr(kind, "request_params", lambda _: params)
 
+        # This process publishes; a second process reads it from the store.
+        table = {"records": {"op": {"shape": 1}}}
+        table_bytes = json.dumps(table).encode()
+        key = artifact_key("flashinfer_autotune", params["config_hash"], filename)
+        kind.install(None, {filename: table})
+        kind._publish_autotune_table(key)
+        cluster.run_peer(key, table_bytes, "get")
+
+        # A second process publishes; resolve falls through disk to the store.
+        peer_table = {"records": {"op": {"shape": "peer"}}}
+        peer_bytes = json.dumps(peer_table).encode()
+        peer_key = artifact_key("flashinfer_autotune", "8" * 64, filename)
+        cluster.run_peer(peer_key, peer_bytes, "put")
+        assert kind.resolve(_warmup_cache_request("8" * 64)) == {filename: peer_table}
+
+        source_dir = tmp_path / "compiled_source"
+        source_dir.mkdir()
+        (source_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
+        _set_compile_cache_dir(monkeypatch, source_dir)
+        source = CompileArtifactWarmupCache(store_names=["mooncake"])
+        source.prepare(_BUNDLE_KEY)
+        payload = source.resolve({"version": 1})
+        assert payload is not None
+
+        target_dir = tmp_path / "compiled_target"
+        _set_compile_cache_dir(monkeypatch, target_dir)
+        target = CompileArtifactWarmupCache(store_names=["mooncake"])
+        target.install(None, target.validate_payload(payload))
+        assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
