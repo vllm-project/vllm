@@ -293,9 +293,10 @@ needs_conv_l2norm = pytest.mark.skipif(
 @pytest.mark.parametrize("dim_first", [False, True])
 @pytest.mark.parametrize("column", [0, 2560])
 def test_conv_l2norm_matches_conv_and_split_norm(lengths, dim_first, column):
-    """The CAKE kernels' value / key / query are within BF16 rounding of the
-    exact form in every element (tanh-form SiLU, approximate rsqrt) over each
-    kernel's token range, with the conv slice at its row's start or
+    """The CAKE kernels' value / key / query are within 2^-6 of each head's
+    largest value of the exact form, element by element (BF16 rounding before
+    and after the norm, tanh-form SiLU, approximate rsqrt) over each kernel's
+    token range, with the conv slice at its row's start or
     past the gate. The conv states equal theirs bit for bit: positions past
     the first 3, the rest of each page and the slots of other or empty
     sequences are untouched."""
