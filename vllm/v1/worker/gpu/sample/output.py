@@ -22,6 +22,10 @@ class SamplerOutput:
     num_sampled: torch.Tensor
     num_rejected: torch.Tensor
     sampling_mask_tensors: SamplingMaskTensors | None = None
+    # True when every request is guaranteed to have sampled exactly 1 token
+    # with 0 rejections (e.g. non-speculative pure decode steps), allowing
+    # AsyncOutput to skip D2H copies of num_sampled / num_rejected.
+    all_single_token: bool = False
 
 
 @triton.jit
