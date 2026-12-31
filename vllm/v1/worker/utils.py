@@ -821,6 +821,22 @@ def request_memory(
     """Calculate the amount of memory required by vLLM, then validate
     that the current amount of free memory is sufficient for that.
     """
+    if (kv_cache_memory_bytes := cache_config.kv_cache_memory_bytes) is not None:
+        if (
+            init_snapshot.free_memory < kv_cache_memory_bytes
+            and not cache_config.kv_cache_host_pinned
+        ):
+            raise ValueError(
+                f"Free memory on device {init_snapshot.device_} "
+                f"({format_gib(init_snapshot.free_memory)}/"
+                f"{format_gib(init_snapshot.total_memory)} GiB) on startup "
+                "is less than requested KV cache memory "
+                f"({format_gib(kv_cache_memory_bytes)} GiB). Decrease "
+                "`--kv-cache-memory-bytes` or reduce GPU memory used by "
+                "other processes."
+            )
+        return kv_cache_memory_bytes
+
     gpu_memory_utilization = cache_config.resolved_gpu_memory_utilization
     requested_memory = math.ceil(init_snapshot.total_memory * gpu_memory_utilization)
 
