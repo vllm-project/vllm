@@ -591,7 +591,17 @@ def test_checkpoint_release_weights(
             {"weight_transfer_config": WeightTransferConfig(backend="nccl")},
             "does not support weight transfer",
         ),
-        ({"load_format": "dummy"}, "does not support the dummy load format"),
+        ({"load_format": "sharded_state"}, "cannot reload weights"),
+        (
+            {
+                "model": "Qwen/Qwen3-30B-A3B",
+                "distributed_executor_backend": "mp",
+                "tensor_parallel_size": 2,
+                "enable_expert_parallel": True,
+                "enable_eplb": True,
+            },
+            "does not support enable_eplb",
+        ),
         (
             {
                 "model": "Qwen/Qwen3-1.7B",
@@ -609,7 +619,8 @@ def test_checkpoint_release_weights(
         "data-parallel",
         "nccl-comm-suspend",
         "weight-transfer",
-        "dummy-load-format",
+        "load-format",
+        "eplb",
         "draft-model",
     ],
 )

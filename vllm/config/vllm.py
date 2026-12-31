@@ -1510,6 +1510,13 @@ class VllmConfig:
         model_config = self.model_config
         if model_config is None or not model_config.checkpoint_release_weights:
             return
+        # imported only when needed: it loads the model loaders
+        from vllm.model_executor.model_loader import (
+            BaseModelLoader,
+            get_model_loader_cls,
+        )
+
+        loader = get_model_loader_cls(self.load_config)
         spec = self.speculative_config
         backend = self.parallel_config.distributed_executor_backend
         reason = None
@@ -1524,8 +1531,17 @@ class VllmConfig:
             reason = "does not support enable_nccl_comm_suspend"
         elif self.weight_transfer_config is not None:
             reason = "does not support weight transfer"
-        elif self.load_config.load_format == "dummy":
-            reason = "does not support the dummy load format"
+        elif (
+            loader.reload_model is BaseModelLoader.reload_model
+            and loader.get_all_weights is BaseModelLoader.get_all_weights
+        ):
+            reason = (
+                f"does not support load_format={self.load_config.load_format!r}, "
+                "which cannot reload weights"
+            )
+        # The reload uses the startup placement, not the rebalanced one.
+        elif self.parallel_config.enable_eplb:
+            reason = "does not support enable_eplb"
         # The reload restores only a draft stored in the target's checkpoint.
         elif (
             spec is not None

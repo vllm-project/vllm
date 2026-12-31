@@ -438,9 +438,9 @@ class ModelConfig:
     the restored process needs the model at the same path, and weights changed
     after startup are not brought back. By default they stay in GPU memory.
     Requires sleep mode and a local executor, and does not support data
-    parallel, `enable_nccl_comm_suspend`, weight transfer, the dummy load
-    format, or a draft model from its own path without `draft.*` in
-    `sleep_preserve_parameter_names`."""
+    parallel, `enable_nccl_comm_suspend`, weight transfer, `enable_eplb`, a
+    load format that cannot reload weights (such as `dummy`), or a draft model
+    from its own path without `draft.*` in `sleep_preserve_parameter_names`."""
     enable_cumem_allocator: bool = False
     """Enable the custom cumem allocator to leverage advanced GPU memory
     allocation features such as multi-node NVLink support.
