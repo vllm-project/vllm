@@ -256,7 +256,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
 
                 if flat.quant_key != kMxfp8Dynamic:
                     raise ValueError(
-                        f"Unsupported QuantizedActivation key {flat.quant_key} for LoRA."
+                        f"Unsupported QuantizedActivation {flat.quant_key} for LoRA."
                     )
                 x = dequant_mxfp8_to_bf16(flat.data, flat.scale).to(output.dtype)
         elif x.ndim == 3:
