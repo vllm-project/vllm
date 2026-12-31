@@ -340,6 +340,10 @@ def _stream_required_tool_calls(
                 assert tc.function.name is None
                 assert tc.function.arguments
                 calls[tc.index]["arguments"] += tc.function.arguments
+        if tool_call_idx is not None:
+            # Mirror Parser.parse_delta: every newly announced call advances
+            # the ID counter passed into the next delta.
+            tool_call_idx += sum(tc.id is not None for tc in delta_message.tool_calls)
     assert list(calls) == list(range(len(calls)))
     return [calls[i] for i in range(len(calls))]
 
@@ -515,6 +519,32 @@ def test_streaming_tool_call_idx_increments_per_started_call():
         "functions.get_current_weather:5",
         "functions.get_forecast:6",
     ]
+
+
+@pytest.mark.parametrize("delta_len", [3, 37])
+def test_streaming_many_parallel_calls_preserve_indices_and_ids(delta_len):
+    """Finished calls must not be revisited or renumbered as later calls
+    stream in small deltas."""
+    output = [
+        {
+            "name": "write_note",
+            "parameters": {"index": i, "content": "x" * (i % 23)},
+        }
+        for i in range(64)
+    ]
+    text = json.dumps(output)
+    calls = _stream_required_tool_calls(
+        text,
+        _fixed_len_deltas(text, delta_len),
+        tool_call_id_type="kimi_k2",
+        tool_call_idx=11,
+    )
+    assert [c["id"] for c in calls] == [
+        f"functions.write_note:{11 + i}" for i in range(len(output))
+    ]
+    assert [
+        {"name": c["name"], "parameters": json.loads(c["arguments"])} for c in calls
+    ] == output
 
 
 FUNCTION_TOOL = FunctionTool(
