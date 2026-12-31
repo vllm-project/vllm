@@ -34,6 +34,9 @@ def _run_prepare(
     num_scheduled_tokens: int = 4,
     attn_groups: list | None = None,
     draft_temperature: float | None = None,
+    num_sampled: int = 1,
+    num_rejected: int = 2,
+    tail_backed: bool = False,
 ):
     device = torch.device(current_platform.device_type)
     max_num_reqs = 4
@@ -130,6 +133,7 @@ def _run_prepare(
         max_model_len=128,
         sample_from_anchor=True,
         context_kv_only=False,
+        _tail_backed=tail_backed,
     )
     with (
         patch(
@@ -145,8 +149,8 @@ def _run_prepare(
             {},
             draft.hidden_states,
             None,
-            torch.tensor([1], dtype=torch.int32, device=device),
-            torch.tensor([2], dtype=torch.int32, device=device),
+            torch.tensor([num_sampled], dtype=torch.int32, device=device),
+            torch.tensor([num_rejected], dtype=torch.int32, device=device),
             last_sampled,
             next_prefill_tokens,
             input_temperature,
@@ -177,6 +181,32 @@ def test_prepare_dflash_inputs_copies_resolved_draft_temperature(draft_temperatu
 
     assert out.temperature[2].item() == draft_temperature
     assert out.input_temperature[2].item() == draft_temperature
+
+
+@pytest.mark.parametrize("tail_backed", [False, True])
+@pytest.mark.parametrize("num_sampled", [0, 1])
+def test_prepare_dflash_inputs_pads_unfinished_chunk_queries(tail_backed, num_sampled):
+    # Block 1 is a null page inside the window. Only a windowed draft pads the
+    # queries of an unfinished chunk (nothing sampled); context writes remain.
+    out = _run_prepare(
+        target_positions=[10, 11, 12, 13],
+        block_table_values=[0, 0, 7, 8, 9],
+        num_sampled=num_sampled,
+        num_rejected=0,
+        tail_backed=tail_backed,
+    )
+    pad = tail_backed and num_sampled == 0
+
+    assert out.context_slot_mapping[:4].tolist() == [30, 31, 32, 33]
+    assert out.input_buffers.query_start_loc[:2].tolist() == [0, 3]
+    assert out.input_buffers.seq_lens[0].item() == (0 if pad else 17)
+    assert out.input_buffers.is_padding[:3].tolist() == [pad] * 3
+    assert out.query_slot_mapping[:3].tolist() == (
+        [PAD_SLOT_ID] * 3 if pad else [34, 35, 36]
+    )
+    assert out.sample_indices[:3].tolist() == ([0] * 3 if pad else [0, 1, 2])
+    assert out.sample_pos[:3].tolist() == ([0] * 3 if pad else [15, 16, 17])
+    assert out.sample_idx_mapping[:3].tolist() == [-1 if pad else 2] * 3
 
 
 @pytest.mark.parametrize("cp_rank,cp_size", [(0, 1), (0, 2), (1, 2)])
