@@ -62,6 +62,45 @@ def some_high_acceptance_metrics() -> dict:
 
 
 @single_gpu_only
+def test_draft_decode_padding_after_skipped_drafts(vllm_runner, monkeypatch):
+    """A smaller batch can reuse a draft graph after a step that skipped drafts."""
+    # Queue each whole batch before the scheduler takes its first step.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    model = "Qwen/Qwen3-0.6B"
+    with vllm_runner(
+        model,
+        max_model_len=256,
+        max_num_seqs=8,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+        compilation_config={
+            "mode": 0,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8],
+        },
+        speculative_config={
+            "method": "draft_model",
+            "model": model,
+            "num_speculative_tokens": 2,
+            "draft_sample_method": "greedy",
+            "enable_adaptive_verification": False,
+        },
+    ) as runner:
+        # Skipping drafts leaves -1 in all eight rows. The next draft prefill
+        # updates seven rows before decode replays the eight-request graph.
+        for size, limit in [(8, 1), (7, 4)]:
+            outputs = runner.llm.generate(
+                ["The capital of France is"] * size,
+                SamplingParams(temperature=0, max_tokens=limit, ignore_eos=True),
+            )
+            assert len(outputs) == size
+            for output in outputs:
+                assert output.outputs[0].finish_reason == "length"
+                assert len(output.outputs[0].token_ids) == limit
+        assert compute_acceptance_rate(runner.llm.get_metrics()) > 0
+
+
+@single_gpu_only
 def test_draft_temperature_scale_handles_mixed_target_temperatures(
     vllm_runner, monkeypatch
 ):
