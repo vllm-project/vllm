@@ -1090,10 +1090,9 @@ def _addmm_impl(bias, a, b, beta, alpha, out):
         upcast = a.dtype in (torch.float16, torch.bfloat16)
         result = mm_batch_invariant(a, b, out_dtype=torch.float32 if upcast else None)
         if alpha != 1:
-            result = result * alpha
+            result.mul_(alpha)
         if beta != 0:
-            bias_term = bias.float() if upcast else bias
-            result = result + (bias_term if beta == 1 else beta * bias_term)
+            result.add_(bias, alpha=beta)
         if upcast:
             result = result.to(a.dtype)
     if out is None:
