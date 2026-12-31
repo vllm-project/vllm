@@ -1,0 +1,20 @@
+[package]
+name = "vllm-kv-cache-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_rust_kv_cache"
+crate-type = ["cdylib"]
+# Exercised from Python; a Rust test binary would have to link libpython.
+test = false
+doctest = false
+
+[dependencies]
+pyo3.workspace = true
+thiserror-ext.workspace = true
+vllm-kv-cache.workspace = true
+
+[lints]
+workspace = true

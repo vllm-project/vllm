@@ -3,9 +3,9 @@
 
 import pytest
 
-from tests.v1.core.test_prefix_caching import (
+from tests.v1.core.kv_cache_test_utils import (
     _make_hybrid_kv_cache_config,
-    make_kv_cache_manager,
+    make_python_manager,
     make_request,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp import GDPStateManager
@@ -48,7 +48,7 @@ def test_gdp_prompt_reuse_under_pressure(status, steps, length, interval, expect
     if interval is not None:
         policy = policy.replace_params(prompt_refresh_interval=interval)
     config.kv_cache_groups[1].manager_config = policy
-    cache = make_kv_cache_manager(
+    cache = make_python_manager(
         config,
         max_model_len=4096,
         enable_caching=True,

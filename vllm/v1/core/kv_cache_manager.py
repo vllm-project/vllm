@@ -5,8 +5,9 @@ import itertools
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, overload
+from typing import Any, Literal, NamedTuple, cast, overload
 
+from vllm import envs
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -180,6 +181,24 @@ class BlockHashInfo(NamedTuple):
     block_hash: BlockHashWithGroupId | None
     secondary_hashes: tuple[BlockHashWithGroupId, ...] = ()
     num_tokens: int | None = None
+
+
+def _connector_prefix_hit(
+    config: KVCacheConfig, per_group_hits: Sequence[int], fa_group_id: int
+) -> tuple[int, bool] | None:
+    """Return the local hit and divergence flag, or None to reconcile groups."""
+    fa_hit = per_group_hits[fa_group_id]
+    diverged = False
+    for hit, group in zip(per_group_hits, config.kv_cache_groups, strict=True):
+        if hit == fa_hit:
+            continue
+        # Only Mamba state can lag the full-attention hit among cacheable groups.
+        if hit > fa_hit or (
+            group.prefix_cacheable and not issubclass(group.manager_cls, MambaManager)
+        ):
+            return None
+        diverged = True
+    return fa_hit, diverged
 
 
 class KVCacheManager:
@@ -577,22 +596,13 @@ class KVCacheManager:
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits) or any(
-            hit < per_group_hits[fa_group_id]
-            for hit, group in zip(
-                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
-            )
-            if group.prefix_cacheable
-            and not issubclass(group.manager_cls, MambaManager)
-        ):
-            # Attention KV must cover the local boundary; only a shorter Mamba
-            # state can be supplied by the connector.
+        hit = _connector_prefix_hit(self.kv_cache_config, per_group_hits, fa_group_id)
+        if hit is None:
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
-        blocks = self.create_kv_cache_blocks(computed)
+        num_local, diverged = hit
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
-        return blocks, num_local, 0, min(per_group_hits) < num_local
+        return self.create_kv_cache_blocks(computed), num_local, 0, diverged
 
     def allocate_slots(
         self,
@@ -1301,3 +1311,34 @@ class KVCacheManager:
     def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
         """Whether any group must wait a step to take this prefix-cache hit."""
         return self.coordinator.defers_hit(new_computed_blocks.blocks)
+
+
+def create_kv_cache_manager(
+    *, requires_gpu_block_pool: bool = False, **kwargs: Any
+) -> KVCacheManager:
+    """Select the KV cache backend without importing Rust in Python mode."""
+    mode = envs.VLLM_USE_RUST_KV_CACHE_MANAGER
+    if requires_gpu_block_pool and mode is True:
+        raise ValueError("The configured KV connector requires a Python BlockPool")
+    if mode is False or requires_gpu_block_pool:
+        return KVCacheManager(**kwargs)
+
+    try:
+        from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+    except ImportError as exc:
+        if mode is True or exc.name != "vllm._rust_kv_cache":
+            raise
+        reason = str(exc)
+    else:
+        reason = None
+        if mode is None:
+            reason = RustKVCacheManager.unsupported_reason(kwargs["kv_cache_config"])
+        if reason is None:
+            return cast(KVCacheManager, RustKVCacheManager(**kwargs))
+
+    logger.warning_once(
+        "VLLM_USE_RUST_KV_CACHE_MANAGER=auto falling back to Python "
+        "KVCacheManager (%s).",
+        reason,
+    )
+    return KVCacheManager(**kwargs)
