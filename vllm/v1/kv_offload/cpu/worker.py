@@ -154,15 +154,16 @@ class CopyPlanner:
             if canonical_layout
             else None
         )
-        self._coalesce = coalesce
-        self._direct_group_bytes: list[int] = (
-            []
-            if canonical_layout
-            else [
-                sum(ref.page_size_bytes for ref in layer_refs)
-                for layer_refs in layer_refs_per_group
-            ]
-        )
+        self._coalesce_by_group: list[bool] = []
+        self._direct_group_bytes: list[int] = []
+        if not canonical_layout:
+            for refs in layer_refs_per_group:
+                self._direct_group_bytes.append(sum(r.page_size_bytes for r in refs))
+                # Multiple blocks can merge within a chunk even on strided rows.
+                contiguous = blocks_per_chunk > 1 or any(
+                    cpu_rows[r.tensor_idx].stride == r.page_size_bytes for r in refs
+                )
+                self._coalesce_by_group.append(coalesce and contiguous)
 
     def _estimate_max_copy_ops(self, group_sizes: Sequence[int]) -> int:
         """Upper bound on the number of copy descriptors for a transfer.
@@ -291,7 +292,7 @@ class CopyPlanner:
                     dev_ptrs,
                     cpu_ptrs,
                     device_ptrs.sizes[dev_ops],
-                    self._coalesce,
+                    self._coalesce_by_group[g.group_idx],
                     self._pin_interior_bounds,
                     out_direct,
                     op_idx,
