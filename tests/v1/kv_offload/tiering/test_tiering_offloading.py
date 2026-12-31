@@ -5038,19 +5038,15 @@ def test_promotion_preserves_prefix_under_pressure():
     assert out.evicted_keys == [tail]
 
 
-def test_tiering_lease_invalidate_keeps_the_storage_copy(manager_lock):
+def test_tiering_lease_invalidate_keeps_the_storage_copy(
+    deferred_tiering_manager, manager_lock
+):
     """`cpu.invalidate` drops a lease's chunks from the CPU tier only."""
-    primary = CPUPrimaryTierOffloadingManager(
-        num_chunks=2, mmap_region=_mock_mmap_region(2)
-    )
+    create, primary, spec, _ = deferred_tiering_manager
     secondary = ExampleSecondaryTierManager(
-        offloading_spec=_MOCK_OFFLOADING_SPEC,
-        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
-        tier_type="example",
+        spec, _parent_ctx(primary.get_kv_memoryview(), manager_lock), "example"
     )
-    manager = TieringOffloadingManager(
-        lock=manager_lock, primary_tier=primary, secondary_tiers=[secondary]
-    )
+    manager = create(secondary)
     keys = to_keys([1])
 
     def request(req_id: str, action_type: str) -> ReqContext:
@@ -5071,7 +5067,6 @@ def test_tiering_lease_invalidate_keeps_the_storage_copy(manager_lock):
     assert manager.primary_tier.lookup(keys, end) == [LookupResult.MISS]
     # A session that comes back can still be promoted from storage.
     assert manager.lookup(keys, end) == [LookupResult.HIT_PENDING]
-    secondary.shutdown()
 
 
 def test_tiering_request_invalidate_keeps_promoted_keys():
