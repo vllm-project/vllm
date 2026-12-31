@@ -989,43 +989,82 @@ def _offload_metadata(output: SchedulerOutput) -> OffloadingConnectorMetadata:
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("load", ["async", "sync", "miss"])
 @pytest.mark.parametrize("reset", [False, True])
-def test_peer_load_waits_only_for_the_store_it_overlaps(request, load, reset):
-    """Only the first store overlaps the peer, even with a longer forward."""
+def test_peer_load_waits_only_for_overlapping_stores(request, load, reset):
+    """A sync peer can write the tail block even when we recompute its token."""
     config = _cpu_range_config(
         {
-            "lookup_responses": [0, 0, 0 if load == "miss" else 16],
+            "lookup_responses": [0, 0, 0, 0 if load == "miss" else 16],
             "async": load == "async",
         }
     )
     config.scheduler_config.async_scheduling = False
-    scheduler = create_scheduler(config, num_blocks=5)
+    scheduler = create_scheduler(config, num_blocks=4)
     request.addfinalizer(scheduler.shutdown)
-    stores = []
-    for _ in range(2):
-        writer = create_request(num_tokens=32, max_tokens=1)
-        scheduler.add_request(writer)
-        output = scheduler.schedule()
-        cpu = _offload_metadata(output)
-        ((job_id, job),) = cpu.store_jobs.items()
+    stores = {}
+    for _ in range(3):
+        ((job_id, job),) = _prefill_cpu_store(
+            scheduler, 16, 0, complete_store=False
+        ).items()
         assert isinstance(job.src_spec, GPULoadStoreSpec)
-        stores.append((job_id, set(job.src_spec.block_ids)))
-        scheduler.update_from_output(output, create_model_runner_output([writer]))
+        (source,) = job.src_spec.block_ids.tolist()
+        stores[source] = job_id
+    assert len(stores) == 3
 
     if reset:
         assert scheduler.reset_connector_cache()
-    reader = create_request(num_tokens=64 if load == "sync" else 32)
+    reader = create_request(num_tokens=17)
     scheduler.add_request(reader)
     output = scheduler.schedule()
     cpu = _offload_metadata(output)
     (targets,) = scheduler.kv_cache_manager.get_block_ids(reader.request_id)
-    assert targets[0] in stores[0][1]
-    if load == "sync":
-        assert set(targets[2:]) == stores[1][1]
-        assert cpu.jobs_to_flush == {stores[0][0], stores[1][0]}
+    assert len(targets) == (1 if load == "async" else 2)
+    overlaps = {stores[block] for block in targets}
+    assert cpu.jobs_to_flush == (set(stores.values()) if reset else overlaps)
+    assert cpu.jobs_to_wait == (set() if load == "miss" else overlaps)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("resume", ["streaming", "async_load"])
+def test_peer_load_ignores_resumed_requests(request, resume):
+    """Only the sync peer needs a host wait. The resumed request just computes."""
+    config = _cpu_range_config({"lookup_responses": [0, 0, 0, 0, 16], "async": False})
+    config.scheduler_config.async_scheduling = False
+    scheduler = create_scheduler(config, num_blocks=5)
+    request.addfinalizer(scheduler.shutdown)
+    _prefill_cpu_store(scheduler, 16, 16, complete_store=True)
+    assert scheduler.reset_prefix_cache(reset_connector=False)
+    # Leave one block without a pending store for the session. Its continuation
+    # reuses the first store's block and the sync peer reuses the other two.
+    (compute_store,) = _prefill_cpu_store(scheduler, 16, 0, complete_store=False)
+    (peer_store,) = _prefill_cpu_store(scheduler, 32, 0, complete_store=False)
+    if resume == "streaming":
+        session = create_request(request_id=0, num_tokens=16, max_tokens=1)
+        session.resumable = True
+        scheduler.add_request(session)
+        output = scheduler.schedule()
+        assert _offload_metadata(output).store_jobs
+        scheduler.update_from_output(output, create_model_runner_output([session]))
+        assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        continuation = create_request(request_id=0, num_tokens=1)
+        continuation.resumable = True
+        scheduler.add_request(continuation)
     else:
-        assert set(targets).isdisjoint(stores[1][1])
-    assert cpu.jobs_to_flush and stores[0][0] in cpu.jobs_to_flush
-    assert cpu.jobs_to_wait == (set() if load == "miss" else {stores[0][0]})
+        session = create_request(num_tokens=17, common_prefix_len=16)
+        scheduler.add_request(session)
+        output = scheduler.schedule()
+        assert session.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        (load_id,) = _offload_metadata(output).load_jobs
+        report = OffloadingWorkerMetadata(completed_jobs={load_id: 1})
+        _finish_range_load(scheduler, session, output, report)
+
+    reader = create_request(num_tokens=17)
+    scheduler.add_request(reader)
+    output = scheduler.schedule()
+    assert output.has_sync_kv_loads
+    assert output.num_scheduled_tokens == {session.request_id: 1, reader.request_id: 1}
+    cpu = _offload_metadata(output)
+    assert cpu.jobs_to_wait == {peer_store}
+    assert cpu.jobs_to_flush == {compute_store, peer_store}
 
 
 @pytest.mark.cpu_test

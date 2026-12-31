@@ -2203,7 +2203,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                 )
         if num_external_tokens == 0 and not window_group_ids:
-            if shared_groups and self._offloading_enabled:
+            # Core skips lookup when resuming with resident KV. A deferred
+            # async load is already parked when this hook first runs.
+            may_load = (
+                request.num_computed_tokens == 0
+                or request.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+            )
+            if may_load and shared_groups and self._offloading_enabled:
                 self._possible_peer_loads.append(
                     _LoadAllocation(req_status, shared_groups)
                 )
@@ -2636,13 +2642,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         return job_id
 
     def _peer_load_destinations(self, output: SchedulerOutput) -> set[int]:
-        """Return just the peer's part of each adopted hit."""
+        """Return the blocks a peer may write outside our own load."""
         destinations: set[int] = set()
         for state, groups, own in self._possible_peer_loads:
             req = state.req
             local = state.num_locally_computed_tokens
-            running = req.status is RequestStatus.RUNNING
-            if running and (
+            if req.status is RequestStatus.RUNNING and (
                 not output.has_sync_kv_loads or req.num_computed_tokens <= local
             ):
                 continue
@@ -2650,12 +2655,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._groups_sharing_offload_pool, groups, strict=True
             ):
                 prefix = self._num_prefix_blocks(group_idx, local)
-                # For a sync hit the remaining suffix is written by compute.
-                end = len(blocks)
-                config = self._group_configs_by_id.get(group_idx)
-                if running and config is not None:
-                    end = cdiv(req.num_computed_tokens, config.tokens_per_block)
-                destinations.update(blocks[prefix:end])
+                # A sync peer can also write the block of a recomputed tail token.
+                destinations.update(blocks[prefix:])
             # A sibling may own either side of our range.
             destinations.difference_update(own)
         self._possible_peer_loads.clear()
