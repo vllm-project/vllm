@@ -450,11 +450,16 @@ steps:
       # on this 1-GPU agent only the CPU-side runtime tests and the six
       # single-GPU numerics cases run, and the dedicated mi355_8 step
       # :amd: (MI355) Kimi-K3 Specialized Decode already runs all of them.
+      # The three relocated policy suites require CUDA/CuTeDSL imports and
+      # run only in the B200 step.
       - >-
         pytest -v -s
         tests/models/kimi_k3
         --ignore=tests/models/kimi_k3/test_prefix_cache.py
         --ignore=tests/models/kimi_k3/amd_specialized_decode
+        --ignore=tests/models/kimi_k3/nvidia/test_specialized_decode_dsa_query_order.py
+        --ignore=tests/models/kimi_k3/nvidia/test_specialized_decode_local_topk_cluster.py
+        --ignore=tests/models/kimi_k3/nvidia/test_specialized_decode_prefetch.py
 
 - label: ":nvidia: (B200) ZAYA1"
   key: zaya-unit-tests-b200
