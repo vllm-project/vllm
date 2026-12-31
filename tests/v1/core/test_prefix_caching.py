@@ -4821,6 +4821,16 @@ def test_reset_clears_snapshots(second, deferred_free):
     pool.get_new_blocks(pool.num_gpu_blocks - 1)
 
 
+def test_abort_preempted_decode_request_with_output_in_flight():
+    """Preemption resets the computed tokens before the last output returns."""
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    request = make_request("0", list(range(20)), 16, sha256)
+    request.has_remote_recurrent_state = True
+    request.num_in_flight_tokens = 16
+    request.status = RequestStatus.FINISHED_ABORTED
+    manager.free(request)
+
+
 def test_can_reset_prefix_cache_counts_deferred_refs_per_pool():
     """Blocks with the same ID in different pools have independent owners."""
     pool_a = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)

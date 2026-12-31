@@ -190,8 +190,9 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
         if self.snapshot_cache is not None:
+            # Preemption resets the computed tokens while outputs are in flight.
             processed = min(
-                request.num_computed_tokens - request.num_in_flight_tokens,
+                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
                 len(request.block_hashes) * self.hash_block_size,
             )
             if (
