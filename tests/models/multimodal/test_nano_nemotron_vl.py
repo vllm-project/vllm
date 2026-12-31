@@ -1482,7 +1482,11 @@ def _omni_audio_graph_kwargs() -> dict:
         trust_remote_code=model_info.trust_remote_code,
         load_format="dummy",
         enforce_eager=False,
-        compilation_config={"cudagraph_mode": "NONE", "cudagraph_mm_encoder": True},
+        compilation_config={
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_max_token_budget": 1024,
+        },
         max_model_len=4096,
         max_num_seqs=2,
         limit_mm_per_prompt={"image": 0, "video": 0, "audio": 2},
@@ -1525,7 +1529,7 @@ def _check_audio_encoder_graphs(worker):
         return manager.execute(inputs), model.embed_multimodal(**inputs)
 
     with torch.inference_mode():
-        for seconds in ([3], [0.3, 12, 5], [31, 2], [5.12] * 16):
+        for seconds in ([3], [0.3, 12, 5], [31, 2], [5.12] * 15):
             hits = manager.graph_hits
             for actual, expected in zip(*run(seconds), strict=True):
                 assert actual.shape == expected.shape

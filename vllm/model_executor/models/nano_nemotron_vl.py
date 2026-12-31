@@ -96,7 +96,6 @@ from vllm.multimodal.video_prune.evs import (
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
-from vllm.transformers_utils.configs.parakeet import ExtractorConfig
 from vllm.transformers_utils.processors.internvl import get_internvl_target_ratios
 from vllm.transformers_utils.processors.nano_nemotron_vl import (
     AUDIO_CONTEXT,
@@ -124,7 +123,6 @@ from .utils import _merge_multimodal_embeddings
 logger = init_logger(__name__)
 
 _MIN_AUDIO_CUDAGRAPH_BUDGET = 64
-_MAX_AUDIO_CUDAGRAPH_BUDGET = 1024
 
 MAX_AUDIO_LEN_S = 10 * 60  # 10 minutes
 
@@ -1735,7 +1733,6 @@ class NemotronH_Nano_VL_V2(
         max_budget = min(
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.model_config.max_model_len,
-            _MAX_AUDIO_CUDAGRAPH_BUDGET,
         )
         return min(_MIN_AUDIO_CUDAGRAPH_BUDGET, max_budget), max_budget
 
@@ -1745,14 +1742,18 @@ class NemotronH_Nano_VL_V2(
         feature_attention_mask = mm_kwargs["feature_attention_mask"]
         clip_frames = feature_attention_mask.sum(dim=1).tolist()
         clip_tokens = self._get_audio_clip_tokens(feature_attention_mask)
+        assert self.sound_encoder is not None
+        clip_gap = self.sound_encoder.clip_gap
         specs = []
         start = 0
         for num_clips in mm_kwargs["audio_num_clips"].tolist():
             end = start + num_clips
+            tokens = sum(clip_tokens[start:end])
             specs.append(
                 EncoderItemSpec(
                     input_size=sum(clip_frames[start:end]),
-                    output_tokens=sum(clip_tokens[start:end]),
+                    output_tokens=tokens,
+                    path_output_tokens={"default": tokens + num_clips * clip_gap},
                 )
             )
             start = end
@@ -1779,15 +1780,7 @@ class NemotronH_Nano_VL_V2(
         axis_keys: tuple[Hashable, ...] | None = None,
     ) -> EncoderCudaGraphCaptureInputs:
         assert self.sound_encoder is not None
-        extractor_config = ExtractorConfig.from_hf_config(self.config.sound_config)
-        full_clip_tokens = (
-            extractor_config.clip_duration_s
-            * extractor_config.sampling_rate
-            // extractor_config.hop_length
-            // extractor_config.subsampling_factor
-        )
-        max_clips = max_batch_size + token_budget // full_clip_tokens
-        num_rows = round_up(token_budget + max_clips * self.sound_encoder.clip_gap, 8)
+        num_rows = round_up(token_budget, 8)
         return EncoderCudaGraphCaptureInputs(
             values={
                 "hidden_states": torch.zeros(
