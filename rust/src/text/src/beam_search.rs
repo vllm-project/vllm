@@ -723,7 +723,7 @@ impl TextLlm {
             kv_transfer_params: None,
             ec_transfer_params: None,
             sampling_mask: None,
-            spec_decode_metrics: None,
+            spec_decode_chunks: Default::default(),
             weight_versions: Default::default(),
             routed_experts: Default::default(),
             aux_objects: None,

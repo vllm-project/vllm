@@ -18,7 +18,7 @@ from vllm.lora.model_manager import (
 )
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest, _TensorLoRARequest
-from vllm.lora.utils import get_adapter_absolute_path
+from vllm.lora.utils import LORA_ADAPTER_FILES, get_adapter_absolute_path
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 logger = init_logger(__name__)
@@ -132,7 +132,9 @@ class WorkerLoRAManager:
                     }
                 )
             else:
-                lora_path = get_adapter_absolute_path(lora_request.lora_path)
+                lora_path = get_adapter_absolute_path(
+                    lora_request.lora_path, allow_patterns=LORA_ADAPTER_FILES
+                )
                 peft_helper = PEFTHelper.from_local_dir(
                     lora_path, self.max_position_embeddings
                 )
