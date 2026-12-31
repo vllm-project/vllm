@@ -40,6 +40,9 @@ class HintKeyOutcomes(NamedTuple):
     retained: int = 0
 
 
+_NO_HINT_KEY_OUTCOMES = HintKeyOutcomes()
+
+
 @dataclass(slots=True)
 class _Lease:
     # Keys granted to this lease; some may have no chunk now.
@@ -154,7 +157,8 @@ class RetentionLeases:
 
         The `missing` keys join the lease without a chunk to retain, up to the
         limit of `num_chunks`: `on_key_inserted` retains the ones that are stored
-        while it is live.
+        while it is live. A refresh that prunes all evicted keys and leaves the
+        lease with no keys drops it instead of keeping an empty entry.
         """
         lease = self._leases.get(lease_id)
         if lease is None and len(self._leases) >= MAX_LEASES:
@@ -181,6 +185,10 @@ class RetentionLeases:
                 return True
             lease = self._leases[lease_id] = _Lease(set(), expires_at)
             heapq.heappush(self._expiry_heap, (expires_at, lease_id))
+        elif not lease.keys and not resident and not admitted:
+            del self._leases[lease_id]
+            self._compact_expiry_heap()
+            return True
         elif expires_at > lease.expires_at:
             # Refresh extends but never shortens the lease.
             lease.expires_at = expires_at
@@ -262,7 +270,7 @@ class RetentionLeases:
         """
         pending = self._pending_retains.pop(req_context.req_id, None)
         if pending is None:
-            return HintKeyOutcomes()
+            return _NO_HINT_KEY_OUTCOMES
         now = time.monotonic()
         self.sweep_expired(now)
         num_keys = 0

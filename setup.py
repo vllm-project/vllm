@@ -1004,8 +1004,10 @@ class precompiled_wheel_utils:
             print(f"Using user-specified precompiled wheel location: {wheel_location}")
             return wheel_location, None
         else:
+            variant = os.getenv("VLLM_PRECOMPILED_WHEEL_VARIANT", None)
             # ROCm: resolve wheels from wheels.vllm.ai with environment-matched variant
-            if precompiled_wheel_utils.is_rocm_system():
+            may_use_rocm = variant is None or variant.startswith("rocm")
+            if may_use_rocm and precompiled_wheel_utils.is_rocm_system():
                 return precompiled_wheel_utils.determine_wheel_url_rocm()
 
             import platform
@@ -1013,7 +1015,6 @@ class precompiled_wheel_utils:
             arch = platform.machine()
             # try to fetch the wheel metadata from the nightly wheel repo,
             # detecting CUDA variant from system if not specified
-            variant = os.getenv("VLLM_PRECOMPILED_WHEEL_VARIANT", None)
             if variant is None:
                 variant = precompiled_wheel_utils.detect_system_cuda_variant()
             commit = os.getenv("VLLM_PRECOMPILED_WHEEL_COMMIT", "").lower()

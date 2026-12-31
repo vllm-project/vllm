@@ -41,6 +41,7 @@ from vllm.distributed import (
 from vllm.distributed.utils import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -94,13 +95,16 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
     KVCacheLayerConfig,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.worker.gpu.spec_decode.speculator_config import DraftModelSpeculatorConfig
 
 from .gdp_replay import (
     FLUSH_MIN,
@@ -649,6 +653,51 @@ def _gdp_checkpoint_split(
 
 
 DEFAULT_GDP_PROMPT_REFRESH_INTERVAL = 16
+DEFAULT_GDP_TAIL_LOOKBACK_TOKENS = 128
+
+
+def use_prompt_cache(config: VllmConfig) -> bool:
+    cache = config.cache_config
+    return (
+        cache.enable_prefix_caching
+        and cache.prefix_cache_retention_interval == 0
+        and not cache.enable_mamba_shared_prefix_checkpoint
+        and config.kv_transfer_config is None
+    )
+
+
+def prompt_lookback(config: VllmConfig) -> int:
+    extra = config.additional_config
+    key = "gdp_tail_lookback_tokens"
+    spec = config.speculative_config
+    # A separate drafter's attention layers do not save our earlier prefix key.
+    separate_draft = (
+        spec is not None
+        and spec.method != "mtp"
+        and isinstance(spec.speculator_config, DraftModelSpeculatorConfig)
+    )
+    if not isinstance(extra, dict) or key not in extra:
+        if separate_draft or not use_prompt_cache(config):
+            return 0
+        return DEFAULT_GDP_TAIL_LOOKBACK_TOKENS
+    tokens = extra[key]
+    if type(tokens) is not int or tokens < 0:
+        raise ValueError(f"{key} must be a non-negative integer")
+    if tokens and separate_draft:
+        raise ValueError(f"{key} must be 0 with a separate draft model")
+    if not use_prompt_cache(config):
+        logger.warning_once(
+            "Ignoring gdp_tail_lookback_tokens. It requires local prefix caching "
+            "with retention interval 0 and shared-prefix checkpoints disabled."
+        )
+        return 0
+    return tokens
+
+
+def tail_checkpoint(exact: int, page_size: int, unit: int, lookback: int) -> int:
+    """Leave room for edits without replaying past the last full page."""
+    full = round_down(exact, page_size)
+    return max(full, round_down(exact - lookback, unit))
 
 
 class GDPStateManager(MambaManager):
@@ -657,6 +706,7 @@ class GDPStateManager(MambaManager):
     @dataclass(frozen=True, slots=True)
     class Params(MambaManager.Params):
         prompt_refresh_interval: int = DEFAULT_GDP_PROMPT_REFRESH_INTERVAL
+        tail_lookback_tokens: int = DEFAULT_GDP_TAIL_LOOKBACK_TOKENS
 
         def __post_init__(self) -> None:
             interval = self.prompt_refresh_interval
@@ -677,19 +727,23 @@ class GDPStateManager(MambaManager):
         exact = super()._select_prefill_checkpoint(
             query_start, query_end, prefill_end, num_prompt_tokens, retention_interval
         )
-        # If the last chunk crosses a page, saving that boundary handles
-        # tail edits at the cost of replaying the tail on unchanged returns.
-        if query_start <= 0 or self.block_size != self.scheduler_block_size:
-            return exact
-        page = round_down(exact, self.block_size)
-        if page == query_start + self.block_size and is_mamba_prefill_checkpoint_valid(
-            query_start,
-            query_end,
-            page,
-            self.block_pool.hash_block_size,
-            self.prefill_checkpoint_alignment,
+        if (
+            not exact
+            or query_start <= 0
+            or num_prompt_tokens is None
+            or query_end < num_prompt_tokens
+            or self.block_size != self.scheduler_block_size
         ):
-            return page
+            return exact
+        params = cast(GDPStateManager.Params, self.manager_config.params)
+        unit = self.block_pool.hash_block_size
+        position = tail_checkpoint(
+            exact, self.block_size, unit, params.tail_lookback_tokens
+        )
+        if is_mamba_prefill_checkpoint_valid(
+            query_start, query_end, position, unit, self.prefill_checkpoint_alignment
+        ):
+            return position
         return exact
 
     @override
@@ -700,19 +754,26 @@ class GDPStateManager(MambaManager):
         self._steps_since_refresh = (self._steps_since_refresh + 1) % interval
 
     @override
-    def cache_blocks(
+    def prepare_prefill_checkpoint(
         self,
-        request: Request,
-        num_tokens: int,
+        request: Request | None,
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
-    ) -> None:
-        super().cache_blocks(
-            request, num_tokens, retention_interval, replay_boundaries=replay_boundaries
-        )
-        if self._steps_since_refresh == 0:
+    ) -> tuple[int, KVCacheBlock] | None:
+        # Allocation runs on decode steps even when no block is ready to cache.
+        if request is not None and self._steps_since_refresh == 0:
             self._refresh_prompt(request)
+        return super().prepare_prefill_checkpoint(
+            request,
+            total_computed_tokens,
+            num_tokens_main_model,
+            prefill_end,
+            num_prompt_tokens,
+            retention_interval,
+        )
 
     @override
     def cache_blocks_on_free(self, request: Request) -> None:
@@ -738,21 +799,126 @@ class GDPStateManager(MambaManager):
         replay = get_reusable_prefix_length(
             request.num_prompt_tokens, pool.num_hash_lookahead_tokens, unit
         )
-        # A suffix edit may still match the last full block. Favor exact replay.
+        # The next turn can reuse our new checkpoint, a full page, or the
+        # prefix we resumed from if the edit invalidates both newer states.
         full = round_down(replay, self.block_size)
-        boundaries = (full, replay) if full != replay else (replay,)
-        group_ids = [self.kv_cache_group_id]
-        for boundary in boundaries:
+        params = cast(GDPStateManager.Params, self.manager_config.params)
+        tail = tail_checkpoint(
+            replay, self.block_size, unit, params.tail_lookback_tokens
+        )
+        hit = self._req_hit.get(request.request_id)
+        keys = [hit] if hit is not None else []
+        for boundary in (full, tail, replay):
             idx = boundary // unit - 1
-            if not 0 <= idx < len(request.block_hashes):
-                continue
-            blocks = pool.get_cached_block(request.block_hashes[idx], group_ids)
-            if blocks is None:
-                continue
-            (block,) = blocks
-            if block.ref_cnt == 0:
-                pool.free_block_queue.remove(block)
-                pool.free_block_queue.append(block)
+            if 0 <= idx < len(request.block_hashes):
+                keys.append(request.block_hashes[idx])
+        for key in dict.fromkeys(keys):
+            blocks = pool.get_cached_block(key, [self.kv_cache_group_id])
+            if blocks and blocks[0].ref_cnt == 0:
+                pool.touch(blocks)
+                pool.free_blocks(blocks)
+
+
+class ShortcutAttentionManager(FullAttentionManager):
+    """Keep attention KV reachable at the same positions as the GDP states."""
+
+    @dataclass(frozen=True, slots=True)
+    class Params(FullAttentionManager.Params):
+        tail_lookback_tokens: int
+
+    def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
+        super().__init__(kv_cache_group, **kwargs)
+        params = cast(ShortcutAttentionManager.Params, self.manager_config.params)
+        self.lookback = params.tail_lookback_tokens
+        self._resume_tokens: dict[str, int] = {}
+
+    @override
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        # The accepted hit can be shorter than the source block's primary key.
+        if num_local_computed_tokens % self.block_size:
+            self._resume_tokens[request_id] = num_local_computed_tokens
+
+    @override
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._resume_tokens.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
+
+    @override
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        req_id = request.request_id
+        before = self.num_cached_block.get(req_id, 0)
+        super().cache_blocks(
+            request, num_tokens, retention_interval, replay_boundaries=replay_boundaries
+        )
+        # Copy-on-write and promotion to a full page both drop partial keys.
+        promoted = self.num_cached_block.get(req_id, 0) > before
+        if not promoted and request.num_computed_tokens >= request.num_prompt_tokens:
+            return
+        if self.block_size != self.scheduler_block_size:
+            return
+        pool = self.block_pool
+        unit = pool.hash_block_size
+        exact = get_reusable_prefix_length(
+            request.num_prompt_tokens, pool.num_hash_lookahead_tokens, unit
+        )
+        # A preempted request can resume past the prompt. Extending a partial
+        # block drops its shorter keys, so restore those after the resume key.
+        resume = self._resume_tokens.get(req_id, 0)
+        positions = [resume]
+        if resume > exact:
+            positions.append(exact)
+        if self.lookback and num_tokens >= exact:
+            positions.append(
+                tail_checkpoint(exact, self.block_size, unit, self.lookback)
+            )
+        blocks = self.req_to_blocks[req_id]
+        for position in positions:
+            page, offset = divmod(position, self.block_size)
+            if offset and position <= num_tokens:
+                block = blocks[page]
+                pool.cache_partial_block(
+                    request, block, position, self.kv_cache_group_id, self.block_size
+                )
+
+
+def attention_config(
+    layer: KVCacheLayerConfig, config: VllmConfig
+) -> KVCacheLayerConfig:
+    lookback = prompt_lookback(config)
+    if not use_prompt_cache(config):
+        return layer
+    if layer.manager_cls is not FullAttentionManager:
+        raise ValueError("Shortcut prompt caching requires FullAttentionManager")
+    manager = ShortcutAttentionManager.config(
+        **asdict(layer.manager_config.params), tail_lookback_tokens=lookback
+    )
+    return replace(layer, manager_config=manager)
+
+
+class ShortcutAttention(Attention):
+    @override
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        layer = super().get_kv_cache_config(vllm_config)
+        return attention_config(layer, vllm_config) if layer is not None else None
 
 
 class NemotronShortcutGDPMixer(nn.Module, MambaBase):
@@ -1022,14 +1188,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     @override
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         config = super().get_kv_cache_config(vllm_config)
-        cache = vllm_config.cache_config
-        if (
-            config is None
-            or not cache.enable_prefix_caching
-            or cache.prefix_cache_retention_interval != 0
-            or cache.enable_mamba_shared_prefix_checkpoint
-            or vllm_config.kv_transfer_config is not None
-        ):
+        lookback = prompt_lookback(vllm_config)
+        if config is None or not use_prompt_cache(vllm_config):
             return config
         if config.manager_cls is not MambaManager:
             raise RuntimeError(
@@ -1037,6 +1197,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 "Revisit the Nemotron Shortcut checkpoint workaround for #61281."
             )
         params = asdict(config.manager_config.params)
+        params["tail_lookback_tokens"] = lookback
         extra = vllm_config.additional_config
         key = "gdp_prompt_refresh_interval"
         if isinstance(extra, dict) and key in extra:
