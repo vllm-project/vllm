@@ -195,8 +195,6 @@ fn encode_embedding(
 
 #[cfg(test)]
 mod tests {
-    use base64::Engine as _;
-
     use super::*;
 
     #[test]

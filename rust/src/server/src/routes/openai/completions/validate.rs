@@ -179,7 +179,7 @@ mod tests {
             spaces_between_special_tokens: false,
             ..base_request()
         };
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
@@ -188,7 +188,7 @@ mod tests {
             logprobs: Some(1),
             ..base_request()
         };
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
@@ -197,7 +197,7 @@ mod tests {
             logprobs: Some(-1),
             ..base_request()
         };
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
@@ -206,7 +206,7 @@ mod tests {
             length_penalty: Some(1.0),
             ..base_request()
         };
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
 
         let request = CompletionRequest {
             length_penalty: Some(2.0),
@@ -229,14 +229,14 @@ mod tests {
             "prompt_embeds": null,
         }))
         .expect("parse request");
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
 
         let request: CompletionRequest = serde_json::from_value(json!({
             "prompt": "hello",
             "prompt_embeds": [],
         }))
         .expect("parse request");
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
@@ -255,7 +255,7 @@ mod tests {
             prompt_logprobs: Some(-1),
             ..base_request()
         };
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
@@ -266,7 +266,7 @@ mod tests {
             max_tokens: Some(0),
             ..base_request()
         };
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
@@ -279,7 +279,7 @@ mod tests {
         }))
         .expect("parse request");
 
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
