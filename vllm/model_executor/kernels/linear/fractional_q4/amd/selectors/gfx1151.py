@@ -2,50 +2,60 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from ..rdna3.types import (
-    BurstM16Config,
-    BurstM32Config,
     DotConfig,
     Iu4LdsConfig,
     Iu8KSplitConfig,
-    MultiWaveConfig,
     PersistentPanelConfig,
     PrefetchActivationLdsConfig,
     PrefillConfig,
     PrefillWeightLdsConfig,
-    TiledM32Config,
+    W4A16WmmaConfig,
     WmmaConfig,
 )
 from .drafter import pick_w4a16_config
 
+
+def _bulk(*, waves_n: int, tiles_m: int = 1, w_hint: int = 2, lds_cap_kb: int = 0):
+    # Keep 8 KiB per activation stage for both M16 and M32.
+    return W4A16WmmaConfig(
+        weight_load="bulk",
+        stage_k=256 // tiles_m,
+        tiles_m=tiles_m,
+        waves_n=waves_n,
+        w_hint=w_hint,
+        lds_cap_kb=lds_cap_kb,
+    )
+
+
 DRAFTER_PINS = {
-    (1, 6144, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=0),
-    (1, 6656, 4096): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=16),
-    (1, 6656, 19968): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (1, 6656, 33280): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (1, 10240, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (1, 39936, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (8, 6144, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=16),
-    (8, 6656, 4096): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=16),
-    (8, 6656, 19968): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (8, 6656, 33280): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=0),
-    (8, 10240, 6656): BurstM16Config(waves_n=8, w_hint=0, lds_cap_kb=16),
-    (8, 39936, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (12, 6144, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=16),
-    (12, 6656, 4096): BurstM16Config(waves_n=7, w_hint=0, lds_cap_kb=16),
-    (12, 6656, 19968): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (12, 6656, 33280): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=16),
-    (12, 10240, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (12, 39936, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (16, 6144, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=0),
-    (16, 6656, 4096): BurstM16Config(waves_n=7, w_hint=0, lds_cap_kb=0),
-    (16, 6656, 19968): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (16, 6656, 33280): BurstM16Config(waves_n=7, w_hint=0, lds_cap_kb=0),
-    (16, 10240, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (16, 39936, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (32, 6144, 6656): BurstM32Config(waves_n=4, w_hint=2, lds_cap_kb=0),
-    (32, 6656, 4096): BurstM32Config(waves_n=4, w_hint=2, lds_cap_kb=0),
-    (32, 10240, 6656): BurstM32Config(waves_n=8, w_hint=0, lds_cap_kb=0),
-    (32, 39936, 6656): BurstM32Config(waves_n=4, w_hint=2, lds_cap_kb=0),
+    (1, 6144, 6656): _bulk(waves_n=4),
+    (1, 6656, 4096): _bulk(waves_n=7, lds_cap_kb=16),
+    (1, 6656, 19968): _bulk(waves_n=7, lds_cap_kb=32),
+    (1, 6656, 33280): _bulk(waves_n=7, lds_cap_kb=32),
+    (1, 10240, 6656): _bulk(waves_n=4, lds_cap_kb=32),
+    (1, 39936, 6656): _bulk(waves_n=4, lds_cap_kb=32),
+    (8, 6144, 6656): _bulk(waves_n=4, lds_cap_kb=16),
+    (8, 6656, 4096): _bulk(waves_n=7, lds_cap_kb=16),
+    (8, 6656, 19968): _bulk(waves_n=7, lds_cap_kb=32),
+    (8, 6656, 33280): _bulk(waves_n=7),
+    (8, 10240, 6656): _bulk(waves_n=8, w_hint=0, lds_cap_kb=16),
+    (8, 39936, 6656): _bulk(waves_n=4, lds_cap_kb=32),
+    (12, 6144, 6656): _bulk(waves_n=4, lds_cap_kb=16),
+    (12, 6656, 4096): _bulk(waves_n=7, w_hint=0, lds_cap_kb=16),
+    (12, 6656, 19968): _bulk(waves_n=7, lds_cap_kb=32),
+    (12, 6656, 33280): _bulk(waves_n=7, lds_cap_kb=16),
+    (12, 10240, 6656): _bulk(waves_n=4, lds_cap_kb=32),
+    (12, 39936, 6656): _bulk(waves_n=4, lds_cap_kb=32),
+    (16, 6144, 6656): _bulk(waves_n=4),
+    (16, 6656, 4096): _bulk(waves_n=7, w_hint=0),
+    (16, 6656, 19968): _bulk(waves_n=7, lds_cap_kb=32),
+    (16, 6656, 33280): _bulk(waves_n=7, w_hint=0),
+    (16, 10240, 6656): _bulk(waves_n=4, lds_cap_kb=32),
+    (16, 39936, 6656): _bulk(waves_n=4, lds_cap_kb=32),
+    (32, 6144, 6656): _bulk(tiles_m=2, waves_n=4),
+    (32, 6656, 4096): _bulk(tiles_m=2, waves_n=4),
+    (32, 10240, 6656): _bulk(tiles_m=2, waves_n=8, w_hint=0),
+    (32, 39936, 6656): _bulk(tiles_m=2, waves_n=4),
 }
 
 
@@ -645,11 +655,15 @@ def select_schedule(m: int, n: int, k: int, bits: int):
     split = 1 if n > 16384 else 4
     if bits == 16:
         if (m, n, k) == (32, 6656, 33280):
-            return TiledM32Config(waves_n=8)
+            return W4A16WmmaConfig(stage_k=128, tiles_m=2, waves_n=8)
         if (m, n, k) in ((48, 10240, 6656), (128, 39936, 6656)):
-            return MultiWaveConfig(waves_n=4, waves_m=2, tm=2, tn=2)
+            return W4A16WmmaConfig(
+                stage_k=64, waves_n=4, waves_m=2, tiles_m=2, tiles_n=2
+            )
         if (m, n, k) == (64, 10240, 6656):
-            return MultiWaveConfig(waves_n=4, waves_m=2, tm=2, tn=2, lds_cap_kb=48)
+            return W4A16WmmaConfig(
+                stage_k=64, waves_n=4, waves_m=2, tiles_m=2, tiles_n=2, lds_cap_kb=48
+            )
         if (tile := DRAFTER_PINS.get((m, n, k))) is not None:
             return tile
         if m <= 32:

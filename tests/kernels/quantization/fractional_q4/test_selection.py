@@ -15,6 +15,7 @@ from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna3.types import (
     Iu8KSplitConfig,
     PrefetchActivationLdsConfig,
     RegisterSplitConfig,
+    W4A16WmmaConfig,
     WmmaConfig,
 )
 from vllm.model_executor.kernels.linear.fractional_q4.amd.schedule import (
@@ -209,3 +210,30 @@ def test_gfx1201_measured_tiles_are_reachable():
 def test_drafter_tile_geometry(arch, m, n, expected):
     config = _pick(arch, m, n, 6656, 16)
     assert (config.bm, config.bn) == expected
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(stage_k=64),
+        dict(stage_k=128, tiles_m=2, prefetch_depth=3),
+        dict(stage_k=256, tiles_m=2),
+        dict(weight_load="bulk", prefetch_depth=3),
+        dict(weight_load="bulk", stage_k=64, waves_m=2, tiles_m=2),
+    ],
+)
+def test_invalid_staged_wmma(kwargs):
+    with pytest.raises(ValueError):
+        W4A16WmmaConfig(waves_n=4, **kwargs)
+
+
+def test_drafter_weight_policy():
+    assert _pick("gfx1100", 8, 6144, 6656, 16) == W4A16WmmaConfig(
+        waves_n=8, prefetch_depth=3, w_hint=1
+    )
+    assert _pick("gfx1151", 32, 10240, 6656, 16) == W4A16WmmaConfig(
+        waves_n=8, tiles_m=2, stage_k=128, weight_load="bulk"
+    )
+    assert _pick("gfx1151", 64, 10240, 6656, 16) == W4A16WmmaConfig(
+        waves_n=4, waves_m=2, tiles_m=2, tiles_n=2, stage_k=64, lds_cap_kb=48
+    )

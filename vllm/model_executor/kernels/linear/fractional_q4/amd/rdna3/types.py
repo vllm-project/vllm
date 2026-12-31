@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import Literal
 
 from ..types import _BaseGemmConfig
 
@@ -151,78 +152,52 @@ class OnePassW4A16Config:
 
 
 @dataclass(frozen=True, kw_only=True)
-class TiledW4A16Config:
-    """Tile geometry for W4A16 projections with BF16 activations."""
+class W4A16WmmaConfig:
+    """Staged BF16 WMMA. Each lane copies eight BF16 values per load."""
 
-    waves_n: int  # m16/m32: 4/6/7/8 (BN=16*wn); multi_wave: 2/4/8
-    waves_m: int = 1  # m16/m32: 1; multi_wave: 1/2
-    tm: int = 1  # multi_wave: BM = 16 * tm * waves_m
-    tn: int = 1  # multi_wave: BN = 16 * tn * waves_n
-    depth: int = 2  # b128 FIFO depth: 2 or 3 (m16), 2 (m32/multi_wave)
-    w_hint: int = 0  # buffer_load aux hint (0=default, 1=NT on gfx12, 2=SLC)
-    lds_cap_kb: int = 0  # zero-recompile dynamic smem cap (gfx1151 only)
+    waves_n: int
+    stage_k: int = 256
+    waves_m: int = 1
+    tiles_m: int = 1
+    tiles_n: int = 1
+    weight_load: Literal["rolling", "bulk"] = "rolling"
+    prefetch_depth: int = 2
+    w_hint: int = 0
+    lds_cap_kb: int = 0
 
     @property
     def bm(self) -> int:
-        return 16 * self.tm * self.waves_m
+        return 16 * self.tiles_m * self.waves_m
 
     @property
     def bn(self) -> int:
-        return 16 * self.tn * self.waves_n
+        return 16 * self.tiles_n * self.waves_n
 
     def __post_init__(self):
-        if (
-            self.depth not in (2, 3)
-            or min(self.tm, self.tn, self.waves_n, self.waves_m) <= 0
+        if self.weight_load not in ("rolling", "bulk"):
+            raise ValueError("Invalid weight load policy")
+        if self.prefetch_depth != 2 and not (
+            self.prefetch_depth == 3
+            and self.stage_k == 256
+            and self.weight_load == "rolling"
         ):
-            raise ValueError("Invalid TiledW4A16Config dimensions")
-
-
-@dataclass(frozen=True, kw_only=True)
-class BurstW4A16Config:
-    """Read weights in contiguous 2 KiB bursts on gfx1151."""
-
-    tiles_m: int  # 1 (M=1..16, full K256 double-buf) or 2 (M=17..32, K128 double-buf)
-    waves_n: int  # 2, 4, 6, 7, or 8 (16 * waves_n output cols per WG)
-    w_hint: int = 0  # buffer_load aux hint (0=default, 2=SLC streaming)
-    lds_cap_kb: int = 0  # zero-recompile dynamic smem cap (default 0 per stx-15)
-
-    @property
-    def bm(self) -> int:
-        return 16 * self.tiles_m
-
-    @property
-    def bn(self) -> int:
-        return 16 * self.waves_n
-
-
-@dataclass(frozen=True, kw_only=True)
-class TiledM16Config(TiledW4A16Config):
-    tm: int = field(default=1, init=False)
-    tn: int = field(default=1, init=False)
-    waves_m: int = field(default=1, init=False)
-
-
-@dataclass(frozen=True, kw_only=True)
-class TiledM32Config(TiledW4A16Config):
-    tm: int = field(default=2, init=False)
-    tn: int = field(default=1, init=False)
-    waves_m: int = field(default=1, init=False)
-
-
-@dataclass(frozen=True, kw_only=True)
-class MultiWaveConfig(TiledW4A16Config):
-    """Distribute the M and N tiles across a two-dimensional wave grid."""
-
-
-@dataclass(frozen=True, kw_only=True)
-class BurstM16Config(BurstW4A16Config):
-    tiles_m: int = field(default=1, init=False)
-
-
-@dataclass(frozen=True, kw_only=True)
-class BurstM32Config(BurstW4A16Config):
-    tiles_m: int = field(default=2, init=False)
+            raise ValueError("Only rolling K256 supports three weight blocks")
+        if self.stage_k == 64:
+            valid = (
+                self.weight_load == "rolling"
+                and self.waves_m == 2
+                and self.waves_n == 4
+                and self.tiles_m == 2
+                and self.tiles_n in (1, 2)
+            )
+        else:
+            valid = (
+                (self.stage_k, self.tiles_m) in ((256, 1), (128, 2))
+                and self.waves_m == self.tiles_n == 1
+                and self.waves_n in (4, 6, 7, 8)
+            )
+        if not valid:
+            raise ValueError("Unsupported staged W4A16 WMMA geometry")
 
 
 Rdna3Config = (
@@ -238,9 +213,5 @@ Rdna3Config = (
     | Iu4LdsConfig
     | PrefillConfig
     | OnePassW4A16Config
-    | TiledM16Config
-    | TiledM32Config
-    | MultiWaveConfig
-    | BurstM16Config
-    | BurstM32Config
+    | W4A16WmmaConfig
 )

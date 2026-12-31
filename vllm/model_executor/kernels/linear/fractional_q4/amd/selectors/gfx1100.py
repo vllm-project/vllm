@@ -6,49 +6,47 @@ from ..rdna3.types import (
     Iu4Config,
     Iu4LdsConfig,
     Iu8KSplitConfig,
-    MultiWaveConfig,
     PersistentPanelConfig,
     PrefetchActivationLdsConfig,
     PrefillConfig,
     RegisterSplitConfig,
-    TiledM16Config,
-    TiledM32Config,
     UnpackedLdsConfig,
+    W4A16WmmaConfig,
     WmmaConfig,
 )
 from .drafter import pick_w4a16_config
 
 _W4A16_PINS = {
     (6144, 6656): (
-        (1, 4, TiledM16Config(waves_n=8, depth=2, w_hint=0)),
-        (8, 8, TiledM16Config(waves_n=8, depth=3, w_hint=1)),
-        (15, 15, TiledM16Config(waves_n=8, depth=2, w_hint=0)),
-        (16, 16, TiledM16Config(waves_n=8, depth=3, w_hint=1)),
+        (1, 4, W4A16WmmaConfig(waves_n=8)),
+        (8, 8, W4A16WmmaConfig(waves_n=8, prefetch_depth=3, w_hint=1)),
+        (15, 15, W4A16WmmaConfig(waves_n=8)),
+        (16, 16, W4A16WmmaConfig(waves_n=8, prefetch_depth=3, w_hint=1)),
     ),
     (6656, 2048): (
-        (4, 4, TiledM16Config(waves_n=4, depth=2, w_hint=0)),
-        (8, 15, TiledM16Config(waves_n=4)),
-        (16, 16, TiledM16Config(waves_n=4, depth=2, w_hint=0)),
+        (4, 4, W4A16WmmaConfig(waves_n=4)),
+        (8, 15, W4A16WmmaConfig(waves_n=4)),
+        (16, 16, W4A16WmmaConfig(waves_n=4)),
     ),
     (10240, 6656): (
-        (8, 15, TiledM16Config(waves_n=8, depth=2, w_hint=0)),
-        (16, 16, TiledM16Config(waves_n=7, depth=2, w_hint=0)),
-        (32, 32, TiledM32Config(waves_n=4)),
+        (8, 15, W4A16WmmaConfig(waves_n=8)),
+        (16, 16, W4A16WmmaConfig(waves_n=7)),
+        (32, 32, W4A16WmmaConfig(stage_k=128, tiles_m=2, waves_n=4)),
     ),
     (19968, 6656): (
-        (1, 4, TiledM16Config(waves_n=4)),
-        (8, 8, TiledM16Config(waves_n=4, depth=2, w_hint=0)),
-        (15, 16, TiledM16Config(waves_n=4)),
+        (1, 4, W4A16WmmaConfig(waves_n=4)),
+        (8, 8, W4A16WmmaConfig(waves_n=4)),
+        (15, 16, W4A16WmmaConfig(waves_n=4)),
         (
             48,
             48,
-            MultiWaveConfig(waves_n=4, waves_m=2, tm=2, tn=1, depth=2, w_hint=0),
+            W4A16WmmaConfig(stage_k=64, waves_n=4, waves_m=2, tiles_m=2, tiles_n=1),
         ),
     ),
     (39936, 6656): (
-        (1, 1, TiledM16Config(waves_n=4)),
-        (4, 16, TiledM16Config(waves_n=8, depth=2, w_hint=0)),
-        (32, 32, TiledM32Config(waves_n=8)),
+        (1, 1, W4A16WmmaConfig(waves_n=4)),
+        (4, 16, W4A16WmmaConfig(waves_n=8)),
+        (32, 32, W4A16WmmaConfig(stage_k=128, tiles_m=2, waves_n=8)),
     ),
 }
 

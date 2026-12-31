@@ -128,7 +128,7 @@ def _sload4(ptr, dw_offset):
     return fx.rocdl.s_buffer_load(ptr, _uniform_i32(dw_offset), count=4)
 
 
-def _sload_f_pair(ws_ptr, of_ptr, dw_offset):
+def _sload_f_pair(ws_ptr, of_ptr, dw_offset, *, interleave):
     """Load 16 FP16 scales + 16 FP16 offsets via four `count=4` scalar loads.
 
     Interleaving `ws_lo`, `of_lo`, `ws_hi`, `of_hi` with a `sched_barrier` prevents
@@ -138,7 +138,8 @@ def _sload_f_pair(ws_ptr, of_ptr, dw_offset):
     off_hi = _uniform_i32(off_lo + fx.Int32(4))
     ws_lo = _sload4(ws_ptr, off_lo)
     of_lo = _sload4(of_ptr, off_lo)
-    fx.rocdl.sched_barrier(0)
+    if interleave:
+        fx.rocdl.sched_barrier(0)
     ws_hi = _sload4(ws_ptr, off_hi)
     of_hi = _sload4(of_ptr, off_hi)
     ws_v = (
@@ -291,8 +292,8 @@ def _prepare_bf16_x(x: torch.Tensor) -> torch.Tensor:
     return x.contiguous().reshape(-1)
 
 
-def _fifo_tensors(x, qw, ws, off, out):
-    """Weight FIFO kernels read packed words through flat int32 views."""
+def _wmma_tensors(x, qw, ws, off, out):
+    """Staged WMMA kernels read packed words through flat int32 views."""
     return (
         _prepare_bf16_x(x),
         qw.view(-1).view(torch.int32),

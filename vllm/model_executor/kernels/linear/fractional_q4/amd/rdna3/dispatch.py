@@ -2,53 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from .types import (
-    BurstM16Config,
-    BurstM32Config,
     DotConfig,
     Iu4Config,
     Iu4LdsConfig,
     Iu8KSplitConfig,
-    MultiWaveConfig,
     OnePassW4A16Config,
     PersistentPanelConfig,
     PrefetchActivationLdsConfig,
     PrefillConfig,
     PrefillWeightLdsConfig,
     RegisterSplitConfig,
-    TiledM16Config,
-    TiledM32Config,
     UnpackedLdsConfig,
+    W4A16WmmaConfig,
     WmmaConfig,
 )
 
 
 def run(config, x, prepared, peak, *, is_strix):
-    if type(config) is BurstM16Config:
-        from .w4a16.burst_m16_k256 import w4a16_burst_m16_k256
+    if type(config) is W4A16WmmaConfig:
+        from .w4a16.wmma import w4a16_wmma
 
-        return w4a16_burst_m16_k256(x, *prepared, config=config)
-    if type(config) is BurstM32Config:
-        from .w4a16.burst_m32_k128 import w4a16_burst_m32_k128
-
-        return w4a16_burst_m32_k128(x, *prepared, config=config)
-    if type(config) is TiledM16Config:
-        from .w4a16.weight_fifo_m16_k256 import w4a16_weight_fifo_m16_k256
-
-        return w4a16_weight_fifo_m16_k256(
-            x, *prepared, config=config, is_strix=is_strix
-        )
-    if type(config) is TiledM32Config:
-        from .w4a16.weight_fifo_m32_k128 import w4a16_weight_fifo_m32_k128
-
-        return w4a16_weight_fifo_m32_k128(
-            x, *prepared, config=config, is_strix=is_strix
-        )
-    if type(config) is MultiWaveConfig:
-        from .w4a16.weight_fifo_multi_wave_k64 import w4a16_weight_fifo_multi_wave_k64
-
-        return w4a16_weight_fifo_multi_wave_k64(
-            x, *prepared, config=config, is_strix=is_strix
-        )
+        return w4a16_wmma(x, *prepared, config=config, is_strix=is_strix)
     if type(config) is OnePassW4A16Config:
         from .w4a16.one_pass import w4a16_one_pass
 
