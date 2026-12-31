@@ -139,7 +139,7 @@ class FileMapper:
 
     def get_file_name(self, key: OffloadKey) -> str:
         """Map an OffloadKey to <base>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash>.bin."""
-        return self._get_file_name(key, self.rank)
+        return self._rank_prefix(self.rank) + self.get_file_suffix(key)
 
     @property
     def ranks(self) -> range:
@@ -152,18 +152,27 @@ class FileMapper:
         first = self.rank - self.rank % num_ranks
         return range(first, first + num_ranks)
 
-    def get_file_names(self, keys: Iterable[OffloadKey], rank: int) -> list[str]:
-        """File names of `keys` for one rank."""
-        return [self._get_file_name(key, rank) for key in keys]
+    def _rank_prefix(self, rank: int) -> str:
+        return f"{self.base_path}_r{rank}"
 
-    def _get_file_name(self, key: OffloadKey, rank: int) -> str:
+    def get_file_suffix(self, key: OffloadKey) -> str:
+        """The part of a key's file name shared by all ranks."""
         hash_hex = get_offload_block_hash(key).hex()
         group_idx = get_offload_group_idx(key)
         subfolder1, subfolder2 = hash_hex[:3], hash_hex[3:5]
-        return (
-            f"{self.base_path}_r{rank}"
-            f"/{subfolder1}/{subfolder2}_g{group_idx}/{hash_hex}.bin"
-        )
+        return f"/{subfolder1}/{subfolder2}_g{group_idx}/{hash_hex}.bin"
+
+    def get_file_names(self, keys: Iterable[OffloadKey], rank: int) -> list[str]:
+        """File names of `keys` for one rank."""
+        prefix = self._rank_prefix(rank)
+        return [prefix + self.get_file_suffix(key) for key in keys]
+
+    def get_file_names_from_suffixes(
+        self, suffixes: list[str], rank: int, indices: Iterable[int]
+    ) -> list[str]:
+        """Build one rank's file names only for the selected batch indices."""
+        prefix = self._rank_prefix(rank)
+        return [prefix + suffixes[i] for i in indices]
 
     def get_run_config(self) -> dict:
         return dict(self.fields)

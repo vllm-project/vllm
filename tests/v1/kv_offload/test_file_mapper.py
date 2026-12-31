@@ -106,6 +106,24 @@ def test_get_file_name_full_structure():
     assert path == expected_path
 
 
+@pytest.mark.parametrize(
+    "tp_size,rank,ranks", [(1, 0, range(1)), (4, 6, range(4, 8)), (8, 0, range(8))]
+)
+def test_batch_file_names(tp_size, rank, ranks):
+    """Both batch paths must match the on-disk layout for every replica rank."""
+    fm = make_mapper_from_offloading_spec(
+        tp_size=tp_size, rank=rank, world_size=ranks.stop, dcp_size=min(2, tp_size)
+    )
+    keys = [make_offload_key(bytes.fromhex("abcdef"), g) for g in (0, 12)]
+    suffixes = [fm.get_file_suffix(key) for key in keys]
+
+    assert fm.ranks == ranks
+    for r in ranks:
+        expected = [f"{fm.base_path}_r{r}/abc/de_g{g}/abcdef.bin" for g in (0, 12)]
+        assert fm.get_file_names(keys, r) == expected
+        assert fm.get_file_names_from_suffixes(suffixes, r, [1, 0]) == expected[::-1]
+
+
 def test_get_run_config_fields():
     fm = make_mapper_from_offloading_spec(
         model_name="my-model",

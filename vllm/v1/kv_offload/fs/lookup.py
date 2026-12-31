@@ -17,6 +17,13 @@ from vllm.v1.kv_offload.base import OffloadKey
 from vllm.v1.kv_offload.file_mapper import FileMapper
 
 
+def _batch_exists(paths: list[str]) -> list[bool]:
+    if _HAS_BATCH_LOOKUP_C:
+        # C extension: GIL released for the entire faccessat() batch.
+        return batch_lookup_C(paths)
+    return [os.path.exists(path) for path in paths]
+
+
 class FsAsyncLookupManager(AsyncLookupManager):
     """Async existence checks for files named by a FileMapper."""
 
@@ -30,18 +37,19 @@ class FsAsyncLookupManager(AsyncLookupManager):
 
     def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
         fm = self._file_mapper
+        if not keys:
+            return []
+        if len(self._ranks) == 1:
+            return _batch_exists(fm.get_file_names(keys, self._ranks[0]))
+
+        suffixes = [fm.get_file_suffix(key) for key in keys]
         found = [True] * len(keys)
         # One rank at a time, probing only keys whose files all exist so far.
         for rank in self._ranks:
             alive = [i for i, hit in enumerate(found) if hit]
             if not alive:
                 break
-            paths = fm.get_file_names((keys[i] for i in alive), rank)
-            if _HAS_BATCH_LOOKUP_C:
-                # C extension: GIL released for the entire faccessat() batch.
-                hits = batch_lookup_C(paths)
-            else:
-                hits = map(os.path.exists, paths)
-            for i, hit in zip(alive, hits, strict=True):
+            paths = fm.get_file_names_from_suffixes(suffixes, rank, alive)
+            for i, hit in zip(alive, _batch_exists(paths), strict=True):
                 found[i] = hit
         return found
