@@ -9,6 +9,7 @@ from dataclasses import replace
 import torch
 from torch import nn
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
@@ -710,6 +711,21 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             shared = sp_reduce_scatter_fp32(self._shared_partial(sp_all_gather(x)))
         return routed, shared
 
+    def _warm_staged_parts(self, tp: int, max_rows: int, split: float) -> None:
+        """Runs the shared expert once at every row count the two parts of a
+        staged step can have. The BLAS library reads the code object of a GEMM
+        solution from disk at its first use (seconds for some row counts), so
+        that this happens at startup and not inside a request."""
+        first = max(64, envs.VLLM_RESIDUAL_SP_MIN_TOKENS // tp)
+        parts = ((int(n * split) // 8 * 8, n) for n in range(first, max_rows + 1))
+        rows = sorted({tp * r for h, n in parts for r in (h, n - h)})
+        weight = self.shared_up_proj.weight
+        x = torch.zeros(
+            rows[-1], weight.shape[1], dtype=torch.bfloat16, device=weight.device
+        )
+        for m in rows:
+            self._shared_partial(x[:m])
+
     def _forward_staged_sdma(
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -721,6 +737,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         None: not for this step."""
         from .ops.sdma_staged import (
             GATHER,
+            MAX_ROWS_PER_RANK,
             MODE,
             PER_PART,
             ROUTED,
@@ -741,7 +758,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         router = self.experts.router
         k = self.top_k
         row_bytes = 2 * hidden + 8 * k
+        first = SdmaStagedMoe._instance is None
         t = SdmaStagedMoe.get(row_bytes, hidden)
+        if first and t is not None and MODE >= 2:
+            self._warm_staged_parts(tp, MAX_ROWS_PER_RANK, SPLIT)
         if t is None or not t.fits(n):
             return None
         h = int(n * SPLIT) // 8 * 8
