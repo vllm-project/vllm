@@ -293,7 +293,7 @@ class ServingGenerativeScoring(BaseServing):
             )
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
-        except ValueError as e:
+        except (ValueError, VLLMValidationError) as e:
             return self.create_error_response(e)
         except GenerationError as e:
             return self.create_error_response(e)

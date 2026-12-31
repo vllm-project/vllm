@@ -471,6 +471,22 @@ class ECMooncakeScheduler:
             return f"{prefix}:{index}"
         return None
 
+    def _uses_unlisted_local_input(self, request: Any, index: int) -> bool:
+        """A hash-addressed transfer list may omit locally supplied inputs."""
+        feature = request.mm_features[index]
+        params = getattr(request, "ec_transfer_params", None) or {}
+        items = params.get("ec_items") or []
+        if not items:
+            return False
+        # An unknown hash may be a typo for this feature, not an omission.
+        media_hashes = {
+            request.mm_features[i].identifier for i, _ in self._media_indices(request)
+        }
+        media_hashes.discard(feature.identifier)
+        return all(
+            item.get("mm_hash") and item["mm_hash"] in media_hashes for item in items
+        ) and self._metadata_resolver.has_encoder_input(feature)
+
     def get_async_load_scheduler(self) -> StoreLoadScheduler | None:
         return self._store_loading
 
@@ -590,6 +606,11 @@ class ECMooncakeScheduler:
                 all_ready = False
             elif not outbound_push and getattr(request, "ec_transfer_params", None):
                 # Only requests with inbound EC params expect a push.
+                if transfer_id is None and self._uses_unlisted_local_input(
+                    request, index
+                ):
+                    # Reuse transfers by hash, but never wait for a new push.
+                    continue
                 waiting_id = transfer_id or f"{request.request_id}:{index}"
                 self._note_awaiting_push(mm_hash, waiting_id, request.request_id, now)
                 all_ready = False
@@ -703,7 +724,8 @@ class ECMooncakeScheduler:
             return
         transfer_id = self._request_transfer_id(request, index)
         if transfer_id is None:
-            self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
+            if not self._uses_unlisted_local_input(request, index):
+                self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
             return
         mm_hash = feature.identifier
         if not self._is_push_awaited(transfer_id, mm_hash):
@@ -813,7 +835,10 @@ class ECMooncakeScheduler:
             for index, media_index in self._media_indices(request):
                 transfer_id = self._request_transfer_id(request, index, media_index)
                 if transfer_id is None:
-                    self._warn_unresolved_transfer_id(request, index, "request finish")
+                    if not self._uses_unlisted_local_input(request, index):
+                        self._warn_unresolved_transfer_id(
+                            request, index, "request finish"
+                        )
                     continue
                 mm_hash = request.mm_features[index].identifier
                 users = self._push_users.get((transfer_id, mm_hash), {})
@@ -881,6 +906,8 @@ class ECMooncakeScheduler:
         if self._store_lookup_client is not None:
             self._store_lookup_client.close()
             self._store_lookup_client = None
-        self._control_executor.shutdown(wait=True, cancel_futures=True)
+        self._control_executor.shutdown(wait=False, cancel_futures=True)
+        # Closing the client wakes requests blocked on an unresponsive shard.
         self._control_client.close()
+        self._control_executor.shutdown(wait=True)
         self._event_inbox.close()
