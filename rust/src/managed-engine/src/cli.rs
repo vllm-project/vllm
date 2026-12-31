@@ -93,7 +93,7 @@ impl ManagedEngineArgs {
         max_logprobs: Option<i32>,
         profiler_config: Option<String>,
         otlp_traces_endpoint: Option<String>,
-        collect_detailed_traces: Option<String>,
+        collect_detailed_traces: Option<Vec<String>>,
         reasoning_parser: Option<&str>,
         language_model_only: bool,
         disable_log_stats: bool,
@@ -126,7 +126,7 @@ impl ManagedEngineArgs {
         }
         if let Some(collect_detailed_traces) = collect_detailed_traces {
             python_args.push("--collect-detailed-traces".to_string());
-            python_args.push(collect_detailed_traces);
+            python_args.extend(collect_detailed_traces);
         }
         if let Some(reasoning_parser) = reasoning_parser {
             python_args.push("--reasoning-parser".to_string());

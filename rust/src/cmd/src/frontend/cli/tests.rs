@@ -5897,7 +5897,31 @@ fn serve_args_accept_otlp_flags_into_config() {
     );
     assert_eq!(
         config.observability.collect_detailed_traces.as_deref(),
-        Some("all")
+        Some(&["all".to_string()][..])
+    );
+}
+
+#[test]
+fn serve_args_accept_multiple_detailed_trace_modules() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--otlp-traces-endpoint",
+        "localhost:4317",
+        "--collect-detailed-traces",
+        "model",
+        "worker",
+    ])
+    .unwrap();
+
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let config = args.to_server_config();
+    assert_eq!(
+        config.observability.collect_detailed_traces.as_deref(),
+        Some(&["model".to_string(), "worker".to_string()][..])
     );
 }
 
@@ -5914,7 +5938,7 @@ fn frontend_args_json_accepts_graduated_otlp_endpoint() {
         "--output-listener-fd",
         "999998",
         "--args-json",
-        r#"{"model_tag":"Qwen/Qwen3-0.6B","otlp_traces_endpoint":"localhost:4317"}"#,
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","otlp_traces_endpoint":"localhost:4317","collect_detailed_traces":["all"]}"#,
     ])
     .unwrap();
 
@@ -5925,6 +5949,10 @@ fn frontend_args_json_accepts_graduated_otlp_endpoint() {
     assert_eq!(
         config.server.observability.otlp_traces_endpoint.as_deref(),
         Some("localhost:4317")
+    );
+    assert_eq!(
+        config.server.observability.collect_detailed_traces.as_deref(),
+        Some(&["all".to_string()][..])
     );
 }
 

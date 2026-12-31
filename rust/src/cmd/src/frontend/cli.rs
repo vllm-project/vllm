@@ -856,9 +856,9 @@ pub struct ServerArgs {
 
     /// Modules to collect detailed traces for, forwarded verbatim to the engine.
     /// Requires `--otlp-traces-endpoint`.
-    #[arg(long)]
+    #[arg(long, num_args = 1..)]
     #[serde(default)]
-    pub collect_detailed_traces: Option<String>,
+    pub collect_detailed_traces: Option<Vec<String>>,
 }
 
 /// Runtime arguments shared by both paths of the Rust frontend:

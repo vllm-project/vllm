@@ -326,9 +326,9 @@ pub struct ObservabilityConfig {
     /// Target endpoint for the OTLP trace exporter. When `None`, no trace
     /// provider is initialized.
     pub otlp_traces_endpoint: Option<String>,
-    /// Opaque `--collect-detailed-traces` value, forwarded verbatim to the
-    /// engine (the frontend does not interpret it). Requires an endpoint.
-    pub collect_detailed_traces: Option<String>,
+    /// Opaque `--collect-detailed-traces` values, forwarded verbatim to the
+    /// engine (the frontend does not interpret them). Requires an endpoint.
+    pub collect_detailed_traces: Option<Vec<String>>,
 }
 
 impl ObservabilityConfig {
@@ -745,7 +745,7 @@ mod observability_config_tests {
     fn detailed_traces_require_endpoint() {
         let config = ObservabilityConfig {
             otlp_traces_endpoint: None,
-            collect_detailed_traces: Some("all".to_string()),
+            collect_detailed_traces: Some(vec!["all".to_string()]),
         };
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("--collect-detailed-traces requires"), "{err}");
