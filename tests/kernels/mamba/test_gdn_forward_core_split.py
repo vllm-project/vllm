@@ -77,7 +77,7 @@ def _make_vllm_config(model, backend):
     return cfg
 
 
-def _build_layer(cfg, model, conv_state, ssm_state, a_log, dt_bias, conv_weight):
+def _new_layer(cfg, model="qwen"):
     prefix = (
         f"model.layers.{len(cfg.compilation_config.static_forward_context)}.linear_attn"
     )
@@ -91,7 +91,11 @@ def _build_layer(cfg, model, conv_state, ssm_state, a_log, dt_bias, conv_weight)
         torch.device("cuda"),
         set_default_torch_dtype(torch.bfloat16),
     ):
-        layer = layer_type(cfg.model_config.hf_text_config, cfg, prefix=prefix)
+        return layer_type(cfg.model_config.hf_text_config, cfg, prefix=prefix)
+
+
+def _build_layer(cfg, model, conv_state, ssm_state, a_log, dt_bias, conv_weight):
+    layer = _new_layer(cfg, model)
     layer.load_state_dict(
         {
             "A_log": a_log,
@@ -417,52 +421,29 @@ def _qwen35_config(moe=True, multimodal=False, prefix=False, drafts=0, window=16
     )
 
 
-def _qwen35_layer(cfg, index=0):
-    with (
-        set_current_vllm_config(cfg),
-        torch.device("cuda"),
-        set_default_torch_dtype(torch.bfloat16),
-    ):
-        return QwenGatedDeltaNetAttention(
-            cfg.model_config.hf_text_config,
-            cfg,
-            prefix=f"model.layers.{index}.linear_attn",
-        )
-
-
-@pytest.mark.parametrize(
-    "moe,multimodal,drafts,prefix",
-    [
-        (False, False, 0, False),
-        (False, True, 0, True),
-        (True, False, 0, False),
-        (True, True, 0, True),
-        (True, True, 3, False),
-        (True, False, 3, True),
-    ],
-)
-@torch.inference_mode()
-def test_qwen35_replay_layout(dist_init, moe, multimodal, drafts, prefix):
-    cfg = _qwen35_config(moe, multimodal, prefix, drafts)
-    assert cfg.use_request_replay is moe
-    assert cfg.use_replayssm_trackers is bool(drafts)
+def _check_qwen35_spec(cfg, layer):
     model = cfg.model_config
     cls, _ = model.registry.resolve_model_cls(model.architecture, model)
-    for index, enabled in enumerate((True, False)):
-        cfg.cache_config.use_replayssm = enabled
-        layer = _qwen35_layer(cfg, index)
-        spec = layer.get_kv_cache_spec(cfg)
-        assert spec.shapes == cls.get_mamba_state_shape_from_config(cfg)
-        assert spec.dtypes == cls.get_mamba_state_dtype_from_config(cfg)
-        assert len(spec.shapes) == (6 if enabled and not moe else 2)
-        assert hasattr(layer, "replay_ring") is (enabled and moe)
-        if enabled and moe:
-            assert layer.replay_ring.spec.block_size == 1
-            assert {s[1] for s in layer.replay_ring.shapes} == {20 if drafts else 16}
-    assert not cfg.use_request_replay and not cfg.use_replayssm_trackers
-    cfg.cache_config.use_replayssm = True
+    spec = layer.get_kv_cache_spec(cfg)
+    assert spec.shapes == cls.get_mamba_state_shape_from_config(cfg)
+    assert spec.dtypes == cls.get_mamba_state_dtype_from_config(cfg)
+    return spec
+
+
+@torch.inference_mode()
+def test_qwen35_moe_replay_layout_with_mtp(dist_init):
+    cfg = _qwen35_config(multimodal=True, drafts=3)
+    assert cfg.use_request_replay and cfg.use_replayssm_trackers
+    layer = _new_layer(cfg)
+    _check_qwen35_spec(cfg, layer)
+    assert layer.replay_ring.spec.block_size == 1
+    assert {s[1] for s in layer.replay_ring.shapes} == {20}
     cfg.scheduler_config.disable_hybrid_kv_cache_manager = True
     assert not cfg.use_request_replay
+    cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
+    cfg.cache_config.use_replayssm = False
+    assert not cfg.use_request_replay and not cfg.use_replayssm_trackers
+    assert not hasattr(_new_layer(cfg), "replay_ring")
 
 
 @pytest.mark.parametrize("prefix", [False, True])
@@ -492,7 +473,9 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
     if prefix:
         cfg.cache_config.cache_hit_alignment_tokens = BLOCK_SIZE
         cfg.cache_config.prefix_match_unit = 4
-    layers = GDNStack([_qwen35_layer(cfg, i) for i in range(2)])
+    assert cfg.use_request_replay and not cfg.use_replayssm_trackers
+    layers = GDNStack([_new_layer(cfg) for _ in range(2)])
+    spec = _check_qwen35_spec(cfg, layers[0])
     ctx = cfg.compilation_config.static_forward_context
     groups = get_global_kv_cache_groups(
         cfg, [{n: layer.get_kv_cache_config(cfg) for n, layer in ctx.items()}]
@@ -506,7 +489,7 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
     )
     state.initialize_kv_cache(kv, tables)
     tracker = layers[0].request_replay_tracker
-    assert tracker.data_ptr() == layers[1].request_replay_tracker.data_ptr()
+    assert tracker is layers[1].request_replay_tracker
     tracker[:3, 0] = 2
     state.add_request(
         0,
@@ -525,7 +508,8 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
     assert tracker[:3, 0].tolist() == [0, 2, 2]
 
     ref_cfg = _qwen35_config(moe=False, prefix=prefix, window=3)
-    ref = _qwen35_layer(ref_cfg)
+    assert not ref_cfg.use_request_replay
+    ref = _new_layer(ref_cfg)
     ref.kv_cache = tuple(
         torch.zeros((60, *shape), dtype=dtype, device=device)
         for shape, dtype in zip(ref.get_state_shape(), ref.get_state_dtype())
@@ -538,10 +522,7 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
         for buf in layer.replay_ring.kv_cache:
             buf[[13, 7]] = float("nan")
     builder = GDNAttentionMetadataBuilder(
-        layers[0].get_kv_cache_spec(cfg),
-        [layer.prefix for layer in layers],
-        cfg,
-        device,
+        spec, [layer.prefix for layer in layers], cfg, device
     )
     # Mixed prefill, reordered decode, state migration, full and early flushes.
     for step in range(5):

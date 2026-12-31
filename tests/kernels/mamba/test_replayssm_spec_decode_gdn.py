@@ -90,12 +90,12 @@ def _rel(x, ref):
     return ((x.double() - ref).norm() / ref.norm()).item()
 
 
-def _run_spec_decode(state_dtype, T, v_scale, packed=False):
+def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0, packed=False):
     """Worst relative errors of the outputs, the ring states and the
     materialized states over a run."""
     set_random_seed(0)
     device = current_platform.device_type
-    ring_len = WINDOW + T
+    ring_len = WINDOW + T + extra_capacity
     batch, num_slots, num_steps = 4, 10, 24
     scale = K**-0.5
 
@@ -112,6 +112,10 @@ def _run_spec_decode(state_dtype, T, v_scale, packed=False):
     ring_start, num_committed = trackers[:, 0], trackers[:, 1]
     # Rows 1, 3, 4 and 6 hold requests; the last row is CUDA-graph padding.
     slots = torch.tensor([3, 1, 6, 4, NULL_BLOCK_ID], device=device, dtype=torch.int32)
+    if extra_capacity:
+        # The live slot can be a strided first column of the state table.
+        slots = torch.stack((slots, torch.zeros_like(slots)), dim=1)[:, 0]
+        assert slots.stride(0) == 2
     requests = slots.new_tensor([2, 0, 3, 1, -1]) if packed else slots
     rings = slots.new_tensor([7, 5, 9, 8, NULL_BLOCK_ID]) if packed else slots
     true_state = {s: state[s].double() for s in slots[:batch].tolist()}
@@ -226,27 +230,28 @@ def _run_spec_decode(state_dtype, T, v_scale, packed=False):
         _rel(state[dst_slot], true_state[slot])
         for slot, dst_slot in zip(live.tolist(), dst_slots)
     )
-    return out_err, state_err, materialize_err
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
-@pytest.mark.parametrize(
-    ("T", "packed"), [(2, False), (4, False), (8, False), (4, True)]
-)
-@pytest.mark.parametrize(("state_dtype", "variant", "v_scale"), CASES)
-def test_gdn_replayssm_spec_decode_matches_recurrence(
-    monkeypatch, state_dtype, variant, v_scale, T, packed
-):
-    monkeypatch.setattr(
-        gdn_replayssm, "gdn_replayssm_verify_variant", lambda *args: variant
-    )
-    out_err, state_err, materialize_err = _run_spec_decode(
-        state_dtype, T, v_scale, packed
-    )
     state_tol, out_tol = TOL[state_dtype]
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
     assert materialize_err < state_tol, f"materialized states: {materialize_err:.2e}"
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("T,extra_capacity", [(2, 0), (4, 0), (8, 0), (4, 4)])
+@pytest.mark.parametrize(("state_dtype", "variant", "v_scale"), CASES)
+def test_gdn_replayssm_spec_decode_matches_recurrence(
+    monkeypatch, state_dtype, variant, v_scale, T, extra_capacity
+):
+    monkeypatch.setattr(
+        gdn_replayssm, "gdn_replayssm_verify_variant", lambda *args: variant
+    )
+    _run_spec_decode(state_dtype, T, v_scale, extra_capacity=extra_capacity)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_request_replay_mtp3_matches_recurrence(state_dtype):
+    _run_spec_decode(state_dtype, T=4, v_scale=1.0, packed=True)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA graphs")

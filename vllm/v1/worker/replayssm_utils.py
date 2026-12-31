@@ -30,8 +30,7 @@ def assign_replayssm_decode_planners(
     ring_indices: torch.Tensor | None = None,
     max_num_reqs: int | None = None,
 ) -> tuple[tuple[str, ...], torch.Tensor | None, torch.Tensor | None]:
-    """Bind each group's decode planner, request trackers and FlashInfer seeds."""
-    seeded: list[str] = []
+    """Bind each group's decode planner and request trackers."""
     ring_names: set[str] = set()
     groups = []
     ring_groups = []
@@ -39,46 +38,35 @@ def assign_replayssm_decode_planners(
         if any(isinstance(s, ReplayRingSpec) for s in group.kv_cache_specs.values()):
             ring_groups.append((gid, group))
             continue
-        names = [
-            name
+        layers = {
+            name: layer
             for name in group.layer_names
             if isinstance(layer := forward_context.get(name), MambaBase)
             and layer.use_replayssm
-        ]
-        if names:
-            groups.append(names)
+        }
+        if layers:
+            groups.append(layers)
     if max_num_reqs is not None and request_trackers is None:
         if not groups or not ring_groups:
             raise ValueError("Request replay requires both state and ring groups")
-        device = forward_context[groups[0][0]].kv_cache[1].device
+        device = next(iter(groups[0].values())).kv_cache[1].device
         request_trackers = torch.zeros(
             (max_num_reqs, len(groups), 2), dtype=torch.int32, device=device
         )
         ring_indices = torch.zeros(
             (len(ring_groups), 3, max_num_reqs), dtype=torch.int32, device=device
         )
-    for index, names in enumerate(groups):
-        layers = [forward_context[name] for name in names]
-        for layer in layers:
-            layer._plans_replayssm_decode = False
-        # Triton plans each decode step in the group's first executed layer.
-        planner = min(names, key=extract_layer_index)
-        forward_context[planner]._plans_replayssm_decode = True
-        if request_trackers is not None:
-            tracker = request_trackers[:, index]
-            for name, layer in zip(names, layers, strict=True):
+    for index, layers in enumerate(groups):
+        planner = min(layers, key=extract_layer_index)
+        tracker = request_trackers[:, index] if request_trackers is not None else None
+        for name, layer in layers.items():
+            layer._plans_replayssm_decode = name == planner
+            if tracker is not None:
                 ring = layer.replay_ring
                 assert ring.prefix == f"{name}.replay_ring"
                 assert forward_context[ring.prefix] is ring
                 ring_names.add(ring.prefix)
                 layer.request_replay_tracker = tracker
-        seeded.extend(
-            name
-            for name, layer in zip(names, layers)
-            if layer.use_flashinfer_replayssm
-            and layer.mamba_config.enable_stochastic_rounding
-        )
-    _bind_replayssm_rand_seeds(forward_context, seeded)
     if request_trackers is not None:
         assert ring_indices is not None
         from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
@@ -112,28 +100,6 @@ def assign_replayssm_decode_planners(
         )
         return tuple(leaders), request_trackers, ring_indices
     return (), None, None
-
-
-def _bind_replayssm_rand_seeds(
-    forward_context: Mapping[str, Any], names: list[str]
-) -> None:
-    """Give each layer one slot of a shared Philox seed buffer.
-
-    The first executed layer refreshes the whole buffer with one launch per
-    step instead of every layer drawing its own seed.
-    """
-    if not names:
-        return
-    layers = [forward_context[name] for name in sorted(names, key=extract_layer_index)]
-    device = layers[0].kv_cache[1].device
-    seeds = layers[0]._replayssm_rand_seeds
-    # Extensible caches rebind after capture. Keep the captured address.
-    if seeds is None or seeds.numel() != len(layers) or seeds.device != device:
-        seeds = torch.zeros(len(layers), dtype=torch.int64, device=device)
-    for slot, layer in enumerate(layers):
-        layer._replayssm_rand_seed = seeds[slot : slot + 1]
-        layer._replayssm_rand_seeds = None
-    layers[0]._replayssm_rand_seeds = seeds
 
 
 def _reinterpret_u64_as_i64(value: int) -> int:
