@@ -160,11 +160,11 @@ class KimiK3ReasoningParser(ReasoningParser):
         self._last_streaming_delta_token_ids: tuple[int, ...] | None = None
         self._last_streaming_content_token_ids: list[int] | None = None
         # Streaming: tokens already scanned for a think exit, the exit found
-        # (token index, kind), and whether its text has been handed off.
+        # (token index, kind), and whether its text was reached: content follows.
         self._scanned = 0
         self._exit_index = -1
         self._exit_kind = -1
-        self._exited = False
+        self.content_started = not self._thinking_enabled
 
     def _first_think_exit(
         self, token_ids: Sequence[int], start: int = 0
@@ -192,14 +192,19 @@ class KimiK3ReasoningParser(ReasoningParser):
         spellings are counted in the decoded prefix and skipped.
         """
         marker_re = self._exit_res[kind]
+        matches = list(marker_re.finditer(text))
+        if not matches:
+            return None  # its text is still held back: skip the decode
         prefix = self.model_tokenizer.decode(
             list(token_ids[:index]), skip_special_tokens=False
         )
         quoted = len(marker_re.findall(prefix))
-        for i, match in enumerate(marker_re.finditer(text)):
-            if i == quoted:
-                return match
-        return None
+        return matches[quoted] if quoted < len(matches) else None
+
+    @staticmethod
+    def _content_offset(match: "re.Match[str]", kind: int) -> int:
+        """Where content starts: a response opener is stripped downstream."""
+        return match.end() if kind == _THINK_CLOSE else match.start()
 
     def _skipped_think_channel(self, text: str, pos: int = 0) -> bool:
         """A response-close inside the think channel before any think exit.
@@ -459,14 +464,21 @@ class KimiK3ReasoningParser(ReasoningParser):
             idx, kind = self._first_think_exit(token_ids)
             m_exit = (
                 self._exit_text_match(model_output, token_ids, idx, kind)
-                if kind in (_RESPONSE_OPEN, _RESPONSE_CLOSE)
+                if kind != -1
                 else None
             )
-            if m_exit is not None and kind == _RESPONSE_OPEN:
+            if m_exit is None:
+                # Still reasoning; markers in the text are only quoted.
+                return model_output[content_start:] or None, None
+            # A think close before the think open belongs to an earlier block:
+            # the text search below takes the reopened one.
+            if kind == _RESPONSE_OPEN or (
+                kind == _THINK_CLOSE and m_exit.start() >= content_start
+            ):
                 reasoning = model_output[content_start : m_exit.start()]
-                rest = model_output[m_exit.start() :]
+                rest = model_output[self._content_offset(m_exit, kind) :]
                 return reasoning or None, self._content_after_reasoning(rest, request)
-            skipped = m_exit is not None
+            skipped = kind == _RESPONSE_CLOSE
         else:
             skipped = self._skipped_think_channel(model_output, content_start)
         if skipped:
@@ -592,17 +604,15 @@ class KimiK3ReasoningParser(ReasoningParser):
     ) -> DeltaMessage | None:
         self._last_streaming_delta_token_ids = None
         self._last_streaming_content_token_ids = None
-        if not self._thinking_enabled:
+        # thinking off, or reasoning already ended -> downstream content
+        if self.content_started:
             return DeltaMessage(content=delta_text)
 
-        # reasoning already ended -> downstream content
-        if self._exited or self._think_close_re.search(previous_text):
-            return DeltaMessage(content=delta_text)
-
-        # The model left the think channel without closing it.
-        # `is_reasoning_end_streaming` sees the same marker this step, so the
-        # caller switches to content here and takes the returned content as
-        # its first; the response wrappers are stripped downstream as usual.
+        # Find the marker by token id, since reasoning may quote one as text.
+        # Its text can arrive in a later step than its ids: stop strings hold
+        # text back. The caller switches to content once `content_started`, and
+        # takes the returned content as its first; the response wrappers are
+        # stripped downstream as usual.
         if self._exit_kind == -1:
             carry = max(map(len, self._exit_ids)) - 1
             self._exit_index, self._exit_kind = self._first_think_exit(
@@ -614,11 +624,11 @@ class KimiK3ReasoningParser(ReasoningParser):
             self._exit_text_match(
                 current_text, current_token_ids, self._exit_index, kind
             )
-            if kind in (_RESPONSE_OPEN, _RESPONSE_CLOSE)
+            if kind != -1
             else None
         )
         if m_exit is not None:
-            self._exited = True
+            self.content_started = True
             self._last_streaming_delta_token_ids = tuple(delta_token_ids)
             self._last_streaming_content_token_ids = self._extract_content_ids(
                 list(current_token_ids)
@@ -636,29 +646,7 @@ class KimiK3ReasoningParser(ReasoningParser):
                 reasoning = reasoning[len(already_sent) :]
             return DeltaMessage(
                 reasoning=reasoning or None,
-                content=current_text[m_exit.start() :] or None,
-            )
-
-        # the close marker completes within this delta's accumulated text:
-        # split the buffer at the close marker into reasoning vs trailing content.
-        m_close = self._think_close_re.search(current_text)
-        if m_close is not None:
-            self._last_streaming_delta_token_ids = tuple(delta_token_ids)
-            self._last_streaming_content_token_ids = self._extract_content_ids(
-                list(current_token_ids)
-            )
-            m_open = self._think_open_re.search(current_text)
-            r_start = m_open.end() if m_open is not None else 0
-            reasoning = current_text[r_start : m_close.start()]
-            already_sent = self._reasoning_text_ready_to_emit(previous_text)
-            if reasoning.startswith(already_sent):
-                reasoning_delta = reasoning[len(already_sent) :]
-            else:
-                reasoning_delta = reasoning
-            content = current_text[m_close.end() :]
-            return DeltaMessage(
-                reasoning=reasoning_delta or None,
-                content=content or None,
+                content=current_text[self._content_offset(m_exit, kind) :] or None,
             )
 
         current_reasoning = self._reasoning_text_ready_to_emit(current_text)

@@ -81,7 +81,6 @@ class MockPluggableLayer:
 
 
 mock_if_no_torch("vllm._C", MagicMock())
-mock_if_no_torch("vllm._C_stable_libtorch", MagicMock())
 mock_if_no_torch(
     "vllm.model_executor.custom_op",
     MagicMock(CustomOp=MockCustomOp, PluggableLayer=MockPluggableLayer),

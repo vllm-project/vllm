@@ -14,8 +14,8 @@
   stays replicated, so any verify step can run the stock sampler.
 - `ergo_draft_markov_sharded`: with an FP32 draft head (the amd-kernels chains
   take BF16 logits), the draft lm_head on its vocab shard plus the Markov steps
-  over the 8 shards in Triton (`akr_markov_fp32.py`), writing the replicated
-  FP32 cache.
+  over the 8 shards in Triton (`akr_markov_fp32.py`), writing the FP32 cache:
+  replicated, or under batch-sharded sampling each verifier's rows.
 - `ergo_draft_attention`: the drafter's sliding-window draft-block attention
   (`swa_draft_block_bf16kv_gqa8_d128_w32k`) in place of TRITON_ATTN.
 - `ergo_draft_context_store`: K norm + RoPE + the 5 layers' context K/V cache
@@ -193,9 +193,12 @@ def _make_model_state_cls():
             super().initialize_kv_cache(kv_cache_config, block_tables)
             warm_up_drafters()
 
-        def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        def postprocess_state(
+            self, idx_mapping, num_sampled, num_computed_tokens=None
+        ) -> None:
+            # Every step, on both sampling paths.
+            super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
             poll_drafters()
-            return super().compute_sample_logits(hidden_states)
 
     return ErgoRocmModelState
 
@@ -273,9 +276,10 @@ def poll_drafters() -> None:
             chain.poll_health()
 
 
-def markov_static_reason(spec, model, dtype) -> str | None:
+def markov_static_reason(spec, model, dtype, sharded_cache: bool = False) -> str | None:
     """Why a fused Markov chain with a `dtype` draft-logits cache cannot serve
-    this speculator (the same on every call)."""
+    this speculator (the same on every call). `sharded_cache`: the chain also
+    writes a batch-sharded cache."""
     if not getattr(spec, "_fuse_markov_bias", False):
         return "the Markov bias is not fusable for this speculator"
     if spec.use_confidence_head:
@@ -295,8 +299,10 @@ def markov_static_reason(spec, model, dtype) -> str | None:
     if model.logits_processor.scale != 1.0 or model.logits_processor.soft_cap:
         return "scaled draft logits"
     cache = spec.draft_logits
-    if cache is None or cache.row_mapping is not None:
-        return "no replicated draft-logits cache"
+    if cache is None:
+        return "no draft-logits cache"
+    if cache.row_mapping is not None and not sharded_cache:
+        return "a batch-sharded draft-logits cache"
     if cache.values.dtype != dtype:
         return f"the draft-logits cache is {cache.values.dtype}, not {dtype}"
     return None
@@ -402,12 +408,8 @@ def _bind_markov(model, vllm_config) -> None:
         return
     par = vllm_config.parallel_config
     reason = markov_weights_reason(model)
-    if fp32 and reason is None:
-        if par.tensor_parallel_size != TP:
-            reason = f"TP {par.tensor_parallel_size}"
-        elif par.enable_batch_sharded_sampling:
-            # a model-level sample_sequential would turn it off
-            reason = "batch-sharded sampling"
+    if fp32 and reason is None and par.tensor_parallel_size != TP:
+        reason = f"TP {par.tensor_parallel_size}"
     if reason is not None:
         logger.info("amd_kernels %s: stock Markov loop (%s)", route, reason)
         return
