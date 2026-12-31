@@ -65,6 +65,7 @@ steps:
     - pytest -v -s tests/models/multimodal/generation/test_common.py -m core_model -k "not qwen2 and not qwen3 and not gemma"
     - pytest -v -s tests/models/multimodal/generation/test_gemma_ragged_audio.py -m core_model
     - pytest -v -s tests/models/multimodal/generation/test_qwen2_vl.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_llava_onevision2_5.py -m core_model
   retry:
     automatic:
       - exit_status: 1
@@ -100,6 +101,7 @@ steps:
       --ignore tests/models/multimodal/generation/test_qwen2_vl.py
       --ignore tests/models/multimodal/generation/test_whisper.py
       --ignore tests/models/multimodal/generation/test_gemma_ragged_audio.py
+      --ignore tests/models/multimodal/generation/test_llava_onevision2_5.py
       --ignore tests/models/multimodal/generation/test_memory_leak.py
       --ignore tests/models/multimodal/generation/test_vit_cudagraph.py
       --ignore tests/models/multimodal/processing
