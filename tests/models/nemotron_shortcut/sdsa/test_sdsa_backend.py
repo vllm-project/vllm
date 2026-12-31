@@ -127,6 +127,7 @@ def worker_config(
     config = VllmConfig(compilation_config=CompilationConfig(**compile))
     if drafts:  # MTP: a decode request verifies 1 + drafts tokens
         config.speculative_config = SimpleNamespace(
+            method="mtp",
             num_speculative_tokens=drafts,
             kv_cache_dtype=None,  # the target's
             parallel_drafting=False,
