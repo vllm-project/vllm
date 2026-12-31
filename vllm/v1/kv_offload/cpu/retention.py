@@ -184,6 +184,10 @@ class RetentionLeases:
                 return True
             lease = self._leases[lease_id] = _Lease(set(), expires_at)
             heapq.heappush(self._expiry_heap, (expires_at, lease_id))
+        elif not lease.keys and not resident and not admitted:
+            del self._leases[lease_id]
+            self._compact_expiry_heap()
+            return True
         elif expires_at > lease.expires_at:
             # Refresh extends but never shortens the lease.
             lease.expires_at = expires_at
