@@ -56,19 +56,24 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
     if endpoint.is_empty() {
         bail!("OTLP traces endpoint must not be empty");
     }
-    let Some((scheme, rest)) = endpoint.split_once("://") else {
+    let rest = match endpoint.split_once("://") {
+        Some((scheme, rest)) => {
+            if !scheme.eq_ignore_ascii_case("http")
+                && !scheme.eq_ignore_ascii_case("https")
+                && !scheme.eq_ignore_ascii_case("grpc")
+            {
+                bail!(
+                    "unsupported OTLP traces endpoint scheme '{scheme}'; use http://, https://, or grpc://"
+                );
+            }
+            rest
+        }
         // Scheme-less `host:port` is normalized to `http://` below.
-        return Ok(());
+        None => endpoint,
     };
-    if !scheme.eq_ignore_ascii_case("http")
-        && !scheme.eq_ignore_ascii_case("https")
-        && !scheme.eq_ignore_ascii_case("grpc")
-    {
-        bail!(
-            "unsupported OTLP traces endpoint scheme '{scheme}'; use http://, https://, or grpc://"
-        );
-    }
-    if rest.trim().is_empty() {
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
+    if host.trim().is_empty() {
         bail!("OTLP traces endpoint '{endpoint}' is missing a host");
     }
     Ok(())
@@ -228,6 +233,9 @@ mod tests {
         validate_endpoint("grpcs://collector.example:4317").unwrap_err();
         validate_endpoint("ftp://collector.example:4317").unwrap_err();
         validate_endpoint("https://").unwrap_err();
+        validate_endpoint("http://:4317").unwrap_err();
+        validate_endpoint("grpc://:4317").unwrap_err();
+        validate_endpoint(":4317").unwrap_err();
         validate_endpoint("   ").unwrap_err();
     }
 
