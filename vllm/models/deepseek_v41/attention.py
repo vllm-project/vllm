@@ -734,6 +734,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     window_size=self.window_size,
                     num_speculative_tokens=spec_config.num_speculative_tokens,
                     block_size=self.swa_cache_layer.block_size,
+                    native_block_size=getattr(
+                        spec_config.speculator_config, "native_block_mask_size", 0
+                    ),
                 )
 
             # Every backend that gathers a chunk's KV through

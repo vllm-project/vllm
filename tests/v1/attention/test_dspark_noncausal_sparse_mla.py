@@ -792,3 +792,155 @@ def test_dsv41_flashinfer_dspark_window_matches_reference(
     )
     graph.replay()
     check_output()
+
+
+@pytest.mark.parametrize("draft_k", [7, 8], ids=["k7_B5", "k8_B5"])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_ds_mla"])
+def test_dspark_native_block_asymmetric_sparse_mla_matches_sdpa(
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    draft_k,
+    kv_cache_dtype,
+    monkeypatch,
+):
+    """Verify real FlashMLA output matches dense SDPA when using the asymmetric
+    `ComputeDSparkNoncausalSWAIndicesKernel` (`NATIVE_BLOCK_SIZE=5`) across
+    `k=7/8`, cross-page contexts (`block_size=64`), and truncated blocks."""
+    block_size = 64
+    native_block_size = 5
+    window = 128
+    topk_width = 256
+    _skip_if_backend_unavailable(FlashMLASparseBackend, kv_cache_dtype, block_size)
+
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL,
+    )
+
+    device = torch.device(DEVICE_TYPE)
+    # Req 0: crosses multiple 64-token KV pages with full extrapolated block `draft_k`.
+    # Req 1: truncated near `max_model_len` (q_len=6 < draft_k, prefix crosses page 0-1)
+    query_lens = [draft_k, 6]
+    prefix_lens = [window + 67, 62]
+    seq_lens = [p + q for p, q in zip(prefix_lens, query_lens)]
+
+    num_reqs = len(seq_lens)
+    total_tokens = sum(query_lens)
+    cu_q = torch.tensor(
+        [0, query_lens[0], total_tokens], dtype=torch.int32, device=device
+    )
+    seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    draft_positions = torch.cat(
+        [
+            torch.arange(p, p + q, dtype=torch.int32, device=device)
+            for p, q in zip(prefix_lens, query_lens)
+        ]
+    )
+    max_pages = max(cdiv(s, block_size) for s in seq_lens)
+    # Identity block table in logical token space (matches `_run_sparse_backend_vs_sdpa`
+    # logical indices before `_run_sparse_backend_vs_sdpa` remaps through block_table).
+    ident_block_table = (
+        torch.arange(max_pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(num_reqs, max_pages)
+        .contiguous()
+    )
+
+    token_to_req = torch.tensor(
+        [0] * query_lens[0] + [1] * query_lens[1], dtype=torch.int32, device=device
+    )
+    is_valid_token = torch.ones((total_tokens,), dtype=torch.bool, device=device)
+    swa_lens = torch.empty((total_tokens,), dtype=torch.int32, device=device)
+    draft_positions_i64 = draft_positions.to(torch.int64)
+
+    sparse_indices = torch.full(
+        (total_tokens, topk_width), -1, dtype=torch.int32, device=device
+    )
+    _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
+        sparse_indices,
+        swa_lens,
+        window,
+        topk_width,
+        cu_q,
+        seq_lens_t,
+        token_to_req,
+        is_valid_token,
+        ident_block_table,
+        block_size,
+        num_tokens=total_tokens,
+        token_offset=0,
+        native_block_size=native_block_size,
+        draft_positions=draft_positions_i64,
+    )
+
+    # Verify asymmetric index structure for both requests:
+    # prefix tokens [0, B) stop at prefix + B - 1;
+    # extrapolated tokens [B, q_len) reach seq_len - 1.
+    off = 0
+    for p_len, q_len, s_len in zip(prefix_lens, query_lens, seq_lens):
+        for rel in range(q_len):
+            valid = sparse_indices[off + rel][sparse_indices[off + rel] >= 0]
+            exp_hi = (
+                min(s_len, p_len + native_block_size) - 1
+                if rel < native_block_size
+                else s_len - 1
+            )
+            assert int(valid.max()) == exp_hi, (
+                f"rel={rel} expected max={exp_hi}, got {int(valid.max())}"
+            )
+        off += q_len
+
+    force_future = kv_cache_dtype == "auto"
+    backend_output, sdpa_reference, causal_reference = _run_sparse_backend_vs_sdpa(
+        FlashMLASparseBackend,
+        seq_lens,
+        query_lens,
+        sparse_indices,
+        kv_cache_dtype,
+        block_size,
+        num_heads=128,
+        device=device,
+        monkeypatch=monkeypatch,
+        force_future_dominance=force_future,
+    )
+
+    assert backend_output.shape == sdpa_reference.shape
+    assert torch.isfinite(backend_output).all()
+    rtol, atol = (0.065, 0.05) if kv_cache_dtype.startswith("fp8") else (0.01, 0.01)
+    torch.testing.assert_close(backend_output, sdpa_reference, rtol=rtol, atol=atol)
+
+    if force_future:
+        # Extrapolated query (rel=B) attends to the future dominated last token and
+        # diverges sharply from causal; prefix query (rel=0) must NOT see that token.
+        extrap_idx = native_block_size
+        extrap_diff = (
+            (backend_output[extrap_idx].float() - causal_reference[extrap_idx].float())
+            .abs()
+            .max()
+        )
+        assert extrap_diff > 1.0, (
+            "extrapolated query did not attend to dominated last token "
+            f"(diff={extrap_diff})"
+        )
+        full_indices = _build_dspark_noncausal_indices(
+            seq_lens, query_lens, window, topk_width, device
+        )
+        _, full_sdpa_ref, _ = _run_sparse_backend_vs_sdpa(
+            FlashMLASparseBackend,
+            seq_lens,
+            query_lens,
+            full_indices,
+            kv_cache_dtype,
+            block_size,
+            num_heads=128,
+            device=device,
+            monkeypatch=monkeypatch,
+            force_future_dominance=True,
+        )
+        prefix_diff_vs_full = (
+            (backend_output[0].float() - full_sdpa_ref[0].float()).abs().max()
+        )
+        assert prefix_diff_vs_full > 1.0, (
+            "prefix query unexpectedly saw dominated extrapolated token "
+            f"(diff={prefix_diff_vs_full})"
+        )

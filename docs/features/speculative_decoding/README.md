@@ -87,6 +87,32 @@ Draft sampling defaults to `greedy`; set `draft_sample_method` to
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
+## DeepSeek-V4 / V4.1 DSpark Native Block Masking
+
+When extrapolating DeepSeek-V4 or DeepSeek-V4.1 DSpark drafting beyond the
+checkpoint's configured block width (`dspark_block_size`), set
+`"dspark_preserve_native_block": true` in `--speculative-config`:
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+  --speculative-config '{
+    "method": "dspark",
+    "num_speculative_tokens": 7,
+    "dspark_preserve_native_block": true
+  }'
+```
+
+When enabled (disabled by default), draft prefix positions `[0, B)` attend only
+to the sliding-window context plus the first `B` draft tokens, while
+extrapolated positions `[B, k)` attend to the full draft block. Startup
+validation (CUDA platform, non-causal anchor-first checkpoint with
+`sample_from_anchor: true`, positive `dspark_block_size`, and `PCP == DCP == 1`)
+always runs when the option is enabled; once validated, masking is a runtime
+no-op when `num_speculative_tokens <= B`. Currently validated on CUDA with
+`DeepseekV4FlashMLAAttention`; other DeepSeek-V4/V4.1 backends (FlashInfer
+TRTLLM, SM120, SM100 MegaAttn, SM80 Ampere), PCP/DCP > 1, and non-anchor-first
+(`sample_from_anchor != True`) checkpoints are rejected.
+
 ## Custom Speculators (Experimental)
 
 You can plug in your own speculator by registering it as a speculative method

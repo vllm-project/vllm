@@ -140,6 +140,7 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
+    "dspark_preserve_native_block",
     "use_confidence_head",
     "draft_early_exit",
     "draft_lm_head_quantization",
@@ -752,6 +753,17 @@ class SpeculativeConfig:
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
 
+    dspark_preserve_native_block: bool | None = None
+    """Preserve the draft checkpoint's native non-causal block attention pattern
+    when extrapolating DeepSeek-V4/V4.1 DSpark beyond its configured block size
+    (CUDA FlashMLA sparse-SWA path only). Prefix draft positions `[0, B)`
+    attend only to the context sliding window plus the first `B` block tokens,
+    while extrapolated positions `[B, k)` attend to the full draft block.
+    Startup validation (CUDA platform, anchor-first non-causal checkpoint,
+    positive `dspark_block_size`, and `PCP == DCP == 1`) runs whenever enabled;
+    once validated, masking is a runtime no-op when `num_speculative_tokens <= B`.
+    Disabled (`None`) by default."""
+
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C
     base-logit candidates. 0 disables the narrowing and scores the full
@@ -816,6 +828,7 @@ class SpeculativeConfig:
             "draft_sample_method",
             "draft_temperature_scale",
             "dspark_draft_topk",
+            "dspark_preserve_native_block",
             "use_confidence_head",
             "xpress_topc",
             "fly_window_size",

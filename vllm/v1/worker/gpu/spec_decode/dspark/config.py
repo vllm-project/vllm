@@ -30,6 +30,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     )
     supported_options = DFlashSpeculatorConfig.supported_options | {
         "dspark_draft_topk",
+        "dspark_preserve_native_block",
         "use_confidence_head",
         "draft_lm_head_quantization",
         "target_lm_head_quantization",
@@ -138,6 +139,17 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             # dense MLA draft layers.
             spec.kv_cache_dtype = "auto"
 
+    @staticmethod
+    def _checkpoint_native_block_size(hf_config: Any) -> int | None:
+        size = getattr(hf_config, "dspark_block_size", None)
+        if size is None:
+            text_config = getattr(hf_config, "text_config", None)
+            if text_config is not None:
+                size = getattr(text_config, "dspark_block_size", None)
+        if type(size) is int and size > 0:
+            return size
+        return None
+
     @classmethod
     def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
         if spec.num_speculative_tokens is None:
@@ -223,9 +235,85 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                 "target shares that lm_head copy), an lm_head that runs in the "
                 "model dtype, a target tensor_parallel_size of 2 and no Elastic EP"
             )
+        if getattr(spec, "dspark_preserve_native_block", None):
+            supported_archs = {"DSparkDraftModel", "DSparkV41DraftModel"}
+            if not (supported_archs & set(draft.architectures)):
+                raise ValueError(
+                    "dspark_preserve_native_block is only supported by the "
+                    "DeepSeek-V4/V4.1 DSpark sparse-SWA drafters."
+                )
+            if not current_platform.is_cuda():
+                raise ValueError(
+                    "dspark_preserve_native_block is currently only supported on CUDA."
+                )
+            cls._validate_native_block_anchor(hf_config)
+            from vllm.model_executor.models.qwen3_dflash import (
+                dflash_has_any_non_causal,
+            )
+
+            if not dflash_has_any_non_causal(hf_config):
+                raise ValueError(
+                    "dspark_preserve_native_block requires at least one "
+                    "non-causal draft attention layer."
+                )
+            native_block_size = cls._checkpoint_native_block_size(hf_config)
+            if native_block_size is None:
+                raise ValueError(
+                    "dspark_preserve_native_block requires a positive integer "
+                    "`dspark_block_size` in the draft checkpoint config."
+                )
+            target_parallel = spec.target_parallel_config
+            if target_parallel is not None and (
+                target_parallel.prefill_context_parallel_size > 1
+                or target_parallel.decode_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "dspark_preserve_native_block is not supported with "
+                    "prefill or decode context parallelism (PCP/DCP > 1)."
+                )
+
         _validate_qwen3_omni_dspark(
             spec.target_model_config, draft, spec.num_speculative_tokens
         )
+
+    @staticmethod
+    def _validate_native_block_anchor(hf_config: Any) -> None:
+        """Validate anchor-first config when `dspark_preserve_native_block` is enabled.
+
+        Leaves `DSparkSpeculatorConfig.sample_from_anchor` untouched when the
+        opt-in mask is disabled.
+        """
+        unset = object()
+        dflash_config = getattr(hf_config, "dflash_config", None)
+        if isinstance(dflash_config, dict):
+            nested = dflash_config.get("sample_from_anchor", unset)
+        elif dflash_config is not None:
+            nested = getattr(dflash_config, "sample_from_anchor", unset)
+        else:
+            nested = unset
+        top_level = getattr(hf_config, "sample_from_anchor", unset)
+        if nested is not unset and not isinstance(nested, bool):
+            raise ValueError(
+                "dspark_preserve_native_block requires sample_from_anchor=True."
+            )
+        if top_level is not unset and not isinstance(top_level, bool):
+            raise ValueError(
+                "dspark_preserve_native_block requires sample_from_anchor=True."
+            )
+        if nested is not unset and top_level is not unset and nested != top_level:
+            raise ValueError(
+                f"Conflicting sample_from_anchor: dflash_config has {nested!r} "
+                f"but the top-level config has {top_level!r}."
+            )
+        effective = (
+            nested
+            if nested is not unset
+            else (top_level if top_level is not unset else True)
+        )
+        if effective is not True:
+            raise ValueError(
+                "dspark_preserve_native_block requires sample_from_anchor=True."
+            )
 
     @property
     def sample_from_anchor(self) -> bool:
@@ -234,12 +322,33 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         hf_config = self.spec_config.draft_model_config.hf_config
         return bool(getattr(hf_config, "sample_from_anchor", True))
 
+    @property
+    def native_block_mask_size(self) -> int:
+        """Effective native block width for asymmetric DSpark SWA masking.
+
+        Returns 0 when disabled or when `num_speculative_tokens` does not
+        exceed the checkpoint's native block size (so the mask is a no-op).
+        """
+        if not self.spec_config.dspark_preserve_native_block:
+            return 0
+        native_block = self._checkpoint_native_block_size(
+            self.spec_config.draft_model_config.hf_config
+        )
+        num_spec = self.spec_config.num_speculative_tokens or 0
+        if native_block is None or num_spec <= native_block:
+            return 0
+        return native_block
+
     def hash_factors(self) -> list[Any]:
-        # Adaptive verification and draft TP both change the draft graph.
-        return [
+        # Adaptive verification, draft TP, and active native block masking
+        # change the draft execution graph / metadata specialization.
+        factors: list[Any] = [
             self.spec_config.enable_adaptive_verification,
             self.spec_config.draft_tensor_parallel_size,
         ]
+        if self.native_block_mask_size > 0:
+            factors.append(self.native_block_mask_size)
+        return factors
 
     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
         dcp_size = parallel_config.decode_context_parallel_size

@@ -4006,6 +4006,38 @@ def test_target_eplb_validation_suggests_lowest_valid_count(
         target_model_config.verify_with_parallel_config(target_parallel_config)
 
 
+def _make_deepseek_v41_model_config(
+    text_overrides: dict[str, Any] | None = None,
+) -> ModelConfig:
+    from tests.config_utils import create_test_model_config
+    from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+
+    text_config: dict[str, Any] = {
+        "hidden_size": 768,
+        "num_hidden_layers": 2,
+        "n_routed_experts": 384,
+        "num_experts_per_tok": 6,
+        "dspark_n_routed_experts": 128,
+        "dspark_num_experts_per_tok": 3,
+        "dspark_block_size": 5,
+        "n_shared_experts": 1,
+        "moe_intermediate_size": 128,
+        "num_attention_heads": 12,
+        "head_dim": 64,
+        "vocab_size": 256,
+        "max_position_embeddings": 4096,
+    }
+    if text_overrides:
+        text_config.update(text_overrides)
+    hf_config = DeepseekV41Config(
+        architectures=["DeepseekV4ForCausalLM"],
+        text_config=text_config,
+    )
+    return create_test_model_config(
+        hf_config, tokenizer_mode="skip", max_model_len=2048
+    )
+
+
 def _write_deepseek_v41_config(path: Path) -> ModelConfig:
     from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
@@ -4375,6 +4407,150 @@ def test_dspark_compile_factors_hash_graph_settings_once():
 
     assert factors["speculator"] == (True, 4)
     assert "dspark" not in factors
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+@pytest.mark.parametrize("k", [1, 2, 5, 6, 7])
+@pytest.mark.parametrize("preserve", [None, False, True])
+def test_dspark_native_block_mask_config(k: int, preserve: bool | None):
+    """Validate real SpeculativeConfig wiring and hash isolation for native mask."""
+    target = _make_deepseek_v41_model_config()
+    kwargs = dict(
+        method="dspark",
+        num_speculative_tokens=k,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+        dspark_preserve_native_block=preserve,
+    )
+    spec = SpeculativeConfig(**kwargs)
+    expected = 5 if preserve and k > 5 else 0
+    assert spec.speculator_config.native_block_mask_size == expected
+
+    baseline = SpeculativeConfig(**{**kwargs, "dspark_preserve_native_block": None})
+    assert (hash_config(spec) == hash_config(baseline)) == (expected == 0)
+
+
+@pytest.mark.skip_global_cleanup
+def test_dspark_native_block_mask_validation_guards():
+    """Validate method, platform, PCP/DCP, causal draft, anchor, and width guards."""
+    target = _make_deepseek_v41_model_config()
+
+    # Wrong speculative method rejects dspark_preserve_native_block.
+    with pytest.raises(ValueError, match="dspark_preserve_native_block"):
+        SpeculativeConfig(
+            method="ngram",
+            num_speculative_tokens=3,
+            prompt_lookup_max=4,
+            dspark_preserve_native_block=True,
+        )
+
+    if not current_platform.is_cuda():
+        with pytest.raises(ValueError, match="CUDA"):
+            SpeculativeConfig(
+                method="dspark",
+                num_speculative_tokens=7,
+                target_model_config=target,
+                target_parallel_config=ParallelConfig(),
+                dspark_preserve_native_block=True,
+            )
+        return
+
+    # PCP > 1 and DCP > 1 rejected independently when enabled on CUDA.
+    for parallel_kwargs in (
+        {"prefill_context_parallel_size": 2, "distributed_executor_backend": "ray"},
+        {
+            "tensor_parallel_size": 2,
+            "decode_context_parallel_size": 2,
+            "distributed_executor_backend": "ray",
+        },
+    ):
+        with pytest.raises(ValueError, match="PCP/DCP"):
+            SpeculativeConfig(
+                method="dspark",
+                num_speculative_tokens=7,
+                target_model_config=target,
+                target_parallel_config=ParallelConfig(**parallel_kwargs),
+                dspark_preserve_native_block=True,
+            )
+
+    # All-causal draft configs, invalid/conflicting anchor, and bad block sizes.
+    for overrides, match in (
+        ({"is_causal": True}, "non-causal"),
+        ({"dflash_config": {"causal": True}}, "non-causal"),
+        ({"sample_from_anchor": False}, "sample_from_anchor"),
+        ({"sample_from_anchor": "false"}, "sample_from_anchor"),
+        ({"dflash_config": {"sample_from_anchor": False}}, "sample_from_anchor"),
+        ({"dflash_config": {"sample_from_anchor": "false"}}, "sample_from_anchor"),
+        (
+            {
+                "sample_from_anchor": True,
+                "dflash_config": {"sample_from_anchor": False},
+            },
+            "Conflicting sample_from_anchor",
+        ),
+        (
+            {
+                "sample_from_anchor": False,
+                "dflash_config": {"sample_from_anchor": True},
+            },
+            "Conflicting sample_from_anchor",
+        ),
+        ({"sample_from_anchor": None}, "sample_from_anchor=True"),
+        (
+            {
+                "sample_from_anchor": None,
+                "dflash_config": {"sample_from_anchor": True},
+            },
+            "sample_from_anchor=True",
+        ),
+        (
+            {
+                "sample_from_anchor": None,
+                "dflash_config": {"sample_from_anchor": None},
+            },
+            "sample_from_anchor=True",
+        ),
+        (
+            {
+                "sample_from_anchor": True,
+                "dflash_config": {"sample_from_anchor": None},
+            },
+            "sample_from_anchor=True",
+        ),
+        (
+            {"dflash_config": {"sample_from_anchor": None}},
+            "sample_from_anchor=True",
+        ),
+        ({"dspark_block_size": 0}, "dspark_block_size"),
+        ({"dspark_block_size": -1}, "dspark_block_size"),
+        ({"dspark_block_size": True}, "dspark_block_size"),
+        ({"dspark_block_size": 5.0}, "dspark_block_size"),
+        ({"dspark_block_size": "5"}, "dspark_block_size"),
+        ({"dspark_block_size": None}, "dspark_block_size"),
+    ):
+        bad_target = _make_deepseek_v41_model_config(text_overrides=overrides)
+        with pytest.raises(ValueError, match=match):
+            SpeculativeConfig(
+                method="dspark",
+                num_speculative_tokens=7,
+                target_model_config=bad_target,
+                target_parallel_config=ParallelConfig(),
+                dspark_preserve_native_block=True,
+            )
+
+    # Nested dflash_config.sample_from_anchor=True is accepted by the opt-in guard.
+    nested_anchor_target = _make_deepseek_v41_model_config(
+        text_overrides={"dflash_config": {"sample_from_anchor": True}}
+    )
+    nested_spec = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=7,
+        target_model_config=nested_anchor_target,
+        target_parallel_config=ParallelConfig(),
+        dspark_preserve_native_block=True,
+    )
+    assert nested_spec.speculator_config.native_block_mask_size == 5
 
 
 @dataclass(slots=True)
