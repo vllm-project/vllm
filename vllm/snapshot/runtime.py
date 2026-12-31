@@ -237,10 +237,12 @@ class LocalSnapshotTools:
             timeout=timeout or self.timeout_s,
         )
 
-    def preflight(self, action: str, artifact: Path) -> None:
+    def preflight(
+        self, action: str, artifact: Path, *, require_pidfd: bool = False
+    ) -> None:
         if platform.system() != "Linux" or platform.machine() != "x86_64":
             raise RuntimeError("snapshot requires Linux x86_64")
-        if action == "restore" and (
+        if (action == "restore" or require_pidfd) and (
             not callable(getattr(os, "pidfd_open", None))
             or not callable(getattr(signal, "pidfd_send_signal", None))
         ):
@@ -457,6 +459,29 @@ class LocalSnapshotTools:
             if fingerprint is not None
         )
 
+    @property
+    def criu_common_options(self) -> tuple[str, ...]:
+        return _COMMON_CRIU_OPTIONS
+
+    def privileged_prefix(self) -> list[str]:
+        return self._privileged()
+
+    def _validate_tree_descriptors(self, process_tree: tuple[int, ...]) -> None:
+        io_uring_pids, socket_owners = self._descriptor_inventory(process_tree)
+        if io_uring_pids:
+            raise SnapshotCreateError(
+                "snapshot tree owns io_uring state that CRIU cannot dump; set "
+                "kernel.io_uring_disabled=1 before starting an unprivileged "
+                "vLLM process, or use =2 to disable it host-wide "
+                f"(pids: {', '.join(map(str, io_uring_pids))})"
+            )
+        _validate_tcp_connections(self._tcp_records(), socket_owners)
+
+    def validate_process_tree(self, root_pid: int) -> tuple[int, ...]:
+        process_tree = self._tree_pids(root_pid)
+        self._validate_tree_descriptors(process_tree)
+        return process_tree
+
     def inventory(
         self, root_pid: int, artifact: Path, work_dir: Path, *, portable: bool = False
     ) -> ProcessInventory:
@@ -467,15 +492,7 @@ class LocalSnapshotTools:
         )
         if not cuda_holders:
             raise SnapshotCreateError("snapshot tree has no CUDA-holding process")
-        io_uring_pids, socket_owners = self._descriptor_inventory(process_tree)
-        if io_uring_pids:
-            raise SnapshotCreateError(
-                "snapshot tree owns io_uring state that CRIU cannot dump; set "
-                "kernel.io_uring_disabled=1 before starting an unprivileged "
-                "vLLM process, or use =2 to disable it host-wide "
-                f"(pids: {', '.join(map(str, io_uring_pids))})"
-            )
-        _validate_tcp_connections(self._tcp_records(), socket_owners)
+        self._validate_tree_descriptors(process_tree)
         gpu_uuid = self._gpu_uuid_for_pids(cuda_holders, cuda_rows)
         generated_files: tuple[GeneratedFile, ...]
         external_cache_files: tuple[tuple[str, str], ...]
@@ -520,19 +537,15 @@ class LocalSnapshotTools:
             )
         return matches.pop()
 
-    def _criu(
-        self,
-        action: str,
-        artifact: Path,
-        arguments: list[str],
-        work_dir: Path,
-    ) -> None:
+    def criu_command(
+        self, action: str, fd_map: Path, arguments: list[str]
+    ) -> tuple[list[str], dict[str, str]]:
         if self.plugin_dir is None:
             raise RuntimeError("CRIU_CUDA_PLUGIN_DIR is required")
         env = os.environ.copy()
         env["PATH"] = f"{Path(self.cuda_checkpoint).parent}:{env['PATH']}"
-        env["VLLM_SNAPSHOT_IGNORED_FD_MAP"] = str(artifact / "ignored-nvidia-fds.tsv")
-        env["RIG_CRIU_IGNORED_FD_MAP"] = env["VLLM_SNAPSHOT_IGNORED_FD_MAP"]
+        env["VLLM_SNAPSHOT_IGNORED_FD_MAP"] = str(fd_map)
+        env["RIG_CRIU_IGNORED_FD_MAP"] = str(fd_map)
         command = [
             *self._privileged(),
             "env",
@@ -545,6 +558,165 @@ class LocalSnapshotTools:
             str(self.plugin_dir),
             *arguments,
         ]
+        return command, env
+
+    def _read_log_tail(self, log_path: Path) -> str:
+        return self._run(
+            [
+                *self._privileged(),
+                "tail",
+                "-c",
+                str(_CRIU_DIAGNOSTIC_LIMIT),
+                "--",
+                str(log_path),
+            ],
+            timeout=5,
+        ).stdout
+
+    def criu_log_tail(self, log_path: Path) -> str:
+        try:
+            text = self._read_log_tail(log_path).strip()
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or error.stdout or "").strip()
+            return (
+                f"CRIU log unavailable: {detail or f'tail exited {error.returncode}'}"
+            )
+        except Exception as error:
+            return f"CRIU log unavailable: {_error_detail(error)}"
+        return text or "CRIU log is empty"
+
+    def process_command(self, pid: int) -> tuple[str, ...]:
+        return self._process_command(pid)
+
+    def link_remap_names(self) -> set[str]:
+        return self._link_remap_names()
+
+    def capture_link_remaps(self, artifact: Path, names: set[str]) -> None:
+        self._capture_link_remaps(artifact, names)
+
+    def restore_link_remaps(self, artifact: Path) -> dict[str, tuple[int, int]]:
+        return self._restore_link_remaps(artifact)
+
+    def rollback_link_remaps(self, created: dict[str, tuple[int, int]]) -> None:
+        self._rollback_link_remaps(created)
+
+    def read_restored_pid(self, pidfile: Path) -> int:
+        return self._read_restored_pid(pidfile)
+
+    def probe_pids_free(self, pids: tuple[int, ...]) -> None:
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            except Exception as error:
+                raise SnapshotRestoreError(
+                    f"captured PID availability probe failed: {pid}"
+                ) from error
+            raise SnapshotRestoreError(f"captured PID is already occupied: {pid}")
+
+    def pin_session_root(
+        self,
+        expected_root_pid: int,
+        *,
+        expected_cmdline: tuple[str, ...] | None = None,
+        expected_uid: int | None = None,
+        min_starttime: int | None = None,
+    ) -> int:
+        """Open and verify a pidfd for a restored session-leader root process."""
+        pidfd = self._pidfd_open(expected_root_pid)
+        try:
+            if self._pidfd_exited(pidfd):
+                raise SnapshotRestoreError("restored root exited during verification")
+            root_state = self._process_state(expected_root_pid)
+            if root_state[1:3] != (expected_root_pid, expected_root_pid):
+                raise SnapshotRestoreError(
+                    "restored root is not the session and process-group leader"
+                )
+            if min_starttime is not None and root_state[3] < min_starttime:
+                raise SnapshotRestoreError(
+                    "restored root predates CRIU restore invocation"
+                )
+            if expected_uid is not None:
+                proc_uid = (Path("/proc") / str(expected_root_pid)).stat().st_uid
+                if proc_uid != expected_uid:
+                    raise SnapshotRestoreError(
+                        "restored root owner UID does not match current user"
+                    )
+            if expected_cmdline is not None:
+                command = self._process_command(expected_root_pid)
+                if command != expected_cmdline:
+                    raise SnapshotRestoreError(
+                        "restored root command does not match captured EngineCore"
+                    )
+            if self._process_state(expected_root_pid) != root_state:
+                raise SnapshotRestoreError("restored PID changed during verification")
+            if self._pidfd_exited(pidfd):
+                raise SnapshotRestoreError("restored root exited during verification")
+            return pidfd
+        except BaseException:
+            with suppress(OSError):
+                os.close(pidfd)
+            raise
+
+    def kill_pinned_session(self, pidfd: int, session_id: int) -> None:
+        """Terminate a verified restored session (children first, then root)."""
+        pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+        if not callable(pidfd_send_signal):
+            raise SnapshotRestoreError("restored process cleanup requires pidfd")
+        extra_handles: list[tuple[int, int]] = []
+        try:
+            for pid, state in self._process_states().items():
+                if pid == session_id or state[2] != session_id:
+                    continue
+                try:
+                    member_fd = self._pidfd_open(pid)
+                except OSError:
+                    continue
+                try:
+                    if self._process_state(pid)[2] == session_id:
+                        extra_handles.append((pid, member_fd))
+                    else:
+                        os.close(member_fd)
+                except (OSError, ValueError):
+                    with suppress(OSError):
+                        os.close(member_fd)
+            # Signal session children before the root leader so children are
+            # never reparented out of the session before receiving SIGKILL.
+            handles: list[tuple[int, int]] = [*extra_handles, (session_id, pidfd)]
+            for _pid, handle in handles:
+                with suppress(ProcessLookupError):
+                    pidfd_send_signal(handle, signal.SIGKILL, None, 0)
+            poller = select.poll()
+            for _pid, handle in handles:
+                poller.register(handle, select.POLLIN | select.POLLHUP | select.POLLERR)
+            pending = {handle for _pid, handle in handles}
+            deadline = time.monotonic() + min(5.0, self.timeout_s)
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SnapshotRestoreError("restored process cleanup timed out")
+                for handle, event in poller.poll(max(1, int(remaining * 1000))):
+                    if not self._pidfd_event_is_exit(event):
+                        continue
+                    pending.discard(handle)
+                    with suppress(KeyError, OSError):
+                        poller.unregister(handle)
+        finally:
+            _close_pidfds(extra_handles)
+
+    def _criu(
+        self,
+        action: str,
+        artifact: Path,
+        arguments: list[str],
+        work_dir: Path,
+    ) -> None:
+        command, _ = self.criu_command(
+            action, artifact / "ignored-nvidia-fds.tsv", arguments
+        )
         try:
             self._run(command)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
@@ -570,19 +742,9 @@ class LocalSnapshotTools:
         # CRIU resolves the relative --log-file against --work-dir.
         log_path = work_dir / f"{action}.log"
         try:
-            result = self._run(
-                [
-                    *self._privileged(),
-                    "tail",
-                    "-c",
-                    str(_CRIU_DIAGNOSTIC_LIMIT),
-                    "--",
-                    str(log_path),
-                ],
-                timeout=5,
-            )
-            if result.stdout:
-                logger.error("CRIU %s.log (tail):\n%s", action, bounded(result.stdout))
+            tail_output = self._read_log_tail(log_path)
+            if tail_output:
+                logger.error("CRIU %s.log (tail):\n%s", action, bounded(tail_output))
         except BaseException as diagnostic_error:
             logger.error(
                 "CRIU %s.log unavailable: %s",
@@ -1230,18 +1392,7 @@ class LocalSnapshotTools:
     def restore(self, artifact: Path, manifest: SnapshotManifest) -> int:
         # This is necessarily a best-effort TOCTOU check. CRIU restore and the
         # rollback below remain authoritative if a PID is claimed after it.
-        for pid in manifest.process_tree:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                continue
-            except PermissionError:
-                pass
-            except Exception as error:
-                raise SnapshotRestoreError(
-                    f"captured PID availability probe failed: {pid}"
-                ) from error
-            raise SnapshotRestoreError(f"captured PID is already occupied: {pid}")
+        self.probe_pids_free(manifest.process_tree)
         expected_root_pid = manifest.process_tree[0]
         staged_remaps: dict[str, tuple[int, int]] = {}
         work_dir = self._prepare_restore_work_dir(manifest)

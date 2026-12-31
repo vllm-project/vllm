@@ -42,6 +42,11 @@ def build_app(
     app.state.args = args
     app.root_path = args.root_path
 
+    if getattr(args, "engine_snapshot_dir", None) is not None:
+        from vllm.snapshot.lifecycle import init_engine_snapshot
+
+        init_engine_snapshot(app)
+
     register_api_routers(args, app, supported_tasks, model_config)
 
     # Endpoint plugin hooks run after core routers so plugins can inspect them.
