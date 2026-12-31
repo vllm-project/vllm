@@ -5,7 +5,11 @@ import torch
 from torch import nn
 
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.layers.logits_processor import get_lmhead_step_capacity
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+    embedding_step_capacity_context,
+)
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
 
@@ -93,8 +97,14 @@ class LiLiCorrSpeculator(DFlash2Speculator):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         num_reqs = candidate_ids.shape[0]
+        # Each scored row produces top_k candidate IDs. The DP agreement
+        # for the draft query itself would under-size this extra lookup.
+        rows = get_lmhead_step_capacity()
+        capacity = rows * candidate_ids.shape[-1] if rows is not None else None
+        with embedding_step_capacity_context(capacity):
+            embeddings = self.target_embeddings(candidate_ids)
         return self.model.model.lilicorr(
-            self.target_embeddings(candidate_ids),
+            embeddings,
             unary_logits,
             hidden_states,
             self.anchor_hidden[:num_reqs],

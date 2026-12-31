@@ -17,9 +17,15 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
 from vllm.v1.worker.gpu.vocab_parallel import (
+    draft_vocab_context,
     embedding_capacity,
     needs_extra_dp_counts,
+    vocab_capacity_context,
 )
 
 
@@ -40,6 +46,7 @@ def _sync():
         max_query_len=None,
         eager=True,
         num_reqs=2,
+        vocab_num_reqs=3,
         vocab_logits_across_dp=torch.tensor([0, 5], dtype=torch.int32),
     )
 
@@ -53,9 +60,6 @@ def test_vocab_capacity_reuses_existing_dp_agreement():
     assert not needs_extra_dp_counts(pc, draft_steps=0)
     assert needs_extra_dp_counts(pc, draft_steps=2)
     assert needs_extra_dp_counts(_parallel_config(), draft_steps=0)
-    pc.tensor_parallel_group_sizes = {"embed_tokens": 2}
-    assert not needs_extra_dp_counts(pc, draft_steps=2)
-    pc.tensor_parallel_group_sizes["lm_head"] = 4
     sync = DPSyncState(
         num_tokens_across_dp=torch.tensor([1, 1, 11, 7], dtype=torch.int32),
         uniform_token_count=None,
@@ -66,7 +70,6 @@ def test_vocab_capacity_reuses_existing_dp_agreement():
     runner = SimpleNamespace(parallel_config=pc, decode_query_len=1)
     assert GPUModelRunner._get_lmhead_dp_step_capacity(runner, sync) == 3
     assert embedding_capacity(pc, sync, 1) == 1
-    assert embedding_capacity(_parallel_config(), _sync(), 1) == 9
 
 
 @pytest.mark.parametrize("dummy", [False, True])
@@ -97,7 +100,31 @@ def test_vocab_capacity_counts_each_scheduled_draft_once(monkeypatch, dummy):
     with pytest.raises(RuntimeError, match="stop before forward"):
         GPUModelRunner.execute_model(runner, scheduler, dummy_run=dummy)
     votes = dispatch.call_args.kwargs
+    assert votes["vocab_num_reqs"] == 3
     assert votes["vocab_num_logits"] == (0 if dummy else 5)
+
+
+@pytest.mark.parametrize(
+    ("cls", "rows"),
+    [(SpeculatorConfig, 3), (DFlashSpeculatorConfig, 12), (XPressSpeculatorConfig, 15)],
+)
+def test_vocab_capacity_eager_and_graph(cls, rows):
+    parallel = _parallel_config()
+    sync = _sync()
+    spec = cls(SimpleNamespace(num_speculative_tokens=4))
+    assert embedding_capacity(parallel, sync, 1) == 9
+    draft, tokens = DraftModelSpeculator._build_uniform_batch_dp_sync(
+        None, sync, num_reqs=3, num_query_per_req=5
+    )
+    assert tokens == 15
+    assert draft.num_reqs == 3
+    assert draft.num_tokens_across_dp.tolist() == [15, 15]
+    with draft_vocab_context(parallel, sync, spec.logits_per_request, 5):
+        assert get_lmhead_step_capacity() == rows
+        with vocab_capacity_context(40, 8 * spec.logits_per_request, graph=True):
+            assert get_lmhead_step_capacity() == 8 * spec.logits_per_request
+        assert get_lmhead_step_capacity() == rows
+    assert get_lmhead_step_capacity() is None
 
 
 def test_vocab_capacity_empty_pcp_lookup():
@@ -149,6 +176,7 @@ def test_vocab_capacity_idle_rank_scores_target_before_draft():
         max_num_tokens=64,
         max_model_len=64,
         num_speculative_steps=4,
+        _draft_logits_per_request=4,
         speculator=SimpleNamespace(
             num_query_per_req=5, supports_mm_inputs=False, propose=propose
         ),
@@ -168,8 +196,9 @@ def test_vocab_capacity_idle_rank_scores_target_before_draft():
     runner._get_lmhead_dp_step_capacity = (
         GPUModelRunner._get_lmhead_dp_step_capacity.__get__(runner)
     )
+    runner._draft_vocab_context = GPUModelRunner._draft_vocab_context.__get__(runner)
     GPUModelRunner._dummy_run(
         runner, num_tokens=1, allow_skip_drafts=True, join_dp_sampling=True
     )
-    assert order == [("target", 0, 5), ("draft", 4, None)]
+    assert order == [("target", 0, 5), ("draft", 4, 12)]
     assert get_lmhead_step_capacity() is None

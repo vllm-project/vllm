@@ -379,7 +379,16 @@ class VocabParallelEmbedding(PluggableLayer):
                 self.use_vocab_group = True
                 parallel_group = get_tp_group(vocab_group)
                 padding_size = lcm(padding_size, parallel_group.world_size)
-                if quant_config is not None or vllm_config.quant_config is not None:
+                spec = vllm_config.speculative_config
+                if (
+                    quant_config is not None
+                    or vllm_config.quant_config is not None
+                    or (
+                        spec is not None and spec.draft_lm_head_quantization is not None
+                    )
+                ):
+                    # Keep packed output columns and draft GEMM tiles whole on
+                    # every shard, including tied embeddings.
                     from vllm.model_executor.layers.quantization.online.lm_head import (
                         lm_head_padding_size,
                     )
@@ -388,7 +397,8 @@ class VocabParallelEmbedding(PluggableLayer):
                         padding_size, lm_head_padding_size(parallel_group.world_size)
                     )
                 pcp_tp = pc.tensor_parallel_size * pc.prefill_context_parallel_size
-                # Upper bound for calls outside a synchronized step.
+                # A shared draft head can score more rows than the verifier
+                # schedules. Only calls without a step capacity use this bound.
                 decode_q = 1 + vllm_config.num_speculative_tokens
                 self.lmhead_max_rows = max(
                     1, vllm_config.scheduler_config.max_num_seqs * decode_q

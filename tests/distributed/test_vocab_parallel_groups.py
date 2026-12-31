@@ -105,6 +105,7 @@ def _layer_worker(rank, dp, pcp, tp, embed_tp, lm_head_tp, port, dtype):
         weights = ((values % 17 - 8) / 16).to(dtype)
         embedding.weight_loader(embedding.weight, weights)
         head.weight_loader(head.weight, weights)
+        _check_draft_sharing(embedding, head, tp)
         _check_packed_head(device)
 
         embed_owner = dp_rank * pcp + pcp_rank
@@ -240,6 +241,8 @@ def _layer_worker(rank, dp, pcp, tp, embed_tp, lm_head_tp, port, dtype):
             torch.testing.assert_close(captured_emb, weights[new_ids], atol=0, rtol=0)
             ref_graph = (weights[new_lm_ids].float() @ weights.float().T).to(dtype)
             torch.testing.assert_close(captured_logits, ref_graph, atol=2e-5, rtol=0.02)
+        replicated_head.weight_loader(replicated_head.weight, weights)
+        _check_dspine(head, replicated_head, dp_rank)
         _check_candidates(head, dtype, device, dp_rank)
         if (dp, pcp, tp) == (2, 1, 2):
             _check_batched_logits(dp_rank, dtype)
@@ -267,6 +270,45 @@ def _check_batched_logits(dp_rank, dtype):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@torch.inference_mode()
+def _check_dspine(head, replicated_head, dp_rank):
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.models.qwen3_dspine import (
+        AdjacentCausalInjection,
+        _score_transitions,
+    )
+
+    dtype = head.weight.dtype
+    torch.manual_seed(43)
+    injection = AdjacentCausalInjection(
+        hidden_size=HIDDEN,
+        transfer_dim=8,
+        message_dim=8,
+        num_layers=1,
+        block_size=4,
+        params_dtype=dtype,
+        quant_config=None,
+        eps=1e-6,
+        prefix="injection",
+    )
+    for param in injection.parameters():
+        param.uniform_(-0.3, 0.3)
+    for layer in (injection.readouts[0], injection.receiver_gate):
+        layer.quant_method.process_weights_after_loading(layer)
+    norm = RMSNorm(HIDDEN, dtype=dtype)
+    codebook = torch.randn(VOCAB, 8, dtype=dtype)
+    # Different candidate IDs, including an idle replica that still owns rows.
+    for batch in (1 + dp_rank % 2, dp_rank % 2):
+        ids = (torch.arange(batch * 3 * 4).view(batch, 3, 4) * 37 + dp_rank) % VOCAB
+        hidden = torch.randn(batch, 3, HIDDEN, dtype=dtype)
+        anchors = torch.arange(batch)
+        args = (codebook, ids, hidden, anchors, 0)
+        with lmhead_step_capacity_context(6):
+            expected = _score_transitions(injection, norm, replicated_head, *args)
+            actual = _score_transitions(injection, norm, head, *args)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def _check_packed_head(device):
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         amax_for_tp_weight_quant,
@@ -291,11 +333,47 @@ def _check_packed_head(device):
     param.weight_loader(param, weights)
     padded = torch.nn.functional.pad(weights, (0, width * head.tp_size - vocab // pack))
     torch.testing.assert_close(param, padded.chunk(head.tp_size, 1)[head.tp_rank])
-    # Global quantization scales must cover the same vocabulary.
+    # Global scales on quantized draft copies must cover the same vocabulary.
     amax = amax_for_tp_weight_quant(
         param.max().float().reshape(1), True, group=head.parallel_group
     )
     torch.testing.assert_close(amax, weights.max().float().reshape(1))
+
+
+def _check_draft_sharing(embedding, head, tp):
+    from vllm.compilation.backends import set_model_tag
+    from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+        maybe_share_target_embed,
+        share_target_lm_head,
+    )
+
+    # The draft constructor sees target settings and identical layer names.
+    draft = torch.nn.Module()
+    with set_model_tag("eagle_head"):
+        draft.embed_tokens = VocabParallelEmbedding(
+            VOCAB, HIDDEN, prefix="model.embed_tokens"
+        )
+        draft.lm_head = ParallelLMHead(
+            head.num_embeddings_per_partition * tp,
+            HIDDEN,
+            params_dtype=head.weight.dtype,
+            padding_size=1,
+            prefix="lm_head",
+        )
+    assert draft.embed_tokens.tp_size == draft.lm_head.tp_size == tp
+    # A smaller draft vocabulary can have byte-identical local shards while
+    # using different TP groups. Keep the draft's independent head.
+    draft.lm_head.weight.copy_(head.weight)
+    draft.has_own_lm_head = True
+    assert share_target_lm_head(draft, head, None) is None
+    assert draft.lm_head is not head
+    draft.has_own_lm_head = False
+    target = torch.nn.Module()
+    target.embed_tokens = embedding
+    maybe_share_target_embed(draft, draft, target)
+    share_target_lm_head(draft, head, None)
+    assert draft.embed_tokens is embedding
+    assert draft.lm_head is head
 
 
 def _check_topk(logits, ids, values):

@@ -16,6 +16,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.vocab_parallel import vocab_capacity_context
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -120,14 +121,19 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                     if isinstance(desc, SpeculatorBatchDescriptor)
                     else self.vllm_config.num_speculative_tokens
                 )
-            return lambda cg_mode: forward_fn(
-                num_reqs,
-                num_tokens,
-                attn_metadata,
-                slot_mappings,
-                num_tokens_across_dp,
-                cg_mode,
-                **forward_kwargs,
-            )
+
+            def forward(cg_mode: CUDAGraphMode) -> None:
+                with vocab_capacity_context(num_tokens, num_reqs, graph=True):
+                    forward_fn(
+                        num_reqs,
+                        num_tokens,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                        cg_mode,
+                        **forward_kwargs,
+                    )
+
+            return forward
 
         super().capture(create_forward_fn, progress_bar_desc)

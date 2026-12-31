@@ -220,6 +220,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     maybe_build_ubatch_runner,
 )
 from vllm.v1.worker.gpu.vocab_parallel import (
+    draft_vocab_context,
     embedding_capacity,
     needs_extra_dp_counts,
 )
@@ -326,6 +327,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.num_speculative_steps = vllm_config.num_speculative_tokens
         self._sync_vocab_counts = needs_extra_dp_counts(
             self.parallel_config, self.num_speculative_steps
+        )
+        self._draft_logits_per_request = (
+            self.speculative_config.speculator_config.logits_per_request
+            if self.speculative_config is not None
+            else 1
         )
         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
         use_dense_all_token_ids = (
@@ -680,6 +686,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         only pipeline stage: it runs whole on the last PP rank."""
         with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
             yield
+
+    def _draft_vocab_context(self, sync: DPSyncState | None):
+        return draft_vocab_context(
+            self.parallel_config,
+            sync,
+            self._draft_logits_per_request,
+            getattr(self.speculator, "num_query_per_req", 1),
+        )
 
     def on_target_weights_replaced(self) -> None:
         # Called whenever the target's weights are replaced (reload, weight
@@ -1144,7 +1158,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
-            with self.draft_context():
+            with self.draft_context(), self._draft_vocab_context(dp_sync_state):
                 self.speculator.propose(
                     input_batch=input_batch,
                     attn_metadata=attn_metadata,
@@ -2072,8 +2086,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Count the rows before a platform dispatch can shard decode requests
         # over PCP. The target samples after restore_for_sampling().
-        vocab_logits = None
+        vocab_reqs = vocab_logits = None
         if self._sync_vocab_counts:
+            vocab_reqs = num_reqs
             # An idle replica executes a dummy forward but scores no real
             # target rows. Peers must be able to trim the same padding.
             vocab_logits = (
@@ -2103,6 +2118,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            vocab_num_reqs=vocab_reqs,
             vocab_num_logits=vocab_logits,
         )
 
@@ -2649,7 +2665,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
-            with self.draft_context():
+            with self.draft_context(), self._draft_vocab_context(dp_sync_state):
                 draft_tokens = self.speculator.propose(
                     input_batch,
                     attn_metadata,

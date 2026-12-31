@@ -127,6 +127,11 @@ class SpeculatorConfig:
         return self.spec_config.num_speculative_tokens
 
     @property
+    def logits_per_request(self) -> int:
+        """Rows scored together by one draft vocabulary projection."""
+        return self.num_speculative_tokens if self.parallel_drafting else 1
+
+    @property
     @final
     def num_scheduled_spec_tokens(self) -> int:
         """Spec tokens scheduled per step: `num_speculative_tokens`, or 0 with

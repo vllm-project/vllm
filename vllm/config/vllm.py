@@ -3879,13 +3879,6 @@ class VllmConfig:
             if spec.draft_tensor_parallel_size not in (None, tp):
                 raise ValueError("Sharded vocabulary requires matching draft TP.")
             draft_config = getattr(spec.draft_model_config, "hf_config", None)
-            architectures = getattr(draft_config, "architectures", None) or ()
-            if head > tp and "DSpineDraftModel" in architectures:
-                raise ValueError("DSpineDraftModel requires a TP-local LM head.")
-            if embed > tp and "LiLiCorrDraftModel" in architectures:
-                raise ValueError("LiLiCorrDraftModel requires a TP-local embedding.")
-            if head > tp and spec.draft_lm_head_quantization is not None:
-                raise ValueError("Draft head quantization requires a TP-local LM head.")
             if spec.use_multi_module_mtp() or (
                 getattr(draft_config, "model_type", None) == "gemma4_mtp"
             ):

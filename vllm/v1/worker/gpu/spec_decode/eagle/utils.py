@@ -26,6 +26,10 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
         return True
     if draft is None or target is None:
         return False
+    if getattr(target, "use_vocab_group", False):
+        # The draft owns native TP shards. Equal local slices on a subset of
+        # ranks cannot establish equality of the entire sharded vocabulary.
+        return False
     # A quantized layer registers packed weights (`weight_packed`, `qweight`,
     # ...) instead of `weight`, or stores it in 8 bits or fewer, so the two
     # copies cannot be compared. Keep the draft's own copy rather than assuming

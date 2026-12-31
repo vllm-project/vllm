@@ -233,10 +233,9 @@ across DP alone.
 Greedy and top-k selection account for all vocabulary shards. An LM head
 spanning multiple DP ranks supports pipeline parallelism with asynchronous
 scheduling. Sharding the LM head across DP disables prompt logprobs.
-Sharding only the embedding preserves them. This implementation targets
-non-speculative inference. Draft model compatibility is not established.
-DSpine and draft head quantization require a TP-local LM head.
-LiLiCorr requires a TP-local embedding.
+Sharding only the embedding preserves them. Speculative decoding requires
+matching draft and target TP sizes. Multi-module and Gemma 4 MTP are
+unsupported with sharded vocabulary weights.
 
 Groups that span DP require an MoE model whose replicas step together.
 Per-layer sharding is incompatible with LoRA, batch-sharded sampling,

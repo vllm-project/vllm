@@ -56,7 +56,7 @@ from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.parallel import GroupParallelConfig
 from vllm.config.profiler import ProfilerConfig
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
@@ -2588,17 +2588,6 @@ def test_vocab_parallel_group_sizes_validate_platform_overrides():
         target_parallel_config=pc,
     )
     cfg.validate_fine_grained_tp()
-    draft = create_test_model_config()
-    cfg.speculative_config.draft_model_config = draft
-    for architecture in ("DSpineDraftModel", "LiLiCorrDraftModel"):
-        draft.hf_config.architectures = [architecture]
-        with pytest.raises(ValueError, match=architecture):
-            cfg.validate_fine_grained_tp()
-    cfg.speculative_config.draft_model_config = None
-    cfg.speculative_config.draft_lm_head_quantization = QuantSpec()
-    with pytest.raises(ValueError, match="Draft head quantization"):
-        cfg.validate_fine_grained_tp()
-    cfg.speculative_config.draft_lm_head_quantization = None
     cfg.speculative_config.draft_tensor_parallel_size = 2
     with pytest.raises(ValueError, match="matching draft TP"):
         cfg.validate_fine_grained_tp()
