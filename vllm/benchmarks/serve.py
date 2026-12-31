@@ -915,6 +915,7 @@ async def benchmark(
     ssl_context: ssl.SSLContext | bool | None = None,
     self_timed: bool = False,
     probe_request_rate: float = 0.0,
+    include_timeline: bool = False,
 ):
     try:
         request_func = ASYNC_REQUEST_FUNCS[endpoint_type]
@@ -1321,7 +1322,7 @@ async def benchmark(
             }
 
     metrics: BenchmarkMetrics | EmbedBenchmarkMetrics
-    actual_output_lens: list[int] | int
+    actual_output_lens: list[int]
     if task_type == TaskType.GENERATION:
         metrics, actual_output_lens = calculate_metrics(
             input_requests=input_requests,
@@ -1337,7 +1338,7 @@ async def benchmark(
             dur_s=benchmark_duration,
             selected_percentiles=selected_percentiles,
         )
-        actual_output_lens = 0
+        actual_output_lens = []
 
     print("{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
@@ -1471,6 +1472,20 @@ async def benchmark(
             "max_concurrent_requests": metrics.max_concurrent_requests,
             "rtfx": metrics.rtfx,
         }
+        if include_timeline:
+            result["timeline"] = [
+                {
+                    "request_id": f"Req {i}",
+                    "start_time": output.start_time,
+                    "ttft": output.ttft,
+                    "itl": output.itl,
+                    "latency": output.latency,
+                    "prompt_len": output.prompt_len,
+                    "output_tokens": actual_output_lens[i],
+                }
+                for i, output in enumerate(outputs)
+                if output.success
+            ]
     else:
         result = {
             "duration": benchmark_duration,
@@ -2190,7 +2205,7 @@ def add_cli_args(parser: FlexibleArgumentParser):
     parser.add_argument(
         "--plot-timeline",
         action="store_true",
-        help="Generate an HTML timeline plot showing request execution. "
+        help="Generate an HTML timeline plot of successful generation requests. "
         "The plot will be saved alongside the results JSON file.",
     )
     parser.add_argument(
@@ -2472,7 +2487,9 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         ssl_context=ssl_context,
         self_timed=args.self_timed,
         probe_request_rate=args.probe_request_rate,
+        include_timeline=args.plot_timeline,
     )
+    timeline = benchmark_result.pop("timeline", None)
 
     # Save config and results to json
     result_json: dict[str, Any] = {}
@@ -2521,49 +2538,23 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         assert file_name is not None, (
             "file_name must be set when plot_timeline is enabled"
         )
-        try:
-            from vllm.benchmarks.plot import generate_timeline_plot
+        if timeline:
+            try:
+                from vllm.benchmarks.plot import generate_timeline_plot
 
-            # Prepare per-request data for timeline
-            per_request_data = []
-            start_times = benchmark_result.get("start_times", [])
-            ttfts = benchmark_result.get("ttfts", [])
-            itls = benchmark_result.get("itls", [])
-            input_lens = benchmark_result.get("input_lens", [])
-            output_lens = benchmark_result.get("output_lens", [])
-
-            if start_times and ttfts and itls:
-                for i in range(len(start_times)):
-                    # Calculate latency as ttft + sum of all itls
-                    latency = ttfts[i] + sum(itls[i]) if itls[i] else ttfts[i]
-
-                    per_request_data.append(
-                        {
-                            "start_time": start_times[i],
-                            "ttft": ttfts[i],
-                            "itl": itls[i],
-                            "latency": latency,
-                            "prompt_len": input_lens[i],
-                            "output_tokens": output_lens[i],
-                        }
-                    )
-
-                timeline_path = Path(file_name).with_suffix(".timeline.html")
-                # Convert thresholds from milliseconds to seconds
-                itl_thresholds_sec = [
-                    float(t) / 1000.0 for t in args.timeline_itl_thresholds.split(",")
-                ]
                 generate_timeline_plot(
-                    per_request_data, timeline_path, itl_thresholds=itl_thresholds_sec
+                    timeline,
+                    Path(file_name).with_suffix(".timeline.html"),
+                    itl_thresholds=[t / 1000.0 for t in itl_thresholds],
                 )
-            else:
-                warnings.warn(
-                    "Timeline plot requires detailed metrics. "
-                    "Ensure the benchmark completed successfully.",
-                    stacklevel=2,
-                )
-        except Exception as e:
-            warnings.warn(f"Failed to generate timeline plot: {e}", stacklevel=2)
+            except Exception as e:
+                warnings.warn(f"Failed to generate timeline plot: {e}", stacklevel=2)
+        elif timeline is None:
+            warnings.warn("Timeline plots require generation requests.", stacklevel=2)
+        else:
+            warnings.warn(
+                "No successful requests to plot on the timeline.", stacklevel=2
+            )
 
     # Generate dataset statistics plot if requested
     if args.plot_dataset_stats:
