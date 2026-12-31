@@ -269,9 +269,8 @@ class AuxOutputSchedulerConnector(ABC):
         """Build one step's incremental worker metadata."""
 
     def flush_metadata(self) -> AuxOutputConnectorMetadata | None:
-        """Metadata that hands the worker the writes due when the engine
-        pauses, which no step would send before it resumes. `None` for inline
-        rows."""
+        """Metadata that hands the worker the events due when the engine
+        pauses or a reset fails, which no step would send before it resumes."""
         return None
 
     @abstractmethod
@@ -406,6 +405,15 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             retained_block_hashes=self._pack_hashes(self._retained_hashes),
             released_block_hashes=self._pack_hashes(self._released_hashes),
         )
+        self._retained_hashes, self._released_hashes = [], []
+        return metadata
+
+    def flush_metadata(self) -> AuxOutputConnectorMetadata | None:
+        if not (
+            self._finished_requests or self._retained_hashes or self._released_hashes
+        ):
+            return None
+        metadata = self._take_metadata({}, {})
         self._retained_hashes, self._released_hashes = [], []
         return metadata
 
