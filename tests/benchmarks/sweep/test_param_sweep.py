@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ast
 import json
 import tempfile
 from pathlib import Path
@@ -8,6 +9,28 @@ import pytest
 
 from vllm.benchmarks.sweep import serve as sweep_serve
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
+
+BASE_CMD = [
+    "vllm",
+    "bench",
+    "serve",
+    "--model",
+    "m",
+    "--dataset-name",
+    "random",
+]
+
+
+def _forced_args(output_path: Path) -> list[str]:
+    return [
+        "--percentile-metrics",
+        "ttft,tpot,itl,e2el",
+        "--save-result",
+        "--result-dir",
+        str(output_path.parent),
+        "--result-filename",
+        output_path.name,
+    ]
 
 
 class TestParameterSweepItem:
@@ -373,3 +396,385 @@ def test_run_comb_warmup_default_is_backward_compatible(
 
     assert calls == [0]
     assert measured == [{"run_number": 0}]
+
+
+# Tests for Sweep-managed benchmark output arguments.
+
+
+def test_build_benchmark_cmd_appends_forced_args(tmp_path: Path):
+    output_path = tmp_path / "result.json"
+
+    cmd = sweep_serve._build_benchmark_cmd(
+        BASE_CMD,
+        ParameterSweepItem(),
+        output_path,
+    )
+
+    assert cmd == [*BASE_CMD, *_forced_args(output_path)]
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param(
+            [
+                "--save-result",
+                "--result-dir",
+                "old",
+                "--result-filename",
+                "old.json",
+            ],
+            id="separate-options",
+        ),
+        pytest.param(
+            [
+                "--save-result",
+                "--result-dir=old",
+                "--result-filename=old.json",
+            ],
+            id="equals-options",
+        ),
+        pytest.param(
+            [
+                "--save_result",
+                "--result_dir=old",
+                "--result_filename=old.json",
+            ],
+            id="underscore-options",
+        ),
+        pytest.param(
+            [
+                "--no-save-result",
+                "--no_save_result",
+            ],
+            id="negative-save-result",
+        ),
+        pytest.param(
+            [
+                "--result-dir",
+                "old",
+                "--result-dir=old2",
+                "--result-filename",
+                "old.json",
+                "--result_filename=old2.json",
+            ],
+            id="duplicate-options",
+        ),
+    ],
+)
+def test_build_benchmark_cmd_strips_conflicting_args(
+    extra_args: list[str], tmp_path: Path
+):
+    output_path = tmp_path / "result.json"
+    bench_cmd = [*BASE_CMD, *extra_args, "--temperature", "0.7"]
+
+    cmd = sweep_serve._build_benchmark_cmd(
+        bench_cmd,
+        ParameterSweepItem(),
+        output_path,
+    )
+
+    assert cmd == [
+        *BASE_CMD,
+        "--temperature",
+        "0.7",
+        *_forced_args(output_path),
+    ]
+
+
+def test_build_benchmark_cmd_preserves_interleaved_args(tmp_path: Path):
+    output_path = tmp_path / "result.json"
+    bench_cmd = [
+        *BASE_CMD,
+        "--save-result",
+        "--temperature",
+        "0.7",
+        "--result-dir",
+        "old",
+        "--ignore-eos",
+        "--result-filename=old.json",
+        "--metadata",
+        "a=b",
+    ]
+
+    cmd = sweep_serve._build_benchmark_cmd(
+        bench_cmd,
+        ParameterSweepItem(),
+        output_path,
+    )
+
+    assert cmd == [
+        *BASE_CMD,
+        "--temperature",
+        "0.7",
+        "--ignore-eos",
+        "--metadata",
+        "a=b",
+        *_forced_args(output_path),
+    ]
+
+
+def test_build_benchmark_cmd_keeps_unrelated_args(tmp_path: Path):
+    output_path = tmp_path / "result.json"
+    bench_cmd = [
+        *BASE_CMD,
+        "--save-result-extra",
+        "--result-directory",
+        "dir",
+        "--percentile-metrics",
+        "ttft",
+    ]
+
+    cmd = sweep_serve._build_benchmark_cmd(
+        bench_cmd,
+        ParameterSweepItem(),
+        output_path,
+    )
+
+    assert cmd == [*bench_cmd, *_forced_args(output_path)]
+
+
+@pytest.mark.parametrize("save_result", [True, False])
+def test_build_benchmark_cmd_strips_conflicts_from_overrides(
+    save_result: bool, tmp_path: Path
+):
+    output_path = tmp_path / "result.json"
+    bench_cmd = [*BASE_CMD, "--result_dir=/from-cmd"]
+    overrides = ParameterSweepItem(
+        {
+            "result_dir": "/from-overrides",
+            "result_filename": "from-overrides.json",
+            "save_result": save_result,
+        }
+    )
+
+    cmd = sweep_serve._build_benchmark_cmd(
+        bench_cmd,
+        overrides,
+        output_path,
+    )
+
+    assert cmd == [*BASE_CMD, *_forced_args(output_path)]
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--save-result",
+        "--no-save-result",
+        "--save_result",
+        "--no_save_result",
+        "--result-dir",
+        "--result_dir",
+        "--result-filename",
+        "--result_filename",
+    ],
+)
+def test_strip_managed_args_preserves_following_options(flag: str):
+    # Missing trailing value must not crash.
+    cmd = [*BASE_CMD, flag]
+    assert sweep_serve._strip_sweep_managed_output_args(cmd) == BASE_CMD
+
+    # A following option must not be consumed as the value.
+    cmd = [*BASE_CMD, flag, "--temperature", "0.7"]
+    assert sweep_serve._strip_sweep_managed_output_args(cmd) == [
+        *BASE_CMD,
+        "--temperature",
+        "0.7",
+    ]
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        pytest.param(
+            [
+                *BASE_CMD,
+                "--save-result",
+                "--result-dir",
+                "old",
+                "--result-filename",
+                "old.json",
+                "--temperature",
+                "0.7",
+            ],
+            [*BASE_CMD, "--temperature", "0.7"],
+            id="separate-options",
+        ),
+        pytest.param(
+            [
+                *BASE_CMD,
+                "--result-dir=old",
+                "--result-filename=old.json",
+                "--temperature",
+                "0.7",
+            ],
+            [*BASE_CMD, "--temperature", "0.7"],
+            id="equals-options",
+        ),
+        pytest.param(
+            [
+                *BASE_CMD,
+                "--save_result",
+                "--result_dir=old",
+                "--result_filename=old.json",
+            ],
+            BASE_CMD,
+            id="underscore-options",
+        ),
+        pytest.param(
+            [
+                *BASE_CMD,
+                "--no-save-result",
+                "--no_save_result",
+            ],
+            BASE_CMD,
+            id="negative-save-result",
+        ),
+        pytest.param(
+            [
+                *BASE_CMD,
+                "--result-dir",
+                "old",
+                "--result-dir=old2",
+                "--result-filename",
+                "old.json",
+            ],
+            BASE_CMD,
+            id="duplicate-options",
+        ),
+        pytest.param(
+            [
+                *BASE_CMD,
+                "--save-result-extra",
+                "--result-directory",
+                "dir",
+            ],
+            [
+                *BASE_CMD,
+                "--save-result-extra",
+                "--result-directory",
+                "dir",
+            ],
+            id="unrelated-options",
+        ),
+        pytest.param(
+            [
+                *BASE_CMD,
+                "--save-result",
+                "--",
+                "--result-dir",
+                "positional",
+            ],
+            [
+                *BASE_CMD,
+                "--",
+                "--result-dir",
+                "positional",
+            ],
+            id="stop-at-double-dash",
+        ),
+    ],
+)
+def test_strip_sweep_managed_output_args(cmd, expected):
+    # Test which parameters should be reserved and be removed for sweep.
+    assert sweep_serve._strip_sweep_managed_output_args(cmd) == expected
+
+
+def test_run_benchmark_uses_stripped_command(
+    # Test that invalid output arguments are removed before calling `run_benchmark()`.
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    output_path = tmp_path / "result.json"
+
+    sweep_serve.run_benchmark(
+        None,
+        [
+            *BASE_CMD,
+            "--save-result",
+            "--result-dir=old",
+            "--percentile-metrics",
+            "ttft",
+            "--result-filename",
+            "old.json",
+        ],
+        serve_overrides=ParameterSweepItem(),
+        bench_overrides=ParameterSweepItem(),
+        run_number=0,
+        output_path=output_path,
+        dry_run=True,
+    )
+
+    out = capsys.readouterr().out
+    prefix = "Benchmark command: "
+    line = next(line for line in out.splitlines() if line.startswith(prefix))
+    cmd = ast.literal_eval(line[len(prefix) :])
+
+    assert cmd == [
+        *BASE_CMD,
+        "--percentile-metrics",
+        "ttft",
+        *_forced_args(output_path),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bench_extra,overrides,expected_before_tail,expected_tail",
+    [
+        pytest.param(
+            ["--save-result", "--", "label"],
+            {"temperature": 0.7},
+            ["--temperature", "0.7"],
+            ["--", "label"],
+            id="new-override-and-double-dash",
+        ),
+        pytest.param(
+            ["--temperature", "0.1", "--", "label"],
+            {"temperature": 0.7},
+            ["--temperature", "0.7"],
+            ["--", "label"],
+            id="replaced-override-before-double-dash",
+        ),
+        pytest.param(
+            ["--", "--temperature", "0.1"],
+            {"temperature": 0.7},
+            ["--temperature", "0.7"],
+            ["--", "--temperature", "0.1"],
+            id="double-dash-tail-preserved",
+        ),
+    ],
+)
+def test_run_benchmark_places_injected_args_before_double_dash(
+    bench_extra: list[str],
+    overrides: dict[str, object],
+    expected_before_tail: list[str],
+    expected_tail: list[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    output_path = tmp_path / "nested" / "result.json"
+
+    sweep_serve.run_benchmark(
+        None,
+        [*BASE_CMD, *bench_extra],
+        serve_overrides=ParameterSweepItem(),
+        bench_overrides=ParameterSweepItem(overrides),
+        run_number=0,
+        output_path=output_path,
+        dry_run=True,
+    )
+
+    out = capsys.readouterr().out
+    prefix = "Benchmark command: "
+    line = next(line for line in out.splitlines() if line.startswith(prefix))
+    cmd = ast.literal_eval(line[len(prefix) :])
+
+    assert cmd == [
+        *BASE_CMD,
+        *expected_before_tail,
+        *_forced_args(output_path),
+        *expected_tail,
+    ]
+    assert not output_path.parent.exists()
+    assert not output_path.exists()
