@@ -149,6 +149,8 @@ pub(super) fn is_address_item(item: &MmKwargsItem) -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::assert_matches;
+
     use llm_multimodal::{FrameSampling, MediaContentPart, TransparencyPolicy, hasher};
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
@@ -172,7 +174,7 @@ pub(super) mod tests {
     }
 
     fn test_replacement() -> PromptReplacement {
-        PromptReplacement::repeated(Modality::Image, "<|image_pad|>", 151_655, 2)
+        PromptReplacement::sequence(Modality::Image, "<|image_pad|>", vec![151_655; 2])
     }
 
     fn test_item(value: i64) -> MmKwargsItem {
@@ -427,6 +429,7 @@ pub(super) mod tests {
     fn vid_url(url: impl Into<String>, uuid: Option<&str>, fps: Option<f64>) -> MediaContentPart {
         MediaContentPart::VideoUrl {
             url: Arc::new(url.into()),
+            detail: None,
             uuid: uuid.map(str::to_owned),
             fps,
             max_long_side_pixel: None,
@@ -446,7 +449,7 @@ pub(super) mod tests {
             Modality::ImageEmbeds => unreachable!(),
         };
         let ph = info.placeholder_token(m).unwrap();
-        let repl = Arc::new(PromptReplacement::repeated(m, ph, tok as i32, 2));
+        let repl = Arc::new(PromptReplacement::sequence(m, ph, vec![tok as i32; 2]));
         let sent = cache.pins().put_or_inline(key, entry(test_item(1), repl)).data;
         assert!(is_address_item(&sent));
         (sent, tok)
@@ -642,11 +645,15 @@ pub(super) mod tests {
             ..ChatRequest::for_test()
         };
         let parts = extract_media_parts(&req, None).unwrap();
-        assert!(
-            matches!(&parts[0], MediaContentPart::AudioUrl { url, uuid } if url.is_empty() && uuid.as_deref() == Some("aud-uuid"))
+        assert_matches!(
+            &parts[0],
+            MediaContentPart::AudioUrl { url, uuid }
+                if url.is_empty() && uuid.as_deref() == Some("aud-uuid")
         );
-        assert!(
-            matches!(&parts[1], MediaContentPart::AudioUrl { url, uuid } if url.as_str() == "data:audio/wav;base64," && uuid.is_none())
+        assert_matches!(
+            &parts[1],
+            MediaContentPart::AudioUrl { url, uuid }
+                if url.as_str() == "data:audio/wav;base64," && uuid.is_none()
         );
     }
 }

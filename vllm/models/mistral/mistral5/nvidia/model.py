@@ -571,7 +571,10 @@ class Mistral5Model(nn.Module):
             fuse_wide_ar = warmup_fused_allreduce_wide_residual(
                 hidden_size=config.hidden_size,
                 num_streams=self.num_residual_streams,
-                has_mxfp8=vllm_config.quant_config is not None,
+                stream_dtype=torch.float32
+                if self.residual_in_fp32
+                else vllm_config.model_config.dtype,
+                has_mxfp8=getattr(vllm_config.quant_config, "mxfp8_linears", False),
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -940,6 +943,7 @@ class Mistral5ForConditionalGeneration(
 ):
     """Pixtral multimodal wrapper around vLLM-native `Mistral5ForCausalLM`."""
 
+    supports_encoder_tp_data = True
     language_model: Mistral5ForCausalLM
 
     _trainer_vision_mapper = WeightsMapper(

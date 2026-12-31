@@ -3,16 +3,30 @@
 """Prepare and execute Humming linear layers."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
 
 import vllm.utils.humming as _hm
 from vllm import envs
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+    expose_input_quant_key,
+)
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    ScaleLayout,
+    kFp8DynamicTokenSym,
+    kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
+    kMxfp8Dynamic,
+    kNvfp4Dynamic,
 )
 from vllm.model_executor.utils import (
     get_live_param,
@@ -134,6 +148,7 @@ def prepare_humming_linear(
     *,
     input_schema: "BaseInputSchema | None" = None,
     allow_input_schema_fallback: bool = True,
+    hadamard_block_size: int | None = None,
 ) -> "HummingLinearForward":
     from vllm.utils.humming import (
         BaseInputSchema,
@@ -188,6 +203,8 @@ def prepare_humming_linear(
             "Use symmetric weights or a different activation bit width."
         )
 
+    if hadamard_block_size is not None:
+        weight_schema = replace(weight_schema, hadamard_block_size=hadamard_block_size)
     tensors.update(input_tensors)
     layer.weight_schema = weight_schema
     input_schema = check_and_fallback_input_schema(
@@ -227,36 +244,84 @@ def prepare_humming_linear(
 
 @dataclass(frozen=True)
 class HummingLinearForward:
-    """The forward of one Humming linear layer, with its arguments resolved once
-    `process_weights_after_loading` has settled the layer's parameters."""
+    """The forward of one Humming linear layer, with its arguments resolved and
+    its pre-quantized input contract published once `process_weights_after_loading`
+    has settled the layer's parameters."""
 
     layer_config: "LayerConfig"
     compute_config: str
     locks: torch.Tensor
     tensors: dict[str, torch.Tensor | None]
+    input_scale: torch.Tensor | None
     bias: torch.Tensor | None
     zero_bias: torch.Tensor | None
-    hadamard_block_size: int | None
+    hadamard_block_size: int
+    quant_key: QuantKey | None
+    scale_layout: ScaleLayout | None
+
+    def input_quant_key(self) -> QuantKey | None:
+        return self.quant_key
+
+    def input_scale_layout(self) -> ScaleLayout | None:
+        return self.scale_layout
 
     @classmethod
     def from_layer(
         cls,
         layer: torch.nn.Module,
         layer_config: "LayerConfig",
-        hadamard_block_size: int | None,
+        hadamard_block_size: int,
     ) -> "HummingLinearForward":
+        from vllm.utils.humming import InputQuantizationMode as Mode
+        from vllm.utils.humming import dtypes as hd
+
         mode = layer_config.input_quant_mode
         tensors = {
             name: get_live_param(layer, name)
             for name in ("weight", "weight_scale", "zero_point", "weight_scale_2")
         }
-        tensors["input_scale"] = (
+        input_scale = (
             get_live_param(layer, "input_scale") if mode.should_quantize else None
         )
         tensors["input_scale_2"] = (
             get_live_param(layer, "input_scale_2") if mode.has_secondary_scale else None
         )
-        return cls(
+        # Pre-quantized inputs bypass Hadamard rotation.
+        quant_key = scale_layout = None
+        if hadamard_block_size <= 1:
+            match (
+                mode,
+                layer_config.a_dtype,
+                layer_config.input_scale_group_size,
+                layer_config.as_dtype,
+            ):
+                case (Mode.StaticTensor, hd.float8e4m3, 0, hd.float32):
+                    quant_key = kFp8StaticTensorSym
+                case (Mode.DynamicToken, hd.float8e4m3, 0, hd.float32):
+                    quant_key = kFp8DynamicTokenSym
+                case (Mode.DynamicToken, hd.int8, 0, hd.float32):
+                    quant_key = kInt8DynamicTokenSym
+                case (
+                    Mode.StaticTensorDynamicGroup,
+                    hd.float4e2m1,
+                    16,
+                    hd.float8e4m3,
+                ) if layer_config.use_block_scaled_mma:
+                    quant_key, scale_layout = kNvfp4Dynamic, ScaleLayout.ROW_MAJOR
+                case (
+                    Mode.DynamicGroup,
+                    hd.float8e4m3,
+                    32,
+                    hd.float8e8m0,
+                ) if layer_config.use_block_scaled_mma:
+                    quant_key, scale_layout = kMxfp8Dynamic, ScaleLayout.ROW_MAJOR
+        if quant_key == kNvfp4Dynamic:
+            scale2 = tensors["input_scale_2"]
+            assert scale2 is not None
+            set_kernel_parameter(
+                layer, "input_global_scale_inv", scale2.reshape(()).reciprocal()
+            )
+        fwd = cls(
             layer_config=layer_config,
             compute_config=json.dumps(
                 {
@@ -267,19 +332,51 @@ class HummingLinearForward:
             ),
             locks=_hm.create_humming_locks(layer.weight.device),
             tensors=tensors,
+            input_scale=input_scale,
             bias=get_live_param(layer, "bias"),
             zero_bias=get_live_param(layer, "zero_bias"),
             hadamard_block_size=hadamard_block_size,
+            quant_key=quant_key,
+            scale_layout=scale_layout,
         )
+        expose_input_quant_key(layer, fwd)
+        # Read by maybe_humming_act_quant to quantize this layer's input early.
+        layer.humming_forward = fwd
+        return fwd
 
-    def __call__(self, x: torch.Tensor, skip_bias_add: bool) -> torch.Tensor:
+    def __call__(
+        self, x: torch.Tensor | QuantizedActivation, skip_bias_add: bool
+    ) -> torch.Tensor:
+        qa = as_quantized_activation(x, self.quant_key, self.scale_layout)
+        if qa is None:
+            assert isinstance(x, torch.Tensor)
+            orig_shape = x.shape
+            inputs = x.reshape(-1, x.size(-1))
+            input_scale = self.input_scale
+        else:
+            orig_shape = qa.orig_shape
+            qa = qa.flatten()
+            inputs, input_scale = qa.data, qa.scale
+            if qa.quant_key == kFp8StaticTensorSym:
+                input_scale = input_scale.reshape(1)
+            elif qa.quant_key in (kFp8DynamicTokenSym, kInt8DynamicTokenSym):
+                input_scale = input_scale.reshape(inputs.size(0), 1)
+            else:
+                # Humming reads 1-byte group scales packed into int32 words.
+                scale_bytes = input_scale.view(torch.uint8)
+                if scale_bytes.size(1) % 4:
+                    scale_bytes = torch.nn.functional.pad(
+                        scale_bytes, (0, -scale_bytes.size(1) % 4)
+                    )
+                input_scale = scale_bytes.contiguous().view(torch.int32)
         output = _hm.humming_forward(
             self.layer_config,
-            inputs=x.reshape(-1, x.size(-1)),
+            inputs=inputs,
+            input_scale=input_scale,
             bias=self.zero_bias if skip_bias_add else self.bias,
             hadamard_block_size=self.hadamard_block_size,
             locks=self.locks,
             compute_config=self.compute_config,
             **self.tensors,
         )
-        return output.view(*x.shape[:-1], output.size(-1))
+        return output.view(*orig_shape[:-1], output.size(-1))

@@ -290,8 +290,6 @@ class ErgoAttentionKernels:
 
         from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
 
-        if not q.is_contiguous():
-            q = q.contiguous()
         args = (
             q,
             kv_cache,
@@ -303,7 +301,13 @@ class ErgoAttentionKernels:
             layer._v_scale,
             out,
         )
-        if not covered("verify_fp8kv", verify_fp8kv_blocker(*args)):
+        reason = verify_fp8kv_blocker(*args)
+        if reason is not None and not q.is_contiguous():
+            # the installed amd_kernels may need a contiguous q
+            q = q.contiguous()
+            args = (q, *args[1:])
+            reason = verify_fp8kv_blocker(*args)
+        if not covered("verify_fp8kv", reason):
             return False
         if not self._warm_verify(impl, layer, q, kv_cache, ql):
             return False
@@ -325,7 +329,9 @@ class ErgoAttentionKernels:
             return False
         from amd_kernels.attention import verify_fp8kv
 
-        for n in (1, 5, 17):
+        # reaches every kernel / combine variant on any CU count (the tier
+        # bounds are CUs / 2^k and 16 requests)
+        for n in (1, 2, 4, 8, 16, 32, 64):
             qw = q.new_zeros((n * ql, *q.shape[1:]))
             seq_lens = torch.zeros(n, dtype=torch.int32, device=q.device)
             table = torch.zeros((n, 1), dtype=torch.int32, device=q.device)
