@@ -5,6 +5,8 @@
 Each patch of 1920 samples (80 ms @ 24 kHz) yields one latent token.
 """
 
+import itertools
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -15,15 +17,16 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.utils.torch_utils import async_tensor_h2d
 
-from .varlen_causal_conv import varlen_depthwise_causal_conv
+from .ops.varlen_causal_conv import varlen_depthwise_causal_conv
 
 
 def patchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
-    """Group consecutive timesteps: [B, T, D] -> [B, T // p, p * D]."""
-    b, t, d = x.shape
+    """Group consecutive timesteps: `[..., T, D] -> [..., T // p, p * D]`."""
+    t, d = x.shape[-2], x.shape[-1]
     assert t % patch_size == 0, f"t={t} is not divisible by patch_size={patch_size}"
-    return x.reshape(b, t // patch_size, patch_size * d)
+    return x.reshape(*x.shape[:-2], t // patch_size, patch_size * d)
 
 
 class Patchifier(nn.Module):
@@ -55,16 +58,9 @@ class Patchifier(nn.Module):
         x, _ = self.linear(x)
         return self.norm(x)
 
-    def forward_varlen(self, x: torch.Tensor) -> torch.Tensor:
-        """Patchify packed sequences: [total_tokens, d_input] -> patches."""
-        p = self.patch_size
-        x = x.reshape(x.shape[0] // p, p * x.shape[1])
-        x, _ = self.linear(x)
-        return self.norm(x)
-
 
 class DepthwiseCausalConv(nn.Module):
-    """Depthwise causal 1-D convolution with optional streaming cache."""
+    """Depthwise causal 1-D convolution with streaming cache or varlen packing."""
 
     def __init__(self, d_model: int, kernel_size: int) -> None:
         super().__init__()
@@ -83,8 +79,16 @@ class DepthwiseCausalConv(nn.Module):
         self,
         x: torch.Tensor,
         cache: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """[B, T, D] -> [B, T, D]; `cache` is [B, D, kernel_size - 1] or None."""
+        """Run on packed `[T, D]` with `cu_seqlens`, or `[B, T, D]` with `cache`."""
+        if cu_seqlens is not None:
+            assert cache is None, "Streaming cache is not supported with varlen packing"
+            y = varlen_depthwise_causal_conv(
+                x, self.conv.weight.squeeze(1), self.conv.bias, cu_seqlens
+            )
+            return y, None
+
         x = x.permute(0, 2, 1)  # [B, D, T]
 
         if cache is None:
@@ -104,21 +108,6 @@ class DepthwiseCausalConv(nn.Module):
         # The downstream fused RMSNorm kernel requires a contiguous buffer.
         x = x.permute(0, 2, 1).contiguous()  # [B, T, D]
         return x, new_cache
-
-    def forward_varlen(
-        self,
-        x: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        max_seqlen: int,
-    ) -> torch.Tensor:
-        """[total_tokens, D] -> [total_tokens, D] for packed sequences."""
-        return varlen_depthwise_causal_conv(
-            x,
-            self.conv.weight.squeeze(1),
-            self.conv.bias,
-            cu_seqlens,
-            max_seqlen,
-        )
 
 
 class Block(nn.Module):
@@ -167,14 +156,9 @@ class Block(nn.Module):
         inputs: torch.Tensor,
         cache: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         x = inputs
-        if cu_seqlens is None:
-            x, cache = self.conv(x, cache)
-        else:
-            x = self.conv.forward_varlen(x, cu_seqlens, max_seqlen)
-            cache = None
+        x, cache = self.conv(x, cache, cu_seqlens=cu_seqlens)
         x = self.norm(x)
         x, _ = self.linear1(x)
         x = self.activation(x)
@@ -198,9 +182,11 @@ class AutoEncoder(nn.Module):
         mlp_ratio: float = 4.0,
     ) -> None:
         super().__init__()
+        self.latent_channels = latent_channels
         self.patch_size = patch_size
         self.kernel_size = kernel_size
         self.data_channels = data_channels
+        self.patchify_sizes = patchify_sizes
 
         d_model_list = [data_channels] + list(d_models)
         self.stages = nn.Sequential(
@@ -266,64 +252,53 @@ class AutoEncoder(nn.Module):
             )
         return nn.Sequential(*layers)
 
-    def _encode_prefill_varlen(
-        self, x: torch.Tensor, lengths: list[int]
-    ) -> torch.Tensor:
-        """Prefill encoding for packed variable-length waveforms."""
-        stage_lengths = list(lengths)
+    def get_num_tokens(self, wav: torch.Tensor) -> int:
+        raw_len = wav.numel() // self.data_channels
+        return (raw_len + self.patch_size - 1) // self.patch_size
+
+    def encode_packed(self, wavs: list[torch.Tensor]) -> tuple[torch.Tensor, list[int]]:
+        """Encode waveforms into one packed `[total_tokens, latent_channels]` tensor."""
+        param = next(self.parameters())
+        device, dtype = param.device, param.dtype
+        token_counts = [self.get_num_tokens(wav) for wav in wavs]
+        total_tokens = sum(token_counts)
+        if total_tokens == 0:
+            return (
+                torch.empty((0, self.latent_channels), device=device, dtype=dtype),
+                token_counts,
+            )
+
+        x = torch.zeros(
+            (total_tokens * self.patch_size, self.data_channels),
+            device=device,
+            dtype=dtype,
+        )
+        offset = 0
+        for wav, count in zip(wavs, token_counts):
+            wav = wav.reshape(-1, self.data_channels)
+            x[offset : offset + wav.shape[0]].copy_(wav, non_blocking=True)
+            offset += count * self.patch_size
+
+        stride = len(token_counts) + 1
         all_cu: list[int] = []
-        cu_ranges: list[tuple[int, int]] = []
-        max_lens: list[int] = []
-        for stage in self.stages:
-            patchifier = stage[0]
-            assert isinstance(patchifier, Patchifier)
-            p = patchifier.patch_size
+        stage_lengths = [count * self.patch_size for count in token_counts]
+        for p in self.patchify_sizes:
             stage_lengths = [length // p for length in stage_lengths]
-            start = len(all_cu)
-            all_cu.append(0)
-            total = 0
-            for length in stage_lengths:
-                total += length
-                all_cu.append(total)
-            cu_ranges.append((start, len(all_cu)))
-            max_lens.append(max(stage_lengths))
-        cu_all = torch.tensor(all_cu, dtype=torch.int32, device=x.device)
-        plans = [
-            (cu_all[start:end], max_len)
-            for (start, end), max_len in zip(cu_ranges, max_lens)
-        ]
-        for stage, (cu_seqlens, max_seqlen) in zip(self.stages, plans):
+            all_cu.extend((0, *itertools.accumulate(stage_lengths)))
+        cu_all = async_tensor_h2d(all_cu, device=device, dtype=torch.int32)
+
+        for stage_idx, stage in enumerate(self.stages):
+            cu_seqlens = cu_all[stage_idx * stride : (stage_idx + 1) * stride]
             for block in stage:
                 if isinstance(block, Patchifier):
-                    x = block.forward_varlen(x)
+                    x = block(x)
                 elif isinstance(block, Block):
-                    x, _ = block(
-                        x,
-                        None,
-                        cu_seqlens=cu_seqlens,
-                        max_seqlen=max_seqlen,
-                    )
+                    x, _ = block(x, None, cu_seqlens=cu_seqlens)
         x = self.norm(x)
         x, _ = self.o_proj(x)
-        return self.dual_norm(x)
+        return self.dual_norm(x), token_counts
 
     def forward(self, wavs: list[torch.Tensor]) -> list[torch.Tensor]:
-        """Encode raw waveforms into [num_tokens, latent_channels] embeddings."""
-        if not wavs:
-            return []
-
-        flat_wavs = []
-        lengths = []
-        for wav in wavs:
-            wav = wav.reshape(-1, self.data_channels)
-            pad = (-wav.shape[0]) % self.patch_size
-            if pad:
-                wav = F.pad(wav, (0, 0, 0, pad))
-            flat_wavs.append(wav)
-            lengths.append(wav.shape[0])
-        token_counts = [length // self.patch_size for length in lengths]
-        flat = torch.cat(flat_wavs, dim=0)
-        params = next(self.parameters())
-        flat = flat.to(device=params.device, dtype=params.dtype)
-        embed = self._encode_prefill_varlen(flat, lengths)
-        return list(embed.split(token_counts))
+        """Encode raw waveforms into `[num_tokens, latent_channels]` embeddings."""
+        packed, token_counts = self.encode_packed(wavs)
+        return list(packed.split(token_counts))
