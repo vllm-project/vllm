@@ -27,6 +27,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -831,6 +832,14 @@ def _get_packed_kv_cache_groups(
     def is_state_bucket(spec: KVCacheGroup) -> bool:
         if issubclass(spec.manager_cls, (MambaManager, CircularBufferManager)):
             return True
+        # A tail-only draft can have much wider pages than the target. Split
+        # a uniform draft bucket to fit the target row even when mixed-size
+        # target layers set a minimum repeat count. Only the window has to
+        # pay for the extra block tables, instead of padding the full history.
+        if repeats_per_group is not None and issubclass(
+            spec.manager_cls, DFlashSlidingWindowManager
+        ):
+            return len({s.page_size_bytes for s in spec.kv_cache_specs.values()}) == 1
         return repeats_per_group is None and issubclass(
             spec.manager_cls, SlidingWindowManager
         )

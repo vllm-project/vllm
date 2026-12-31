@@ -107,6 +107,7 @@ def test_sliding_window_spec_unifies_without_padding(
             block_size=primary_block_size,
             skip_page_size_padded=skip_page_size_padded,
             mamba_page_size_padded=None,
+            enable_prefix_caching=False,
         ),
         speculative_config=None,
     )
@@ -335,6 +336,22 @@ def test_draft_sliding_window_fits_hybrid_page(kv_cache_dtype, dtype, expected_b
     )
     assert unified["full"].spec == target_spec
     assert unified["draft"].spec.page_size_bytes == target_spec.page_size_bytes
+
+
+@pytest.mark.parametrize("match_unit", [64, 256, 1024])
+def test_draft_sliding_window_honors_prefix_match_unit(match_unit):
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=1024,
+            enable_prefix_caching=True,
+            prefix_match_unit=match_unit,
+        )
+    )
+    draft = Attention.get_kv_cache_config(
+        _draft_sw_layer("auto", torch.bfloat16), config
+    )
+    assert draft is not None
+    assert draft.spec.block_size == match_unit
 
 
 def test_draft_sliding_window_that_fits_keeps_primary_block():

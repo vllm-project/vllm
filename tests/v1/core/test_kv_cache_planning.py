@@ -1706,6 +1706,33 @@ def test_draft_only_bucket_does_not_set_the_group_size():
     assert len(groups) == 5
 
 
+def test_packed_windowed_draft_fits_mixed_target_row():
+    config = _grouping_config()
+    config.cache_config.kv_cache_layout = "BLHNC"
+    specs = {}
+    for i in range(4):
+        specs[f"target.{i}.core"] = full_layer(new_kv_cache_spec(head_size=128))
+        specs[f"target.{i}.index"] = full_layer(new_kv_cache_spec(head_size=64))
+    for i in range(4):
+        specs[f"draft.{i}"] = replace(
+            DFlashSlidingWindowManager.layer_config(
+                new_kv_cache_spec(head_size=384),
+                sliding_window=128,
+                num_speculative_tokens=3,
+                num_lookahead_tokens=3,
+            ),
+            is_draft=True,
+        )
+
+    groups = get_kv_cache_groups(config, specs)
+    full = [g for g in groups if g.manager_cls is FullAttentionManager]
+    draft = [g for g in groups if g.manager_cls is DFlashSlidingWindowManager]
+    assert len(full) == 1 and len(full[0].layer_names) == 8
+    assert len(draft) == 2
+    assert all(g.page_size_bytes == full[0].page_size_bytes for g in draft)
+    assert sorted(n for g in groups for n in g.layer_names) == sorted(specs)
+
+
 def test_full_attention_draft_only_bucket_still_sets_the_group_size():
     """A draft-only full-attention bucket (here split off by its DCP layout) is
     unbounded, so it still sizes the groups instead of being padded per token."""

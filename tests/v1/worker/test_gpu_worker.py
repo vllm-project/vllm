@@ -24,6 +24,21 @@ from vllm.v1.worker.startup_plan import (
 )
 
 
+def test_kv_cache_planning_uses_worker_config():
+    from vllm.config import get_current_vllm_config, set_current_vllm_config
+
+    outer, config = SimpleNamespace(), SimpleNamespace()
+    worker = SimpleNamespace(
+        vllm_config=config,
+        model_runner=SimpleNamespace(
+            get_kv_cache_layer_configs=get_current_vllm_config
+        ),
+    )
+    with set_current_vllm_config(outer):
+        assert gpu_worker.Worker.get_kv_cache_layer_configs(worker) is config
+        assert get_current_vllm_config() is outer
+
+
 def test_gpu_worker_requires_triton(monkeypatch):
     monkeypatch.setattr(gpu_worker, "HAS_TRITON", False)
     monkeypatch.setattr(
