@@ -208,6 +208,13 @@ class Platform:
         """Return the device implementation for the common HiSparse runtime."""
         return None
 
+    @classmethod
+    def get_vmm_driver_cls(cls) -> str | None:
+        """Return the fully qualified `VmmDriver` class name for this platform,
+        or None if VMM is not supported. Platforms returning a driver class must
+        expose `set_per_process_memory_fraction` on their torch device module."""
+        return None
+
     def is_rocm(self) -> bool:
         return self._enum == PlatformEnum.ROCM
 
