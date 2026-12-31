@@ -5,7 +5,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.config import ParallelGroup, VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_transferred_mrope_position_delta,
@@ -179,6 +179,16 @@ class DefaultModelState(ModelState):
         if input_batch.num_tokens == 0:
             # Idle PCP ranks still run the padded forward, but embedding an
             # empty token batch can launch an invalid TP all-reduce kernel.
+            pc = self.vllm_config.parallel_config
+            if (
+                pc.tensor_parallel_group_sizes.get(ParallelGroup.EMBED_TOKENS, 1)
+                > pc.tensor_parallel_size
+            ):
+                # Empty PCP ranks still contribute their vocabulary shard to
+                # the other ranks' lookups.
+                return self.dummy_inputs_embeds(
+                    input_batch.num_tokens_after_padding, input_batch.input_ids[:0]
+                ).zero_()
             return self.dummy_inputs_embeds(
                 input_batch.num_tokens_after_padding
             ).zero_()
