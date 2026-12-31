@@ -51,10 +51,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    ComponentSpec,
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
+    MultiComponentSpec,
     SparseCacheRole,
 )
 
@@ -1168,6 +1171,27 @@ class QSARawKeyRings(nn.Module, MambaBase):
 
     def get_state_dtype(self) -> tuple[torch.dtype]:
         return (self.dtype,)
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        """The state's spec, with each layer's ring named as a component."""
+        spec = super().get_kv_cache_spec(vllm_config)
+        ring_bytes = math.prod(self.state_shape[1:]) * self.dtype.itemsize
+        rings = MultiComponentSpec(
+            block_size=spec.block_size,
+            component_specs=tuple(
+                (
+                    layer.prefix,
+                    ComponentSpec(
+                        block_size=spec.block_size,
+                        state_content_bytes=ring_bytes,
+                        num_token_rows=self.ring_size,
+                        is_draft=layer.is_draft_layer,
+                    ),
+                )
+                for layer in self.layers
+            ),
+        )
+        return replace(spec, component_specs=(("rings", rings),))
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:

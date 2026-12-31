@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import KVTransferConfig, SpeculativeConfig, VllmConfig
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -21,7 +21,6 @@ from vllm.models.qwen4_exp.nvidia import (
     model as _qwen4_exp_model,  # noqa: F401
 )
 from vllm.models.qwen4_exp.nvidia import qsa_hisparse, qsa_indexer
-from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
@@ -36,10 +35,12 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    ComponentSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
     MLAAttentionSpec,
+    MultiComponentSpec,
 )
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 from vllm.v1.worker.utils import clear_layer_kv_caches
@@ -1380,13 +1381,13 @@ def test_qsa_circular_buffer_survives_one_speculative_step(chunk_start: int) -> 
 
 
 def _qsa_key_cache(
-    block_size: int, compress_ratio: int, **kwargs
+    block_size: int, compress_ratio: int, prefix: str = "raw", **kwargs
 ) -> qsa_common.QSARawKeyCache:
     return qsa_common.QSARawKeyCache(
         head_size=64,
         dtype=torch.bfloat16,
         cache_config=SimpleNamespace(block_size=block_size),
-        prefix=f"raw.{block_size}.{compress_ratio}",
+        prefix=prefix,
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(static_forward_context={})
         ),
@@ -1453,7 +1454,7 @@ def test_qsa_ring_capacity_covers_one_speculative_step(
     assert raw.get_kv_cache_config(default_vllm_config).spec.block_size == expected
 
 
-def _tiny_qsa_vllm_config(**kwargs) -> VllmConfig:
+def _tiny_qsa_vllm_config() -> VllmConfig:
     from transformers import Qwen4ExpTextConfig
 
     # With 32-dim linear-attention heads, the PLE state is larger than GDN's.
@@ -1467,7 +1468,6 @@ def _tiny_qsa_vllm_config(**kwargs) -> VllmConfig:
             linear_value_head_dim=32,
         ),
         model_config_kwargs={"dtype": "bfloat16"},
-        **kwargs,
     )
 
 
@@ -1489,38 +1489,15 @@ def test_qsa_raw_key_rings_get_the_attention_page(
     vllm_config.speculative_config = SpeculativeConfig(
         method="ngram", num_speculative_tokens=num_spec
     )
-    raws = [_qsa_key_cache(block_size=16, compress_ratio=4) for _ in range(num_layers)]
+    raws = [
+        _qsa_key_cache(block_size=16, compress_ratio=4, prefix=f"raw.{i}")
+        for i in range(num_layers)
+    ]
     rings = qsa_common.QSARawKeyRings(raws, vllm_config)
     Platform._align_hybrid_block_size(vllm_config, Qwen4ExpQSABackend)
     # K and V of 2 heads x 64 dims in BF16.
     attn_page = vllm_config.cache_config.block_size * 512
     assert rings.get_kv_cache_spec(vllm_config).page_size_bytes == attn_page
-
-
-@requires_qsa_kernels
-@pytest.mark.parametrize("enable_kv_checksum", [False, True])
-def test_qsa_raw_key_rings_stay_paged_with_kv_checksums(
-    enable_kv_checksum: bool,
-) -> None:
-    """A KV checksum covers a Mamba state whole, but the drafter writes its ring
-    after a P/D producer's checksum, so one state must not hold the rings."""
-    vllm_config = _tiny_qsa_vllm_config(
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="NixlConnector",
-            kv_role="kv_producer",
-            enable_kv_checksum=enable_kv_checksum,
-        )
-    )
-    raw = qsa_common.QSARawKeyCache(
-        head_size=64,
-        dtype=torch.bfloat16,
-        cache_config=vllm_config.cache_config,
-        prefix="model.layers.0.raw_key_cache",
-        vllm_config=vllm_config,
-        compress_ratio=4,
-    )
-    Qwen4ExpModelState(vllm_config, torch.nn.Module(), None, torch.device("cuda"))
-    assert (raw.get_kv_cache_config(vllm_config) is not None) == enable_kv_checksum
 
 
 @requires_qsa_metadata_kernels
@@ -1595,9 +1572,15 @@ def test_qsa_raw_key_rings_views_address_their_rows(
     default_vllm_config.cache_config.mamba_block_size = 48
     default_vllm_config.cache_config.mamba_page_size_padded = 4096
     raws = [
-        _qsa_key_cache(block_size=48, compress_ratio=4, cache_rope_positions=True)
-        for _ in range(3)
+        _qsa_key_cache(
+            block_size=48,
+            compress_ratio=4,
+            prefix=f"raw.{i}",
+            cache_rope_positions=True,
+        )
+        for i in range(3)
     ]
+    raws[2].is_draft_layer = True
     rings = qsa_common.QSARawKeyRings(raws, default_vllm_config)
     assert all(raw.get_kv_cache_config(default_vllm_config) is None for raw in raws)
     spec = rings.get_kv_cache_spec(default_vllm_config)
@@ -1618,6 +1601,21 @@ def test_qsa_raw_key_rings_views_address_their_rows(
     state = rings.kv_cache[0]
     assert torch.equal(state[2, 1, :3, :64], keys)
     assert torch.equal(state[2, 1, :3, 64:].view(torch.int64), positions)
+
+    # KV transfers and checksums see each layer's ring as a component.
+    [parts] = spec.components.values()
+    assert isinstance(parts, MultiComponentSpec)
+    assert [
+        (name, part.num_token_rows, part.is_draft)
+        for name, part in parts.components.items()
+        if isinstance(part, ComponentSpec)
+    ] == [("raw.0", 8, False), ("raw.1", 8, False), ("raw.2", 8, True)]
+    page_view = blocks[:, page : 2 * page].view(4, 1, 1, page)
+    views = spec.slice_for_tp_transfer(page_view)
+    for i, name in enumerate(parts.components):
+        assert torch.equal(
+            views[f"rings/{name}"].flatten(1), state[:, i].flatten(1).view(torch.uint8)
+        )
 
     # The step at position 3 closes the group from those rows.
     new_key = torch.randn(1, 1, 64, dtype=torch.bfloat16, device=device)
@@ -1654,7 +1652,10 @@ def test_qsa_raw_key_rings_move_with_the_running_block(
     )
     default_vllm_config.cache_config.mamba_block_size = 16
     default_vllm_config.cache_config.mamba_page_size_padded = 4096
-    raws = [_qsa_key_cache(block_size=48, compress_ratio=4) for _ in range(2)]
+    raws = [
+        _qsa_key_cache(block_size=48, compress_ratio=4, prefix=f"raw.{i}")
+        for i in range(2)
+    ]
     rings = qsa_common.QSARawKeyRings(raws, default_vllm_config)
     spec = rings.get_kv_cache_spec(default_vllm_config)
     config = MambaManager.config(enable_prefix_caching=True)

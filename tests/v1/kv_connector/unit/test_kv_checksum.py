@@ -60,6 +60,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     ManagerConfig,
     MLAAttentionSpec,
+    MultiComponentSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
@@ -1021,6 +1022,35 @@ def test_tp_replicated_mamba_states_are_checked_per_replica():
         [received] = _recv(worker, MAMBA_BLOCKS).values()
         assert received.replica_keys == [(2, rank)]
         assert received.values[0, 0] == _mamba_reference([pages], 3)
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("num_tokens", [1, 3, 8, 39])
+def test_mamba_token_rows_count_once_written(num_tokens):
+    """Of token rings in a state, the rows the request's tokens fill are
+    checksummed, and the drafter's ring is not."""
+    ring = ComponentSpec(block_size=10000, state_content_bytes=64, num_token_rows=8)
+    rings = MultiComponentSpec(
+        block_size=10000,
+        component_specs=(
+            ("a", ring),
+            ("b", ring),
+            ("draft", replace(ring, is_draft=True)),
+        ),
+    )
+    spec = _mamba_spec(
+        ((3, 8, 4),), (torch.bfloat16,), component_specs=(("rings", rings),)
+    )
+    cache, pages = _mamba_cache(content_bytes=192, page_bytes=208)
+    worker = _mamba_worker(spec, cache)
+    blocks = KVChecksumBlocks(num_tokens=num_tokens, groups={0: (0, [3])})
+    expected = _send(worker, blocks)[0].values[0, 0]
+    for ring_id, row in product(range(3), range(8)):
+        last_byte = ring_id * 64 + row * 8 + 7
+        pages[3, last_byte] ^= 1
+        changed = _send(worker, blocks)[0].values[0, 0] != expected
+        assert changed == (ring_id < 2 and row < num_tokens)
+        pages[3, last_byte] ^= 1
 
 
 @pytest.mark.cpu_test
