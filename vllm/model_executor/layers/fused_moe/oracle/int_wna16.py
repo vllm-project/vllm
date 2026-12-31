@@ -117,7 +117,13 @@ def backend_to_kernel_cls(
     elif backend == WNA16MoEBackend.FLASHINFER_TRTLLM:
         return [TrtLlmMxint4ExpertsMonolithic]
     elif backend == WNA16MoEBackend.TRITON:
-        return [TritonWNA16Experts]
+        if not current_platform.is_rocm():
+            return [TritonWNA16Experts]
+        from vllm.model_executor.layers.fused_moe.experts.gfx115x_int4_moe import (
+            Gfx115xInt4Experts,
+        )
+
+        return [Gfx115xInt4Experts, TritonWNA16Experts]
     elif backend == WNA16MoEBackend.XPU:
         from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
             XPUExpertsWNA16,
@@ -615,6 +621,9 @@ def make_wna16_moe_kernel(
     from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
         CPUExpertsInt4,
     )
+    from vllm.model_executor.layers.fused_moe.experts.gfx115x_int4_moe import (
+        Gfx115xInt4Experts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.int4_emulation_moe import (
         Int4EmulationTritonExperts,
     )
@@ -645,6 +654,7 @@ def make_wna16_moe_kernel(
         MarlinExperts,
         BatchedMarlinExperts,
         TritonWNA16Experts,
+        Gfx115xInt4Experts,
         TrtLlmMxint4ExpertsMonolithic,
         XPUExpertsWNA16,
         CPUExpertsInt4,

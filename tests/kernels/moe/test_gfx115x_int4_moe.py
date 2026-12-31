@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the gfx115x symmetric int4 Triton MoE kernel.
+"""Tests for the gfx115x symmetric int4 Triton MoE experts.
 
 Run `pytest tests/kernels/moe/test_gfx115x_int4_moe.py`.
 """
@@ -8,12 +8,16 @@ Run `pytest tests/kernels/moe/test_gfx115x_int4_moe.py`.
 import pytest
 import torch
 
+import vllm.model_executor.layers.fused_moe.experts.gfx115x_int4_moe as gfx115x_module
+import vllm.model_executor.layers.fused_moe.experts.triton_moe as triton_moe_module
 import vllm.model_executor.layers.fused_moe.fused_moe as fused_moe_module
-import vllm.model_executor.layers.fused_moe.gfx115x_int4_moe as gfx115x_module
 from tests.kernels.moe.utils import make_dummy_moe_config, modular_triton_fused_moe
 from tests.kernels.utils import torch_moe
 from vllm.model_executor.layers.fused_moe import MoEActivation, fused_topk
 from vllm.model_executor.layers.fused_moe.config import int4_w4a16_moe_quant_config
+from vllm.model_executor.layers.fused_moe.experts.gfx115x_int4_moe import (
+    Gfx115xInt4Experts,
+)
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonWNA16Experts,
 )
@@ -26,9 +30,9 @@ from vllm.triton_utils import tl
 
 GROUP_SIZE = 128
 
-requires_gfx115x = pytest.mark.skipif(
-    not gfx115x_module.gfx115x_int4_moe_enabled(),
-    reason="the gfx115x int4 MoE kernel runs on ROCm gfx115x only",
+pytestmark = pytest.mark.skipif(
+    not Gfx115xInt4Experts._supports_current_device(),
+    reason="Gfx115xInt4Experts runs on ROCm gfx115x only",
 )
 
 
@@ -98,7 +102,6 @@ def _record_launches(monkeypatch) -> list[str]:
 # rows (m <= 1024 at topk 8), the batch configuration the rest. m = 33 and 64
 # give BLOCK_SIZE_M 32 and 64, where the K=512 GEMM uses one program per
 # sub-block.
-@requires_gfx115x
 @pytest.mark.parametrize(
     "m,kernel",
     [
@@ -140,12 +143,12 @@ def test_gfx115x_int4_moe(
     quant_config = int4_w4a16_moe_quant_config(
         w1_scale=w1_s, w2_scale=w2_s, w1_zp=None, w2_zp=None, block_shape=[0, 128]
     )
-    moe_fn = modular_triton_fused_moe(
-        make_dummy_moe_config(), quant_config, experts_cls=TritonWNA16Experts
-    )
     topk_weights, topk_ids, _ = fused_topk(a, score.float(), topk, False)
 
-    def run() -> torch.Tensor:
+    def run(experts_cls) -> torch.Tensor:
+        moe_fn = modular_triton_fused_moe(
+            make_dummy_moe_config(), quant_config, experts_cls=experts_cls
+        )
         return moe_fn.apply(
             a,
             w1_q,
@@ -159,12 +162,11 @@ def test_gfx115x_int4_moe(
         )
 
     launches = _record_launches(monkeypatch)
-    out = run()
+    out = run(Gfx115xInt4Experts)
     assert launches == [kernel] * 2
 
     launches.clear()
-    monkeypatch.setattr(fused_moe_module, "gfx115x_int4_moe_enabled", lambda: False)
-    generic_out = run()
+    generic_out = run(TritonWNA16Experts)
     assert launches == ["generic"] * 2
 
     ref_out = torch_moe(
@@ -175,7 +177,7 @@ def test_gfx115x_int4_moe(
     torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=0)
 
 
-def _launch_args(**overrides) -> dict:
+def _gemm_args(**overrides) -> dict:
     e, n, k = 4, 128, 256
     args = dict(
         A=torch.empty((16, k), dtype=torch.bfloat16),
@@ -191,41 +193,59 @@ def _launch_args(**overrides) -> dict:
         top_k=1,
         config={"BLOCK_SIZE_M": 16},
         compute_type=tl.bfloat16,
-        use_int4_w4a16=True,
-        block_shape=[0, GROUP_SIZE],
     )
     args.update(overrides)
     return args
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    "overrides,reason",
     [
-        pytest.param({"use_int4_w4a16": False}, id="int8"),
+        pytest.param({}, None, id="covered"),
         pytest.param(
-            {"B_zp": torch.empty((4, 64, 2), dtype=torch.uint8)}, id="zero_points"
+            {"B_zp": torch.empty((4, 64, 2), dtype=torch.uint8)},
+            "zero points",
+            id="zero_points",
         ),
-        pytest.param({"A": torch.empty((16, 256), dtype=torch.float16)}, id="fp16"),
-        pytest.param({"block_shape": [0, 64]}, id="group_64"),
-        pytest.param({"B": torch.empty((4, 120, 128), dtype=torch.uint8)}, id="n_120"),
+        pytest.param(
+            {"A": torch.empty((16, 256), dtype=torch.float16)},
+            "activations and output must be bfloat16",
+            id="a_fp16",
+        ),
+        pytest.param({"group_size": 64}, "group size 64", id="group_64"),
+        pytest.param(
+            {"B": torch.empty((4, 120, 128), dtype=torch.uint8)}, "N=120", id="n_120"
+        ),
         pytest.param(
             {"C": torch.empty((16, 2, 128), dtype=torch.bfloat16)[:, :1, :]},
-            id="padded_c",
+            "output is not laid out",
+            id="c_padded",
         ),
-        pytest.param({"C": torch.empty((16, 128), dtype=torch.bfloat16)}, id="c_2d"),
         pytest.param(
-            {"C": torch.empty((16, 1, 128), dtype=torch.float16)}, id="c_fp16"
+            {"C": torch.empty((16, 128), dtype=torch.bfloat16)},
+            "output is not laid out",
+            id="c_2d",
         ),
-        pytest.param({"compute_type": tl.float16}, id="compute_type_fp16"),
         pytest.param(
-            {"mul_routed_weight": True, "topk_weights": None}, id="no_routed_weights"
+            {"C": torch.empty((16, 1, 128), dtype=torch.float16)},
+            "activations and output must be bfloat16",
+            id="c_fp16",
+        ),
+        pytest.param(
+            {"compute_type": tl.float16}, "compute type", id="compute_type_fp16"
+        ),
+        pytest.param(
+            {"mul_routed_weight": True, "topk_weights": None},
+            "routed weights",
+            id="routed_weights_missing",
         ),
         pytest.param(
             {
                 "mul_routed_weight": True,
                 "topk_weights": torch.empty(32, dtype=torch.float32)[::2],
             },
-            id="strided_routed_weights",
+            "routed weights",
+            id="routed_weights_strided",
         ),
         # Few elements, but the strides address more than 2**31 of them.
         pytest.param(
@@ -234,6 +254,7 @@ def _launch_args(**overrides) -> dict:
                     (16, 256), (2**28, 1), dtype=torch.bfloat16, device="meta"
                 )
             },
+            "2**31",
             id="a_extent",
         ),
         pytest.param(
@@ -242,51 +263,47 @@ def _launch_args(**overrides) -> dict:
                     (4, 128, 128), (2**20, 2**30, 1), dtype=torch.uint8, device="meta"
                 )
             },
+            "2**31",
             id="b_extent",
         ),
     ],
 )
-def test_gfx115x_int4_moe_declines(overrides, monkeypatch):
-    """Unsupported launches return False before any kernel is launched."""
+def test_gfx115x_int4_moe_falls_back(overrides, reason, monkeypatch):
+    """GEMMs the kernel does not cover run on the generic kernel, and the reason
+    is logged."""
+    launches, messages = [], []
 
-    class NoLaunch:
+    class FakeKernel:
         def __getitem__(self, grid):
-            raise AssertionError("kernel launched")
+            return lambda *args, **kwargs: launches.append("gfx115x")
 
-    monkeypatch.setattr(gfx115x_module, "fused_moe_kernel_gptq_int4", NoLaunch())
-    assert not gfx115x_module.maybe_invoke_gfx115x_int4_moe(**_launch_args(**overrides))
-
-
-class _RecordingLogger:
-    def __init__(self):
-        self.messages: list[str] = []
-
-    def info_once(self, msg, *args, **kwargs):
-        self.messages.append(msg % args)
-
-
-def test_gfx115x_int4_moe_logs_decline_reason(monkeypatch):
-    log = _RecordingLogger()
-    monkeypatch.setattr(gfx115x_module, "logger", log)
-    args = _launch_args(C=torch.empty((16, 2, 128), dtype=torch.bfloat16)[:, :1, :])
-    assert not gfx115x_module.maybe_invoke_gfx115x_int4_moe(**args)
-    assert len(log.messages) == 1
-    assert "falling back" in log.messages[0]
-    assert "output is not laid out" in log.messages[0]
-
-
-def test_gfx115x_int4_moe_logs_activation(monkeypatch):
-    """A taken launch is logged (the logger prints it once) and declines are not."""
-    launched = []
-
-    class Launch:
-        def __getitem__(self, grid):
-            return lambda *a, **kw: launched.append(grid)
-
-    log = _RecordingLogger()
-    monkeypatch.setattr(gfx115x_module, "logger", log)
-    monkeypatch.setattr(gfx115x_module, "fused_moe_kernel_gptq_int4", Launch())
-    assert gfx115x_module.maybe_invoke_gfx115x_int4_moe(**_launch_args())
-    assert len(launched) == 1
-    assert len(log.messages) == 1
-    assert "Using the gfx115x int4 MoE kernel" in log.messages[0]
+    monkeypatch.setattr(gfx115x_module, "fused_moe_kernel_gptq_int4", FakeKernel())
+    monkeypatch.setattr(
+        triton_moe_module,
+        "invoke_fused_moe_wna16_triton_kernel",
+        lambda *args, **kwargs: launches.append("generic"),
+    )
+    monkeypatch.setattr(
+        gfx115x_module.logger,
+        "info_once",
+        lambda msg, *args: messages.append(msg % args),
+    )
+    overrides = dict(overrides)
+    group_size = overrides.pop("group_size", GROUP_SIZE)
+    args = _gemm_args(**overrides)
+    experts = Gfx115xInt4Experts(
+        make_dummy_moe_config(),
+        int4_w4a16_moe_quant_config(
+            w1_scale=args["B_scale"],
+            w2_scale=args["B_scale"],
+            w1_zp=None,
+            w2_zp=None,
+            block_shape=[0, group_size],
+        ),
+    )
+    experts._invoke_gemm(**args)
+    if reason is None:
+        assert launches == ["gfx115x"] and not messages
+    else:
+        assert launches == ["generic"]
+        assert len(messages) == 1 and reason in messages[0]

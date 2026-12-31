@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Symmetric int4 (W4A16) Triton MoE kernel for RDNA 3.5 (gfx115x).
+"""Symmetric int4 (W4A16) Triton MoE experts for RDNA 3.5 (gfx115x).
 
-Reads the uint8 `[E, N, K // 2]` layout of the Triton WNA16 MoE backend as u32
-words and dequantizes in registers: `(x >> 4j) & 0x000F000F | 0x43004300` is
-an exact bf16 pair `128 + q`, so a group needs one dot, one row sum of A and
-one scale. Takes symmetric int4 without zero points and bf16 activations and
-output only; every other launch is declined, and the first decline for each
-reason is logged.
+`Gfx115xInt4Experts` is `TritonWNA16Experts` with its own kernel for symmetric
+int4 weights and bf16 activations. The kernel reads the same uint8
+`[E, N, K // 2]` layout as u32 words and dequantizes in registers:
+`(x >> 4j) & 0x000F000F | 0x43004300` is an exact bf16 pair `128 + q`, so a
+group needs one dot, one row sum of A and one scale. Launches it does not cover
+stay on the generic kernel, and the first one for each reason is logged.
 """
 
 from collections.abc import Sequence
@@ -17,24 +17,17 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
+    TritonWNA16Experts,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kInt4Static,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
-
-
-def gfx115x_int4_moe_enabled() -> bool:
-    """Whether the kernel below replaces the generic WNA16 Triton kernel.
-
-    Tuned and validated on gfx1151 only. Off under batch invariance: the
-    launch configuration depends on the batch size.
-    """
-    if not current_platform.is_rocm() or envs.VLLM_BATCH_INVARIANT:
-        return False
-
-    from vllm.platforms.rocm import on_gfx115x
-
-    return on_gfx115x()
 
 
 @triton.jit
@@ -199,7 +192,6 @@ def _decline_reason(
     B_zp: torch.Tensor | None,
     mul_routed_weight: bool,
     compute_type: tl.dtype,
-    use_int4_w4a16: bool,
     group_size: int,
     block_m: int,
     sub_m: int,
@@ -207,8 +199,6 @@ def _decline_reason(
     block_k: int,
 ) -> str | None:
     """Why the kernel cannot take this launch, or None if it can."""
-    if not use_int4_w4a16:
-        return "not int4 W4A16 weights"
     if B_zp is not None:
         return "zero points are not supported (symmetric int4 only)"
     if A.dtype != torch.bfloat16 or C.dtype != torch.bfloat16:
@@ -254,7 +244,7 @@ def _decline_reason(
     return None
 
 
-def maybe_invoke_gfx115x_int4_moe(
+def _try_launch(
     A: torch.Tensor,
     B: torch.Tensor,
     C: torch.Tensor,
@@ -268,16 +258,13 @@ def maybe_invoke_gfx115x_int4_moe(
     top_k: int,
     config: dict[str, Any],
     compute_type: tl.dtype,
-    use_int4_w4a16: bool,
     block_shape: list[int],
 ) -> bool:
-    """Run one WNA16 MoE GEMM on the gfx115x kernel if it takes it.
+    """Launch the kernel above if it covers this GEMM; otherwise return False
+    without launching anything.
 
-    Returns False, without launching anything, for anything other than
-    symmetric int4 with bf16 activations and output on the packed layout (the
-    first decline for each reason is logged). Only BLOCK_SIZE_M (the alignment
-    of `sorted_token_ids`) is taken from `config`: its N and K tiles target the
-    generic kernel.
+    Only BLOCK_SIZE_M (the alignment of `sorted_token_ids`) is taken from
+    `config`: its N and K tiles target the generic kernel.
     """
     group_size = block_shape[1]
     E, N, K = B.size(0), B.size(1), A.size(1)  # E: local experts
@@ -305,7 +292,6 @@ def maybe_invoke_gfx115x_int4_moe(
         B_zp,
         mul_routed_weight,
         compute_type,
-        use_int4_w4a16,
         group_size,
         block_m,
         sub_m,
@@ -319,10 +305,6 @@ def maybe_invoke_gfx115x_int4_moe(
             reason,
         )
         return False
-    logger.info_once(
-        "Using the gfx115x int4 MoE kernel (group size %d) for Triton WNA16 MoE GEMMs.",
-        group_size,
-    )
 
     # Each aligned block holds one expert, so at most
     # num_tokens + cdiv(num_tokens, block_m) blocks are non-empty.
@@ -364,3 +346,74 @@ def maybe_invoke_gfx115x_int4_moe(
         num_stages=num_stages,
     )
     return True
+
+
+class Gfx115xInt4Experts(TritonWNA16Experts):
+    """Triton WNA16 experts with a symmetric int4 kernel for gfx115x."""
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        # Not under batch invariance: the tiles depend on the batch size.
+        if not current_platform.is_rocm() or envs.VLLM_BATCH_INVARIANT:
+            return False
+        from vllm.platforms.rocm import on_gfx115x
+
+        return on_gfx115x()
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return weight_key == kInt4Static and activation_key is None
+
+    def _invoke_gemm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        B_scale: torch.Tensor,
+        B_zp: torch.Tensor | None,
+        topk_weights: torch.Tensor | None,
+        sorted_token_ids: torch.Tensor,
+        expert_ids: torch.Tensor,
+        num_tokens_post_padded: torch.Tensor,
+        mul_routed_weight: bool,
+        top_k: int,
+        config: dict[str, Any],
+        compute_type: tl.dtype,
+        num_input_tokens: int | None = None,
+    ) -> None:
+        assert self.block_shape is not None
+        if not _try_launch(
+            A,
+            B,
+            C,
+            B_scale,
+            B_zp,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config,
+            compute_type,
+            self.block_shape,
+        ):
+            super()._invoke_gemm(
+                A,
+                B,
+                C,
+                B_scale,
+                B_zp,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                mul_routed_weight,
+                top_k,
+                config,
+                compute_type,
+                num_input_tokens,
+            )

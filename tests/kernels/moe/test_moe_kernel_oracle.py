@@ -31,6 +31,9 @@ from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
     HummingGroupedExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.gfx115x_int4_moe import (
+    Gfx115xInt4Experts,
+)
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
@@ -114,6 +117,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
     kInt4Static,
+    kInt4StaticAsym,
     kInt8Dynamic32Sym,
     kInt8DynamicTokenSym,
     kMxfp4Dynamic,
@@ -406,6 +410,25 @@ def test_try_backend(oracle_class, backend, monkeypatch):
         TritonExperts, "is_supported_config", staticmethod(lambda *_: (True, None))
     )
     assert oracle.try_backend(backend, [TritonExperts]) == (TritonExperts, [])
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm selection only")
+@pytest.mark.parametrize(
+    "gfx115x,batch_invariant,weight_key,expected",
+    [
+        (True, False, kInt4Static, Gfx115xInt4Experts),
+        (True, False, kInt4StaticAsym, TritonWNA16Experts),
+        (True, True, kInt4Static, TritonWNA16Experts),
+        (False, False, kInt4Static, TritonWNA16Experts),
+    ],
+)
+def test_wna16_triton_backend_uses_gfx115x_experts(
+    monkeypatch, gfx115x, batch_invariant, weight_key, expected
+):
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx115x", lambda: gfx115x)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
+    oracle = WNA16MoEKernelOracle(make_dummy_moe_config(), weight_key, None)
+    assert oracle.try_backend(WNA16MoEBackend.TRITON)[0] is expected
 
 
 def test_activation_format_is_derived_from_config() -> None:
