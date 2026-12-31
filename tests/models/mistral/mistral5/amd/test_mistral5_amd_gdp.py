@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from vllm.models.mistral.mistral5.amd import gdp
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_random_seed
 
 needs_rocm = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="requires ROCm Triton kernels"
@@ -173,3 +174,44 @@ def test_decode_updates_padded_pool(
     torch.testing.assert_close(backing, expected, atol=2e-3, rtol=1e-2)
     torch.testing.assert_close(backing[1::2], original[1::2], atol=0, rtol=0)
     torch.testing.assert_close(backing[0], original[0], atol=0, rtol=0)
+
+
+@needs_rocm
+@torch.inference_mode()
+def test_decode_four_slot_history() -> None:
+    """Ragged MTP3 must preserve every snapshot, including after rejection."""
+    from vllm.platforms.rocm import get_cdna_version
+
+    if get_cdna_version() != 4:
+        pytest.skip("Four-slot decode requires CDNA 4")
+    from vllm.models.mistral.mistral5.amd.gdp_decode import run_decode
+
+    # Each live window starts at a different history offset. The last window is
+    # empty. Two extra token rows should be zero even with graph-sized inputs.
+    set_random_seed(42)
+    device = current_platform.device_type
+    starts = torch.tensor([0, 4, 5, 8, 10, 10], dtype=torch.int32, device=device)
+    slots = torch.arange(1, 17, device=device, dtype=torch.int32).view(4, 4)
+    slots = F.pad(slots, (0, 1, 0, 1))
+    pool = 0.05 * torch.randn(34, 24, 64, 128, device=device)
+    reference = pool.clone()
+    for counts in ([4, 3, 2, 1, 1], [2, 1, 3, 2, 1]):
+        accepted = torch.tensor(counts, device=device, dtype=torch.int32)
+        inputs = _inputs(12, updates=3, qk_heads=24, v_heads=24)
+        # The fifth column is never selected. Keeping it uses the general
+        # expanded recurrence with the same inputs and padded state stride.
+        expected = gdp.gated_delta_net_decode(
+            *inputs, reference[::2], slots, starts, accepted
+        )
+        actual = run_decode(*inputs, pool[::2], slots[:, :4], starts, accepted)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(pool, reference, rtol=0, atol=0)
+        assert torch.count_nonzero(actual[10:]) == 0
+
+    # A live window without a source cannot read or update the state. The
+    # expanded reference leaves these output rows unspecified.
+    slots[:, 0].zero_()
+    accepted.fill_(1)
+    missing = run_decode(*inputs, pool[::2], slots[:, :4], starts, accepted)
+    assert torch.count_nonzero(missing) == 0
+    torch.testing.assert_close(pool, reference, rtol=0, atol=0)

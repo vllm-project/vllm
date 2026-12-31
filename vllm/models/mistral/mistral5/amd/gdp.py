@@ -30,6 +30,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
@@ -49,6 +50,15 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.kv_cache_interface import MambaSpec
+
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import get_cdna_version
+
+    from .gdp_decode import run_decode
+
+    _USE_NANO_DECODE = get_cdna_version() == 4
+else:
+    _USE_NANO_DECODE = False
 
 
 def compute_log_decay(
@@ -175,6 +185,44 @@ def gated_delta_net_decode(
     tokens, heads, updates, value_dim = v.shape
     if not tokens or not state_indices.size(0):
         return q.new_zeros(tokens, heads, value_dim)
+    # Nano verification starts from one of four snapshots.
+    # Keep the FP32 gates and skip expanding the three Householder steps.
+    windows = state_indices.shape[0]
+    if (
+        _USE_NANO_DECODE
+        and num_accepted_tokens is not None
+        and (heads, updates, value_dim) == (24, 3, 64)
+        and 1 <= windows <= 128
+        and state_indices.shape == (windows, 4)
+        and query_start_loc.shape == (windows + 1,)
+        and num_accepted_tokens.shape == (windows,)
+        and q.shape == (tokens, heads, 128)
+        and k.shape == (tokens, heads, updates, 128)
+        and g.shape == (tokens, heads)
+        and beta.shape == (tokens, heads, updates)
+        and ssm_state.shape[1:] == (heads, value_dim, 128)
+        and ssm_state.dtype == g.dtype == beta.dtype == torch.float32
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.stride()[1:] == (128, 1)
+        and k.stride()[1:] == (384, 128, 1)
+        and v.stride()[1:] == (192, 64, 1)
+        and g.stride(1) == 1
+        and beta.stride()[1:] == (3, 1)
+        and ssm_state.stride()[1:] == (8192, 128, 1)
+        and query_start_loc.is_contiguous()
+        and num_accepted_tokens.is_contiguous()
+    ):
+        return run_decode(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_state,
+            state_indices,
+            query_start_loc,
+            num_accepted_tokens,
+        )
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
     # Reuse the token's slot for each step; the last update leaves its snapshot.
     # The recurrent op supports padded pool strides and must update the original.
