@@ -402,14 +402,11 @@ class Cohere2VisionForConditionalGeneration(
         pixel_values = image_input["pixel_values"]
         num_patches = image_input["num_patches"]
 
-        # Extract visual features
-        image_features = self.vision_tower(pixel_values)
-
-        # Project to text embedding space
-        image_embeds = self.multi_modal_projector(image_features)
-
-        # Split and flatten embeddings per image
-        return [e.flatten(0, 2) for e in image_embeds.split(num_patches.tolist())]
+        image_embeds = self._encode_image_tokens(pixel_values)
+        token_counts = [
+            n * self._tokens_per_patch for n in self._num_patches_to_list(num_patches)
+        ]
+        return list(image_embeds.split(token_counts, dim=0))
 
     def _parse_and_validate_image_input(
         self, **kwargs: object
@@ -466,9 +463,6 @@ class Cohere2VisionForConditionalGeneration(
         image_features = self.vision_tower(pixel_values)
         image_embeds = self.multi_modal_projector(image_features)
         return image_embeds.flatten(0, 2)
-
-    def get_max_frames_per_video(self) -> int:
-        return 0
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         out_hidden_size = self.config.text_config.hidden_size

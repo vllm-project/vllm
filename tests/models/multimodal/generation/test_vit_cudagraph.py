@@ -423,6 +423,29 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         marks=[pytest.mark.core_model],
     ),
+    "command_a_vision": VitCudagraphTestConfig(
+        model="CohereLabs/command-a-vision-07-2025",
+        modalities=["image"],
+        image_prompt=(
+            "<|START_OF_TURN_TOKEN|><|USER_TOKEN|><|IMG_PATCH|>"
+            "What is in this image?<|END_OF_TURN_TOKEN|>"
+            "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>"
+        ),
+        max_model_len=4096,
+        # Up to 12 crop tiles + 1 thumbnail = 13 patches * 256 tokens/patch.
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [3328],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="Cohere2VisionForConditionalGeneration",
+            ),
+        },
+        marks=[pytest.mark.core_model],
+    ),
     "granite4_vision": VitCudagraphTestConfig(
         model="ibm-granite/granite-vision-4.1-4b",
         modalities=["image"],
@@ -1725,7 +1748,7 @@ def test_cohere2_vision_encoder_cudagraph(dist_init, tmp_path):
     assert cg_cfg.out_hidden_size == 256
     assert cg_cfg.paths["default"].min_token_budget == 4
     assert cg_cfg.eager_fallback_fast_path is True
-    assert model.get_max_frames_per_video() == 0
+    assert cg_cfg.max_frames_per_video == 0
     min_b, max_b = model.get_encoder_cudagraph_budget_range(vllm_cfg)
     assert min_b == 4
     assert max_b >= min_b
