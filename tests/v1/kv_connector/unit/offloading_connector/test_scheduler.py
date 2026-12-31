@@ -9272,6 +9272,39 @@ def test_offload_prompt_only(request_runner, async_scheduling: bool):
     assert len(offered_keys) == num_prompt_blocks
 
 
+def _pending_swa_store() -> tuple[OffloadingConnectorScheduler, Request, int]:
+    scheduler = _make_final_swa_tail_scheduler()
+    active = _make_real_partial_tail_request(scheduler, "active", 36)
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, active, ([1], list(range(2, 11))), 36)
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job_id] = meta.store_jobs
+    return scheduler, active, job_id
+
+
+def test_stale_block_scan_skips_queued_requests():
+    """Reusing an SWA block must not look up requests still waiting for blocks."""
+
+    class CountingRequestId(str):
+        lookups = 0
+
+        def __hash__(self) -> int:
+            self.lookups += 1
+            return super().__hash__()
+
+    scheduler, _, job_id = _pending_swa_store()
+    queued = CountingRequestId("queued")
+    _make_real_partial_tail_request(scheduler, queued)
+    queued.lookups = 0
+    output = SchedulerOutput.make_empty()
+    output.new_block_ids_to_zero = [10]
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.jobs_to_flush == {job_id}
+    assert queued.lookups == 0
+
+
 class _IndexCountingList(list):
     def __init__(self, items):
         super().__init__(items)
@@ -9608,17 +9641,7 @@ def test_pending_transfer_defers_prefix_lookup():
     looking up offloaded chunks and later asserting when a load is queued while
     the store job is still tracked.
     """
-    scheduler = object.__new__(OffloadingConnectorScheduler)
-    scheduler.manager = MagicMock(spec=OffloadingManager)
-
-    request = SimpleNamespace(request_id="req-0")
-    group_state = SimpleNamespace(block_ids=[1, 2, 3])
-    req_status = cast(
-        RequestOffloadState,
-        SimpleNamespace(group_states=[group_state], transfer_jobs={123}),
-    )
-    scheduler._req_status = {request.request_id: req_status}
-    scheduler._store_handlers = {}
+    scheduler, request, _ = _pending_swa_store()
 
     matched_tokens, is_async = scheduler.get_num_new_matched_tokens(
         request,
@@ -9627,7 +9650,8 @@ def test_pending_transfer_defers_prefix_lookup():
 
     assert matched_tokens is None
     assert is_async is False
-    assert group_state.block_ids == []
+    groups = scheduler._req_status[request.request_id].group_states
+    assert all(not group.block_ids for group in groups)
     _as_mock(scheduler.manager.lookup).assert_not_called()
 
 
@@ -13126,10 +13150,6 @@ def test_scheduler_misses_cpu_fast_paths():
     from contextlib import ExitStack, contextmanager, nullcontext
     from types import SimpleNamespace
 
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
-        OffloadingConnectorScheduler,
-        _ManagerResults,
-    )
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (  # noqa: E501
         GroupOffloadConfig,
         RequestOffloadState,
@@ -13156,18 +13176,9 @@ def test_scheduler_misses_cpu_fast_paths():
 
             return _cm()
 
-    scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    scheduler, _ = _make_access_mode_scheduler("read")
     cpu_manager = CPUOffloadingManager(num_chunks=4)
     scheduler.manager = cpu_manager
-    scheduler.access_mode = OffloadAccessMode.READ
-    scheduler._offloading_enabled = True
-    scheduler._block_id_to_pending_jobs = {}
-    scheduler._current_batch_write_candidate_block_ids = set()
-    scheduler._reqs_with_load_sources = set()
-    scheduler._finished_unfinalized_req_ids = set()
-    scheduler._draining_req_ids = set()
-    scheduler._req_status = {}
-    scheduler._manager_results = _ManagerResults()
 
     # 1. Step region enters manager.lock directly without ExitStack allocation.
     scheduler._acquire_step()

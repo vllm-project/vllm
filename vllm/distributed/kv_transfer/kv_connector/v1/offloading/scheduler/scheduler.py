@@ -423,6 +423,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
+        # Only requests with prior block tables can have stale running blocks.
+        self._block_reuse_req_ids: set[ReqId] = set()
         # A preemption spill stores the recurrent states itself, so the eager
         # hand-off and finished-decode stores are off in that mode.
         store_handoffs = (
@@ -624,6 +626,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
         del self._req_status[req_id]
+        self._block_reuse_req_ids.discard(req_id)
         self._reqs_with_load_sources.discard(req_id)
         self._finished_unfinalized_req_ids.discard(req_id)
         self._events_tracker.on_request_removed(req_id)
@@ -1579,6 +1582,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._acquire_step()
 
         req_status = self._req_status[request.request_id]
+        self._block_reuse_req_ids.discard(request.request_id)
         for group_state in req_status.group_states:
             group_state.block_ids.clear()
         for handler in self._store_handlers.values():
@@ -2504,15 +2508,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             block_ids[chunk_start:chunk_end] = [0] * (
                                 chunk_end - chunk_start
                             )
-            if self._running_freed_groups:
+            if self._block_reuse_req_ids:
                 preempted = (
                     scheduler_output.preempted_req_ids or ()
                     if StoreTrigger.ON_PREEMPTION in self._store_handlers
                     else ()
                 )
-                for req_id, req_status in self._req_status.items():
+                for req_id in self._block_reuse_req_ids:
                     if req_id in drains or req_id in preempted:
                         continue
+                    req_status = self._req_status[req_id]
                     # ends is the pre-extend length: later positions are fresh
                     # allocations from this step.
                     ends = new_block_ids_end.get(req_id)
@@ -2540,6 +2545,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         for j in range(start, end):
                             if group_state.block_ids[j] in write_candidates:
                                 group_state.block_ids[j] = 0
+
+        # Newly allocated blocks need checking only from the next step on.
+        if new_block_ids_end:
+            self._block_reuse_req_ids.update(new_block_ids_end)
 
     def _track_store_job(
         self,
