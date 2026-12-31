@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 import logging
 import random
 import time
 import uuid
+import weakref
 from collections import deque
 from dataclasses import replace
 from unittest.mock import MagicMock
@@ -386,6 +388,7 @@ def test_store_handler_shutdown_keeps_cpu_rows_for_load(default_vllm_config) -> 
     cpu_rows = endpoint.cpu_rows
     assert len(cpu_rows) == 1
     cpu_base = cpu_rows[0].base
+    cpu_tensor_ref = weakref.ref(endpoint._cpu_tensors[0])
     gpu_blocks = [1, 3, 5]
     cpu_chunks = [0, 2, 3]
     gpu_spec = GPULoadStoreSpec(
@@ -404,6 +407,7 @@ def test_store_handler_shutdown_keeps_cpu_rows_for_load(default_vllm_config) -> 
     live_rows = endpoint.cpu_rows
     assert len(live_rows) == 1
     assert live_rows[0].base == cpu_base
+    assert cpu_tensor_ref() is not None
 
     gpu_tensor.zero_()
     assert worker.submit_load(2, cpu_spec, device_ptrs)
@@ -412,6 +416,8 @@ def test_store_handler_shutdown_keeps_cpu_rows_for_load(default_vllm_config) -> 
 
     worker.shutdown()
     assert endpoint.cpu_rows == []
+    gc.collect()
+    assert cpu_tensor_ref() is None
 
 
 def _bare_handler(device_to_cpu: bool = True):
