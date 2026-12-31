@@ -20,9 +20,11 @@ import struct
 import tempfile
 from contextlib import suppress
 from dataclasses import dataclass, fields, is_dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import torch
+from pydantic import ConfigDict
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 import vllm.version
@@ -325,9 +327,11 @@ def resolve_checkpoint(model_config: "ModelConfig") -> str:
     return hash_checkpoint(path) or path
 
 
-@dataclass(frozen=True, slots=True)
+_KEY_CONFIG = ConfigDict(extra="forbid")
+
+
+@pydantic_dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
 class ModelKey:
-    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
     checkpoint: str
     arch: str
     revision: str | None
@@ -367,9 +371,8 @@ class ModelKey:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@pydantic_dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
 class ParallelKey:
-    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
     tp_size: int
     tp_rank: int
     pp_size: int = 1
@@ -401,9 +404,8 @@ class ParallelKey:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@pydantic_dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
 class CacheKey:
-    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
     kv_cache_dtype: str
     kv_cache_dtype_skip_layers: tuple[str, ...]
     kv_cache_dtype_per_layer: tuple[tuple[int, str], ...] = ()
@@ -431,12 +433,11 @@ class CacheKey:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@pydantic_dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
 class KernelKey:
     """Kernel backends pick the processed weight layout (e.g. shuffled or
     repacked), so weights processed for one backend are wrong for another."""
 
-    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
     moe_backend: str = "auto"
     linear_backend: str = "auto"
     linear_backend_per_quant: tuple[tuple[str, str], ...] = ()
@@ -455,9 +456,8 @@ class KernelKey:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@pydantic_dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
 class EngramKey:
-    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
     cpu_offload: bool = False
     dp_shared_memory: bool = False
     embedding_across_dp: bool = False
@@ -474,7 +474,7 @@ class EngramKey:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@pydantic_dataclass(frozen=True, slots=True, config=_KEY_CONFIG)
 class WeightCacheKey:
     """Fingerprint of the cached weights, grouped by owning config.
 
@@ -482,7 +482,6 @@ class WeightCacheKey:
     cached weights cannot be reused and the engine must load from disk.
     """
 
-    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
     vllm_version: str
     model: ModelKey
     parallel: ParallelKey
