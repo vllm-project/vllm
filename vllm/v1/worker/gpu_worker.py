@@ -64,6 +64,7 @@ from vllm.distributed.utils import all_reduce_int
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
     WeightTransferEngineFactory,
+    WeightUpdateState,
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -258,8 +259,8 @@ class Worker(WorkerBase):
         # is available, since the engine needs a reference to the model.
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
-        # Update targets (is_draft) whose weights may be incomplete.
-        self._incomplete_weight_updates: set[bool] = set()
+        # State of each update target (is_draft) not left COMMITTED.
+        self._weight_update_states: dict[bool, WeightUpdateState] = {}
         self._weight_update_is_draft = False
         # `stage_weights` runs on one background thread; the latest call wins.
         self._staging_executor: ThreadPoolExecutor | None = None
@@ -443,7 +444,7 @@ class Worker(WorkerBase):
                 "call wake_up(tags=['weights']) first."
             )
 
-    def _abort_weight_update_session(self, is_draft: bool | None = None) -> None:
+    def _abort_weight_update_session(self) -> None:
         """Drop the active update session after a refused or failed update.
 
         The engine gets to put back whatever it moved aside while it still
@@ -451,16 +452,8 @@ class Worker(WorkerBase):
         error that ended the update stays the one the caller sees. The trainer
         has to start again from `start_weight_update`: chunks already received
         are not replayed.
-
-        Args:
-            is_draft: Whether the session targets the draft model. Defaults to
-                the active session's target; start_weight_update passes it
-                because its session is not recorded yet.
-
         """
         assert self.weight_transfer_engine is not None
-        if is_draft is not None:
-            self._weight_update_is_draft = is_draft
         self._weight_update_active = False
         try:
             self.weight_transfer_engine.abort_weight_update()
@@ -1982,7 +1975,10 @@ class Worker(WorkerBase):
             logger.warning("stage_weights failed; applying unstaged: %r", error)
 
     def has_incomplete_weight_update(self) -> bool:
-        return bool(self._incomplete_weight_updates)
+        return bool(self._weight_update_states)
+
+    def get_weight_update_state(self) -> str:
+        return WeightUpdateState.worst(self._weight_update_states.values()).value
 
     def start_weight_update(self) -> None:
         """Start a weight update session, restarting if one is already active.
@@ -2022,35 +2018,38 @@ class Worker(WorkerBase):
             )
 
         if self._weight_update_active:
-            self._end_weight_update(refresh=False)
+            self._abort_weight_update_session()
 
         draft_model = self.get_draft_model() if is_draft else None
-        try:
-            if is_draft:
+        if is_draft:
+            try:
                 self._set_draft_weight_update_target()
-            if draft_model is not None:
-                # Load through the unquantized target head, as without
-                # draft_lm_head_quantization; finish re-derives the copies.
-                share_source_lm_heads(draft_model)
-            # Starting may already move weights; only a successful finish
-            # restores them.
-            self._incomplete_weight_updates.add(is_draft)
-            self.weight_transfer_engine.start_weight_update()
-        except BaseException:
-            self._abort_weight_update_session(is_draft=is_draft)
-            raise
-        # Engines may receive kernel-format weights, needing no room; so warn
-        # rather than fail when short.
-        self._weight_update_kv_cache_loan.enter_context(
-            kv_cache_lent_for_weight_update(
-                getattr(self.model_runner, "extensible_kv_cache", None),
-                draft_model or self.model_runner.get_model(),
-                reclaimable=self._kv_cache_reclaimable,
-                fail_if_short=False,
-            )
-        )
-        self._weight_update_active = True
+                if draft_model is not None:
+                    share_source_lm_heads(draft_model)
+            except BaseException:
+                self.weight_transfer_engine.reset_weight_update_target()
+                if draft_model is not None:
+                    restore_quantized_lm_heads(draft_model, refresh=False)
+                raise
+
+        # Starting may already move weights. Only a successful finish commits.
         self._weight_update_is_draft = is_draft
+        self._weight_update_states[is_draft] = WeightUpdateState.INCOMPLETE
+        try:
+            self.weight_transfer_engine.start_weight_update()
+            # Kernel-format weights may need no extra room.
+            self._weight_update_kv_cache_loan.enter_context(
+                kv_cache_lent_for_weight_update(
+                    getattr(self.model_runner, "extensible_kv_cache", None),
+                    draft_model or self.model_runner.get_model(),
+                    reclaimable=self._kv_cache_reclaimable,
+                    fail_if_short=False,
+                )
+            )
+        except BaseException:
+            self._abort_weight_update_session()
+            raise
+        self._weight_update_active = True
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
         """Receive one weight update chunk from the trainer.
@@ -2100,6 +2099,10 @@ class Worker(WorkerBase):
     def _end_weight_update(self, refresh: bool) -> None:
         assert self.weight_transfer_engine is not None
         self._weight_update_active = False
+        if not refresh:
+            self._weight_update_states[self._weight_update_is_draft] = (
+                WeightUpdateState.POISONED
+            )
         self._weight_update_kv_cache_loan.close()
         self.weight_transfer_engine.reset_weight_update_target()
         if self._weight_update_is_draft and (
@@ -2127,17 +2130,19 @@ class Worker(WorkerBase):
         with set_current_vllm_config(self.vllm_config):
             try:
                 self.weight_transfer_engine.finish_weight_update()
+                self._end_weight_update(refresh=True)
+                # Weight transfer bypasses GPUModelRunner.reload_weights().
+                if not self._weight_update_is_draft:
+                    self.model_runner.on_target_weights_replaced()
             except BaseException:
-                self._abort_weight_update_session()
+                if self._weight_update_active:
+                    self._abort_weight_update_session()
+                else:
+                    self._weight_update_states[self._weight_update_is_draft] = (
+                        WeightUpdateState.POISONED
+                    )
                 raise
-            finally:
-                self._weight_update_kv_cache_loan.close()
-            self._end_weight_update(refresh=True)
-            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
-
-        # Weight transfer bypasses GPUModelRunner.reload_weights().
-        if not self._weight_update_is_draft:
-            self.model_runner.on_target_weights_replaced()
+            self._weight_update_states.pop(self._weight_update_is_draft, None)
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (

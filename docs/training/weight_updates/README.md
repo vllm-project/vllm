@@ -226,7 +226,7 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 | `/finish_weight_update` | POST | Finish the update and optionally commit `weight_version` (idempotent on retry) |
 | `/shutdown_weight_transfer_engine` | POST | Release the transfer channel without stopping inference |
 | `/update_weight_version` | POST | Update `weight_version` without changing model weights |
-| `/weight_info` | GET | Get the latest committed weight version |
+| `/weight_info` | GET | Get the latest committed weight version and the weight update `state` |
 | `/pause` | POST | Pause generation before weight sync to handle inflight requests |
 | `/resume` | POST | Resume generation after weight sync |
 | `/is_paused` | GET | Whether generation is paused |
@@ -236,12 +236,13 @@ When running vLLM as an HTTP server, the following endpoints are available for w
     The HTTP weight transfer endpoints require `VLLM_SERVER_DEV_MODE=1` to be set.
 
 !!! warning
-    A failed weight update or finish ends the session. With layerwise reload,
-    IPC and NCCL restore layers still loading. Completed layers may
+    A failed weight transfer or finish ends the session. While `/health` can
+    still return 200, `/weight_info` reports `state: "poisoned"`. With layerwise
+    reload, IPC and NCCL restore layers still loading. Completed layers may
     already hold new weights. Direct reload writes into live weights, including
     when selected automatically. Keep generation paused until a full
     `/start_weight_update` → `/update_weights` → `/finish_weight_update`
-    succeeds. A healthy `/health` response does not verify the weight version.
+    succeeds.
 
 The Rust frontend's optional gRPC `Control` service exposes the same pause, sleep, weight-transfer, and weight-version lifecycle for trusted sidecars. The `ServerInfo.rl_capabilities` response reports whether weight transfer and sleep mode were configured. Backend-specific `init_info` and `update_info` remain JSON metadata; model tensors continue to move over the configured NCCL, IPC, sparse-NCCL, or sharded-RDT transport.
 

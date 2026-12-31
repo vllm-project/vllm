@@ -11,6 +11,7 @@ import urllib3
 from prometheus_client.parser import text_string_to_metric_families
 
 from vllm.benchmarks.serve import add_cli_args, compute_result_filename
+from vllm.entrypoints.cli.benchmark.serve import BenchmarkServingSubcommand
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from ..utils import RemoteOpenAIServer
@@ -39,6 +40,26 @@ def test_dataset_stats_plot_without_saving_results(tmp_path: Path) -> None:
 
     assert filename == str(result_dir / "stats.json")
     assert result_dir.is_dir()
+
+
+@pytest.mark.parametrize("percentiles", ["50,101", "-1", "nan", "inf", "50,"])
+def test_invalid_percentiles_rejected_before_loading_dataset(tmp_path, percentiles):
+    parser = FlexibleArgumentParser()
+    BenchmarkServingSubcommand.add_cli_args(parser)
+    args = parser.parse_args(
+        [
+            f"--metric-percentiles={percentiles}",
+            "--model",
+            "stub",
+            "--skip-tokenizer-init",
+            "--dataset-name",
+            "custom",
+            "--dataset-path",
+            str(tmp_path / "missing.jsonl"),
+        ]
+    )
+    with pytest.raises(ValueError, match="--metric-percentiles"):
+        BenchmarkServingSubcommand.cmd(args)
 
 
 def generate_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
