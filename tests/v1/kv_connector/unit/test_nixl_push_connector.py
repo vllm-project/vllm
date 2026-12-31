@@ -462,7 +462,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._recv_failures = set()
         w._recving_transfers = defaultdict(list)
         w._is_hma_required = False
-        w.remote_group_ids = {}
+        w.group_pairs = {}
         w.xfer_stats = NixlKVConnectorStats()
         w._has_packed_cache = False
         w._reqs_to_process = set()
@@ -1845,7 +1845,7 @@ class TestPushWriterMlaReplication:
         # The push direction's ranges write the replicated latent to every
         # D rank (see test_tp_mapping).
         w.source_ranks = {engine_id: [tuple(d_ranks)]}
-        w.remote_group_ids = {engine_id: [0]}
+        w.group_pairs = {engine_id: [(0, 0)]}
         w._remote_physical_blocks_per_group = {engine_id: [1]}
         stage = remote_stage(w, engine_id)
         stage.pairs = region_pairs_by_index(1)
@@ -1945,7 +1945,7 @@ class TestPushPrefixCaching:
         w.source_ranks = {engine_id: [(0,)]}
         w._remote_physical_blocks_per_group = {engine_id: [1]}
         stage = remote_stage(w, engine_id)
-        w.remote_group_ids = {engine_id: [0]}
+        w.group_pairs = {engine_id: [(0, 0)]}
         stage.pairs = region_pairs_by_index(1)
         stage.xfer_side_handles = {0: 5000}
         # One whole-block desc per block on both sides, so desc ids are the
@@ -2012,7 +2012,7 @@ class TestPushPrefixCaching:
         """A layer in another cache group on D is refused."""
         w, engine_id = self._worker_driving_xfer(monkeypatch=monkeypatch)
         # Group 0 of the peer != our group 0 means the layouts differ.
-        w.remote_group_ids[engine_id] = [0] if groups_match else [1]
+        w.group_pairs[engine_id] = [(0, 0) if groups_match else (0, 1)]
         reg = _registration_data("req-groups", local_block_ids=([500, 501],))
 
         if not groups_match:
@@ -2142,7 +2142,7 @@ def test_pairing_keeps_a_pp_stage_s_regions():
     metadata.region_group_ids = [0, 0, 1, 1]
     metadata.region_mem_types = ["VRAM"] * 4
 
-    pairs, _ = worker._pair_regions(metadata)
+    pairs, worker.group_pairs[metadata.engine_id] = worker._pair_regions(metadata)
     assert (pair_remotes(pairs), pair_locals(pairs), pair_groups(pairs)) == (
         [0, 2],
         [0, 1],
@@ -2184,7 +2184,7 @@ def test_layer_descriptors_pair_layers_across_asymmetric_pp_split(
     )
     consumer.num_blocks = 4
     consumer.region_num_blocks = [*remote_num_blocks, remote_num_blocks[0]]
-    pairs, _ = worker._pair_regions(consumer)
+    pairs, worker.group_pairs[consumer.engine_id] = worker._pair_regions(consumer)
 
     # L5 -> remote region 1, L4 -> 2, L3 -> 3; region 0 holds no local layer.
     assert (pair_remotes(pairs), pair_locals(pairs)) == ([1, 2, 3], [2, 1, 0])

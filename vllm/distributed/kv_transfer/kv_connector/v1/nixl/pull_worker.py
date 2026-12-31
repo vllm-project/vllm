@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
+import itertools
 import math
 import time
 from typing import TYPE_CHECKING
@@ -12,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _LocalDescs,
+    _MixedMemDescs,
     _RemoteStage,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -236,7 +238,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             != self._physical_blocks_per_logical_kv_block
         )
         local_block_ids = meta.local_physical_block_ids
-        num_groups = len(meta.local_block_ids)
+        # Blocks move per pair of our cache group and the remote's holding the
+        # same layers (`_pair_regions`).
+        group_pairs = self.group_pairs[engine_id]
+        num_groups = len(group_pairs)
 
         def group_ids(block_ids: BlockIds, rank: int) -> list[list[int]]:
             return [
@@ -271,10 +276,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
         )
         meta.remote.block_ids = remote_block_ids
-        # The remote cache group each of ours pairs with (`_pair_regions`).
-        remote_group_ids = self.remote_group_ids[engine_id]
-        # Our blocks of each cache group and the remote's they are read from,
-        # per remote rank.
+        # Our blocks of each cache group pair and the remote's they are read
+        # from, per remote rank.
         reads: dict[int, tuple[BlockIds, BlockIds]] = {}
         if not local_block_ids:
             # A full prefix cache hit reads none: _read_blocks just notifies P.
@@ -283,13 +286,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Both sides hold the same blocks: read the remote's past our
             # prefix cache hit.
             local_block_ids, remote_block_ids = self._apply_prefix_caching(
-                decode_block_ids=local_block_ids,
+                decode_block_ids=[local_block_ids[g] for g, _ in group_pairs],
                 prefill_block_ids=remote_block_ids,
                 decode_physical_per_logical=self._physical_blocks_per_logical_kv_block,
                 prefill_physical_per_logical=(
                     remote_info.remote_physical_blocks_per_logical
                 ),
-                prefill_group_ids=remote_group_ids,
+                prefill_group_ids=[r for _, r in group_pairs],
             )
             reads = {
                 rank: (
@@ -302,18 +305,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # DCP and different block sizes pair blocks by their position in
             # the request (`_pair_blocks`).
             transfer_group_ids = self.kv_cache_config.transfer_group_ids
-            covered = [range(0)] * num_groups
+            covered = [range(0)] * len(local_block_ids)
             # The blocks past the last token are only left out when the
             # receive post-process zeroes them.
             num_tokens = meta.remote.num_tokens if not dcp_active else None
 
-            def blocks_read_from(rank: int, group: int) -> tuple[list[int], list[int]]:
-                """Our blocks of a cache group and the remote rank's blocks
-                they are read from."""
-                remote_group = remote_group_ids[group]
+            def blocks_read_from(rank: int, i: int) -> tuple[list[int], list[int]]:
+                """Our blocks of a cache group pair and the remote rank's
+                blocks they are read from."""
+                group, remote_group = group_pairs[i]
                 local = list(local_block_ids[group])
                 remote = list(remote_block_ids[remote_group])
-                ranks = source_ranks[group]
+                ranks = source_ranks[i]
                 # Every remote rank holds a DCP-replicated group whole: read
                 # it from one.
                 replicated = dcp_active and group in self._dcp_replicated_groups
@@ -410,17 +413,24 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 ):
                     return
 
-        # Remote ranks we handshook with but read nothing from (e.g. replicas of
-        # replicated KV) still need to hear that we have the blocks we need, so
-        # they can update the request state. Every PP stage of a chosen rank
-        # was already read and notified.
+        # Notify unused peers too. When another replica served part of a
+        # peer's KV, defer that peer's notification until all reads finish.
         read_ranks = {
             (stage.pp_rank, rank) for rank in reads for stage in stages.values()
         }
         notif_id = f"{meta.remote.request_id}:{num_consumers}".encode()
         remote_agents = self._remote_agents[meta.remote.engine_id]
         for rank_to_notify, agent in remote_agents.items():
-            if rank_to_notify in read_ranks:
+            notify_ranks = stages[rank_to_notify[0]].notify_ranks
+            if notify_ranks is not None:
+                if rank_to_notify[1] not in notify_ranks:
+                    continue
+                if req_id in self._recving_transfers:
+                    self._pending_recv_notifs.setdefault(req_id, []).append(
+                        (agent, notif_id)
+                    )
+                    continue
+            elif rank_to_notify in read_ranks:
                 continue
             try:
                 self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
@@ -468,6 +478,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Number of local workers that will notify this producer worker.
         # Propagate on notification so dst worker can wait before freeing.
         notif_id = f"{remote_request_id}:{expected_consumers}".encode()
+        if stage.notify_ranks is not None:
+            notif_id = b""  # The request notifies after all sources finish.
 
         agent_name = self._remote_agents[dst_engine_id][(stage.pp_rank, remote_rank)]
         # Full prefix cache hit, or none of the blocks are in a cache group the
@@ -476,7 +488,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if not len(local_block_descs_ids):
             # A full prefix cache hit is indicated with an empty list.
             try:
-                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+                if notif_id:
+                    self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
             except Exception as e:
                 self._log_failure(
                     failure_type="notification_failed",
@@ -503,18 +516,20 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         # Prepare transfer with Nixl.
         remote_xfer_side_handle = stage.xfer_side_handles[remote_rank]
+        remote_dram_descs = stage.dram_descs.get(remote_rank)
         handle = None
         try:
             local_descs = stage.local_descs
             assert local_descs is not None
-            if self._mixed_mem_types:
+            if self._mixed_mem_types or remote_dram_descs is not None:
                 self._read_blocks_mixed(
                     request_id=request_id,
                     local_descs=local_descs,
                     remote_xfer_side_handle=remote_xfer_side_handle,
+                    remote_dram_descs=remote_dram_descs,
                     local_block_descs_ids=local_block_descs_ids,
                     remote_block_descs_ids=remote_block_descs_ids,
-                    notif_agent=self._remote_agents[dst_engine_id][(0, remote_rank)],
+                    notif_agent=agent_name,
                     notif_id=notif_id,
                 )
                 return True
@@ -558,39 +573,47 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         remote_block_descs_ids: np.ndarray,
         notif_agent: str,
         notif_id: bytes,
+        remote_dram_descs: _MixedMemDescs | None = None,
     ) -> None:
-        """Split a READ across the local DRAM and device descriptor lists."""
-        desc_is_dram, desc_pos = local_descs.desc_is_dram, local_descs.desc_pos
-        assert desc_is_dram is not None and desc_pos is not None
-        local_dram_handle = local_descs.dram_handle
-        local_ids = np.asarray(local_block_descs_ids)
-        remote_ids = np.asarray(remote_block_descs_ids)
-        is_dram = desc_is_dram[local_ids]
+        """Split a READ by the memory type of the descriptors on each side."""
 
-        if self._skip_dram_xfer:
-            # The node's host leader reads the DRAM (shared host pool) part for
-            # every local rank; keep only the device part. Register the request
-            # even if nothing is left, so it still completes and notifies.
-            keep = ~is_dram
-            local_ids = local_ids[keep]
-            remote_ids = remote_ids[keep]
-            is_dram = is_dram[keep]
-            self._recving_transfers.setdefault(request_id, [])
-        assert local_dram_handle is not None or not is_dram.any()
-        reads = (
-            (is_dram, local_dram_handle),
-            (~is_dram, local_descs.handle),
+        def split(
+            ids: np.ndarray, handle: int, descs: _LocalDescs | _MixedMemDescs | None
+        ) -> tuple[np.ndarray, list[tuple[int, np.ndarray]]]:
+            if descs is None or descs.desc_is_dram is None:
+                return ids, [(handle, np.ones(len(ids), dtype=bool))]
+            assert descs.desc_pos is not None
+            is_dram = descs.desc_is_dram[ids]
+            parts = []
+            if descs.dram_handle is not None:
+                parts.append((descs.dram_handle, is_dram))
+            else:
+                assert self._skip_dram_xfer
+            parts.append((handle, ~is_dram))
+            return descs.desc_pos[ids], parts
+
+        local_ids, local_parts = split(
+            local_block_descs_ids, local_descs.handle, local_descs
         )
+        remote_ids, remote_parts = split(
+            remote_block_descs_ids, remote_xfer_side_handle, remote_dram_descs
+        )
+        if self._skip_dram_xfer:
+            # The host leader reads our DRAM. Complete even if nothing is left.
+            self._recving_transfers.setdefault(request_id, [])
+
+        reads = itertools.product(local_parts, remote_parts)
         handles: list[int] = []
         try:
-            for mask, local_handle in reads:
+            for (local_handle, local_mask), (remote_handle, remote_mask) in reads:
+                mask = local_mask & remote_mask
                 if mask.any():
                     handles.append(
                         self.nixl_wrapper.make_prepped_xfer(
                             "READ",
                             local_handle,
-                            desc_pos[local_ids[mask]],
-                            remote_xfer_side_handle,
+                            local_ids[mask],
+                            remote_handle,
                             remote_ids[mask],
                         )
                     )
@@ -600,9 +623,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     self._recving_transfers[request_id].append(handle)
             raise
 
-        self._pending_recv_notifs.setdefault(request_id, []).append(
-            (notif_agent, notif_id)
-        )
+        if notif_id:
+            self._pending_recv_notifs.setdefault(request_id, []).append(
+                (notif_agent, notif_id)
+            )
         for i, handle in enumerate(handles):
             try:
                 self.nixl_wrapper.transfer(handle)
