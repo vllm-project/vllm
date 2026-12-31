@@ -1979,12 +1979,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         partial_tail_boundary = req_status.partial_tail_boundary
         stride = group_config.tokens_per_chunk
         num_chunks = cdiv(num_cached_tokens, stride)
-        tail = (
-            partial_tail_boundary
-            if partial_tail_boundary is not None
-            and num_cached_tokens > partial_tail_boundary // stride * stride
-            else None
-        )
+        tail: int | None = None
+        if (
+            partial_tail_boundary is not None
+            and num_cached_tokens == partial_tail_boundary
+        ):
+            tail = partial_tail_boundary
         end_chunk_idx = num_chunks - (tail is not None)
         offload_keys = group_state.offload_keys
         assert len(offload_keys) >= end_chunk_idx, (
