@@ -559,6 +559,8 @@ def _check_dory_norm():
     attn = torch.randn(n, 4096, dtype=torch.bfloat16, device=DEVICE_TYPE)
     mlp = torch.randn(n, 7168, dtype=torch.bfloat16, device=DEVICE_TYPE)
     wide = torch.randn(n, 8193, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    if not torch.equal(justnorm(wide.flip(0)).flip(0), justnorm(wide)):
+        mismatches.append("justnorm reversed BF16 rows")
     for x in (a, attn, mlp, q, k, wide):
         x[0].mul_(1e-6)  # Exercise epsilon inside the square root.
         expected = justnorm(x)
