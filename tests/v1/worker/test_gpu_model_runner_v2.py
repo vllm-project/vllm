@@ -20,6 +20,7 @@ from vllm.config import (
     AttentionConfig,
     AuxOutputConfig,
     CacheConfig,
+    DeviceConfig,
     KernelConfig,
     LoadConfig,
     LoRAConfig,
@@ -34,6 +35,7 @@ from vllm.distributed.aux_output_connector.object_store import (
     read_aux_tensors,
     verify_aux_rows,
 )
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -47,11 +49,13 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
-from vllm.v1.worker.gpu.async_utils import async_copy_to_np
+from vllm.v1.worker.gpu.async_utils import StepTimingCollector, async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
+from vllm.v1.worker.gpu.eplb_utils import EPLBController
 from vllm.v1.worker.gpu.input_batch import InputBuffers
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -340,6 +344,78 @@ def test_dummy_run_requests_fit_in_budget(
     runner._dummy_run(max_num_tokens)
 
     assert scheduled == [expected]
+
+
+def test_dummy_run_profile_without_block_tables():
+    """Profiling dummy runs execute before initialize_kv_cache() creates
+    self.block_tables and must not raise AttributeError."""
+    forward_modes: list[CUDAGraphMode] = []
+
+    class _DummyModel(torch.nn.Module):
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            intermediate_tensors=None,
+            inputs_embeds=None,
+        ) -> torch.Tensor:
+            forward_modes.append(get_forward_context().cudagraph_runtime_mode)
+            return torch.zeros((input_ids.shape[0], 8), dtype=torch.float32)
+
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", dtype="float32"),
+        device_config=DeviceConfig(device="cpu"),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=8,
+            max_model_len=32,
+            is_encoder_decoder=False,
+        ),
+    )
+    dev = torch.device("cpu")
+    model = _DummyModel()
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = vllm_config
+    runner.model_config = vllm_config.model_config
+    runner.parallel_config = vllm_config.parallel_config
+    runner.cache_config = vllm_config.cache_config
+    runner.scheduler_config = vllm_config.scheduler_config
+    runner.lora_config = None
+    runner.speculative_config = None
+    runner.device = dev
+    runner.max_num_tokens = 8
+    runner.max_num_reqs = 4
+    runner.max_model_len = 32
+    runner.decode_query_len = 1
+    runner.num_speculative_steps = 0
+    runner.is_encoder_decoder = False
+    runner.is_first_pp_rank = True
+    runner.is_last_pp_rank = True
+    runner.dcp_size = 1
+    runner.uses_inputs_embeds = False
+    runner.use_aux_hidden_state_outputs = False
+    runner.speculator = None
+    runner.pcp_manager = None
+    runner.pp_handler = None
+    runner.cudagraph_manager = None
+    runner.ubatch_runner = None
+    runner.req_states = None  # type: ignore[assignment]
+    runner.kv_connector = NO_OP_KV_CONNECTOR
+    runner.input_buffers = InputBuffers(max_num_reqs=4, max_num_tokens=8, device=dev)
+    runner.model = model
+    runner.model_state = DefaultModelState(vllm_config, model, None, dev)
+    runner.eplb = EPLBController(vllm_config.parallel_config, dev)
+    runner.step_timing = StepTimingCollector()
+    runner.execute_model_state = None
+    assert not hasattr(runner, "block_tables")
+
+    hidden_states, sample_hidden_states = runner._dummy_run(
+        4, skip_attn=True, is_profile=True
+    )
+
+    assert forward_modes == [CUDAGraphMode.NONE]
+    assert hidden_states is not None and hidden_states.shape == (4, 8)
+    assert sample_hidden_states is not None and sample_hidden_states.shape == (4, 8)
 
 
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):

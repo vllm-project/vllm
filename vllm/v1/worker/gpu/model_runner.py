@@ -2057,7 +2057,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # per-group adjusted seq_lens. Force eager (non-FULL-cudagraph) and
         # single-ubatch execution while active so FULL graph replay cannot read
         # unshifted capture-time seq_lens against compacted SWA block tables.
-        has_sparse_kv_skips = self.block_tables.has_sparse_kv_skips and not dummy_run
+        has_sparse_kv_skips = not dummy_run and self.block_tables.has_sparse_kv_skips
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,

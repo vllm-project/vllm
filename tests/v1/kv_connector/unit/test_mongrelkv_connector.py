@@ -4531,8 +4531,9 @@ def test_bolt_mkkv_v2_extract_capture_and_reinject_roundtrip(tmp_path: Path):
     worker.wait_for_save()
     xfer = worker.get_transfer_results(set())
     worker.clear_connector_metadata()
-    assert req_cap.request_id in xfer.finished_sending
+    assert xfer.finished_sending == set()
     assert xfer.failed_sync_recving == set()
+    assert worker.get_captured_result(req_cap.request_id) is not None
 
     # Verify disk artifacts (.mkkv, .manifest.json, .raw) + HMAC + page_store handle
     saved_blob = (cap_dir / "sub" / "doc_cap.mkkv").read_bytes()
@@ -5114,7 +5115,8 @@ def test_cascade3_chsp_nemotron_h_moe_pattern_extract_and_inject_roundtrip(
     worker.wait_for_save()
     cap_xfer = worker.get_transfer_results(set())
     worker.clear_connector_metadata()
-    assert req_cap.request_id in cap_xfer.finished_sending
+    assert cap_xfer.finished_sending == set()
+    assert worker.get_captured_result(req_cap.request_id) is not None
     assert (cap_dir / "nemo_captured.chsp").is_file()
     assert (cap_dir / "nemo_captured.manifest.json").is_file()
     assert (cap_dir / "nemo_captured.raw").is_file()
@@ -6194,9 +6196,7 @@ def test_sparse_skip_retry_local_hit_running_decode_and_partial_mkkv_zeroing(
     # Layer 23 holds injected data; uncovered global layers 5, 11, 17 are zeroed!
     assert not torch.all(caches5["model.layers.23.self_attn.attn"][gblk] == 0)
     for uncov_lid in (5, 11, 17):
-        assert torch.all(
-            caches5[f"model.layers.{uncov_lid}.self_attn.attn"][gblk] == 0
-        )
+        assert torch.all(caches5[f"model.layers.{uncov_lid}.self_attn.attn"][gblk] == 0)
 
 
 def test_fast_path_bit_exact_parity_mkkv_mhsp_chsp_and_tp(
@@ -7775,3 +7775,93 @@ def test_gemma4_e2b_35l_kv_sharing_dedup_and_bolt_default_scope_compat(tmp_path:
     assert bolt_auto_dec.scope == "fa_5_11_17_23"
     assert bolt_auto_dec.scope_id == 4
     assert bolt_auto_dec.layer_ids == (5, 11, 17, 23)
+
+
+@pytest.mark.parametrize("max_tokens", [1, 4])
+def test_sync_capture_get_transfer_results_omits_finished_sending_for_scheduler(
+    tmp_path: Path,
+    max_tokens: int,
+):
+    """Regression test: wait_for_save() captures synchronously and
+    request_finished*() returns delay_free_blocks=False, so
+    get_transfer_results() must return finished_sending=set(). Otherwise
+    Scheduler.update_from_output() crashes in _update_from_kv_xfer_finished()
+    for both max_tokens=1 (request already removed from self.requests) and
+    max_tokens>1 (still running when _free_blocks asserts is_finished())."""
+    from vllm.v1.outputs import KVConnectorOutput
+
+    cap_dir = tmp_path / "captures"
+    cap_dir.mkdir()
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+            "require_manifest": False,
+        },
+        block_size=16,
+    )
+    kv_cfg, src_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_cfg, num_blocks=32, dtype=torch.float32
+    )
+    sched = _make_hybrid_scheduler(vllm_cfg, kv_cfg)
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(src_caches)
+
+    n_tokens = 16
+    syn_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=n_tokens, seed=91)
+    out_name = f"cap_max{max_tokens}.mkkv"
+
+    req_cap = create_request(num_tokens=n_tokens, max_tokens=max_tokens)
+    req_cap.kv_transfer_params = {
+        "mongrel_kv_capture": {
+            "scope": "fa_5_11_17_23",
+            "version": 1,
+            "quant": "bf16",
+            "output_path": out_name,
+            "write_manifest": False,
+        },
+    }
+    sched.add_request(req_cap)
+    sched_out = sched.schedule()
+    assert isinstance(sched_out.kv_connector_metadata, MongrelKVConnectorMetadata)
+    assert len(sched_out.kv_connector_metadata.captures) == 1
+
+    blk_id = sched_out.scheduled_new_reqs[0].block_ids[0][0]
+    for lid, (k_arr, v_arr) in syn_kv.items():
+        cache = src_caches[f"model.layers.{lid}.self_attn.attn"]
+        kv_cat = np.concatenate([k_arr, v_arr], axis=-1)
+        cache[blk_id] = torch.from_numpy(
+            np.ascontiguousarray(kv_cat.transpose(1, 0, 2))
+        )
+
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.wait_for_save()
+    xfer = worker.get_transfer_results(sched_out.finished_req_ids)
+    worker.clear_connector_metadata()
+    assert xfer.finished_sending == set()
+    assert xfer.finished_recving == set()
+    assert xfer.failed_sync_recving == set()
+    assert worker.get_captured_result(req_cap.request_id) is not None
+
+    runner_out = create_model_runner_output([req_cap], use_eos=False)
+    runner_out.kv_connector_output = KVConnectorOutput(
+        finished_sending=xfer.finished_sending or None,
+        finished_recving=xfer.finished_recving or None,
+        failed_sync_recving=xfer.failed_sync_recving,
+    )
+    sched.update_from_output(sched_out, runner_out)
+
+    saved_path = cap_dir / out_name
+    assert saved_path.is_file()
+    assert decode_mkkv(saved_path.read_bytes()).n_tokens == n_tokens
+
+    if max_tokens == 1:
+        assert req_cap.is_finished()
+        assert req_cap.request_id not in sched.requests
+        next_sched_out = sched.schedule()
+        assert req_cap.request_id in next_sched_out.finished_req_ids
+        next_xfer = worker.get_transfer_results(next_sched_out.finished_req_ids)
+        assert next_xfer.finished_sending == set()
+    else:
+        assert not req_cap.is_finished()
+        assert req_cap.request_id in sched.requests

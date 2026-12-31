@@ -551,13 +551,13 @@ def _dequant_hybrid_kv_into(
             out_slice.copy_(dev_t)
             return
         if target_dtype == torch.float32:
-            out_slice.numpy()[...] = u16_full.reshape(shape)[:, h0:h1, :].view(
-                "<f2"
-            ).astype(np.float32)
+            out_slice.numpy()[...] = (
+                u16_full.reshape(shape)[:, h0:h1, :].view("<f2").astype(np.float32)
+            )
             return
         if target_dtype == torch.bfloat16:
-            f32_local = u16_full.reshape(shape)[:, h0:h1, :].view("<f2").astype(
-                np.float32
+            f32_local = (
+                u16_full.reshape(shape)[:, h0:h1, :].view("<f2").astype(np.float32)
             )
             _write_f32_chunk_to_cpu_slice(
                 f32_local,
@@ -582,8 +582,10 @@ def _dequant_hybrid_kv_into(
     blocks_local = blocks_full.reshape(n_pos, page_heads, n_groups_hd, 34)[
         :, h0:h1, :, :
     ]
-    s_f16_local = np.ascontiguousarray(blocks_local[..., :2]).view("<f2").reshape(
-        n_pos, local_heads, n_groups_hd
+    s_f16_local = (
+        np.ascontiguousarray(blocks_local[..., :2])
+        .view("<f2")
+        .reshape(n_pos, local_heads, n_groups_hd)
     )
     need_fp16_check = (
         target_dtype == torch.float16
@@ -1183,7 +1185,6 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._loaded_layers_this_step: set[str] = set()
         self._captured_results: dict[str, dict[str, Any]] = {}
         self._failed_captures: dict[str, str] = {}
-        self._finished_captures_this_step: set[str] = set()
 
     def _get_hf_text_config(self) -> Any:
         mc = getattr(self._vllm_config, "model_config", None)
@@ -3462,9 +3463,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 has_k_norm_after_rope=page_spec.has_k_norm_after_rope,
                 ext_factor=page_spec.ext_factor,
             )
-            k_local_t = torch.from_numpy(
-                np.ascontiguousarray(k_f32[:, h0:h1, :])
-            ).to(dtype=kv_cache.dtype)
+            k_local_t = torch.from_numpy(np.ascontiguousarray(k_f32[:, h0:h1, :])).to(
+                dtype=kv_cache.dtype
+            )
             if not torch.all(torch.isfinite(k_local_t)):
                 raise MongrelKVCodecError(
                     f"Layer {binding.layer_name} K cast to {kv_cache.dtype} "
@@ -4004,9 +4005,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 else:
                     rem_start = first_sub
                 if rem_start < blocks_per_page:
-                    tail_kbs = (
-                        b0 * blocks_per_page
-                        + np.arange(rem_start, blocks_per_page, dtype=np.int64)
+                    tail_kbs = b0 * blocks_per_page + np.arange(
+                        rem_start, blocks_per_page, dtype=np.int64
                     )
                     tail_kbs = tail_kbs[(tail_kbs >= 0) & (tail_kbs < num_kblocks)]
                     if tail_kbs.size > 0:
@@ -5978,7 +5978,6 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             try:
                 res = self._execute_capture_task(task)
                 self._record_worker_capture_result(task.req_id, res)
-                self._finished_captures_this_step.add(task.req_id)
             except Exception as exc:
                 logger.error(
                     "MongrelKV state capture failed for request %s: %s",
@@ -6007,10 +6006,11 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorTransferResults:
         failed_sync = self._failed_sync_recving
         self._failed_sync_recving = set()
-        finished_sending = self._finished_captures_this_step
-        self._finished_captures_this_step = set()
+        # Captures complete synchronously in wait_for_save() and
+        # request_finished*() returns delay_free_blocks=False; finished_sending
+        # is reserved for async sends whose blocks are retained by the scheduler.
         return KVConnectorTransferResults(
-            finished_sending=finished_sending,
+            finished_sending=set(),
             finished_recving=set(),
             failed_sync_recving=failed_sync,
         )
