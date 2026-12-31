@@ -160,6 +160,21 @@ with the table, and every step reads its rows from the disk.
 that memory is needed for something else. When the rows stay in the page cache,
 which reader is faster depends on the CPU and the drive, so measure both.
 
+On CUDA, `disk_offload_overlap` prefetches the next prompt chunk's rows.
+For long prompts, try `disk_offload_packing` (off by default) to also restore
+token and head order on the prefetch thread:
+
+```bash
+vllm serve <qwen4exp-checkpoint> \
+  --engram-config '{"disk_offload": true, "disk_offload_overlap": true, "disk_offload_packing": true}'
+```
+
+Packing reserves one extra host buffer per plane sized for the maximum
+batched tokens. The serving thread copies the packed rows only when all IDs
+match in order. Otherwise it gathers the rows as usual, reusing any matching
+prefetched rows. Packing can waste CPU time in mixed batches where predictions
+often miss. It has no effect when overlap is disabled.
+
 Costs and limits:
 
 - The read needs the step's token ids, so it waits for the previous step on

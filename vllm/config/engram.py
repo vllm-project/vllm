@@ -81,6 +81,10 @@ class EngramConfig:
     request's next chunk on a background thread. Prompt tokens are known ahead,
     so the next step only reads the rows that were not predicted."""
 
+    disk_offload_packing: bool = False
+    """Restore token and head order on the CUDA disk offload prefetch worker.
+    Requires disk_offload_overlap and one extra host staging buffer per plane."""
+
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
     Otherwise, each DP rank has a separate TP-sharded embedding replica."""
@@ -294,6 +298,7 @@ class EngramConfig:
             "disk_offload_threads",
             "disk_offload_queue_depth",
             "disk_offload_overlap",
+            "disk_offload_packing",
             "peer_group_store",
             "peer_group_rdma_inflight",
         }

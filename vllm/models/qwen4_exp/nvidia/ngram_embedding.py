@@ -115,6 +115,12 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                 name: torch.empty_like(rows)
                 for name, rows in self._distinct_rows.items()
             }
+            self._packed_rows: dict[str, torch.Tensor] = {}
+            if engram_config and engram_config.disk_offload_packing:
+                self._packed_rows = {
+                    name: torch.empty_like(rows)
+                    for name, rows in self._next_rows.items()
+                }
             self._next_read: tuple[Future, torch.Tensor] | None = None
         self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
         self._shard_size = 0
@@ -244,6 +250,15 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             for _, host in self._planes.values():
                 host[:num_tokens].view(torch.uint8).zero_()
             return
+        if (
+            predicted is not None
+            and self._packed_rows
+            and torch.equal(ids, self._packed_ids)
+        ):
+            for name, (_, host) in self._planes.items():
+                out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
+                out.copy_(self._packed_rows[name][: out.shape[0]])
+            return
         ids, inverse, shard, local = self._distinct_ids(ids.flatten())
         hit = None
         if predicted is not None and predicted.numel():
@@ -272,11 +287,22 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         self._take_next_read()
         if not self._fds or not num_tokens:
             return
-        ids, _, shard, local = self._distinct_ids(self._next_ids[:num_tokens].flatten())
+        next_ids = self._next_ids[:num_tokens]
+        if self._packed_rows:
+            # The next step can overwrite _next_ids before consuming this read.
+            self._packed_ids = next_ids.clone()
+        ids, inverse, shard, local = self._distinct_ids(next_ids.flatten())
 
         def read() -> None:
             for name, rows in self._next_rows.items():
                 self._read_rows(name, shard, local, rows[: ids.numel()])
+
+            if self._packed_rows:
+                # Inference mode is thread-local. Buffers can be inference tensors.
+                with torch.inference_mode():
+                    for name, rows in self._next_rows.items():
+                        out = self._packed_rows[name][: inverse.numel()]
+                        torch.index_select(rows[: ids.numel()], 0, inverse, out=out)
 
         self._next_read = (_overlap_executor().submit(read), ids)
 

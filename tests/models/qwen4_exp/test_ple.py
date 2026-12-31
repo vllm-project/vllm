@@ -1261,6 +1261,7 @@ def _make_ple_from_checkpoint(
     load: bool = True,
     reader: str = "auto",
     overlap: bool = False,
+    packing: bool = False,
 ) -> Qwen4ExpNGramEmbedding:
     """Build a two-head PLE embedding and load `path` through file-backed views.
 
@@ -1282,6 +1283,7 @@ def _make_ple_from_checkpoint(
             disk_offload_threads=4,
             disk_offload_queue_depth=8,
             disk_offload_overlap=overlap,
+            disk_offload_packing=packing,
         ),
     )
     monkeypatch.setattr(
@@ -1528,8 +1530,10 @@ def test_host_staged_ple_matches_resident_table_under_graph_replay(
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="disk offload is CUDA-only")
 @pytest.mark.parametrize("fmt", ["bf16", "fp8", "nvfp4"])
 @pytest.mark.parametrize("reader", ["buffered", "auto"])
+@pytest.mark.parametrize("packing", [False, True])
+@torch.inference_mode()
 def test_disk_offload_overlap_stages_the_same_rows(
-    monkeypatch, tmp_path, fmt, reader
+    monkeypatch, tmp_path, fmt, reader, packing
 ) -> None:
     """Rows read ahead for a predicted chunk stage exactly like a direct read,
     whether the prediction is right, partly right, wrong or its read fails."""
@@ -1544,6 +1548,7 @@ def test_disk_offload_overlap_stages_the_same_rows(
             device="cuda",
             reader=reader,
             overlap=True,
+            packing=packing,
         )
         for disk_offload in (True, False)
     )
@@ -1588,6 +1593,13 @@ def test_disk_offload_overlap_stages_the_same_rows(
         assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
     assert failed
     assert embedding._next_read is None
+    assert bool(embedding._packed_rows) == packing
+    if packing:
+        # The final prediction is an exact hit. Check the worker's output too,
+        # since a failed prefetch falls back to a correct synchronous read.
+        for name, (_, host) in embedding._planes.items():
+            staged = host[:8].flatten(0, 1).view(torch.uint8)
+            assert torch.equal(embedding._packed_rows[name][: staged.shape[0]], staged)
 
 
 def test_ple_model_state_predicts_next_prefill_chunk() -> None:
