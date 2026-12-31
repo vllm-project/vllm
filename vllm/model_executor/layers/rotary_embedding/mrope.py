@@ -232,6 +232,32 @@ def triton_mrope(
     return q, k
 
 
+def build_glm_mrope_axis_map(mrope_section: list[int]) -> list[int]:
+    """Select one T/H/W axis per frequency pair using GLM's lane order.
+
+    Each lane starts at `lane % 3` and advances past exhausted sections.
+    The returned map covers one half of the cos/sin cache.
+    """
+    if (
+        len(mrope_section) != 3
+        or any(section < 0 for section in mrope_section)
+        or sum(mrope_section) == 0
+    ):
+        raise ValueError(
+            "GLM MRoPE requires three nonnegative T/H/W sections with a positive sum."
+        )
+
+    remaining = list(mrope_section)
+    axes = []
+    for lane in range(sum(mrope_section)):
+        axis = lane % 3
+        while remaining[axis] == 0:
+            axis = (axis + 1) % 3
+        axes.append(axis)
+        remaining[axis] -= 1
+    return axes
+
+
 def apply_interleaved_rope(x: torch.Tensor, mrope_section: list[int]) -> torch.Tensor:
     """Apply interleaved MRoPE to 3D rotary embeddings.
     Reorganizes frequency layout from chunked [TTT...HHH...WWW] to
