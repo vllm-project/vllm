@@ -269,7 +269,7 @@ mod tests {
     use expect_test::expect;
 
     use super::*;
-    use crate::{BlockLookup, ManagerConfig};
+    use crate::{BlockHash, BlockLookup, ManagerConfig};
 
     const BLOCK_SIZE: usize = 16;
 
@@ -285,8 +285,8 @@ mod tests {
             Ok(lookup.find(&self.0[hash_idx]))
         }
 
-        fn extract_boxed(&self, hash_idx: usize) -> Result<Box<[u8]>> {
-            Ok(self.0[hash_idx].into())
+        fn extract(&self, hash_idx: usize) -> Result<BlockHash> {
+            Ok(BlockHash::from_slice(&self.0[hash_idx]))
         }
     }
 

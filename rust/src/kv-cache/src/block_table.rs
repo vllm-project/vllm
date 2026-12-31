@@ -6,7 +6,7 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::block_pool::BlockPool;
+use crate::block_pool::{BlockHash, BlockPool, fingerprint_block_hash};
 use crate::error::{Result, bail_invariant};
 
 /// Compact copyable request identifier interned once at the engine boundary so
@@ -234,7 +234,8 @@ impl BlockTable {
 
 /// Policy-agnostic, object-safe view over a request's block-hash sequence.
 /// Read-only prefix probes borrow hash bytes inside `lookup_groups` without
-/// heap allocation, while cache insertion copies an owned key via `extract_boxed`.
+/// heap allocation, while cache insertion extracts a compact [`BlockHash`] via
+/// `extract`.
 // `len` is fallible for Python-backed sources, so a derived `is_empty` would be too.
 #[allow(clippy::len_without_is_empty)]
 pub trait BlockHashSource {
@@ -243,8 +244,8 @@ pub trait BlockHashSource {
     /// Apply a lookup to the borrowed bytes of one hash.
     fn lookup(&self, hash_idx: usize, lookup: BlockLookup<'_>) -> Result<bool>;
 
-    /// Copy `self[hash_idx]` into an owned key when inserting into the cache.
-    fn extract_boxed(&self, hash_idx: usize) -> Result<Box<[u8]>>;
+    /// Copy `self[hash_idx]` into a compact owned hash when inserting into the cache.
+    fn extract(&self, hash_idx: usize) -> Result<BlockHash>;
 }
 
 /// Probe all groups with a borrowed hash, without exposing the pool to its source.
@@ -258,8 +259,9 @@ impl BlockLookup<'_> {
     #[inline]
     pub fn find(self, hash: &[u8]) -> bool {
         self.out.clear();
+        let fp = fingerprint_block_hash(hash);
         for &gid in self.group_ids {
-            let Some(block_id) = self.pool.find_cached(hash, gid) else {
+            let Some(block_id) = self.pool.find_cached_with_fp(hash, fp, gid) else {
                 return false;
             };
             self.out.push(block_id);
