@@ -516,7 +516,8 @@ def test_secondary_gating_sample_early_stop_and_primary_subtraction():
     assert promo == 0
 
     # 12K prompt, 11K primary, 1K secondary (Etelis example with 200ms lookup):
-    # primary hits are loaded, secondary fill and promotion are skipped.
+    # primary prefix is resolved in RAM first, so the secondary gate fires
+    # before any sample RPC is issued (0 secondary RPCs, 0 promotions).
     hit, rpcs, promo, _ = _run_secondary_gating_case(
         prompt_chunks=750,
         pri_chunks=688,
@@ -525,6 +526,30 @@ def test_secondary_gating_sample_early_stop_and_primary_subtraction():
         lookup_ema_s=0.200,
     )
     assert hit == 688 * 16
+    assert rpcs == 0
+    assert promo == 0
+
+    # Dynamic crossover (min_load_tokens=0, 200ms lookup EMA): still 0 RPCs.
+    hit, rpcs, promo, _ = _run_secondary_gating_case(
+        prompt_chunks=750,
+        pri_chunks=688,
+        sec_chunks=62,
+        min_load_tokens=0,
+        lookup_ema_s=0.200,
+    )
+    assert hit == 688 * 16
+    assert rpcs == 0
+    assert promo == 0
+
+    # 12K prompt, 4K primary + 1K secondary: tail sampling stops after 1 RPC
+    # (11 tail samples) without a full secondary fill or promotion.
+    hit, rpcs, promo, _ = _run_secondary_gating_case(
+        prompt_chunks=750,
+        pri_chunks=256,
+        sec_chunks=64,
+        min_load_tokens=2048,
+    )
+    assert hit == 256 * 16
     assert rpcs == 1
     assert promo == 0
 
@@ -579,3 +604,139 @@ def test_secondary_gating_preserves_bisection_monotonicity():
     assert hit == 256 * 16
     assert promo == 256
     assert t2_promo == 0
+
+
+def test_secondary_gating_fills_primary_eviction_hole():
+    """An eviction hole inside primary (chunk 100 missing from primary, chunks
+    101..687 still resident in primary) is filled from secondary so the
+    downstream 9.4K primary prefix is unlocked rather than recomputed."""
+    bs = 16
+    prompt_chunks = 750
+    vllm_config = create_vllm_config(
+        block_size=bs,
+        max_num_batched_tokens=16384,
+        disable_hybrid_kv_cache_manager=False,
+    )
+    vllm_config.scheduler_config.async_scheduling = False
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "cpu_bytes_to_use": 800 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            "secondary_tiers": [{"type": "example"}],
+            "secondary_min_load_tokens": 2048,
+            "recompute_ms_per_1k_tokens": 43.0,
+            "h2d_ms_per_1k_tokens": 1.2,
+        },
+    )
+    kw = dict(block_size=bs, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2048,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["layer0"], full_layer(AttentionSpec(**kw)))
+        ],
+    )
+    worker_region = create_worker_offload_region(vllm_config, kv_cache_config)
+    try:
+        scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+        try:
+            connector = scheduler.connector
+            assert isinstance(connector, OffloadingConnector)
+            sched = connector.connector_scheduler
+            assert sched is not None
+            mgr = sched.manager
+            assert isinstance(mgr, TieringOffloadingManager)
+
+            num_tokens = prompt_chunks * bs + 1
+            seed_req = create_request(
+                num_tokens=num_tokens,
+                common_prefix_len=num_tokens,
+                block_size=bs,
+                max_tokens=1,
+                request_id="seed-hole-keys",
+            )
+            scheduler.kv_cache_manager.get_computed_blocks(seed_req)
+            orig_mgr_lookup = mgr.lookup
+            mgr.lookup = lambda ks, rc, **kwargs: [LookupResult.MISS] * len(ks)
+            sched.on_new_request(seed_req)
+            sched.get_num_new_matched_tokens(seed_req, 0)
+            req_keys = list(
+                sched._req_status[seed_req.request_id].group_states[0].offload_keys
+            )
+            mgr.on_request_finished(
+                sched._req_status[seed_req.request_id].make_req_context()
+            )
+            del sched._req_status[seed_req.request_id]
+            mgr.lookup = orig_mgr_lookup
+
+            # Primary has chunks 0..99 and 101..687 (chunk 100 evicted to secondary).
+            mgr.reset_cache()
+            pri_indices = [i for i in range(688) if i != 100]
+            seed_ctx = ReqContext(req_id="seed_pri_hole")
+            pri_keys = [req_keys[i] for i in pri_indices]
+            pri_pos = [(i + 1) * bs for i in pri_indices]
+            out = mgr.primary_tier.prepare_store(
+                pri_keys, pri_pos, seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            assert out is not None
+            mgr.primary_tier.complete_store(
+                out.keys_to_store, pri_pos, seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            mgr.primary_tier.on_request_finished(seed_ctx)
+
+            sec0 = mgr.secondary_tiers[0]
+            assert isinstance(sec0, ExampleSecondaryTierManager)
+            sec0.chunks = {
+                req_keys[100]: bytes(SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT)
+            }
+            promo_chunks = []
+            orig_s = sec0.submit_load
+
+            def tracked_s(job):
+                promo_chunks.extend(job.requested_keys)
+                return orig_s(job)
+
+            sec0.submit_load = tracked_s
+
+            request = create_request(
+                num_tokens=num_tokens,
+                common_prefix_len=num_tokens,
+                block_size=bs,
+                max_tokens=1,
+            )
+            scheduler.add_request(request)
+            hit = None
+            steps = 0
+            while scheduler.has_requests() and steps < MAX_STEPS:
+                steps += 1
+                output = scheduler.schedule()
+                is_scheduled = False
+                if output.scheduled_new_reqs:
+                    is_scheduled = True
+                    hit = output.scheduled_new_reqs[0].num_computed_tokens
+                step_requests = [request] if is_scheduled else []
+                meta = output.kv_connector_metadata
+                assert isinstance(meta, OffloadingConnectorMetadata)
+                jobs = set(meta.load_jobs) | set(meta.store_jobs)
+                finished_recving = {
+                    e.req_id for e in meta.load_jobs.values() if not e.sync
+                }
+                scheduler.update_from_output(
+                    output,
+                    create_model_runner_output(
+                        step_requests,
+                        finished_recving=finished_recving or None,
+                        kv_connector_worker_meta=OffloadingWorkerMetadata(
+                            completed_jobs=dict.fromkeys(jobs, 1)
+                        ),
+                    ),
+                )
+            assert request.is_finished()
+            assert hit == 688 * bs
+            assert promo_chunks == [req_keys[100]]
+        finally:
+            scheduler.shutdown()
+    finally:
+        worker_region.cleanup()

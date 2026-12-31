@@ -719,6 +719,58 @@ class OffloadingConnectorScheduler(OffloadingParent):
             keys.extend(scan.keys[max(start_chunk_idx - scan.start_chunk_idx, 0) :])
         return keys
 
+    def _prefetch_primary_prefix(
+        self,
+        first_keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+        results: dict[OffloadKey, LookupResult],
+        *,
+        probe: _LookupProbe,
+    ) -> int:
+        """Resolve the contiguous primary-tier prefix in RAM before sampling
+        secondary tiers so primary hits are deducted from the secondary gate
+        prior to any secondary RPC. Leaves misses and post-hole keys unresolved
+        so primary eviction holes can still be filled from secondary."""
+        pri_ctx = replace(req_context, load_tier_filter=_PRIMARY_ONLY)
+        pri_results: dict[OffloadKey, LookupResult] = {}
+        _ensure_results(
+            self.manager,
+            pri_results,
+            [first_keys[0]],
+            pri_ctx,
+            record_sync=probe.scheduling,
+        )
+        if pri_results[first_keys[0]] is LookupResult.MISS:
+            return 0
+        samples = _probe_samples(len(first_keys))
+        _ensure_results(
+            self.manager,
+            pri_results,
+            [first_keys[i] for i in samples],
+            pri_ctx,
+            record_sync=probe.scheduling,
+        )
+        pri_stop = next(
+            (i for i in samples if pri_results[first_keys[i]] is LookupResult.MISS),
+            len(first_keys),
+        )
+        _ensure_results(
+            self.manager,
+            pri_results,
+            first_keys[:pri_stop],
+            pri_ctx,
+            record_sync=probe.scheduling,
+        )
+        pri_hits = 0
+        for key in first_keys[:pri_stop]:
+            res = pri_results[key]
+            if res is LookupResult.HIT or res is LookupResult.HIT_PENDING:
+                results[key] = res
+                pri_hits += 1
+            else:
+                break
+        return pri_hits
+
     def _prefetch_lookup(
         self,
         req_status: RequestOffloadState,
@@ -763,20 +815,39 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if self._full_attention_groups:
             first_config = self.config.kv_group_configs[self._lookup_groups[0]]
             first_scan = scans[self._lookup_groups[0]]
-            samples = _probe_samples(len(first_keys))
-            _ensure_results(
-                self.manager,
-                results,
-                [first_keys[i] for i in samples],
-                req_context,
-                record_sync=probe.scheduling,
+            pri_prefix_len = 0
+            if (
+                req_context.load_tier_filter is not _PRIMARY_ONLY
+                and self.manager.has_secondary_lookup_gate is True
+            ):
+                pri_prefix_len = self._prefetch_primary_prefix(
+                    first_keys, req_context, results, probe=probe
+                )
+            pri_prefix_tokens = pri_prefix_len * first_config.tokens_per_chunk
+            tail_keys = first_keys[pri_prefix_len:]
+            tail_ctx = (
+                replace(req_context, primary_hit_tokens=pri_prefix_tokens)
+                if pri_prefix_tokens > 0
+                else req_context
             )
-            if results[first_keys[0]] is LookupResult.MISS:
-                return
-            stop_idx = next(
-                (i for i in samples if results[first_keys[i]] is LookupResult.MISS),
-                len(first_keys),
-            )
+            if tail_keys:
+                samples = _probe_samples(len(tail_keys))
+                _ensure_results(
+                    self.manager,
+                    results,
+                    [tail_keys[i] for i in samples],
+                    tail_ctx,
+                    record_sync=probe.scheduling,
+                )
+                if pri_prefix_len == 0 and results[first_keys[0]] is LookupResult.MISS:
+                    return
+                stop_rel = next(
+                    (i for i in samples if results[tail_keys[i]] is LookupResult.MISS),
+                    len(tail_keys),
+                )
+                stop_idx = pri_prefix_len + stop_rel
+            else:
+                stop_idx = len(first_keys)
             # Guess: a full hit up to the first sampled miss.
             max_hit_size_tokens = min(
                 group_cap,
@@ -787,9 +858,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
             capped_keys = list(first_scan.keys)
             capped_ctx = (
-                replace(req_context, max_hit_tokens=max_hit_size_tokens)
+                replace(tail_ctx, max_hit_tokens=max_hit_size_tokens)
                 if max_hit_size_tokens < req_status.req.num_prompt_tokens
-                else req_context
+                else tail_ctx
             )
             _ensure_results(
                 self.manager,

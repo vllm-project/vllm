@@ -1319,25 +1319,6 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 unresolved.append(idx)
 
-        if self.secondary_tiers and (
-            self._secondary_min_load_tokens > 0
-            or self._recompute_ms_per_1k_tokens > 0.0
-        ):
-            req_state = self._req_state.get(req_context.req_id)
-            if req_state is not None:
-                pri_hits = [
-                    keys[idx]
-                    for idx, res in enumerate(results)
-                    if res is LookupResult.HIT or res is LookupResult.HIT_PENDING
-                ]
-                if pri_hits:
-                    if req_state.resolved_keys_before_tier is None:
-                        req_state.resolved_keys_before_tier = {}
-                    for tier_idx in range(len(self.secondary_tiers)):
-                        req_state.resolved_keys_before_tier.setdefault(
-                            tier_idx, set()
-                        ).update(pri_hits)
-
         if unresolved:
             failed = req_context.req_id in self._promotion_failed_requests
             self._lookup_secondary(
@@ -1403,7 +1384,22 @@ class TieringOffloadingManager(OffloadingManager):
         )
         self._tier_lookup_updated_at[tier_idx] = now
 
-    def _estimate_keys_tokens(self, keys: Collection[OffloadKey]) -> int:
+    @property
+    @override
+    def has_secondary_lookup_gate(self) -> bool:
+        return bool(
+            self.secondary_tiers
+            and (
+                self._secondary_min_load_tokens > 0
+                or self._recompute_ms_per_1k_tokens > 0.0
+            )
+        )
+
+    def _estimate_keys_tokens(
+        self,
+        keys: Collection[OffloadKey],
+        target_groups: Collection[int] | None = None,
+    ) -> int:
         if not keys or not self._group_tokens_per_chunk:
             return 0
         counts: dict[int, int] = {}
@@ -1411,6 +1407,12 @@ class TieringOffloadingManager(OffloadingManager):
             gidx = get_offload_group_idx(key)
             if gidx < len(self._group_tokens_per_chunk):
                 counts[gidx] = counts.get(gidx, 0) + 1
+        if target_groups:
+            valid = [g for g in target_groups if g < len(self._group_tokens_per_chunk)]
+            if valid:
+                return min(
+                    counts.get(g, 0) * self._group_tokens_per_chunk[g] for g in valid
+                )
         if not counts:
             return 0
         return max(
@@ -1454,7 +1456,10 @@ class TieringOffloadingManager(OffloadingManager):
         )
 
     def _should_skip_secondary_promotion(
-        self, tier_idx: int, promo_tokens: int
+        self,
+        tier_idx: int,
+        promo_tokens: int,
+        unlocked_tokens: int | None = None,
     ) -> bool:
         if (
             self._secondary_min_load_tokens <= 0
@@ -1463,9 +1468,14 @@ class TieringOffloadingManager(OffloadingManager):
             return False
         if promo_tokens <= 0:
             return False
+        benefit_tokens = (
+            max(promo_tokens, unlocked_tokens)
+            if unlocked_tokens is not None
+            else promo_tokens
+        )
         if (
             self._secondary_min_load_tokens > 0
-            and promo_tokens < self._secondary_min_load_tokens
+            and benefit_tokens < self._secondary_min_load_tokens
         ):
             return True
         if self._recompute_ms_per_1k_tokens > self._h2d_ms_per_1k_tokens:
@@ -1477,7 +1487,7 @@ class TieringOffloadingManager(OffloadingManager):
             )
             est_promo_s = (promo_tokens / 1000.0) * est_promo_s_per_1k
             net_recomp_s = (
-                (promo_tokens / 1000.0)
+                (benefit_tokens / 1000.0)
                 * (self._recompute_ms_per_1k_tokens - self._h2d_ms_per_1k_tokens)
                 / 1000.0
             )
@@ -1517,6 +1527,7 @@ class TieringOffloadingManager(OffloadingManager):
         keys: Sequence[OffloadKey],
         results: Sequence[LookupResult],
         sources: Sequence[int | None] | None = None,
+        unresolved: Sequence[int] | None = None,
     ) -> bool:
         if (
             self._secondary_min_load_tokens <= 0
@@ -1582,8 +1593,21 @@ class TieringOffloadingManager(OffloadingManager):
 
         prompt_rem = max(0, upper_tokens - num_comp)
 
-        if self._group_tokens_per_chunk:
-            rem = max(0, prompt_rem - self._estimate_keys_tokens(resolved_keys))
+        target_groups = (
+            {get_offload_group_idx(keys[idx]) for idx in unresolved}
+            if unresolved
+            else None
+        )
+        resolved_tokens = (
+            self._estimate_keys_tokens(resolved_keys, target_groups)
+            if self._group_tokens_per_chunk
+            else 0
+        )
+        if req_context.primary_hit_tokens > resolved_tokens:
+            resolved_tokens = req_context.primary_hit_tokens
+
+        if self._group_tokens_per_chunk or resolved_tokens > 0:
+            rem = max(0, prompt_rem - resolved_tokens)
         elif resolved_in_call and keys:
             rem = int(prompt_rem * ((len(keys) - len(resolved_in_call)) / len(keys)))
         else:
@@ -1643,8 +1667,19 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
-            if self._should_skip_secondary_lookup(
-                i, req_context, keys, results, sources
+            if sources is not None:
+                # Inside _locate (commit_hits / _claim), honor any tier already
+                # skipped for this request and let commit_hits' promotion gate
+                # evaluate the exact promoted & unlocked prefix (so primary hits
+                # after an eviction hole do not mask the hole's promotion).
+                if (
+                    req_state is not None
+                    and req_state.skip_lookup_tiers
+                    and i in req_state.skip_lookup_tiers
+                ):
+                    continue
+            elif self._should_skip_secondary_lookup(
+                i, req_context, keys, results, sources, unresolved
             ):
                 continue
             tier_keys = [keys[idx] for idx in unresolved]
@@ -1814,14 +1849,33 @@ class TieringOffloadingManager(OffloadingManager):
             admitted_tiers = state.admitted_promo_tiers_this_step
             rejected_tiers: list[int] = []
             passed_tiers: list[int] = []
+            max_wanted_pos = max((p for p in position_of.values() if p > 0), default=0)
             for tier_idx, tier_keys in promo_by_tier.items():
                 promo_tokens = self._estimate_tokens_for_keys(
                     tier_keys, position_of, req_context
                 )
                 promo_tokens_by_tier[tier_idx] = promo_tokens
+                unlocked_tokens = promo_tokens
+                tier_pos_pairs = [
+                    (p, k)
+                    for k in tier_keys
+                    if (p := position_of.get(k)) is not None and p > 0
+                ]
+                if tier_pos_pairs and max_wanted_pos > 0:
+                    min_pos, min_key = min(tier_pos_pairs, key=lambda pair: pair[0])
+                    gidx = get_offload_group_idx(min_key)
+                    chunk_toks = (
+                        self._group_tokens_per_chunk[gidx]
+                        if gidx < len(self._group_tokens_per_chunk)
+                        else 0
+                    )
+                    start_tok = max(0, min_pos - chunk_toks)
+                    unlocked_tokens = max(promo_tokens, max_wanted_pos - start_tok)
                 if admitted_tiers and tier_idx in admitted_tiers:
                     passed_tiers.append(tier_idx)
-                elif self._should_skip_secondary_promotion(tier_idx, promo_tokens):
+                elif self._should_skip_secondary_promotion(
+                    tier_idx, promo_tokens, unlocked_tokens
+                ):
                     rejected_tiers.append(tier_idx)
                 else:
                     passed_tiers.append(tier_idx)
