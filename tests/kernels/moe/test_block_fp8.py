@@ -374,6 +374,44 @@ def test_block_fp8_up_and_down_tma_matches_pointer(M, modular, workspace_init):
     torch.testing.assert_close(tma_output, pointer_output, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
+    reason="SWAP_AB depends on BLOCK_SIZE_M on SM90 only",
+)
+# The kernel applies the weight scales differently for BLOCK_SIZE_N > 128.
+@pytest.mark.parametrize("block_n", [128, 256])
+@torch.inference_mode()
+def test_block_fp8_output_is_independent_of_block_size_m(
+    block_n, workspace_init, disable_deepgemm_ue8m0
+):
+    """Batch-invariant configs switch BLOCK_SIZE_M with M, so it must not change bits.
+
+    BLOCK_SIZE_M < 64 uses SWAP_AB. Power-of-two (UE8M0) activation scales would
+    hide a different order of the scale multiplications.
+    """
+    M, E, N, K, topk = 512, 8, 512, 2048, 2
+    torch.manual_seed(0)
+    a = torch.randn((M, K), dtype=torch.bfloat16) / 10
+    score = torch.randn((M, E))
+    w1, w2, quant_config = make_test_quant_config(
+        E, N, K, torch.bfloat16, torch.float8_e4m3fn, block_shape=[128, 128]
+    )
+    topk_weights, topk_ids, _ = fused_topk(a, score, topk, False)
+
+    config = {"BLOCK_SIZE_N": block_n, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 8}
+    outputs = {}
+    with set_current_vllm_config(vllm_config):
+        for block_m in (16, 32, 64):
+            with override_config(
+                {**config, "BLOCK_SIZE_M": block_m, "num_warps": 4, "num_stages": 3}
+            ):
+                outputs[block_m] = fused_experts(
+                    a, w1, w2, topk_weights, topk_ids, quant_config=quant_config
+                )
+    assert torch.equal(outputs[16], outputs[64])
+    assert torch.equal(outputs[32], outputs[64])
+
+
 @pytest.mark.parametrize("clamp_limit", [None, 10.0])
 @torch.inference_mode()
 def test_w8a8_block_fp8_clamp_skips_fused_silu_quant(
