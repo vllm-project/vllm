@@ -129,6 +129,7 @@ from vllm.utils.cache import LRUCache
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from ...utils.gpu_sync_debug import gpu_sync_allowed
@@ -1970,9 +1971,13 @@ class Qwen3VLForConditionalGeneration(
         # When video pruning is enabled, embed_multimodal post-processes both
         # image and video embeddings (mrope positions are appended for image,
         # prune+append for video). The encoder CUDA graph path bypasses that
-        # post-process, producing inconsistent embedding formats vs eager. So
-        # disable CUDA graph for all modalities when pruning is on.
-        modalities = [] if self.is_multimodal_pruning_enabled else ["image", "video"]
+        # post-process, producing inconsistent embedding formats vs eager.
+        # TORCH_SDPA reads sequence lengths on the host to split the batch.
+        graph_safe = (
+            not self.is_multimodal_pruning_enabled
+            and self.visual.attn_backend != AttentionBackendEnum.TORCH_SDPA
+        )
+        modalities = ["image", "video"] if graph_safe else []
 
         # Compute max_frames_per_video for budget sizing.
         max_frames = self.get_max_frames_per_video() if "video" in modalities else 1
