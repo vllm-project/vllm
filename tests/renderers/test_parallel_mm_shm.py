@@ -74,7 +74,9 @@ def _make_vllm_config(
 
 
 @pytest.fixture
-def renderer(request):
+def renderer(request, monkeypatch):
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.setattr("vllm.utils.torch_utils.available_cpu_count", lambda: 8)
     config = _make_vllm_config(cache_type=getattr(request, "param", "shm"))
     tokenizer = TokenizersBackend(
         tokenizer_object=Tokenizer(
@@ -131,6 +133,32 @@ def _dummy_mm_item(num_bytes: int, fill: int = 1) -> MultiModalKwargsItem:
             )
         }
     )
+
+
+def test_shm_mm_workers_restore_thread_budget(renderer, worker_profile, image_prompts):
+    barrier = threading.Barrier(2, timeout=10)
+    observed = {}
+    apply_code = renderer.mm_processor._apply_hf_processor_main.__code__
+
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code == apply_code:
+            observed[threading.get_ident()] = torch.get_num_threads()
+            barrier.wait()
+
+    def probe():
+        barrier.wait()
+        return threading.get_ident(), torch.get_num_threads()
+
+    def snapshot():
+        futures = [renderer._mm_executor.submit(probe) for _ in range(2)]
+        return dict(f.result(timeout=15) for f in futures)
+
+    worker_profile(profile)
+    before = snapshot()
+    asyncio.run(renderer.render_cmpl_async(image_prompts))
+    # Eight CPUs split across two workers with half reserved for other tasks.
+    assert observed == dict.fromkeys(before, 2)
+    assert snapshot() == before
 
 
 def test_shm_sender_cache_enables_parallel_mm_processing(

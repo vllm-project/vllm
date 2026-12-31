@@ -8,7 +8,9 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.utils import torch_utils
 from vllm.utils.torch_utils import (
+    DEFAULT_MM_PROCESSOR_NUM_THREADS,
     OMP_NUM_THREADS_SET_BY_VLLM,
     LayerName,
     _cgroup_cpu_limit,
@@ -19,6 +21,7 @@ from vllm.utils.torch_utils import (
     current_stream,
     get_kv_cache_torch_dtype,
     is_lossless_cast,
+    mm_processor_omp_num_threads,
     new_unpooled_stream,
     set_default_torch_dtype,
     set_random_seed,
@@ -357,3 +360,57 @@ def test_set_random_seed_differs_per_data_parallel_index():
     assert draws(42, 1) == draws(42, 1)
     assert len({str(draws(42, i)) for i in range(4)}) == 4
     assert draws(42, 1) != draws(43, 1)
+
+
+def test_mm_processor_omp_num_threads_auto_caps_and_reserves_headroom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Automatic MM thread budget uses at most half of usable CPUs split across
+    API processes, capped at `DEFAULT_MM_PROCESSOR_NUM_THREADS`."""
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
+
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 64)
+    assert mm_processor_omp_num_threads(1) == DEFAULT_MM_PROCESSOR_NUM_THREADS
+    assert mm_processor_omp_num_threads(8) == 4
+    assert mm_processor_omp_num_threads(16) == 2
+    assert mm_processor_omp_num_threads(64) == 1
+
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 16)
+    assert mm_processor_omp_num_threads(1) == 4
+    assert mm_processor_omp_num_threads(2) == 4
+    assert mm_processor_omp_num_threads(4) == 2
+    assert mm_processor_omp_num_threads(1, 2) == 4
+    assert mm_processor_omp_num_threads(1, 4) == 2
+    assert mm_processor_omp_num_threads(2, 2) == 2
+    assert mm_processor_omp_num_threads(2, 8) == 1
+
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 4)
+    assert mm_processor_omp_num_threads(1) == 2
+    assert mm_processor_omp_num_threads(2) == 1
+
+
+def test_mm_processor_omp_num_threads_respects_user_omp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """User-set `OMP_NUM_THREADS` wins; vLLM's internal worker value does not."""
+    monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 16)
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "3")
+    assert mm_processor_omp_num_threads(1) == 3
+    assert mm_processor_omp_num_threads(2, 8) == 3
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    assert mm_processor_omp_num_threads(1) == 1
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "0")
+    assert mm_processor_omp_num_threads(1) == 1
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    monkeypatch.setenv(OMP_NUM_THREADS_SET_BY_VLLM, "1")
+    assert mm_processor_omp_num_threads(1) == DEFAULT_MM_PROCESSOR_NUM_THREADS
+
+    monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
+    monkeypatch.setenv("OMP_NUM_THREADS", "not-an-int")
+    assert mm_processor_omp_num_threads(1) == DEFAULT_MM_PROCESSOR_NUM_THREADS
