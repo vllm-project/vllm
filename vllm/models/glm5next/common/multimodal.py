@@ -706,7 +706,9 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         )
 
     def _get_max_video_frames(self, max_tokens: int) -> int:
-        image_processor = self.get_hf_processor().image_processor
+        processor = self.get_hf_processor()
+        image_processor = processor.image_processor
+        video_processor = processor.video_processor
         temporal_factor = image_processor.temporal_patch_size
         factor = self._alignment_factor(image_processor)
         max_pixels = self._get_video_max_pixels()
@@ -716,6 +718,10 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             max_frames,
             max_tokens * temporal_factor // image_processor.patch_expand_factor**2,
         )
+        if (
+            proc_max_frames := getattr(video_processor, "max_frames", None)
+        ) is not None:
+            max_frames = min(max_frames, int(proc_max_frames))
         width, height = self.get_image_size_with_most_features()
         best_frames, best_tokens = temporal_factor, 0
         for num_frames in range(temporal_factor, max_frames + 1, temporal_factor):
