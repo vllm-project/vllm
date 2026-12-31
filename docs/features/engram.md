@@ -138,25 +138,26 @@ NVFP4) and are decoded on the GPU, so an unquantized table must match
 `disk_offload_reader` selects how the rows are read on CUDA. XPU always reads
 them as `buffered` does and ignores the reader settings:
 
-- `auto` (default): `io_uring`, or `buffered` when io_uring is blocked or the
-  shard files cannot be opened with `O_DIRECT` (for example on tmpfs or
-  overlayfs).
+- `buffered` (default): one `preadv` per row through the OS page cache. Rows that
+  were read recently are served from memory. The page cache is shared by
+  co-located ranks, not counted in the worker's RSS, and reclaimed by the kernel
+  under memory pressure.
 - `io_uring`: batched `O_DIRECT` reads on `disk_offload_threads` threads, each
   keeping `disk_offload_queue_depth` reads in flight. Containers need a seccomp
   profile that allows `io_uring_setup`, `io_uring_enter` and
-  `io_uring_register`; Docker's default profile does not, and `auto` then uses
-  `buffered`.
+  `io_uring_register`; Docker's default profile does not.
 - `pread`: the same batched `O_DIRECT` reads with `pread` on the reader threads.
   It keeps the table out of the page cache without io_uring, but can be slower
-  than `buffered`, so `auto` never picks it.
-- `buffered`: one `preadv` per row through the OS page cache. Recently read
-  rows are served from the page cache, which is shared by co-located ranks, not
-  counted in the worker's RSS, and reclaimed by the kernel under memory
-  pressure.
+  than `buffered`.
+- `auto`: `io_uring`, or `buffered` when io_uring is blocked or the shard files
+  cannot be opened with `O_DIRECT` (for example on tmpfs or overlayfs).
 
 An explicit `io_uring` or `pread` fails at load time when it is unavailable.
 The `O_DIRECT` readers bypass the page cache, so they do not fill host memory
 with the table, and every step reads its rows from the disk.
+
+Keep `buffered` when free host memory can hold the rows in use. `io_uring` helps
+when it cannot, or when that memory is needed for something else.
 
 Costs and limits:
 

@@ -62,7 +62,7 @@ class EngramConfig:
     rows on the host instead of allocating the table. Takes precedence over
     cpu_offload."""
 
-    disk_offload_reader: Literal["auto", "io_uring", "pread", "buffered"] = "auto"
+    disk_offload_reader: Literal["auto", "io_uring", "pread", "buffered"] = "buffered"
     """How disk_offload reads each step's rows. "io_uring" and "pread" read the
     rows' aligned blocks with O_DIRECT, bypassing the page cache, on
     disk_offload_threads threads; io_uring needs a kernel and a seccomp profile
