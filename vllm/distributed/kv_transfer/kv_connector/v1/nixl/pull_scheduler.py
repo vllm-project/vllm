@@ -69,7 +69,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 not current_platform.is_cuda()
                 or len(kv_cache_config.kv_cache_groups) != 1
                 or len(kv_cache_config.transfer_groups) != 1
-                or self._bounded_replay
+                or kv_cache_config.kv_cache_groups[0].prefix_replay_tokens > 0
                 or kv_cache_config.transfer_groups[0].manager_cls
                 is not FullAttentionManager
                 or vllm_config.speculative_config is not None
@@ -90,8 +90,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
-        """For remote prefill, pull all prompt blocks from remote
-        asynchronously relative to engine execution.
+        """Load the remote prompt prefix asynchronously.
 
         Args:
             request (Request): the request object.
@@ -113,8 +112,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         )
 
         if params is not None and params.get("do_remote_prefill"):
-            # Remote prefill: get all prompt blocks from remote.
-            actual = self._get_remote_prefill_token_count(request)
+            actual = self._prefill_stop(request)
             count = actual - num_computed_tokens
             if count > 0:
                 return count, True
@@ -129,22 +127,18 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             )
             and all(p in params for p in _REMOTE_FIELDS)
         ):
-            # Decode node has kv blocks for part of prefill request, so, provide them
-            # as an external token count to scheduler.
-            # The tokens will be loaded if not already present
-            # in the prefill node local cache
             remote_num_tokens = params.get("remote_num_tokens") or 0
-            if (
-                self._bidirectional_host
-                and remote_num_tokens > request.num_prompt_tokens
-            ):
-                # The worker pairs the *tail* of the remote table with the
-                # uncached suffix. A shorter follow-up would shift positions.
-                # Let allocation send a release without reading any rows.
+            # P may have shortened this turn's prompt in on_new_request.
+            prompt_len = request.num_prompt_tokens
+            # NIXL matches blocks from the end. Capping the previous turn's
+            # token count could load the wrong blocks.
+            if remote_num_tokens > prompt_len:
                 return 0, False
-            count = (
-                min(remote_num_tokens, request.num_prompt_tokens) - num_computed_tokens
-            )
+            # A full hit makes P recompute the last token after allocation.
+            # Allow that only when the model needs no backoff.
+            if remote_num_tokens == prompt_len and self._prefill_backoff:
+                return 0, False
+            count = remote_num_tokens - num_computed_tokens
             if count > 0:
                 # Check kv_recompute_threshold: skip pull if
                 # remote tokens are below the threshold.
