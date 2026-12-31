@@ -132,7 +132,7 @@ class TestPublishedWheelSearch(unittest.TestCase):
 
 
 class TestDetermineWheelUrl(unittest.TestCase):
-    def determine(self, base: str, **env: str):
+    def determine(self, base: str, rocm: bool = False, **env: str):
         with (
             patch.dict(
                 os.environ,
@@ -140,7 +140,7 @@ class TestDetermineWheelUrl(unittest.TestCase):
                 clear=True,
             ),
             patch("platform.machine", return_value="x86_64"),
-            patch.object(wheel_utils, "is_rocm_system", return_value=False),
+            patch.object(wheel_utils, "is_rocm_system", return_value=rocm),
             patch.object(
                 wheel_utils, "get_base_commit_in_main_branch", return_value=base
             ),
@@ -189,6 +189,21 @@ class TestDetermineWheelUrl(unittest.TestCase):
                 self.assertEqual(url, (location, None))
                 fetch.assert_not_called()
                 search.assert_not_called()
+
+    def test_explicit_variant_decides_whether_rocm_wheel_is_used(self):
+        rocm_wheel = ("rocm.whl", None)
+        other_wheel = ("https://wheels.test/wheel.whl", "wheel.whl")
+        for variant, expected in (("cpu", other_wheel), ("rocm101", rocm_wheel)):
+            with (
+                self.subTest(variant=variant),
+                patch.object(
+                    wheel_utils, "determine_wheel_url_rocm", return_value=rocm_wheel
+                ),
+            ):
+                url, _, _ = self.determine(
+                    "base", rocm=True, VLLM_PRECOMPILED_WHEEL_VARIANT=variant
+                )
+                self.assertEqual(url, expected)
 
 
 if __name__ == "__main__":
