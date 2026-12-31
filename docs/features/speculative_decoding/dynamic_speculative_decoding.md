@@ -32,6 +32,26 @@ implies that:
 * K=1 will be used when the concurrency is in range [65, 128]
 * K=0 will be used when the concurrency is in range [129, 512], i.e., no draft tokens will be produced.
 
+Use `num_speculative_tokens_per_kv_usage` to cap `K` by KV-cache occupancy.
+Each entry is `[usage_start, usage_end, optimal_K]`, with occupancy fractions
+in `[0.0, 1.0]`. At a shared boundary, the later range applies. In the example
+below, 40% occupancy caps `K` at 7 and 70% disables drafting. If you also set
+`num_speculative_tokens_per_batch_size`, the scheduler uses `min(k_batch, k_kv)`
+at each step.
+
+```bash
+--speculative-config '{
+    "method": "dflash",
+    "model": "<draft_model>",
+    "num_speculative_tokens": 15,
+    "num_speculative_tokens_per_kv_usage": [
+      [0.0, 0.4, 15],
+      [0.4, 0.7, 7],
+      [0.7, 1.0, 0]
+    ]
+  }'
+```
+
 ## Online Examples
 
 ### Dynamic SD Eagle Drafter
@@ -72,4 +92,10 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 ## Limitations
 
 * Tested with Eagle, Eagle-3, and DFlash. Other SD methods may or may not work out of the box
-* Not compatible with data parallelism (`--data-parallel-size > 1`) for MoE models. Their DP ranks step together, but each schedules independently, so ranks can pick different K values, causing DP collective divergence and deadlocks. For MoE models with DP, vLLM automatically disables `num_speculative_tokens_per_batch_size` and falls back to the static `num_speculative_tokens` value. Dense models run each DP rank as an independent engine, so each rank uses its own schedule.
+* For MoE models with data parallelism (`--data-parallel-size > 1`), vLLM
+  disables both `num_speculative_tokens_per_batch_size` and
+  `num_speculative_tokens_per_kv_usage` and uses the static
+  `num_speculative_tokens` value. MoE ranks step together but schedule
+  independently, so different K values can cause collective operations to
+  diverge and deadlock. Dense models run each rank as an independent engine
+  with its own schedule.
