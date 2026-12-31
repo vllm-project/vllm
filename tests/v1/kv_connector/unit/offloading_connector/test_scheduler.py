@@ -131,6 +131,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
     HiSparseHostManager,
+    MambaManager,
     RSWAManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
@@ -142,6 +143,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheGroupRole,
     MambaAttentionBackendEnum,
+    MambaSpec,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
@@ -10205,6 +10207,36 @@ def _anchored_groups() -> list[KVCacheGroup]:
             ),
         ),
     ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "groups",
+    [_full_and_swa_groups(16, 4, sliding_window=16), _anchored_groups()],
+    ids=["swa", "dflash"],
+)
+def test_mamba_state_is_loaded_only_at_the_hit_boundary(groups):
+    """A hit that ends inside a Mamba block must not load the state from the
+    end of that block."""
+    mamba_group = make_kv_cache_group(
+        ["mamba"],
+        MambaSpec(block_size=16, shapes=((1,),), dtypes=(torch.float32,)),
+        manager_config=MambaManager.config(enable_prefix_caching=True),
+    )
+    manager, new_scheduler = _chunked_local_tier(groups=[*groups, mamba_group])
+    scheduler = new_scheduler()
+    request = create_request(num_tokens=100, block_size=4)
+    scheduler.on_new_request(request)
+    hashes = request.block_hashes
+    full, mamba = ([make_offload_key(h, g) for h in hashes[3::4]] for g in (0, 2))
+    _store_chunks(manager, (full, 0), (mamba, 0))
+    # The draft's block that ends at 96 is missing, so its hit ends at 92.
+    draft_keys = [make_offload_key(h, 1) for h in hashes[:23]]
+    _store_chunks(manager, (draft_keys, 0), tokens_per_chunk=4)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (80, True)
+    committed = scheduler._req_status[request.request_id].load_sources
+    assert committed.keys() & set(mamba) == {mamba[4]}
 
 
 def _captured_request_state(runner, num_tokens: int = 32):
