@@ -204,6 +204,7 @@ async def test_reasoning_embeds_render_before_content(
     assert "prompt_token_ids" not in request.kv_transfer_params
     mc = _make_mock_model_config()
     mc.renderer_num_workers = 1
+    mc.renderer_prefix_token_cache_tokens = 0
     mc.supports_multimodal_inputs = False
     mc.hf_config = SimpleNamespace(model_type="gpt2", use_unified_vision_chunk=False)
     renderer = HfRenderer(
@@ -264,6 +265,7 @@ async def test_content_embeds_render_before_reasoning(tokenizer, is_async):
     )
     mc = _make_mock_model_config()
     mc.renderer_num_workers = 1
+    mc.renderer_prefix_token_cache_tokens = 0
     mc.supports_multimodal_inputs = False
     mc.hf_config = SimpleNamespace(model_type="gpt2", use_unified_vision_chunk=False)
     renderer = HfRenderer(
@@ -334,6 +336,7 @@ async def test_omitted_reasoning_embed_does_not_shift_content_embed(
     )
     mc = _make_mock_model_config()
     mc.renderer_num_workers = 1
+    mc.renderer_prefix_token_cache_tokens = 0
     mc.supports_multimodal_inputs = False
     mc.hf_config = SimpleNamespace(model_type="gpt2", use_unified_vision_chunk=False)
     renderer = HfRenderer(
